@@ -2,7 +2,8 @@
 //! path, and today's terminal semantics, pinned.
 //!
 //! **Where these run.** The two `jobc_` cases check the sampler's selection and
-//! its log's line kinds without a run, and run anywhere. Every other case
+//! its log's line kinds without a run. The `isolation_reader_` cases use ordinary
+//! pipes and children without provider tracing. The provider cases
 //! starts real runs, so it needs the qualified host (debugger permission). It
 //! runs when `UMBRA_INTEGRATION_REQUIRED` or `UMBRA_TEST_ISOLATION` is set and
 //! is skipped otherwise. The `sid1_` cases
@@ -430,6 +431,71 @@ impl Outcome {
     }
 }
 
+/// Completion means the stream and shared capture have been fully published.
+struct ReaderResult {
+    result: std::io::Result<()>,
+    bytes: Vec<u8>,
+    published: Instant,
+}
+
+fn capture_reader(mut input: impl BufRead, sink: &Mutex<Vec<String>>, log: &Path) -> ReaderResult {
+    let mut file = std::fs::File::create(log).ok();
+    let mut bytes = Vec::new();
+    let result = loop {
+        let mut line = Vec::new();
+        let read = input.read_until(b'\n', &mut line);
+        bytes.extend_from_slice(&line);
+        if !line.is_empty() {
+            let text = String::from_utf8_lossy(&line);
+            if let Some(f) = file.as_mut() {
+                use std::io::Write;
+                let _ = write!(f, "{} {text}", now_us());
+            }
+            sink.lock()
+                .unwrap()
+                .push(text.trim_end_matches('\n').to_owned());
+        }
+        match read {
+            Ok(0) => break Ok(()),
+            Ok(_) => {}
+            Err(error) => break Err(error),
+        }
+    };
+    ReaderResult {
+        result,
+        bytes,
+        published: Instant::now(),
+    }
+}
+
+fn reader_completion(
+    receiver: &std::sync::mpsc::Receiver<ReaderResult>,
+    end: Instant,
+    now: impl Fn() -> Instant,
+) -> Result<Vec<u8>, String> {
+    use std::sync::mpsc::TryRecvError;
+    let result = match receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Disconnected) => return Err("stderr reader disconnected".into()),
+        Err(TryRecvError::Empty) => {
+            let remaining = end.saturating_duration_since(now());
+            if remaining.is_zero() {
+                return Err("stderr reader deadline exhausted".into());
+            }
+            receiver
+                .recv_timeout(remaining)
+                .map_err(|error| format!("stderr reader completion: {error}"))?
+        }
+    };
+    if result.published > end {
+        return Err("stderr reader published after deadline".into());
+    }
+    result
+        .result
+        .map_err(|error| format!("stderr reader I/O: {error}"))?;
+    Ok(result.bytes)
+}
+
 struct Run {
     dir: PathBuf,
     _temp: Option<tempfile::TempDir>,
@@ -437,6 +503,8 @@ struct Run {
     sampler: Option<Child>,
     g0: Option<i32>,
     lines: Arc<Mutex<Vec<String>>>,
+    reader: std::sync::mpsc::Receiver<ReaderResult>,
+    reader_waiting: Option<std::sync::mpsc::Sender<()>>,
     /// (pid, start time) of every process discovered for this run.
     recorded: Vec<(i32, i64)>,
     /// S and an instant when the guardian was seen as the relay's child.
@@ -518,16 +586,10 @@ impl Run {
         let stderr = launcher.stderr.take().unwrap();
         let sink = lines.clone();
         let log = dir.join("stderr.log");
+        let (completion, reader) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut file = std::fs::File::create(log).ok();
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                if let Some(f) = file.as_mut() {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{} {line}", now_us());
-                }
-                sink.lock().unwrap().push(line);
-            }
+            let result = capture_reader(BufReader::new(stderr), &sink, &log);
+            let _ = completion.send(result);
         });
         Run {
             dir,
@@ -536,6 +598,8 @@ impl Run {
             sampler,
             g0,
             lines,
+            reader,
+            reader_waiting: None,
             recorded: Vec::new(),
             session: None,
             finished: None,
@@ -775,7 +839,17 @@ impl Run {
             parse_jobc(&std::fs::read_to_string(self.dir.join("jobc.log")).unwrap_or_default());
         let delivered = observer_deliveries(&self.dir.join("signals"));
         let record = managed_record(&self.dir);
-        let stderr = self.lines.lock().unwrap().join("\n");
+        let waiting = self.reader_waiting.take();
+        let completion = reader_completion(&self.reader, end, || {
+            if let Some(waiting) = &waiting {
+                waiting.send(()).unwrap();
+            }
+            Instant::now()
+        });
+        let stderr = match &completion {
+            Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Err(_) => self.lines.lock().unwrap().join("\n"),
+        };
         if let Ok(record_text) = serde_json::to_string_pretty(&record) {
             let _ = std::fs::write(self.dir.join("isolation-record.json"), record_text);
         }
@@ -792,6 +866,12 @@ impl Run {
         let _ = std::fs::write(self.dir.join("outcome.txt"), format!("{outcome:#?}\n"));
         eprintln!("outcome: {outcome:#?}");
         self.finished = Some(outcome);
+        if let Err(error) = completion {
+            panic!(
+                "{error}; captured stderr: {:?}",
+                self.finished.as_ref().unwrap().stderr
+            );
+        }
         self.finished.as_ref().unwrap()
     }
 
@@ -1963,4 +2043,155 @@ fn missing_storage_preserves_base_cli_error() {
         );
     }
     assert!(managed.stdout.is_empty());
+}
+
+// Ordinary-child fixtures exercise the actual finish path without a provider.
+fn reader_test_run() -> (Run, std::sync::mpsc::Sender<ReaderResult>) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_owned();
+    std::fs::write(dir.join("umbra.status"), "0").unwrap();
+    let launcher = Command::new("/usr/bin/true").spawn().unwrap();
+    let (sender, reader) = std::sync::mpsc::channel();
+    (
+        Run {
+            dir,
+            _temp: Some(temp),
+            launcher,
+            sampler: None,
+            g0: None,
+            lines: Arc::new(Mutex::new(Vec::new())),
+            reader,
+            reader_waiting: None,
+            recorded: vec![],
+            session: None,
+            finished: None,
+            since_us: now_us(),
+            supervisor: None,
+            debuggers: vec![],
+        },
+        sender,
+    )
+}
+
+#[test]
+fn isolation_reader_delayed_publication() {
+    let (mut run, sender) = reader_test_run();
+    let (waiting, entered) = std::sync::mpsc::channel();
+    run.reader_waiting = Some(waiting);
+    let sink = run.lines.clone();
+    let log = run.dir.join("stderr.log");
+    let reader = std::thread::spawn(move || {
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        sender
+            .send(capture_reader(
+                std::io::Cursor::new(b"terminal-marker"),
+                &sink,
+                &log,
+            ))
+            .unwrap();
+    });
+    let captured = run.finish(Duration::from_secs(10)).stderr.clone();
+    reader.join().unwrap();
+    assert_eq!(captured, "terminal-marker");
+}
+
+#[test]
+fn isolation_reader_eof_terminal_bytes() {
+    let (mut run, sender) = reader_test_run();
+    let (input, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    input
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    std::io::Write::write_all(&mut writer, b"line\nunterminated").unwrap();
+    drop(writer);
+    sender
+        .send(capture_reader(
+            BufReader::new(input),
+            &run.lines,
+            &run.dir.join("stderr.log"),
+        ))
+        .unwrap();
+    assert_eq!(
+        run.finish(Duration::from_secs(10)).stderr,
+        "line\nunterminated"
+    );
+}
+
+#[test]
+fn isolation_reader_error_is_loud() {
+    let (mut run, sender) = reader_test_run();
+    struct FailingRead(bool);
+    impl std::io::Read for FailingRead {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 {
+                return Err(std::io::Error::other("injected read error"));
+            }
+            self.0 = true;
+            let bytes = b"known-prefix";
+            out[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+    sender
+        .send(capture_reader(
+            BufReader::new(FailingRead(false)),
+            &run.lines,
+            &run.dir.join("stderr.log"),
+        ))
+        .unwrap();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run.finish(Duration::from_secs(10));
+    }))
+    .is_err());
+    assert_eq!(run.finished.as_ref().unwrap().stderr, "known-prefix");
+    assert!(std::fs::read_to_string(run.dir.join("outcome.txt"))
+        .unwrap()
+        .contains("known-prefix"));
+}
+
+#[test]
+fn isolation_reader_disconnect_is_loud() {
+    let (mut run, sender) = reader_test_run();
+    run.lines.lock().unwrap().push("known-prefix".into());
+    drop(sender);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run.finish(Duration::from_secs(10));
+    }))
+    .is_err());
+    assert_eq!(run.finished.as_ref().unwrap().stderr, "known-prefix");
+}
+
+#[test]
+fn isolation_reader_deadline_exhausted() {
+    let end = Instant::now();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    assert!(reader_completion(&receiver, end, || end)
+        .unwrap_err()
+        .contains("deadline exhausted"));
+    sender
+        .send(ReaderResult {
+            result: Ok(()),
+            bytes: b"on-time".to_vec(),
+            published: end,
+        })
+        .unwrap();
+    assert_eq!(
+        reader_completion(&receiver, end, || end + Duration::from_secs(1)).unwrap(),
+        b"on-time"
+    );
+    sender
+        .send(ReaderResult {
+            result: Ok(()),
+            bytes: b"late".to_vec(),
+            published: end + Duration::from_nanos(1),
+        })
+        .unwrap();
+    assert!(reader_completion(&receiver, end, || end)
+        .unwrap_err()
+        .contains("after deadline"));
+    let (mut run, _sender) = reader_test_run();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run.finish(Duration::ZERO);
+    }))
+    .is_err());
 }
