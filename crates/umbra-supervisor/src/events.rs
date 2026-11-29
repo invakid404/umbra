@@ -1245,9 +1245,9 @@ impl Supervisor {
                 return match e.errno {
                     Some(errno) => Ok(Some(errno)),
                     None => Err(e),
-                };
+                }
             }
-        }
+        };
         if block.length as usize != umbra_platform::dirents::ATTRLIST_BYTES {
             return Err(error(
                 ErrorKind::ProtocolMismatch,
