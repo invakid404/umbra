@@ -808,3 +808,100 @@ fn f311_mutation_fifo_records() {
     assert_ne!(records[3].operation_id, records[6].operation_id);
     assert_ne!(records[0].operation_id, records[6].operation_id);
 }
+
+#[test]
+fn f311_queue_crash_journal_prepared() {
+    queue_crash_journal(false);
+}
+
+#[test]
+fn f311_queue_crash_journal_observed() {
+    queue_crash_journal(true);
+}
+
+fn queue_crash_journal(observed: bool) {
+    use umbra_core::{JournalAccess, JournalIntent, JournalPayload, Sequence};
+    use umbra_journal::Journal;
+    let control = tempfile::tempdir().unwrap();
+    let (mut h, mut request) = Harness::with_durable_receipts(&[], control.path());
+    let owner = TaskId(h.thread().0);
+    let peer = h.child(2);
+    for (task, name) in [(owner, b"admitted".as_slice()), (peer, b"held".as_slice())] {
+        let mut operation = read_open();
+        if let FsOp::Open {
+            path, flags, mode, ..
+        } = &mut operation
+        {
+            *path = BytePath::new(name.to_vec()).unwrap();
+            flags.create = true;
+            flags.write = true;
+            *mode = 0o600;
+        }
+        h.entry_for(task, operation).unwrap();
+    }
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        1
+    );
+    let expected_outcome = OperationOutcome::Success { return_value: 7 };
+    if observed {
+        std::fs::write(h.rewritten_path(owner), b"durable-create").unwrap();
+        h.interrupt_after_observe();
+        let error = h.outcome_for(owner, expected_outcome.clone()).unwrap_err();
+        assert_eq!(error.operation, "scripted.after_observe");
+        assert!(h.supervisor.is_poisoned());
+        assert!(!h.receipts().iter().any(|s| s.starts_with("commit ok")));
+    }
+    let _storage = h.interrupt_preserving_storage();
+    if let JournalAccess::Writer(authority) = &mut request.access {
+        authority.lease_epoch.0 += 1;
+        authority.writer_instance_id = "recovery".into();
+    }
+    let mut journal = umbra_journal_file::FileJournal::new();
+    let inventory = journal.open(&request).unwrap();
+    assert_eq!(inventory.pending.len(), 1);
+    let pending = &inventory.pending[0];
+    assert_eq!(pending.writer_epoch.0, 1);
+    assert_eq!(
+        pending.observed_result,
+        observed.then_some(expected_outcome.clone())
+    );
+    assert!(matches!(&pending.intent, JournalIntent::Create { path, .. }
+        if path.as_bytes() == b"/admitted"));
+    let records = journal
+        .replay(Sequence(0))
+        .unwrap()
+        .collect::<umbra_core::Result<Vec<_>>>()
+        .unwrap();
+    let operations: Vec<_> = records
+        .iter()
+        .filter(|r| {
+            !matches!(
+                r.payload,
+                JournalPayload::Lifecycle(_) | JournalPayload::Custody(_)
+            )
+        })
+        .collect();
+    assert_eq!(
+        operations.len(),
+        if observed { 2 } else { 1 },
+        "{operations:?}"
+    );
+    assert_eq!(operations[0].operation_id, pending.operation_id);
+    assert!(matches!(
+        operations[0].payload,
+        JournalPayload::Prepare { .. }
+    ));
+    if observed {
+        assert_eq!(operations[1].operation_id, pending.operation_id);
+        assert_eq!(
+            operations[1].payload,
+            JournalPayload::ObservedResult {
+                outcome: expected_outcome
+            }
+        );
+    }
+}

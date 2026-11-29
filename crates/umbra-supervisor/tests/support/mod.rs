@@ -83,6 +83,7 @@ enum Recorded {
 
 #[derive(Default)]
 struct Recording {
+    interrupt_after_observe: bool,
     events: Vec<Recorded>,
     resolved_contexts: Vec<ProcessContext>,
     rewrites: Vec<(ThreadId, BytePath)>,
@@ -324,6 +325,13 @@ impl NamespaceSession for Receipts {
         self.record(format!("observe_result enter {operation:?} {outcome:?}"));
         let result = self.inner.observe_result(operation, outcome)?;
         self.record(format!("observe_result ok {operation:?} {outcome:?}"));
+        if self.log.lock().unwrap().interrupt_after_observe {
+            return Err(umbra_core::UmbraError::new(
+                umbra_core::ErrorKind::InvalidState,
+                "scripted.after_observe",
+                "interrupt after durable result",
+            ));
+        }
         Ok(result)
     }
     fn commit(&mut self, operation: OperationId) -> Result<CommitReceipt> {
@@ -413,6 +421,10 @@ pub struct Harness {
 
 impl Harness {
     #[allow(dead_code)]
+    pub fn interrupt_after_observe(&mut self) {
+        self.log.lock().unwrap().interrupt_after_observe = true;
+    }
+    #[allow(dead_code)]
     pub fn clear_receipts(&mut self) {
         self.log.lock().unwrap().events.clear();
     }
@@ -437,6 +449,34 @@ impl Harness {
     }
 
     fn build(files: &[(&[u8], &[u8])], skew: Option<Errno>, receipts: bool) -> Self {
+        Self::build_with_journal(files, skew, receipts, None)
+    }
+
+    #[allow(dead_code)]
+    pub fn with_durable_receipts(
+        files: &[(&[u8], &[u8])],
+        control: &std::path::Path,
+    ) -> (Self, umbra_core::JournalOpenRequest) {
+        let harness = Self::build_with_journal(files, None, true, Some(control));
+        let request = durable_journal_request(control, harness.supervisor.state().run_id, 1);
+        (harness, request)
+    }
+
+    #[allow(dead_code)]
+    pub fn interrupt_preserving_storage(self) -> [TempDir; 2] {
+        let Self {
+            supervisor, _dirs, ..
+        } = self;
+        drop(supervisor);
+        _dirs
+    }
+
+    fn build_with_journal(
+        files: &[(&[u8], &[u8])],
+        skew: Option<Errno>,
+        receipts: bool,
+        control: Option<&std::path::Path>,
+    ) -> Self {
         let base_dir = tempfile::tempdir().unwrap();
         let shadow_dir = tempfile::tempdir().unwrap();
 
@@ -469,13 +509,24 @@ impl Harness {
         let shadow_root = native(binding.root.physical_path.as_ref().unwrap());
         let journal = MemoryJournal::new(run_id, lease.epoch);
         let records = journal.records.clone();
+        let (journal, inventory): (Box<dyn umbra_journal::Journal + Send>, _) =
+            if let Some(control) = control {
+                use umbra_journal::Journal;
+                assert_eq!(lease.epoch.0, 1, "fresh fixture writer epoch");
+                let mut journal = umbra_journal_file::FileJournal::new();
+                let request = durable_journal_request(control, run_id, lease.epoch.0);
+                let inventory = journal.open(&request).unwrap();
+                (Box::new(journal), inventory)
+            } else {
+                (Box::new(journal), recovery(run_id))
+            };
         let config = SessionConfig {
             context: context(run_id, Some(lease.epoch)),
-            recovery: recovery(run_id),
+            recovery: inventory,
             binding,
             lease,
         };
-        let mut overlay = Overlay::new(Box::new(shadow), Box::new(journal));
+        let mut overlay = Overlay::new(Box::new(shadow), journal);
         overlay.bind(config, Box::new(base)).unwrap();
         let namespace: Box<dyn NamespaceSession + Send> = match skew {
             None => Box::new(overlay),
@@ -810,4 +861,41 @@ pub fn idle_namespace(
             panic!("raw fixture unexpectedly acquired managed custody")
         }
     }
+}
+
+fn durable_journal_request(
+    control: &std::path::Path,
+    run_id: RunId,
+    epoch: u64,
+) -> umbra_core::JournalOpenRequest {
+    use umbra_core::{
+        JournalAccess, JournalControlBinding, JournalFencingEvidence, JournalFormatPolicy,
+        JournalOpenRequest, JournalWriterAuthority,
+    };
+    let request = JournalOpenRequest {
+        control: JournalControlBinding {
+            run_id,
+            directory: PhysicalPath(
+                BytePath::new(control.as_os_str().as_bytes().to_vec()).unwrap(),
+            ),
+        },
+        access: JournalAccess::Writer(JournalWriterAuthority {
+            run_id,
+            writer_instance_id: "creator".into(),
+            host_fingerprint: "test".into(),
+            supervisor_version: "test".into(),
+            acquired_at: 0,
+            renewed_at: 0,
+            lease_epoch: umbra_core::LeaseEpoch(epoch),
+            fencing: JournalFencingEvidence::Fenced {
+                mechanism: "test".into(),
+                evidence: vec![],
+            },
+        }),
+        format: JournalFormatPolicy {
+            readable_versions: vec![1],
+            write_version: 1,
+        },
+    };
+    request
 }
