@@ -362,6 +362,181 @@ fn f311_owner_exec() {
 }
 
 #[test]
+fn f311_owner_program_killed_fail_closes() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let peer = h.child(2);
+    h.entry_for(root, read_open()).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    let mark = h.mark();
+    assert_eq!(
+        h.supervisor
+            .handle_event(umbra_core::TraceEvent::Exit {
+                task: root,
+                status: umbra_core::ExitStatus::Signal(9),
+            })
+            .unwrap_err()
+            .kind,
+        umbra_core::ErrorKind::InvalidState
+    );
+    assert!(h.supervisor.is_poisoned());
+    assert_eq!(
+        h.supervisor.state().lifecycle,
+        umbra_supervisor::RunLifecycle::RecoveryRequired
+    );
+    assert!(h.resumes_since(mark).is_empty());
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        1
+    );
+    assert!(
+        !h.receipts()
+            .iter()
+            .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok"))
+    );
+}
+
+#[test]
+fn f311_cancellation_fail_closes() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let peer = h.child(2);
+    h.entry_for(root, read_open()).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    h.supervisor
+        .terminate_tree(umbra_core::TerminationPolicy::Immediate)
+        .unwrap();
+    let mark = h.mark();
+    let error = h
+        .outcome_for(root, OperationOutcome::Success { return_value: 7 })
+        .unwrap_err();
+    assert_eq!(error.kind, umbra_core::ErrorKind::InvalidState);
+    assert!(h.resumes_since(mark).is_empty());
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        1
+    );
+    assert!(!h.receipts().iter().any(|s| s.starts_with("commit ok")));
+}
+
+#[test]
+fn f311_provider_loss_fail_closes() {
+    failed_poll_with_held_peer(false);
+}
+
+#[test]
+fn f311_cutoff_fail_closes() {
+    failed_poll_with_held_peer(true);
+}
+
+fn failed_poll_with_held_peer(cutoff: bool) {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let peer = h.child(2);
+    h.entry_for(root, read_open()).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    let mark = h.mark();
+    if cutoff {
+        h.expire_poll();
+    } else {
+        h.fail_poll();
+    }
+    assert_eq!(
+        h.supervisor.step().unwrap_err().operation,
+        if cutoff {
+            "provider.transport"
+        } else {
+            "scripted.poll"
+        }
+    );
+    assert!(h.supervisor.is_poisoned());
+    assert_eq!(
+        h.supervisor.step().unwrap_err().operation,
+        "supervisor.step"
+    );
+    assert!(h.resumes_since(mark).is_empty());
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        1
+    );
+    assert!(
+        !h.receipts()
+            .iter()
+            .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok"))
+    );
+}
+
+#[test]
+fn f311_commit_failure_fail_closes() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let peer = h.child(2);
+    h.entry_for(root, read_open()).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    h.fail_commit();
+    let mark = h.mark();
+    assert_eq!(
+        h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
+            .unwrap_err()
+            .operation,
+        "scripted.commit"
+    );
+    assert!(h.supervisor.is_poisoned());
+    assert_eq!(
+        h.supervisor.state().lifecycle,
+        umbra_supervisor::RunLifecycle::RecoveryRequired
+    );
+    assert!(h.resumes_since(mark).is_empty());
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        1
+    );
+    assert!(
+        !h.receipts()
+            .iter()
+            .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok"))
+    );
+}
+
+#[test]
+fn f311_storage_failure_fail_closes() {
+    let mut h = Harness::with_receipts(&[]);
+    let root = TaskId(h.thread().0);
+    let peer = h.child(2);
+    let mut create = read_open();
+    if let FsOp::Open { flags, mode, .. } = &mut create {
+        flags.create = true;
+        flags.write = true;
+        *mode = 0o600;
+    }
+    h.entry_for(root, create).unwrap();
+    std::fs::write(h.rewritten_path(root), b"created").unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    let retained = h.shadow_root.with_file_name("retained-root");
+    std::fs::rename(&h.shadow_root, &retained).unwrap();
+    let mark = h.mark();
+    assert!(h.outcome_for(root, OperationOutcome::Success { return_value: 7 }).is_err());
+    assert!(h.supervisor.is_poisoned());
+    assert_eq!(h.supervisor.state().lifecycle, umbra_supervisor::RunLifecycle::RecoveryRequired);
+    assert!(h.resumes_since(mark).is_empty());
+    assert_eq!(h.receipts().iter().filter(|s| s.starts_with("prepare ok")).count(), 1);
+    assert!(!h.journal_records().iter().any(|r| matches!(r.payload, umbra_core::JournalPayload::Commit)));
+    std::fs::rename(retained, &h.shadow_root).unwrap();
+}
+
+#[test]
 fn f311_held_exec_discards_old_entry() {
     let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
     let root = TaskId(h.thread().0);
@@ -434,6 +609,15 @@ fn f311_held_exec_discards_old_entry() {
 
 #[test]
 fn f311_held_thread_end() {
+    held_entry_end(false);
+}
+
+#[test]
+fn f311_held_task_termination() {
+    held_entry_end(true);
+}
+
+fn held_entry_end(task_exit: bool) {
     let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
     let root = TaskId(h.thread().0);
     let ended = h.child(2);
@@ -442,9 +626,16 @@ fn f311_held_thread_end() {
     h.entry_for(ended, read_open()).unwrap();
     h.entry_for(peer, read_open()).unwrap();
     h.supervisor
-        .handle_event(umbra_core::TraceEvent::ThreadExited {
-            task: ended,
-            thread: ThreadId(ended.0),
+        .handle_event(if task_exit {
+            umbra_core::TraceEvent::Exit {
+                task: ended,
+                status: umbra_core::ExitStatus::Signal(9),
+            }
+        } else {
+            umbra_core::TraceEvent::ThreadExited {
+                task: ended,
+                thread: ThreadId(ended.0),
+            }
         })
         .unwrap();
     let mark = h.mark();
@@ -811,15 +1002,25 @@ fn f311_mutation_fifo_records() {
 
 #[test]
 fn f311_queue_crash_journal_prepared() {
-    queue_crash_journal(false);
+    queue_crash_journal(false, false);
 }
 
 #[test]
 fn f311_queue_crash_journal_observed() {
-    queue_crash_journal(true);
+    queue_crash_journal(true, false);
 }
 
-fn queue_crash_journal(observed: bool) {
+#[test]
+fn f311_queue_crash_reopen_prepared() {
+    queue_crash_journal(false, true);
+}
+
+#[test]
+fn f311_queue_crash_reopen_observed() {
+    queue_crash_journal(true, true);
+}
+
+fn queue_crash_journal(observed: bool, reopen_storage: bool) {
     use umbra_core::{JournalAccess, JournalIntent, JournalPayload, Sequence};
     use umbra_journal::Journal;
     let control = tempfile::tempdir().unwrap();
@@ -854,6 +1055,20 @@ fn queue_crash_journal(observed: bool) {
         assert_eq!(error.operation, "scripted.after_observe");
         assert!(h.supervisor.is_poisoned());
         assert!(!h.receipts().iter().any(|s| s.starts_with("commit ok")));
+    }
+    if reopen_storage {
+        use umbra_overlay::NamespaceResolver;
+        let process = h.resolved_contexts()[0].clone();
+        let physical = h.rewritten_path(owner);
+        let before = std::fs::read(&physical).unwrap();
+        let held_path = h.shadow_root.join("held");
+        let (mut overlay, _storage) = h.interrupt_with_backends().reopen(control.path());
+        let error = overlay.resolve(&process, &read_open()).unwrap_err();
+        assert_eq!(error.kind, umbra_core::ErrorKind::InvalidState);
+        assert_eq!(error.context, "transaction pending or recovery required");
+        assert_eq!(std::fs::read(physical).unwrap(), before);
+        assert!(!held_path.exists());
+        return;
     }
     let _storage = h.interrupt_preserving_storage();
     if let JournalAccess::Writer(authority) = &mut request.access {

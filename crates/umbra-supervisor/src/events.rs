@@ -3573,6 +3573,113 @@ mod tests {
         }
     }
 
+    fn inherited_native_entry(kind: ChildKind) {
+        let mut h =
+            crate::native_test_support::Harness::with_receipts(&[(b"inherited/file", b"contents")]);
+        let root = TaskId(h.thread().0);
+        open_routed(&mut h.supervisor, root, TracedFd(8), routed_file(true));
+        open_routed(&mut h.supervisor, root, TracedFd(9), routed_file(false));
+        transferred(&mut h.supervisor, root, 9, 2);
+        h.supervisor.process_mut(root).unwrap().context.cwd =
+            BytePath::new(b"/inherited".to_vec()).unwrap();
+        let owner = h.child(3);
+        let operation = || FsOp::Open {
+            dir: DirRef::Cwd,
+            path: BytePath::new(b"file".to_vec()).unwrap(),
+            flags: OpenFlags {
+                read: true,
+                ..OpenFlags::default()
+            },
+            mode: 0,
+        };
+        h.entry_for(owner, operation()).unwrap();
+        let child = h.child_kind(2, kind);
+        h.entry_for(child, operation()).unwrap();
+        h.supervisor.process_mut(root).unwrap().context.cwd =
+            BytePath::new(b"/later".to_vec()).unwrap();
+        transferred(&mut h.supervisor, root, 9, 3);
+        assert_eq!(
+            h.supervisor
+                .process(child)
+                .unwrap()
+                .context
+                .fds
+                .contains_key(&TracedFd(8)),
+            kind == ChildKind::Fork
+        );
+        if kind == ChildKind::Fork {
+            h.supervisor
+                .handle_event(TraceEvent::Exec {
+                    task: child,
+                    thread: ThreadId(child.0),
+                    exec_generation: 1,
+                })
+                .unwrap();
+            h.entry_for(child, operation()).unwrap();
+        }
+        h.outcome_for(owner, OperationOutcome::Success { return_value: 7 })
+            .unwrap();
+        h.outcome_for(child, OperationOutcome::Success { return_value: 8 })
+            .unwrap();
+        let contexts = h.resolved_contexts();
+        assert_eq!(contexts.len(), 2);
+        let observed = &contexts[1];
+        assert_eq!(observed.task, child);
+        assert_eq!(observed.cwd.as_bytes(), b"/inherited");
+        assert!(!observed.fds.contains_key(&TracedFd(8)));
+        assert_eq!(observed.fds[&TracedFd(9)].offset, 5);
+        assert_eq!(observed.exec_generation, u64::from(kind == ChildKind::Fork));
+        assert_eq!(
+            h.receipts()
+                .iter()
+                .filter(|s| s.starts_with("commit ok"))
+                .count(),
+            2
+        );
+        assert!(!h.supervisor.is_poisoned());
+    }
+
+    #[test]
+    fn f311_spawn_context_while_held() {
+        inherited_native_entry(ChildKind::Spawn);
+    }
+
+    #[test]
+    fn f311_fork_exec_context_while_held() {
+        inherited_native_entry(ChildKind::Fork);
+    }
+
+    #[test]
+    fn f311_routed_admission_unchanged() {
+        let mut h = crate::native_test_support::Harness::with_receipts(&[(b"file", b"contents")]);
+        let root = TaskId(h.thread().0);
+        let peer = h.child(2);
+        h.supervisor.budget.as_mut().unwrap().descriptor_floor = Some(64);
+        let operation = || FsOp::Open {
+            dir: DirRef::Cwd,
+            path: BytePath::new(b"file".to_vec()).unwrap(),
+            flags: OpenFlags {
+                read: true,
+                ..OpenFlags::default()
+            },
+            mode: 0,
+        };
+        h.entry_for(root, operation()).unwrap();
+        let mark = h.mark();
+        let error = h.entry_for(peer, operation()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidState);
+        assert_eq!(error.operation, "supervisor.routing");
+        assert_eq!(error.context, "an event arrived between a routed operation's entry and its exit");
+        assert!(h.resumes_since(mark).is_empty());
+        assert_eq!(
+            h.receipts()
+                .iter()
+                .filter(|s| s.starts_with("prepare ok"))
+                .count(),
+            1
+        );
+    }
+
     /// The exec sweep releases the swept descriptor's reference and leaves the
     /// parent's view where it was.
     #[test]

@@ -703,3 +703,30 @@ fn f311_prepared_custody_still_refuses() {
     f.overlay.commit_custody(&proof).unwrap();
     assert!(reopen(&request).clean);
 }
+
+#[test]
+fn f311_prepared_custody_replay_still_refuses() {
+    let (mut f, request, proof) = setup();
+    f.overlay.prepare_finish(proof.clone()).unwrap();
+    let recovered = reopen(&request);
+    assert!(matches!(
+        recovered.custody.as_ref().unwrap().record.state,
+        CustodyPhase::FinishPrepared { .. }
+    ));
+    let mut config = f.overlay.config.take().unwrap();
+    config.recovery = recovered.clone();
+    let base = f.overlay.base.take().unwrap();
+    let (storage, journal) = f.overlay.into_backends();
+    let mut overlay = Overlay::new(storage, journal);
+    overlay.bind(config, base).unwrap();
+    assert!(overlay.requires_recovery().unwrap());
+    let operation = super::chown(b"file", Some(0), Some(0), true);
+    assert_eq!(overlay.resolve(&f.process, &operation).unwrap_err().kind, ErrorKind::InvalidState);
+    assert_eq!(overlay.prepare(OperationId(Uuid::new_v4()), &ResolvedAction::Deny(Errno(1)))
+        .unwrap_err().kind, ErrorKind::InvalidState);
+    let mut wrong = proof.clone();
+    wrong.generation = Uuid::new_v4();
+    assert_eq!(overlay.commit_custody(&wrong).unwrap_err().kind, ErrorKind::InvalidState);
+    assert_eq!(overlay.commit_custody(&proof).unwrap_err().kind, ErrorKind::InvalidState);
+    assert_eq!(reopen(&request), recovered);
+}

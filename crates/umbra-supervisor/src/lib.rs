@@ -44,6 +44,13 @@ pub mod managed_input;
 pub mod managed_observer;
 pub mod namespace_owner;
 mod native_admission;
+
+#[cfg(test)]
+extern crate self as umbra_supervisor;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/mod.rs"]
+mod native_test_support;
 /// Open file descriptions routed descriptors share across fork and spawn.
 mod ofd;
 /// Staged composition of one command run.
