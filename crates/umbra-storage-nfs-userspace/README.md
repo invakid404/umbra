@@ -1262,6 +1262,12 @@ review the diff.
 
 ## Tests
 
+`tests/workflow_evidence.rs` checks the slate CI evidence roots, consumers and
+artifact names against an explicit reference inventory. It evaluates two attempts
+of one run and rejects stale, missing, duplicate or unexpected references. This
+ordinary test needs no live server; it checks workflow isolation, not the routed
+cases themselves.
+
 `cargo test -p umbra-storage-nfs-userspace` runs the unit tests, the golden and
 provider-template suites, `tests/fake_fault_matrix.rs`,
 `tests/operations_surface.rs`, `tests/authority_recovery.rs`,
