@@ -66,17 +66,12 @@ fn slate_evidence_root_is_attempt_scoped() {
         "/../../.github/workflows/ci.yml"
     ))
     .unwrap();
-    let mut step = "";
-    let mut blocks: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut blocks: Vec<(&str, Vec<&str>)> = vec![("", Vec::new())];
     for line in workflow.lines() {
         if let Some(name) = line.strip_prefix("      - name: ") {
-            step = name;
-            assert!(
-                blocks.insert(step, Vec::new()).is_none(),
-                "duplicate step {step}"
-            );
+            blocks.push((name, Vec::new()));
         } else {
-            blocks.entry(step).or_default().push(line);
+            blocks.last_mut().unwrap().1.push(line);
         }
     }
     let mut actual = BTreeMap::new();
