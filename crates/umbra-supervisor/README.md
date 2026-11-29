@@ -250,7 +250,8 @@ for that operation's existing lifecycle. No additional timeout is introduced.
 Saved entries carry task, thread and image identity; Exec and thread/task exit
 discard affected held entries, while loss of an owner without its outcome
 requires recovery. The queue is volatile and creates no journal record for held
-work.
+work. Cancellation closes native admission before tree termination, retaining
+prepared operations for the existing reconciliation path.
 
 Lock-at-open entries preserve uncontended behavior. A lock owner with a
 competitor, or a queued lock entry reaching the front with peers behind it,
@@ -399,7 +400,8 @@ Three things change for a routed run and nothing else does:
    kernel's own descriptor range below umbra's. `RunBudget::descriptor_floor`
    carries the same value to the event loop, which binds `RoutedRequest` per
    operation and maintains `ProcessContext::fds` on observed success. With
-   `None`, none of that executes and the loop is what it was.
+   `None`, descriptor routing stays disabled and native file-entry admission
+   applies.
 2. **The journal** lives at `<state_root>/<run-id>/journal`, not in the store.
 3. **The enforcement profile's one write allowance** names
    `<state_root>/<run-id>/host`, an empty per-run quarantine directory rather
