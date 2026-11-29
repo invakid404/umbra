@@ -5,9 +5,12 @@ dependencies include `umbra-core`, the five contracts, and, on macOS,
 `umbra-isolation` for managed process ownership.
 `umbra-storage-local` and `umbra-journal-file` are dev-dependencies: the
 integration tests bind a real overlay over real storage on tempdirs, and build a
-run's durable journal state directly before reopening it. The suites that spawn
-the real provider executables skip when those are absent, and fail instead under
-`UMBRA_INTEGRATION_REQUIRED` (`tests/reopen.rs:38-67`).
+run's durable journal state directly before reopening it. The reopen suite skips
+when provider executables are absent, and fails instead under
+`UMBRA_INTEGRATION_REQUIRED` (`tests/reopen.rs::provider_bin`). Observer-failure
+scenarios require `UMBRA_TEST_OBSERVER` or `UMBRA_INTEGRATION_REQUIRED`; enabled
+cases require their provider binaries. The same-process native overlap and
+managed-library cases require `UMBRA_INTEGRATION_REQUIRED`.
 This document covers the crate's manifest, `src/` and tests, including managed
 dispatch, observer forwarding, namespace custody and finish arbitration.
 `directory.rs` holds the

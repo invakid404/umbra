@@ -43,7 +43,8 @@ Missing configuration, capabilities, permissions, tools or mount prerequisites
 produce an actionable error and a nonzero exit. The CLI never asks for
 confirmation, reads stdin for setup, invokes `sudo`, runs an installer, mounts
 anything, or falls back from the requested storage to something weaker. stdin
-belongs to the supervised program; the CLI's own tests run with it closed.
+belongs to the supervised program. Noninteractive CLI error tests redirect stdin
+to `/dev/null`; stream and terminal tests supply their own input.
 
 <!-- memoria:section id="selecting-a-run" files="src/commands/**" -->
 ## Selecting a run
@@ -289,8 +290,8 @@ platform with `--features retirement-witness` and set
 `UMBRA_RETIREMENT_WITNESS=1` to also require all 200 child ownership witnesses to
 be released before the root is released for final shutdown. This test runs in self-hosted `native-qualification`, with
 `UMBRA_INTEGRATION_REQUIRED=1`; it does not require mounted storage.
-It records the executed provider path and SHA-256 and checks the
-`retirement-ownership` build marker immediately before launch.
+With `UMBRA_RETIREMENT_WITNESS` set, it records the executed provider path and
+SHA-256 and checks the `retirement-ownership` build marker immediately before launch.
 
 The `shutdown-witness` feature forwards test-only closure instrumentation to
 `umbra-platform`. With `UMBRA_FIX_271_EVIDENCE_FILE` set, it records validated
@@ -307,9 +308,9 @@ match observed process birth identities and actual parent waits. Enable
 It compiles
 `experiments/fixtures/umbra-isolation-fixture.c` and the signal observer at test
 time, and runs when `UMBRA_TEST_ISOLATION` or `UMBRA_INTEGRATION_REQUIRED` is set.
-Two `jobc_` cases run anywhere: they check, without a run, how the sampler below
-selects its readings and how the harness judges its log. The other cases fall
-into two groups:
+On macOS arm64, the two `jobc_` cases need no debugger permission or SID-1 session:
+they check how the sampler selects readings and how the harness judges its log.
+The selection case requires a C compiler. The other cases fall into two groups:
 
 - **`sid1_` cases.** They need launchd's session and are qualified by name on
   CI's self-hosted runner. Worker terminal sessions cannot qualify them and
@@ -400,8 +401,9 @@ not permitted` on the `/bin/rm` row. The times actually moving is served on the
 `nfs-userspace` registry only and is asserted there. See `umbra_interpose.c`'s
 LIMITS item 8.
 
-The two read utilities each run twice, on an operand that exists and on one that
-does not. The failure leg pins that the program ran at all, by requiring its own
+Both `/bin/cat` and plain `/bin/ls` run on present and absent operands;
+`/bin/ls -l` and `/bin/ls -t` also run on the workspace to exercise metadata
+requests. The failure leg pins that the program ran at all, by requiring its own
 `No such file or directory` line on stderr: a tracee's stderr reaches the caller
 alongside inherited stdout, so that line is evidence nothing a no-op could
 produce. Neither leg pins *which* resolver answered — each operand is present or
