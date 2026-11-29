@@ -515,7 +515,7 @@ impl Supervisor {
         thread: ThreadId,
         registers: umbra_core::RegisterSet,
     ) -> Result<()> {
-        use crate::native_admission::{Entry, Slot, lock_at_open};
+        use crate::native_admission::{lock_at_open, Entry, Slot};
         if self
             .budget
             .as_ref()
@@ -2258,8 +2258,8 @@ mod tests {
     fn shutdown_failed_journal_finish_does_not_notify_observer_success() {
         use crate::run::{RunObserver, RunOutcome};
         use std::sync::{
-            Arc,
             atomic::{AtomicUsize, Ordering},
+            Arc,
         };
         struct Observer(Arc<AtomicUsize>);
         impl RunObserver for Observer {
@@ -2573,11 +2573,9 @@ mod tests {
                 table_generation: 1,
             };
             assert_eq!(s.spawns.plan(authorization).unwrap(), &plan);
-            assert!(
-                s.state.processes.processes[&task(1)]
-                    .threads
-                    .contains_key(&thread)
-            );
+            assert!(s.state.processes.processes[&task(1)]
+                .threads
+                .contains_key(&thread));
         }
     }
     /// A platform double whose `directory_request` and tracee memory are the
@@ -3004,17 +3002,16 @@ mod tests {
                 token: token.clone(),
                 metadata: binding.metadata().unwrap(),
             };
-            assert!(
-                s.filesystem_queries
-                    .begin(crate::filesystem::PendingFilesystem {
-                        token,
-                        binding,
-                        output: IoBuffer {
-                            address: 0x1000,
-                            length: 2168
-                        },
-                    })
-            );
+            assert!(s
+                .filesystem_queries
+                .begin(crate::filesystem::PendingFilesystem {
+                    token,
+                    binding,
+                    output: IoBuffer {
+                        address: 0x1000,
+                        length: 2168
+                    },
+                }));
             s.handle_event(event).unwrap();
             // Use the old generation deliberately: cancellation itself must
             // remove the output, independently of generation validation.
@@ -3046,17 +3043,16 @@ mod tests {
             .filesystem
             .clone()
             .unwrap();
-        assert!(
-            s.filesystem_queries
-                .begin(crate::filesystem::PendingFilesystem {
-                    token: token.clone(),
-                    binding: captured.clone(),
-                    output: IoBuffer {
-                        address: 0x1000,
-                        length: 2168
-                    },
-                })
-        );
+        assert!(s
+            .filesystem_queries
+            .begin(crate::filesystem::PendingFilesystem {
+                token: token.clone(),
+                binding: captured.clone(),
+                output: IoBuffer {
+                    address: 0x1000,
+                    length: 2168
+                },
+            }));
         let (release, paused) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
             paused.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -3091,17 +3087,16 @@ mod tests {
             request: 2,
             ..reply.token
         };
-        assert!(
-            s.filesystem_queries
-                .begin(crate::filesystem::PendingFilesystem {
-                    token: token.clone(),
-                    binding: current.clone(),
-                    output: IoBuffer {
-                        address: 0x2000,
-                        length: 2168
-                    },
-                })
-        );
+        assert!(s
+            .filesystem_queries
+            .begin(crate::filesystem::PendingFilesystem {
+                token: token.clone(),
+                binding: current.clone(),
+                output: IoBuffer {
+                    address: 0x2000,
+                    length: 2168
+                },
+            }));
         let next = FilesystemReply {
             token,
             metadata: current.metadata().unwrap(),
@@ -3193,17 +3188,16 @@ mod tests {
             thread: ThreadId(task(1).0),
             image_generation: 0,
         };
-        assert!(
-            s.filesystem_queries
-                .begin(crate::filesystem::PendingFilesystem {
-                    token: token.clone(),
-                    binding: binding.clone(),
-                    output: IoBuffer {
-                        address: 0x1000,
-                        length: 2168
-                    },
-                })
-        );
+        assert!(s
+            .filesystem_queries
+            .begin(crate::filesystem::PendingFilesystem {
+                token: token.clone(),
+                binding: binding.clone(),
+                output: IoBuffer {
+                    address: 0x1000,
+                    length: 2168
+                },
+            }));
         let (release, paused) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
             paused.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -3244,17 +3238,16 @@ mod tests {
                 token: token.clone(),
                 metadata: binding.metadata().unwrap(),
             };
-            assert!(
-                s.filesystem_queries
-                    .begin(crate::filesystem::PendingFilesystem {
-                        token,
-                        binding,
-                        output: IoBuffer {
-                            address: 0x1000,
-                            length: 2168
-                        },
-                    })
-            );
+            assert!(s
+                .filesystem_queries
+                .begin(crate::filesystem::PendingFilesystem {
+                    token,
+                    binding,
+                    output: IoBuffer {
+                        address: 0x1000,
+                        length: 2168
+                    },
+                }));
             let result =
                 s.complete_filesystem_query(task(1), ThreadId(task(1).0), &mut registers, reply);
             if generation == 0 {
@@ -3580,13 +3573,12 @@ mod tests {
                 })
                 .unwrap();
                 assert!(s.native_admission.held.is_empty());
-                assert!(
-                    !s.process(task(2))
-                        .unwrap()
-                        .context
-                        .fds
-                        .contains_key(&TracedFd(8))
-                );
+                assert!(!s
+                    .process(task(2))
+                    .unwrap()
+                    .context
+                    .fds
+                    .contains_key(&TracedFd(8)));
                 assert_eq!(s.ofds.references((task(1), TracedFd(8))), Some(1));
                 assert_eq!(view(&s, task(2), 9), 5);
             }
@@ -3770,13 +3762,12 @@ mod tests {
             OperationOutcome::Failure(Errno(9)),
         );
         assert_eq!(s.ofds.references((task(1), TracedFd(8))), Some(2));
-        assert!(
-            s.process(task(1))
-                .unwrap()
-                .context
-                .fds
-                .contains_key(&TracedFd(8))
-        );
+        assert!(s
+            .process(task(1))
+            .unwrap()
+            .context
+            .fds
+            .contains_key(&TracedFd(8)));
     }
 
     /// Two opens of one object are two descriptions with two positions.
@@ -3882,13 +3873,12 @@ mod tests {
             status: ExitStatus::Code(0),
         });
         assert_eq!(refused.unwrap_err().kind, ErrorKind::InvalidState);
-        assert!(
-            s.process(task(1))
-                .unwrap()
-                .context
-                .fds
-                .contains_key(&TracedFd(8))
-        );
+        assert!(s
+            .process(task(1))
+            .unwrap()
+            .context
+            .fds
+            .contains_key(&TracedFd(8)));
         assert_eq!(s.ofds.references((task(1), TracedFd(8))), Some(1));
     }
 
@@ -3928,13 +3918,12 @@ mod tests {
         })
         .unwrap();
         assert!(s.process(task(2)).unwrap().context.fds.is_empty());
-        assert!(
-            s.process(task(1))
-                .unwrap()
-                .context
-                .fds
-                .contains_key(&TracedFd(3))
-        );
+        assert!(s
+            .process(task(1))
+            .unwrap()
+            .context
+            .fds
+            .contains_key(&TracedFd(3)));
     }
     #[test]
     fn unknown_exit_cannot_complete_a_live_tree_and_duplicates_do_not_count() {

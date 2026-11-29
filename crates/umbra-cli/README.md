@@ -229,6 +229,16 @@ cargo check -p umbra-cli
 cargo test -p umbra-cli
 ```
 
+`tests/native_transaction_order.rs` runs the native `f311_native_tree5` and
+`f311_native_parent_child` regressions on macOS with
+`UMBRA_INTEGRATION_REQUIRED=1`; otherwise they skip tracing. Build providers with
+`cargo build --workspace --bins` first, then run
+`UMBRA_INTEGRATION_REQUIRED=1 cargo test -p umbra-cli --test native_transaction_order -- --nocapture --test-threads=1`.
+The host needs debugger permission and a C compiler. Both cases require CLI exit
+0 and exact successful child waits: five program records and four waits for
+tree5, two records and one wait for parent-child. The self-hosted
+`native-qualification` job runs both cases explicitly.
+
 Managed resource readings separate readiness from startup. Readiness inventories
 measured 21 CLI / 32 library managed descriptors within the 22/33 ceilings,
 with no retained caller descriptors or observed owned survivors. A separate

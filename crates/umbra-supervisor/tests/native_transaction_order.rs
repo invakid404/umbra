@@ -334,11 +334,10 @@ fn owner_loss(last_task: bool, thread_only: bool, exec: bool) {
             .count(),
         1
     );
-    assert!(
-        !h.receipts()
-            .iter()
-            .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok"))
-    );
+    assert!(!h
+        .receipts()
+        .iter()
+        .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok")));
 }
 
 #[test]
@@ -392,11 +391,10 @@ fn f311_owner_program_killed_fail_closes() {
             .count(),
         1
     );
-    assert!(
-        !h.receipts()
-            .iter()
-            .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok"))
-    );
+    assert!(!h
+        .receipts()
+        .iter()
+        .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok")));
 }
 
 #[test]
@@ -468,11 +466,10 @@ fn failed_poll_with_held_peer(cutoff: bool) {
             .count(),
         1
     );
-    assert!(
-        !h.receipts()
-            .iter()
-            .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok"))
-    );
+    assert!(!h
+        .receipts()
+        .iter()
+        .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok")));
 }
 
 #[test]
@@ -503,11 +500,10 @@ fn f311_commit_failure_fail_closes() {
             .count(),
         1
     );
-    assert!(
-        !h.receipts()
-            .iter()
-            .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok"))
-    );
+    assert!(!h
+        .receipts()
+        .iter()
+        .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok")));
 }
 
 #[test]
@@ -529,10 +525,9 @@ fn f311_storage_failure_fail_closes() {
     let obstacle = h.shadow_root.join("flush-obstacle");
     std::os::unix::fs::symlink("missing", &obstacle).unwrap();
     let mark = h.mark();
-    assert!(
-        h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
-            .is_err()
-    );
+    assert!(h
+        .outcome_for(root, OperationOutcome::Success { return_value: 7 })
+        .is_err());
     assert!(h.supervisor.is_poisoned());
     assert_eq!(
         h.supervisor.state().lifecycle,
@@ -546,11 +541,10 @@ fn f311_storage_failure_fail_closes() {
             .count(),
         1
     );
-    assert!(
-        !h.journal_records()
-            .iter()
-            .any(|r| matches!(r.payload, umbra_core::JournalPayload::Commit))
-    );
+    assert!(!h
+        .journal_records()
+        .iter()
+        .any(|r| matches!(r.payload, umbra_core::JournalPayload::Commit)));
     std::fs::remove_file(obstacle).unwrap();
 }
 
@@ -811,11 +805,10 @@ fn f311_wrong_generation_return_does_not_release() {
             .count(),
         1
     );
-    assert!(
-        !h.receipts()
-            .iter()
-            .any(|s| s.starts_with("observe_result enter"))
-    );
+    assert!(!h
+        .receipts()
+        .iter()
+        .any(|s| s.starts_with("observe_result enter")));
 }
 
 #[test]

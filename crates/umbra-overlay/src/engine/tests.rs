@@ -9057,16 +9057,32 @@ fn f311_real_pending_still_refuses() {
     let mut f = Fixture::new(&[(b"file", b"base bytes")]);
     let operation = chown(b"file", Some(0), Some(0), true);
     let action = f.overlay.resolve(&f.process, &operation).unwrap();
-    let prepared = f.overlay.prepare(OperationId(Uuid::new_v4()), &action).unwrap();
+    let prepared = f
+        .overlay
+        .prepare(OperationId(Uuid::new_v4()), &action)
+        .unwrap();
     let records = f.log.lock().unwrap().records.clone();
     let pending = f.overlay.pending.as_ref().unwrap().id;
     assert_eq!(pending, prepared.operation_id);
-    assert_eq!(f.overlay.resolve(&f.process, &operation).unwrap_err().kind, ErrorKind::InvalidState);
-    assert_eq!(f.overlay.prepare(OperationId(Uuid::new_v4()), &action).unwrap_err().kind, ErrorKind::InvalidState);
+    assert_eq!(
+        f.overlay.resolve(&f.process, &operation).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    assert_eq!(
+        f.overlay
+            .prepare(OperationId(Uuid::new_v4()), &action)
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidState
+    );
     assert_eq!(f.overlay.pending.as_ref().unwrap().id, pending);
     assert_eq!(f.log.lock().unwrap().records, records);
-    f.overlay.observe_result(prepared.operation_id, &OperationOutcome::Failure(EPERM)).unwrap();
-    f.overlay.abort(prepared.operation_id, &AbortReason::KernelRefused(EPERM)).unwrap();
+    f.overlay
+        .observe_result(prepared.operation_id, &OperationOutcome::Failure(EPERM))
+        .unwrap();
+    f.overlay
+        .abort(prepared.operation_id, &AbortReason::KernelRefused(EPERM))
+        .unwrap();
 }
 
 #[test]
@@ -9074,12 +9090,27 @@ fn f311_recovery_required_still_refuses() {
     let mut f = Fixture::new(&[(b"file", b"base bytes")]);
     let operation = chown(b"file", Some(0), Some(0), true);
     let action = f.overlay.resolve(&f.process, &operation).unwrap();
-    let prepared = f.overlay.prepare(OperationId(Uuid::new_v4()), &action).unwrap();
-    assert!(f.overlay.abort(prepared.operation_id, &AbortReason::Cancelled).is_err());
+    let prepared = f
+        .overlay
+        .prepare(OperationId(Uuid::new_v4()), &action)
+        .unwrap();
+    assert!(f
+        .overlay
+        .abort(prepared.operation_id, &AbortReason::Cancelled)
+        .is_err());
     let records = f.log.lock().unwrap().records.clone();
     assert!(f.overlay.poisoned);
-    assert_eq!(f.overlay.prepare(OperationId(Uuid::new_v4()), &action).unwrap_err().kind, ErrorKind::InvalidState);
-    assert_eq!(f.overlay.resolve(&f.process, &operation).unwrap_err().kind, ErrorKind::InvalidState);
+    assert_eq!(
+        f.overlay
+            .prepare(OperationId(Uuid::new_v4()), &action)
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidState
+    );
+    assert_eq!(
+        f.overlay.resolve(&f.process, &operation).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
     assert!(f.overlay.poisoned);
     assert_eq!(f.log.lock().unwrap().records, records);
 }

@@ -26,7 +26,7 @@ use umbra_core::{
     UmbraError,
 };
 use umbra_journal::Journal;
-use umbra_overlay::{NamespaceSession, standard_namespace};
+use umbra_overlay::{standard_namespace, NamespaceSession};
 use umbra_platform::PlatformSession;
 use umbra_storage::Storage;
 
@@ -62,8 +62,8 @@ pub mod sandbox;
 mod spawn;
 
 pub use run::{
-    CommandLaunch, ResumeOutcome, ResumeSpec, RunLaunch, RunObserver, RunOutcome, RunPersistence,
-    RunSpec, resume, run,
+    resume, run, CommandLaunch, ResumeOutcome, ResumeSpec, RunLaunch, RunObserver, RunOutcome,
+    RunPersistence, RunSpec,
 };
 
 /// Runtime inventory, never persisted or restored across hosts.

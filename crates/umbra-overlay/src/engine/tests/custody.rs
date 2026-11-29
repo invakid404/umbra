@@ -694,11 +694,23 @@ fn f311_prepared_custody_still_refuses() {
     let (mut f, request, proof) = setup();
     f.overlay.prepare_finish(proof.clone()).unwrap();
     let before = reopen(&request);
-    assert_eq!(f.overlay.prepare(OperationId(Uuid::new_v4()), &ResolvedAction::Deny(Errno(1))).unwrap_err().kind, ErrorKind::InvalidState);
+    assert_eq!(
+        f.overlay
+            .prepare(OperationId(Uuid::new_v4()), &ResolvedAction::Deny(Errno(1)))
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidState
+    );
     assert_eq!(f.overlay.idle().unwrap_err().kind, ErrorKind::InvalidState);
     let operation = super::chown(b"file", Some(0), Some(0), true);
-    assert_eq!(f.overlay.resolve(&f.process, &operation).unwrap_err().kind, ErrorKind::InvalidState);
-    assert!(matches!(reopen(&request).custody.unwrap().record.state, CustodyPhase::FinishPrepared { .. }));
+    assert_eq!(
+        f.overlay.resolve(&f.process, &operation).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    assert!(matches!(
+        reopen(&request).custody.unwrap().record.state,
+        CustodyPhase::FinishPrepared { .. }
+    ));
     assert_eq!(reopen(&request), before);
     f.overlay.commit_custody(&proof).unwrap();
     assert!(reopen(&request).clean);
@@ -721,12 +733,26 @@ fn f311_prepared_custody_replay_still_refuses() {
     overlay.bind(config, base).unwrap();
     assert!(overlay.requires_recovery().unwrap());
     let operation = super::chown(b"file", Some(0), Some(0), true);
-    assert_eq!(overlay.resolve(&f.process, &operation).unwrap_err().kind, ErrorKind::InvalidState);
-    assert_eq!(overlay.prepare(OperationId(Uuid::new_v4()), &ResolvedAction::Deny(Errno(1)))
-        .unwrap_err().kind, ErrorKind::InvalidState);
+    assert_eq!(
+        overlay.resolve(&f.process, &operation).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    assert_eq!(
+        overlay
+            .prepare(OperationId(Uuid::new_v4()), &ResolvedAction::Deny(Errno(1)))
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidState
+    );
     let mut wrong = proof.clone();
     wrong.generation = Uuid::new_v4();
-    assert_eq!(overlay.commit_custody(&wrong).unwrap_err().kind, ErrorKind::InvalidState);
-    assert_eq!(overlay.commit_custody(&proof).unwrap_err().kind, ErrorKind::InvalidState);
+    assert_eq!(
+        overlay.commit_custody(&wrong).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    assert_eq!(
+        overlay.commit_custody(&proof).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
     assert_eq!(reopen(&request), recovered);
 }

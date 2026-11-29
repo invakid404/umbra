@@ -52,7 +52,7 @@ use umbra_storage_local::LocalStorage;
 use umbra_supervisor::{RunBudget, Supervisor};
 use uuid::Uuid;
 
-use journal::{MemoryJournal, recovery};
+use journal::{recovery, MemoryJournal};
 
 /// The one supervised task the harness launches, and the one thread on it.
 fn task() -> TaskId {
