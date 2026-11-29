@@ -179,6 +179,17 @@ impl Supervisor {
         while self.live > 0 {
             self.step()?;
         }
+        if !matches!(
+            self.native_admission.slot,
+            crate::native_admission::Slot::Idle
+        ) || !self.native_admission.held.is_empty()
+        {
+            return Err(error(
+                ErrorKind::InvalidState,
+                "supervisor.run",
+                "native admission remains at run end",
+            ));
+        }
         self.state.lifecycle = RunLifecycle::Stopped;
         Ok(())
     }
@@ -225,6 +236,8 @@ impl Supervisor {
         let result = self.service_renewal().and_then(|()| self.dispatch(event));
         if result.is_err() {
             self.filesystem_queries.clear();
+            self.native_admission.slot = crate::native_admission::Slot::Closing;
+            self.native_admission.held.clear();
             self.poisoned = true;
             self.state.lifecycle = RunLifecycle::RecoveryRequired;
         }
@@ -347,6 +360,7 @@ impl Supervisor {
                 self.resume_thread(thread)
             }
             TraceEvent::ThreadExited { task, thread } => {
+                self.retire_native_entries(task, Some(thread))?;
                 self.filesystem_queries.cancel_task(task);
                 if let Some(process) = self.state.processes.processes.get_mut(&task) {
                     process.threads.remove(&thread);
@@ -388,6 +402,7 @@ impl Supervisor {
                 thread,
                 exec_generation,
             } => {
+                self.retire_native_entries(task, None)?;
                 self.filesystem_queries.cancel_task(task);
                 let process = self.process_mut(task)?;
                 process.context.exec_generation = exec_generation;
@@ -405,6 +420,7 @@ impl Supervisor {
                 self.resume_thread(thread)
             }
             TraceEvent::Exit { task, status } => {
+                self.retire_native_entries(task, None)?;
                 self.filesystem_queries.cancel_task(task);
                 let process = self
                     .state
@@ -467,7 +483,105 @@ impl Supervisor {
         }
     }
 
+    fn retire_native_entries(&mut self, task: TaskId, thread: Option<ThreadId>) -> Result<()> {
+        let matches = |entry: &crate::native_admission::Entry| {
+            entry.task == task && thread.is_none_or(|thread| thread == entry.thread)
+        };
+        if self.native_admission.slot.entry().is_some_and(matches) {
+            self.native_admission.slot = crate::native_admission::Slot::Closing;
+            return Err(error(
+                ErrorKind::InvalidState,
+                "supervisor.admission",
+                "owner ended without an outcome",
+            ));
+        }
+        self.native_admission.held.retain(|entry| !matches(entry));
+        Ok(())
+    }
+
     fn syscall_entry(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        registers: umbra_core::RegisterSet,
+    ) -> Result<()> {
+        use crate::native_admission::{Entry, Slot, lock_at_open};
+        if self
+            .budget
+            .as_ref()
+            .and_then(|b| b.descriptor_floor)
+            .is_some()
+        {
+            return self.dispatch_syscall_entry(task, thread, registers);
+        }
+        if matches!(self.native_admission.slot, Slot::Closing)
+            || self
+                .native_admission
+                .slot
+                .entry()
+                .is_some_and(|e| e.thread == thread || e.lock_at_open)
+            || self
+                .native_admission
+                .held
+                .iter()
+                .any(|e| e.thread == thread)
+        {
+            return Err(error(
+                ErrorKind::InvalidState,
+                "supervisor.admission",
+                "native entry collision",
+            ));
+        }
+        self.track_thread(task, thread, StopReason::SyscallEntry)?;
+        let entry = Entry {
+            task,
+            thread,
+            image: self.process(task)?.context.exec_generation,
+            lock_at_open: lock_at_open(&registers),
+            registers,
+        };
+        self.native_admission.held.push_back(entry);
+        self.drive_native_admission()
+    }
+
+    fn drive_native_admission(&mut self) -> Result<()> {
+        use crate::native_admission::Slot;
+        while matches!(self.native_admission.slot, Slot::Idle) {
+            let Some(entry) = self.native_admission.held.pop_front() else {
+                break;
+            };
+            if entry.lock_at_open && !self.native_admission.held.is_empty() {
+                self.native_admission.slot = Slot::Closing;
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "supervisor.admission",
+                    "lock-at-open collision",
+                ));
+            }
+            if self.process(entry.task)?.context.exec_generation != entry.image {
+                self.native_admission.slot = Slot::Closing;
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "supervisor.admission",
+                    "entry image changed",
+                ));
+            }
+            self.native_admission.slot = Slot::Dispatching(entry.clone());
+            if let Err(error) =
+                self.dispatch_syscall_entry(entry.task, entry.thread, entry.registers)
+            {
+                self.native_admission.slot = Slot::Closing;
+                return Err(error);
+            }
+            // Only the positively decoded non-file path leaves Dispatching.
+            if matches!(self.native_admission.slot, Slot::Dispatching(_)) {
+                self.native_admission.slot = Slot::Idle;
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_syscall_entry(
         &mut self,
         task: TaskId,
         thread: ThreadId,
@@ -496,6 +610,10 @@ impl Supervisor {
         let Some(operation) = operation else {
             return self.resume_thread(thread);
         };
+        if let crate::native_admission::Slot::Dispatching(entry) = &self.native_admission.slot {
+            self.native_admission.slot =
+                crate::native_admission::Slot::AwaitingUnpreparedReturn(entry.clone());
+        }
         let mutation = matches!(
             umbra_overlay::dispatch(&operation),
             umbra_overlay::Dispatch::Materialise | umbra_overlay::Dispatch::Whiteout
@@ -703,7 +821,7 @@ impl Supervisor {
                         ErrorKind::ProtocolMismatch,
                         "supervisor.directory",
                         "the ABI reported no output buffer for a directory read",
-                    ))
+                    ));
                 }
             },
             _ => self.directory.clear()?,
@@ -847,6 +965,12 @@ impl Supervisor {
         self.service_renewal()?;
         let prepared = self.namespace.prepare(id, &action)?;
         self.operations.insert(thread, id);
+        if let crate::native_admission::Slot::AwaitingUnpreparedReturn(entry) =
+            &self.native_admission.slot
+        {
+            self.native_admission.slot =
+                crate::native_admission::Slot::PreparedOwner(entry.clone(), id);
+        }
         match &prepared.action {
             ResolvedAction::Rewrite(physical) => {
                 self.apply_rewrite(task, thread, &mut registers, physical, &operation)?;
@@ -1105,13 +1229,13 @@ impl Supervisor {
                     ErrorKind::ProtocolMismatch,
                     "supervisor.directory",
                     "the ABI reported no attribute request block for a directory read",
-                ))
+                ));
             }
             Err(e) => {
                 return match e.errno {
                     Some(errno) => Ok(Some(errno)),
                     None => Err(e),
-                }
+                };
             }
         };
         if block.length as usize != umbra_platform::dirents::ATTRLIST_BYTES {
@@ -1415,14 +1539,14 @@ impl Supervisor {
                     ErrorKind::InvalidState,
                     "supervisor.routed_stat",
                     format!("a refused stat buffer ({errno:?}) reached the emulated answer"),
-                ))
+                ));
             }
             None => {
                 return Err(error(
                     ErrorKind::ProtocolMismatch,
                     "supervisor.routed_stat",
                     "the ABI decoded an fstat but reports no output buffer for it",
-                ))
+                ));
             }
         };
         // The encoding and the buffer are produced by the same ABI from the same
@@ -1489,7 +1613,7 @@ impl Supervisor {
                         "supervisor.routing",
                         "the namespace emulated a chdir without resolving a working \
                          directory for it",
-                    ))
+                    ));
                 }
             },
             _ => return Ok(()),
@@ -1694,6 +1818,61 @@ impl Supervisor {
     }
 
     fn syscall_exit(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        outcome: OperationOutcome,
+    ) -> Result<()> {
+        use crate::native_admission::Slot;
+        let owner = self
+            .native_admission
+            .slot
+            .entry()
+            .filter(|e| e.thread == thread)
+            .cloned();
+        if let Some(entry) = &owner {
+            if entry.task != task || self.process(task)?.context.exec_generation != entry.image {
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "supervisor.admission",
+                    "return identity mismatch",
+                ));
+            }
+            if let Slot::PreparedOwner(_, id) = self.native_admission.slot {
+                if self.operations.get(&thread) != Some(&id) {
+                    return Err(error(
+                        ErrorKind::InvalidState,
+                        "supervisor.admission",
+                        "return operation mismatch",
+                    ));
+                }
+            }
+        } else if self
+            .native_admission
+            .held
+            .iter()
+            .any(|e| e.thread == thread)
+        {
+            return Err(error(
+                ErrorKind::InvalidState,
+                "supervisor.admission",
+                "held entry returned before admission",
+            ));
+        }
+        if let Err(error) = self.finish_syscall_exit(task, thread, outcome) {
+            if owner.is_some() {
+                self.native_admission.slot = Slot::Closing;
+            }
+            return Err(error);
+        }
+        if owner.is_some() {
+            self.native_admission.slot = Slot::Idle;
+            self.drive_native_admission()?;
+        }
+        Ok(())
+    }
+
+    fn finish_syscall_exit(
         &mut self,
         task: TaskId,
         thread: ThreadId,
@@ -2058,8 +2237,8 @@ mod tests {
     fn shutdown_failed_journal_finish_does_not_notify_observer_success() {
         use crate::run::{RunObserver, RunOutcome};
         use std::sync::{
-            atomic::{AtomicUsize, Ordering},
             Arc,
+            atomic::{AtomicUsize, Ordering},
         };
         struct Observer(Arc<AtomicUsize>);
         impl RunObserver for Observer {
@@ -2373,9 +2552,11 @@ mod tests {
                 table_generation: 1,
             };
             assert_eq!(s.spawns.plan(authorization).unwrap(), &plan);
-            assert!(s.state.processes.processes[&task(1)]
-                .threads
-                .contains_key(&thread));
+            assert!(
+                s.state.processes.processes[&task(1)]
+                    .threads
+                    .contains_key(&thread)
+            );
         }
     }
     /// A platform double whose `directory_request` and tracee memory are the
@@ -2802,16 +2983,17 @@ mod tests {
                 token: token.clone(),
                 metadata: binding.metadata().unwrap(),
             };
-            assert!(s
-                .filesystem_queries
-                .begin(crate::filesystem::PendingFilesystem {
-                    token,
-                    binding,
-                    output: IoBuffer {
-                        address: 0x1000,
-                        length: 2168
-                    },
-                }));
+            assert!(
+                s.filesystem_queries
+                    .begin(crate::filesystem::PendingFilesystem {
+                        token,
+                        binding,
+                        output: IoBuffer {
+                            address: 0x1000,
+                            length: 2168
+                        },
+                    })
+            );
             s.handle_event(event).unwrap();
             // Use the old generation deliberately: cancellation itself must
             // remove the output, independently of generation validation.
@@ -2843,16 +3025,17 @@ mod tests {
             .filesystem
             .clone()
             .unwrap();
-        assert!(s
-            .filesystem_queries
-            .begin(crate::filesystem::PendingFilesystem {
-                token: token.clone(),
-                binding: captured.clone(),
-                output: IoBuffer {
-                    address: 0x1000,
-                    length: 2168
-                },
-            }));
+        assert!(
+            s.filesystem_queries
+                .begin(crate::filesystem::PendingFilesystem {
+                    token: token.clone(),
+                    binding: captured.clone(),
+                    output: IoBuffer {
+                        address: 0x1000,
+                        length: 2168
+                    },
+                })
+        );
         let (release, paused) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
             paused.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -2887,16 +3070,17 @@ mod tests {
             request: 2,
             ..reply.token
         };
-        assert!(s
-            .filesystem_queries
-            .begin(crate::filesystem::PendingFilesystem {
-                token: token.clone(),
-                binding: current.clone(),
-                output: IoBuffer {
-                    address: 0x2000,
-                    length: 2168
-                },
-            }));
+        assert!(
+            s.filesystem_queries
+                .begin(crate::filesystem::PendingFilesystem {
+                    token: token.clone(),
+                    binding: current.clone(),
+                    output: IoBuffer {
+                        address: 0x2000,
+                        length: 2168
+                    },
+                })
+        );
         let next = FilesystemReply {
             token,
             metadata: current.metadata().unwrap(),
@@ -2988,16 +3172,17 @@ mod tests {
             thread: ThreadId(task(1).0),
             image_generation: 0,
         };
-        assert!(s
-            .filesystem_queries
-            .begin(crate::filesystem::PendingFilesystem {
-                token: token.clone(),
-                binding: binding.clone(),
-                output: IoBuffer {
-                    address: 0x1000,
-                    length: 2168
-                },
-            }));
+        assert!(
+            s.filesystem_queries
+                .begin(crate::filesystem::PendingFilesystem {
+                    token: token.clone(),
+                    binding: binding.clone(),
+                    output: IoBuffer {
+                        address: 0x1000,
+                        length: 2168
+                    },
+                })
+        );
         let (release, paused) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
             paused.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -3038,16 +3223,17 @@ mod tests {
                 token: token.clone(),
                 metadata: binding.metadata().unwrap(),
             };
-            assert!(s
-                .filesystem_queries
-                .begin(crate::filesystem::PendingFilesystem {
-                    token,
-                    binding,
-                    output: IoBuffer {
-                        address: 0x1000,
-                        length: 2168
-                    },
-                }));
+            assert!(
+                s.filesystem_queries
+                    .begin(crate::filesystem::PendingFilesystem {
+                        token,
+                        binding,
+                        output: IoBuffer {
+                            address: 0x1000,
+                            length: 2168
+                        },
+                    })
+            );
             let result =
                 s.complete_filesystem_query(task(1), ThreadId(task(1).0), &mut registers, reply);
             if generation == 0 {
@@ -3333,6 +3519,60 @@ mod tests {
         assert_eq!(view(&s, task(1), 9), 5);
     }
 
+    #[test]
+    fn f311_inheritance_preserves_context_with_held_entry() {
+        use crate::native_admission::{Entry, Slot};
+        for kind in [ChildKind::Spawn, ChildKind::Fork] {
+            let mut s = supervisor();
+            open_routed(&mut s, task(1), TracedFd(8), routed_file(true));
+            open_routed(&mut s, task(1), TracedFd(9), routed_file(false));
+            transferred(&mut s, task(1), 9, 2);
+            s.process_mut(task(1)).unwrap().context.cwd =
+                BytePath::new(b"/inherited".to_vec()).unwrap();
+            child_of(&mut s, task(1), task(3), ChildKind::Spawn);
+            let entry = |task_id| Entry {
+                task: task_id,
+                thread: ThreadId(task_id.0),
+                image: 0,
+                registers: RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap(),
+                lock_at_open: false,
+            };
+            s.native_admission.slot = Slot::AwaitingUnpreparedReturn(entry(task(3)));
+            child_of(&mut s, task(1), task(2), kind);
+            s.native_admission.held.push_back(entry(task(2)));
+            s.process_mut(task(1)).unwrap().context.cwd =
+                BytePath::new(b"/later".to_vec()).unwrap();
+            transferred(&mut s, task(1), 9, 3);
+            let child = &s.process(task(2)).unwrap().context;
+            assert_eq!(child.cwd.as_bytes(), b"/inherited");
+            assert_eq!(
+                child.fds.contains_key(&TracedFd(8)),
+                kind == ChildKind::Fork
+            );
+            assert_eq!(view(&s, task(2), 9), 5);
+            assert_eq!(s.ofds.references((task(1), TracedFd(9))), Some(3));
+            if kind == ChildKind::Fork {
+                s.handle_event(TraceEvent::Exec {
+                    task: task(2),
+                    thread: ThreadId(task(2).0),
+                    exec_generation: 1,
+                })
+                .unwrap();
+                assert!(s.native_admission.held.is_empty());
+                assert!(
+                    !s.process(task(2))
+                        .unwrap()
+                        .context
+                        .fds
+                        .contains_key(&TracedFd(8))
+                );
+                assert_eq!(s.ofds.references((task(1), TracedFd(8))), Some(1));
+                assert_eq!(view(&s, task(2), 9), 5);
+            }
+            assert_eq!(s.native_admission.slot.entry().unwrap().task, task(3));
+        }
+    }
+
     /// The exec sweep releases the swept descriptor's reference and leaves the
     /// parent's view where it was.
     #[test]
@@ -3398,12 +3638,13 @@ mod tests {
             OperationOutcome::Failure(Errno(9)),
         );
         assert_eq!(s.ofds.references((task(1), TracedFd(8))), Some(2));
-        assert!(s
-            .process(task(1))
-            .unwrap()
-            .context
-            .fds
-            .contains_key(&TracedFd(8)));
+        assert!(
+            s.process(task(1))
+                .unwrap()
+                .context
+                .fds
+                .contains_key(&TracedFd(8))
+        );
     }
 
     /// Two opens of one object are two descriptions with two positions.
@@ -3509,12 +3750,13 @@ mod tests {
             status: ExitStatus::Code(0),
         });
         assert_eq!(refused.unwrap_err().kind, ErrorKind::InvalidState);
-        assert!(s
-            .process(task(1))
-            .unwrap()
-            .context
-            .fds
-            .contains_key(&TracedFd(8)));
+        assert!(
+            s.process(task(1))
+                .unwrap()
+                .context
+                .fds
+                .contains_key(&TracedFd(8))
+        );
         assert_eq!(s.ofds.references((task(1), TracedFd(8))), Some(1));
     }
 
@@ -3554,12 +3796,13 @@ mod tests {
         })
         .unwrap();
         assert!(s.process(task(2)).unwrap().context.fds.is_empty());
-        assert!(s
-            .process(task(1))
-            .unwrap()
-            .context
-            .fds
-            .contains_key(&TracedFd(3)));
+        assert!(
+            s.process(task(1))
+                .unwrap()
+                .context
+                .fds
+                .contains_key(&TracedFd(3))
+        );
     }
     #[test]
     fn unknown_exit_cannot_complete_a_live_tree_and_duplicates_do_not_count() {

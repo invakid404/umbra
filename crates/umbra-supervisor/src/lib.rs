@@ -26,7 +26,7 @@ use umbra_core::{
     UmbraError,
 };
 use umbra_journal::Journal;
-use umbra_overlay::{standard_namespace, NamespaceSession};
+use umbra_overlay::{NamespaceSession, standard_namespace};
 use umbra_platform::PlatformSession;
 use umbra_storage::Storage;
 
@@ -43,6 +43,7 @@ pub mod managed_finish;
 pub mod managed_input;
 pub mod managed_observer;
 pub mod namespace_owner;
+mod native_admission;
 /// Open file descriptions routed descriptors share across fork and spawn.
 mod ofd;
 /// Staged composition of one command run.
@@ -54,8 +55,8 @@ pub mod sandbox;
 mod spawn;
 
 pub use run::{
-    resume, run, CommandLaunch, ResumeOutcome, ResumeSpec, RunLaunch, RunObserver, RunOutcome,
-    RunPersistence, RunSpec,
+    CommandLaunch, ResumeOutcome, ResumeSpec, RunLaunch, RunObserver, RunOutcome, RunPersistence,
+    RunSpec, resume, run,
 };
 
 /// Runtime inventory, never persisted or restored across hosts.
@@ -352,6 +353,7 @@ pub struct Supervisor {
     root_status: Option<ExitStatus>,
     renew_at: Option<Instant>,
     operations: BTreeMap<ThreadId, OperationId>,
+    native_admission: native_admission::Admission,
     filesystem_sequence: u64,
     filesystem_queries: crate::filesystem::FilesystemQueries,
     spawns: crate::spawn::PendingSpawns,
@@ -502,6 +504,7 @@ impl Supervisor {
             root_status: None,
             renew_at: None,
             operations: BTreeMap::new(),
+            native_admission: native_admission::Admission::default(),
             filesystem_sequence: 0,
             filesystem_queries: Default::default(),
             spawns: Default::default(),

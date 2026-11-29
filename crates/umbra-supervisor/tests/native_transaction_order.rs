@@ -9,7 +9,10 @@ fn read_open() -> FsOp {
     FsOp::Open {
         dir: DirRef::Cwd,
         path: BytePath::new(b"file".to_vec()).unwrap(),
-        flags: OpenFlags { read: true, ..OpenFlags::default() },
+        flags: OpenFlags {
+            read: true,
+            ..OpenFlags::default()
+        },
         mode: 0,
     }
 }
@@ -18,66 +21,701 @@ fn collision(children: u64, parent_owner: bool) {
     let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
     let root = TaskId(h.thread().0);
     let children: Vec<_> = (2..2 + children).map(|id| h.child(id)).collect();
-    let owner = if parent_owner { root } else { *children.last().unwrap() };
+    let owner = if parent_owner {
+        root
+    } else {
+        *children.last().unwrap()
+    };
     let receipt_start = h.receipts().len();
-    h.entry_for(owner, read_open()).expect("first open prepares");
+    h.entry_for(owner, read_open())
+        .expect("first open prepares");
     let mark = h.mark();
-    let peers: Vec<_> = children.iter().copied().filter(|task| *task != owner).collect();
+    let peers: Vec<_> = children
+        .iter()
+        .copied()
+        .filter(|task| *task != owner)
+        .collect();
     for peer in &peers {
-        h.entry_for(*peer, read_open()).expect("competing native entry must wait for its owner");
-        assert!(h.resumes_since(mark).is_empty(), "held entries must remain stopped");
+        h.entry_for(*peer, read_open())
+            .expect("competing native entry must wait for its owner");
+        assert!(
+            h.resumes_since(mark).is_empty(),
+            "held entries must remain stopped"
+        );
     }
     let mut order = vec![owner];
     order.extend(peers);
     for (index, task) in order.iter().enumerate() {
         let mark = h.mark();
-        h.outcome_for(*task, OperationOutcome::Success { return_value: 10 + index as u64 })
-            .expect("the real outcome completes and admits the next entry");
-        let resumed: Vec<_> = h.resumes_since(mark).into_iter().map(|c| c.thread).collect();
+        h.outcome_for(
+            *task,
+            OperationOutcome::Success {
+                return_value: 10 + index as u64,
+            },
+        )
+        .expect("the real outcome completes and admits the next entry");
+        let resumed: Vec<_> = h
+            .resumes_since(mark)
+            .into_iter()
+            .map(|c| c.thread)
+            .collect();
         let mut expected = vec![ThreadId(task.0)];
-        if let Some(next) = order.get(index + 1) { expected.push(ThreadId(next.0)); }
+        if let Some(next) = order.get(index + 1) {
+            expected.push(ThreadId(next.0));
+        }
         assert_eq!(resumed, expected);
     }
     let receipts = h.receipts()[receipt_start..].to_vec();
-    let prepared: Vec<_> = receipts.iter().filter(|s| s.starts_with("prepare ok "))
-        .map(|s| s.split_whitespace().nth(2).unwrap().to_owned()).collect();
+    let prepared: Vec<_> = receipts
+        .iter()
+        .filter(|s| s.starts_with("prepare ok "))
+        .map(|s| s.split_whitespace().nth(2).unwrap().to_owned())
+        .collect();
     assert_eq!(prepared.len(), order.len());
     let unique: std::collections::BTreeSet<_> = prepared.iter().collect();
-    assert_eq!(unique.len(), order.len(), "every operation has a distinct identity");
-    let phases: Vec<_> = receipts.iter().filter_map(|s| {
-        if s.starts_with("registers ") { return None; }
-        if s.starts_with("resume ") { return Some("resume".to_owned()); }
-        if s.starts_with("outcome ") { return Some("outcome".to_owned()); }
-        Some(s.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
-    }).collect();
-    let expected: Vec<_> = order.iter().flat_map(|_| [
-        "resolve enter", "resolve ok", "prepare enter", "prepare ok", "resume",
-        "outcome", "observe_result enter", "observe_result ok", "commit enter",
-        "commit ok", "resume",
-    ]).collect();
-    assert_eq!(phases, expected, "next resolution follows successful commit and the real return");
+    assert_eq!(
+        unique.len(),
+        order.len(),
+        "every operation has a distinct identity"
+    );
+    let phases: Vec<_> = receipts
+        .iter()
+        .filter_map(|s| {
+            if s.starts_with("registers ") {
+                return None;
+            }
+            if s.starts_with("resume ") {
+                return Some("resume".to_owned());
+            }
+            if s.starts_with("outcome ") {
+                return Some("outcome".to_owned());
+            }
+            Some(s.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+        })
+        .collect();
+    let expected: Vec<_> = order
+        .iter()
+        .flat_map(|_| {
+            [
+                "resolve enter",
+                "resolve ok",
+                "prepare enter",
+                "prepare ok",
+                "resume",
+                "outcome",
+                "observe_result enter",
+                "observe_result ok",
+                "commit enter",
+                "commit ok",
+                "resume",
+            ]
+        })
+        .collect();
+    assert_eq!(
+        phases, expected,
+        "next resolution follows successful commit and the real return"
+    );
     for (index, id) in prepared.iter().enumerate() {
-        for phase in ["prepare enter", "prepare ok", "observe_result enter", "observe_result ok", "commit enter", "commit ok"] {
-            assert_eq!(receipts.iter().filter(|s| s.starts_with(&format!("{phase} {id}"))).count(), 1);
+        for phase in [
+            "prepare enter",
+            "prepare ok",
+            "observe_result enter",
+            "observe_result ok",
+            "commit enter",
+            "commit ok",
+        ] {
+            assert_eq!(
+                receipts
+                    .iter()
+                    .filter(|s| s.starts_with(&format!("{phase} {id}")))
+                    .count(),
+                1
+            );
         }
-        assert!(receipts.iter().any(|s| s == &format!("observe_result ok {id} Success {{ return_value: {} }}", 10 + index)));
+        assert!(receipts.iter().any(|s| s
+            == &format!(
+                "observe_result ok {id} Success {{ return_value: {} }}",
+                10 + index
+            )));
     }
     assert!(!h.supervisor.is_poisoned());
-    assert!(h.journal_records().is_empty(), "read-only operations have no mutation journal records");
+    assert!(
+        h.journal_records().is_empty(),
+        "read-only operations have no mutation journal records"
+    );
     for task in children.iter().chain(std::iter::once(&root)) {
-        h.supervisor.handle_event(umbra_core::TraceEvent::Exit {
-            task: *task, status: umbra_core::ExitStatus::Code(0),
-        }).unwrap();
-        assert_eq!(h.supervisor.state().processes.processes[task].lifecycle,
-            umbra_supervisor::ProcessLifecycle::Exited(umbra_core::ExitStatus::Code(0)));
+        h.supervisor
+            .handle_event(umbra_core::TraceEvent::Exit {
+                task: *task,
+                status: umbra_core::ExitStatus::Code(0),
+            })
+            .unwrap();
+        assert_eq!(
+            h.supervisor.state().processes.processes[task].lifecycle,
+            umbra_supervisor::ProcessLifecycle::Exited(umbra_core::ExitStatus::Code(0))
+        );
     }
-    assert_eq!(h.supervisor.state().processes.processes.len(), children.len() + 1);
+    assert_eq!(
+        h.supervisor.state().processes.processes.len(),
+        children.len() + 1
+    );
     // Parent wait receipts belong to the native fixture: TraceEvent has no wait event.
-
 }
 
 #[test]
-fn f311_four_children_forced_order() { collision(4, false); }
+fn f311_four_children_forced_order() {
+    collision(4, false);
+}
 
 #[test]
-fn f311_parent_child_forced_order() { collision(1, true); }
+fn f311_parent_child_forced_order() {
+    collision(1, true);
+}
+
+#[test]
+fn f311_lock_owner_refuses_peer() {
+    for flags in [0x10, 0x20] {
+        let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+        let root = TaskId(h.thread().0);
+        let peer = h.child(2);
+        h.entry_with_flags(root, read_open(), flags).unwrap();
+        let mark = h.mark();
+        assert_eq!(
+            h.entry_for(peer, read_open()).unwrap_err().kind,
+            umbra_core::ErrorKind::InvalidState
+        );
+        assert!(h.resumes_since(mark).is_empty());
+    }
+}
+
+#[test]
+fn f311_held_lock_with_peer_refuses() {
+    for flags in [0x10, 0x20] {
+        let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+        let root = TaskId(h.thread().0);
+        let lock = h.child(2);
+        let peer = h.child(3);
+        h.entry_for(root, read_open()).unwrap();
+        h.entry_with_flags(lock, read_open(), flags).unwrap();
+        h.entry_for(peer, read_open()).unwrap();
+        let mark = h.mark();
+        assert_eq!(
+            h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
+                .unwrap_err()
+                .kind,
+            umbra_core::ErrorKind::InvalidState
+        );
+        assert_eq!(
+            h.resumes_since(mark)
+                .iter()
+                .map(|r| r.thread)
+                .collect::<Vec<_>>(),
+            vec![ThreadId(root.0)]
+        );
+        assert_eq!(
+            h.receipts()
+                .iter()
+                .filter(|s| s.starts_with("prepare ok"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn f311_uncontended_lock_preserves_outcome() {
+    for flags in [0x10, 0x20] {
+        for outcome in [
+            OperationOutcome::Success { return_value: 7 },
+            OperationOutcome::Failure(umbra_core::Errno(13)),
+        ] {
+            let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+            let root = TaskId(h.thread().0);
+            h.entry_with_flags(root, read_open(), flags).unwrap();
+            h.outcome_for(root, outcome.clone()).unwrap();
+            assert!(h.receipts().iter().any(
+                |s| s.starts_with("observe_result ok") && s.ends_with(&format!("{outcome:?}"))
+            ));
+            assert!(!h.supervisor.is_poisoned());
+        }
+    }
+}
+
+#[test]
+fn f311_not_found_then_peer() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let absent = h.child(2);
+    let peer = h.child(3);
+    h.entry_for(root, read_open()).unwrap();
+    let mut missing = read_open();
+    if let FsOp::Open { path, .. } = &mut missing {
+        *path = BytePath::new(b"missing".to_vec()).unwrap();
+    }
+    h.entry_for(absent, missing).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
+        .unwrap();
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        1
+    );
+    let mark = h.mark();
+    h.outcome_for(absent, OperationOutcome::Failure(umbra_core::Errno(2)))
+        .unwrap();
+    assert_eq!(
+        h.resumes_since(mark)
+            .iter()
+            .map(|r| r.thread)
+            .collect::<Vec<_>>(),
+        vec![ThreadId(absent.0), ThreadId(peer.0)]
+    );
+    h.outcome_for(peer, OperationOutcome::Success { return_value: 8 })
+        .unwrap();
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("observe_result ok"))
+            .count(),
+        2
+    );
+}
+
+fn owner_loss(last_task: bool, thread_only: bool, exec: bool) {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    h.entry_for(root, read_open()).unwrap();
+    if !last_task {
+        let peer = h.child(2);
+        h.entry_for(peer, read_open()).unwrap();
+    }
+    let mark = h.mark();
+    let event = if exec {
+        umbra_core::TraceEvent::Exec {
+            task: root,
+            thread: ThreadId(root.0),
+            exec_generation: 1,
+        }
+    } else if thread_only {
+        umbra_core::TraceEvent::ThreadExited {
+            task: root,
+            thread: ThreadId(root.0),
+        }
+    } else {
+        umbra_core::TraceEvent::Exit {
+            task: root,
+            status: umbra_core::ExitStatus::Code(0),
+        }
+    };
+    assert_eq!(
+        h.supervisor.handle_event(event).unwrap_err().kind,
+        umbra_core::ErrorKind::InvalidState
+    );
+    assert!(h.supervisor.is_poisoned());
+    assert_eq!(
+        h.supervisor.state().lifecycle,
+        umbra_supervisor::RunLifecycle::RecoveryRequired
+    );
+    assert!(h.resumes_since(mark).is_empty());
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        1
+    );
+    assert!(
+        !h.receipts()
+            .iter()
+            .any(|s| s.starts_with("commit ok") || s.starts_with("abort ok"))
+    );
+}
+
+#[test]
+fn f311_root_exit_with_owner() {
+    owner_loss(false, false, false);
+}
+
+#[test]
+fn f311_run_end_with_owner() {
+    owner_loss(true, false, false);
+}
+
+#[test]
+fn f311_owner_thread_exit() {
+    owner_loss(false, true, false);
+}
+
+#[test]
+fn f311_owner_exec() {
+    owner_loss(false, false, true);
+}
+
+#[test]
+fn f311_held_exec_discards_old_entry() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let replaced = h.child(2);
+    let peer = h.child(3);
+    h.entry_for(root, read_open()).unwrap();
+    // An old-image entry with a distinct operand must never reach resolve.
+    let mut old = read_open();
+    if let FsOp::Open { path, .. } = &mut old {
+        *path = BytePath::new(b"old-image-only".to_vec()).unwrap();
+    }
+    h.entry_for(replaced, old).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    h.supervisor
+        .handle_event(umbra_core::TraceEvent::Exec {
+            task: replaced,
+            thread: ThreadId(replaced.0),
+            exec_generation: 1,
+        })
+        .unwrap();
+    h.entry_for(replaced, read_open()).unwrap();
+    let mark = h.mark();
+    h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
+        .unwrap();
+    assert_eq!(
+        h.resumes_since(mark)
+            .iter()
+            .map(|r| r.thread)
+            .collect::<Vec<_>>(),
+        vec![ThreadId(root.0), ThreadId(peer.0)]
+    );
+    let mark = h.mark();
+    h.outcome_for(peer, OperationOutcome::Success { return_value: 8 })
+        .unwrap();
+    assert_eq!(
+        h.resumes_since(mark)
+            .iter()
+            .map(|r| r.thread)
+            .collect::<Vec<_>>(),
+        vec![ThreadId(peer.0), ThreadId(replaced.0)]
+    );
+    h.outcome_for(replaced, OperationOutcome::Success { return_value: 9 })
+        .unwrap();
+    let receipts = h.receipts();
+    assert!(!receipts.iter().any(|s| s.contains("old-image-only")));
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|s| s.starts_with("commit ok"))
+            .count(),
+        3
+    );
+    let contexts = h.resolved_contexts();
+    assert_eq!(
+        contexts
+            .iter()
+            .map(|c| (c.task, c.exec_generation))
+            .collect::<Vec<_>>(),
+        vec![(root, 0), (peer, 0), (replaced, 1)]
+    );
+    assert!(!h.supervisor.is_poisoned());
+}
+
+#[test]
+fn f311_held_thread_end() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let ended = h.child(2);
+    let peer = h.child(3);
+    h.entry_for(root, read_open()).unwrap();
+    h.entry_for(ended, read_open()).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    h.supervisor
+        .handle_event(umbra_core::TraceEvent::ThreadExited {
+            task: ended,
+            thread: ThreadId(ended.0),
+        })
+        .unwrap();
+    let mark = h.mark();
+    h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
+        .unwrap();
+    assert_eq!(
+        h.resumes_since(mark)
+            .iter()
+            .map(|r| r.thread)
+            .collect::<Vec<_>>(),
+        vec![ThreadId(root.0), ThreadId(peer.0)]
+    );
+    h.outcome_for(peer, OperationOutcome::Success { return_value: 8 })
+        .unwrap();
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn f311_root_exit_with_descendant_owner() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let owner = h.child(2);
+    let peer = h.child(3);
+    h.entry_for(owner, read_open()).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    h.supervisor
+        .handle_event(umbra_core::TraceEvent::Exit {
+            task: root,
+            status: umbra_core::ExitStatus::Code(0),
+        })
+        .unwrap();
+    let mark = h.mark();
+    h.outcome_for(owner, OperationOutcome::Success { return_value: 7 })
+        .unwrap();
+    assert_eq!(
+        h.resumes_since(mark)
+            .iter()
+            .map(|r| r.thread)
+            .collect::<Vec<_>>(),
+        vec![ThreadId(owner.0), ThreadId(peer.0)]
+    );
+    h.outcome_for(peer, OperationOutcome::Success { return_value: 8 })
+        .unwrap();
+    assert!(!h.supervisor.is_poisoned());
+}
+
+#[test]
+fn f311_return_before_peer_entry() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let peer = h.child(2);
+    h.entry_for(root, read_open()).unwrap();
+    h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
+        .unwrap();
+    let mark = h.mark();
+    h.entry_for(peer, read_open()).unwrap();
+    assert_eq!(
+        h.resumes_since(mark)
+            .iter()
+            .map(|r| r.thread)
+            .collect::<Vec<_>>(),
+        vec![ThreadId(peer.0)]
+    );
+    h.outcome_for(peer, OperationOutcome::Failure(umbra_core::Errno(13)))
+        .unwrap();
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("commit ok"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("abort ok"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn f311_duplicate_return_does_not_release_peer() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let owner = h.child(2);
+    let peer = h.child(3);
+    h.entry_for(root, read_open()).unwrap();
+    h.entry_for(owner, read_open()).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
+        .unwrap();
+    let mark = h.mark();
+    h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
+        .unwrap();
+    assert_eq!(
+        h.resumes_since(mark)
+            .iter()
+            .map(|r| r.thread)
+            .collect::<Vec<_>>(),
+        vec![ThreadId(root.0)]
+    );
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        2
+    );
+    h.outcome_for(owner, OperationOutcome::Success { return_value: 8 })
+        .unwrap();
+    h.outcome_for(peer, OperationOutcome::Success { return_value: 9 })
+        .unwrap();
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("commit ok"))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn f311_wrong_generation_return_does_not_release() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    let peer = h.child(2);
+    h.entry_for(root, read_open()).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    let mut wrong_task = root;
+    wrong_task.0.generation += 1;
+    let mark = h.mark();
+    assert_eq!(
+        h.supervisor
+            .handle_event(umbra_core::TraceEvent::SyscallExit {
+                task: wrong_task,
+                thread: ThreadId(root.0),
+                outcome: OperationOutcome::Success { return_value: 7 },
+            })
+            .unwrap_err()
+            .kind,
+        umbra_core::ErrorKind::InvalidState
+    );
+    assert!(h.resumes_since(mark).is_empty());
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        1
+    );
+    assert!(
+        !h.receipts()
+            .iter()
+            .any(|s| s.starts_with("observe_result enter"))
+    );
+}
+
+#[test]
+fn f311_prepare_resume_failure_fail_closes() {
+    for phase in ["rewrite", "resume"] {
+        let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+        let root = TaskId(h.thread().0);
+        let failing = h.child(2);
+        let peer = h.child(3);
+        h.entry_for(root, read_open()).unwrap();
+        h.entry_for(failing, read_open()).unwrap();
+        h.entry_for(peer, read_open()).unwrap();
+        h.fail_platform(failing, phase);
+        let mark = h.mark();
+        let error = h
+            .outcome_for(root, OperationOutcome::Success { return_value: 7 })
+            .unwrap_err();
+        assert_eq!(error.operation, "scripted.platform");
+        assert_eq!(error.context, phase);
+        assert!(h.supervisor.is_poisoned());
+        assert_eq!(
+            h.resumes_since(mark)
+                .iter()
+                .map(|r| r.thread)
+                .collect::<Vec<_>>(),
+            vec![ThreadId(root.0)]
+        );
+        assert_eq!(
+            h.receipts()
+                .iter()
+                .filter(|s| s.starts_with("prepare ok"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            h.receipts()
+                .iter()
+                .filter(|s| s.starts_with("commit ok"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn f311_deny_then_peer() {
+    let mut h = Harness::with_receipts(&[(b"file", b"contents")]);
+    let root = TaskId(h.thread().0);
+    h.entry_for(
+        root,
+        FsOp::Symlink {
+            target: BytePath::new(b"loop".to_vec()).unwrap(),
+            link_dir: DirRef::Cwd,
+            link_name: BytePath::new(b"loop".to_vec()).unwrap(),
+        },
+    )
+    .unwrap();
+    h.outcome_for(root, OperationOutcome::Success { return_value: 0 })
+        .unwrap();
+    h.clear_receipts();
+    let denied = h.child(2);
+    let peer = h.child(3);
+    h.entry_for(root, read_open()).unwrap();
+    let mut operation = read_open();
+    if let FsOp::Open { path, .. } = &mut operation {
+        *path = BytePath::new(b"loop".to_vec()).unwrap();
+    }
+    h.entry_for(denied, operation).unwrap();
+    h.entry_for(peer, read_open()).unwrap();
+    h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
+        .unwrap();
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        1
+    );
+    assert!(
+        h.receipts()
+            .iter()
+            .any(|s| s == "emulated Failure(Errno(62))"),
+        "{:?}",
+        h.receipts()
+    );
+    let mark = h.mark();
+    h.outcome_for(denied, OperationOutcome::Failure(umbra_core::Errno(62)))
+        .unwrap();
+    assert_eq!(
+        h.resumes_since(mark)
+            .iter()
+            .map(|r| r.thread)
+            .collect::<Vec<_>>(),
+        vec![ThreadId(denied.0), ThreadId(peer.0)]
+    );
+    h.outcome_for(peer, OperationOutcome::Success { return_value: 8 })
+        .unwrap();
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("observe_result ok"))
+            .count(),
+        2
+    );
+}

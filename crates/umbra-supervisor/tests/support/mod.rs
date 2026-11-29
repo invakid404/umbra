@@ -52,7 +52,7 @@ use umbra_storage_local::LocalStorage;
 use umbra_supervisor::{RunBudget, Supervisor};
 use uuid::Uuid;
 
-use journal::{recovery, MemoryJournal};
+use journal::{MemoryJournal, recovery};
 
 /// The one supervised task the harness launches, and the one thread on it.
 fn task() -> TaskId {
@@ -84,6 +84,8 @@ enum Recorded {
 #[derive(Default)]
 struct Recording {
     events: Vec<Recorded>,
+    resolved_contexts: Vec<ProcessContext>,
+    failure: Option<(ThreadId, &'static str)>,
 }
 
 /// A platform double that records what the supervisor drives it to do.
@@ -102,6 +104,22 @@ struct Platform {
 }
 
 impl Platform {
+    fn fail(&self, thread: ThreadId, phase: &str) -> Result<()> {
+        if self
+            .log
+            .lock()
+            .unwrap()
+            .failure
+            .is_some_and(|(target, at)| target == thread && at == phase)
+        {
+            return Err(umbra_core::UmbraError::new(
+                umbra_core::ErrorKind::InvalidState,
+                "scripted.platform",
+                phase,
+            ));
+        }
+        Ok(())
+    }
     fn push(&self, event: Recorded) {
         self.log.lock().unwrap().events.push(event);
     }
@@ -134,10 +152,12 @@ impl TraceBackend for Platform {
         unreachable!("the harness supplies the entry's registers")
     }
     fn set_registers(&mut self, thread: ThreadId, _: &RegisterSet) -> Result<()> {
+        self.fail(thread, "rewrite")?;
         self.push(Recorded::SetRegisters(thread));
         Ok(())
     }
     fn resume(&mut self, command: ResumeCommand) -> Result<()> {
+        self.fail(command.thread, "resume")?;
         self.push(Recorded::Resume(command));
         Ok(())
     }
@@ -174,9 +194,16 @@ impl TraceControl for Platform {
 }
 
 impl SyscallAbi for Platform {
-    fn decode_entry(&self, registers: &RegisterSet, _: &mut dyn TraceMemory) -> Result<Option<FsOp>> {
-        if let Ok(bytes) = <[u8; 8]>::try_from(registers.as_bytes()) {
-            return Ok(Some(self.scripted.lock().unwrap()[u64::from_le_bytes(bytes) as usize].clone()));
+    fn decode_entry(
+        &self,
+        registers: &RegisterSet,
+        _: &mut dyn TraceMemory,
+    ) -> Result<Option<FsOp>> {
+        if registers.as_bytes().len() == 272 {
+            let bytes: [u8; 8] = registers.as_bytes()[31 * 8..32 * 8].try_into().unwrap();
+            return Ok(Some(
+                self.scripted.lock().unwrap()[u64::from_le_bytes(bytes) as usize].clone(),
+            ));
         }
         Ok(Some(
             self.op
@@ -192,7 +219,11 @@ impl SyscallAbi for Platform {
         // assertion carry a step no inline test spells.
         Ok(())
     }
-    fn emulate_result(&self, _: &mut RegisterSet, _: &EmulatedResult) -> Result<()> {
+    fn emulate_result(&self, _: &mut RegisterSet, result: &EmulatedResult) -> Result<()> {
+        self.push(Recorded::Namespace(format!(
+            "emulated {:?}",
+            result.outcome
+        )));
         self.push(Recorded::Emulate);
         Ok(())
     }
@@ -252,11 +283,20 @@ struct Receipts {
 }
 impl Receipts {
     fn record(&self, value: String) {
-        self.log.lock().unwrap().events.push(Recorded::Namespace(value));
+        self.log
+            .lock()
+            .unwrap()
+            .events
+            .push(Recorded::Namespace(value));
     }
 }
 impl NamespaceResolver for Receipts {
     fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
+        self.log
+            .lock()
+            .unwrap()
+            .resolved_contexts
+            .push(context.clone());
         self.record(format!("resolve enter {operation:?}"));
         let result = self.inner.resolve(context, operation)?;
         self.record(format!("resolve ok {result:?}"));
@@ -264,7 +304,11 @@ impl NamespaceResolver for Receipts {
     }
 }
 impl NamespaceSession for Receipts {
-    fn prepare(&mut self, operation: OperationId, action: &ResolvedAction) -> Result<PreparedAction> {
+    fn prepare(
+        &mut self,
+        operation: OperationId,
+        action: &ResolvedAction,
+    ) -> Result<PreparedAction> {
         self.record(format!("prepare enter {operation:?} {action:?}"));
         let result = self.inner.prepare(operation, action)?;
         self.record(format!("prepare ok {operation:?} {action:?}"));
@@ -291,7 +335,9 @@ impl NamespaceSession for Receipts {
     fn checkpoint(&mut self, request: &CheckpointRequest) -> Result<Checkpoint> {
         self.inner.checkpoint(request)
     }
-    fn renew_writer(&mut self) -> Result<WriterLease> { self.inner.renew_writer() }
+    fn renew_writer(&mut self) -> Result<WriterLease> {
+        self.inner.renew_writer()
+    }
 }
 
 fn open_storage(dir: &TempDir) -> (LocalStorage, RunBinding, WriterLease) {
@@ -360,6 +406,14 @@ pub struct Harness {
 }
 
 impl Harness {
+    #[allow(dead_code)]
+    pub fn clear_receipts(&mut self) {
+        self.log.lock().unwrap().events.clear();
+    }
+    #[allow(dead_code)]
+    pub fn fail_platform(&mut self, task: TaskId, phase: &'static str) {
+        self.log.lock().unwrap().failure = Some((ThreadId(task.0), phase));
+    }
     /// A base holding `files`, and an unskewed namespace.
     pub fn new(files: &[(&[u8], &[u8])]) -> Self {
         Self::build(files, None, false)
@@ -427,8 +481,13 @@ impl Harness {
 
         let log = Arc::new(Mutex::new(Recording::default()));
         let namespace: Box<dyn NamespaceSession + Send> = if receipts {
-            Box::new(Receipts { inner: namespace, log: log.clone() })
-        } else { namespace };
+            Box::new(Receipts {
+                inner: namespace,
+                log: log.clone(),
+            })
+        } else {
+            namespace
+        };
         let op = Arc::new(Mutex::new(None));
         let scripted = Arc::new(Mutex::new(Vec::new()));
         let idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -510,31 +569,64 @@ impl Harness {
     /// Register a stopped child through the normal inheritance path.
     #[allow(dead_code)]
     pub fn child(&mut self, id: u64) -> TaskId {
-        let child = TaskId(TaskIdentity { native_id: id, generation: id });
-        self.supervisor.handle_event(TraceEvent::Child {
-            parent: task(), child: ProcessHandle(child), kind: umbra_core::ChildKind::Spawn,
-        }).unwrap();
+        self.child_kind(id, umbra_core::ChildKind::Spawn)
+    }
+
+    #[allow(dead_code)]
+    pub fn child_kind(&mut self, id: u64, kind: umbra_core::ChildKind) -> TaskId {
+        let child = TaskId(TaskIdentity {
+            native_id: id,
+            generation: id,
+        });
+        self.supervisor
+            .handle_event(TraceEvent::Child {
+                parent: task(),
+                child: ProcessHandle(child),
+                kind,
+            })
+            .unwrap();
         child
+    }
+
+    #[allow(dead_code)]
+    pub fn resolved_contexts(&self) -> Vec<ProcessContext> {
+        self.log.lock().unwrap().resolved_contexts.clone()
     }
 
     /// Keep each scripted operand tied to its saved entry, including deferred decode.
     #[allow(dead_code)]
     pub fn entry_for(&mut self, task: TaskId, operation: FsOp) -> Result<()> {
+        self.entry_with_flags(task, operation, 0)
+    }
+
+    #[allow(dead_code)]
+    pub fn entry_with_flags(&mut self, task: TaskId, operation: FsOp, flags: u64) -> Result<()> {
         let mut script = self.scripted.lock().unwrap();
         let index = script.len() as u64;
         script.push(operation);
         drop(script);
+        let mut registers = vec![0; 272];
+        registers[16 * 8..17 * 8].copy_from_slice(&5_u64.to_le_bytes());
+        registers[8..16].copy_from_slice(&flags.to_le_bytes());
+        registers[31 * 8..32 * 8].copy_from_slice(&index.to_le_bytes());
         self.supervisor.handle_event(TraceEvent::SyscallEntry {
-            task, thread: ThreadId(task.0),
-            registers: RegisterSet::new(Architecture::Aarch64, index.to_le_bytes().to_vec()).unwrap(),
+            task,
+            thread: ThreadId(task.0),
+            registers: RegisterSet::new(Architecture::Aarch64, registers).unwrap(),
         })
     }
 
     #[allow(dead_code)]
     pub fn outcome_for(&mut self, task: TaskId, outcome: OperationOutcome) -> Result<()> {
-        self.log.lock().unwrap().events.push(Recorded::Namespace(format!("outcome {task:?} {outcome:?}")));
+        self.log
+            .lock()
+            .unwrap()
+            .events
+            .push(Recorded::Namespace(format!("outcome {task:?} {outcome:?}")));
         self.supervisor.handle_event(TraceEvent::SyscallExit {
-            task, thread: ThreadId(task.0), outcome,
+            task,
+            thread: ThreadId(task.0),
+            outcome,
         })
     }
 
@@ -588,12 +680,18 @@ impl Harness {
     /// Unified namespace/platform sequence; errors have no successful-return receipt.
     #[allow(dead_code)]
     pub fn receipts(&self) -> Vec<String> {
-        self.log.lock().unwrap().events.iter().map(|event| match event {
-            Recorded::Namespace(value) => value.clone(),
-            Recorded::Resume(command) => format!("resume {:?}", command.thread),
-            Recorded::SetRegisters(thread) => format!("registers {thread:?}"),
-            Recorded::Emulate => "emulate".into(),
-        }).collect()
+        self.log
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|event| match event {
+                Recorded::Namespace(value) => value.clone(),
+                Recorded::Resume(command) => format!("resume {:?}", command.thread),
+                Recorded::SetRegisters(thread) => format!("registers {thread:?}"),
+                Recorded::Emulate => "emulate".into(),
+            })
+            .collect()
     }
 
     /// The resume commands issued after `mark`.
@@ -662,13 +760,13 @@ pub fn idle_namespace(
 ) -> Box<dyn NamespaceSession + Send> {
     let log = Arc::new(Mutex::new(Recording::default()));
     let op = Arc::new(Mutex::new(None));
-        let scripted = Arc::new(Mutex::new(Vec::new()));
+    let scripted = Arc::new(Mutex::new(Vec::new()));
     let idle = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let platform = || Platform {
         idle: idle.clone(),
         log: log.clone(),
         op: op.clone(),
-                    scripted: scripted.clone(),
+        scripted: scripted.clone(),
     };
     let mut supervisor = Supervisor::with_namespace(
         run_id,
