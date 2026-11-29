@@ -719,3 +719,92 @@ fn f311_deny_then_peer() {
         2
     );
 }
+
+#[test]
+fn f311_mutation_fifo_records() {
+    use std::os::unix::fs::PermissionsExt;
+    use umbra_core::{JournalIntent, JournalPayload};
+    let mut h = Harness::with_receipts(&[]);
+    let tasks = [TaskId(h.thread().0), h.child(2), h.child(3)];
+    for (task, name) in tasks.into_iter().zip(["a", "b", "c"]) {
+        let mut operation = read_open();
+        if let FsOp::Open {
+            path, flags, mode, ..
+        } = &mut operation
+        {
+            *path = BytePath::new(name.as_bytes().to_vec()).unwrap();
+            flags.create = true;
+            flags.write = true;
+            *mode = 0o600;
+        }
+        h.entry_for(task, operation).unwrap();
+    }
+    let mut paths = Vec::new();
+    for (index, task) in tasks.into_iter().enumerate() {
+        let path = h.rewritten_path(task);
+        paths.push(path.clone());
+        let outcome = if index < 2 {
+            std::fs::write(&path, b"created").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            OperationOutcome::Success {
+                return_value: 7 + index as u64,
+            }
+        } else {
+            OperationOutcome::Failure(umbra_core::Errno(13))
+        };
+        h.outcome_for(task, outcome).unwrap();
+    }
+    let journal = h.journal_records();
+    assert!(!journal.iter().any(|r| matches!(
+        r.payload,
+        JournalPayload::Lifecycle(umbra_core::JournalLifecycle::RecoveryRequired)
+    )));
+    let records: Vec<_> = journal
+        .into_iter()
+        .filter(|r| {
+            !matches!(
+                r.payload,
+                JournalPayload::Lifecycle(_) | JournalPayload::Custody(_)
+            )
+        })
+        .collect();
+    assert_eq!(records.len(), 9, "{records:?}");
+    assert!(records.windows(2).all(|w| w[0].sequence < w[1].sequence));
+    for (index, group) in records.chunks_exact(3).enumerate() {
+        let expected_path = [b'/', b'a' + index as u8];
+        assert!(matches!(&group[0].payload, JournalPayload::Prepare {
+            intent: JournalIntent::Create { object, path, directory: false, mode: 0o600 }
+        } if path.as_bytes() == expected_path && object.0 == group[0].operation_id.0));
+        assert_eq!(group[0].operation_id, group[1].operation_id);
+        assert_eq!(group[0].operation_id, group[2].operation_id);
+        let expected = if index < 2 {
+            OperationOutcome::Success {
+                return_value: 7 + index as u64,
+            }
+        } else {
+            OperationOutcome::Failure(umbra_core::Errno(13))
+        };
+        assert_eq!(
+            group[1].payload,
+            JournalPayload::ObservedResult { outcome: expected }
+        );
+        if index < 2 {
+            assert_eq!(group[2].payload, JournalPayload::Commit);
+            assert_eq!(std::fs::read(&paths[index]).unwrap(), b"created");
+            assert_eq!(
+                std::fs::metadata(&paths[index])
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        } else {
+            assert!(matches!(group[2].payload, JournalPayload::Abort { .. }));
+            assert!(!paths[index].exists());
+        }
+    }
+    assert_ne!(records[0].operation_id, records[3].operation_id);
+    assert_ne!(records[3].operation_id, records[6].operation_id);
+    assert_ne!(records[0].operation_id, records[6].operation_id);
+}

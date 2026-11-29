@@ -85,6 +85,7 @@ enum Recorded {
 struct Recording {
     events: Vec<Recorded>,
     resolved_contexts: Vec<ProcessContext>,
+    rewrites: Vec<(ThreadId, BytePath)>,
     failure: Option<(ThreadId, &'static str)>,
 }
 
@@ -175,10 +176,15 @@ impl TraceControl for Platform {
     }
     fn prepare_rewrite(
         &mut self,
-        _: ThreadId,
+        thread: ThreadId,
         path: &BytePath,
         operation: FsOp,
     ) -> Result<PreparedRewrite> {
+        self.log
+            .lock()
+            .unwrap()
+            .rewrites
+            .push((thread, path.clone()));
         Ok(PreparedRewrite {
             operation: PhysicalOperation {
                 operation,
@@ -591,6 +597,19 @@ impl Harness {
     #[allow(dead_code)]
     pub fn resolved_contexts(&self) -> Vec<ProcessContext> {
         self.log.lock().unwrap().resolved_contexts.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn rewritten_path(&self, task: TaskId) -> std::path::PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        let log = self.log.lock().unwrap();
+        let (_, path) = log
+            .rewrites
+            .iter()
+            .rev()
+            .find(|(thread, _)| *thread == ThreadId(task.0))
+            .expect("admitted rewrite");
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes()))
     }
 
     /// Keep each scripted operand tied to its saved entry, including deferred decode.
