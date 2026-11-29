@@ -393,12 +393,15 @@ fn socket_cleanup_case(unwind: bool) {
         fs::create_dir(&evidence).unwrap();
         fs::write(evidence.join("sentinel"), b"evidence").unwrap();
         let mut owned_path = None;
+        let mut bound = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let (directory, socket) = owner_socket_directory();
             owned_path = Some(directory.path().to_owned());
             let _listener = UnixListener::bind(socket).unwrap();
+            bound = true;
             assert!(!unwind, "injected unwind after bind");
         }));
+        assert!(bound, "socket bind did not complete");
         assert_eq!(result.is_err(), unwind);
         assert!(
             !owned_path.unwrap().exists(),
