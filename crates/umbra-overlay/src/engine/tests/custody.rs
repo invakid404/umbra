@@ -688,3 +688,18 @@ fn r2_prepare_finish_requires_entire_run_receipt() {
         })
         .is_err());
 }
+
+#[test]
+fn f311_prepared_custody_still_refuses() {
+    let (mut f, request, proof) = setup();
+    f.overlay.prepare_finish(proof.clone()).unwrap();
+    let before = reopen(&request);
+    assert_eq!(f.overlay.prepare(OperationId(Uuid::new_v4()), &ResolvedAction::Deny(Errno(1))).unwrap_err().kind, ErrorKind::InvalidState);
+    assert_eq!(f.overlay.idle().unwrap_err().kind, ErrorKind::InvalidState);
+    let operation = super::chown(b"file", Some(0), Some(0), true);
+    assert_eq!(f.overlay.resolve(&f.process, &operation).unwrap_err().kind, ErrorKind::InvalidState);
+    assert!(matches!(reopen(&request).custody.unwrap().record.state, CustodyPhase::FinishPrepared { .. }));
+    assert_eq!(reopen(&request), before);
+    f.overlay.commit_custody(&proof).unwrap();
+    assert!(reopen(&request).clean);
+}
