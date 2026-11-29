@@ -148,6 +148,10 @@ and `admission_only`) in both own-session and CI-only SID-1 modes.
 It excludes `native_tree5` and retains failed samples
 without rerunning them. Each case uses three warmup pairs and thirty alternating
 measured pairs, stopping that workload on a terminal failure.
+The native admission fix for #311 makes `native_tree5` measurable: one invocation
+of the existing harness completed with exit 0, five process exits and four
+successful waits. The four-workload D6 selection above remains unchanged; D6 was
+not re-run for this fix, and this reading makes no performance comparison.
 
 The runner must retain the original frozen baseline from commit
 `c85722bf4bb6f6818f42172e65b4bfce2cae2b17`. Repository variables
