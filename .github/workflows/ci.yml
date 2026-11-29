@@ -64,6 +64,31 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --all-targets
 
+      - name: Shutdown witness clippy
+        run: cargo clippy -p umbra-platform --all-targets --features shutdown-witness -- -D warnings
+
+      - name: Slate workflow reference regression
+        run: cargo test -p umbra-storage-nfs-userspace --test workflow_evidence slate_evidence_root_is_attempt_scoped -- --exact --nocapture --test-threads=1
+
+      - name: Borrowed session guard
+        if: runner.os == 'macOS'
+        run: cargo test -p umbra-platform-macos --lib native::teardown_tests::internal_stop_is_recorded_before_thread_validation -- --exact --nocapture --test-threads=1
+
+      - name: Owner socket directory cleanup
+        if: runner.os == 'macOS'
+        run: |
+          cargo test -p umbra-platform-macos --test owner_loss owner_socket_directory_cleanup_normal -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --test owner_loss owner_socket_directory_cleanup_unwind -- --exact --nocapture --test-threads=1
+
+      - name: Isolation reader completion
+        if: runner.os == 'macOS'
+        run: |
+          cargo test -p umbra-cli --test isolation isolation_reader_delayed_publication -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-cli --test isolation isolation_reader_eof_terminal_bytes -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-cli --test isolation isolation_reader_error_is_loud -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-cli --test isolation isolation_reader_disconnect_is_loud -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-cli --test isolation isolation_reader_deadline_exhausted -- --exact --nocapture --test-threads=1
+
       - name: Managed cleanup protocol and simultaneous admission
         run: |
           cargo test -p umbra-platform --lib provider::closing::tests::cleanup_owner_tests::r2_cleanup_before_kill_phase -- --exact --nocapture

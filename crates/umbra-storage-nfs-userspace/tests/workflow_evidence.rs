@@ -119,10 +119,10 @@ fn slate_evidence_root_is_attempt_scoped() {
                 ));
             }
         }
-        if value.contains("slate-evidence") || (key.1 == "name" && key.0.starts_with("Upload")) {
-            if expand(value, "1") == expand(value, "2") {
-                failures.push(format!("{} / {} collides across attempts", key.0, key.1));
-            }
+        if (value.contains("slate-evidence") || (key.1 == "name" && key.0.starts_with("Upload")))
+            && expand(value, "1") == expand(value, "2")
+        {
+            failures.push(format!("{} / {} collides across attempts", key.0, key.1));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
