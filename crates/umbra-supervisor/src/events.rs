@@ -288,6 +288,16 @@ impl Supervisor {
     }
 
     fn dispatch(&mut self, event: TraceEvent) -> Result<()> {
+        if matches!(
+            self.native_admission.slot,
+            crate::native_admission::Slot::Closing
+        ) {
+            return Err(error(
+                ErrorKind::InvalidState,
+                "supervisor.admission",
+                "native admission is closed",
+            ));
+        }
         self.admit_during_routed_effect(&event)?;
         match event {
             TraceEvent::SpawnPrepare { token, plan } => {
@@ -2109,6 +2119,17 @@ impl Supervisor {
     /// inventory and parent collection are still required before releasing writer
     /// authority; this result alone cannot establish closure.
     pub fn terminate_tree(&mut self, policy: TerminationPolicy) -> Result<()> {
+        if self
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.descriptor_floor)
+            .is_none()
+        {
+            // Cancellation ends volatile admission before disposing of the tree.
+            // Keep prepared operations for the existing reconciliation path.
+            self.native_admission.slot = crate::native_admission::Slot::Closing;
+            self.native_admission.held.clear();
+        }
         self.filesystem_queries.clear();
         let Some(process) = self.state.processes.root else {
             return Ok(());
@@ -3651,7 +3672,8 @@ mod tests {
 
     #[test]
     fn f311_routed_admission_unchanged() {
-        let mut h = crate::native_test_support::Harness::with_receipts(&[(b"file", b"contents")]);
+        let mut h =
+            crate::native_test_support::Harness::with_routed_receipts(&[(b"file", b"contents")]);
         let root = TaskId(h.thread().0);
         let peer = h.child(2);
         h.supervisor.budget.as_mut().unwrap().descriptor_floor = Some(64);
@@ -3669,7 +3691,10 @@ mod tests {
         let error = h.entry_for(peer, operation()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidState);
         assert_eq!(error.operation, "supervisor.routing");
-        assert_eq!(error.context, "an event arrived between a routed operation's entry and its exit");
+        assert_eq!(
+            error.context,
+            "an event arrived between a routed operation's entry and its exit"
+        );
         assert!(h.resumes_since(mark).is_empty());
         assert_eq!(
             h.receipts()

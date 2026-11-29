@@ -524,16 +524,34 @@ fn f311_storage_failure_fail_closes() {
     h.entry_for(root, create).unwrap();
     std::fs::write(h.rewritten_path(root), b"created").unwrap();
     h.entry_for(peer, read_open()).unwrap();
-    let retained = h.shadow_root.with_file_name("retained-root");
-    std::fs::rename(&h.shadow_root, &retained).unwrap();
+    // Flush traverses the entire run. A physical symlink is refused by storage
+    // before opening it, even though the owner file itself can be corroborated.
+    let obstacle = h.shadow_root.join("flush-obstacle");
+    std::os::unix::fs::symlink("missing", &obstacle).unwrap();
     let mark = h.mark();
-    assert!(h.outcome_for(root, OperationOutcome::Success { return_value: 7 }).is_err());
+    assert!(
+        h.outcome_for(root, OperationOutcome::Success { return_value: 7 })
+            .is_err()
+    );
     assert!(h.supervisor.is_poisoned());
-    assert_eq!(h.supervisor.state().lifecycle, umbra_supervisor::RunLifecycle::RecoveryRequired);
+    assert_eq!(
+        h.supervisor.state().lifecycle,
+        umbra_supervisor::RunLifecycle::RecoveryRequired
+    );
     assert!(h.resumes_since(mark).is_empty());
-    assert_eq!(h.receipts().iter().filter(|s| s.starts_with("prepare ok")).count(), 1);
-    assert!(!h.journal_records().iter().any(|r| matches!(r.payload, umbra_core::JournalPayload::Commit)));
-    std::fs::rename(retained, &h.shadow_root).unwrap();
+    assert_eq!(
+        h.receipts()
+            .iter()
+            .filter(|s| s.starts_with("prepare ok"))
+            .count(),
+        1
+    );
+    assert!(
+        !h.journal_records()
+            .iter()
+            .any(|r| matches!(r.payload, umbra_core::JournalPayload::Commit))
+    );
+    std::fs::remove_file(obstacle).unwrap();
 }
 
 #[test]

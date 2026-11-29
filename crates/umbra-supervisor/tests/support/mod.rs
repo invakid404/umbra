@@ -637,6 +637,11 @@ impl Harness {
         Self::build(files, None, true)
     }
 
+    #[allow(dead_code)]
+    pub fn with_routed_receipts(files: &[(&[u8], &[u8])]) -> Self {
+        Self::build_with_mode(files, None, true, None, true)
+    }
+
     fn build(files: &[(&[u8], &[u8])], skew: Option<Errno>, receipts: bool) -> Self {
         Self::build_with_journal(files, skew, receipts, None)
     }
@@ -666,6 +671,16 @@ impl Harness {
         receipts: bool,
         control: Option<&std::path::Path>,
     ) -> Self {
+        Self::build_with_mode(files, skew, receipts, control, false)
+    }
+
+    fn build_with_mode(
+        files: &[(&[u8], &[u8])],
+        skew: Option<Errno>,
+        receipts: bool,
+        control: Option<&std::path::Path>,
+        routed: bool,
+    ) -> Self {
         let base_dir = tempfile::tempdir().unwrap();
         let shadow_dir = tempfile::tempdir().unwrap();
 
@@ -686,7 +701,7 @@ impl Harness {
         )
         .unwrap();
 
-        let (shadow, binding, lease) = open_storage(&shadow_dir);
+        let (shadow, mut binding, lease) = open_storage(&shadow_dir);
         // Hoisted before `binding` moves into `SessionConfig`, and then used by
         // every layer: the storage run, the journal, the session context, the
         // recovery inventory and the supervisor all name one run. In production
@@ -696,6 +711,9 @@ impl Harness {
         // test assert across two unrelated runs.
         let run_id = binding.run_id;
         let shadow_root = native(binding.root.physical_path.as_ref().unwrap());
+        if routed {
+            binding.root.physical_path = None;
+        }
         let journal = MemoryJournal::new(run_id, lease.epoch);
         let records = journal.records.clone();
         let (journal, inventory): (Box<dyn umbra_journal::Journal + Send>, _) =
