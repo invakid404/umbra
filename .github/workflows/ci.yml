@@ -450,6 +450,52 @@ jobs:
           git diff --stat -- experiments/fixtures/umbra-fix-227-observer-providers/Cargo.lock
           cargo build --locked --manifest-path experiments/fixtures/umbra-fix-227-observer-providers/Cargo.toml --target-dir "$GITHUB_WORKSPACE/target"
           cargo test -p umbra-supervisor --test observer_failure -- --nocapture --test-threads=1
+      - name: Owner loss long TMPDIR
+        run: |
+          for case in supervisor_exit_before_launch_with_retained_socket supervisor_exit_with_retained_socket; do
+            test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+            base=$(mktemp -d /private/tmp/ukq-XXXXXXXX)
+            test "${#base}" -eq 25
+            component=$(printf '%96s' '' | tr ' ' 'l')
+            tmp="$base/$component"
+            mkdir "$tmp"
+            evidence=$(mktemp -d "$tmp/e-XXXXXXXX")
+            test "${#tmp}" -eq 122
+            test "${#evidence}" -eq 133
+            case "$case" in
+              supervisor_exit_before_launch_with_retained_socket) leaf=before-launch ;;
+              supervisor_exit_with_retained_socket) leaf=retained-peer ;;
+            esac
+            socket="$evidence/$leaf/socket"
+            test "${#socket}" -eq 154
+            test ! -e "$evidence/$leaf"
+            printf 'case=%s mode=long run=%s attempt=%s B=%s T=%s E=%s socket_bytes=%s\n' "$case" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$base" "$tmp" "$evidence" "${#socket}" | tee "$base/manifest.txt"
+            printf '[env.TMPDIR]\nvalue = "%s"\nforce = true\n[env.UMBRA_FIX264_EVIDENCE]\nvalue = "%s"\nforce = true\n[env.UMBRA_INTEGRATION_REQUIRED]\nvalue = "1"\nforce = true\n' "$tmp" "$evidence" > "$base/config.toml"
+            cargo test --config "$base/config.toml" -p umbra-platform-macos --test owner_loss "$case" -- --exact --nocapture --test-threads=1
+          done
+      - name: Owner loss short TMPDIR
+        run: |
+          for case in supervisor_exit_before_launch_with_retained_socket supervisor_exit_with_retained_socket; do
+            test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+            base=$(mktemp -d /private/tmp/ukq-XXXXXXXX)
+            test "${#base}" -eq 25
+            component=$(printf '%1s' '' | tr ' ' 'l')
+            tmp="$base/$component"
+            mkdir "$tmp"
+            evidence=$(mktemp -d "$tmp/e-XXXXXXXX")
+            test "${#tmp}" -eq 27
+            test "${#evidence}" -eq 38
+            case "$case" in
+              supervisor_exit_before_launch_with_retained_socket) leaf=before-launch ;;
+              supervisor_exit_with_retained_socket) leaf=retained-peer ;;
+            esac
+            socket="$evidence/$leaf/socket"
+            test "${#socket}" -eq 59
+            test ! -e "$evidence/$leaf"
+            printf 'case=%s mode=short run=%s attempt=%s B=%s T=%s E=%s socket_bytes=%s\n' "$case" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$base" "$tmp" "$evidence" "${#socket}" | tee "$base/manifest.txt"
+            printf '[env.TMPDIR]\nvalue = "%s"\nforce = true\n[env.UMBRA_FIX264_EVIDENCE]\nvalue = "%s"\nforce = true\n[env.UMBRA_INTEGRATION_REQUIRED]\nvalue = "1"\nforce = true\n' "$tmp" "$evidence" > "$base/config.toml"
+            cargo test --config "$base/config.toml" -p umbra-platform-macos --test owner_loss "$case" -- --exact --nocapture --test-threads=1
+          done
       - name: Qualify exit notification before parent wait
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
