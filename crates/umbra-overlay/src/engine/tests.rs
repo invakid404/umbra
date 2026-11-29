@@ -9068,13 +9068,11 @@ fn f311_real_pending_still_refuses() {
         f.overlay.resolve(&f.process, &operation).unwrap_err().kind,
         ErrorKind::InvalidState
     );
-    assert_eq!(
-        f.overlay
-            .prepare(OperationId(Uuid::new_v4()), &action)
-            .unwrap_err()
-            .kind,
-        ErrorKind::InvalidState
-    );
+    let refusal = f.overlay
+        .prepare(OperationId(Uuid::new_v4()), &action)
+        .unwrap_err();
+    assert_eq!(refusal.kind, ErrorKind::InvalidState);
+    assert_eq!(refusal.context, "transaction pending or recovery required");
     assert_eq!(f.overlay.pending.as_ref().unwrap().id, pending);
     assert_eq!(f.log.lock().unwrap().records, records);
     f.overlay
@@ -9100,13 +9098,11 @@ fn f311_recovery_required_still_refuses() {
         .is_err());
     let records = f.log.lock().unwrap().records.clone();
     assert!(f.overlay.poisoned);
-    assert_eq!(
-        f.overlay
-            .prepare(OperationId(Uuid::new_v4()), &action)
-            .unwrap_err()
-            .kind,
-        ErrorKind::InvalidState
-    );
+    let refusal = f.overlay
+        .prepare(OperationId(Uuid::new_v4()), &action)
+        .unwrap_err();
+    assert_eq!(refusal.kind, ErrorKind::InvalidState);
+    assert_eq!(refusal.context, "transaction pending or recovery required");
     assert_eq!(
         f.overlay.resolve(&f.process, &operation).unwrap_err().kind,
         ErrorKind::InvalidState
