@@ -1701,7 +1701,10 @@ SIGTERM from a terminal or a process-group kill and ends with its owner (#205).
 Provider loss to SIGKILL (#205 R2), and the guardian-loss residuals in #199 and
 #202, remain; this does not implement #268's public cancellation API.
 
-CI runs `owner_loss` only with `UMBRA_INTEGRATION_REQUIRED` on self-hosted
-native-qualification. The default-options 35-second native/routed control is
+CI runs the provider cases in `owner_loss` with `UMBRA_INTEGRATION_REQUIRED` on
+self-hosted native-qualification, including forced long and short temporary and
+evidence roots. Their socket uses a separately owned short directory under
+`/private/tmp`, removed after helper reaping. The normal/unwind directory cleanup
+cases bind ordinary sockets and run on hosted macOS without tracing permission. The default-options 35-second native/routed control is
 `fix_264_default_idle_survives` in the self-hosted userspace suite. Scripted clocks,
 partial-progress adapters and task-registration policy tests execute on hosted Rust.

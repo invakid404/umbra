@@ -346,6 +346,9 @@ fn internal_resume_error_accepts_answering_stop() {
 fn internal_stop_is_recorded_before_thread_validation() {
     let (rsp, mut peer) = Rsp::retirement_test_pair();
     let mut session = session(std::process::id() as i32, rsp);
+    // This session borrows the test process; never tear that process down.
+    session.done = true;
+    session.torn_down = true;
     session.stopped = true;
     let instruction = [0u8; 4];
     packet(&mut peer, "OK");
@@ -353,6 +356,4 @@ fn internal_stop_is_recorded_before_thread_validation() {
     packet(&mut peer, "T05");
     assert!(session.run_to(instruction.as_ptr() as u64).is_err());
     assert!(session.stopped);
-    // This session borrows the test process; never tear that process down.
-    session.torn_down = true;
 }

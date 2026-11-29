@@ -298,7 +298,12 @@ It compiles
 `experiments/fixtures/umbra-isolation-fixture.c` and the signal observer at test
 time, and runs when `UMBRA_TEST_ISOLATION` or `UMBRA_INTEGRATION_REQUIRED` is set.
 Two `jobc_` cases run anywhere: they check, without a run, how the sampler below
-selects its readings and how the harness judges its log. The other cases fall
+selects its readings and how the harness judges its log. Five `isolation_reader_`
+cases also run without provider qualification: they exercise stderr completion,
+terminal bytes, read errors, disconnects and the original finish deadline. The
+reader publishes captured bytes before reporting EOF; finish waits only within
+its existing deadline and reports incomplete capture loudly after saving the
+outcome. The provider cases fall
 into two groups:
 
 - **`sid1_` cases.** They need launchd's session and are qualified by name on

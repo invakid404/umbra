@@ -27,10 +27,11 @@ fn owner_process() {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    let listener = UnixListener::bind(dir.join("socket")).unwrap();
+    let socket = std::env::var_os("UMBRA_FIX293_SOCKET").expect("owned socket path");
+    let listener = UnixListener::bind(&socket).unwrap();
     let mut provider = Command::new(env!("CARGO_BIN_EXE_umbra-platform-macos"))
         .arg("--umbra-socket")
-        .arg(dir.join("socket"))
+        .arg(&socket)
         .args(["--umbra-timeout-ms", "10000"])
         .stderr(fs::File::create(dir.join("provider.log")).unwrap())
         .spawn()
@@ -178,6 +179,38 @@ impl Drop for Recovery {
         }
     }
 }
+fn owner_socket_directory() -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::os::unix::ffi::OsStrExt;
+    let directory = tempfile::Builder::new()
+        .prefix("uk-")
+        .rand_bytes(8)
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = directory.path().join("socket");
+    assert!(socket.as_os_str().as_bytes().len() <= 31);
+    (directory, socket)
+}
+
+// Declared after the socket directory: reap the helper before removing its path.
+struct OwnerChild(std::process::Child);
+impl std::ops::Deref for OwnerChild {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for OwnerChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl Drop for OwnerChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn loss(duplicate: bool, before_launch: bool) {
     if !qualified() {
         eprintln!("SKIP: owner loss requires UMBRA_INTEGRATION_REQUIRED");
@@ -203,10 +236,23 @@ fn loss(duplicate: bool, before_launch: bool) {
         "eof"
     });
     fs::create_dir(&dir).unwrap();
+    let (socket_directory, socket) = owner_socket_directory();
+    let socket_root = socket_directory.path().to_owned();
+    fs::write(
+        dir.join("socket-path.txt"),
+        socket.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    eprintln!(
+        "owned socket={} bytes={}",
+        socket.display(),
+        socket.as_os_str().as_encoded_bytes().len()
+    );
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "owner_process", "--nocapture"])
         .env("UMBRA_FIX264_OWNER_DIR", dir.as_path())
+        .env("UMBRA_FIX293_SOCKET", &socket)
         .stdin(Stdio::piped());
     if duplicate {
         command.env("UMBRA_FIX264_DUP", "1");
@@ -214,7 +260,7 @@ fn loss(duplicate: bool, before_launch: bool) {
     if before_launch {
         command.env("UMBRA_FIX264_BEFORE_LAUNCH", "1");
     }
-    let mut owner = command.spawn().unwrap();
+    let mut owner = OwnerChild(command.spawn().unwrap());
     let ready = dir.as_path().join("ready");
     let deadline = Instant::now() + Duration::from_secs(15);
     while !ready.exists() && Instant::now() < deadline {
@@ -313,6 +359,12 @@ fn loss(duplicate: bool, before_launch: bool) {
     }
     let _ = owner.kill();
     let _ = owner.wait();
+    drop(owner);
+    drop(socket_directory);
+    assert!(
+        !socket_root.exists(),
+        "owned socket directory removed after reaping"
+    );
     assert!(confirmed, "owner-loss cleanup not confirmed within 4s");
 }
 #[test]
@@ -327,4 +379,48 @@ fn transport_eof_while_supervisor_lives() {
 #[test]
 fn supervisor_exit_before_launch_with_retained_socket() {
     loss(true, true);
+}
+
+fn socket_cleanup_case(unwind: bool) {
+    for component in ["short".to_owned(), "l".repeat(133)] {
+        let adjacent = tempfile::Builder::new()
+            .prefix("uk-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        fs::write(adjacent.path().join("sentinel"), b"adjacent").unwrap();
+        let evidence_owner = tempfile::tempdir().unwrap();
+        let evidence = evidence_owner.path().join(component);
+        fs::create_dir(&evidence).unwrap();
+        fs::write(evidence.join("sentinel"), b"evidence").unwrap();
+        let mut owned_path = None;
+        let mut bound = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (directory, socket) = owner_socket_directory();
+            owned_path = Some(directory.path().to_owned());
+            let _listener = UnixListener::bind(socket).unwrap();
+            bound = true;
+            assert!(!unwind, "injected unwind after bind");
+        }));
+        assert!(bound, "socket bind did not complete");
+        assert_eq!(result.is_err(), unwind);
+        assert!(
+            !owned_path.unwrap().exists(),
+            "owned directory survived cleanup"
+        );
+        assert_eq!(
+            fs::read(adjacent.path().join("sentinel")).unwrap(),
+            b"adjacent"
+        );
+        assert_eq!(fs::read(evidence.join("sentinel")).unwrap(), b"evidence");
+    }
+}
+
+#[test]
+fn owner_socket_directory_cleanup_normal() {
+    socket_cleanup_case(false);
+}
+
+#[test]
+fn owner_socket_directory_cleanup_unwind() {
+    socket_cleanup_case(true);
 }
