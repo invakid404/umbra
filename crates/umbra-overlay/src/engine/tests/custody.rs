@@ -694,7 +694,8 @@ fn f311_prepared_custody_still_refuses() {
     let (mut f, request, proof) = setup();
     f.overlay.prepare_finish(proof.clone()).unwrap();
     let before = reopen(&request);
-    let refusal = f.overlay
+    let refusal = f
+        .overlay
         .prepare(OperationId(Uuid::new_v4()), &ResolvedAction::Deny(Errno(1)))
         .unwrap_err();
     assert_eq!(refusal.kind, ErrorKind::InvalidState);
