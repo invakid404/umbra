@@ -702,6 +702,34 @@ pub(crate) fn scripted_unconfirmed_final() -> (Accepted, Final) {
     (accepted, final_state)
 }
 
+/// Qualification-only evidence, independent of inventory enumeration.
+#[cfg(feature = "shutdown-witness")]
+#[doc(hidden)]
+pub fn witness(record: serde_json::Value) {
+    use std::io::Write;
+    static WRITER_INSTANCE: std::sync::OnceLock<Nonce> = std::sync::OnceLock::new();
+    let Some(path) = std::env::var_os("UMBRA_FIX_271_EVIDENCE_FILE") else {
+        return;
+    };
+    let mut record = record;
+    record["version"] = "shutdown-witness-v1".into();
+    record["writer_pid"] = std::process::id().into();
+    record["writer_instance"] = WRITER_INSTANCE
+        .get_or_init(Nonce::new_v4)
+        .to_string()
+        .into();
+    record["thread"] = format!("{:?}", std::thread::current().id()).into();
+    let mut bytes = serde_json::to_vec(&record).expect("qualification evidence encoding");
+    bytes.push(b'\n');
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("qualification evidence file");
+    file.write_all(&bytes)
+        .expect("qualification evidence write");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,32 +936,4 @@ mod tests {
         assert!(slot.capture_birth(Some((10, 21))).is_err());
         assert!(ledger.freeze(Nonce::new_v4(), Duration::ZERO).is_err());
     }
-}
-
-/// Qualification-only evidence, independent of inventory enumeration.
-#[cfg(feature = "shutdown-witness")]
-#[doc(hidden)]
-pub fn witness(record: serde_json::Value) {
-    use std::io::Write;
-    static WRITER_INSTANCE: std::sync::OnceLock<Nonce> = std::sync::OnceLock::new();
-    let Some(path) = std::env::var_os("UMBRA_FIX_271_EVIDENCE_FILE") else {
-        return;
-    };
-    let mut record = record;
-    record["version"] = "shutdown-witness-v1".into();
-    record["writer_pid"] = std::process::id().into();
-    record["writer_instance"] = WRITER_INSTANCE
-        .get_or_init(Nonce::new_v4)
-        .to_string()
-        .into();
-    record["thread"] = format!("{:?}", std::thread::current().id()).into();
-    let mut bytes = serde_json::to_vec(&record).expect("qualification evidence encoding");
-    bytes.push(b'\n');
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .expect("qualification evidence file");
-    file.write_all(&bytes)
-        .expect("qualification evidence write");
 }

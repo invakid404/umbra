@@ -310,7 +310,13 @@ It compiles
 time, and runs when `UMBRA_TEST_ISOLATION` or `UMBRA_INTEGRATION_REQUIRED` is set.
 On macOS arm64, the two `jobc_` cases need no debugger permission or SID-1 session:
 they check how the sampler selects readings and how the harness judges its log.
-The selection case requires a C compiler. The other cases fall into two groups:
+The selection case requires a C compiler. Five `isolation_reader_`
+cases also run without provider qualification: they exercise stderr completion,
+terminal bytes, read errors, disconnects and the original finish deadline. The
+reader publishes captured bytes before reporting EOF; finish waits only within
+its existing deadline and reports incomplete capture loudly after saving the
+outcome. The provider cases fall
+into two groups:
 
 - **`sid1_` cases.** They need launchd's session and are qualified by name on
   CI's self-hosted runner. Worker terminal sessions cannot qualify them and

@@ -64,6 +64,31 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --all-targets
 
+      - name: Shutdown witness clippy
+        run: cargo clippy -p umbra-platform --all-targets --features shutdown-witness -- -D warnings
+
+      - name: Slate workflow reference regression
+        run: cargo test -p umbra-storage-nfs-userspace --test workflow_evidence slate_evidence_root_is_attempt_scoped -- --exact --nocapture --test-threads=1
+
+      - name: Borrowed session guard
+        if: runner.os == 'macOS'
+        run: cargo test -p umbra-platform-macos --lib native::teardown_tests::internal_stop_is_recorded_before_thread_validation -- --exact --nocapture --test-threads=1
+
+      - name: Owner socket directory cleanup
+        if: runner.os == 'macOS'
+        run: |
+          cargo test -p umbra-platform-macos --test owner_loss owner_socket_directory_cleanup_normal -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --test owner_loss owner_socket_directory_cleanup_unwind -- --exact --nocapture --test-threads=1
+
+      - name: Isolation reader completion
+        if: runner.os == 'macOS'
+        run: |
+          cargo test -p umbra-cli --test isolation isolation_reader_delayed_publication -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-cli --test isolation isolation_reader_eof_terminal_bytes -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-cli --test isolation isolation_reader_error_is_loud -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-cli --test isolation isolation_reader_disconnect_is_loud -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-cli --test isolation isolation_reader_deadline_exhausted -- --exact --nocapture --test-threads=1
+
       - name: Managed cleanup protocol and simultaneous admission
         run: |
           cargo test -p umbra-platform --lib provider::closing::tests::cleanup_owner_tests::r2_cleanup_before_kill_phase -- --exact --nocapture
@@ -455,6 +480,52 @@ jobs:
           git diff --stat -- experiments/fixtures/umbra-fix-227-observer-providers/Cargo.lock
           cargo build --locked --manifest-path experiments/fixtures/umbra-fix-227-observer-providers/Cargo.toml --target-dir "$GITHUB_WORKSPACE/target"
           cargo test -p umbra-supervisor --test observer_failure -- --nocapture --test-threads=1
+      - name: Owner loss long TMPDIR
+        run: |
+          for case in supervisor_exit_before_launch_with_retained_socket supervisor_exit_with_retained_socket; do
+            test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+            base=$(mktemp -d /private/tmp/ukq-XXXXXXXX)
+            test "${#base}" -eq 25
+            component=$(printf '%96s' '' | tr ' ' 'l')
+            tmp="$base/$component"
+            mkdir "$tmp"
+            evidence=$(mktemp -d "$tmp/e-XXXXXXXX")
+            test "${#tmp}" -eq 122
+            test "${#evidence}" -eq 133
+            case "$case" in
+              supervisor_exit_before_launch_with_retained_socket) leaf=before-launch ;;
+              supervisor_exit_with_retained_socket) leaf=retained-peer ;;
+            esac
+            socket="$evidence/$leaf/socket"
+            test "${#socket}" -eq 154
+            test ! -e "$evidence/$leaf"
+            printf 'case=%s mode=long run=%s attempt=%s B=%s T=%s E=%s socket_bytes=%s\n' "$case" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$base" "$tmp" "$evidence" "${#socket}" | tee "$base/manifest.txt"
+            printf '[env.TMPDIR]\nvalue = "%s"\nforce = true\n[env.UMBRA_FIX264_EVIDENCE]\nvalue = "%s"\nforce = true\n[env.UMBRA_INTEGRATION_REQUIRED]\nvalue = "1"\nforce = true\n' "$tmp" "$evidence" > "$base/config.toml"
+            cargo test --config "$base/config.toml" -p umbra-platform-macos --test owner_loss "$case" -- --exact --nocapture --test-threads=1
+          done
+      - name: Owner loss short TMPDIR
+        run: |
+          for case in supervisor_exit_before_launch_with_retained_socket supervisor_exit_with_retained_socket; do
+            test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+            base=$(mktemp -d /private/tmp/ukq-XXXXXXXX)
+            test "${#base}" -eq 25
+            component=$(printf '%1s' '' | tr ' ' 'l')
+            tmp="$base/$component"
+            mkdir "$tmp"
+            evidence=$(mktemp -d "$tmp/e-XXXXXXXX")
+            test "${#tmp}" -eq 27
+            test "${#evidence}" -eq 38
+            case "$case" in
+              supervisor_exit_before_launch_with_retained_socket) leaf=before-launch ;;
+              supervisor_exit_with_retained_socket) leaf=retained-peer ;;
+            esac
+            socket="$evidence/$leaf/socket"
+            test "${#socket}" -eq 59
+            test ! -e "$evidence/$leaf"
+            printf 'case=%s mode=short run=%s attempt=%s B=%s T=%s E=%s socket_bytes=%s\n' "$case" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$base" "$tmp" "$evidence" "${#socket}" | tee "$base/manifest.txt"
+            printf '[env.TMPDIR]\nvalue = "%s"\nforce = true\n[env.UMBRA_FIX264_EVIDENCE]\nvalue = "%s"\nforce = true\n[env.UMBRA_INTEGRATION_REQUIRED]\nvalue = "1"\nforce = true\n' "$tmp" "$evidence" > "$base/config.toml"
+            cargo test --config "$base/config.toml" -p umbra-platform-macos --test owner_loss "$case" -- --exact --nocapture --test-threads=1
+          done
       - name: Qualify exit notification before parent wait
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
@@ -923,8 +994,8 @@ jobs:
           rustc --edition 2021 -O experiments/fixtures/umbra-slate-r13-lock.rs -C "link-arg=$fixture_dir/c13-bridge.o" -o "$fixture_dir/c13-rust-lock"
           echo "UMBRA_C13_C_PATH=$fixture_dir/c13-primitives" >> "$GITHUB_ENV"
           echo "UMBRA_C13_RUST_PATH=$fixture_dir/c13-rust-lock" >> "$GITHUB_ENV"
-          mkdir -p "/tmp/slate-evidence-$GITHUB_RUN_ID"
-          echo "UMBRA_SLATE_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID" >> "$GITHUB_ENV"
+          mkdir -p "/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "UMBRA_SLATE_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_TOY_PATH=$fixture_dir/umbra-userspace-toy" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_LISTING_PATH=$fixture_dir/umbra-userspace-listing" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_LISTING_PROJECT_PATH=$fixture_dir/umbra-userspace-listing-project" >> "$GITHUB_ENV"
@@ -1008,7 +1079,7 @@ jobs:
           clang -arch arm64 -O1 -DC15_HELPER experiments/fixtures/umbra-slate-r15-alias.c -o "$GITHUB_WORKSPACE/target/debug/c15-helper"
           echo "UMBRA_C15_PATH=$GITHUB_WORKSPACE/target/debug/c15-alias" >> "$GITHUB_ENV"
           echo "UMBRA_C15_HELPER=$GITHUB_WORKSPACE/target/debug/c15-helper" >> "$GITHUB_ENV"
-          echo "UMBRA_SLATE_R15_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID/rank15-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+          echo "UMBRA_SLATE_R15_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/rank15-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
 
       - name: Build pinned rank-14 SQLite fixture
         run: |
@@ -1016,7 +1087,7 @@ jobs:
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo build --locked --manifest-path experiments/fixtures/umbra-slate-r14-sqlite/Cargo.toml --target-dir "$GITHUB_WORKSPACE/target"
           echo "UMBRA_SLATE_R14_PATH=$GITHUB_WORKSPACE/target/debug/umbra-slate-r14-sqlite" >> "$GITHUB_ENV"
-          echo "UMBRA_SLATE_R14_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID/rank14-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+          echo "UMBRA_SLATE_R14_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/rank14-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
 
       - name: Build rank-17 native watcher fixtures
         run: |
@@ -1026,7 +1097,7 @@ jobs:
           cc -Wall -Wextra -Werror experiments/fixtures/umbra-slate-r17-vnode.c -o "$GITHUB_WORKSPACE/target/debug/umbra-slate-r17-vnode"
           echo "UMBRA_R17_NOTIFY_PATH=$GITHUB_WORKSPACE/target/debug/umbra-slate-r17-notify" >> "$GITHUB_ENV"
           echo "UMBRA_R17_VNODE_PATH=$GITHUB_WORKSPACE/target/debug/umbra-slate-r17-vnode" >> "$GITHUB_ENV"
-          echo "UMBRA_SLATE_R17_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID/rank17-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+          echo "UMBRA_SLATE_R17_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/rank17-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
 
       - name: Build pinned rank-16 publication fixture
         run: |
@@ -1116,13 +1187,13 @@ jobs:
 
       - name: Signal return-window rate reading
         env:
-          UMBRA_F284_RATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}/fix284-rate-${{ github.run_attempt }}.jsonl
+          UMBRA_F284_RATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/fix284-rate-${{ github.run_attempt }}.jsonl
         run: |
           cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run signals284::f284_return_window_rate -- --exact --ignored --nocapture --test-threads=1
 
       - name: Packed spawn -- registered attach failure
         env:
-          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}/spawn-attach-${{ github.run_attempt }}
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-attach-${{ github.run_attempt }}
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo build -p umbra-platform-macos --features mutation-probe-spawn-lifecycle
@@ -1131,7 +1202,7 @@ jobs:
 
       - name: Packed spawn -- post-insertion completion failures
         env:
-          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}/spawn-completion-${{ github.run_attempt }}
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-completion-${{ github.run_attempt }}
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
@@ -1139,7 +1210,7 @@ jobs:
 
       - name: Packed spawn -- inserted child teardown triggers
         env:
-          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}/spawn-inserted-${{ github.run_attempt }}
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-inserted-${{ github.run_attempt }}
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
@@ -1147,7 +1218,7 @@ jobs:
 
       - name: Packed spawn -- acquired child teardown triggers
         env:
-          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}/spawn-acquired-${{ github.run_attempt }}
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-acquired-${{ github.run_attempt }}
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
@@ -1155,7 +1226,7 @@ jobs:
 
       - name: Packed spawn -- policy before Ready failure
         env:
-          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}/spawn-policy-${{ github.run_attempt }}
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-policy-${{ github.run_attempt }}
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo build -p umbra-cli --features mutation-probe-spawn-lifecycle
@@ -1164,7 +1235,7 @@ jobs:
 
       - name: Packed spawn -- policy window teardown triggers
         env:
-          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}/spawn-policy-triggers-${{ github.run_attempt }}
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-policy-triggers-${{ github.run_attempt }}
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
@@ -1177,7 +1248,7 @@ jobs:
       # and fix_243_guardian_free_failure_loss leave launchd-parented zombies.
       - name: Packed spawn -- guardian and region qualification
         env:
-          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}/spawn-guardian-regions-${{ github.run_attempt }}
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-guardian-regions-${{ github.run_attempt }}
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo build -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle --example umbra243relay
@@ -1190,8 +1261,8 @@ jobs:
 
       - name: Confirm routed shutdown before journal completion
         env:
-          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}/shutdown-${{ github.run_attempt }}
-          UMBRA_FIX_271_EVIDENCE_FILE: /tmp/slate-evidence-${{ github.run_id }}/shutdown-${{ github.run_attempt }}.jsonl
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/shutdown-${{ github.run_attempt }}
+          UMBRA_FIX_271_EVIDENCE_FILE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/shutdown-${{ github.run_attempt }}.jsonl
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo build --workspace --bins --features umbra-platform-macos/mutation-probe-spawn-lifecycle,umbra-platform-macos/shutdown-witness,umbra-cli/mutation-probe-spawn-lifecycle,umbra-cli/shutdown-witness
@@ -1348,8 +1419,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: slate-r12-readings-${{ github.run_id }}
-          path: /tmp/slate-evidence-${{ github.run_id }}/C12-*
+          name: slate-r12-readings-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/C12-*
           if-no-files-found: error
 
       - name: Upload rank-15 alias readings
@@ -1357,7 +1428,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rank15-alias-readings-${{ github.run_id }}-${{ github.run_attempt }}
-          path: /tmp/slate-evidence-${{ github.run_id }}/rank15-${{ github.run_attempt }}/C15-01
+          path: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/rank15-${{ github.run_attempt }}/C15-01
           if-no-files-found: error
           retention-days: 7
 
@@ -1366,7 +1437,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rank14-sqlite-readings-${{ github.run_id }}-${{ github.run_attempt }}
-          path: /tmp/slate-evidence-${{ github.run_id }}/rank14-${{ github.run_attempt }}
+          path: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/rank14-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 7
 
@@ -1375,7 +1446,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rank17-watcher-readings-${{ github.run_id }}-${{ github.run_attempt }}
-          path: /tmp/slate-evidence-${{ github.run_id }}/rank17-${{ github.run_attempt }}
+          path: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/rank17-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 7
 
@@ -1384,7 +1455,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: slate-r16-readings-${{ github.run_id }}-${{ github.run_attempt }}
-          path: /tmp/slate-evidence-${{ github.run_id }}/C16-*
+          path: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/C16-*
           if-no-files-found: error
           retention-days: 7
 
@@ -1393,7 +1464,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: slate-r10-deferred-readings-${{ github.run_id }}-${{ github.run_attempt }}
-          path: /tmp/slate-evidence-${{ github.run_id }}/C10-*-deferred
+          path: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/C10-*-deferred
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
@@ -1402,8 +1473,8 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: userspace-slate-evidence-${{ github.run_id }}
-          path: /tmp/slate-evidence-${{ github.run_id }}
+          name: userspace-slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
           retention-days: 7
 

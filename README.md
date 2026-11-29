@@ -83,6 +83,9 @@ admission and the kernel-readable
 attribute boundary. The [macOS provider documentation](crates/umbra-platform-macos/README.md)
 records the exact supported profiles, the weaker legacy admission contract,
 and the requalification procedure; unknown profiles fail closed.
+Slate evidence roots and artifact names include both the workflow run ID and
+attempt, so a later attempt cannot reuse an earlier case directory. Cases still
+refuse an existing directory; evidence is never cleared to obtain a fresh reading.
 Its jobs run in launchd's session,
 where `umbra run` moves the run into a session of its own
 ([umbra-isolation](crates/umbra-isolation/README.md), #193), so the same job also
