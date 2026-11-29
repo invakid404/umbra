@@ -831,7 +831,7 @@ impl Supervisor {
                         ErrorKind::ProtocolMismatch,
                         "supervisor.directory",
                         "the ABI reported no output buffer for a directory read",
-                    ));
+                    ))
                 }
             },
             _ => self.directory.clear()?,
@@ -1239,7 +1239,7 @@ impl Supervisor {
                     ErrorKind::ProtocolMismatch,
                     "supervisor.directory",
                     "the ABI reported no attribute request block for a directory read",
-                ));
+                ))
             }
             Err(e) => {
                 return match e.errno {
@@ -1247,7 +1247,7 @@ impl Supervisor {
                     None => Err(e),
                 };
             }
-        };
+        }
         if block.length as usize != umbra_platform::dirents::ATTRLIST_BYTES {
             return Err(error(
                 ErrorKind::ProtocolMismatch,
@@ -1549,14 +1549,14 @@ impl Supervisor {
                     ErrorKind::InvalidState,
                     "supervisor.routed_stat",
                     format!("a refused stat buffer ({errno:?}) reached the emulated answer"),
-                ));
+                ))
             }
             None => {
                 return Err(error(
                     ErrorKind::ProtocolMismatch,
                     "supervisor.routed_stat",
                     "the ABI decoded an fstat but reports no output buffer for it",
-                ));
+                ))
             }
         };
         // The encoding and the buffer are produced by the same ABI from the same
@@ -1623,7 +1623,7 @@ impl Supervisor {
                         "supervisor.routing",
                         "the namespace emulated a chdir without resolving a working \
                          directory for it",
-                    ));
+                    ))
                 }
             },
             _ => return Ok(()),
