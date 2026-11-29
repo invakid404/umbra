@@ -384,7 +384,7 @@ impl NamespaceSession for Receipts {
     }
     fn observe_result(&mut self, operation: OperationId, outcome: &OperationOutcome) -> Result<()> {
         self.record(format!("observe_result enter {operation:?} {outcome:?}"));
-        let result = self.inner.observe_result(operation, outcome)?;
+        self.inner.observe_result(operation, outcome)?;
         self.record(format!("observe_result ok {operation:?} {outcome:?}"));
         if self.log.lock().unwrap().interrupt_after_observe {
             return Err(umbra_core::UmbraError::new(
@@ -393,7 +393,7 @@ impl NamespaceSession for Receipts {
                 "interrupt after durable result",
             ));
         }
-        Ok(result)
+        Ok(())
     }
     fn commit(&mut self, operation: OperationId) -> Result<CommitReceipt> {
         self.record(format!("commit enter {operation:?}"));
@@ -410,9 +410,9 @@ impl NamespaceSession for Receipts {
     }
     fn abort(&mut self, operation: OperationId, reason: &AbortReason) -> Result<()> {
         self.record(format!("abort enter {operation:?} {reason:?}"));
-        let result = self.inner.abort(operation, reason)?;
+        self.inner.abort(operation, reason)?;
         self.record(format!("abort ok {operation:?} {reason:?}"));
-        Ok(result)
+        Ok(())
     }
     fn checkpoint(&mut self, request: &CheckpointRequest) -> Result<Checkpoint> {
         self.inner.checkpoint(request)

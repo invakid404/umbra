@@ -972,7 +972,7 @@ fn f311_mutation_fifo_records() {
         .collect();
     assert_eq!(records.len(), 9, "{records:?}");
     assert!(records.windows(2).all(|w| w[0].sequence < w[1].sequence));
-    for (index, group) in records.chunks_exact(3).enumerate() {
+    for (index, group) in records.as_chunks::<3>().0.iter().enumerate() {
         let expected_path = [b'/', b'a' + index as u8];
         assert!(matches!(&group[0].payload, JournalPayload::Prepare {
             intent: JournalIntent::Create { object, path, directory: false, mode: 0o600 }
