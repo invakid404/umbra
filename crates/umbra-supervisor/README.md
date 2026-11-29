@@ -220,7 +220,7 @@ boundary and scheduled at half the lease interval, with a 100 ms floor.
 Configurations are rejected when the provider timeout consumes half the lease
 or the floored interval leaves no timeout headroom before expiry.
 
-<!-- memoria:section id="event-loop" files="src/events.rs src/lib.rs src/ofd.rs" -->
+<!-- memoria:section id="event-loop" files="src/events.rs src/lib.rs src/native_admission.rs src/ofd.rs" -->
 ## Event loop
 
 `Supervisor::launch_prepared` takes ownership of the stopped tree.
@@ -241,6 +241,23 @@ the namespace reconciles instead of poisoning, so the tracee is resumed and the
 errno already sitting in its return register stands
 ([#53](https://github.com/invakid404/umbra/issues/53)). No register work is
 needed there, because the rewritten syscall actually executed.
+
+Native file entries use a per-run FIFO admission queue. An entry waits for the
+current operation's matching return and successful commit or abort before it
+resolves; an entry answered without prepare retains admission until its real or
+emulated return. Reads also wait, so a slow operation delays other file entries
+for that operation's existing lifecycle. No additional timeout is introduced.
+Saved entries carry task, thread and image identity; Exec and thread/task exit
+discard affected held entries, while loss of an owner without its outcome
+requires recovery. The queue is volatile and creates no journal record for held
+work.
+
+Lock-at-open entries preserve uncontended behavior. A lock owner with a
+competitor, or a queued lock entry reaching the front with peers behind it,
+refuses with `InvalidState` before those peers can depend on its completion.
+The original open flags are classified before decoding loses the lock bits.
+Routed admission and the overlay's pending, poison and prepared-custody guards
+retain their existing behavior.
 
 Any failure in that chain poisons the run: nothing resumes afterwards — including
 an abort the namespace refuses to reconcile, which is its verdict to give and not
