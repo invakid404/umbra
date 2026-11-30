@@ -505,7 +505,7 @@ fn f306_timeout_hook(
                     received = false;
                     blocked = false;
                 }
-                rsp::F306Event::Received(_) if continuing => received = true,
+                rsp::F306Event::Received if continuing => received = true,
                 rsp::F306Event::ReadBlocked if continuing => blocked = true,
                 rsp::F306Event::Ready {
                     event,
@@ -1211,7 +1211,7 @@ fn f306_request_fault(
             let mut state = observed.borrow_mut();
             match event {
                 rsp::F306Event::Ready { .. }
-                | rsp::F306Event::Received(_)
+                | rsp::F306Event::Received
                 | rsp::F306Event::ReadBlocked => {}
                 rsp::F306Event::Request(body) => {
                     state.generation += 1;
@@ -1334,13 +1334,6 @@ fn f306_wire_event(
 }
 
 impl F306Reply {
-    const RETAINED_CASES: &[Self] = &[
-        Self::ChecksumMismatch,
-        Self::ChecksumSyntax,
-        Self::PartialFrame,
-        Self::NoResponse,
-    ];
-
     fn retained(self, acknowledgements: bool) -> bool {
         matches!(self, Self::ChecksumSyntax | Self::PartialFrame)
             || (acknowledgements && matches!(self, Self::ChecksumMismatch))

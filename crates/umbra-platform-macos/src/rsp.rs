@@ -713,7 +713,7 @@ impl Rsp {
                     }
                     self.buffer.extend_from_slice(&bytes[..n]);
                     #[cfg(test)]
-                    f306_event(F306Event::Received(&bytes[..n]))?;
+                    f306_event(F306Event::Received)?;
                 }
                 Err(e)
                     if matches!(
@@ -978,7 +978,7 @@ pub(crate) enum F306Event<'a> {
         limit: Instant,
         teardown: bool,
     },
-    Received(&'a [u8]),
+    Received,
     ReadBlocked,
 }
 #[cfg(test)]
@@ -1112,8 +1112,6 @@ mod tests {
             rsp.buffer
                 .extend_from_slice(format!("#{checksum:02x}").as_bytes());
         }
-        // This seam describes the absent evidence on the failing-first tree.
-        // The fix replaces it with the production take operation.
         fn take(rsp: &mut super::Rsp) -> bool {
             rsp.take_stop_evidence()
         }
