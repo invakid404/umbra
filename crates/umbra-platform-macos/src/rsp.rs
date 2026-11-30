@@ -469,6 +469,12 @@ impl Rsp {
                     #[cfg(test)]
                     crate::clock::SCRIPT.with(|slot| slot.set(Some((_after, _after))));
                     fds[0].revents = event;
+                    #[cfg(test)]
+                    if let Some(action) = POLL_ACTION.with(|slot| slot.borrow_mut().take()) {
+                        if action() {
+                            fds[1].revents = libc::POLLIN;
+                        }
+                    }
                     1
                 } else {
                     unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) }
@@ -1003,6 +1009,7 @@ impl Drop for Rsp {
 #[cfg(test)]
 thread_local! {
     static POLL_SCRIPT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static POLL_ACTION: std::cell::RefCell<Option<Box<dyn FnOnce() -> bool>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn poll_timeout_millis(remaining: Duration, cap: u128) -> i32 {
@@ -1018,6 +1025,7 @@ mod tests {
             fn drop(&mut self) {
                 crate::clock::SCRIPT.with(|slot| slot.set(None));
                 super::POLL_SCRIPT.with(|slot| slot.set(None));
+                super::POLL_ACTION.with(|slot| slot.borrow_mut().take());
             }
         }
         let _reset = Reset;
@@ -1035,7 +1043,45 @@ mod tests {
             super::POLL_SCRIPT.with(|slot| slot.set(Some(after)));
             readings.push(rsp.ready(libc::POLLIN, limit, false).unwrap());
         }
-        assert_eq!(readings, [true, false, false]);
+        let deadline_readings = readings;
+        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+        rsp.torn_down = true;
+        let wakeup = rsp.wakeup.clone();
+        crate::clock::SCRIPT.with(|slot| slot.set(Some((start, start))));
+        super::POLL_SCRIPT.with(|slot| slot.set(Some(limit)));
+        super::POLL_ACTION.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            wakeup.cancelled.store(true, std::sync::atomic::Ordering::Release);
+            true
+        })));
+        let cancellation = rsp.ready(libc::POLLIN, limit, false);
+        assert!(cancellation.is_err(), "cancellation must precede expiry/readiness");
+
+        struct Authority;
+        impl umbra_core::AdmissionTransport for Authority {
+            fn exchange(&mut self, _: umbra_core::AdmissionOperation, _: u64)
+                -> std::io::Result<std::result::Result<u64, umbra_core::AdmissionError>> {
+                Ok(Ok(1))
+            }
+        }
+        let cutoff = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let observed = cutoff.clone();
+        let ledger = umbra_platform::shutdown::Ledger::new();
+        ledger.install_admission(
+            umbra_platform::admission::Admission::new(Box::new(Authority)),
+            Box::new(move || Ok(observed.load(std::sync::atomic::Ordering::Acquire))),
+        ).unwrap();
+        let ownership = ledger.reserve(umbra_core::shutdown::ResourceKind::Tracee, None, 1, 0).unwrap();
+        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+        rsp.set_test_ownership(ownership);
+        rsp.torn_down = true;
+        crate::clock::SCRIPT.with(|slot| slot.set(Some((start, start))));
+        super::POLL_SCRIPT.with(|slot| slot.set(Some(start)));
+        super::POLL_ACTION.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            cutoff.store(0, std::sync::atomic::Ordering::Release);
+            false
+        })));
+        assert!(!rsp.ready(libc::POLLIN, limit, false).unwrap(), "cutoff shortened during poll must be re-read");
+        assert_eq!(deadline_readings, [true, false, false]);
     }
 
     #[test]
