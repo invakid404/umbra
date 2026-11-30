@@ -458,6 +458,11 @@ fn failed_poll_with_held_peer(cutoff: bool) {
         h.supervisor.step().unwrap_err().operation,
         "supervisor.step"
     );
+    let receipt_mark = h.receipts().len();
+    assert!(h.outcome_for(root, OperationOutcome::Success { return_value: 7 }).is_err());
+    assert!(!h.receipts()[receipt_mark..].iter().any(|s|
+        s.starts_with("observe_result") || s.starts_with("commit") || s.starts_with("abort")
+    ), "a return delivered after poll failure must not touch the owner transaction");
     assert!(h.resumes_since(mark).is_empty());
     assert_eq!(
         h.receipts()
