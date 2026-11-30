@@ -901,6 +901,76 @@ fn routed_run(scratch: &Path, host: &str, port: u16) -> Run {
     launch(scratch, host, port, &toy, &[], &[])
 }
 
+#[test]
+fn f302_nofollow_any_enforced_refusal() {
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    assert!(declared_probe().is_none(), "requires an unmutated provider");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    for ancestor in root.ancestors() {
+        assert!(
+            !std::fs::symlink_metadata(ancestor)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+    let program = fixture_binary(&root, "umbra-fix-302-refusal", "UMBRA_FIX_302_PATH");
+    let seed = b"f302 unchanged bytes\n";
+    let native = root.join("native.txt");
+    std::fs::write(&native, seed).unwrap();
+    std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let control = Command::new(&program).arg(&native).output().unwrap();
+    eprintln!(
+        "native raw control: status={:?}, {}, mode={:o}",
+        control.status.code(),
+        String::from_utf8_lossy(&control.stdout),
+        std::fs::metadata(&native).unwrap().permissions().mode() & 0o777
+    );
+    assert_eq!(std::fs::read(&native).unwrap(), seed);
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let operand = workspace.join("out.txt");
+    std::fs::write(&operand, seed).unwrap();
+    std::fs::set_permissions(&operand, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_no_nfs_mount(&host, port, &[&root], "before f302");
+    let run = launch(&root, &host, port, &program, &[], &[]);
+    assert_no_nfs_mount(&host, port, &[&root], "after f302");
+    assert_ne!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("UnsupportedCapability during macos: *at flags 0x800"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("finished:"), "{}", run.stderr);
+    assert_eq!(std::fs::read(&operand).unwrap(), seed);
+    assert_eq!(
+        std::fs::metadata(&operand).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    // This is a base operand: refusal must not create a shadow override for
+    // either its bytes or metadata. Check the remote root first so an absent
+    // export cannot masquerade as an absent override.
+    let shadow = utility_shadow(&run, &operand);
+    let root_components = &shadow[..4];
+    assert!(
+        attributes_through_client(&host, port, root_components).is_some(),
+        "the userspace client must reach the run's shadow root"
+    );
+    assert!(
+        attributes_through_client(&host, port, &shadow).is_none(),
+        "refused chmod created a shadow metadata override"
+    );
+    assert!(
+        read_through_client(&host, port, &shadow).is_none(),
+        "refused chmod copied up the base bytes"
+    );
+    assert_host_write_root_empty(&run);
+}
+
 /// The edge fixture again, copied to a basename of its own, for the cases whose
 /// tracee `exec`s a **different image**.
 ///
