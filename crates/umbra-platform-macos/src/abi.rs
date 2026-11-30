@@ -1054,6 +1054,9 @@ impl SyscallAbi for DarwinArm64Abi {
                 }
             }
             467 => {
+                // AT_SYMLINK_NOFOLLOW_ANY (0x800) remains an exact refusal,
+                // including combinations with AT_SYMLINK_NOFOLLOW (0x20).
+                // Accepting it here would not provide overlay Chmod support.
                 let flags = at_flags(get(regs, 3)?, AT_SYMLINK_NOFOLLOW)?;
                 FsOp::Chmod {
                     dir: dir_ref(get(regs, 0)?),

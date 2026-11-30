@@ -586,8 +586,11 @@ breakpoint, so a host where both names are separate stubs loses neither, and the
 row fails the launch only if no candidate verifies. Breaking on `__fchmodat` also
 catches libsystem-internal callers of the raw call, which older hosts reached only
 through the public name; each retry the wrapper makes is routed as its own call,
-so the routed answer must be the host's errno for the wrapper to behave as it does
-natively. Several have no `__`-prefixed form; `unlinkat`'s public wrapper
+so a modelled call must preserve the host's errno for the wrapper to behave as it
+does natively. An unsupported flag instead refuses at decoding; it does not
+promise a syscall errno or a wrapper retry. A successful native libc call does
+not establish the result of a single raw call with the original flags. Several
+have no `__`-prefixed form; `unlinkat`'s public wrapper
 carries its own `svc` instead of tail-calling `__unlinkat`, so both are
 installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
 `__fstatat` is a separate stub reaching 469 — libc's `fstatat()` does not reach
@@ -632,6 +635,20 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
   built. `fchownat` is the neighbouring row that does execute: ownership is
   the one metadata mutation the overlay carries through today, so the two
   rows do not behave alike.
+
+  `fchmodat` also refuses `AT_SYMLINK_NOFOLLOW_ANY` (0x800) before reading the
+  path or constructing `Chmod`, including on paths without symlinks. Its flag
+  matrix is:
+
+  | Flags | Decoder result |
+  | --- | --- |
+  | 0 | `Chmod`, follow symlinks |
+  | 0x20 | `Chmod`, do not follow the final symlink |
+  | 0x800, 0x820, 0x4800, 0x4820, 0x4000 | `UnsupportedCapability`, operation `macos`, context `*at flags 0x...` with the complete flag value |
+
+  Here 0x4000 is an unknown-bit control. Accepted decoding still encounters the
+  overlay limitation above. This documented refusal is a compatibility gap,
+  not an `ELOOP` result or modelled support for 0x800.
 
 `abi::path_operands` gives each syscall's operand-to-slot map, and
 `abi::prepare_paths` (with `MacosTraceBackend::prepare_physical`) allocates one
@@ -1276,7 +1293,11 @@ Further #205 coverage:
   `cargo test -p umbra-platform-macos --test fixtures native_debugger_last_hands_the_program_back -- --nocapture`.
   Each selected mode must exit successfully and report collection by the
   original parent; the test also requires no attributable launchd zombie.
-- `fchmodat_traced_matches_native` runs `fchmodat` traced and natively.
+- `fchmodat_traced_matches_native` runs the libc `fchmodat` wrapper traced and
+  natively. Its pass-through fixture permits the underlying call after a decoder
+  refusal; both runs can change mode. Its oracle is native equivalence, not
+  enforced refusal or overlay support. `abi::tests::f302_fchmodat_flag_matrix`
+  separately pins the decoder result and absence of path reads on refusal.
 
 `native::tests::the_teardown_barrier_decides_from_report_identity_and_lookup`
 is the barrier's decision table. It is a pure unit test that needs no
