@@ -1072,6 +1072,17 @@ fn queue_crash_journal(observed: bool, reopen_storage: bool) {
         assert!(h.supervisor.is_poisoned());
         assert!(!h.receipts().iter().any(|s| s.starts_with("commit ok")));
     }
+    // Check the actual backend acknowledgement before close, drop or replay.
+    let records = h.journal_records();
+    let boundary = records.iter().rev().find(|r| if observed {
+        matches!(r.payload, JournalPayload::ObservedResult { .. })
+    } else {
+        matches!(r.payload, JournalPayload::Prepare { .. })
+    }).unwrap();
+    assert!(h.durable_flushes.lock().unwrap().iter().any(|receipt|
+        receipt.run_id == request.control.run_id && receipt.writer_epoch == boundary.writer_epoch
+            && receipt.sequence >= boundary.sequence
+    ), "interruption boundary must have a successful real journal flush receipt");
     if reopen_storage {
         use umbra_overlay::NamespaceResolver;
         let process = h.resolved_contexts()[0].clone();

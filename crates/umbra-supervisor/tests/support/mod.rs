@@ -488,6 +488,7 @@ pub struct Harness {
     thread: ThreadId,
     idle: Arc<std::sync::atomic::AtomicBool>,
     records: Arc<Mutex<Vec<umbra_core::JournalRecord>>>,
+    pub durable_flushes: Arc<Mutex<Vec<umbra_core::DurableSequence>>>,
     _dirs: [TempDir; 2],
 }
 
@@ -716,6 +717,7 @@ impl Harness {
         }
         let journal = MemoryJournal::new(run_id, lease.epoch);
         let records = journal.records.clone();
+        let durable_flushes = Arc::new(Mutex::new(Vec::new()));
         let (journal, inventory): (Box<dyn umbra_journal::Journal + Send>, _) =
             if let Some(control) = control {
                 use umbra_journal::Journal;
@@ -723,7 +725,7 @@ impl Harness {
                 let mut journal = umbra_journal_file::FileJournal::new();
                 let request = durable_journal_request(control, run_id, lease.epoch.0);
                 let inventory = journal.open(&request).unwrap();
-                (Box::new(journal), inventory)
+                (Box::new(journal::ObservedJournal { inner: Box::new(journal), records: records.clone(), flushes: durable_flushes.clone() }), inventory)
             } else {
                 (Box::new(journal), recovery(run_id))
             };
@@ -795,6 +797,7 @@ impl Harness {
             supervisor,
             idle,
             records,
+            durable_flushes,
             shadow_root,
             base_root,
             log,

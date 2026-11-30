@@ -116,3 +116,34 @@ impl Journal for MemoryJournal {
         Ok(())
     }
 }
+
+/// Records successful real backend receipts without inventing durability.
+pub struct ObservedJournal {
+    pub inner: Box<dyn Journal + Send>,
+    pub records: std::sync::Arc<std::sync::Mutex<Vec<JournalRecord>>>,
+    pub flushes: std::sync::Arc<std::sync::Mutex<Vec<DurableSequence>>>,
+}
+impl Journal for ObservedJournal {
+    fn open(&mut self, request: &JournalOpenRequest) -> Result<RecoveryState> {
+        self.inner.open(request)
+    }
+    fn append(&mut self, record: &JournalRecord) -> Result<Sequence> {
+        let sequence = self.inner.append(record)?;
+        let mut record = record.clone();
+        record.sequence = sequence;
+        self.records.lock().unwrap().push(record);
+        Ok(sequence)
+    }
+    fn flush(&mut self, through: Sequence) -> Result<DurableSequence> {
+        let receipt = self.inner.flush(through)?;
+        self.flushes.lock().unwrap().push(receipt.clone());
+        Ok(receipt)
+    }
+    fn replay(&mut self, after: Sequence) -> Result<Box<dyn Iterator<Item = Result<JournalRecord>> + Send + '_>> {
+        self.inner.replay(after)
+    }
+    fn write_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<CheckpointId> {
+        self.inner.write_checkpoint(checkpoint)
+    }
+    fn close(&mut self) -> Result<()> { self.inner.close() }
+}
