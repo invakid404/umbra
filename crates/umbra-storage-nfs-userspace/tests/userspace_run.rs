@@ -10017,14 +10017,14 @@ fn slate_c10_10_fork_helper_refusal() {
         digest.status.success(),
         "native.rs SHA-256 prerequisite failed"
     );
-    // Re-characterized for #306 consumed stop reply handling: the complete
+    // Re-characterized for #306 stop replies and watchdog identity: the complete
     // single_thread function and its Delivery::Fork and WaitPlan::Park call
     // sites are byte-identical to base a3040540. The guard unit and native/routed
     // refusal retain the existing classification, writer-reopen oracle and
     // runtime-witness limitation.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("a6c02ace8e4b52bb8c4c2eb0408f4c0abf14927a69a57e934e943f657f29decd"),
+        Some("7206242c662625abff517f9381ca015d85314a11e9e3060bebdb02f503750e28"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
