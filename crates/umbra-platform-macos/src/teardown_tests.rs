@@ -463,6 +463,25 @@ struct F306Clock {
     release: Arc<F306Release>,
 }
 
+struct F306ClockGuard;
+
+impl F306ClockGuard {
+    fn install(release: Arc<F306Release>) -> Self {
+        let mut clock = F306Clock::new(release);
+        crate::clock::NOW_CALLBACK.with(|slot| {
+            assert!(slot.borrow().is_none(), "test clock already installed");
+            *slot.borrow_mut() = Some(Box::new(move || clock.now()));
+        });
+        Self
+    }
+}
+
+impl Drop for F306ClockGuard {
+    fn drop(&mut self) {
+        crate::clock::NOW_CALLBACK.with(|slot| slot.borrow_mut().take());
+    }
+}
+
 impl F306Clock {
     fn new(release: Arc<F306Release>) -> Self {
         let start = std::time::Instant::now();
@@ -796,6 +815,9 @@ fn f306_observe_fault(
         .is_some_and(|(_, state)| state.borrow().injected);
     drop(request_fault);
     let stopped = session.stopped;
+    let _clock = F306ClockGuard::install(release.clone());
+    F306_TEARDOWN_RELEASE.with(|slot| *slot.borrow_mut() = Some(release.clone()));
+    let _barrier = F306BarrierGuard;
     let watchdog = F306Watchdog::arm(release.clone());
     let report = session.ordered_teardown();
     let collected = session.reaped;
