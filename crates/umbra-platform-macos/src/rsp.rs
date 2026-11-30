@@ -465,9 +465,9 @@ impl Rsp {
                 let scripted = POLL_SCRIPT.with(|slot| slot.take());
                 #[cfg(not(test))]
                 let scripted: Option<Instant> = None;
-                if let Some(after) = scripted {
+                if let Some(_after) = scripted {
                     #[cfg(test)]
-                    crate::clock::SCRIPT.with(|slot| slot.set(Some((after, after))));
+                    crate::clock::SCRIPT.with(|slot| slot.set(Some((_after, _after))));
                     fds[0].revents = event;
                     1
                 } else {
@@ -485,6 +485,11 @@ impl Rsp {
                 continue;
             }
             if fds[0].revents != 0 {
+                let cutoff = self.managed_cutoff()?;
+                let bounded = crate::clock::clamp_deadline(limit, cutoff)?;
+                if crate::clock::now() >= bounded {
+                    return Ok(false);
+                }
                 return Ok(true);
             }
         }
@@ -1001,7 +1006,7 @@ thread_local! {
 }
 
 fn poll_timeout_millis(remaining: Duration, cap: u128) -> i32 {
-    remaining.as_millis().min(cap) as i32
+    remaining.as_nanos().div_ceil(1_000_000).min(cap).min(i32::MAX as u128) as i32
 }
 
 #[cfg(test)]
