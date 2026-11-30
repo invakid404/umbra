@@ -315,10 +315,10 @@ about whether the server acted on it, so `DeadlineExpired` classifies
 
 Three rules shape it.
 
-1. **Illegal transitions do not compile.** A `ConfirmedClient` is reachable only
+1. **Ownership and confirmation constrain transitions.** A `ConfirmedClient` is reachable only
    through a `SETCLIENTID_CONFIRM` the server accepted; an `OwnerLease` is consumed
-   by its OPEN attempt; `close` consumes the `OpenFile`; an unconfirmed open's
-   `stateid()` keeps refusing. None of these is a runtime guard. Seqid authority
+   by its OPEN attempt; `close` consumes the `OpenFile`. An unconfirmed open's
+   `stateid()` refuses access through a runtime check. Seqid authority
    is not duplicable either: `OwnerSequence`, `OwnerLease` and `LockOwnerLease`
    implement neither `Clone` nor `Copy`, because a copy is a second claim on one
    owner's counter — two copies would issue the same seqid, and poisoning one
