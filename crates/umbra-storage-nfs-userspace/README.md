@@ -258,8 +258,8 @@ by the other, and one-session-one-Umbra admission remains product-wide.
 - **Protocol ownership is not writer authority.** A successful `RENEW` proves the
   NFS lease is alive. It never authorises taking over an abandoned session.
   `error::AuthorityError` is a separate domain for exactly that reason.
-- **Locking:** the M2 syscall contract (design snapshot `docs/design/syscall-matrix.md`,
-  not tracked in this repository) defers `flock` to an M2 gate and admits only
+- **Locking:** the M2 syscall contract (design snapshot `docs/design/syscall-matrix.md`)
+  defers `flock` to an M2 gate and admits only
   `fcntl` record locks meanwhile, so the only locks in scope are NFSv4.0
   **advisory** byte-range record locks. `LOCK` and `LOCKU` are frozen in the
   transport facade so the M2 gate does not reopen the seam; no consumer path in
