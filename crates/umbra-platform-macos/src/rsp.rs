@@ -86,6 +86,8 @@ pub struct Rsp {
     reaped: bool,
     buffer: Vec<u8>,
     no_ack: bool,
+    request_active: bool,
+    stop_evidence: bool,
     deadline: Option<Instant>,
     setup_deadline: Option<Instant>,
     /// Set once the owning session's ordered teardown has killed and reaped
@@ -384,6 +386,8 @@ impl Rsp {
             reaped: false,
             buffer: Vec::new(),
             no_ack: false,
+            request_active: false,
+            stop_evidence: false,
             deadline,
             setup_deadline: Some(limit),
             torn_down: false,
@@ -641,6 +645,13 @@ impl Rsp {
                         }
                         let raw = self.buffer[start + 1..end].to_vec();
                         self.buffer.drain(..end + 3);
+                        if self.request_active
+                            && raw.len() >= 3
+                            && raw[1..3].iter().all(u8::is_ascii_hexdigit)
+                            && (raw[0] == b'T' || (raw[0] == b'S' && raw.len() == 3))
+                        {
+                            self.stop_evidence = true;
+                        }
                         #[cfg(test)]
                         f306_event(F306Event::Drained(&raw))?;
                         if !self.no_ack {
@@ -748,10 +759,19 @@ impl Rsp {
         #[cfg(not(test))]
         self.stream.read(bytes)
     }
-    #[cfg(test)]
-    pub(crate) fn take_stop_evidence(&mut self) -> bool { false }
+    pub(crate) fn take_stop_evidence(&mut self) -> bool {
+        std::mem::take(&mut self.stop_evidence)
+    }
 
     pub fn request(&mut self, body: &str) -> Result<String> {
+        self.stop_evidence = false;
+        self.request_active = true;
+        let result = self.request_scoped(body);
+        self.request_active = false;
+        result
+    }
+
+    fn request_scoped(&mut self, body: &str) -> Result<String> {
         #[cfg(feature = "managed-cancel-probe")]
         {
             let hold = crate::setup_probe::Hold::begin(body, self.child.id())?;
@@ -934,6 +954,8 @@ impl Rsp {
                 reaped: true,
                 buffer: Vec::new(),
                 no_ack: true,
+            request_active: false,
+            stop_evidence: false,
                 deadline: None,
                 setup_deadline: None,
                 torn_down: false,
@@ -1581,6 +1603,8 @@ mod poll_bound_tests {
             reaped: true,
             buffer: Vec::new(),
             no_ack: true,
+            request_active: false,
+            stop_evidence: false,
             deadline: Some(crate::clock::now() + Duration::from_secs(2)),
             setup_deadline: None,
             torn_down: true,
@@ -1638,6 +1662,8 @@ mod early_packet_test {
             reaped: true,
             buffer: vec![],
             no_ack: true,
+            request_active: false,
+            stop_evidence: false,
             deadline: None,
             setup_deadline: None,
             torn_down: true,

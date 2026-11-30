@@ -1571,7 +1571,12 @@ impl Session {
         self.signal_probe("internal")?;
         loop {
             self.stopped = false;
-            let stop = self.rsp.request("c")?;
+            let reply = self.rsp.request("c");
+            let consumed_stop = self.rsp.take_stop_evidence();
+            if consumed_stop {
+                self.stopped = true;
+            }
+            let stop = reply?;
             if !stop.starts_with('T') {
                 return Err(error("run_to", stop));
             }
@@ -1662,7 +1667,12 @@ impl Session {
         self.temporary_breakpoint(notify)?;
         loop {
             self.stopped = false;
-            let stop = self.rsp.request("c")?;
+            let reply = self.rsp.request("c");
+            let consumed_stop = self.rsp.take_stop_evidence();
+            if consumed_stop {
+                self.stopped = true;
+            }
+            let stop = reply?;
             if !stop.starts_with('T') {
                 return Err(error("dyld startup", stop));
             }
