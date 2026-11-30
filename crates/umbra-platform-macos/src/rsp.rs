@@ -417,6 +417,12 @@ impl Rsp {
     fn ready(&self, event: i16, limit: Instant, finish_frame: bool) -> Result<bool> {
         use std::os::fd::AsRawFd;
         loop {
+            #[cfg(test)]
+            f306_event(F306Event::Ready {
+                event,
+                limit,
+                teardown: self.teardown,
+            })?;
             if !self.teardown
                 && !finish_frame
                 && self
@@ -530,6 +536,8 @@ impl Rsp {
         }
         let mut offset = 0;
         while offset < bytes.len() {
+            #[cfg(test)]
+            f306_event(F306Event::Write(bytes, offset))?;
             let remaining = limit
                 .checked_duration_since(crate::clock::now())
                 .filter(|d| !d.is_zero())
@@ -629,6 +637,8 @@ impl Rsp {
                         }
                         let raw = self.buffer[start + 1..end].to_vec();
                         self.buffer.drain(..end + 3);
+                        #[cfg(test)]
+                        f306_event(F306Event::Drained(&raw))?;
                         if !self.no_ack {
                             self.write_packet(b"+", limit)?;
                         }
@@ -687,6 +697,8 @@ impl Rsp {
                         );
                     }
                     self.buffer.extend_from_slice(&bytes[..n]);
+                    #[cfg(test)]
+                    f306_event(F306Event::Received(&bytes[..n]))?;
                 }
                 Err(e)
                     if matches!(
@@ -696,6 +708,8 @@ impl Rsp {
                             | std::io::ErrorKind::Interrupted
                     ) =>
                 {
+                    #[cfg(test)]
+                    f306_event(F306Event::ReadBlocked)?;
                     if nonblocking {
                         return Ok(None);
                     }
@@ -740,6 +754,8 @@ impl Rsp {
         self.request_inner(body)
     }
     fn request_inner(&mut self, body: &str) -> Result<String> {
+        #[cfg(test)]
+        f306_event(F306Event::Request(body))?;
         self.send(body)?;
         let limit = self.limit(Duration::from_secs(5));
         loop {
@@ -920,6 +936,29 @@ impl Rsp {
 #[cfg(test)]
 type TestWriteProgress = Box<dyn FnMut(usize, usize, &TcpStream)>;
 #[cfg(test)]
+pub(crate) enum F306Event<'a> {
+    Request(&'a str),
+    Drained(&'a [u8]),
+    Write(&'a [u8], usize),
+    Ready { event: i16, limit: Instant, teardown: bool },
+    Received(&'a [u8]),
+    ReadBlocked,
+}
+#[cfg(test)]
+type F306Hook = Box<dyn for<'a> FnMut(F306Event<'a>) -> Result<()>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static F306_HOOK: std::cell::RefCell<Option<F306Hook>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn f306_event(event: F306Event<'_>) -> Result<()> {
+    F306_HOOK.with(|hook| match hook.borrow_mut().as_mut() {
+        Some(hook) => hook(event),
+        None => Ok(()),
+    })
+}
+#[cfg(test)]
 thread_local! {
     static RETIREMENT_WAIT_GATES: std::cell::RefCell<std::collections::HashMap<u32, usize>> = Default::default();
     // Reports actual syscall progress; it never substitutes a write result.
@@ -927,6 +966,9 @@ thread_local! {
 }
 #[cfg(test)]
 impl Rsp {
+    pub(crate) fn f306_acknowledgements(&mut self, enabled: bool) {
+        self.no_ack = !enabled;
+    }
     pub(crate) fn retirement_live_child(&mut self) {
         assert!(self.reaped);
         self.child = Command::new("/bin/sleep").arg("30").spawn().unwrap();

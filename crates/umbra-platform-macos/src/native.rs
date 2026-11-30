@@ -5116,6 +5116,8 @@ impl Session {
         }
         let timed_out = !matches!(reading, BarrierReading::Confirmed(_));
         steps.push(TeardownStep::Barrier(reading.clone()));
+        #[cfg(test)]
+        teardown_tests::f306_barrier(&reading);
         #[cfg(feature = "test-native-cleanup-order")]
         crate::cleanup_order_probe::record(
             "barrier-held",
