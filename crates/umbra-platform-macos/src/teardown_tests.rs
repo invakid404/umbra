@@ -665,10 +665,14 @@ struct F306PeerReading {
     wire: Vec<u8>,
     teardown_events: Vec<&'static str>,
     acknowledgements: usize,
+    setup_acknowledgements: usize,
+    setup_replies: usize,
+    continue_acknowledgements: usize,
     continues: usize,
 }
 
 struct F306Observation {
+    consumed_evidence: bool,
     first: Option<(Option<Result<()>>, bool)>,
     result: Option<Result<()>>,
     stopped: bool,
@@ -708,6 +712,20 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
                 }
             };
             let retained = reply.retained(acknowledgements);
+            check(
+                observation.consumed_evidence == reply.consumed_stop(acknowledgements),
+                "independent continue-request evidence",
+            );
+            check(
+                observation.peer.setup_acknowledgements
+                    == if acknowledgements { observation.peer.setup_replies } else { 0 },
+                "setup reply acknowledgement count",
+            );
+            let expected_ack = acknowledgements && !retained && !matches!(reply, F306Reply::NoResponse);
+            check(
+                observation.peer.continue_acknowledgements == usize::from(expected_ack),
+                "continue reply acknowledgement count",
+            );
             let expected_stop =
                 reply.consumed_stop(acknowledgements) || reply.native_parser_stops();
             check(observation.stopped == expected_stop, "stopped state");
@@ -1030,6 +1048,7 @@ fn f306_observe_sequence(
     let timeout_hook = matches!(reply, F306Reply::PartialFrame | F306Reply::NoResponse)
         .then(|| f306_timeout_hook(clock_state, release.clone(), reply));
     let request_fault = fault.map(|fault| f306_request_fault(selected_generation, fault));
+    rsp::F306_CONTINUE_EVIDENCE.with(|slot| slot.set(Some((false, false))));
     let first = second.then(|| {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             method.invoke(&mut session, address)
@@ -1046,6 +1065,7 @@ fn f306_observe_sequence(
         method.invoke(&mut session, address)
     }))
     .ok();
+    let consumed_evidence = rsp::F306_CONTINUE_EVIDENCE.with(|slot| slot.take().unwrap().1);
     let fault_injected = request_fault
         .as_ref()
         .is_some_and(|(_, state)| state.borrow().injected);
@@ -1062,6 +1082,7 @@ fn f306_observe_sequence(
     done.store(true, Ordering::Release);
     let peer = worker.join().unwrap();
     F306Observation {
+        consumed_evidence,
         first,
         result,
         stopped,
@@ -1118,6 +1139,11 @@ fn f306_peer(
         let response = match event {
             F306WireEvent::Acknowledgement => {
                 reading.acknowledgements += 1;
+                if reading.continues == 0 {
+                    reading.setup_acknowledgements += 1;
+                } else if reading.teardown_events.is_empty() {
+                    reading.continue_acknowledgements += 1;
+                }
                 None
             }
             F306WireEvent::Interrupt => {
@@ -1162,6 +1188,9 @@ fn f306_peer(
             }
         };
         if let Some(response) = response {
+            if reading.continues == 0 {
+                reading.setup_replies += 1;
+            }
             if let Err(error) = peer.write_all(&response) {
                 release.fail(format!("peer response write: {error}"));
                 break;

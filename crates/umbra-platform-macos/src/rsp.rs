@@ -683,6 +683,12 @@ impl Rsp {
                         }
                         #[cfg(test)]
                         f306_event(F306Event::Drained(&raw))?;
+                        #[cfg(test)]
+                        F306_CONTINUE_EVIDENCE.with(|slot| {
+                            if matches!(slot.get(), Some((true, _))) {
+                                slot.set(Some((true, self.stop_evidence)));
+                            }
+                        });
                         if !self.no_ack {
                             self.write_packet(b"+", limit)?;
                         }
@@ -814,6 +820,12 @@ impl Rsp {
         self.request_inner(body)
     }
     fn request_inner(&mut self, body: &str) -> Result<String> {
+        #[cfg(test)]
+        F306_CONTINUE_EVIDENCE.with(|slot| {
+            if let Some((_, evidence)) = slot.get() {
+                slot.set(Some((body == "c", if body == "c" { false } else { evidence })));
+            }
+        });
         #[cfg(test)]
         f306_event(F306Event::Request(body))?;
         self.send(body)?;
@@ -997,6 +1009,13 @@ impl Rsp {
 }
 #[cfg(test)]
 type TestWriteProgress = Box<dyn FnMut(usize, usize, &TcpStream)>;
+#[cfg(test)]
+thread_local! {
+    // Independent of the fault hook: snapshot the actual continue-request
+    // evidence even when native parsing later changes stopped on its own.
+    pub(crate) static F306_CONTINUE_EVIDENCE: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 pub(crate) enum F306Event<'a> {
     Request(&'a str),
