@@ -63,6 +63,12 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace --all-targets
+      - name: K2 poll bounds and refusal matrix
+        if: runner.os == 'macOS'
+        run: |
+          cargo test -p umbra-platform-macos --lib rsp::tests::f306_poll_timeout_rounds_up -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib rsp::tests::f306_readiness_respects_deadline -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib abi::tests::f302_fchmodat_flag_matrix -- --exact --nocapture --test-threads=1
 
       - name: Shutdown witness clippy
         run: cargo clippy -p umbra-platform --all-targets --features shutdown-witness -- -D warnings
@@ -997,6 +1003,9 @@ jobs:
           mkdir -p "/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           echo "UMBRA_SLATE_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_TOY_PATH=$fixture_dir/umbra-userspace-toy" >> "$GITHUB_ENV"
+          clang -arch arm64 -O1 experiments/fixtures/umbra-fix-302-refusal.c \
+            -o "$fixture_dir/umbra-fix-302-refusal"
+          echo "UMBRA_FIX_302_PATH=$fixture_dir/umbra-fix-302-refusal" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_LISTING_PATH=$fixture_dir/umbra-userspace-listing" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_LISTING_PROJECT_PATH=$fixture_dir/umbra-userspace-listing-project" >> "$GITHUB_ENV"
           echo "UMBRA_EDGES_PATH=$fixture_dir/umbra-userspace-edges" >> "$GITHUB_ENV"
