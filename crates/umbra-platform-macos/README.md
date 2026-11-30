@@ -35,6 +35,9 @@ Direct Mach for memory keeps the decode callback out of the RSP round-trip.
 The RSP client (`src/rsp.rs`) is a
 small, bounded reverse-connect implementation with framed `$…#CC` packets,
 RLE decode, and a per-request deadline.
+Positive fractional-millisecond readiness waits round up to a whole millisecond,
+with the existing managed and integer caps. Readiness at or beyond the absolute
+deadline expires; rounding does not extend the caller's deadline.
 
 ## Confirmed shutdown
 
@@ -586,8 +589,11 @@ breakpoint, so a host where both names are separate stubs loses neither, and the
 row fails the launch only if no candidate verifies. Breaking on `__fchmodat` also
 catches libsystem-internal callers of the raw call, which older hosts reached only
 through the public name; each retry the wrapper makes is routed as its own call,
-so the routed answer must be the host's errno for the wrapper to behave as it does
-natively. Several have no `__`-prefixed form; `unlinkat`'s public wrapper
+so a modelled call must preserve the host's errno for the wrapper to behave as it
+does natively. An unsupported flag instead refuses at decoding; it does not
+promise a syscall errno or a wrapper retry. A successful native libc call does
+not establish the result of a single raw call with the original flags. Several
+have no `__`-prefixed form; `unlinkat`'s public wrapper
 carries its own `svc` instead of tail-calling `__unlinkat`, so both are
 installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
 `__fstatat` is a separate stub reaching 469 — libc's `fstatat()` does not reach
@@ -632,6 +638,20 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
   built. `fchownat` is the neighbouring row that does execute: ownership is
   the one metadata mutation the overlay carries through today, so the two
   rows do not behave alike.
+
+  `fchmodat` also refuses `AT_SYMLINK_NOFOLLOW_ANY` (0x800) before reading the
+  path or constructing `Chmod`, including on paths without symlinks. Its flag
+  matrix is:
+
+  | Flags | Decoder result |
+  | --- | --- |
+  | 0 | `Chmod`, follow symlinks |
+  | 0x20 | `Chmod`, do not follow the final symlink |
+  | 0x800, 0x820, 0x4800, 0x4820, 0x4000 | `UnsupportedCapability`, operation `macos`, context `*at flags 0x...` with the complete flag value |
+
+  Here 0x4000 is an unknown-bit control. Accepted decoding still encounters the
+  overlay limitation above. This documented refusal is a compatibility gap,
+  not an `ELOOP` result or modelled support for 0x800.
 
 `abi::path_operands` gives each syscall's operand-to-slot map, and
 `abi::prepare_paths` (with `MacosTraceBackend::prepare_physical`) allocates one
@@ -980,6 +1000,17 @@ identity/reap confirmation have at most 1250 ms, within the original absolute
 1.5 s deadline. Each of the two reaps retains its 250 ms limit (at most 2 s per
 session). A buffered stop answering the outstanding resume, of any signal,
 or an already consumed stop with no subsequent resume, skips the interrupt.
+Both internal resume methods retain this stopped state when their current request
+consumed a validated stop frame but acknowledgement or body decoding then failed.
+The original error still propagates. Stop evidence requires an extended stop
+header with two literal hexadecimal signal digits, or a short stop reply with
+exactly those two digits and no suffix. Checksum validation precedes consumption;
+no-ack mode retains debugserver's placeholder-checksum convention. Evidence resets
+before every request write and is consumed by each resume caller, so an unrelated
+error, partial frame, failed continue write or prior request cannot supply it.
+The scripted-peer method matrices cover both acknowledgement modes and verify
+teardown protocol as well as stopped state. The separate malformed-header parser
+limitation remains tracked in issue #328.
 A resume becomes outstanding before its packet is sent: a transport error can
 still mean the debugger received the full packet. Teardown accepts the one
 answering stop in that case. Signal delivery remains closed after an ambiguous
@@ -1276,7 +1307,11 @@ Further #205 coverage:
   `cargo test -p umbra-platform-macos --test fixtures native_debugger_last_hands_the_program_back -- --nocapture`.
   Each selected mode must exit successfully and report collection by the
   original parent; the test also requires no attributable launchd zombie.
-- `fchmodat_traced_matches_native` runs `fchmodat` traced and natively.
+- `fchmodat_traced_matches_native` runs the libc `fchmodat` wrapper traced and
+  natively. Its pass-through fixture permits the underlying call after a decoder
+  refusal; both runs can change mode. Its oracle is native equivalence, not
+  enforced refusal or overlay support. `abi::tests::f302_fchmodat_flag_matrix`
+  separately pins the decoder result and absence of path reads on refusal.
 
 `native::tests::the_teardown_barrier_decides_from_report_identity_and_lookup`
 is the barrier's decision table. It is a pure unit test that needs no

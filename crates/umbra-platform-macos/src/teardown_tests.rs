@@ -357,3 +357,1178 @@ fn internal_stop_is_recorded_before_thread_validation() {
     assert!(session.run_to(instruction.as_ptr() as u64).is_err());
     assert!(session.stopped);
 }
+
+// Named wire fixtures for the consumed-stop regression. Header recognition is
+// independent of decoded-field parsing; bare malformed headers pin that existing
+// behavior separately from errors while decoding a valid header's body.
+#[derive(Clone, Copy, Debug)]
+enum F306Reply {
+    ExtendedTrailingEscape,
+    ExtendedMissingCount,
+    ExtendedInvalidCount,
+    ExtendedNonUtf8,
+    ShortValid,
+    ShortTrailingEscape,
+    ShortExtraDigit,
+    ExtendedShortEscaped,
+    ExtendedNonhexEscaped,
+    ShortShort,
+    ShortNonhex,
+    EscapedHeaderDigit,
+    EncodedHeaderDigit,
+    ExtendedHexField,
+    ExtendedEmpty,
+    ErrorValid,
+    ErrorMalformed,
+    NonstopValid,
+    NonstopMalformed,
+    BareExtendedShort,
+    BareExtendedNonhex,
+    BareEscapedHeader,
+    BareEncodedHeader,
+    BareHexField,
+    ChecksumMismatch,
+    ChecksumSyntax,
+    PartialFrame,
+    NoResponse,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum F306WireEvent {
+    Acknowledgement,
+    Interrupt,
+    Request(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum F306Resume {
+    RunTo,
+    Dyld,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum F306Fault {
+    ContinueWrite,
+    StopAcknowledgement,
+}
+
+#[derive(Default, Debug)]
+struct F306RequestState {
+    generation: usize,
+    continue_request: bool,
+    drained_stop: bool,
+    injected: bool,
+}
+
+struct F306HookGuard;
+
+thread_local! {
+    static F306_TEARDOWN_RELEASE: std::cell::RefCell<Option<Arc<F306Release>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn f306_barrier(reading: &BarrierReading) {
+    if matches!(reading, BarrierReading::Unconfirmed(_)) {
+        F306_TEARDOWN_RELEASE.with(|slot| {
+            if let Some(release) = slot.borrow().as_ref() {
+                // The ordinary child has no real tracer relationship. Release
+                // its exit gate at the observed fallback boundary; production
+                // still owns collection and the initial failure stays recorded.
+                release.child_exit();
+                release.clock_released.store(true, Ordering::Release);
+            }
+        });
+    }
+}
+
+struct F306BarrierGuard;
+
+impl Drop for F306BarrierGuard {
+    fn drop(&mut self) {
+        F306_TEARDOWN_RELEASE.with(|slot| slot.borrow_mut().take());
+    }
+}
+
+#[derive(Default)]
+struct F306Release {
+    child_gate: std::sync::Mutex<Option<std::process::ChildStdin>>,
+    clock_released: AtomicBool,
+    watchdog_fired: AtomicBool,
+    failures: std::sync::Mutex<Vec<String>>,
+    reply_sent: AtomicBool,
+    interrupt_seen: AtomicBool,
+    second_resume: AtomicBool,
+}
+
+struct F306Clock {
+    real_start: std::time::Instant,
+    forced: std::time::Instant,
+    last: std::time::Instant,
+    release_offset: Option<Duration>,
+    release: Arc<F306Release>,
+}
+
+struct F306ClockGuard;
+
+impl F306ClockGuard {
+    fn install(release: Arc<F306Release>) -> (Self, std::rc::Rc<std::cell::RefCell<F306Clock>>) {
+        let clock = std::rc::Rc::new(std::cell::RefCell::new(F306Clock::new(release)));
+        let observed = clock.clone();
+        crate::clock::NOW_CALLBACK.with(|slot| {
+            assert!(slot.borrow().is_none(), "test clock already installed");
+            *slot.borrow_mut() = Some(Box::new(move || observed.borrow_mut().now()));
+        });
+        (Self, clock)
+    }
+}
+
+impl Drop for F306ClockGuard {
+    fn drop(&mut self) {
+        crate::clock::NOW_CALLBACK.with(|slot| slot.borrow_mut().take());
+    }
+}
+
+fn f306_timeout_hook(
+    clock: std::rc::Rc<std::cell::RefCell<F306Clock>>,
+    release: Arc<F306Release>,
+    reply: F306Reply,
+) -> F306HookGuard {
+    let mut continuing = false;
+    let mut received = false;
+    let mut blocked = false;
+    rsp::F306_HOOK.with(|slot| {
+        assert!(slot.borrow().is_none(), "nested timeout hook");
+        *slot.borrow_mut() = Some(Box::new(move |event| {
+            match event {
+                rsp::F306Event::Request(body) => {
+                    continuing = body == "c";
+                    received = false;
+                    blocked = false;
+                }
+                rsp::F306Event::Received if continuing => received = true,
+                rsp::F306Event::ReadBlocked if continuing => blocked = true,
+                rsp::F306Event::Ready {
+                    event,
+                    limit,
+                    teardown,
+                } if event == libc::POLLIN && !release.clock_released.load(Ordering::Acquire) => {
+                    if !teardown && continuing && matches!(reply, F306Reply::NoResponse) {
+                        let started = std::time::Instant::now();
+                        while !release.reply_sent.load(Ordering::Acquire)
+                            && !release.clock_released.load(Ordering::Acquire)
+                        {
+                            if started.elapsed() >= Duration::from_millis(250) {
+                                release.fail("no-response peer barrier expired");
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                    let request_quiet = !teardown
+                        && continuing
+                        && release.reply_sent.load(Ordering::Acquire)
+                        && (received || matches!(reply, F306Reply::NoResponse));
+                    if request_quiet && !blocked {
+                        rsp::F306_BLOCKED_READ.with(|slot| slot.set(true));
+                    }
+                    let request_expiry = request_quiet && blocked;
+                    let teardown_expiry = teardown
+                        && matches!(reply, F306Reply::PartialFrame)
+                        && release.interrupt_seen.load(Ordering::Acquire);
+                    if request_expiry || teardown_expiry {
+                        clock.borrow_mut().advance_to(limit);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }));
+    });
+    F306HookGuard
+}
+
+impl F306Clock {
+    fn new(release: Arc<F306Release>) -> Self {
+        let start = std::time::Instant::now();
+        Self {
+            real_start: start,
+            forced: start,
+            last: start,
+            release_offset: None,
+            release,
+        }
+    }
+
+    fn advance_to(&mut self, cutoff: std::time::Instant) {
+        assert!(cutoff >= self.last, "scripted clock must never rewind");
+        self.forced = cutoff;
+    }
+
+    fn now(&mut self) -> std::time::Instant {
+        let value = if self.release.clock_released.load(Ordering::Acquire) {
+            let real = self.real_start + self.real_start.elapsed();
+            let offset = *self
+                .release_offset
+                .get_or_insert_with(|| self.last.saturating_duration_since(real));
+            real + offset
+        } else {
+            self.forced
+        };
+        assert!(value >= self.last, "clock release must never rewind");
+        self.last = value;
+        value
+    }
+}
+
+impl F306Release {
+    fn child_exit(&self) {
+        // EOF releases the ordinary child; the production barrier owns reaping.
+        self.child_gate.lock().unwrap().take();
+    }
+
+    fn fail(&self, reason: impl Into<String>) {
+        self.failures.lock().unwrap().push(reason.into());
+        self.child_exit();
+        self.clock_released.store(true, Ordering::Release);
+    }
+}
+
+struct F306Watchdog {
+    complete: Option<std::sync::mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    release: Arc<F306Release>,
+}
+
+impl F306Watchdog {
+    fn arm(release: Arc<F306Release>) -> Self {
+        let (complete, wait) = std::sync::mpsc::channel();
+        let observed = release.clone();
+        let worker = std::thread::spawn(move || {
+            if wait.recv_timeout(Duration::from_millis(250)).is_err() {
+                observed.watchdog_fired.store(true, Ordering::Release);
+                observed.fail("teardown watchdog reached its real-time bound");
+            }
+        });
+        Self {
+            complete: Some(complete),
+            worker: Some(worker),
+            release,
+        }
+    }
+
+    // Call only after capturing the actual report and collection observation.
+    fn finish(mut self) {
+        if let Some(complete) = self.complete.take() {
+            let _ = complete.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.join().unwrap();
+        }
+    }
+}
+
+impl Drop for F306Watchdog {
+    fn drop(&mut self) {
+        self.release.child_exit();
+        self.release.clock_released.store(true, Ordering::Release);
+        if let Some(complete) = self.complete.take() {
+            let _ = complete.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn f306_child() -> (TestChild, Arc<F306Release>) {
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let release = Arc::new(F306Release {
+        child_gate: std::sync::Mutex::new(child.stdin.take()),
+        ..Default::default()
+    });
+    (
+        TestChild {
+            child,
+            reaped: false,
+        },
+        release,
+    )
+}
+
+#[derive(Default, Debug)]
+struct F306PeerReading {
+    wire: Vec<u8>,
+    teardown_events: Vec<&'static str>,
+    acknowledgements: usize,
+    setup_acknowledgements: usize,
+    setup_replies: usize,
+    continue_acknowledgements: usize,
+    continues: usize,
+}
+
+struct F306Observation {
+    consumed_evidence: bool,
+    first: Option<(Option<Result<()>>, bool)>,
+    result: Option<Result<()>>,
+    stopped: bool,
+    report: TeardownReport,
+    collected: bool,
+    peer: F306PeerReading,
+    release: Arc<F306Release>,
+    fault_injected: bool,
+}
+
+fn f306_body_matrix(method: F306Resume) -> Vec<String> {
+    let mut failures = Vec::new();
+    for acknowledgements in [false, true] {
+        for &reply in F306Reply::BODY_CASES.iter().chain(
+            [
+                F306Reply::ChecksumMismatch,
+                F306Reply::ChecksumSyntax,
+                F306Reply::PartialFrame,
+                F306Reply::NoResponse,
+            ]
+            .iter(),
+        ) {
+            let observation = f306_observe(method, reply, acknowledgements);
+            eprintln!(
+                "f306 method={method:?} reply={reply:?} ack={acknowledgements} \
+                 stopped={} collected={} events={:?} report={:?}",
+                observation.stopped,
+                observation.collected,
+                observation.peer.teardown_events,
+                observation.report,
+            );
+            let mut check = |condition: bool, detail: &str| {
+                if !condition {
+                    failures.push(format!(
+                        "{method:?}/{reply:?}/ack={acknowledgements}: {detail}"
+                    ));
+                }
+            };
+            let retained = reply.retained(acknowledgements);
+            check(
+                observation.consumed_evidence == reply.consumed_stop(acknowledgements),
+                "independent continue-request evidence",
+            );
+            check(
+                observation.peer.setup_acknowledgements
+                    == if acknowledgements {
+                        observation.peer.setup_replies
+                    } else {
+                        0
+                    },
+                "setup reply acknowledgement count",
+            );
+            let expected_ack =
+                acknowledgements && !retained && !matches!(reply, F306Reply::NoResponse);
+            check(
+                observation.peer.continue_acknowledgements == usize::from(expected_ack),
+                "continue reply acknowledgement count",
+            );
+            let expected_stop =
+                reply.consumed_stop(acknowledgements) || reply.native_parser_stops();
+            check(observation.stopped == expected_stop, "stopped state");
+            let expected_events: &[&str] = if retained {
+                if matches!(reply, F306Reply::PartialFrame) {
+                    &["interrupt"]
+                } else {
+                    &[]
+                }
+            } else if expected_stop {
+                &["kill"]
+            } else {
+                &["interrupt", "kill"]
+            };
+            check(
+                observation.peer.teardown_events == expected_events,
+                "teardown protocol order",
+            );
+            check(observation.collected, "production child collection");
+            if !retained {
+                check(
+                    !observation.report.unconfirmed && !observation.report.timed_out,
+                    "ordered teardown guards",
+                );
+                check(
+                    matches!(
+                        observation.report.steps.iter().find_map(|step| match step {
+                            TeardownStep::Barrier(reading) => Some(reading),
+                            _ => None,
+                        }),
+                        Some(BarrierReading::Confirmed(_))
+                    ),
+                    "initial barrier confirmation",
+                );
+                check(
+                    observation.report.steps.contains(&TeardownStep::KillSent),
+                    "kill recorded",
+                );
+            } else {
+                let initial = observation.report.steps.iter().find_map(|step| match step {
+                    TeardownStep::Barrier(reading) => Some(reading),
+                    _ => None,
+                });
+                let reason = match initial {
+                    Some(BarrierReading::Unconfirmed(reason)) => Some(reason.as_str()),
+                    _ => None,
+                };
+                check(
+                    reason.is_some(),
+                    "initial retained-frame barrier must be unconfirmed",
+                );
+                check(
+                    !observation.report.steps.contains(&TeardownStep::KillSent),
+                    "no protocol kill after retained-frame error",
+                );
+                if matches!(reply, F306Reply::PartialFrame) {
+                    check(
+                        reason.is_some_and(|s| s.contains("interrupt stop phase expired")),
+                        "partial-frame cutoff classification",
+                    );
+                    check(
+                        observation
+                            .report
+                            .steps
+                            .contains(&TeardownStep::InterruptSent),
+                        "partial-frame interrupt recorded",
+                    );
+                } else {
+                    check(
+                        reason.is_some_and(|s| s.starts_with("RSP closed before interrupt")),
+                        "retained checksum closure classification",
+                    );
+                    check(
+                        !observation
+                            .report
+                            .steps
+                            .contains(&TeardownStep::InterruptSent),
+                        "checksum error precedes interrupt",
+                    );
+                    let (_, context) = reply.request_error(acknowledgements).unwrap();
+                    check(
+                        observation.report.steps.iter().any(|step| {
+                            matches!(
+                                step, TeardownStep::ConnectionClosed(why) if why.contains(&context)
+                            )
+                        }),
+                        "retained checksum error identity",
+                    );
+                }
+            }
+            check(
+                !observation.release.watchdog_fired.load(Ordering::Acquire),
+                "watchdog fired",
+            );
+            for failure in observation.release.failures.lock().unwrap().iter() {
+                check(false, failure);
+            }
+            if let Some((operation, context)) = reply
+                .request_error(acknowledgements)
+                .or_else(|| reply.decode_error())
+            {
+                match &observation.result {
+                    Some(Err(error)) => {
+                        check(error.kind == umbra_core::ErrorKind::Io, "error kind");
+                        check(error.operation == operation, "error operation");
+                        check(error.context == context, "error context");
+                        check(error.errno.is_none(), "error errno");
+                    }
+                    _ => check(false, "missing original decode error"),
+                }
+            } else if matches!(reply, F306Reply::BareExtendedShort) {
+                check(observation.result.is_none(), "known short-header panic");
+            } else {
+                let (operation, context) = if reply.native_parser_stops() {
+                    (
+                        match method {
+                            F306Resume::RunTo => "run_to",
+                            F306Resume::Dyld => "dyld",
+                        },
+                        "no thread".to_owned(),
+                    )
+                } else {
+                    (
+                        match method {
+                            F306Resume::RunTo => "run_to",
+                            F306Resume::Dyld => "dyld startup",
+                        },
+                        String::from_utf8(reply.body().to_vec()).unwrap(),
+                    )
+                };
+                match &observation.result {
+                    Some(Err(error)) => {
+                        check(error.kind == umbra_core::ErrorKind::Io, "method error kind");
+                        check(error.operation == operation, "method error operation");
+                        check(error.context == context, "method error context");
+                        check(error.errno.is_none(), "method error errno");
+                    }
+                    _ => check(false, "original method rejection"),
+                }
+            }
+        }
+    }
+    failures
+}
+
+#[test]
+fn f306_run_to_invalid_stop() {
+    f306_matrix(F306Resume::RunTo);
+}
+
+#[test]
+fn f306_dyld_invalid_stop() {
+    f306_matrix(F306Resume::Dyld);
+}
+
+#[test]
+fn f306_run_to_stale_stop() {
+    f306_stale_stop(F306Resume::RunTo);
+}
+
+#[test]
+fn f306_dyld_stale_stop() {
+    f306_stale_stop(F306Resume::Dyld);
+}
+
+fn f306_stale_stop(method: F306Resume) {
+    let mut failures = Vec::new();
+    for ack in [false, true] {
+        let observed = f306_observe_sequence(
+            method,
+            F306Reply::ExtendedTrailingEscape,
+            ack,
+            Some(F306Fault::ContinueWrite),
+            true,
+        );
+        eprintln!("f306 stale method={method:?} ack={ack} stopped={} collected={} events={:?} report={:?}",
+            observed.stopped, observed.collected, observed.peer.teardown_events, observed.report);
+        let first_ok = matches!(&observed.first, Some((Some(Err(error)), true))
+            if error.operation == "rsp" && error.context == "bad escape" && error.errno.is_none());
+        let second_ok = matches!(&observed.result, Some(Err(error))
+            if error.operation == "rsp write" && error.context == "k2 injected continue write" && error.errno == Some(umbra_core::Errno(libc::EIO)));
+        if !first_ok
+            || !second_ok
+            || observed.stopped
+            || !observed.fault_injected
+            || !observed.collected
+            || observed.report.unconfirmed
+            || observed.report.timed_out
+            || observed.peer.teardown_events != ["interrupt", "kill"]
+            || observed.release.watchdog_fired.load(Ordering::Acquire)
+            || !observed.release.failures.lock().unwrap().is_empty()
+        {
+            failures.push(format!(
+                "{method:?}/ack={ack}: stale stop sequence mismatch first={:?} second={:?}",
+                observed.first, observed.result
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn f306_matrix(method: F306Resume) {
+    let mut failures = f306_body_matrix(method);
+    for (fault, ack, expected_stopped, context) in [
+        (
+            F306Fault::ContinueWrite,
+            false,
+            false,
+            "k2 injected continue write",
+        ),
+        (
+            F306Fault::ContinueWrite,
+            true,
+            false,
+            "k2 injected continue write",
+        ),
+        (
+            F306Fault::StopAcknowledgement,
+            true,
+            true,
+            "k2 injected stop ack write",
+        ),
+    ] {
+        let observed = f306_observe_fault(method, F306Reply::ExtendedEmpty, ack, Some(fault));
+        eprintln!(
+            "f306 method={method:?} fault={fault:?} ack={ack} stopped={} \
+             collected={} events={:?} report={:?}",
+            observed.stopped, observed.collected, observed.peer.teardown_events, observed.report
+        );
+        let expected_events: &[&str] = if expected_stopped {
+            &["kill"]
+        } else {
+            &["interrupt", "kill"]
+        };
+        let original_error = matches!(
+            &observed.result,
+            Some(Err(error)) if error.kind == umbra_core::ErrorKind::Io
+                && error.operation == "rsp write"
+                && error.context == context
+                && error.errno == Some(umbra_core::Errno(libc::EIO))
+        );
+        let initial_confirmed = matches!(
+            observed.report.steps.iter().find_map(|step| match step {
+                TeardownStep::Barrier(reading) => Some(reading),
+                _ => None,
+            }),
+            Some(BarrierReading::Confirmed(_))
+        );
+        if !observed.fault_injected
+            || !original_error
+            || observed.stopped != expected_stopped
+            || observed.peer.teardown_events != expected_events
+            || !observed.collected
+            || !initial_confirmed
+            || observed.report.unconfirmed
+            || observed.report.timed_out
+            || observed.release.watchdog_fired.load(Ordering::Acquire)
+            || !observed.release.failures.lock().unwrap().is_empty()
+        {
+            failures.push(format!(
+                "{method:?}/{fault:?}/ack={ack}: fault observation mismatch"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn f306_observe(method: F306Resume, reply: F306Reply, acknowledgements: bool) -> F306Observation {
+    f306_observe_fault(method, reply, acknowledgements, None)
+}
+
+fn f306_observe_fault(
+    method: F306Resume,
+    reply: F306Reply,
+    acknowledgements: bool,
+    fault: Option<F306Fault>,
+) -> F306Observation {
+    f306_observe_sequence(method, reply, acknowledgements, fault, false)
+}
+
+fn f306_observe_sequence(
+    method: F306Resume,
+    reply: F306Reply,
+    acknowledgements: bool,
+    fault: Option<F306Fault>,
+    second: bool,
+) -> F306Observation {
+    let instruction = [0u8; 4];
+    let address = instruction.as_ptr() as u64;
+    let image_info = method.image_info(address);
+    let (mut child, release) = f306_child();
+    F306_TEARDOWN_RELEASE.with(|slot| {
+        assert!(slot.borrow().is_none(), "nested teardown observation");
+        *slot.borrow_mut() = Some(release.clone());
+    });
+    let _barrier_guard = F306BarrierGuard;
+    let (mut rsp, peer) = Rsp::retirement_test_pair();
+    rsp.f306_acknowledgements(acknowledgements);
+    let mut session = session(child.child.id() as i32, rsp);
+    session.stopped = true;
+    let done = Arc::new(AtomicBool::new(false));
+    let peer_done = done.clone();
+    let peer_release = release.clone();
+    let worker = std::thread::spawn(move || {
+        f306_peer(
+            peer,
+            image_info,
+            reply,
+            acknowledgements,
+            peer_release,
+            peer_done,
+        )
+    });
+    let selected_generation = (match method {
+        F306Resume::RunTo => 2,
+        F306Resume::Dyld => 3,
+    }) * if second { 2 } else { 1 }
+        + usize::from(second);
+    let (_clock, clock_state) = F306ClockGuard::install(release.clone());
+    let timeout_hook = matches!(reply, F306Reply::PartialFrame | F306Reply::NoResponse)
+        .then(|| f306_timeout_hook(clock_state, release.clone(), reply));
+    let request_fault = fault.map(|fault| f306_request_fault(selected_generation, fault));
+    rsp::F306_CONTINUE_EVIDENCE.with(|slot| slot.set(Some((false, false))));
+    let first = second.then(|| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            method.invoke(&mut session, address)
+        }))
+        .ok();
+        let stopped = session.stopped;
+        session
+            .remove_breakpoint(address)
+            .expect("remove first invocation breakpoint");
+        release.second_resume.store(true, Ordering::Release);
+        (result, stopped)
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        method.invoke(&mut session, address)
+    }))
+    .ok();
+    let consumed_evidence = rsp::F306_CONTINUE_EVIDENCE.with(|slot| slot.take().unwrap().1);
+    let fault_injected = request_fault
+        .as_ref()
+        .is_some_and(|(_, state)| state.borrow().injected);
+    drop(request_fault);
+    let stopped = session.stopped;
+    F306_TEARDOWN_RELEASE.with(|slot| *slot.borrow_mut() = Some(release.clone()));
+    let _barrier = F306BarrierGuard;
+    let watchdog = F306Watchdog::arm(release.clone());
+    let report = session.ordered_teardown();
+    let collected = session.reaped;
+    drop(timeout_hook);
+    child.reaped = collected;
+    watchdog.finish();
+    done.store(true, Ordering::Release);
+    let peer = worker.join().unwrap();
+    F306Observation {
+        consumed_evidence,
+        first,
+        result,
+        stopped,
+        report,
+        collected,
+        peer,
+        release,
+        fault_injected,
+    }
+}
+
+fn f306_peer(
+    mut peer: std::net::TcpStream,
+    image_info: Option<u64>,
+    reply: F306Reply,
+    acknowledgements: bool,
+    release: Arc<F306Release>,
+    done: Arc<AtomicBool>,
+) -> F306PeerReading {
+    let mut reading = F306PeerReading::default();
+    if let Err(error) = peer.set_read_timeout(Some(Duration::from_millis(10))) {
+        release.fail(format!("peer timeout setup: {error}"));
+        return reading;
+    }
+    if let Err(error) = peer.set_write_timeout(Some(Duration::from_millis(250))) {
+        release.fail(format!("peer write timeout setup: {error}"));
+        return reading;
+    }
+    let started = std::time::Instant::now();
+    while !done.load(Ordering::Acquire) {
+        // Independent backstop for setup as well as a broken caller. Successful
+        // scripts finish by protocol and report capture, never by this bound.
+        if started.elapsed() >= Duration::from_secs(5) {
+            release.fail("peer lifetime backstop");
+            break;
+        }
+        let before = reading.wire.len();
+        let event = match f306_wire_event(&mut peer, &mut reading.wire) {
+            Ok(event) => event,
+            Err(error)
+                if before == reading.wire.len()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                release.fail(format!("peer event read: {error}"));
+                break;
+            }
+        };
+        let response = match event {
+            F306WireEvent::Acknowledgement => {
+                reading.acknowledgements += 1;
+                if reading.continues == 0 {
+                    reading.setup_acknowledgements += 1;
+                } else if reading.teardown_events.is_empty() {
+                    reading.continue_acknowledgements += 1;
+                }
+                None
+            }
+            F306WireEvent::Interrupt => {
+                reading.teardown_events.push("interrupt");
+                release.interrupt_seen.store(true, Ordering::Release);
+                if reading.continues > 0
+                    && !release.second_resume.load(Ordering::Acquire)
+                    && (reply.consumed_stop(acknowledgements) || reply.native_parser_stops())
+                {
+                    release.fail("redundant interrupt after consumed stop");
+                }
+                if reply.retained(acknowledgements) {
+                    None
+                } else {
+                    Some(f306_frame(b"T02thread:1;"))
+                }
+            }
+            F306WireEvent::Request(body) if body == b"qShlibInfoAddr" => match image_info {
+                Some(address) => Some(f306_frame(format!("{address:x}").as_bytes())),
+                None => {
+                    release.fail("unexpected dyld setup");
+                    None
+                }
+            },
+            F306WireEvent::Request(body)
+                if body.starts_with(b"Z0,") || body.starts_with(b"z0,") =>
+            {
+                Some(f306_frame(b"OK"))
+            }
+            F306WireEvent::Request(body) if body == b"c" => {
+                reading.continues += 1;
+                Some(reply.frame())
+            }
+            F306WireEvent::Request(body) if body == b"k" => {
+                reading.teardown_events.push("kill");
+                release.child_exit();
+                Some(f306_frame(b"W00"))
+            }
+            F306WireEvent::Request(_) => {
+                release.fail("unexpected peer request");
+                None
+            }
+        };
+        if let Some(response) = response {
+            if reading.continues == 0 {
+                reading.setup_replies += 1;
+            }
+            if let Err(error) = peer.write_all(&response) {
+                release.fail(format!("peer response write: {error}"));
+                break;
+            }
+            if reading.continues > 0 {
+                release.reply_sent.store(true, Ordering::Release);
+            }
+        }
+    }
+    // Keep the socket until report capture even after a peer failure. The
+    // watchdog releases the child/clock independently; EOF is not confirmation.
+    while !done.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(5) {
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+    reading
+}
+
+fn f306_frame(body: &[u8]) -> Vec<u8> {
+    let checksum = body.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+    let mut frame = vec![b'$'];
+    frame.extend_from_slice(body);
+    frame.extend_from_slice(format!("#{checksum:02x}").as_bytes());
+    frame
+}
+
+impl Drop for F306HookGuard {
+    fn drop(&mut self) {
+        rsp::F306_BLOCKED_READ.with(|slot| slot.set(false));
+        rsp::F306_HOOK.with(|hook| {
+            hook.borrow_mut().take();
+        });
+    }
+}
+
+fn f306_request_fault(
+    selected_generation: usize,
+    fault: F306Fault,
+) -> (
+    F306HookGuard,
+    std::rc::Rc<std::cell::RefCell<F306RequestState>>,
+) {
+    let state = std::rc::Rc::new(std::cell::RefCell::new(F306RequestState::default()));
+    let observed = state.clone();
+    rsp::F306_HOOK.with(|hook| {
+        assert!(hook.borrow().is_none(), "nested request fault hook");
+        *hook.borrow_mut() = Some(Box::new(move |event| {
+            let mut state = observed.borrow_mut();
+            match event {
+                rsp::F306Event::Ready { .. }
+                | rsp::F306Event::Received
+                | rsp::F306Event::ReadBlocked => {}
+                rsp::F306Event::Request(body) => {
+                    state.generation += 1;
+                    state.continue_request = body == "c";
+                    state.drained_stop = false;
+                }
+                rsp::F306Event::Drained(body) => {
+                    // This event follows checksum validation and frame drain.
+                    // Validate the raw header independently of body decoding.
+                    state.drained_stop = body.len() >= 3
+                        && body[1..3].iter().all(u8::is_ascii_hexdigit)
+                        && (body[0] == b'T' || (body[0] == b'S' && body.len() == 3));
+                }
+                rsp::F306Event::Write(bytes, offset) => {
+                    if state.generation != selected_generation
+                        || !state.continue_request
+                        || state.injected
+                        || offset != 0
+                    {
+                        return Ok(());
+                    }
+                    let context = match fault {
+                        F306Fault::ContinueWrite if bytes.starts_with(b"$c#") => {
+                            "k2 injected continue write"
+                        }
+                        F306Fault::StopAcknowledgement if bytes == b"+" && state.drained_stop => {
+                            "k2 injected stop ack write"
+                        }
+                        _ => return Ok(()),
+                    };
+                    state.injected = true;
+                    let mut failure = error("rsp write", context);
+                    failure.errno = Some(umbra_core::Errno(libc::EIO));
+                    return Err(failure);
+                }
+            }
+            Ok(())
+        }));
+    });
+    (F306HookGuard, state)
+}
+
+impl F306Resume {
+    fn invoke(self, session: &mut Session, address: u64) -> Result<()> {
+        match self {
+            Self::RunTo => session.run_to(address),
+            Self::Dyld => session.run_to_dyld_notification(),
+        }
+    }
+
+    // Supply an address whose notifier resolves to the test's real readable
+    // instruction. The method still performs its actual dyld symbol setup.
+    fn image_info(self, instruction: u64) -> Option<u64> {
+        match self {
+            Self::RunTo => None,
+            Self::Dyld => {
+                let output = std::process::Command::new("/usr/bin/xcrun")
+                    .args(["nm", "-arch", "arm64e", "-g", "/usr/lib/dyld"])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "dyld symbol control failed");
+                let text = String::from_utf8(output.stdout).unwrap();
+                let symbol = |name: &str| {
+                    text.lines()
+                        .find_map(|line| {
+                            let fields: Vec<_> = line.split_whitespace().collect();
+                            (fields.len() == 3 && fields[2] == name)
+                                .then(|| u64::from_str_radix(fields[0], 16).unwrap())
+                        })
+                        .unwrap_or_else(|| panic!("missing dyld symbol {name}"))
+                };
+                Some(
+                    instruction
+                        .checked_sub(symbol("_lldb_image_notifier"))
+                        .unwrap()
+                        .checked_add(symbol("_dyld_all_image_infos"))
+                        .unwrap(),
+                )
+            }
+        }
+    }
+}
+
+// Decode one peer event while retaining the exact wire for the final oracle.
+// Read timeouts are configured by the caller's bounded peer lifetime.
+fn f306_wire_event(
+    peer: &mut std::net::TcpStream,
+    wire: &mut Vec<u8>,
+) -> std::io::Result<F306WireEvent> {
+    let mut byte = [0u8; 1];
+    peer.read_exact(&mut byte)?;
+    wire.push(byte[0]);
+    match byte[0] {
+        b'+' => Ok(F306WireEvent::Acknowledgement),
+        3 => Ok(F306WireEvent::Interrupt),
+        b'$' => {
+            let mut body = Vec::new();
+            loop {
+                peer.read_exact(&mut byte)?;
+                wire.push(byte[0]);
+                if byte[0] == b'#' {
+                    break;
+                }
+                body.push(byte[0]);
+                if body.len() > 4096 {
+                    return Err(std::io::Error::other("unexpected oversized peer request"));
+                }
+            }
+            let mut checksum = [0u8; 2];
+            peer.read_exact(&mut checksum)?;
+            wire.extend_from_slice(&checksum);
+            let expected = body.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+            if format!("{expected:02x}").as_bytes() != checksum {
+                return Err(std::io::Error::other("peer request checksum mismatch"));
+            }
+            Ok(F306WireEvent::Request(body))
+        }
+        _ => Err(std::io::Error::other("unexpected peer event")),
+    }
+}
+
+impl F306Reply {
+    fn retained(self, acknowledgements: bool) -> bool {
+        matches!(self, Self::ChecksumSyntax | Self::PartialFrame)
+            || (acknowledgements && matches!(self, Self::ChecksumMismatch))
+    }
+
+    fn request_error(self, acknowledgements: bool) -> Option<(&'static str, String)> {
+        match self {
+            Self::ChecksumMismatch if acknowledgements => {
+                Some(("rsp", "checksum mismatch".to_owned()))
+            }
+            Self::ChecksumMismatch => Some(("rsp", "bad escape".to_owned())),
+            Self::ChecksumSyntax => {
+                Some(("rsp number", "invalid digit found in string".to_owned()))
+            }
+            Self::PartialFrame | Self::NoResponse => Some(("rsp request", "timeout: c".to_owned())),
+            _ => self.decode_error(),
+        }
+    }
+
+    fn consumed_stop(self, acknowledgements: bool) -> bool {
+        self.stop_evidence() || (!acknowledgements && matches!(self, Self::ChecksumMismatch))
+    }
+
+    const BODY_CASES: &[Self] = &[
+        Self::ExtendedTrailingEscape,
+        Self::ExtendedMissingCount,
+        Self::ExtendedInvalidCount,
+        Self::ExtendedNonUtf8,
+        Self::ShortValid,
+        Self::ShortTrailingEscape,
+        Self::ShortExtraDigit,
+        Self::ExtendedShortEscaped,
+        Self::ExtendedNonhexEscaped,
+        Self::ShortShort,
+        Self::ShortNonhex,
+        Self::EscapedHeaderDigit,
+        Self::EncodedHeaderDigit,
+        Self::ExtendedHexField,
+        Self::ExtendedEmpty,
+        Self::ErrorValid,
+        Self::ErrorMalformed,
+        Self::NonstopValid,
+        Self::NonstopMalformed,
+        Self::BareExtendedShort,
+        Self::BareExtendedNonhex,
+        Self::BareEscapedHeader,
+        Self::BareEncodedHeader,
+        Self::BareHexField,
+    ];
+
+    // These existing parser outcomes are independent of request stop evidence.
+    // In particular the short extended header still reaches the known panic.
+    fn native_parser_stops(self) -> bool {
+        matches!(
+            self,
+            Self::ExtendedEmpty
+                | Self::BareExtendedShort
+                | Self::BareExtendedNonhex
+                | Self::BareEscapedHeader
+                | Self::BareEncodedHeader
+                | Self::BareHexField
+        )
+    }
+
+    fn decode_error(self) -> Option<(&'static str, String)> {
+        let context = match self {
+            Self::ExtendedTrailingEscape
+            | Self::ShortTrailingEscape
+            | Self::ExtendedShortEscaped
+            | Self::ExtendedNonhexEscaped
+            | Self::EscapedHeaderDigit
+            | Self::EncodedHeaderDigit
+            | Self::ExtendedHexField
+            | Self::ErrorMalformed
+            | Self::NonstopMalformed => "bad escape",
+            Self::ExtendedMissingCount => "bad RLE",
+            Self::ExtendedInvalidCount => "bad RLE count",
+            Self::ExtendedNonUtf8 => {
+                return Some((
+                    "rsp packet",
+                    String::from_utf8(self.body().to_vec())
+                        .unwrap_err()
+                        .to_string(),
+                ));
+            }
+            _ => return None,
+        };
+        Some(("rsp", context.to_owned()))
+    }
+
+    fn body(self) -> &'static [u8] {
+        match self {
+            Self::ExtendedTrailingEscape => b"T05}",
+            Self::ExtendedMissingCount => b"T05*",
+            Self::ExtendedInvalidCount => b"T05*\x1c",
+            Self::ExtendedNonUtf8 => b"T05\xff",
+            Self::ShortValid => b"S05",
+            Self::ShortTrailingEscape => b"S05}",
+            Self::ShortExtraDigit => b"S050",
+            Self::ExtendedShortEscaped => b"T0}",
+            Self::ExtendedNonhexEscaped => b"Tgg}",
+            Self::ShortShort => b"S0",
+            Self::ShortNonhex => b"Sgg",
+            Self::EscapedHeaderDigit => b"T}\x105}",
+            Self::EncodedHeaderDigit => b"T0*\x1e}",
+            Self::ExtendedHexField => b"T05a}",
+            Self::ExtendedEmpty => b"T05",
+            Self::ErrorValid => b"E01",
+            Self::ErrorMalformed => b"E01}",
+            Self::NonstopValid => b"OK",
+            Self::NonstopMalformed => b"OK}",
+            Self::BareExtendedShort => b"T0",
+            Self::BareExtendedNonhex => b"Tgg",
+            Self::BareEscapedHeader => b"T}\x105",
+            Self::BareEncodedHeader => b"T0*\x1e",
+            Self::BareHexField => b"T05a",
+            Self::ChecksumMismatch | Self::ChecksumSyntax => Self::ExtendedTrailingEscape.body(),
+            Self::PartialFrame => b"T05",
+            Self::NoResponse => b"",
+        }
+    }
+
+    fn stop_evidence(self) -> bool {
+        matches!(
+            self,
+            Self::ExtendedTrailingEscape
+                | Self::ExtendedMissingCount
+                | Self::ExtendedInvalidCount
+                | Self::ExtendedNonUtf8
+                | Self::ShortValid
+                | Self::ExtendedHexField
+                | Self::ExtendedEmpty
+                | Self::BareHexField
+        )
+    }
+
+    fn frame(self) -> Vec<u8> {
+        match self {
+            Self::NoResponse => return Vec::new(),
+            Self::PartialFrame => return b"$T05".to_vec(),
+            Self::ChecksumMismatch => {
+                let mut frame = f306_frame(self.body());
+                let length = frame.len();
+                // Deliberately incorrect but syntactically valid checksum.
+                frame[length - 2..].copy_from_slice(b"00");
+                return frame;
+            }
+            Self::ChecksumSyntax => {
+                let mut frame = f306_frame(self.body());
+                let length = frame.len();
+                frame[length - 2..].copy_from_slice(b"gg");
+                return frame;
+            }
+            _ => {}
+        }
+        let body = self.body();
+        let checksum = body.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        let mut frame = Vec::with_capacity(body.len() + 4);
+        frame.push(b'$');
+        frame.extend_from_slice(body);
+        frame.extend_from_slice(format!("#{checksum:02x}").as_bytes());
+        frame
+    }
+}

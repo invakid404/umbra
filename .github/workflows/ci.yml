@@ -63,6 +63,23 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace --all-targets
+      - name: K2 poll bounds and refusal matrix
+        if: runner.os == 'macOS'
+        run: |
+          cargo test -p umbra-platform-macos --lib rsp::tests::f306_poll_timeout_rounds_up -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib rsp::tests::f306_readiness_respects_deadline -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::tests::f306_latched_deadline_preserves_watchdog_error -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib rsp::tests::f306_deadline_identity_survives_late_wakeup_registration -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib abi::tests::f302_fchmodat_flag_matrix -- --exact --nocapture --test-threads=1
+
+      - name: K2 consumed stop replies
+        if: runner.os == 'macOS'
+        run: |
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f306_run_to_invalid_stop -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f306_dyld_invalid_stop -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f306_run_to_stale_stop -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f306_dyld_stale_stop -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib rsp::tests::f306_request_stop_evidence_lifecycle -- --exact --nocapture --test-threads=1
 
       - name: Shutdown witness clippy
         run: cargo clippy -p umbra-platform --all-targets --features shutdown-witness -- -D warnings
@@ -997,6 +1014,9 @@ jobs:
           mkdir -p "/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           echo "UMBRA_SLATE_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_TOY_PATH=$fixture_dir/umbra-userspace-toy" >> "$GITHUB_ENV"
+          clang -arch arm64 -O1 experiments/fixtures/umbra-fix-302-refusal.c \
+            -o "$fixture_dir/umbra-fix-302-refusal"
+          echo "UMBRA_FIX_302_PATH=$fixture_dir/umbra-fix-302-refusal" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_LISTING_PATH=$fixture_dir/umbra-userspace-listing" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_LISTING_PROJECT_PATH=$fixture_dir/umbra-userspace-listing-project" >> "$GITHUB_ENV"
           echo "UMBRA_EDGES_PATH=$fixture_dir/umbra-userspace-edges" >> "$GITHUB_ENV"
@@ -1154,6 +1174,11 @@ jobs:
           cargo build -p umbra-storage-nfs-userspace --features transport-raw --bins
           cargo test -p umbra-storage-nfs-userspace --features transport-raw \
             --test userspace_run -- --nocapture --test-threads=1
+
+      - name: K2 enforced fchmodat refusal
+        run: |
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run f302_absence_rejects_observation_errors -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run f302_nofollow_any_enforced_refusal -- --exact --nocapture --test-threads=1
 
       - name: Signal native pairs and exact unsafe-state refusals
         run: |

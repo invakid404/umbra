@@ -258,8 +258,8 @@ by the other, and one-session-one-Umbra admission remains product-wide.
 - **Protocol ownership is not writer authority.** A successful `RENEW` proves the
   NFS lease is alive. It never authorises taking over an abandoned session.
   `error::AuthorityError` is a separate domain for exactly that reason.
-- **Locking:** the M2 syscall contract (design snapshot `docs/design/syscall-matrix.md`,
-  not tracked in this repository) defers `flock` to an M2 gate and admits only
+- **Locking:** the M2 syscall contract (design snapshot `docs/design/syscall-matrix.md`)
+  defers `flock` to an M2 gate and admits only
   `fcntl` record locks meanwhile, so the only locks in scope are NFSv4.0
   **advisory** byte-range record locks. `LOCK` and `LOCKU` are frozen in the
   transport facade so the M2 gate does not reopen the seam; no consumer path in
@@ -315,10 +315,10 @@ about whether the server acted on it, so `DeadlineExpired` classifies
 
 Three rules shape it.
 
-1. **Illegal transitions do not compile.** A `ConfirmedClient` is reachable only
+1. **Ownership and confirmation constrain transitions.** A `ConfirmedClient` is reachable only
    through a `SETCLIENTID_CONFIRM` the server accepted; an `OwnerLease` is consumed
-   by its OPEN attempt; `close` consumes the `OpenFile`; an unconfirmed open's
-   `stateid()` keeps refusing. None of these is a runtime guard. Seqid authority
+   by its OPEN attempt; `close` consumes the `OpenFile`. An unconfirmed open's
+   `stateid()` refuses access through a runtime check. Seqid authority
    is not duplicable either: `OwnerSequence`, `OwnerLease` and `LockOwnerLease`
    implement neither `Clone` nor `Copy`, because a copy is a second claim on one
    owner's counter — two copies would issue the same seqid, and poisoning one
@@ -916,6 +916,17 @@ journaled transaction exactly like a rewritten one. Descriptors umbra issues are
 at or above 4096, which the kernel's own range can no longer reach.
 
 ### Unsupported operations
+
+The macOS provider refuses `fchmodat` with `AT_SYMLINK_NOFOLLOW_ANY` before
+constructing an overlay operation. Flags `0x800`, `0x820`, an unknown bit alone,
+and combinations with that unknown bit return `UnsupportedCapability`; `0` and
+`0x20` retain decoder acceptance. Decoder acceptance does not imply routed
+`Chmod` support. See the [provider flag matrix](../umbra-platform-macos/README.md)
+for the exact boundary and the distinction between raw calls and libc retries.
+`f302_nofollow_any_enforced_refusal` first observes the raw native success on a
+path without symlinks, then checks the enforced refusal and unchanged file mode
+and bytes through host and effective userspace views. The separate pass-through
+fixture is a native-equivalence control, not evidence of routed chmod support.
 
 The entries distinguish explicit refusals, kernel-bare calls and operations
 whose post-effect checks can stop the run. Read this before assuming an

@@ -248,6 +248,9 @@ impl<T: KillOwned> WatchedTasks<T> {
     fn latch(&mut self, reason: TerminalCause) {
         if self.reason.is_none() {
             self.reason = Some(reason);
+            if reason == TerminalCause::Deadline {
+                self.wakeups.latch_deadline();
+            }
             for task in self.tasks.iter().rev() {
                 task.kill_owned();
             }
@@ -1571,7 +1574,12 @@ impl Session {
         self.signal_probe("internal")?;
         loop {
             self.stopped = false;
-            let stop = self.rsp.request("c")?;
+            let reply = self.rsp.request("c");
+            let consumed_stop = self.rsp.take_stop_evidence();
+            if consumed_stop {
+                self.stopped = true;
+            }
+            let stop = reply?;
             if !stop.starts_with('T') {
                 return Err(error("run_to", stop));
             }
@@ -1662,7 +1670,12 @@ impl Session {
         self.temporary_breakpoint(notify)?;
         loop {
             self.stopped = false;
-            let stop = self.rsp.request("c")?;
+            let reply = self.rsp.request("c");
+            let consumed_stop = self.rsp.take_stop_evidence();
+            if consumed_stop {
+                self.stopped = true;
+            }
+            let stop = reply?;
             if !stop.starts_with('T') {
                 return Err(error("dyld startup", stop));
             }
@@ -5116,6 +5129,8 @@ impl Session {
         }
         let timed_out = !matches!(reading, BarrierReading::Confirmed(_));
         steps.push(TeardownStep::Barrier(reading.clone()));
+        #[cfg(test)]
+        teardown_tests::f306_barrier(&reading);
         #[cfg(feature = "test-native-cleanup-order")]
         crate::cleanup_order_probe::record(
             "barrier-held",
@@ -6318,6 +6333,34 @@ mod tests {
         barrier.authorization = None;
         assert!(barrier.authorize(auth.token.parent, 3, auth).is_err());
         assert!(barrier.complete(auth.token.parent, 3, auth, true).is_err());
+    }
+
+    #[test]
+    fn f306_latched_deadline_preserves_watchdog_error() {
+        let tasks = Arc::new(Mutex::new(WatchedTasks::default()));
+        let watchdog = Watchdog::new(None, None, tasks.clone()).unwrap();
+        let (mut rsp, _peer) = Rsp::retirement_test_pair();
+        watchdog.wakeups.add(rsp.wakeup());
+        let wakeups = watchdog.wakeups.clone();
+        let mut backend = MacosTraceBackend::default();
+        backend.watchdog = Some(watchdog);
+        backend
+            .check_deadline()
+            .expect("outer deadline check precedes monitor signal");
+        rsp::WATCHDOG_READY_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                tasks.lock().unwrap().latch(TerminalCause::Deadline);
+                wakeups.signal();
+            }));
+        });
+        let failure = rsp.request("qC").unwrap_err();
+        assert_eq!(
+            backend.watchdog.as_ref().unwrap().reason(),
+            Some(TerminalCause::Deadline)
+        );
+        assert_eq!(failure.operation, "watchdog", "{failure:?}");
+        assert_eq!(failure.context, "session timed out");
+        assert_eq!(failure.errno, None);
     }
 
     #[test]

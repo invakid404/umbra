@@ -28,6 +28,12 @@ pub(crate) fn boot_nanos() -> umbra_core::Result<u64> {
 
 pub(crate) fn now() -> Instant {
     #[cfg(test)]
+    if let Some(awake) =
+        NOW_CALLBACK.with(|slot| slot.borrow_mut().as_mut().map(|callback| callback()))
+    {
+        return awake;
+    }
+    #[cfg(test)]
     if let Some((awake, _continuous)) = SCRIPT.with(|v| v.get()) {
         return awake;
     }
@@ -60,3 +66,8 @@ pub(crate) fn cleanup_limit(
 }
 #[cfg(test)]
 thread_local! { pub(crate) static SCRIPT:std::cell::Cell<Option<(Instant,Instant)>>=const{std::cell::Cell::new(None)}; }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NOW_CALLBACK: std::cell::RefCell<Option<Box<dyn FnMut() -> Instant>>> =
+        const { std::cell::RefCell::new(None) };
+}

@@ -35,6 +35,7 @@ pub(crate) struct Wakeup {
     reader: std::os::unix::net::UnixStream,
     writer: std::os::unix::net::UnixStream,
     cancelled: std::sync::atomic::AtomicBool,
+    deadline_latched: std::sync::atomic::AtomicBool,
 }
 impl Wakeup {
     fn new() -> std::io::Result<std::sync::Arc<Self>> {
@@ -45,6 +46,7 @@ impl Wakeup {
             reader,
             writer,
             cancelled: false.into(),
+            deadline_latched: false.into(),
         }))
     }
     pub(crate) fn signal(&self) {
@@ -54,17 +56,30 @@ impl Wakeup {
     }
 }
 #[derive(Default)]
-pub(crate) struct Wakeups(std::sync::Mutex<(bool, Vec<std::sync::Weak<Wakeup>>)>);
+pub(crate) struct Wakeups(std::sync::Mutex<(bool, Vec<std::sync::Weak<Wakeup>>, bool)>);
 impl Wakeups {
     pub(crate) fn add(&self, wakeup: std::sync::Weak<Wakeup>) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.1.retain(|w| w.strong_count() != 0);
+        if let Some(w) = wakeup.upgrade() {
+            w.deadline_latched
+                .store(state.2, std::sync::atomic::Ordering::Release);
+        }
         if state.0 {
             if let Some(w) = wakeup.upgrade() {
                 w.signal();
             }
         }
         state.1.push(wakeup);
+    }
+    // Publish the cause before cancellation, including for future registrations.
+    pub(crate) fn latch_deadline(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.2 = true;
+        for wake in state.1.iter().filter_map(std::sync::Weak::upgrade) {
+            wake.deadline_latched
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
     pub(crate) fn signal(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -86,6 +101,8 @@ pub struct Rsp {
     reaped: bool,
     buffer: Vec<u8>,
     no_ack: bool,
+    request_active: bool,
+    stop_evidence: bool,
     deadline: Option<Instant>,
     setup_deadline: Option<Instant>,
     /// Set once the owning session's ordered teardown has killed and reaped
@@ -384,6 +401,8 @@ impl Rsp {
             reaped: false,
             buffer: Vec::new(),
             no_ack: false,
+            request_active: false,
+            stop_evidence: false,
             deadline,
             setup_deadline: Some(limit),
             torn_down: false,
@@ -415,8 +434,25 @@ impl Rsp {
         self.aligned
     }
     fn ready(&self, event: i16, limit: Instant, finish_frame: bool) -> Result<bool> {
+        #[cfg(test)]
+        WATCHDOG_READY_HOOK.with(|slot| {
+            let hook = slot.borrow_mut().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
         use std::os::fd::AsRawFd;
         loop {
+            #[cfg(test)]
+            f306_event(F306Event::Ready {
+                event,
+                limit,
+                teardown: self.teardown,
+            })?;
+            #[cfg(test)]
+            if event == libc::POLLIN && F306_BLOCKED_READ.with(|slot| slot.get()) {
+                return Ok(true);
+            }
             if !self.teardown
                 && !finish_frame
                 && self
@@ -424,6 +460,13 @@ impl Rsp {
                     .cancelled
                     .load(std::sync::atomic::Ordering::Acquire)
             {
+                if self
+                    .wakeup
+                    .deadline_latched
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(error("watchdog", "session timed out"));
+                }
                 return Err(error(
                     "rsp",
                     "ordinary work cancelled; stream retained for teardown",
@@ -458,9 +501,28 @@ impl Rsp {
             } else {
                 i32::MAX as u128
             };
-            let millis = remaining.as_millis().min(poll_bound) as i32;
+            let millis = poll_timeout_millis(remaining, poll_bound);
             // SAFETY: poll receives the valid stack array for this call only.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
+            let rc = {
+                #[cfg(test)]
+                let scripted = POLL_SCRIPT.with(|slot| slot.take());
+                #[cfg(not(test))]
+                let scripted: Option<Instant> = None;
+                if let Some(_after) = scripted {
+                    #[cfg(test)]
+                    crate::clock::SCRIPT.with(|slot| slot.set(Some((_after, _after))));
+                    fds[0].revents = event;
+                    #[cfg(test)]
+                    if let Some(action) = POLL_ACTION.with(|slot| slot.borrow_mut().take()) {
+                        if action() {
+                            fds[1].revents = libc::POLLIN;
+                        }
+                    }
+                    1
+                } else {
+                    unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) }
+                }
+            };
             if rc < 0 {
                 let e = std::io::Error::last_os_error();
                 if e.kind() == std::io::ErrorKind::Interrupted {
@@ -472,6 +534,11 @@ impl Rsp {
                 continue;
             }
             if fds[0].revents != 0 {
+                let cutoff = self.managed_cutoff()?;
+                let bounded = crate::clock::clamp_deadline(limit, cutoff)?;
+                if crate::clock::now() >= bounded {
+                    return Ok(false);
+                }
                 return Ok(true);
             }
         }
@@ -506,6 +573,8 @@ impl Rsp {
         }
         let mut offset = 0;
         while offset < bytes.len() {
+            #[cfg(test)]
+            f306_event(F306Event::Write(bytes, offset))?;
             let remaining = limit
                 .checked_duration_since(crate::clock::now())
                 .filter(|d| !d.is_zero())
@@ -605,6 +674,21 @@ impl Rsp {
                         }
                         let raw = self.buffer[start + 1..end].to_vec();
                         self.buffer.drain(..end + 3);
+                        if self.request_active
+                            && raw.len() >= 3
+                            && raw[1..3].iter().all(u8::is_ascii_hexdigit)
+                            && (raw[0] == b'T' || (raw[0] == b'S' && raw.len() == 3))
+                        {
+                            self.stop_evidence = true;
+                        }
+                        #[cfg(test)]
+                        f306_event(F306Event::Drained(&raw))?;
+                        #[cfg(test)]
+                        F306_CONTINUE_EVIDENCE.with(|slot| {
+                            if matches!(slot.get(), Some((true, _))) {
+                                slot.set(Some((true, self.stop_evidence)));
+                            }
+                        });
                         if !self.no_ack {
                             self.write_packet(b"+", limit)?;
                         }
@@ -663,6 +747,8 @@ impl Rsp {
                         );
                     }
                     self.buffer.extend_from_slice(&bytes[..n]);
+                    #[cfg(test)]
+                    f306_event(F306Event::Received)?;
                 }
                 Err(e)
                     if matches!(
@@ -672,6 +758,8 @@ impl Rsp {
                             | std::io::ErrorKind::Interrupted
                     ) =>
                 {
+                    #[cfg(test)]
+                    f306_event(F306Event::ReadBlocked)?;
                     if nonblocking {
                         return Ok(None);
                     }
@@ -685,6 +773,10 @@ impl Rsp {
         }
     }
     fn read_progress(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if F306_BLOCKED_READ.with(|slot| slot.replace(false)) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
         #[cfg(test)]
         if EARLY_PACKET.with(|v| v.get()) && !self.buffer.is_empty() {
             EARLY_PACKET.with(|v| v.set(false));
@@ -702,7 +794,19 @@ impl Rsp {
         #[cfg(not(test))]
         self.stream.read(bytes)
     }
+    pub(crate) fn take_stop_evidence(&mut self) -> bool {
+        std::mem::take(&mut self.stop_evidence)
+    }
+
     pub fn request(&mut self, body: &str) -> Result<String> {
+        self.stop_evidence = false;
+        self.request_active = true;
+        let result = self.request_scoped(body);
+        self.request_active = false;
+        result
+    }
+
+    fn request_scoped(&mut self, body: &str) -> Result<String> {
         #[cfg(feature = "managed-cancel-probe")]
         {
             let hold = crate::setup_probe::Hold::begin(body, self.child.id())?;
@@ -716,6 +820,17 @@ impl Rsp {
         self.request_inner(body)
     }
     fn request_inner(&mut self, body: &str) -> Result<String> {
+        #[cfg(test)]
+        F306_CONTINUE_EVIDENCE.with(|slot| {
+            if let Some((_, evidence)) = slot.get() {
+                slot.set(Some((
+                    body == "c",
+                    if body == "c" { false } else { evidence },
+                )));
+            }
+        });
+        #[cfg(test)]
+        f306_event(F306Event::Request(body))?;
         self.send(body)?;
         let limit = self.limit(Duration::from_secs(5));
         loop {
@@ -883,6 +998,8 @@ impl Rsp {
                 reaped: true,
                 buffer: Vec::new(),
                 no_ack: true,
+                request_active: false,
+                stop_evidence: false,
                 deadline: None,
                 setup_deadline: None,
                 torn_down: false,
@@ -897,12 +1014,51 @@ impl Rsp {
 type TestWriteProgress = Box<dyn FnMut(usize, usize, &TcpStream)>;
 #[cfg(test)]
 thread_local! {
+    // Independent of the fault hook: snapshot the actual continue-request
+    // evidence even when native parsing later changes stopped on its own.
+    pub(crate) static F306_CONTINUE_EVIDENCE: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) enum F306Event<'a> {
+    Request(&'a str),
+    Drained(&'a [u8]),
+    Write(&'a [u8], usize),
+    Ready {
+        event: i16,
+        limit: Instant,
+        teardown: bool,
+    },
+    Received,
+    ReadBlocked,
+}
+#[cfg(test)]
+type F306Hook = Box<dyn for<'a> FnMut(F306Event<'a>) -> Result<()>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static F306_BLOCKED_READ: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    pub(crate) static F306_HOOK: std::cell::RefCell<Option<F306Hook>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn f306_event(event: F306Event<'_>) -> Result<()> {
+    F306_HOOK.with(|hook| match hook.borrow_mut().as_mut() {
+        Some(hook) => hook(event),
+        None => Ok(()),
+    })
+}
+#[cfg(test)]
+thread_local! {
     static RETIREMENT_WAIT_GATES: std::cell::RefCell<std::collections::HashMap<u32, usize>> = Default::default();
     // Reports actual syscall progress; it never substitutes a write result.
     static WRITE_PROGRESS: std::cell::RefCell<Option<TestWriteProgress>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
 impl Rsp {
+    pub(crate) fn f306_acknowledgements(&mut self, enabled: bool) {
+        self.no_ack = !enabled;
+    }
     pub(crate) fn retirement_live_child(&mut self) {
         assert!(self.reaped);
         self.child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
@@ -983,7 +1139,237 @@ impl Drop for Rsp {
 }
 
 #[cfg(test)]
+thread_local! {
+    static POLL_SCRIPT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static POLL_ACTION: std::cell::RefCell<Option<Box<dyn FnOnce() -> bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn poll_timeout_millis(remaining: Duration, cap: u128) -> i32 {
+    remaining
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(cap)
+        .min(i32::MAX as u128) as i32
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn f306_deadline_identity_survives_late_wakeup_registration() {
+        let wakeups = Wakeups::default();
+        wakeups.latch_deadline();
+        wakeups.signal();
+        let (mut rsp, _peer) = Rsp::retirement_test_pair();
+        wakeups.add(rsp.wakeup());
+        let failure = rsp.request("qC").unwrap_err();
+        assert_eq!(failure.operation, "watchdog");
+        assert_eq!(failure.context, "session timed out");
+        assert_eq!(failure.errno, None);
+    }
+
+    #[test]
+    fn f306_request_stop_evidence_lifecycle() {
+        fn frame(rsp: &mut super::Rsp, body: &[u8]) {
+            let checksum = body.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+            rsp.buffer.extend_from_slice(b"$");
+            rsp.buffer.extend_from_slice(body);
+            rsp.buffer
+                .extend_from_slice(format!("#{checksum:02x}").as_bytes());
+        }
+        fn take(rsp: &mut super::Rsp) -> bool {
+            rsp.take_stop_evidence()
+        }
+        for acknowledgements in [false, true] {
+            let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+            rsp.f306_acknowledgements(acknowledgements);
+            let malformed_stop = b"T05}";
+            let valid_stop = b"S05";
+            let nonstop = b"OK";
+            let mut readings = Vec::new();
+            frame(&mut rsp, malformed_stop);
+            assert!(rsp.request("c").is_err());
+            // Leave evidence untaken, then fail the next request before its write.
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    super::F306_HOOK.with(|slot| slot.borrow_mut().take());
+                }
+            }
+            {
+                let _reset = Reset;
+                super::F306_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(|event| {
+                        if matches!(event, super::F306Event::Write(_, 0)) {
+                            return Err(crate::error("rsp write", "planned write error")
+                                .with_errno(umbra_core::Errno(libc::EIO)));
+                        }
+                        Ok(())
+                    }));
+                });
+                let failure = rsp.request("c").unwrap_err();
+                assert_eq!(
+                    failure.errno,
+                    Some(umbra_core::Errno(libc::EIO)),
+                    "{failure:?}"
+                );
+                readings.push(!take(&mut rsp));
+            }
+            frame(&mut rsp, malformed_stop);
+            assert!(rsp.request("c").is_err());
+            frame(&mut rsp, nonstop);
+            assert_eq!(rsp.request("qSupported").unwrap(), "OK");
+            readings.push(!take(&mut rsp));
+            frame(&mut rsp, valid_stop);
+            assert_eq!(rsp.request("c").unwrap(), "S05");
+            readings.push(take(&mut rsp));
+            readings.push(!take(&mut rsp));
+            frame(&mut rsp, valid_stop);
+            let _ = rsp.teardown_read_buffered();
+            readings.push(!take(&mut rsp));
+            {
+                let _reset = Reset;
+                super::F306_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(|event| {
+                        if matches!(event, super::F306Event::Write(_, 0)) {
+                            return Err(crate::error("rsp write", "planned write error")
+                                .with_errno(umbra_core::Errno(libc::EIO)));
+                        }
+                        Ok(())
+                    }));
+                });
+                assert_eq!(
+                    rsp.request("c").unwrap_err().errno,
+                    Some(umbra_core::Errno(libc::EIO))
+                );
+                readings.push(!take(&mut rsp));
+            }
+            for (name, body, expected) in [
+                ("empty extended", &b"T05"[..], true),
+                ("short extended", &b"T0"[..], false),
+                ("nonhex extended", &b"Tzz"[..], false),
+                ("hex field", &b"T05a:1;"[..], true),
+                ("short suffix", &b"S050"[..], false),
+            ] {
+                frame(&mut rsp, body);
+                assert!(rsp.request("c").is_ok(), "{name}");
+                readings.push(take(&mut rsp) == expected);
+            }
+            assert!(
+                readings.iter().all(|value| *value),
+                "evidence lifecycle ack={acknowledgements}: {readings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn f306_readiness_respects_deadline() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::clock::SCRIPT.with(|slot| slot.set(None));
+                super::POLL_SCRIPT.with(|slot| slot.set(None));
+                super::POLL_ACTION.with(|slot| slot.borrow_mut().take());
+            }
+        }
+        let _reset = Reset;
+        let start = std::time::Instant::now();
+        let limit = start + std::time::Duration::from_millis(1);
+        let mut readings = Vec::new();
+        for after in [
+            limit - std::time::Duration::from_nanos(1),
+            limit,
+            limit + std::time::Duration::from_nanos(1),
+        ] {
+            let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+            rsp.torn_down = true;
+            crate::clock::SCRIPT.with(|slot| slot.set(Some((start, start))));
+            super::POLL_SCRIPT.with(|slot| slot.set(Some(after)));
+            readings.push(rsp.ready(libc::POLLIN, limit, false).unwrap());
+        }
+        let deadline_readings = readings;
+        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+        rsp.torn_down = true;
+        let wakeup = rsp.wakeup.clone();
+        crate::clock::SCRIPT.with(|slot| slot.set(Some((start, start))));
+        super::POLL_SCRIPT.with(|slot| slot.set(Some(limit)));
+        super::POLL_ACTION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                wakeup
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+                true
+            }))
+        });
+        let cancellation = rsp.ready(libc::POLLIN, limit, false);
+        assert!(
+            cancellation.is_err(),
+            "cancellation must precede expiry/readiness"
+        );
+
+        struct Authority;
+        impl umbra_core::AdmissionTransport for Authority {
+            fn exchange(
+                &mut self,
+                _: umbra_core::AdmissionOperation,
+                _: u64,
+            ) -> std::io::Result<std::result::Result<u64, umbra_core::AdmissionError>> {
+                Ok(Ok(1))
+            }
+        }
+        let cutoff = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let observed = cutoff.clone();
+        let ledger = umbra_platform::shutdown::Ledger::new();
+        ledger
+            .install_admission(
+                umbra_platform::admission::Admission::new(Box::new(Authority)),
+                Box::new(move || Ok(observed.load(std::sync::atomic::Ordering::Acquire))),
+            )
+            .unwrap();
+        let ownership = ledger
+            .reserve(umbra_core::shutdown::ResourceKind::Tracee, None, 1, 0)
+            .unwrap();
+        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+        rsp.set_test_ownership(ownership);
+        rsp.torn_down = true;
+        crate::clock::SCRIPT.with(|slot| slot.set(Some((start, start))));
+        super::POLL_SCRIPT.with(|slot| slot.set(Some(start)));
+        super::POLL_ACTION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                cutoff.store(0, std::sync::atomic::Ordering::Release);
+                false
+            }))
+        });
+        assert!(
+            !rsp.ready(libc::POLLIN, limit, false).unwrap(),
+            "cutoff shortened during poll must be re-read"
+        );
+        assert_eq!(deadline_readings, [true, false, false]);
+    }
+
+    #[test]
+    fn f306_poll_timeout_rounds_up() {
+        for (nanos, expected) in [(0, 0), (1, 1), (999_999, 1), (1_000_000, 1), (1_000_001, 2)] {
+            assert_eq!(
+                super::poll_timeout_millis(
+                    std::time::Duration::from_nanos(nanos),
+                    i32::MAX as u128
+                ),
+                expected,
+                "duration {nanos} ns"
+            );
+        }
+        for (nanos, expected) in [(9_000_001, 10), (10_000_000, 10), (10_000_001, 10)] {
+            assert_eq!(
+                super::poll_timeout_millis(std::time::Duration::from_nanos(nanos), 10),
+                expected
+            );
+        }
+        assert_eq!(
+            super::poll_timeout_millis(std::time::Duration::MAX, i32::MAX as u128),
+            i32::MAX
+        );
+    }
+
     // Keep the original CI guard selectable alongside the managed cancellation
     // name; both exercise the same partial-reply and stream-preservation oracle.
     #[test]
@@ -1321,6 +1707,8 @@ mod poll_bound_tests {
             reaped: true,
             buffer: Vec::new(),
             no_ack: true,
+            request_active: false,
+            stop_evidence: false,
             deadline: Some(crate::clock::now() + Duration::from_secs(2)),
             setup_deadline: None,
             torn_down: true,
@@ -1378,6 +1766,8 @@ mod early_packet_test {
             reaped: true,
             buffer: vec![],
             no_ack: true,
+            request_active: false,
+            stop_evidence: false,
             deadline: None,
             setup_deadline: None,
             torn_down: true,
@@ -1393,4 +1783,9 @@ mod early_packet_test {
         assert!(rsp.buffer.is_empty());
         crate::clock::SCRIPT.with(|v| v.set(None));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WATCHDOG_READY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }

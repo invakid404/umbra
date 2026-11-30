@@ -901,6 +901,133 @@ fn routed_run(scratch: &Path, host: &str, port: u16) -> Run {
     launch(scratch, host, port, &toy, &[], &[])
 }
 
+#[test]
+fn f302_nofollow_any_enforced_refusal() {
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    // The refusal and unchanged-state oracles also apply during routing probes.
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    for ancestor in root.ancestors() {
+        assert!(!std::fs::symlink_metadata(ancestor)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+    let program = fixture_binary(&root, "umbra-fix-302-refusal", "UMBRA_FIX_302_PATH");
+    let seed = b"f302 unchanged bytes\n";
+    let native = root.join("native.txt");
+    std::fs::write(&native, seed).unwrap();
+    std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let control = Command::new(&program).arg(&native).output().unwrap();
+    eprintln!(
+        "native raw control: status={:?}, {}, mode={:o}",
+        control.status.code(),
+        String::from_utf8_lossy(&control.stdout),
+        std::fs::metadata(&native).unwrap().permissions().mode() & 0o777
+    );
+    assert_eq!(std::fs::read(&native).unwrap(), seed);
+    assert!(control.status.success(), "{control:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&control.stdout).trim(),
+        "raw fchmodat rc=0 errno=0"
+    );
+    assert_eq!(
+        std::fs::metadata(&native).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let operand = workspace.join("out.txt");
+    std::fs::write(&operand, seed).unwrap();
+    std::fs::set_permissions(&operand, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_no_nfs_mount(&host, port, &[&root], "before f302");
+    let run = launch(&root, &host, port, &program, &[], &[]);
+    assert_no_nfs_mount(&host, port, &[&root], "after f302");
+    assert_ne!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("UnsupportedCapability during macos: *at flags 0x800"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("finished:"), "{}", run.stderr);
+    assert_eq!(std::fs::read(&operand).unwrap(), seed);
+    assert_eq!(
+        std::fs::metadata(&operand).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    // This is a base operand: refusal must not create a shadow override for
+    // either its bytes or metadata. Check the remote root first so an absent
+    // export cannot masquerade as an absent override.
+    let shadow = utility_shadow(&run, &operand);
+    assert!(
+        f302_shadow_is_absent(&host, port, &shadow),
+        "refused chmod created a shadow byte or metadata override"
+    );
+    assert_host_write_root_empty(&run);
+}
+
+// A failed observation is not absence. The run root must exist; only a
+// LOOKUP NOENT below it proves that no byte or metadata override was created.
+fn f302_shadow_is_absent(host: &str, port: u16, components: &[Vec<u8>]) -> bool {
+    assert!(components.len() > 4);
+    let mut config = RawTransportConfig::loopback(port);
+    config.host = host.to_owned();
+    config.limits.default_deadline = Deadline { millis: 10_000 };
+    let deadline = config.limits.default_deadline;
+    let mut transport = LibnfsRawTransport::connect(config).expect("connect to the fixture");
+    let mut handle = transport
+        .root_filehandle(deadline)
+        .expect("read remote root");
+    for (index, component) in components.iter().enumerate() {
+        let name = ComponentName::new(component.clone()).expect("component");
+        match transport.lookup(&handle, &name, AttrMask::STAT, deadline) {
+            Ok((next, _)) => handle = next,
+            Err(error) if f302_missing_shadow_component(index, &error) => return true,
+            Err(error) => {
+                panic!("shadow absence observation failed at component {index}: {error:?}")
+            }
+        }
+    }
+    false
+}
+
+fn f302_missing_shadow_component(
+    index: usize,
+    error: &umbra_storage_nfs_userspace::error::FacadeError,
+) -> bool {
+    use umbra_storage_nfs_userspace::error::{FacadeError, Nfs4Status};
+    use umbra_storage_nfs_userspace::transport::OpCode;
+    index >= 4
+        && matches!(error, FacadeError::Protocol(error)
+            if error.status == Nfs4Status::NOENT
+                && error.op == OpCode::Lookup
+                && error.index == 1)
+}
+
+#[test]
+fn f302_absence_rejects_observation_errors() {
+    use umbra_storage_nfs_userspace::error::{FacadeError, Nfs4Status, TransportError};
+    use umbra_storage_nfs_userspace::transport::OpCode;
+
+    let missing = FacadeError::protocol(Nfs4Status::NOENT, OpCode::Lookup, 1);
+    assert!(f302_missing_shadow_component(4, &missing));
+    assert!(f302_missing_shadow_component(5, &missing));
+    for index in 0..4 {
+        assert!(!f302_missing_shadow_component(index, &missing));
+    }
+    for error in [
+        FacadeError::Transport(TransportError::Connect("unreachable".into())),
+        FacadeError::protocol(Nfs4Status::ACCESS, OpCode::Lookup, 1),
+        FacadeError::protocol(Nfs4Status::NOENT, OpCode::PutFh, 0),
+        FacadeError::protocol(Nfs4Status::NOENT, OpCode::Lookup, 2),
+    ] {
+        assert!(!f302_missing_shadow_component(4, &error));
+    }
+}
+
 /// The edge fixture again, copied to a basename of its own, for the cases whose
 /// tracee `exec`s a **different image**.
 ///
@@ -9940,14 +10067,14 @@ fn slate_c10_10_fork_helper_refusal() {
         digest.status.success(),
         "native.rs SHA-256 prerequisite failed"
     );
-    // Re-characterized after #299 parent-status observation hook: the complete
+    // Re-characterized for #306 stop replies and watchdog identity: the complete
     // single_thread function and its Delivery::Fork and WaitPlan::Park call
-    // sites are byte-identical to base b0521d2e. The guard unit and native/routed
+    // sites are byte-identical to base a3040540. The guard unit and native/routed
     // refusal retain the existing classification, writer-reopen oracle and
     // runtime-witness limitation.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("880f6f20ef16b98310166f7eb4369b329aca2fde793280fe3f8a3c493e21e4c5"),
+        Some("7206242c662625abff517f9381ca015d85314a11e9e3060bebdb02f503750e28"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
