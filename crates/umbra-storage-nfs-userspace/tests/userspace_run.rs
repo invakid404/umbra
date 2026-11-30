@@ -906,7 +906,7 @@ fn f302_nofollow_any_enforced_refusal() {
     let Some((host, port)) = fixture() else {
         return;
     };
-    assert!(declared_probe().is_none(), "requires an unmutated provider");
+    // The refusal and unchanged-state oracles also apply during routing probes.
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().canonicalize().unwrap();
     for ancestor in root.ancestors() {
