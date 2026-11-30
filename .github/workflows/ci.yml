@@ -70,6 +70,15 @@ jobs:
           cargo test -p umbra-platform-macos --lib rsp::tests::f306_readiness_respects_deadline -- --exact --nocapture --test-threads=1
           cargo test -p umbra-platform-macos --lib abi::tests::f302_fchmodat_flag_matrix -- --exact --nocapture --test-threads=1
 
+      - name: K2 consumed stop replies
+        if: runner.os == 'macOS'
+        run: |
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f306_run_to_invalid_stop -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f306_dyld_invalid_stop -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f306_run_to_stale_stop -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f306_dyld_stale_stop -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib rsp::tests::f306_request_stop_evidence_lifecycle -- --exact --nocapture --test-threads=1
+
       - name: Shutdown witness clippy
         run: cargo clippy -p umbra-platform --all-targets --features shutdown-witness -- -D warnings
 
