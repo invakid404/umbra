@@ -457,6 +457,7 @@ struct F306Release {
     failures: std::sync::Mutex<Vec<String>>,
     reply_sent: AtomicBool,
     interrupt_seen: AtomicBool,
+    second_resume: AtomicBool,
 }
 
 struct F306Clock {
@@ -661,6 +662,7 @@ struct F306PeerReading {
 }
 
 struct F306Observation {
+    first: Option<(Option<Result<()>>, bool)>,
     result: Option<Result<()>>,
     stopped: bool,
     report: TeardownReport,
@@ -814,6 +816,41 @@ fn f306_dyld_invalid_stop() {
     f306_matrix(F306Resume::Dyld);
 }
 
+#[test]
+fn f306_run_to_stale_stop() {
+    f306_stale_stop(F306Resume::RunTo);
+}
+
+#[test]
+fn f306_dyld_stale_stop() {
+    f306_stale_stop(F306Resume::Dyld);
+}
+
+fn f306_stale_stop(method: F306Resume) {
+    let mut failures = Vec::new();
+    for ack in [false, true] {
+        let observed = f306_observe_sequence(
+            method, F306Reply::ExtendedTrailingEscape, ack,
+            Some(F306Fault::ContinueWrite), true,
+        );
+        eprintln!("f306 stale method={method:?} ack={ack} stopped={} collected={} events={:?} report={:?}",
+            observed.stopped, observed.collected, observed.peer.teardown_events, observed.report);
+        let first_ok = matches!(&observed.first, Some((Some(Err(error)), true))
+            if error.operation == "rsp" && error.context == "bad escape" && error.errno.is_none());
+        let second_ok = matches!(&observed.result, Some(Err(error))
+            if error.operation == "rsp write" && error.errno == Some(umbra_core::Errno(libc::EIO)));
+        if !first_ok || !second_ok || observed.stopped || !observed.fault_injected
+            || !observed.collected || observed.report.unconfirmed || observed.report.timed_out
+            || observed.peer.teardown_events != ["interrupt", "kill"]
+            || observed.release.watchdog_fired.load(Ordering::Acquire)
+            || !observed.release.failures.lock().unwrap().is_empty()
+        {
+            failures.push(format!("{method:?}/ack={ack}: stale stop sequence mismatch"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 fn f306_matrix(method: F306Resume) {
     let mut failures = f306_body_matrix(method);
     for (fault, ack, expected_stopped, context) in [
@@ -877,6 +914,16 @@ fn f306_observe_fault(
     acknowledgements: bool,
     fault: Option<F306Fault>,
 ) -> F306Observation {
+    f306_observe_sequence(method, reply, acknowledgements, fault, false)
+}
+
+fn f306_observe_sequence(
+    method: F306Resume,
+    reply: F306Reply,
+    acknowledgements: bool,
+    fault: Option<F306Fault>,
+    second: bool,
+) -> F306Observation {
     let instruction = [0u8; 4];
     let address = instruction.as_ptr() as u64;
     let image_info = method.image_info(address);
@@ -896,14 +943,22 @@ fn f306_observe_fault(
     let worker = std::thread::spawn(move || {
         f306_peer(peer, image_info, reply, acknowledgements, peer_release, peer_done)
     });
-    let selected_generation = match method {
+    let selected_generation = (match method {
         F306Resume::RunTo => 2,
         F306Resume::Dyld => 3,
-    };
+    }) * if second { 2 } else { 1 };
     let (_clock, clock_state) = F306ClockGuard::install(release.clone());
     let timeout_hook = matches!(reply, F306Reply::PartialFrame | F306Reply::NoResponse)
         .then(|| f306_timeout_hook(clock_state, release.clone(), reply));
     let request_fault = fault.map(|fault| f306_request_fault(selected_generation, fault));
+    let first = second.then(|| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            method.invoke(&mut session, address)
+        })).ok();
+        let stopped = session.stopped;
+        release.second_resume.store(true, Ordering::Release);
+        (result, stopped)
+    });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         method.invoke(&mut session, address)
     }))
@@ -924,6 +979,7 @@ fn f306_observe_fault(
     done.store(true, Ordering::Release);
     let peer = worker.join().unwrap();
     F306Observation {
+        first,
         result,
         stopped,
         report,
@@ -985,6 +1041,7 @@ fn f306_peer(
                 reading.teardown_events.push("interrupt");
                 release.interrupt_seen.store(true, Ordering::Release);
                 if reading.continues > 0
+                    && !release.second_resume.load(Ordering::Acquire)
                     && (reply.consumed_stop(acknowledgements) || reply.native_parser_stops())
                 {
                     release.fail("redundant interrupt after consumed stop");

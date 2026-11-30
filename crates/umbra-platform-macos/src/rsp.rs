@@ -1071,6 +1071,61 @@ fn poll_timeout_millis(remaining: Duration, cap: u128) -> i32 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn f306_request_stop_evidence_lifecycle() {
+        fn frame(rsp: &mut super::Rsp, body: &[u8]) {
+            let checksum = body.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+            rsp.buffer.extend_from_slice(b"$");
+            rsp.buffer.extend_from_slice(body);
+            rsp.buffer.extend_from_slice(format!("#{checksum:02x}").as_bytes());
+        }
+        // This seam describes the absent evidence on the failing-first tree.
+        // The fix replaces it with the production take operation.
+        fn take(_rsp: &mut super::Rsp) -> bool { false }
+        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+        rsp.f306_acknowledgements(false);
+        let malformed_stop = b"T05}";
+        let valid_stop = b"S05";
+        let nonstop = b"OK";
+        let mut readings = Vec::new();
+        frame(&mut rsp, malformed_stop);
+        assert!(rsp.request("c").is_err());
+        // Leave evidence untaken, then fail the next request before its write.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::F306_HOOK.with(|slot| slot.borrow_mut().take());
+            }
+        }
+        {
+            let _reset = Reset;
+            super::F306_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|event| {
+                    if matches!(event, super::F306Event::Write(_, 0)) {
+                        return Err(crate::error("rsp write", std::io::Error::from_raw_os_error(libc::EIO)));
+                    }
+                    Ok(())
+                }));
+            });
+            let failure = rsp.request("c").unwrap_err();
+            assert_eq!(failure.errno, Some(umbra_core::Errno(libc::EIO)));
+            readings.push(!take(&mut rsp));
+        }
+        frame(&mut rsp, malformed_stop);
+        assert!(rsp.request("c").is_err());
+        frame(&mut rsp, nonstop);
+        assert_eq!(rsp.request("qSupported").unwrap(), "OK");
+        readings.push(!take(&mut rsp));
+        frame(&mut rsp, valid_stop);
+        assert_eq!(rsp.request("c").unwrap(), "S05");
+        readings.push(take(&mut rsp));
+        readings.push(!take(&mut rsp));
+        frame(&mut rsp, valid_stop);
+        let _ = rsp.teardown_read_buffered();
+        readings.push(!take(&mut rsp));
+        assert!(readings.iter().all(|value| *value), "evidence lifecycle: {readings:?}");
+    }
+
+    #[test]
     fn f306_readiness_respects_deadline() {
         struct Reset;
         impl Drop for Reset {
