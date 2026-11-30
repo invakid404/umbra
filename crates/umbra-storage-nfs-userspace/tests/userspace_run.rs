@@ -978,13 +978,17 @@ fn f302_shadow_is_absent(host: &str, port: u16, components: &[Vec<u8>]) -> bool 
     config.limits.default_deadline = Deadline { millis: 10_000 };
     let deadline = config.limits.default_deadline;
     let mut transport = LibnfsRawTransport::connect(config).expect("connect to the fixture");
-    let mut handle = transport.root_filehandle(deadline).expect("read remote root");
+    let mut handle = transport
+        .root_filehandle(deadline)
+        .expect("read remote root");
     for (index, component) in components.iter().enumerate() {
         let name = ComponentName::new(component.clone()).expect("component");
         match transport.lookup(&handle, &name, AttrMask::STAT, deadline) {
             Ok((next, _)) => handle = next,
             Err(error) if f302_missing_shadow_component(index, &error) => return true,
-            Err(error) => panic!("shadow absence observation failed at component {index}: {error:?}"),
+            Err(error) => {
+                panic!("shadow absence observation failed at component {index}: {error:?}")
+            }
         }
     }
     false

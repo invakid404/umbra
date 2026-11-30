@@ -718,10 +718,15 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
             );
             check(
                 observation.peer.setup_acknowledgements
-                    == if acknowledgements { observation.peer.setup_replies } else { 0 },
+                    == if acknowledgements {
+                        observation.peer.setup_replies
+                    } else {
+                        0
+                    },
                 "setup reply acknowledgement count",
             );
-            let expected_ack = acknowledgements && !retained && !matches!(reply, F306Reply::NoResponse);
+            let expected_ack =
+                acknowledgements && !retained && !matches!(reply, F306Reply::NoResponse);
             check(
                 observation.peer.continue_acknowledgements == usize::from(expected_ack),
                 "continue reply acknowledgement count",

@@ -823,7 +823,10 @@ impl Rsp {
         #[cfg(test)]
         F306_CONTINUE_EVIDENCE.with(|slot| {
             if let Some((_, evidence)) = slot.get() {
-                slot.set(Some((body == "c", if body == "c" { false } else { evidence })));
+                slot.set(Some((
+                    body == "c",
+                    if body == "c" { false } else { evidence },
+                )));
             }
         });
         #[cfg(test)]
