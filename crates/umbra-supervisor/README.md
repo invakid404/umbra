@@ -5,9 +5,12 @@ dependencies include `umbra-core`, the five contracts, and, on macOS,
 `umbra-isolation` for managed process ownership.
 `umbra-storage-local` and `umbra-journal-file` are dev-dependencies: the
 integration tests bind a real overlay over real storage on tempdirs, and build a
-run's durable journal state directly before reopening it. The suites that spawn
-the real provider executables skip when those are absent, and fail instead under
-`UMBRA_INTEGRATION_REQUIRED` (`tests/reopen.rs:38-67`).
+run's durable journal state directly before reopening it. The reopen suite skips
+when provider executables are absent, and fails instead under
+`UMBRA_INTEGRATION_REQUIRED` (`tests/reopen.rs::provider_bin`). Observer-failure
+scenarios require `UMBRA_TEST_OBSERVER` or `UMBRA_INTEGRATION_REQUIRED`; enabled
+cases require their provider binaries. The same-process native overlap and
+managed-library cases require `UMBRA_INTEGRATION_REQUIRED`.
 This document covers the crate's manifest, `src/` and tests, including managed
 dispatch, observer forwarding, namespace custody and finish arbitration.
 `directory.rs` holds the
@@ -220,7 +223,7 @@ boundary and scheduled at half the lease interval, with a 100 ms floor.
 Configurations are rejected when the provider timeout consumes half the lease
 or the floored interval leaves no timeout headroom before expiry.
 
-<!-- memoria:section id="event-loop" files="src/events.rs src/lib.rs src/ofd.rs" -->
+<!-- memoria:section id="event-loop" files="src/events.rs src/lib.rs src/native_admission.rs src/ofd.rs" -->
 ## Event loop
 
 `Supervisor::launch_prepared` takes ownership of the stopped tree.
@@ -241,6 +244,24 @@ the namespace reconciles instead of poisoning, so the tracee is resumed and the
 errno already sitting in its return register stands
 ([#53](https://github.com/invakid404/umbra/issues/53)). No register work is
 needed there, because the rewritten syscall actually executed.
+
+Native file entries use a per-run FIFO admission queue. An entry waits for the
+current operation's matching return and successful commit or abort before it
+resolves; an entry answered without prepare retains admission until its real or
+emulated return. Reads also wait, so a slow operation delays other file entries
+for that operation's existing lifecycle. No additional timeout is introduced.
+Saved entries carry task, thread and image identity; Exec and thread/task exit
+discard affected held entries, while loss of an owner without its outcome
+requires recovery. The queue is volatile and creates no journal record for held
+work. Cancellation closes native admission before tree termination, retaining
+prepared operations for the existing reconciliation path.
+
+Lock-at-open entries preserve uncontended behavior. A lock owner with a
+competitor, or a queued lock entry reaching the front with peers behind it,
+refuses with `InvalidState` before those peers can depend on its completion.
+The original open flags are classified before decoding loses the lock bits.
+Routed admission and the overlay's pending, poison and prepared-custody guards
+retain their existing behavior.
 
 Any failure in that chain poisons the run: nothing resumes afterwards — including
 an abort the namespace refuses to reconcile, which is its verdict to give and not
@@ -382,7 +403,8 @@ Three things change for a routed run and nothing else does:
    kernel's own descriptor range below umbra's. `RunBudget::descriptor_floor`
    carries the same value to the event loop, which binds `RoutedRequest` per
    operation and maintains `ProcessContext::fds` on observed success. With
-   `None`, none of that executes and the loop is what it was.
+   `None`, descriptor routing stays disabled and native file-entry admission
+   applies.
 2. **The journal** lives at `<state_root>/<run-id>/journal`, not in the store.
 3. **The enforcement profile's one write allowance** names
    `<state_root>/<run-id>/host`, an empty per-run quarantine directory rather

@@ -434,6 +434,11 @@ jobs:
           clang -arch arm64 -O1 -Wall -Wextra -Werror experiments/fixtures/umbra-fix-205-exitwin.c -o "$fixture_dir/umbra-fix-205-exitwin"
           codesign --force --sign - --entitlements experiments/fixtures/umbra-fix-205-exitwin.entitlements "$fixture_dir/umbra-fix-205-exitwin"
           echo "UMBRA_FIX205_EXITWIN=$fixture_dir/umbra-fix-205-exitwin" >> "$GITHUB_ENV"
+      - name: Qualify concurrent native file entries
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo test -p umbra-cli --test native_transaction_order f311_native_tree5 -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-cli --test native_transaction_order f311_native_parent_child -- --exact --nocapture --test-threads=1
       - name: Signal authority and overlapping library calls
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880

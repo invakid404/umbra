@@ -43,6 +43,14 @@ pub mod managed_finish;
 pub mod managed_input;
 pub mod managed_observer;
 pub mod namespace_owner;
+mod native_admission;
+
+#[cfg(test)]
+extern crate self as umbra_supervisor;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/mod.rs"]
+mod native_test_support;
 /// Open file descriptions routed descriptors share across fork and spawn.
 mod ofd;
 /// Staged composition of one command run.
@@ -352,6 +360,7 @@ pub struct Supervisor {
     root_status: Option<ExitStatus>,
     renew_at: Option<Instant>,
     operations: BTreeMap<ThreadId, OperationId>,
+    native_admission: native_admission::Admission,
     filesystem_sequence: u64,
     filesystem_queries: crate::filesystem::FilesystemQueries,
     spawns: crate::spawn::PendingSpawns,
@@ -502,6 +511,7 @@ impl Supervisor {
             root_status: None,
             renew_at: None,
             operations: BTreeMap::new(),
+            native_admission: native_admission::Admission::default(),
             filesystem_sequence: 0,
             filesystem_queries: Default::default(),
             spawns: Default::default(),

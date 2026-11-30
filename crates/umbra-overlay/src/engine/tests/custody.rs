@@ -688,3 +688,68 @@ fn r2_prepare_finish_requires_entire_run_receipt() {
         })
         .is_err());
 }
+
+#[test]
+fn f311_prepared_custody_still_refuses() {
+    let (mut f, request, proof) = setup();
+    f.overlay.prepare_finish(proof.clone()).unwrap();
+    let before = reopen(&request);
+    let refusal = f
+        .overlay
+        .prepare(OperationId(Uuid::new_v4()), &ResolvedAction::Deny(Errno(1)))
+        .unwrap_err();
+    assert_eq!(refusal.kind, ErrorKind::InvalidState);
+    assert_eq!(refusal.context, "transaction pending or recovery required");
+    assert_eq!(f.overlay.idle().unwrap_err().kind, ErrorKind::InvalidState);
+    let operation = super::chown(b"file", Some(0), Some(0), true);
+    assert_eq!(
+        f.overlay.resolve(&f.process, &operation).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    assert!(matches!(
+        reopen(&request).custody.unwrap().record.state,
+        CustodyPhase::FinishPrepared { .. }
+    ));
+    assert_eq!(reopen(&request), before);
+    f.overlay.commit_custody(&proof).unwrap();
+    assert!(reopen(&request).clean);
+}
+
+#[test]
+fn f311_prepared_custody_replay_still_refuses() {
+    let (mut f, request, proof) = setup();
+    f.overlay.prepare_finish(proof.clone()).unwrap();
+    let recovered = reopen(&request);
+    assert!(matches!(
+        recovered.custody.as_ref().unwrap().record.state,
+        CustodyPhase::FinishPrepared { .. }
+    ));
+    let mut config = f.overlay.config.take().unwrap();
+    config.recovery = recovered.clone();
+    let base = f.overlay.base.take().unwrap();
+    let (storage, journal) = f.overlay.into_backends();
+    let mut overlay = Overlay::new(storage, journal);
+    overlay.bind(config, base).unwrap();
+    assert!(overlay.requires_recovery().unwrap());
+    let operation = super::chown(b"file", Some(0), Some(0), true);
+    assert_eq!(
+        overlay.resolve(&f.process, &operation).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    let refusal = overlay
+        .prepare(OperationId(Uuid::new_v4()), &ResolvedAction::Deny(Errno(1)))
+        .unwrap_err();
+    assert_eq!(refusal.kind, ErrorKind::InvalidState);
+    assert_eq!(refusal.context, "transaction pending or recovery required");
+    let mut wrong = proof.clone();
+    wrong.generation = Uuid::new_v4();
+    assert_eq!(
+        overlay.commit_custody(&wrong).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    assert_eq!(
+        overlay.commit_custody(&proof).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    assert_eq!(reopen(&request), recovered);
+}

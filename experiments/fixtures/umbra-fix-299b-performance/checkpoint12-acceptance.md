@@ -20,3 +20,9 @@ The first routed attempts failed a registry path guard before their head invocat
 Evidence: checkpoint12-d6-native_true, checkpoint12-d6-registry_true-configured, checkpoint12-d6-registry_tree5-configured and checkpoint12-d6-admission_only under the retained evidence directory. Each holds samples.jsonl, summary.json, all invocation events, diagnostics and parent receipts, plus before/after host censuses. checkpoint12-d6-results.json collects the final metrics and independently checks all head failure counters, including warmups. Original routed configuration failures remain in checkpoint12-d6-registry_true and checkpoint12-d6-registry_tree5. Immutable artifact manifests are in checkpoint12-final-artifacts.
 
 D5 readiness remains21/32 within22/33. The fresh startup census reports24/35 by the conservative visit-11 method; the owner accepts these startup-only counts and its explicit discovery/sequential-query limits. See checkpoint12-startup-resources.md. No absolute descriptor maximum is claimed. SID1, native_tree5, mounted NFS and the known#303 residual provider-loss shapes remain unqualified locally.
+
+Subsequent #311 update (November 29, 2026): native FIFO admission makes
+`native_tree5` measurable. One invocation of the existing harness completed with
+exit 0, five process exits and four successful waits. This does not change the
+historical D6 exclusions or results above: D6 was not re-run, and no performance
+comparison is claimed.

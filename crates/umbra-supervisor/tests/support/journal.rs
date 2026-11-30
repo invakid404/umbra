@@ -1,19 +1,13 @@
-//! A purely in-memory [`Journal`] for the integration harness.
+//! Journal adapters for the integration harness.
 //!
-//! The harness is an end-to-end *transaction-verdict* test, not an end-to-end
-//! *run* test, and this file is why: nothing here can fail, nothing here reaches
-//! a durability boundary, and `flush` returns a receipt the engine's own
-//! validation accepts by construction. Do not add a durability assertion against
-//! it — a journal that cannot fail proves nothing about ordering or persistence.
-//! `umbra-journal-file`'s `FileJournal` is the object that boundary belongs to,
-//! and swapping it in is a `Harness` constructor change plus one dev-dep.
+//! `MemoryJournal` records transaction verdicts without I/O. Its constructed
+//! flush receipts are not durability evidence. Durable interruption cases use
+//! `ObservedJournal` around a real `FileJournal`; it records only successful
+//! backend append sequences and flush acknowledgements, before interruption.
 //!
-//! Deliberately smaller than `umbra-overlay`'s own `MemoryJournal`: the
-//! `fail_prepare` / `fail_commit` / `fail_close` injection switches and the
-//! `closes` counter are stripped, because no test here needs them and an unused
-//! switch is an invitation to assert vacuously.
-//!
-//! Appended records are shared with the harness for semantic journal assertions.
+//! Both adapters share appended records for semantic assertions. The forwarding
+//! adapter preserves backend errors and does not turn close or replay visibility
+//! into evidence of an earlier durability boundary.
 
 use umbra_core::{
     Checkpoint, CheckpointId, DurableSequence, JournalOpenRequest, JournalRecord,
@@ -114,5 +108,41 @@ impl Journal for MemoryJournal {
     }
     fn close(&mut self) -> Result<()> {
         Ok(())
+    }
+}
+
+/// Records successful real backend receipts without inventing durability.
+pub struct ObservedJournal {
+    pub inner: Box<dyn Journal + Send>,
+    pub records: std::sync::Arc<std::sync::Mutex<Vec<JournalRecord>>>,
+    pub flushes: std::sync::Arc<std::sync::Mutex<Vec<DurableSequence>>>,
+}
+impl Journal for ObservedJournal {
+    fn open(&mut self, request: &JournalOpenRequest) -> Result<RecoveryState> {
+        self.inner.open(request)
+    }
+    fn append(&mut self, record: &JournalRecord) -> Result<Sequence> {
+        let sequence = self.inner.append(record)?;
+        let mut record = record.clone();
+        record.sequence = sequence;
+        self.records.lock().unwrap().push(record);
+        Ok(sequence)
+    }
+    fn flush(&mut self, through: Sequence) -> Result<DurableSequence> {
+        let receipt = self.inner.flush(through)?;
+        self.flushes.lock().unwrap().push(receipt.clone());
+        Ok(receipt)
+    }
+    fn replay(
+        &mut self,
+        after: Sequence,
+    ) -> Result<Box<dyn Iterator<Item = Result<JournalRecord>> + Send + '_>> {
+        self.inner.replay(after)
+    }
+    fn write_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<CheckpointId> {
+        self.inner.write_checkpoint(checkpoint)
+    }
+    fn close(&mut self) -> Result<()> {
+        self.inner.close()
     }
 }

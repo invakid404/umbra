@@ -3,6 +3,13 @@
  * cc -std=c11 -Wall -Wextra -Werror tree5.c -o tree5
  */
 #include <errno.h>
+#include <fcntl.h>
+#ifndef UMBRA_TREE_CHILDREN
+#define UMBRA_TREE_CHILDREN 4
+#endif
+#ifndef UMBRA_TREE_PARENT_OPENS
+#define UMBRA_TREE_PARENT_OPENS 0
+#endif
 #include <libproc.h>
 #include <signal.h>
 #include <spawn.h>
@@ -43,14 +50,19 @@ int main(int argc, char **argv) {
         int n = snprintf(record + used, sizeof record - used, "}\n");
         return n != 2 ? 4 : emit(record, used + n);
     }
-    pid_t children[4];
+    pid_t children[UMBRA_TREE_CHILDREN];
     int count = 0, failed = 0;
     unsigned long long start = now_ns();
     if (!start) return 5;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < UMBRA_TREE_CHILDREN; i++) {
         char *args[] = {argv[0], "child", NULL};
         if (posix_spawn(&children[count], argv[0], NULL, NULL, args, environ)) { failed = 1; break; }
         count++;
+    }
+    for (int i = 0; i < UMBRA_TREE_PARENT_OPENS; i++) {
+        int fd = open(argv[0], O_RDONLY);
+        if (fd < 0) failed = 1;
+        else if (close(fd)) failed = 1;
     }
     used += snprintf(record + used, sizeof record - used, ",\"collected\":[");
     for (int i = 0; i < count; i++) {
@@ -76,5 +88,5 @@ int main(int argc, char **argv) {
     }
     int n = snprintf(record + used, sizeof record - used, "]}\n");
     if (n != 3) return 7;
-    return emit(record, used + n) || failed || count != 4;
+    return emit(record, used + n) || failed || count != UMBRA_TREE_CHILDREN;
 }
