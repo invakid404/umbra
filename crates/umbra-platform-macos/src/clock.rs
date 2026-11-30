@@ -28,9 +28,9 @@ pub(crate) fn boot_nanos() -> umbra_core::Result<u64> {
 
 pub(crate) fn now() -> Instant {
     #[cfg(test)]
-    if let Some(awake) = NOW_CALLBACK.with(|slot| {
-        slot.borrow_mut().as_mut().map(|callback| callback())
-    }) {
+    if let Some(awake) =
+        NOW_CALLBACK.with(|slot| slot.borrow_mut().as_mut().map(|callback| callback()))
+    {
         return awake;
     }
     #[cfg(test)]

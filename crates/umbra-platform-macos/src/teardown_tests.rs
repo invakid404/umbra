@@ -507,10 +507,11 @@ fn f306_timeout_hook(
                 }
                 rsp::F306Event::Received(_) if continuing => received = true,
                 rsp::F306Event::ReadBlocked if continuing => blocked = true,
-                rsp::F306Event::Ready { event, limit, teardown }
-                    if event == libc::POLLIN
-                        && !release.clock_released.load(Ordering::Acquire) =>
-                {
+                rsp::F306Event::Ready {
+                    event,
+                    limit,
+                    teardown,
+                } if event == libc::POLLIN && !release.clock_released.load(Ordering::Acquire) => {
                     if !teardown && continuing && matches!(reply, F306Reply::NoResponse) {
                         let started = std::time::Instant::now();
                         while !release.reply_sent.load(Ordering::Acquire)
@@ -650,7 +651,13 @@ fn f306_child() -> (TestChild, Arc<F306Release>) {
         child_gate: std::sync::Mutex::new(child.stdin.take()),
         ..Default::default()
     });
-    (TestChild { child, reaped: false }, release)
+    (
+        TestChild {
+            child,
+            reaped: false,
+        },
+        release,
+    )
 }
 
 #[derive(Default, Debug)]
@@ -675,12 +682,15 @@ struct F306Observation {
 fn f306_body_matrix(method: F306Resume) -> Vec<String> {
     let mut failures = Vec::new();
     for acknowledgements in [false, true] {
-        for &reply in F306Reply::BODY_CASES.iter().chain([
-            F306Reply::ChecksumMismatch,
-            F306Reply::ChecksumSyntax,
-            F306Reply::PartialFrame,
-            F306Reply::NoResponse,
-        ].iter()) {
+        for &reply in F306Reply::BODY_CASES.iter().chain(
+            [
+                F306Reply::ChecksumMismatch,
+                F306Reply::ChecksumSyntax,
+                F306Reply::PartialFrame,
+                F306Reply::NoResponse,
+            ]
+            .iter(),
+        ) {
             let observation = f306_observe(method, reply, acknowledgements);
             eprintln!(
                 "f306 method={method:?} reply={reply:?} ack={acknowledgements} \
@@ -698,10 +708,15 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
                 }
             };
             let retained = reply.retained(acknowledgements);
-            let expected_stop = reply.consumed_stop(acknowledgements) || reply.native_parser_stops();
+            let expected_stop =
+                reply.consumed_stop(acknowledgements) || reply.native_parser_stops();
             check(observation.stopped == expected_stop, "stopped state");
             let expected_events: &[&str] = if retained {
-                if matches!(reply, F306Reply::PartialFrame) { &["interrupt"] } else { &[] }
+                if matches!(reply, F306Reply::PartialFrame) {
+                    &["interrupt"]
+                } else {
+                    &[]
+                }
             } else if expected_stop {
                 &["kill"]
             } else {
@@ -713,24 +728,24 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
             );
             check(observation.collected, "production child collection");
             if !retained {
-            check(
-                !observation.report.unconfirmed && !observation.report.timed_out,
-                "ordered teardown guards",
-            );
-            check(
-                matches!(
-                    observation.report.steps.iter().find_map(|step| match step {
-                        TeardownStep::Barrier(reading) => Some(reading),
-                        _ => None,
-                    }),
-                    Some(BarrierReading::Confirmed(_))
-                ),
-                "initial barrier confirmation",
-            );
-            check(
-                observation.report.steps.contains(&TeardownStep::KillSent),
-                "kill recorded",
-            );
+                check(
+                    !observation.report.unconfirmed && !observation.report.timed_out,
+                    "ordered teardown guards",
+                );
+                check(
+                    matches!(
+                        observation.report.steps.iter().find_map(|step| match step {
+                            TeardownStep::Barrier(reading) => Some(reading),
+                            _ => None,
+                        }),
+                        Some(BarrierReading::Confirmed(_))
+                    ),
+                    "initial barrier confirmation",
+                );
+                check(
+                    observation.report.steps.contains(&TeardownStep::KillSent),
+                    "kill recorded",
+                );
             } else {
                 let initial = observation.report.steps.iter().find_map(|step| match step {
                     TeardownStep::Barrier(reading) => Some(reading),
@@ -740,18 +755,47 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
                     Some(BarrierReading::Unconfirmed(reason)) => Some(reason.as_str()),
                     _ => None,
                 };
-                check(reason.is_some(), "initial retained-frame barrier must be unconfirmed");
-                check(!observation.report.steps.contains(&TeardownStep::KillSent), "no protocol kill after retained-frame error");
+                check(
+                    reason.is_some(),
+                    "initial retained-frame barrier must be unconfirmed",
+                );
+                check(
+                    !observation.report.steps.contains(&TeardownStep::KillSent),
+                    "no protocol kill after retained-frame error",
+                );
                 if matches!(reply, F306Reply::PartialFrame) {
-                    check(reason.is_some_and(|s| s.contains("interrupt stop phase expired")), "partial-frame cutoff classification");
-                    check(observation.report.steps.contains(&TeardownStep::InterruptSent), "partial-frame interrupt recorded");
+                    check(
+                        reason.is_some_and(|s| s.contains("interrupt stop phase expired")),
+                        "partial-frame cutoff classification",
+                    );
+                    check(
+                        observation
+                            .report
+                            .steps
+                            .contains(&TeardownStep::InterruptSent),
+                        "partial-frame interrupt recorded",
+                    );
                 } else {
-                    check(reason.is_some_and(|s| s.starts_with("RSP closed before interrupt")), "retained checksum closure classification");
-                    check(!observation.report.steps.contains(&TeardownStep::InterruptSent), "checksum error precedes interrupt");
+                    check(
+                        reason.is_some_and(|s| s.starts_with("RSP closed before interrupt")),
+                        "retained checksum closure classification",
+                    );
+                    check(
+                        !observation
+                            .report
+                            .steps
+                            .contains(&TeardownStep::InterruptSent),
+                        "checksum error precedes interrupt",
+                    );
                     let (_, context) = reply.request_error(acknowledgements).unwrap();
-                    check(observation.report.steps.iter().any(|step| matches!(
-                        step, TeardownStep::ConnectionClosed(why) if why.contains(&context)
-                    )), "retained checksum error identity");
+                    check(
+                        observation.report.steps.iter().any(|step| {
+                            matches!(
+                                step, TeardownStep::ConnectionClosed(why) if why.contains(&context)
+                            )
+                        }),
+                        "retained checksum error identity",
+                    );
                 }
             }
             check(
@@ -761,7 +805,10 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
             for failure in observation.release.failures.lock().unwrap().iter() {
                 check(false, failure);
             }
-            if let Some((operation, context)) = reply.request_error(acknowledgements).or_else(|| reply.decode_error()) {
+            if let Some((operation, context)) = reply
+                .request_error(acknowledgements)
+                .or_else(|| reply.decode_error())
+            {
                 match &observation.result {
                     Some(Err(error)) => {
                         check(error.kind == umbra_core::ErrorKind::Io, "error kind");
@@ -830,8 +877,11 @@ fn f306_stale_stop(method: F306Resume) {
     let mut failures = Vec::new();
     for ack in [false, true] {
         let observed = f306_observe_sequence(
-            method, F306Reply::ExtendedTrailingEscape, ack,
-            Some(F306Fault::ContinueWrite), true,
+            method,
+            F306Reply::ExtendedTrailingEscape,
+            ack,
+            Some(F306Fault::ContinueWrite),
+            true,
         );
         eprintln!("f306 stale method={method:?} ack={ack} stopped={} collected={} events={:?} report={:?}",
             observed.stopped, observed.collected, observed.peer.teardown_events, observed.report);
@@ -839,13 +889,21 @@ fn f306_stale_stop(method: F306Resume) {
             if error.operation == "rsp" && error.context == "bad escape" && error.errno.is_none());
         let second_ok = matches!(&observed.result, Some(Err(error))
             if error.operation == "rsp write" && error.context == "k2 injected continue write" && error.errno == Some(umbra_core::Errno(libc::EIO)));
-        if !first_ok || !second_ok || observed.stopped || !observed.fault_injected
-            || !observed.collected || observed.report.unconfirmed || observed.report.timed_out
+        if !first_ok
+            || !second_ok
+            || observed.stopped
+            || !observed.fault_injected
+            || !observed.collected
+            || observed.report.unconfirmed
+            || observed.report.timed_out
             || observed.peer.teardown_events != ["interrupt", "kill"]
             || observed.release.watchdog_fired.load(Ordering::Acquire)
             || !observed.release.failures.lock().unwrap().is_empty()
         {
-            failures.push(format!("{method:?}/ack={ack}: stale stop sequence mismatch first={:?} second={:?}", observed.first, observed.result));
+            failures.push(format!(
+                "{method:?}/ack={ack}: stale stop sequence mismatch first={:?} second={:?}",
+                observed.first, observed.result
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -854,9 +912,24 @@ fn f306_stale_stop(method: F306Resume) {
 fn f306_matrix(method: F306Resume) {
     let mut failures = f306_body_matrix(method);
     for (fault, ack, expected_stopped, context) in [
-        (F306Fault::ContinueWrite, false, false, "k2 injected continue write"),
-        (F306Fault::ContinueWrite, true, false, "k2 injected continue write"),
-        (F306Fault::StopAcknowledgement, true, true, "k2 injected stop ack write"),
+        (
+            F306Fault::ContinueWrite,
+            false,
+            false,
+            "k2 injected continue write",
+        ),
+        (
+            F306Fault::ContinueWrite,
+            true,
+            false,
+            "k2 injected continue write",
+        ),
+        (
+            F306Fault::StopAcknowledgement,
+            true,
+            true,
+            "k2 injected stop ack write",
+        ),
     ] {
         let observed = f306_observe_fault(method, F306Reply::ExtendedEmpty, ack, Some(fault));
         eprintln!(
@@ -894,17 +967,15 @@ fn f306_matrix(method: F306Resume) {
             || observed.release.watchdog_fired.load(Ordering::Acquire)
             || !observed.release.failures.lock().unwrap().is_empty()
         {
-            failures.push(format!("{method:?}/{fault:?}/ack={ack}: fault observation mismatch"));
+            failures.push(format!(
+                "{method:?}/{fault:?}/ack={ack}: fault observation mismatch"
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-fn f306_observe(
-    method: F306Resume,
-    reply: F306Reply,
-    acknowledgements: bool,
-) -> F306Observation {
+fn f306_observe(method: F306Resume, reply: F306Reply, acknowledgements: bool) -> F306Observation {
     f306_observe_fault(method, reply, acknowledgements, None)
 }
 
@@ -941,12 +1012,20 @@ fn f306_observe_sequence(
     let peer_done = done.clone();
     let peer_release = release.clone();
     let worker = std::thread::spawn(move || {
-        f306_peer(peer, image_info, reply, acknowledgements, peer_release, peer_done)
+        f306_peer(
+            peer,
+            image_info,
+            reply,
+            acknowledgements,
+            peer_release,
+            peer_done,
+        )
     });
     let selected_generation = (match method {
         F306Resume::RunTo => 2,
         F306Resume::Dyld => 3,
-    }) * if second { 2 } else { 1 } + usize::from(second);
+    }) * if second { 2 } else { 1 }
+        + usize::from(second);
     let (_clock, clock_state) = F306ClockGuard::install(release.clone());
     let timeout_hook = matches!(reply, F306Reply::PartialFrame | F306Reply::NoResponse)
         .then(|| f306_timeout_hook(clock_state, release.clone(), reply));
@@ -954,9 +1033,12 @@ fn f306_observe_sequence(
     let first = second.then(|| {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             method.invoke(&mut session, address)
-        })).ok();
+        }))
+        .ok();
         let stopped = session.stopped;
-        session.remove_breakpoint(address).expect("remove first invocation breakpoint");
+        session
+            .remove_breakpoint(address)
+            .expect("remove first invocation breakpoint");
         release.second_resume.store(true, Ordering::Release);
         (result, stopped)
     });
@@ -1053,16 +1135,16 @@ fn f306_peer(
                     Some(f306_frame(b"T02thread:1;"))
                 }
             }
-            F306WireEvent::Request(body) if body == b"qShlibInfoAddr" => {
-                match image_info {
-                    Some(address) => Some(f306_frame(format!("{address:x}").as_bytes())),
-                    None => {
-                        release.fail("unexpected dyld setup");
-                        None
-                    }
+            F306WireEvent::Request(body) if body == b"qShlibInfoAddr" => match image_info {
+                Some(address) => Some(f306_frame(format!("{address:x}").as_bytes())),
+                None => {
+                    release.fail("unexpected dyld setup");
+                    None
                 }
-            }
-            F306WireEvent::Request(body) if body.starts_with(b"Z0,") || body.starts_with(b"z0,") => {
+            },
+            F306WireEvent::Request(body)
+                if body.starts_with(b"Z0,") || body.starts_with(b"z0,") =>
+            {
                 Some(f306_frame(b"OK"))
             }
             F306WireEvent::Request(body) if body == b"c" => {
@@ -1155,9 +1237,7 @@ fn f306_request_fault(
                         F306Fault::ContinueWrite if bytes.starts_with(b"$c#") => {
                             "k2 injected continue write"
                         }
-                        F306Fault::StopAcknowledgement
-                            if bytes == b"+" && state.drained_stop =>
-                        {
+                        F306Fault::StopAcknowledgement if bytes == b"+" && state.drained_stop => {
                             "k2 injected stop ack write"
                         }
                         _ => return Ok(()),
@@ -1275,16 +1355,13 @@ impl F306Reply {
             Self::ChecksumSyntax => {
                 Some(("rsp number", "invalid digit found in string".to_owned()))
             }
-            Self::PartialFrame | Self::NoResponse => {
-                Some(("rsp request", "timeout: c".to_owned()))
-            }
+            Self::PartialFrame | Self::NoResponse => Some(("rsp request", "timeout: c".to_owned())),
             _ => self.decode_error(),
         }
     }
 
     fn consumed_stop(self, acknowledgements: bool) -> bool {
-        self.stop_evidence()
-            || (!acknowledgements && matches!(self, Self::ChecksumMismatch))
+        self.stop_evidence() || (!acknowledgements && matches!(self, Self::ChecksumMismatch))
     }
 
     const BODY_CASES: &[Self] = &[
@@ -1387,11 +1464,17 @@ impl F306Reply {
     }
 
     fn stop_evidence(self) -> bool {
-        matches!(self,
-            Self::ExtendedTrailingEscape | Self::ExtendedMissingCount
-            | Self::ExtendedInvalidCount | Self::ExtendedNonUtf8
-            | Self::ShortValid | Self::ExtendedHexField
-            | Self::ExtendedEmpty | Self::BareHexField)
+        matches!(
+            self,
+            Self::ExtendedTrailingEscape
+                | Self::ExtendedMissingCount
+                | Self::ExtendedInvalidCount
+                | Self::ExtendedNonUtf8
+                | Self::ShortValid
+                | Self::ExtendedHexField
+                | Self::ExtendedEmpty
+                | Self::BareHexField
+        )
     }
 
     fn frame(self) -> Vec<u8> {

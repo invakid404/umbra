@@ -954,8 +954,8 @@ impl Rsp {
                 reaped: true,
                 buffer: Vec::new(),
                 no_ack: true,
-            request_active: false,
-            stop_evidence: false,
+                request_active: false,
+                stop_evidence: false,
                 deadline: None,
                 setup_deadline: None,
                 torn_down: false,
@@ -973,7 +973,11 @@ pub(crate) enum F306Event<'a> {
     Request(&'a str),
     Drained(&'a [u8]),
     Write(&'a [u8], usize),
-    Ready { event: i16, limit: Instant, teardown: bool },
+    Ready {
+        event: i16,
+        limit: Instant,
+        teardown: bool,
+    },
     Received(&'a [u8]),
     ReadBlocked,
 }
@@ -1090,7 +1094,11 @@ thread_local! {
 }
 
 fn poll_timeout_millis(remaining: Duration, cap: u128) -> i32 {
-    remaining.as_nanos().div_ceil(1_000_000).min(cap).min(i32::MAX as u128) as i32
+    remaining
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(cap)
+        .min(i32::MAX as u128) as i32
 }
 
 #[cfg(test)]
@@ -1101,78 +1109,93 @@ mod tests {
             let checksum = body.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
             rsp.buffer.extend_from_slice(b"$");
             rsp.buffer.extend_from_slice(body);
-            rsp.buffer.extend_from_slice(format!("#{checksum:02x}").as_bytes());
+            rsp.buffer
+                .extend_from_slice(format!("#{checksum:02x}").as_bytes());
         }
         // This seam describes the absent evidence on the failing-first tree.
         // The fix replaces it with the production take operation.
-        fn take(rsp: &mut super::Rsp) -> bool { rsp.take_stop_evidence() }
+        fn take(rsp: &mut super::Rsp) -> bool {
+            rsp.take_stop_evidence()
+        }
         for acknowledgements in [false, true] {
-        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
-        rsp.f306_acknowledgements(acknowledgements);
-        let malformed_stop = b"T05}";
-        let valid_stop = b"S05";
-        let nonstop = b"OK";
-        let mut readings = Vec::new();
-        frame(&mut rsp, malformed_stop);
-        assert!(rsp.request("c").is_err());
-        // Leave evidence untaken, then fail the next request before its write.
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                super::F306_HOOK.with(|slot| slot.borrow_mut().take());
+            let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+            rsp.f306_acknowledgements(acknowledgements);
+            let malformed_stop = b"T05}";
+            let valid_stop = b"S05";
+            let nonstop = b"OK";
+            let mut readings = Vec::new();
+            frame(&mut rsp, malformed_stop);
+            assert!(rsp.request("c").is_err());
+            // Leave evidence untaken, then fail the next request before its write.
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    super::F306_HOOK.with(|slot| slot.borrow_mut().take());
+                }
             }
-        }
-        {
-            let _reset = Reset;
-            super::F306_HOOK.with(|slot| {
-                *slot.borrow_mut() = Some(Box::new(|event| {
-                    if matches!(event, super::F306Event::Write(_, 0)) {
-                        return Err(crate::error("rsp write", "planned write error").with_errno(umbra_core::Errno(libc::EIO)));
-                    }
-                    Ok(())
-                }));
-            });
-            let failure = rsp.request("c").unwrap_err();
-            assert_eq!(failure.errno, Some(umbra_core::Errno(libc::EIO)), "{failure:?}");
+            {
+                let _reset = Reset;
+                super::F306_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(|event| {
+                        if matches!(event, super::F306Event::Write(_, 0)) {
+                            return Err(crate::error("rsp write", "planned write error")
+                                .with_errno(umbra_core::Errno(libc::EIO)));
+                        }
+                        Ok(())
+                    }));
+                });
+                let failure = rsp.request("c").unwrap_err();
+                assert_eq!(
+                    failure.errno,
+                    Some(umbra_core::Errno(libc::EIO)),
+                    "{failure:?}"
+                );
+                readings.push(!take(&mut rsp));
+            }
+            frame(&mut rsp, malformed_stop);
+            assert!(rsp.request("c").is_err());
+            frame(&mut rsp, nonstop);
+            assert_eq!(rsp.request("qSupported").unwrap(), "OK");
             readings.push(!take(&mut rsp));
-        }
-        frame(&mut rsp, malformed_stop);
-        assert!(rsp.request("c").is_err());
-        frame(&mut rsp, nonstop);
-        assert_eq!(rsp.request("qSupported").unwrap(), "OK");
-        readings.push(!take(&mut rsp));
-        frame(&mut rsp, valid_stop);
-        assert_eq!(rsp.request("c").unwrap(), "S05");
-        readings.push(take(&mut rsp));
-        readings.push(!take(&mut rsp));
-        frame(&mut rsp, valid_stop);
-        let _ = rsp.teardown_read_buffered();
-        readings.push(!take(&mut rsp));
-        {
-            let _reset = Reset;
-            super::F306_HOOK.with(|slot| {
-                *slot.borrow_mut() = Some(Box::new(|event| {
-                    if matches!(event, super::F306Event::Write(_, 0)) {
-                        return Err(crate::error("rsp write", "planned write error").with_errno(umbra_core::Errno(libc::EIO)));
-                    }
-                    Ok(())
-                }));
-            });
-            assert_eq!(rsp.request("c").unwrap_err().errno, Some(umbra_core::Errno(libc::EIO)));
+            frame(&mut rsp, valid_stop);
+            assert_eq!(rsp.request("c").unwrap(), "S05");
+            readings.push(take(&mut rsp));
             readings.push(!take(&mut rsp));
-        }
-        for (name, body, expected) in [
-            ("empty extended", &b"T05"[..], true),
-            ("short extended", &b"T0"[..], false),
-            ("nonhex extended", &b"Tzz"[..], false),
-            ("hex field", &b"T05a:1;"[..], true),
-            ("short suffix", &b"S050"[..], false),
-        ] {
-            frame(&mut rsp, body);
-            assert!(rsp.request("c").is_ok(), "{name}");
-            readings.push(take(&mut rsp) == expected);
-        }
-        assert!(readings.iter().all(|value| *value), "evidence lifecycle ack={acknowledgements}: {readings:?}");
+            frame(&mut rsp, valid_stop);
+            let _ = rsp.teardown_read_buffered();
+            readings.push(!take(&mut rsp));
+            {
+                let _reset = Reset;
+                super::F306_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(|event| {
+                        if matches!(event, super::F306Event::Write(_, 0)) {
+                            return Err(crate::error("rsp write", "planned write error")
+                                .with_errno(umbra_core::Errno(libc::EIO)));
+                        }
+                        Ok(())
+                    }));
+                });
+                assert_eq!(
+                    rsp.request("c").unwrap_err().errno,
+                    Some(umbra_core::Errno(libc::EIO))
+                );
+                readings.push(!take(&mut rsp));
+            }
+            for (name, body, expected) in [
+                ("empty extended", &b"T05"[..], true),
+                ("short extended", &b"T0"[..], false),
+                ("nonhex extended", &b"Tzz"[..], false),
+                ("hex field", &b"T05a:1;"[..], true),
+                ("short suffix", &b"S050"[..], false),
+            ] {
+                frame(&mut rsp, body);
+                assert!(rsp.request("c").is_ok(), "{name}");
+                readings.push(take(&mut rsp) == expected);
+            }
+            assert!(
+                readings.iter().all(|value| *value),
+                "evidence lifecycle ack={acknowledgements}: {readings:?}"
+            );
         }
     }
 
@@ -1207,38 +1230,57 @@ mod tests {
         let wakeup = rsp.wakeup.clone();
         crate::clock::SCRIPT.with(|slot| slot.set(Some((start, start))));
         super::POLL_SCRIPT.with(|slot| slot.set(Some(limit)));
-        super::POLL_ACTION.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
-            wakeup.cancelled.store(true, std::sync::atomic::Ordering::Release);
-            true
-        })));
+        super::POLL_ACTION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                wakeup
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+                true
+            }))
+        });
         let cancellation = rsp.ready(libc::POLLIN, limit, false);
-        assert!(cancellation.is_err(), "cancellation must precede expiry/readiness");
+        assert!(
+            cancellation.is_err(),
+            "cancellation must precede expiry/readiness"
+        );
 
         struct Authority;
         impl umbra_core::AdmissionTransport for Authority {
-            fn exchange(&mut self, _: umbra_core::AdmissionOperation, _: u64)
-                -> std::io::Result<std::result::Result<u64, umbra_core::AdmissionError>> {
+            fn exchange(
+                &mut self,
+                _: umbra_core::AdmissionOperation,
+                _: u64,
+            ) -> std::io::Result<std::result::Result<u64, umbra_core::AdmissionError>> {
                 Ok(Ok(1))
             }
         }
         let cutoff = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let observed = cutoff.clone();
         let ledger = umbra_platform::shutdown::Ledger::new();
-        ledger.install_admission(
-            umbra_platform::admission::Admission::new(Box::new(Authority)),
-            Box::new(move || Ok(observed.load(std::sync::atomic::Ordering::Acquire))),
-        ).unwrap();
-        let ownership = ledger.reserve(umbra_core::shutdown::ResourceKind::Tracee, None, 1, 0).unwrap();
+        ledger
+            .install_admission(
+                umbra_platform::admission::Admission::new(Box::new(Authority)),
+                Box::new(move || Ok(observed.load(std::sync::atomic::Ordering::Acquire))),
+            )
+            .unwrap();
+        let ownership = ledger
+            .reserve(umbra_core::shutdown::ResourceKind::Tracee, None, 1, 0)
+            .unwrap();
         let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
         rsp.set_test_ownership(ownership);
         rsp.torn_down = true;
         crate::clock::SCRIPT.with(|slot| slot.set(Some((start, start))));
         super::POLL_SCRIPT.with(|slot| slot.set(Some(start)));
-        super::POLL_ACTION.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
-            cutoff.store(0, std::sync::atomic::Ordering::Release);
-            false
-        })));
-        assert!(!rsp.ready(libc::POLLIN, limit, false).unwrap(), "cutoff shortened during poll must be re-read");
+        super::POLL_ACTION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                cutoff.store(0, std::sync::atomic::Ordering::Release);
+                false
+            }))
+        });
+        assert!(
+            !rsp.ready(libc::POLLIN, limit, false).unwrap(),
+            "cutoff shortened during poll must be re-read"
+        );
         assert_eq!(deadline_readings, [true, false, false]);
     }
 
