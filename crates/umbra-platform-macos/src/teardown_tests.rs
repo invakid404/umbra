@@ -1062,7 +1062,7 @@ fn f306_peer(
                     }
                 }
             }
-            F306WireEvent::Request(body) if body.starts_with(b"Z0,") => {
+            F306WireEvent::Request(body) if body.starts_with(b"Z0,") || body.starts_with(b"z0,") => {
                 Some(f306_frame(b"OK"))
             }
             F306WireEvent::Request(body) if body == b"c" => {
