@@ -725,7 +725,14 @@ impl Harness {
                 let mut journal = umbra_journal_file::FileJournal::new();
                 let request = durable_journal_request(control, run_id, lease.epoch.0);
                 let inventory = journal.open(&request).unwrap();
-                (Box::new(journal::ObservedJournal { inner: Box::new(journal), records: records.clone(), flushes: durable_flushes.clone() }), inventory)
+                (
+                    Box::new(journal::ObservedJournal {
+                        inner: Box::new(journal),
+                        records: records.clone(),
+                        flushes: durable_flushes.clone(),
+                    }),
+                    inventory,
+                )
             } else {
                 (Box::new(journal), recovery(run_id))
             };

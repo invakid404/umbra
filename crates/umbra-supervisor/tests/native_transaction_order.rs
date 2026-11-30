@@ -459,10 +459,17 @@ fn failed_poll_with_held_peer(cutoff: bool) {
         "supervisor.step"
     );
     let receipt_mark = h.receipts().len();
-    assert!(h.outcome_for(root, OperationOutcome::Success { return_value: 7 }).is_err());
-    assert!(!h.receipts()[receipt_mark..].iter().any(|s|
-        s.starts_with("observe_result") || s.starts_with("commit") || s.starts_with("abort")
-    ), "a return delivered after poll failure must not touch the owner transaction");
+    assert!(h
+        .outcome_for(root, OperationOutcome::Success { return_value: 7 })
+        .is_err());
+    assert!(
+        !h.receipts()[receipt_mark..]
+            .iter()
+            .any(|s| s.starts_with("observe_result")
+                || s.starts_with("commit")
+                || s.starts_with("abort")),
+        "a return delivered after poll failure must not touch the owner transaction"
+    );
     assert!(h.resumes_since(mark).is_empty());
     assert_eq!(
         h.receipts()
@@ -530,9 +537,25 @@ fn f311_storage_failure_fail_closes() {
     let obstacle = h.shadow_root.join("flush-obstacle");
     std::os::unix::fs::symlink("missing", &obstacle).unwrap();
     let mark = h.mark();
-    assert!(h
+    let error = h
         .outcome_for(root, OperationOutcome::Success { return_value: 7 })
-        .is_err());
+        .unwrap_err();
+    assert_eq!(error.kind, umbra_core::ErrorKind::UnsupportedCapability);
+    assert_eq!(error.operation, "stat: symlink or special file");
+    assert_eq!(error.context, "not supported by local test storage");
+    let receipts = h.receipts();
+    let observed = receipts
+        .iter()
+        .position(|s| s.starts_with("observe_result ok"))
+        .unwrap();
+    let commit = receipts
+        .iter()
+        .position(|s| s.starts_with("commit enter"))
+        .unwrap();
+    assert!(
+        observed < commit,
+        "the real observed outcome must precede the failing flush"
+    );
     assert!(h.supervisor.is_poisoned());
     assert_eq!(
         h.supervisor.state().lifecycle,
@@ -1074,15 +1097,27 @@ fn queue_crash_journal(observed: bool, reopen_storage: bool) {
     }
     // Check the actual backend acknowledgement before close, drop or replay.
     let records = h.journal_records();
-    let boundary = records.iter().rev().find(|r| if observed {
-        matches!(r.payload, JournalPayload::ObservedResult { .. })
-    } else {
-        matches!(r.payload, JournalPayload::Prepare { .. })
-    }).unwrap();
-    assert!(h.durable_flushes.lock().unwrap().iter().any(|receipt|
-        receipt.run_id == request.control.run_id && receipt.writer_epoch == boundary.writer_epoch
-            && receipt.sequence >= boundary.sequence
-    ), "interruption boundary must have a successful real journal flush receipt");
+    let boundary = records
+        .iter()
+        .rev()
+        .find(|r| {
+            if observed {
+                matches!(r.payload, JournalPayload::ObservedResult { .. })
+            } else {
+                matches!(r.payload, JournalPayload::Prepare { .. })
+            }
+        })
+        .unwrap();
+    assert!(
+        h.durable_flushes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|receipt| receipt.run_id == request.control.run_id
+                && receipt.writer_epoch == boundary.writer_epoch
+                && receipt.sequence >= boundary.sequence),
+        "interruption boundary must have a successful real journal flush receipt"
+    );
     if reopen_storage {
         use umbra_overlay::NamespaceResolver;
         let process = h.resolved_contexts()[0].clone();

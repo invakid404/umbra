@@ -139,11 +139,16 @@ impl Journal for ObservedJournal {
         self.flushes.lock().unwrap().push(receipt.clone());
         Ok(receipt)
     }
-    fn replay(&mut self, after: Sequence) -> Result<Box<dyn Iterator<Item = Result<JournalRecord>> + Send + '_>> {
+    fn replay(
+        &mut self,
+        after: Sequence,
+    ) -> Result<Box<dyn Iterator<Item = Result<JournalRecord>> + Send + '_>> {
         self.inner.replay(after)
     }
     fn write_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<CheckpointId> {
         self.inner.write_checkpoint(checkpoint)
     }
-    fn close(&mut self) -> Result<()> { self.inner.close() }
+    fn close(&mut self) -> Result<()> {
+        self.inner.close()
+    }
 }
