@@ -917,6 +917,17 @@ at or above 4096, which the kernel's own range can no longer reach.
 
 ### Unsupported operations
 
+The macOS provider refuses `fchmodat` with `AT_SYMLINK_NOFOLLOW_ANY` before
+constructing an overlay operation. Flags `0x800`, `0x820`, an unknown bit alone,
+and combinations with that unknown bit return `UnsupportedCapability`; `0` and
+`0x20` retain decoder acceptance. Decoder acceptance does not imply routed
+`Chmod` support. See the [provider flag matrix](../umbra-platform-macos/README.md)
+for the exact boundary and the distinction between raw calls and libc retries.
+`f302_nofollow_any_enforced_refusal` first observes the raw native success on a
+path without symlinks, then checks the enforced refusal and unchanged file mode
+and bytes through host and effective userspace views. The separate pass-through
+fixture is a native-equivalence control, not evidence of routed chmod support.
+
 The entries distinguish explicit refusals, kernel-bare calls and operations
 whose post-effect checks can stop the run. Read this before assuming an
 operation is covered; adding one to the interposer is not sufficient, because
