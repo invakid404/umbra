@@ -1167,7 +1167,7 @@ jobs:
 
       - name: K2 enforced fchmodat refusal
         run: |
-          umbra-serial-test cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run f302_nofollow_any_enforced_refusal -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run f302_nofollow_any_enforced_refusal -- --exact --nocapture --test-threads=1
 
       - name: Proof 1 -- end to end, the toy and the Rust I/O fixture must exit 0
         run: |
