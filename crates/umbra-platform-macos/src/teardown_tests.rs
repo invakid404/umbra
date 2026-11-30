@@ -466,13 +466,14 @@ struct F306Clock {
 struct F306ClockGuard;
 
 impl F306ClockGuard {
-    fn install(release: Arc<F306Release>) -> Self {
-        let mut clock = F306Clock::new(release);
+    fn install(release: Arc<F306Release>) -> (Self, std::rc::Rc<std::cell::RefCell<F306Clock>>) {
+        let clock = std::rc::Rc::new(std::cell::RefCell::new(F306Clock::new(release)));
+        let observed = clock.clone();
         crate::clock::NOW_CALLBACK.with(|slot| {
             assert!(slot.borrow().is_none(), "test clock already installed");
-            *slot.borrow_mut() = Some(Box::new(move || clock.now()));
+            *slot.borrow_mut() = Some(Box::new(move || observed.borrow_mut().now()));
         });
-        Self
+        (Self, clock)
     }
 }
 
@@ -480,6 +481,49 @@ impl Drop for F306ClockGuard {
     fn drop(&mut self) {
         crate::clock::NOW_CALLBACK.with(|slot| slot.borrow_mut().take());
     }
+}
+
+fn f306_timeout_hook(
+    clock: std::rc::Rc<std::cell::RefCell<F306Clock>>,
+    release: Arc<F306Release>,
+    reply: F306Reply,
+) -> F306HookGuard {
+    let mut continuing = false;
+    let mut received = false;
+    let mut blocked = false;
+    rsp::F306_HOOK.with(|slot| {
+        assert!(slot.borrow().is_none(), "nested timeout hook");
+        *slot.borrow_mut() = Some(Box::new(move |event| {
+            match event {
+                rsp::F306Event::Request(body) => {
+                    continuing = body == "c";
+                    received = false;
+                    blocked = false;
+                }
+                rsp::F306Event::Received(_) if continuing => received = true,
+                rsp::F306Event::ReadBlocked if continuing => blocked = true,
+                rsp::F306Event::Ready { event, limit, teardown }
+                    if event == libc::POLLIN
+                        && !release.clock_released.load(Ordering::Acquire) =>
+                {
+                    let request_expiry = !teardown
+                        && continuing
+                        && blocked
+                        && release.reply_sent.load(Ordering::Acquire)
+                        && (received || matches!(reply, F306Reply::NoResponse));
+                    let teardown_expiry = teardown
+                        && matches!(reply, F306Reply::PartialFrame)
+                        && release.interrupt_seen.load(Ordering::Acquire);
+                    if request_expiry || teardown_expiry {
+                        clock.borrow_mut().advance_to(limit);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }));
+    });
+    F306HookGuard
 }
 
 impl F306Clock {
@@ -805,6 +849,9 @@ fn f306_observe_fault(
         F306Resume::RunTo => 2,
         F306Resume::Dyld => 3,
     };
+    let (_clock, clock_state) = F306ClockGuard::install(release.clone());
+    let timeout_hook = matches!(reply, F306Reply::PartialFrame | F306Reply::NoResponse)
+        .then(|| f306_timeout_hook(clock_state, release.clone(), reply));
     let request_fault = fault.map(|fault| f306_request_fault(selected_generation, fault));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         method.invoke(&mut session, address)
@@ -815,12 +862,12 @@ fn f306_observe_fault(
         .is_some_and(|(_, state)| state.borrow().injected);
     drop(request_fault);
     let stopped = session.stopped;
-    let _clock = F306ClockGuard::install(release.clone());
     F306_TEARDOWN_RELEASE.with(|slot| *slot.borrow_mut() = Some(release.clone()));
     let _barrier = F306BarrierGuard;
     let watchdog = F306Watchdog::arm(release.clone());
     let report = session.ordered_teardown();
     let collected = session.reaped;
+    drop(timeout_hook);
     child.reaped = collected;
     watchdog.finish();
     done.store(true, Ordering::Release);
