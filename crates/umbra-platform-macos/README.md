@@ -35,6 +35,9 @@ Direct Mach for memory keeps the decode callback out of the RSP round-trip.
 The RSP client (`src/rsp.rs`) is a
 small, bounded reverse-connect implementation with framed `$…#CC` packets,
 RLE decode, and a per-request deadline.
+Positive fractional-millisecond readiness waits round up to a whole millisecond,
+with the existing managed and integer caps. Readiness at or beyond the absolute
+deadline expires; rounding does not extend the caller's deadline.
 
 ## Confirmed shutdown
 
@@ -997,6 +1000,17 @@ identity/reap confirmation have at most 1250 ms, within the original absolute
 1.5 s deadline. Each of the two reaps retains its 250 ms limit (at most 2 s per
 session). A buffered stop answering the outstanding resume, of any signal,
 or an already consumed stop with no subsequent resume, skips the interrupt.
+Both internal resume methods retain this stopped state when their current request
+consumed a validated stop frame but acknowledgement or body decoding then failed.
+The original error still propagates. Stop evidence requires an extended stop
+header with two literal hexadecimal signal digits, or a short stop reply with
+exactly those two digits and no suffix. Checksum validation precedes consumption;
+no-ack mode retains debugserver's placeholder-checksum convention. Evidence resets
+before every request write and is consumed by each resume caller, so an unrelated
+error, partial frame, failed continue write or prior request cannot supply it.
+The scripted-peer method matrices cover both acknowledgement modes and verify
+teardown protocol as well as stopped state. The separate malformed-header parser
+limitation remains tracked in issue #328.
 A resume becomes outstanding before its packet is sent: a transport error can
 still mean the debugger received the full packet. Teardown accepts the one
 answering stop in that case. Signal delivery remains closed after an ambiguous
