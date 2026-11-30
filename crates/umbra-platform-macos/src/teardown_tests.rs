@@ -654,7 +654,12 @@ struct F306Observation {
 fn f306_body_matrix(method: F306Resume) -> Vec<String> {
     let mut failures = Vec::new();
     for acknowledgements in [false, true] {
-        for &reply in F306Reply::BODY_CASES {
+        for &reply in F306Reply::BODY_CASES.iter().chain([
+            F306Reply::ChecksumMismatch,
+            F306Reply::ChecksumSyntax,
+            F306Reply::PartialFrame,
+            F306Reply::NoResponse,
+        ].iter()) {
             let observation = f306_observe(method, reply, acknowledgements);
             eprintln!(
                 "f306 method={method:?} reply={reply:?} ack={acknowledgements} \
@@ -671,9 +676,12 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
                     ));
                 }
             };
-            let expected_stop = reply.stop_evidence() || reply.native_parser_stops();
+            let retained = reply.retained(acknowledgements);
+            let expected_stop = reply.consumed_stop(acknowledgements) || reply.native_parser_stops();
             check(observation.stopped == expected_stop, "stopped state");
-            let expected_events: &[&str] = if expected_stop {
+            let expected_events: &[&str] = if retained {
+                if matches!(reply, F306Reply::PartialFrame) { &["interrupt"] } else { &[] }
+            } else if expected_stop {
                 &["kill"]
             } else {
                 &["interrupt", "kill"]
@@ -683,6 +691,7 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
                 "teardown protocol order",
             );
             check(observation.collected, "production child collection");
+            if !retained {
             check(
                 !observation.report.unconfirmed && !observation.report.timed_out,
                 "ordered teardown guards",
@@ -701,6 +710,29 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
                 observation.report.steps.contains(&TeardownStep::KillSent),
                 "kill recorded",
             );
+            } else {
+                let initial = observation.report.steps.iter().find_map(|step| match step {
+                    TeardownStep::Barrier(reading) => Some(reading),
+                    _ => None,
+                });
+                let reason = match initial {
+                    Some(BarrierReading::Unconfirmed(reason)) => Some(reason.as_str()),
+                    _ => None,
+                };
+                check(reason.is_some(), "initial retained-frame barrier must be unconfirmed");
+                check(!observation.report.steps.contains(&TeardownStep::KillSent), "no protocol kill after retained-frame error");
+                if matches!(reply, F306Reply::PartialFrame) {
+                    check(reason.is_some_and(|s| s.contains("interrupt stop phase expired")), "partial-frame cutoff classification");
+                    check(observation.report.steps.contains(&TeardownStep::InterruptSent), "partial-frame interrupt recorded");
+                } else {
+                    check(reason.is_some_and(|s| s.starts_with("RSP closed before interrupt")), "retained checksum closure classification");
+                    check(!observation.report.steps.contains(&TeardownStep::InterruptSent), "checksum error precedes interrupt");
+                    let (_, context) = reply.request_error(acknowledgements).unwrap();
+                    check(observation.report.steps.iter().any(|step| matches!(
+                        step, TeardownStep::ConnectionClosed(why) if why.contains(&context)
+                    )), "retained checksum error identity");
+                }
+            }
             check(
                 !observation.release.watchdog_fired.load(Ordering::Acquire),
                 "watchdog fired",
@@ -708,7 +740,7 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
             for failure in observation.release.failures.lock().unwrap().iter() {
                 check(false, failure);
             }
-            if let Some((operation, context)) = reply.decode_error() {
+            if let Some((operation, context)) = reply.request_error(acknowledgements).or_else(|| reply.decode_error()) {
                 match &observation.result {
                     Some(Err(error)) => {
                         check(error.kind == umbra_core::ErrorKind::Io, "error kind");
