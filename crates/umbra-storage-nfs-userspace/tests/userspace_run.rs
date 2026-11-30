@@ -962,20 +962,66 @@ fn f302_nofollow_any_enforced_refusal() {
     // either its bytes or metadata. Check the remote root first so an absent
     // export cannot masquerade as an absent override.
     let shadow = utility_shadow(&run, &operand);
-    let root_components = &shadow[..4];
     assert!(
-        attributes_through_client(&host, port, root_components).is_some(),
-        "the userspace client must reach the run's shadow root"
-    );
-    assert!(
-        attributes_through_client(&host, port, &shadow).is_none(),
-        "refused chmod created a shadow metadata override"
-    );
-    assert!(
-        read_through_client(&host, port, &shadow).is_none(),
-        "refused chmod copied up the base bytes"
+        f302_shadow_is_absent(&host, port, &shadow),
+        "refused chmod created a shadow byte or metadata override"
     );
     assert_host_write_root_empty(&run);
+}
+
+// A failed observation is not absence. The run root must exist; only a
+// LOOKUP NOENT below it proves that no byte or metadata override was created.
+fn f302_shadow_is_absent(host: &str, port: u16, components: &[Vec<u8>]) -> bool {
+    assert!(components.len() > 4);
+    let mut config = RawTransportConfig::loopback(port);
+    config.host = host.to_owned();
+    config.limits.default_deadline = Deadline { millis: 10_000 };
+    let deadline = config.limits.default_deadline;
+    let mut transport = LibnfsRawTransport::connect(config).expect("connect to the fixture");
+    let mut handle = transport.root_filehandle(deadline).expect("read remote root");
+    for (index, component) in components.iter().enumerate() {
+        let name = ComponentName::new(component.clone()).expect("component");
+        match transport.lookup(&handle, &name, AttrMask::STAT, deadline) {
+            Ok((next, _)) => handle = next,
+            Err(error) if f302_missing_shadow_component(index, &error) => return true,
+            Err(error) => panic!("shadow absence observation failed at component {index}: {error:?}"),
+        }
+    }
+    false
+}
+
+fn f302_missing_shadow_component(
+    index: usize,
+    error: &umbra_storage_nfs_userspace::error::FacadeError,
+) -> bool {
+    use umbra_storage_nfs_userspace::error::{FacadeError, Nfs4Status};
+    use umbra_storage_nfs_userspace::transport::OpCode;
+    index >= 4
+        && matches!(error, FacadeError::Protocol(error)
+            if error.status == Nfs4Status::NOENT
+                && error.op == OpCode::Lookup
+                && error.index == 1)
+}
+
+#[test]
+fn f302_absence_rejects_observation_errors() {
+    use umbra_storage_nfs_userspace::error::{FacadeError, Nfs4Status, TransportError};
+    use umbra_storage_nfs_userspace::transport::OpCode;
+
+    let missing = FacadeError::protocol(Nfs4Status::NOENT, OpCode::Lookup, 1);
+    assert!(f302_missing_shadow_component(4, &missing));
+    assert!(f302_missing_shadow_component(5, &missing));
+    for index in 0..4 {
+        assert!(!f302_missing_shadow_component(index, &missing));
+    }
+    for error in [
+        FacadeError::Transport(TransportError::Connect("unreachable".into())),
+        FacadeError::protocol(Nfs4Status::ACCESS, OpCode::Lookup, 1),
+        FacadeError::protocol(Nfs4Status::NOENT, OpCode::PutFh, 0),
+        FacadeError::protocol(Nfs4Status::NOENT, OpCode::Lookup, 2),
+    ] {
+        assert!(!f302_missing_shadow_component(4, &error));
+    }
 }
 
 /// The edge fixture again, copied to a basename of its own, for the cases whose
