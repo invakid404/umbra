@@ -488,7 +488,7 @@ pub struct Harness {
     thread: ThreadId,
     idle: Arc<std::sync::atomic::AtomicBool>,
     records: Arc<Mutex<Vec<umbra_core::JournalRecord>>>,
-    pub durable_flushes: Arc<Mutex<Vec<umbra_core::DurableSequence>>>,
+    durable_flushes: Arc<Mutex<Vec<umbra_core::DurableSequence>>>,
     _dirs: [TempDir; 2],
 }
 
@@ -574,6 +574,11 @@ impl Interrupted {
 }
 
 impl Harness {
+    #[allow(dead_code)]
+    pub fn durable_flushes(&self) -> Vec<umbra_core::DurableSequence> {
+        self.durable_flushes.lock().unwrap().clone()
+    }
+
     #[allow(dead_code)]
     pub fn expire_poll(&mut self) {
         self.log.lock().unwrap().poll_cutoff = true;

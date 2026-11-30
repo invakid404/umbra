@@ -1109,9 +1109,7 @@ fn queue_crash_journal(observed: bool, reopen_storage: bool) {
         })
         .unwrap();
     assert!(
-        h.durable_flushes
-            .lock()
-            .unwrap()
+        h.durable_flushes()
             .iter()
             .any(|receipt| receipt.run_id == request.control.run_id
                 && receipt.writer_epoch == boundary.writer_epoch

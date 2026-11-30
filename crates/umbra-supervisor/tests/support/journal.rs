@@ -1,19 +1,13 @@
-//! A purely in-memory [`Journal`] for the integration harness.
+//! Journal adapters for the integration harness.
 //!
-//! The harness is an end-to-end *transaction-verdict* test, not an end-to-end
-//! *run* test, and this file is why: nothing here can fail, nothing here reaches
-//! a durability boundary, and `flush` returns a receipt the engine's own
-//! validation accepts by construction. Do not add a durability assertion against
-//! it — a journal that cannot fail proves nothing about ordering or persistence.
-//! `umbra-journal-file`'s `FileJournal` is the object that boundary belongs to,
-//! and swapping it in is a `Harness` constructor change plus one dev-dep.
+//! `MemoryJournal` records transaction verdicts without I/O. Its constructed
+//! flush receipts are not durability evidence. Durable interruption cases use
+//! `ObservedJournal` around a real `FileJournal`; it records only successful
+//! backend append sequences and flush acknowledgements, before interruption.
 //!
-//! Deliberately smaller than `umbra-overlay`'s own `MemoryJournal`: the
-//! `fail_prepare` / `fail_commit` / `fail_close` injection switches and the
-//! `closes` counter are stripped, because no test here needs them and an unused
-//! switch is an invitation to assert vacuously.
-//!
-//! Appended records are shared with the harness for semantic journal assertions.
+//! Both adapters share appended records for semantic assertions. The forwarding
+//! adapter preserves backend errors and does not turn close or replay visibility
+//! into evidence of an earlier durability boundary.
 
 use umbra_core::{
     Checkpoint, CheckpointId, DurableSequence, JournalOpenRequest, JournalRecord,
