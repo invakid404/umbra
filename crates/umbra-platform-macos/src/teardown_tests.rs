@@ -510,6 +510,18 @@ fn f306_timeout_hook(
                     if event == libc::POLLIN
                         && !release.clock_released.load(Ordering::Acquire) =>
                 {
+                    if !teardown && continuing && matches!(reply, F306Reply::NoResponse) {
+                        let started = std::time::Instant::now();
+                        while !release.reply_sent.load(Ordering::Acquire)
+                            && !release.clock_released.load(Ordering::Acquire)
+                        {
+                            if started.elapsed() >= Duration::from_millis(250) {
+                                release.fail("no-response peer barrier expired");
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
                     let request_quiet = !teardown
                         && continuing
                         && release.reply_sent.load(Ordering::Acquire)
