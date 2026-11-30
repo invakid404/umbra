@@ -506,11 +506,14 @@ fn f306_timeout_hook(
                     if event == libc::POLLIN
                         && !release.clock_released.load(Ordering::Acquire) =>
                 {
-                    let request_expiry = !teardown
+                    let request_quiet = !teardown
                         && continuing
-                        && blocked
                         && release.reply_sent.load(Ordering::Acquire)
                         && (received || matches!(reply, F306Reply::NoResponse));
+                    if request_quiet && !blocked {
+                        rsp::F306_BLOCKED_READ.with(|slot| slot.set(true));
+                    }
+                    let request_expiry = request_quiet && blocked;
                     let teardown_expiry = teardown
                         && matches!(reply, F306Reply::PartialFrame)
                         && release.interrupt_seen.load(Ordering::Acquire);
@@ -1030,6 +1033,7 @@ fn f306_frame(body: &[u8]) -> Vec<u8> {
 
 impl Drop for F306HookGuard {
     fn drop(&mut self) {
+        rsp::F306_BLOCKED_READ.with(|slot| slot.set(false));
         rsp::F306_HOOK.with(|hook| {
             hook.borrow_mut().take();
         });

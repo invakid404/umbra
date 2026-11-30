@@ -423,6 +423,10 @@ impl Rsp {
                 limit,
                 teardown: self.teardown,
             })?;
+            #[cfg(test)]
+            if event == libc::POLLIN && F306_BLOCKED_READ.with(|slot| slot.get()) {
+                return Ok(true);
+            }
             if !self.teardown
                 && !finish_frame
                 && self
@@ -724,6 +728,10 @@ impl Rsp {
     }
     fn read_progress(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         #[cfg(test)]
+        if F306_BLOCKED_READ.with(|slot| slot.replace(false)) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        #[cfg(test)]
         if EARLY_PACKET.with(|v| v.get()) && !self.buffer.is_empty() {
             EARLY_PACKET.with(|v| v.set(false));
             let awake = crate::clock::now();
@@ -948,6 +956,8 @@ pub(crate) enum F306Event<'a> {
 type F306Hook = Box<dyn for<'a> FnMut(F306Event<'a>) -> Result<()>>;
 #[cfg(test)]
 thread_local! {
+    pub(crate) static F306_BLOCKED_READ: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     pub(crate) static F306_HOOK: std::cell::RefCell<Option<F306Hook>> =
         const { std::cell::RefCell::new(None) };
 }
