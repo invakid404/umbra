@@ -224,6 +224,9 @@ impl Supervisor {
                 // the tree is doing. Nothing may be resumed after this point.
                 self.poisoned = true;
                 self.filesystem_queries.clear();
+                self.native_admission.slot = crate::native_admission::Slot::Closing;
+                self.native_admission.held.clear();
+                self.state.lifecycle = RunLifecycle::RecoveryRequired;
             })?;
         match event {
             umbra_platform::EventPoll::Event(event) => self.handle_event(event),
