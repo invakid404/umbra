@@ -910,12 +910,10 @@ fn f302_nofollow_any_enforced_refusal() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().canonicalize().unwrap();
     for ancestor in root.ancestors() {
-        assert!(
-            !std::fs::symlink_metadata(ancestor)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(!std::fs::symlink_metadata(ancestor)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
     let program = fixture_binary(&root, "umbra-fix-302-refusal", "UMBRA_FIX_302_PATH");
     let seed = b"f302 unchanged bytes\n";
