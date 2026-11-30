@@ -458,9 +458,22 @@ impl Rsp {
             } else {
                 i32::MAX as u128
             };
-            let millis = remaining.as_millis().min(poll_bound) as i32;
+            let millis = poll_timeout_millis(remaining, poll_bound);
             // SAFETY: poll receives the valid stack array for this call only.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
+            let rc = {
+                #[cfg(test)]
+                let scripted = POLL_SCRIPT.with(|slot| slot.take());
+                #[cfg(not(test))]
+                let scripted: Option<Instant> = None;
+                if let Some(after) = scripted {
+                    #[cfg(test)]
+                    crate::clock::SCRIPT.with(|slot| slot.set(Some((after, after))));
+                    fds[0].revents = event;
+                    1
+                } else {
+                    unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) }
+                }
+            };
             if rc < 0 {
                 let e = std::io::Error::last_os_error();
                 if e.kind() == std::io::ErrorKind::Interrupted {
@@ -983,7 +996,67 @@ impl Drop for Rsp {
 }
 
 #[cfg(test)]
+thread_local! {
+    static POLL_SCRIPT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn poll_timeout_millis(remaining: Duration, cap: u128) -> i32 {
+    remaining.as_millis().min(cap) as i32
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn f306_readiness_respects_deadline() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::clock::SCRIPT.with(|slot| slot.set(None));
+                super::POLL_SCRIPT.with(|slot| slot.set(None));
+            }
+        }
+        let _reset = Reset;
+        let start = std::time::Instant::now();
+        let limit = start + std::time::Duration::from_millis(1);
+        let mut readings = Vec::new();
+        for after in [
+            limit - std::time::Duration::from_nanos(1),
+            limit,
+            limit + std::time::Duration::from_nanos(1),
+        ] {
+            let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+            rsp.torn_down = true;
+            crate::clock::SCRIPT.with(|slot| slot.set(Some((start, start))));
+            super::POLL_SCRIPT.with(|slot| slot.set(Some(after)));
+            readings.push(rsp.ready(libc::POLLIN, limit, false).unwrap());
+        }
+        assert_eq!(readings, [true, false, false]);
+    }
+
+    #[test]
+    fn f306_poll_timeout_rounds_up() {
+        for (nanos, expected) in [(0, 0), (1, 1), (999_999, 1), (1_000_000, 1), (1_000_001, 2)] {
+            assert_eq!(
+                super::poll_timeout_millis(
+                    std::time::Duration::from_nanos(nanos),
+                    i32::MAX as u128
+                ),
+                expected,
+                "duration {nanos} ns"
+            );
+        }
+        for (nanos, expected) in [(9_000_001, 10), (10_000_000, 10), (10_000_001, 10)] {
+            assert_eq!(
+                super::poll_timeout_millis(std::time::Duration::from_nanos(nanos), 10),
+                expected
+            );
+        }
+        assert_eq!(
+            super::poll_timeout_millis(std::time::Duration::MAX, i32::MAX as u128),
+            i32::MAX
+        );
+    }
+
     // Keep the original CI guard selectable alongside the managed cancellation
     // name; both exercise the same partial-reply and stream-preservation oracle.
     #[test]
@@ -1187,6 +1260,7 @@ mod tests {
     /// therefore spawns it with those three ignored. Nothing is traced here.
     #[test]
     fn debugserver_ignores_terminal_signals() {
+            atomic::{AtomicU64, Ordering},
         use std::os::unix::process::CommandExt;
         let path = discover_debugserver();
         if !path.as_ref().is_some_and(|p| p.is_file()) {
@@ -1260,7 +1334,6 @@ mod poll_bound_tests {
     #[test]
     fn blocked_rsp_observes_shortened_managed_cutoff() {
         use std::sync::{
-            atomic::{AtomicU64, Ordering},
             Arc,
         };
         struct Authority;
