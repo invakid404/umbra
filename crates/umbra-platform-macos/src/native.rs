@@ -6333,6 +6333,34 @@ mod tests {
     }
 
     #[test]
+    fn f306_latched_deadline_preserves_watchdog_error() {
+        let tasks = Arc::new(Mutex::new(WatchedTasks::default()));
+        let watchdog = Watchdog::new(None, None, tasks.clone()).unwrap();
+        let (mut rsp, _peer) = Rsp::retirement_test_pair();
+        watchdog.wakeups.add(rsp.wakeup());
+        let wakeups = watchdog.wakeups.clone();
+        let mut backend = MacosTraceBackend::default();
+        backend.watchdog = Some(watchdog);
+        backend
+            .check_deadline()
+            .expect("outer deadline check precedes monitor signal");
+        rsp::WATCHDOG_READY_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                tasks.lock().unwrap().latch(TerminalCause::Deadline);
+                wakeups.signal();
+            }));
+        });
+        let failure = rsp.request("qC").unwrap_err();
+        assert_eq!(
+            backend.watchdog.as_ref().unwrap().reason(),
+            Some(TerminalCause::Deadline)
+        );
+        assert_eq!(failure.operation, "watchdog", "{failure:?}");
+        assert_eq!(failure.context, "session timed out");
+        assert_eq!(failure.errno, None);
+    }
+
+    #[test]
     fn owner_loss_wakes_a_pending_rsp_request() {
         use std::io::Read;
         let tasks = Arc::new(Mutex::new(WatchedTasks::default()));

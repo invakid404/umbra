@@ -419,6 +419,13 @@ impl Rsp {
         self.aligned
     }
     fn ready(&self, event: i16, limit: Instant, finish_frame: bool) -> Result<bool> {
+        #[cfg(test)]
+        WATCHDOG_READY_HOOK.with(|slot| {
+            let hook = slot.borrow_mut().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
         use std::os::fd::AsRawFd;
         loop {
             #[cfg(test)]
@@ -1719,4 +1726,9 @@ mod early_packet_test {
         assert!(rsp.buffer.is_empty());
         crate::clock::SCRIPT.with(|v| v.set(None));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WATCHDOG_READY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
