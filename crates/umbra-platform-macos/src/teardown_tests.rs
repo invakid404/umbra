@@ -431,6 +431,10 @@ pub(super) fn f306_barrier(reading: &BarrierReading) {
     if matches!(reading, BarrierReading::Unconfirmed(_)) {
         F306_TEARDOWN_RELEASE.with(|slot| {
             if let Some(release) = slot.borrow().as_ref() {
+                // The ordinary child has no real tracer relationship. Release
+                // its exit gate at the observed fallback boundary; production
+                // still owns collection and the initial failure stays recorded.
+                release.child_exit();
                 release.clock_released.store(true, Ordering::Release);
             }
         });
@@ -1284,7 +1288,7 @@ impl F306Reply {
         match self {
             Self::ExtendedTrailingEscape => b"T05}",
             Self::ExtendedMissingCount => b"T05*",
-            Self::ExtendedInvalidCount => b"T05* ",
+            Self::ExtendedInvalidCount => b"T05*\x1c",
             Self::ExtendedNonUtf8 => b"T05\xff",
             Self::ShortValid => b"S05",
             Self::ShortTrailingEscape => b"S05}",
