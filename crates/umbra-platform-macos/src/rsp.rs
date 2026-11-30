@@ -35,6 +35,7 @@ pub(crate) struct Wakeup {
     reader: std::os::unix::net::UnixStream,
     writer: std::os::unix::net::UnixStream,
     cancelled: std::sync::atomic::AtomicBool,
+    deadline_latched: std::sync::atomic::AtomicBool,
 }
 impl Wakeup {
     fn new() -> std::io::Result<std::sync::Arc<Self>> {
@@ -45,6 +46,7 @@ impl Wakeup {
             reader,
             writer,
             cancelled: false.into(),
+            deadline_latched: false.into(),
         }))
     }
     pub(crate) fn signal(&self) {
@@ -54,17 +56,30 @@ impl Wakeup {
     }
 }
 #[derive(Default)]
-pub(crate) struct Wakeups(std::sync::Mutex<(bool, Vec<std::sync::Weak<Wakeup>>)>);
+pub(crate) struct Wakeups(std::sync::Mutex<(bool, Vec<std::sync::Weak<Wakeup>>, bool)>);
 impl Wakeups {
     pub(crate) fn add(&self, wakeup: std::sync::Weak<Wakeup>) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.1.retain(|w| w.strong_count() != 0);
+        if let Some(w) = wakeup.upgrade() {
+            w.deadline_latched
+                .store(state.2, std::sync::atomic::Ordering::Release);
+        }
         if state.0 {
             if let Some(w) = wakeup.upgrade() {
                 w.signal();
             }
         }
         state.1.push(wakeup);
+    }
+    // Publish the cause before cancellation, including for future registrations.
+    pub(crate) fn latch_deadline(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.2 = true;
+        for wake in state.1.iter().filter_map(std::sync::Weak::upgrade) {
+            wake.deadline_latched
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
     pub(crate) fn signal(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -445,6 +460,13 @@ impl Rsp {
                     .cancelled
                     .load(std::sync::atomic::Ordering::Acquire)
             {
+                if self
+                    .wakeup
+                    .deadline_latched
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(error("watchdog", "session timed out"));
+                }
                 return Err(error(
                     "rsp",
                     "ordinary work cancelled; stream retained for teardown",
@@ -1110,6 +1132,19 @@ fn poll_timeout_millis(remaining: Duration, cap: u128) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn f306_deadline_identity_survives_late_wakeup_registration() {
+        let wakeups = Wakeups::default();
+        wakeups.latch_deadline();
+        wakeups.signal();
+        let (mut rsp, _peer) = Rsp::retirement_test_pair();
+        wakeups.add(rsp.wakeup());
+        let failure = rsp.request("qC").unwrap_err();
+        assert_eq!(failure.operation, "watchdog");
+        assert_eq!(failure.context, "session timed out");
+        assert_eq!(failure.errno, None);
+    }
+
     #[test]
     fn f306_request_stop_evidence_lifecycle() {
         fn frame(rsp: &mut super::Rsp, body: &[u8]) {

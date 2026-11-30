@@ -68,6 +68,8 @@ jobs:
         run: |
           cargo test -p umbra-platform-macos --lib rsp::tests::f306_poll_timeout_rounds_up -- --exact --nocapture --test-threads=1
           cargo test -p umbra-platform-macos --lib rsp::tests::f306_readiness_respects_deadline -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::tests::f306_latched_deadline_preserves_watchdog_error -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib rsp::tests::f306_deadline_identity_survives_late_wakeup_registration -- --exact --nocapture --test-threads=1
           cargo test -p umbra-platform-macos --lib abi::tests::f302_fchmodat_flag_matrix -- --exact --nocapture --test-threads=1
 
       - name: K2 consumed stop replies

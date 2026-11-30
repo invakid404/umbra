@@ -248,6 +248,9 @@ impl<T: KillOwned> WatchedTasks<T> {
     fn latch(&mut self, reason: TerminalCause) {
         if self.reason.is_none() {
             self.reason = Some(reason);
+            if reason == TerminalCause::Deadline {
+                self.wakeups.latch_deadline();
+            }
             for task in self.tasks.iter().rev() {
                 task.kill_owned();
             }
