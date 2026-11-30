@@ -748,6 +748,9 @@ impl Rsp {
         #[cfg(not(test))]
         self.stream.read(bytes)
     }
+    #[cfg(test)]
+    pub(crate) fn take_stop_evidence(&mut self) -> bool { false }
+
     pub fn request(&mut self, body: &str) -> Result<String> {
         #[cfg(feature = "managed-cancel-probe")]
         {
@@ -1080,9 +1083,10 @@ mod tests {
         }
         // This seam describes the absent evidence on the failing-first tree.
         // The fix replaces it with the production take operation.
-        fn take(_rsp: &mut super::Rsp) -> bool { false }
+        fn take(rsp: &mut super::Rsp) -> bool { rsp.take_stop_evidence() }
+        for acknowledgements in [false, true] {
         let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
-        rsp.f306_acknowledgements(false);
+        rsp.f306_acknowledgements(acknowledgements);
         let malformed_stop = b"T05}";
         let valid_stop = b"S05";
         let nonstop = b"OK";
@@ -1101,13 +1105,13 @@ mod tests {
             super::F306_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(|event| {
                     if matches!(event, super::F306Event::Write(_, 0)) {
-                        return Err(crate::error("rsp write", std::io::Error::from_raw_os_error(libc::EIO)));
+                        return Err(crate::error("rsp write", "planned write error").with_errno(umbra_core::Errno(libc::EIO)));
                     }
                     Ok(())
                 }));
             });
             let failure = rsp.request("c").unwrap_err();
-            assert_eq!(failure.errno, Some(umbra_core::Errno(libc::EIO)));
+            assert_eq!(failure.errno, Some(umbra_core::Errno(libc::EIO)), "{failure:?}");
             readings.push(!take(&mut rsp));
         }
         frame(&mut rsp, malformed_stop);
@@ -1122,7 +1126,32 @@ mod tests {
         frame(&mut rsp, valid_stop);
         let _ = rsp.teardown_read_buffered();
         readings.push(!take(&mut rsp));
-        assert!(readings.iter().all(|value| *value), "evidence lifecycle: {readings:?}");
+        {
+            let _reset = Reset;
+            super::F306_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|event| {
+                    if matches!(event, super::F306Event::Write(_, 0)) {
+                        return Err(crate::error("rsp write", "planned write error").with_errno(umbra_core::Errno(libc::EIO)));
+                    }
+                    Ok(())
+                }));
+            });
+            assert_eq!(rsp.request("c").unwrap_err().errno, Some(umbra_core::Errno(libc::EIO)));
+            readings.push(!take(&mut rsp));
+        }
+        for (name, body, expected) in [
+            ("empty extended", &b"T05"[..], true),
+            ("short extended", &b"T0"[..], false),
+            ("nonhex extended", &b"Tzz"[..], false),
+            ("hex field", &b"T05a:1;"[..], true),
+            ("short suffix", &b"S050"[..], false),
+        ] {
+            frame(&mut rsp, body);
+            assert!(rsp.request("c").is_ok(), "{name}");
+            readings.push(take(&mut rsp) == expected);
+        }
+        assert!(readings.iter().all(|value| *value), "evidence lifecycle ack={acknowledgements}: {readings:?}");
+        }
     }
 
     #[test]

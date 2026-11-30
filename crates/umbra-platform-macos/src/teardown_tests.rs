@@ -838,14 +838,14 @@ fn f306_stale_stop(method: F306Resume) {
         let first_ok = matches!(&observed.first, Some((Some(Err(error)), true))
             if error.operation == "rsp" && error.context == "bad escape" && error.errno.is_none());
         let second_ok = matches!(&observed.result, Some(Err(error))
-            if error.operation == "rsp write" && error.errno == Some(umbra_core::Errno(libc::EIO)));
+            if error.operation == "rsp write" && error.context == "k2 injected continue write" && error.errno == Some(umbra_core::Errno(libc::EIO)));
         if !first_ok || !second_ok || observed.stopped || !observed.fault_injected
             || !observed.collected || observed.report.unconfirmed || observed.report.timed_out
             || observed.peer.teardown_events != ["interrupt", "kill"]
             || observed.release.watchdog_fired.load(Ordering::Acquire)
             || !observed.release.failures.lock().unwrap().is_empty()
         {
-            failures.push(format!("{method:?}/ack={ack}: stale stop sequence mismatch"));
+            failures.push(format!("{method:?}/ack={ack}: stale stop sequence mismatch first={:?} second={:?}", observed.first, observed.result));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -946,7 +946,7 @@ fn f306_observe_sequence(
     let selected_generation = (match method {
         F306Resume::RunTo => 2,
         F306Resume::Dyld => 3,
-    }) * if second { 2 } else { 1 };
+    }) * if second { 2 } else { 1 } + usize::from(second);
     let (_clock, clock_state) = F306ClockGuard::install(release.clone());
     let timeout_hook = matches!(reply, F306Reply::PartialFrame | F306Reply::NoResponse)
         .then(|| f306_timeout_hook(clock_state, release.clone(), reply));
@@ -956,6 +956,7 @@ fn f306_observe_sequence(
             method.invoke(&mut session, address)
         })).ok();
         let stopped = session.stopped;
+        session.remove_breakpoint(address).expect("remove first invocation breakpoint");
         release.second_resume.store(true, Ordering::Release);
         (result, stopped)
     });
