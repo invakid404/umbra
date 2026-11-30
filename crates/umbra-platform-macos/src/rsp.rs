@@ -1260,7 +1260,6 @@ mod tests {
     /// therefore spawns it with those three ignored. Nothing is traced here.
     #[test]
     fn debugserver_ignores_terminal_signals() {
-            atomic::{AtomicU64, Ordering},
         use std::os::unix::process::CommandExt;
         let path = discover_debugserver();
         if !path.as_ref().is_some_and(|p| p.is_file()) {
@@ -1334,6 +1333,7 @@ mod poll_bound_tests {
     #[test]
     fn blocked_rsp_observes_shortened_managed_cutoff() {
         use std::sync::{
+            atomic::{AtomicU64, Ordering},
             Arc,
         };
         struct Authority;
