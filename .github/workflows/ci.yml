@@ -1154,6 +1154,10 @@ jobs:
           clang -arch arm64 -O1 -Wall -Wextra -Werror experiments/fixtures/umbra-fix-196-writes.c -o "$GITHUB_WORKSPACE/target/debug/umbra-fix-196-writes"
           echo "UMBRA_FIX_196_WRITES_PATH=$GITHUB_WORKSPACE/target/debug/umbra-fix-196-writes" >> "$GITHUB_ENV"
 
+      - name: K2 enforced fchmodat refusal
+        run: |
+          umbra-serial-test cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run f302_nofollow_any_enforced_refusal -- --exact --nocapture --test-threads=1
+
       - name: Proof 1 -- end to end, the toy and the Rust I/O fixture must exit 0
         run: |
           cargo build --workspace --bins

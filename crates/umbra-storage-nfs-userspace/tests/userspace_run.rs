@@ -930,6 +930,15 @@ fn f302_nofollow_any_enforced_refusal() {
         std::fs::metadata(&native).unwrap().permissions().mode() & 0o777
     );
     assert_eq!(std::fs::read(&native).unwrap(), seed);
+    assert!(control.status.success(), "{control:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&control.stdout).trim(),
+        "raw fchmodat rc=0 errno=0"
+    );
+    assert_eq!(
+        std::fs::metadata(&native).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let workspace = root.join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let operand = workspace.join("out.txt");
