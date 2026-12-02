@@ -1602,7 +1602,16 @@ fn f328_headers(method: F306Resume) {
         for (reply, signal) in [("Taf", 0xaf), ("TAF", 0xaf), ("T05", 5), ("S05", 5)] {
             assert_eq!(super::stop_reply_signal(operation, reply).unwrap(), signal);
         }
-        for reply in ["", "T", "T0", "Tgg", "S05extra", "éT0", "Té", &"é".repeat(100)] {
+        for reply in [
+            "",
+            "T",
+            "T0",
+            "Tgg",
+            "S05extra",
+            "éT0",
+            "Té",
+            &"é".repeat(100),
+        ] {
             let error = super::stop_reply_signal(operation, reply).unwrap_err();
             assert_eq!(error.kind, umbra_core::ErrorKind::Io);
             assert_eq!(error.operation, operation);
