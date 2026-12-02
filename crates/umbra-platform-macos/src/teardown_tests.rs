@@ -845,10 +845,24 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
                     }
                     _ => check(false, "missing original decode error"),
                 }
-            } else if matches!(reply, F306Reply::BareExtendedShort) {
-                check(observation.result.is_none(), "known short-header panic");
             } else {
-                let (operation, context) = if reply.native_parser_stops() {
+                let (operation, context) = if matches!(
+                    reply,
+                    F306Reply::BareExtendedShort | F306Reply::BareExtendedNonhex
+                ) {
+                    (
+                        match method {
+                            F306Resume::RunTo => "run_to",
+                            F306Resume::Dyld => "run_to_dyld_notification",
+                        },
+                        match reply {
+                            F306Reply::BareExtendedShort => "invalid stop reply header: T0",
+                            F306Reply::BareExtendedNonhex => "invalid stop reply header: Tgg",
+                            _ => unreachable!(),
+                        }
+                        .to_owned(),
+                    )
+                } else if reply.native_parser_stops() {
                     (
                         match method {
                             F306Resume::RunTo => "run_to",
@@ -1466,14 +1480,12 @@ impl F306Reply {
         Self::BareHexField,
     ];
 
-    // These existing parser outcomes are independent of request stop evidence.
-    // In particular the short extended header still reaches the known panic.
+    // A decoded reply sets stopped only for T followed by two hex digits,
+    // or exactly S followed by two hex digits.
     fn native_parser_stops(self) -> bool {
         matches!(
             self,
             Self::ExtendedEmpty
-                | Self::BareExtendedShort
-                | Self::BareExtendedNonhex
                 | Self::BareEscapedHeader
                 | Self::BareEncodedHeader
                 | Self::BareHexField
