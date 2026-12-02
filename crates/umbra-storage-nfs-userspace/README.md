@@ -1076,8 +1076,14 @@ export UMBRA_SLATE_EVIDENCE="$(mktemp -d /tmp/umbra-slate.XXXXXX)"
 
 Set `UMBRA_SERIAL_TEST` to the path of your serial wrapper; it is a local test prerequisite. C10-10 builds its guard-test
 executable before entering the bounded execution window; build failure is a
-prerequisite failure. The launcher uses a 60-second execution deadline and a
-10-second cleanup grace (`slate_bounded`/`slate_bounded_for`). The group-scoped census permits at most three attempts for missing readings,
+prerequisite failure. The launcher defaults to a 60-second execution deadline.
+The routed 400-record parent/child race uses 120 seconds, and the routed
+four-hundred-small-writes regression uses 180 seconds; their native controls
+and reopen checks retain 60 seconds. These finite limits preserve loud failure
+with partial evidence on expiry. The constants in `userspace_run.rs` record
+measured durations and sizing margins (Refs #324).
+Cleanup after debugger drain has a separate grace of `9 + 4 * max(D, 1)` seconds,
+where `D` is the recorded debugger count. The group-scoped census permits at most three attempts for missing readings,
 each capped at 400ms including a 100ms kill/reap reserve and by the phase
 deadline. Completed readings return immediately; cleanup actions may produce
 progress observations while grace remains. Terminal failure or exhausted
