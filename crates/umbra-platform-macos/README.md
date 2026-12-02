@@ -1009,9 +1009,11 @@ no-ack mode retains debugserver's placeholder-checksum convention. Evidence rese
 before every request write and is consumed by each resume caller, so an unrelated
 error, partial frame, failed continue write or prior request cannot supply it.
 The scripted-peer method matrices cover both acknowledgement modes and verify
-teardown protocol as well as stopped state. For decoded extended stop replies,
-both internal resume methods validate the discriminator and two ASCII hexadecimal
-signal digits before setting the stopped state or parsing fields. A malformed
+teardown protocol as well as stopped state. For decoded replies, both internal
+resume methods confirm stopped state only for an extended stop header with two
+ASCII hexadecimal signal digits or a short stop reply with exactly two such
+digits and no suffix. A valid short reply retains the original method error and
+kill-only teardown. Other decoded replies leave stopped state false. A malformed
 extended header returns a bounded I/O error and teardown confirms a stop by
 interrupting before kill. A valid header preserves the stopped state even when
 its field list is invalid. The four stop-header regressions run by exact name in
