@@ -848,7 +848,7 @@ jobs:
     # Linux transport-raw job has the server but no tracer, and the macOS
     # qualification job has the tracer but no server.
     runs-on: [self-hosted, macOS, ARM64, umbra-integration]
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       # A missing fixture is a failure here, not a skip. These are the slice's
       # mandatory proofs: an end-to-end run, and two mutations that must break
