@@ -8465,15 +8465,32 @@ fn slate_run_members(
     Ok(members)
 }
 
+// #324: green master full-test spans were 19.333–44.855 s (runs
+// 44969696993, 46143299654, 46335260290). Quiet-admitted routed comparisons
+// were 25.854–53.954 s; another hit 60 s at 360/400 records. 120 s gives
+// 2.224x the longest completed comparison; later host load can still cut loudly.
+const OFD_RACE_EXECUTION_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+// #324: the same green runs measured 23.191–46.217 s full-test spans.
+// Quiet-admitted routed comparisons were 33.757–44.097 s; another hit 60 s
+// at 210/400 writes (roughly 114 s projected). 180 s gives 4.082x the longest
+// completed comparison. That projection sizes margin, not guaranteed throughput.
+const FOUR_HUNDRED_WRITES_EXECUTION_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(180);
+
 /// `slate_bounded` with a rank-11 watch: same 60-second deadline.
 fn slate_watched(command: &mut Command, evidence: &Path, watch: &SlateWatch) -> SlateOutput {
-    let (output, timed_out) = slate_launch(
-        command,
-        evidence,
-        std::time::Duration::from_secs(60),
-        Some(watch),
-    );
+    slate_watched_for(command, evidence, watch, std::time::Duration::from_secs(60))
+}
+fn slate_watched_for(
+    command: &mut Command,
+    evidence: &Path,
+    watch: &SlateWatch,
+    timeout: std::time::Duration,
+) -> SlateOutput {
+    let (output, timed_out) = slate_launch(command, evidence, timeout, Some(watch));
     if timed_out {
+        eprintln!("external execution deadline elapsed (limit: {timeout:?})");
         slate_cleanup_failure("external execution deadline elapsed".into());
     }
     output
@@ -8482,6 +8499,7 @@ fn slate_bounded(command: &mut Command, evidence: &Path) -> SlateOutput {
     let (output, timed_out) =
         slate_bounded_for(command, evidence, std::time::Duration::from_secs(60));
     if timed_out {
+        eprintln!("external execution deadline elapsed (limit: 60s)");
         slate_cleanup_failure("external execution deadline elapsed".into());
     }
     output
@@ -10470,6 +10488,14 @@ fn expected_spawn_capture() -> String {
 }
 
 fn slate_spawn_routed(spawn: &SlateSpawn, mode: &str, names: &[&str]) -> SlateRouted {
+    slate_spawn_routed_for(spawn, mode, names, std::time::Duration::from_secs(60))
+}
+fn slate_spawn_routed_for(
+    spawn: &SlateSpawn,
+    mode: &str,
+    names: &[&str],
+    timeout: std::time::Duration,
+) -> SlateRouted {
     let (host, port) = fixture().expect("live Ganesha required; no skipped qualification");
     let workspace = spawn.scratch.path().join("workspace");
     let state = spawn.scratch.path().join("state");
@@ -10502,7 +10528,7 @@ fn slate_spawn_routed(spawn: &SlateSpawn, mode: &str, names: &[&str]) -> SlateRo
                 spawn.evidence.join("guardian"),
             );
     }
-    let output = slate_watched(
+    let output = slate_watched_for(
         command
             .env("UMBRA_SPAWN_LOG", "1")
             .envs(
@@ -10524,6 +10550,7 @@ fn slate_spawn_routed(spawn: &SlateSpawn, mode: &str, names: &[&str]) -> SlateRo
             .arg(&spawn.helper),
         &spawn.evidence.join("routed"),
         &watch,
+        timeout,
     );
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let cleanup = std::fs::read_to_string(spawn.evidence.join("routed.cleanup"))
@@ -12339,7 +12366,7 @@ fn a_parent_and_its_spawned_child_writing_one_descriptor_at_once_lose_no_record(
         Some(&expected),
         "native control records"
     );
-    let routed = slate_spawn_routed(&spawn, "ofd-race", &["out.txt"]);
+    let routed = slate_spawn_routed_for(&spawn, "ofd-race", &["out.txt"], OFD_RACE_EXECUTION_LIMIT);
     let stored = routed.object("out.txt").map(<[u8]>::to_vec);
     let intact = stored.as_deref().and_then(race_records).as_ref() == Some(&expected);
     let completed = slate_two_exit_completion(&routed);
@@ -17466,6 +17493,15 @@ fn fix_274_identity_and_status_controls() {
 // #196: each native/routed pair crosses a replay-capacity boundary. The
 // existing slate harness retains both raw readings and proves writer release.
 fn fix_196_writes(mode: &str, count: usize, size: usize, exits: usize) {
+    fix_196_writes_for(mode, count, size, exits, std::time::Duration::from_secs(60));
+}
+fn fix_196_writes_for(
+    mode: &str,
+    count: usize,
+    size: usize,
+    exits: usize,
+    timeout: std::time::Duration,
+) {
     let Some(mut spawn) = slate_spawn(&format!("fix-196-{mode}")) else {
         return;
     };
@@ -17511,7 +17547,7 @@ fn fix_196_writes(mode: &str, count: usize, size: usize, exits: usize) {
         expected.len()
     );
     let started = std::time::Instant::now();
-    let routed = slate_spawn_routed(&spawn, mode, &["out.txt"]);
+    let routed = slate_spawn_routed_for(&spawn, mode, &["out.txt"], timeout);
     let routed_elapsed = started.elapsed().as_secs_f64();
     let complete = routed.run.status == Some(0)
         && routed.run.stderr.contains(&format!(
@@ -17539,7 +17575,7 @@ fn fix_196_writes(mode: &str, count: usize, size: usize, exits: usize) {
 
 #[test]
 fn fix_196_four_hundred_small_writes_complete() {
-    fix_196_writes("many", 400, 6, 1);
+    fix_196_writes_for("many", 400, 6, 1, FOUR_HUNDRED_WRITES_EXECUTION_LIMIT);
 }
 #[test]
 fn fix_196_cumulative_payload_exceeds_replay_budget() {

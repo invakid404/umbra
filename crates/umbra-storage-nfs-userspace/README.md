@@ -228,7 +228,8 @@ that same path. The selected root must not already contain `C15-01`. Missing
 optional prerequisites return before creating it; `UMBRA_INTEGRATION_REQUIRED=1`
 makes missing prerequisites fail.
 Run the named case through the serial-test wrapper while the runner is idle.
-It reuses the 60-second slate launcher and 10-second cleanup grace, requires
+It reuses the 60-second slate launcher and its cleanup grace
+(10 seconds on normal exit; debugger-count-based after a timeout or census error), requires
 clean reap with no zombies, and retains source/binary identities, stdout/stderr,
 census, cleanup and disposition records. CI builds both binaries, runs the case
 in its baseline suite and uploads the evidence. Locking, readlink, PATH search
@@ -1076,8 +1077,20 @@ export UMBRA_SLATE_EVIDENCE="$(mktemp -d /tmp/umbra-slate.XXXXXX)"
 
 Set `UMBRA_SERIAL_TEST` to the path of your serial wrapper; it is a local test prerequisite. C10-10 builds its guard-test
 executable before entering the bounded execution window; build failure is a
-prerequisite failure. The launcher uses a 60-second execution deadline and a
-10-second cleanup grace (`slate_bounded`/`slate_bounded_for`). The group-scoped census permits at most three attempts for missing readings,
+prerequisite failure. The launcher defaults to a 60-second execution deadline.
+The routed 400-record parent/child race uses 120 seconds, and the routed
+four-hundred-small-writes regression uses 180 seconds; their native controls
+and reopen checks retain 60 seconds. These finite limits preserve loud failure
+with partial evidence on expiry. After a timed-out launch returns from cleanup,
+the caller prints `external execution deadline elapsed (limit: …)` to stderr
+before queuing the failure. The line survives a later completion assertion
+that fails before the queued failures are reported; a test whose output carries that line was cut by its limit.
+The constants in `userspace_run.rs` record
+measured durations and sizing margins (Refs #324).
+Timeout or census-error cleanup has a separate grace of
+`9 + 4 * max(D, 1)` seconds after debugger drain, where `D` is the recorded
+debugger count. Normal-exit cleanup keeps a 10-second grace; if remaining
+members require debugger drain, that grace pauses during the drain. The group-scoped census permits at most three attempts for missing readings,
 each capped at 400ms including a 100ms kill/reap reserve and by the phase
 deadline. Completed readings return immediately; cleanup actions may produce
 progress observations while grace remains. Terminal failure or exhausted
@@ -1731,7 +1744,8 @@ The existing live-server configuration, `UMBRA_SLATE_EVIDENCE`, and
 `UMBRA_INTEGRATION_REQUIRED=1` are required for qualification. CI builds the
 fixture and includes all five cases in the baseline userspace invocation.
 Each case uses the existing slate launcher with a 30-second execution deadline
-and 10-second cleanup grace, retains logs and journal evidence, and independently
+and the same cleanup grace (10 seconds on normal exit; debugger-count-based after a timeout or census error),
+retains logs and journal evidence, and independently
 checks server bytes and the unchanged host namespace. Evidence directories must
 be fresh. Mutation-probe invocations do not qualify these baseline statuses.
 
@@ -1756,7 +1770,8 @@ Use a fresh `UMBRA_SLATE_EVIDENCE` directory, the live userspace Ganesha fixture
 and `UMBRA_INTEGRATION_REQUIRED=1`. Run through the serial wrapper while the
 shared runner is idle, with at least 5 GiB free. Select one
 `slate_r10_deferred_` test with `--exact --nocapture`. Each leaf uses the
-existing 60-second launcher and 10-second cleanup grace, running its native
+existing 60-second launcher and its cleanup grace
+(10 seconds on normal exit; debugger-count-based after a timeout or census error), running its native
 control before its routed comparison. Evidence includes native/routed streams,
 cleanup and census records, independent NFS objects, run ID and resume output.
 No mounted-NFS run is needed. Missing census evidence does not qualify cleanup.
