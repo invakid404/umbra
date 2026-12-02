@@ -8490,6 +8490,7 @@ fn slate_watched_for(
 ) -> SlateOutput {
     let (output, timed_out) = slate_launch(command, evidence, timeout, Some(watch));
     if timed_out {
+        eprintln!("external execution deadline elapsed (limit: {timeout:?})");
         slate_cleanup_failure("external execution deadline elapsed".into());
     }
     output
@@ -8498,6 +8499,7 @@ fn slate_bounded(command: &mut Command, evidence: &Path) -> SlateOutput {
     let (output, timed_out) =
         slate_bounded_for(command, evidence, std::time::Duration::from_secs(60));
     if timed_out {
+        eprintln!("external execution deadline elapsed (limit: 60s)");
         slate_cleanup_failure("external execution deadline elapsed".into());
     }
     output
