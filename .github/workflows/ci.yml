@@ -81,6 +81,14 @@ jobs:
           cargo test -p umbra-platform-macos --lib native::teardown_tests::f306_dyld_stale_stop -- --exact --nocapture --test-threads=1
           cargo test -p umbra-platform-macos --lib rsp::tests::f306_request_stop_evidence_lifecycle -- --exact --nocapture --test-threads=1
 
+      - name: Stop-header regressions
+        if: runner.os == 'macOS'
+        run: |
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f328_run_to_invalid_headers -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f328_dyld_invalid_headers -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f328_run_to_no_stale_stop -- --exact --nocapture --test-threads=1
+          cargo test -p umbra-platform-macos --lib native::teardown_tests::f328_dyld_no_stale_stop -- --exact --nocapture --test-threads=1
+
       - name: Shutdown witness clippy
         run: cargo clippy -p umbra-platform --all-targets --features shutdown-witness -- -D warnings
 

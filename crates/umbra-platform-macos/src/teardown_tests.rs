@@ -363,6 +363,9 @@ fn internal_stop_is_recorded_before_thread_validation() {
 // behavior separately from errors while decoding a valid header's body.
 #[derive(Clone, Copy, Debug)]
 enum F306Reply {
+    HeaderSequence,
+    HeaderCase(&'static [u8]),
+    HeaderControl,
     ExtendedTrailingEscape,
     ExtendedMissingCount,
     ExtendedInvalidCount,
@@ -674,6 +677,7 @@ struct F306PeerReading {
 struct F306Observation {
     consumed_evidence: bool,
     first: Option<(Option<Result<()>>, bool)>,
+    middle: Option<(Option<Result<()>>, bool)>,
     result: Option<Result<()>>,
     stopped: bool,
     report: TeardownReport,
@@ -841,10 +845,24 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
                     }
                     _ => check(false, "missing original decode error"),
                 }
-            } else if matches!(reply, F306Reply::BareExtendedShort) {
-                check(observation.result.is_none(), "known short-header panic");
             } else {
-                let (operation, context) = if reply.native_parser_stops() {
+                let (operation, context) = if matches!(
+                    reply,
+                    F306Reply::BareExtendedShort | F306Reply::BareExtendedNonhex
+                ) {
+                    (
+                        match method {
+                            F306Resume::RunTo => "run_to",
+                            F306Resume::Dyld => "run_to_dyld_notification",
+                        },
+                        match reply {
+                            F306Reply::BareExtendedShort => "invalid stop reply header: T0",
+                            F306Reply::BareExtendedNonhex => "invalid stop reply header: Tgg",
+                            _ => unreachable!(),
+                        }
+                        .to_owned(),
+                    )
+                } else if reply.native_parser_stops() {
                     (
                         match method {
                             F306Resume::RunTo => "run_to",
@@ -1031,6 +1049,13 @@ fn f306_observe_sequence(
     rsp.f306_acknowledgements(acknowledgements);
     let mut session = session(child.child.id() as i32, rsp);
     session.stopped = true;
+    if matches!(reply, F306Reply::HeaderControl) {
+        session.live.as_mut().unwrap().registers = crate::ownership::Owned::new(
+            (0..34).map(|index| (index * 8, 8)).collect(),
+            session.id.0.native_id,
+            "registers",
+        );
+    }
     let done = Arc::new(AtomicBool::new(false));
     let peer_done = done.clone();
     let peer_release = release.clone();
@@ -1038,23 +1063,30 @@ fn f306_observe_sequence(
         f306_peer(
             peer,
             image_info,
+            address,
             reply,
             acknowledgements,
             peer_release,
             peer_done,
         )
     });
+    let third = matches!(reply, F306Reply::HeaderSequence);
     let selected_generation = (match method {
         F306Resume::RunTo => 2,
         F306Resume::Dyld => 3,
-    }) * if second { 2 } else { 1 }
-        + usize::from(second);
+    }) * if third {
+        3
+    } else if second {
+        2
+    } else {
+        1
+    } + if third { 2 } else { usize::from(second) };
     let (_clock, clock_state) = F306ClockGuard::install(release.clone());
     let timeout_hook = matches!(reply, F306Reply::PartialFrame | F306Reply::NoResponse)
         .then(|| f306_timeout_hook(clock_state, release.clone(), reply));
     let request_fault = fault.map(|fault| f306_request_fault(selected_generation, fault));
     rsp::F306_CONTINUE_EVIDENCE.with(|slot| slot.set(Some((false, false))));
-    let first = second.then(|| {
+    let first = (second || third).then(|| {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             method.invoke(&mut session, address)
         }))
@@ -1064,6 +1096,17 @@ fn f306_observe_sequence(
             .remove_breakpoint(address)
             .expect("remove first invocation breakpoint");
         release.second_resume.store(true, Ordering::Release);
+        (result, stopped)
+    });
+    let middle = third.then(|| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            method.invoke(&mut session, address)
+        }))
+        .ok();
+        let stopped = session.stopped;
+        session
+            .remove_breakpoint(address)
+            .expect("remove middle invocation breakpoint");
         (result, stopped)
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1089,6 +1132,7 @@ fn f306_observe_sequence(
     F306Observation {
         consumed_evidence,
         first,
+        middle,
         result,
         stopped,
         report,
@@ -1102,6 +1146,7 @@ fn f306_observe_sequence(
 fn f306_peer(
     mut peer: std::net::TcpStream,
     image_info: Option<u64>,
+    address: u64,
     reply: F306Reply,
     acknowledgements: bool,
     release: Arc<F306Release>,
@@ -1180,7 +1225,24 @@ fn f306_peer(
             }
             F306WireEvent::Request(body) if body == b"c" => {
                 reading.continues += 1;
-                Some(reply.frame())
+                Some(if matches!(reply, F306Reply::HeaderSequence) {
+                    if reading.continues == 1 {
+                        F306Reply::ExtendedTrailingEscape.frame()
+                    } else {
+                        f306_frame(b"T0g")
+                    }
+                } else {
+                    reply.frame()
+                })
+            }
+            F306WireEvent::Request(body)
+                if body.starts_with(b"g;thread:")
+                    && matches!(reply, F306Reply::HeaderControl | F306Reply::HeaderCase(_)) =>
+            {
+                let mut registers = [0u8; 272];
+                registers[PC * 8..PC * 8 + 8].copy_from_slice(&address.to_le_bytes());
+                let encoded: String = registers.iter().map(|byte| format!("{byte:02x}")).collect();
+                Some(f306_frame(encoded.as_bytes()))
             }
             F306WireEvent::Request(body) if body == b"k" => {
                 reading.teardown_events.push("kill");
@@ -1418,14 +1480,12 @@ impl F306Reply {
         Self::BareHexField,
     ];
 
-    // These existing parser outcomes are independent of request stop evidence.
-    // In particular the short extended header still reaches the known panic.
+    // A decoded reply sets stopped only for T followed by two hex digits,
+    // or exactly S followed by two hex digits.
     fn native_parser_stops(self) -> bool {
         matches!(
             self,
             Self::ExtendedEmpty
-                | Self::BareExtendedShort
-                | Self::BareExtendedNonhex
                 | Self::BareEscapedHeader
                 | Self::BareEncodedHeader
                 | Self::BareHexField
@@ -1460,6 +1520,9 @@ impl F306Reply {
 
     fn body(self) -> &'static [u8] {
         match self {
+            Self::HeaderSequence => b"T0g",
+            Self::HeaderCase(body) => body,
+            Self::HeaderControl => b"T05thread:1;",
             Self::ExtendedTrailingEscape => b"T05}",
             Self::ExtendedMissingCount => b"T05*",
             Self::ExtendedInvalidCount => b"T05*\x1c",
@@ -1531,4 +1594,140 @@ impl F306Reply {
         frame.extend_from_slice(format!("#{checksum:02x}").as_bytes());
         frame
     }
+}
+
+// These cases use the real resume methods and the existing bounded peer.
+fn f328_headers(method: F306Resume) {
+    for operation in ["run_to", "run_to_dyld_notification"] {
+        for (reply, signal) in [("Taf", 0xaf), ("TAF", 0xaf), ("T05", 5), ("S05", 5)] {
+            assert_eq!(super::stop_reply_signal(operation, reply).unwrap(), signal);
+        }
+        for reply in [
+            "",
+            "T",
+            "T0",
+            "Tgg",
+            "S05extra",
+            "éT0",
+            "Té",
+            &"é".repeat(100),
+        ] {
+            let error = super::stop_reply_signal(operation, reply).unwrap_err();
+            assert_eq!(error.kind, umbra_core::ErrorKind::Io);
+            assert_eq!(error.operation, operation);
+            assert!(error.errno.is_none());
+            assert!(error.context.starts_with("invalid stop reply header: "));
+            assert!(error.context.len() <= "invalid stop reply header: ".len() + 128);
+        }
+    }
+    let mut failures = Vec::new();
+    for (class, body, stopped) in [
+        ("empty signal", &b"T"[..], false),
+        ("short signal", &b"T0"[..], false),
+        ("partial nonhex signal", &b"T0g"[..], false),
+        ("nonhex signal with fields", &b"Tzzthread:1;"[..], false),
+        ("nonhex signal", &b"Tgg"[..], false),
+        ("missing fields", &b"T05"[..], true),
+        ("invalid thread field", &b"T05thread:zz;"[..], true),
+    ] {
+        for ack in [false, true] {
+            let observed = f306_observe(method, F306Reply::HeaderCase(body), ack);
+            let operation = match method {
+                F306Resume::RunTo => "run_to",
+                F306Resume::Dyld => "run_to_dyld_notification",
+            };
+            let error_ok = matches!(&observed.result, Some(Err(error))
+                if error.kind == umbra_core::ErrorKind::Io
+                    && (stopped || (error.operation == operation
+                    && error.errno.is_none()
+                    && error.context.contains("invalid stop reply header")
+                    && error.context.len() <= 200)));
+            let expected_events: &[&str] = if stopped {
+                &["kill"]
+            } else {
+                &["interrupt", "kill"]
+            };
+            let ok = error_ok
+                && observed.stopped == stopped
+                && observed.collected
+                && !observed.report.unconfirmed
+                && !observed.report.timed_out
+                && observed.peer.teardown_events == expected_events
+                && !observed.release.watchdog_fired.load(Ordering::Acquire)
+                && observed.release.failures.lock().unwrap().is_empty();
+            eprintln!("f328 {method:?} class={class} ack={ack} error_ok={error_ok} stopped={} collected={} events={:?}",
+                observed.stopped, observed.collected, observed.peer.teardown_events);
+            if !ok {
+                failures.push(format!("{method:?} {class} ack={ack}"));
+            }
+        }
+    }
+    for ack in [false, true] {
+        let observed = f306_observe(method, F306Reply::HeaderControl, ack);
+        let ok = matches!(observed.result, Some(Ok(())))
+            && observed.stopped
+            && observed.collected
+            && !observed.report.unconfirmed
+            && !observed.report.timed_out
+            && observed.peer.teardown_events == ["kill"]
+            && !observed.release.watchdog_fired.load(Ordering::Acquire)
+            && observed.release.failures.lock().unwrap().is_empty();
+        eprintln!("f328 {method:?} valid control ack={ack} ok={ok}");
+        if !ok {
+            failures.push(format!("{method:?} valid control ack={ack}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "header regressions: {}",
+        failures.join(", ")
+    );
+}
+
+#[test]
+fn f328_run_to_invalid_headers() {
+    f328_headers(F306Resume::RunTo);
+}
+
+#[test]
+fn f328_dyld_invalid_headers() {
+    f328_headers(F306Resume::Dyld);
+}
+
+fn f328_stale_stop(method: F306Resume) {
+    for ack in [false, true] {
+        let observed = f306_observe_sequence(
+            method,
+            F306Reply::HeaderSequence,
+            ack,
+            Some(F306Fault::ContinueWrite),
+            false,
+        );
+        assert!(matches!(&observed.first, Some((Some(Err(error)), true))
+            if error.operation == "rsp" && error.context == "bad escape"));
+        assert!(matches!(&observed.middle, Some((Some(Err(error)), false))
+            if error.kind == umbra_core::ErrorKind::Io
+                && error.context.contains("invalid stop reply header")));
+        assert!(matches!(&observed.result, Some(Err(error))
+            if error.operation == "rsp write"
+                && error.errno == Some(umbra_core::Errno(libc::EIO))));
+        assert!(observed.fault_injected);
+        assert!(!observed.stopped);
+        assert!(observed.collected);
+        assert!(!observed.report.unconfirmed);
+        assert!(!observed.report.timed_out);
+        assert_eq!(observed.peer.teardown_events, ["interrupt", "kill"]);
+        assert!(!observed.release.watchdog_fired.load(Ordering::Acquire));
+        assert!(observed.release.failures.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn f328_run_to_no_stale_stop() {
+    f328_stale_stop(F306Resume::RunTo);
+}
+
+#[test]
+fn f328_dyld_no_stale_stop() {
+    f328_stale_stop(F306Resume::Dyld);
 }
