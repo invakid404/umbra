@@ -218,7 +218,7 @@ Use a fresh `UMBRA_SLATE_EVIDENCE` directory, the live userspace Ganesha fixture
 and `UMBRA_INTEGRATION_REQUIRED=1`. Run through the serial wrapper while the
 shared runner is idle, with at least 5 GiB free. Select one
 `slate_r10_deferred_` test with `--exact --nocapture`. Each leaf uses the
-existing 60-second launcher and 10-second cleanup grace, running its native
+existing 60-second launcher and separate debugger-count-based cleanup grace, running its native
 control before its routed comparison. Evidence includes native/routed streams,
 cleanup and census records, independent NFS objects, run ID and resume output.
 No mounted-NFS run is needed. Missing census evidence does not qualify cleanup.
