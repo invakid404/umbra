@@ -1080,7 +1080,11 @@ prerequisite failure. The launcher defaults to a 60-second execution deadline.
 The routed 400-record parent/child race uses 120 seconds, and the routed
 four-hundred-small-writes regression uses 180 seconds; their native controls
 and reopen checks retain 60 seconds. These finite limits preserve loud failure
-with partial evidence on expiry. The constants in `userspace_run.rs` record
+with partial evidence on expiry. On expiry the launcher prints
+`external execution deadline elapsed (limit: …)` to stderr at once, so the line
+survives a completion assertion that fails before cleanup reports its queued
+failures; a test whose output carries that line was cut by its limit.
+The constants in `userspace_run.rs` record
 measured durations and sizing margins (Refs #324).
 Cleanup after debugger drain has a separate grace of `9 + 4 * max(D, 1)` seconds,
 where `D` is the recorded debugger count. The group-scoped census permits at most three attempts for missing readings,
