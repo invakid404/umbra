@@ -1080,14 +1080,16 @@ prerequisite failure. The launcher defaults to a 60-second execution deadline.
 The routed 400-record parent/child race uses 120 seconds, and the routed
 four-hundred-small-writes regression uses 180 seconds; their native controls
 and reopen checks retain 60 seconds. These finite limits preserve loud failure
-with partial evidence on expiry. On expiry the launcher prints
-`external execution deadline elapsed (limit: …)` to stderr at once, so the line
-survives a completion assertion that fails before cleanup reports its queued
-failures; a test whose output carries that line was cut by its limit.
+with partial evidence on expiry. After a timed-out launch returns from cleanup,
+the caller prints `external execution deadline elapsed (limit: …)` to stderr
+before queuing the failure. The line survives a later completion assertion
+that fails before the queued failures are reported; a test whose output carries that line was cut by its limit.
 The constants in `userspace_run.rs` record
 measured durations and sizing margins (Refs #324).
-Cleanup after debugger drain has a separate grace of `9 + 4 * max(D, 1)` seconds,
-where `D` is the recorded debugger count. The group-scoped census permits at most three attempts for missing readings,
+Timeout or census-error cleanup has a separate grace of
+`9 + 4 * max(D, 1)` seconds after debugger drain, where `D` is the recorded
+debugger count. Normal-exit cleanup keeps a 10-second grace; if remaining
+members require debugger drain, that grace pauses during the drain. The group-scoped census permits at most three attempts for missing readings,
 each capped at 400ms including a 100ms kill/reap reserve and by the phase
 deadline. Completed readings return immediately; cleanup actions may produce
 progress observations while grace remains. Terminal failure or exhausted

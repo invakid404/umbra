@@ -218,8 +218,11 @@ Use a fresh `UMBRA_SLATE_EVIDENCE` directory, the live userspace Ganesha fixture
 and `UMBRA_INTEGRATION_REQUIRED=1`. Run through the serial wrapper while the
 shared runner is idle, with at least 5 GiB free. Select one
 `slate_r10_deferred_` test with `--exact --nocapture`. Each leaf uses the
-existing 60-second launcher and separate debugger-count-based cleanup grace, running its native
-control before its routed comparison. Evidence includes native/routed streams,
+existing 60-second launcher, running its native control before its routed
+comparison. Timeout or census-error cleanup uses a separate grace of
+`9 + 4 * max(D, 1)` seconds after debugger drain, where `D` is the recorded
+debugger count. Normal-exit cleanup keeps a 10-second grace, paused during
+debugger drain when remaining members require it. Evidence includes native/routed streams,
 cleanup and census records, independent NFS objects, run ID and resume output.
 No mounted-NFS run is needed. Missing census evidence does not qualify cleanup.
 
