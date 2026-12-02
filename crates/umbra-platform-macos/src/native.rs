@@ -1576,13 +1576,14 @@ impl Session {
             self.stopped = false;
             let reply = self.rsp.request("c");
             let consumed_stop = self.rsp.take_stop_evidence();
-            if consumed_stop {
-                self.stopped = true;
-            }
-            let stop = reply?;
-            if !stop.starts_with('T') {
-                return Err(error("run_to", stop));
-            }
+            let stop = match reply {
+                Ok(stop) => stop,
+                Err(error) => {
+                    self.stopped = consumed_stop;
+                    return Err(error);
+                }
+            };
+            let signal = stop_reply_signal("run_to", &stop)? as i32;
             self.stopped = true;
             let fields = rsp::fields(&stop[3..]);
             self.thread = tid(
@@ -1596,7 +1597,6 @@ impl Session {
             // The tracee is stopped at its first instruction with one thread, so
             // the slot just assigned is the only thread there is to read.
             let regs = self.regs(self.thread)?;
-            let signal = rsp::number(&stop[1..3])? as i32;
             if deliverable_signal(signal) {
                 return Err(unsupported(format!(
                     "signal-during-internal-operation: signal={signal} stop={stop}"
@@ -1606,7 +1606,6 @@ impl Session {
                 self.remove_breakpoint(address)?;
                 return Ok(());
             }
-            let signal = rsp::number(&stop[1..3])? as i32;
             if ![libc::SIGSTOP, libc::SIGTRAP, libc::SIGCONT].contains(&signal) {
                 return Err(error("run_to", stop));
             }
@@ -1672,13 +1671,14 @@ impl Session {
             self.stopped = false;
             let reply = self.rsp.request("c");
             let consumed_stop = self.rsp.take_stop_evidence();
-            if consumed_stop {
-                self.stopped = true;
-            }
-            let stop = reply?;
-            if !stop.starts_with('T') {
-                return Err(error("dyld startup", stop));
-            }
+            let stop = match reply {
+                Ok(stop) => stop,
+                Err(error) => {
+                    self.stopped = consumed_stop;
+                    return Err(error);
+                }
+            };
+            let signal = stop_reply_signal("run_to_dyld_notification", &stop)? as i32;
             self.stopped = true;
             let fields = rsp::fields(&stop[3..]);
             self.thread = tid(
@@ -1691,7 +1691,6 @@ impl Session {
             );
             // Pre-`main` dyld startup: one thread, just named by this stop.
             let regs = self.regs(self.thread)?;
-            let signal = rsp::number(&stop[1..3])? as i32;
             if deliverable_signal(signal) {
                 return Err(unsupported(format!(
                     "signal-during-internal-operation: signal={signal} stop={stop}"
@@ -1701,7 +1700,6 @@ impl Session {
                 self.remove_breakpoint(notify)?;
                 return Ok(());
             }
-            let signal = rsp::number(&stop[1..3])? as i32;
             if ![libc::SIGSTOP, libc::SIGTRAP, libc::SIGCONT].contains(&signal) {
                 return Err(error("dyld startup", stop));
             }
@@ -7626,3 +7624,31 @@ mod teardown_tests;
 #[cfg(test)]
 #[path = "cancellation_tests.rs"]
 mod cancellation_tests;
+
+fn stop_reply_signal(operation: &str, reply: &str) -> Result<u8> {
+    let bytes = reply.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'T'
+        && bytes[1].is_ascii_hexdigit()
+        && bytes[2].is_ascii_hexdigit()
+    {
+        let digit = |byte: u8| {
+            if byte.is_ascii_digit() {
+                byte - b'0'
+            } else {
+                byte.to_ascii_lowercase() - b'a' + 10
+            }
+        };
+        return Ok(digit(bytes[1]) * 16 + digit(bytes[2]));
+    }
+    let prefix: String = bytes
+        .iter()
+        .take(32)
+        .flat_map(|byte| std::ascii::escape_default(*byte))
+        .map(char::from)
+        .collect();
+    Err(error(
+        operation,
+        format!("invalid stop reply header: {prefix}"),
+    ))
+}

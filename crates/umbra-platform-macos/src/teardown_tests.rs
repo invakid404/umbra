@@ -1060,8 +1060,13 @@ fn f306_observe_sequence(
     let selected_generation = (match method {
         F306Resume::RunTo => 2,
         F306Resume::Dyld => 3,
-    }) * if third { 3 } else if second { 2 } else { 1 }
-        + if third { 2 } else { usize::from(second) };
+    }) * if third {
+        3
+    } else if second {
+        2
+    } else {
+        1
+    } + if third { 2 } else { usize::from(second) };
     let (_clock, clock_state) = F306ClockGuard::install(release.clone());
     let timeout_hook = matches!(reply, F306Reply::PartialFrame | F306Reply::NoResponse)
         .then(|| f306_timeout_hook(clock_state, release.clone(), reply));
@@ -1216,8 +1221,10 @@ fn f306_peer(
                     reply.frame()
                 })
             }
-            F306WireEvent::Request(body) if body.starts_with(b"g;thread:")
-                && matches!(reply, F306Reply::HeaderControl | F306Reply::HeaderCase(_)) => {
+            F306WireEvent::Request(body)
+                if body.starts_with(b"g;thread:")
+                    && matches!(reply, F306Reply::HeaderControl | F306Reply::HeaderCase(_)) =>
+            {
                 let mut registers = [0u8; 272];
                 registers[PC * 8..PC * 8 + 8].copy_from_slice(&address.to_le_bytes());
                 let encoded: String = registers.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -1579,6 +1586,19 @@ impl F306Reply {
 
 // These cases use the real resume methods and the existing bounded peer.
 fn f328_headers(method: F306Resume) {
+    for operation in ["run_to", "run_to_dyld_notification"] {
+        for (reply, signal) in [("Taf", 0xaf), ("TAF", 0xaf), ("T05", 5)] {
+            assert_eq!(super::stop_reply_signal(operation, reply).unwrap(), signal);
+        }
+        for reply in ["", "T", "T0", "Tgg", "S05", "éT0", "Té", &"é".repeat(100)] {
+            let error = super::stop_reply_signal(operation, reply).unwrap_err();
+            assert_eq!(error.kind, umbra_core::ErrorKind::Io);
+            assert_eq!(error.operation, operation);
+            assert!(error.errno.is_none());
+            assert!(error.context.starts_with("invalid stop reply header: "));
+            assert!(error.context.len() <= "invalid stop reply header: ".len() + 128);
+        }
+    }
     let mut failures = Vec::new();
     for (class, body, stopped) in [
         ("empty signal", &b"T"[..], false),
@@ -1601,29 +1621,46 @@ fn f328_headers(method: F306Resume) {
                     && error.errno.is_none()
                     && error.context.contains("invalid stop reply header")
                     && error.context.len() <= 200)));
-            let expected_events: &[&str] = if stopped { &["kill"] } else { &["interrupt", "kill"] };
-            let ok = error_ok && observed.stopped == stopped
-                && observed.collected && !observed.report.unconfirmed
+            let expected_events: &[&str] = if stopped {
+                &["kill"]
+            } else {
+                &["interrupt", "kill"]
+            };
+            let ok = error_ok
+                && observed.stopped == stopped
+                && observed.collected
+                && !observed.report.unconfirmed
                 && !observed.report.timed_out
                 && observed.peer.teardown_events == expected_events
                 && !observed.release.watchdog_fired.load(Ordering::Acquire)
                 && observed.release.failures.lock().unwrap().is_empty();
             eprintln!("f328 {method:?} class={class} ack={ack} error_ok={error_ok} stopped={} collected={} events={:?}",
                 observed.stopped, observed.collected, observed.peer.teardown_events);
-            if !ok { failures.push(format!("{method:?} {class} ack={ack}")); }
+            if !ok {
+                failures.push(format!("{method:?} {class} ack={ack}"));
+            }
         }
     }
     for ack in [false, true] {
         let observed = f306_observe(method, F306Reply::HeaderControl, ack);
-        let ok = matches!(observed.result, Some(Ok(()))) && observed.stopped
-            && observed.collected && !observed.report.unconfirmed && !observed.report.timed_out
+        let ok = matches!(observed.result, Some(Ok(())))
+            && observed.stopped
+            && observed.collected
+            && !observed.report.unconfirmed
+            && !observed.report.timed_out
             && observed.peer.teardown_events == ["kill"]
             && !observed.release.watchdog_fired.load(Ordering::Acquire)
             && observed.release.failures.lock().unwrap().is_empty();
         eprintln!("f328 {method:?} valid control ack={ack} ok={ok}");
-        if !ok { failures.push(format!("{method:?} valid control ack={ack}")); }
+        if !ok {
+            failures.push(format!("{method:?} valid control ack={ack}"));
+        }
     }
-    assert!(failures.is_empty(), "header regressions: {}", failures.join(", "));
+    assert!(
+        failures.is_empty(),
+        "header regressions: {}",
+        failures.join(", ")
+    );
 }
 
 #[test]
