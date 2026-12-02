@@ -228,7 +228,8 @@ that same path. The selected root must not already contain `C15-01`. Missing
 optional prerequisites return before creating it; `UMBRA_INTEGRATION_REQUIRED=1`
 makes missing prerequisites fail.
 Run the named case through the serial-test wrapper while the runner is idle.
-It reuses the 60-second slate launcher and separate debugger-count-based cleanup grace, requires
+It reuses the 60-second slate launcher and its cleanup grace
+(10 seconds on normal exit; debugger-count-based after a timeout or census error), requires
 clean reap with no zombies, and retains source/binary identities, stdout/stderr,
 census, cleanup and disposition records. CI builds both binaries, runs the case
 in its baseline suite and uploads the evidence. Locking, readlink, PATH search
@@ -1743,7 +1744,8 @@ The existing live-server configuration, `UMBRA_SLATE_EVIDENCE`, and
 `UMBRA_INTEGRATION_REQUIRED=1` are required for qualification. CI builds the
 fixture and includes all five cases in the baseline userspace invocation.
 Each case uses the existing slate launcher with a 30-second execution deadline
-and separate debugger-count-based cleanup grace, retains logs and journal evidence, and independently
+and the same cleanup grace (10 seconds on normal exit; debugger-count-based after a timeout or census error),
+retains logs and journal evidence, and independently
 checks server bytes and the unchanged host namespace. Evidence directories must
 be fresh. Mutation-probe invocations do not qualify these baseline statuses.
 
@@ -1768,7 +1770,8 @@ Use a fresh `UMBRA_SLATE_EVIDENCE` directory, the live userspace Ganesha fixture
 and `UMBRA_INTEGRATION_REQUIRED=1`. Run through the serial wrapper while the
 shared runner is idle, with at least 5 GiB free. Select one
 `slate_r10_deferred_` test with `--exact --nocapture`. Each leaf uses the
-existing 60-second launcher and separate debugger-count-based cleanup grace, running its native
+existing 60-second launcher and its cleanup grace
+(10 seconds on normal exit; debugger-count-based after a timeout or census error), running its native
 control before its routed comparison. Evidence includes native/routed streams,
 cleanup and census records, independent NFS objects, run ID and resume output.
 No mounted-NFS run is needed. Missing census evidence does not qualify cleanup.
