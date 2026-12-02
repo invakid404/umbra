@@ -1583,6 +1583,10 @@ impl Session {
                     return Err(error);
                 }
             };
+            if !stop.starts_with('T') {
+                self.stopped = stop_reply_signal("run_to", &stop).is_ok();
+                return Err(error("run_to", stop));
+            }
             let signal = stop_reply_signal("run_to", &stop)? as i32;
             self.stopped = true;
             let fields = rsp::fields(&stop[3..]);
@@ -1678,6 +1682,10 @@ impl Session {
                     return Err(error);
                 }
             };
+            if !stop.starts_with('T') {
+                self.stopped = stop_reply_signal("run_to_dyld_notification", &stop).is_ok();
+                return Err(error("dyld startup", stop));
+            }
             let signal = stop_reply_signal("run_to_dyld_notification", &stop)? as i32;
             self.stopped = true;
             let fields = rsp::fields(&stop[3..]);
@@ -7628,7 +7636,7 @@ mod cancellation_tests;
 fn stop_reply_signal(operation: &str, reply: &str) -> Result<u8> {
     let bytes = reply.as_bytes();
     if bytes.len() >= 3
-        && bytes[0] == b'T'
+        && (bytes[0] == b'T' || (bytes[0] == b'S' && bytes.len() == 3))
         && bytes[1].is_ascii_hexdigit()
         && bytes[2].is_ascii_hexdigit()
     {
