@@ -6,15 +6,14 @@ mutation reaches the selected shadow or is denied by an independent enforcement
 boundary. Strict remote persistence requires qualified remote storage; local
 storage is an explicit development or local-persistence mode.
 
-Start with [ARCHITECTURE.md](ARCHITECTURE.md) for the 18-crate workspace,
+Start with [ARCHITECTURE.md](ARCHITECTURE.md) for the workspace,
 per-trait extension points, runtime provider design, dependency rules, and links
 to crate documentation. The [engineering handoff](docs/handoff.md) explains the
 product contract, namespace semantics, feasibility plan, and qualification work.
 Its illustrative `fsvirt-*` crate names are superseded by the `umbra-*` topology
 in the architecture document.
 
-M1 and M1.5 have delivered the pluggable workspace (18 crates since #193 added
-`umbra-isolation`), a working
+M1 and M1.5 have delivered the pluggable workspace, a working
 [Darwin arm64 Rust tracer](crates/umbra-platform-macos/README.md), real local,
 NFS and tar storage backends, and an overlay with copy-up, read-through,
 whiteouts and logical symlinks. All thirteen Rust fixture cases are CAPTURED and
