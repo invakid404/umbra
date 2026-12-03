@@ -181,8 +181,9 @@ five trait crates. Runtime executable paths/options never belong in checkpoint i
 `provider::accept_connection` exposes the same identity/role/version/capability
 handshake as `accept` for injected private connections such as test socketpairs.
 
-Transport failures retain `StorageUnavailable` and `provider.transport`, while
-naming the connection's provider role. EOF and broken-pipe messages report an
+Transport failures on established connections retain `StorageUnavailable` and
+`provider.transport`, while naming the connection's provider role. EOF and
+broken-pipe messages report an
 observed peer closure; invalidated connections and expired request deadlines
 report local closure. Other I/O errors retain their underlying cause without
 attributing who closed the connection. The role survives managed handoff. This
