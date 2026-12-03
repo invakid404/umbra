@@ -14566,9 +14566,7 @@ fn f214_native_mount_identity_preserved() {
 }
 
 fn f214_metadata_case(mode: &str) -> Option<RunId> {
-    let Some(root) = slate_evidence() else {
-        return None;
-    };
+    let root = slate_evidence()?;
     let evidence = root.join(format!("f214_{mode}"));
     slate_fresh_dir(&evidence);
     let scratch = tempfile::tempdir().unwrap();

@@ -152,6 +152,8 @@ struct Config {
     case: Case,
     #[serde(default)]
     order: bool,
+    #[serde(default)]
+    hello_order: bool,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Reading {
@@ -292,9 +294,14 @@ fn connections(
     local: Role,
     listener: &UnixListener,
 ) -> io::Result<BTreeMap<Role, UnixStream>> {
+    let config: Config = read(root, "config")?.ok_or_else(|| invalid("missing config"))?;
     let mut streams = BTreeMap::new();
     for peer in peers(local).into_iter().filter(|peer| *peer > local) {
         let mut stream = UnixStream::connect(root.join(name("socket", peer)))?;
+        if config.hello_order && local == Role::Caller && peer == Role::Relay {
+            write(root, "hello-held", &true)?;
+            wait(root, || Ok(root.join("hello-empty").exists()))?;
+        }
         stream.write_all(&[local as u8])?;
         streams.insert(peer, stream);
     }
@@ -302,27 +309,74 @@ fn connections(
         .into_iter()
         .filter(|peer| *peer < local)
         .count();
-    wait(root, || {
+    let bound = Instant::now() + Duration::from_secs(3);
+    let check_bound = || {
+        if root.join("abort").exists() || Instant::now() >= bound {
+            Err(invalid("fixture startup/observation bound"))
+        } else {
+            Ok(())
+        }
+    };
+    let mut pending = Vec::new();
+    loop {
+        check_bound()?;
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(true)?;
                 stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-                let mut byte = [0];
-                stream.read_exact(&mut byte)?;
-                let peer = *ROLES
-                    .get(byte[0] as usize)
-                    .ok_or_else(|| invalid("unknown fixture peer"))?;
-                if peer >= local
-                    || !peers(local).contains(&peer)
-                    || streams.insert(peer, stream).is_some()
-                {
-                    return Err(invalid("duplicate fixture peer"));
+                pending.push(stream);
+                if pending.len() + streams.keys().filter(|peer| **peer < local).count() > count {
+                    return Err(invalid("excess fixture peers"));
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
             Err(error) => return Err(error),
         }
-        Ok(streams.keys().filter(|peer| **peer < local).count() == count)
-    })?;
+        let mut index = 0;
+        while index < pending.len() {
+            let mut byte = [0];
+            match pending[index].read(&mut byte) {
+                Ok(0) => return Err(invalid("fixture peer closed before hello")),
+                Ok(_) => {
+                    let peer = *ROLES
+                        .get(byte[0] as usize)
+                        .ok_or_else(|| invalid("unknown fixture peer"))?;
+                    if peer >= local
+                        || !peers(local).contains(&peer)
+                        || streams.insert(peer, pending.remove(index)).is_some()
+                    {
+                        return Err(invalid("duplicate fixture peer"));
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if config.hello_order
+                        && local == Role::Relay
+                        && error.kind() == io::ErrorKind::WouldBlock
+                        && !root.join("hello-empty").exists()
+                    {
+                        eprintln!("HELLO_ORDER_EMPTY Caller->Relay WouldBlock");
+                        write(root, "hello-empty", &true)?;
+                    }
+                    index += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        check_bound()?;
+        if streams.keys().filter(|peer| **peer < local).count() == count {
+            break;
+        }
+        tick();
+    }
     Ok(streams)
 }
 fn participant(inventory: &Inventory, role: Role) -> Participant {
@@ -1001,7 +1055,7 @@ fn ordered_provider(root: &Path, config: &Config, local: Participant) -> io::Res
 }
 
 pub fn run(case: Case) -> io::Result<()> {
-    run_inner(case, false)
+    run_inner(case, false, false)
 }
 
 pub fn run_ordered_trigger(case: Case) -> io::Result<()> {
@@ -1009,7 +1063,7 @@ pub fn run_ordered_trigger(case: Case) -> io::Result<()> {
         case,
         Case::ShutdownError | Case::Unwind | Case::Cancellation
     ));
-    run_inner(case, true)
+    run_inner(case, true, false)
 }
 
 pub fn run_ordered(emergency: bool) -> io::Result<()> {
@@ -1020,10 +1074,15 @@ pub fn run_ordered(emergency: bool) -> io::Result<()> {
             Case::Normal
         },
         true,
+        false,
     )
 }
 
-fn run_inner(case: Case, order: bool) -> io::Result<()> {
+pub fn run_hello_before_write() -> io::Result<()> {
+    run_inner(Case::RelayStalled, false, true)
+}
+
+fn run_inner(case: Case, order: bool, hello_order: bool) -> io::Result<()> {
     let directory = tempfile::Builder::new()
         .prefix("u-tree-")
         .tempdir_in("/tmp")?;
@@ -1038,6 +1097,7 @@ fn run_inner(case: Case, order: bool) -> io::Result<()> {
         clock: clock.path(),
         case,
         order,
+        hello_order,
     };
     clock.set(config.t0);
     let _scope = clock.install();
@@ -1515,6 +1575,10 @@ fn run_inner(case: Case, order: bool) -> io::Result<()> {
             "ordered cleanup receipts: {}",
             serde_json::to_string(&ordered)?
         );
+    }
+    if hello_order {
+        assert_eq!(read::<bool>(root, "hello-held")?, Some(true));
+        assert_eq!(read::<bool>(root, "hello-empty")?, Some(true));
     }
     Ok(())
 }

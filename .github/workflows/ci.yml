@@ -185,6 +185,7 @@ jobs:
           cargo test -p umbra-isolation --test managed_runtime r2_total_publication_loss_preserves_custody -- --exact --nocapture
           cargo test -p umbra-isolation --test managed_runtime r2_grace_exhaustion_is_loud -- --exact --nocapture
           cargo test -p umbra-isolation --test managed_runtime r2_library_relay_stalls_before_start -- --exact --nocapture
+          cargo test -p umbra-isolation --test managed_runtime r2_runtime_tree_hello_before_write -- --exact --nocapture
           cargo test -p umbra-isolation --test managed_runtime r2_guardian_stalls_before_first_trigger -- --exact --nocapture
           cargo test -p umbra-isolation --test managed_runtime r2_library_owner_start_relay_stalled_worker_alive -- --exact --nocapture
           cargo test -p umbra-isolation --test managed_runtime r2_library_received_start_forwarded_before_origin_exit -- --exact --nocapture
@@ -304,6 +305,11 @@ jobs:
           mkdir -p third_party
           git clone --filter=blob:none https://github.com/sahlberg/libnfs third_party/libnfs
           git -C third_party/libnfs -c advice.detachedHead=false checkout "$LIBNFS_PIN"
+
+      - name: Clippy with transport-raw
+        # The workspace Clippy job builds without this feature, so the
+        # feature-gated code and test targets are linted only here.
+        run: cargo clippy -p umbra-storage-nfs-userspace --features transport-raw --all-targets -- -D warnings
 
       - name: Build and start the NFS-Ganesha fixture
         run: |
