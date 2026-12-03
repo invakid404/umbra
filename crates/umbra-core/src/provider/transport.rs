@@ -121,6 +121,31 @@ pub struct Connection {
     cleanup_limit: Option<Instant>,
 }
 impl Connection {
+    fn local_error(&self, reason: impl std::fmt::Display) -> UmbraError {
+        unavailable(format!("{}: this side gave up: {reason}", self.label))
+    }
+
+    fn peer_error(&self, reason: impl std::fmt::Display) -> UmbraError {
+        unavailable(format!(
+            "{}: the other side closed the connection: {reason}",
+            self.label
+        ))
+    }
+
+    fn operation_error(&self, error: std::io::Error) -> UmbraError {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+        ) {
+            self.peer_error(error)
+        } else {
+            unavailable(format!(
+                "{}: connection operation failed: {error}",
+                self.label
+            ))
+        }
+    }
+
     fn set_role(&mut self, role: &str) {
         self.label = format!("{role} provider");
     }
@@ -128,7 +153,7 @@ impl Connection {
         let result = stdio.send_with_budget(&self.stream, || {
             self.stream
                 .set_write_timeout(Some(self.remaining()?))
-                .map_err(unavailable)
+                .map_err(|error| self.operation_error(error))
         });
         if result.is_err() {
             self.invalidate();
@@ -141,7 +166,7 @@ impl Connection {
         let result = crate::launch_stdio::LaunchStdio::receive_with_budget(&self.stream, || {
             self.stream
                 .set_read_timeout(Some(self.remaining()?))
-                .map_err(unavailable)
+                .map_err(|error| self.operation_error(error))
         });
         if result.is_err() {
             self.invalidate();
@@ -168,7 +193,10 @@ impl Connection {
     /// Duplicate the provider endpoint for non-consuming liveness observation.
     /// Closing the duplicate alone does not close this connection.
     pub fn observation_stream(&self) -> Result<UnixStream> {
-        let stream = self.stream.try_clone().map_err(unavailable)?;
+        let stream = self
+            .stream
+            .try_clone()
+            .map_err(|error| self.operation_error(error))?;
         crate::cost_snapshot!("provider-observation-duplicate", None, &[]);
         Ok(stream)
     }
@@ -195,13 +223,15 @@ impl Connection {
     pub fn receive_request<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
         let result = (|| {
             if self.failed {
-                return Err(unavailable("connection is closed"));
+                return Err(self.local_error("connection is closed"));
             }
-            self.stream.set_read_timeout(None).map_err(unavailable)?;
+            self.stream
+                .set_read_timeout(None)
+                .map_err(|error| self.operation_error(error))?;
             let mut header = [0; 4];
             self.stream
                 .read_exact(&mut header[..1])
-                .map_err(unavailable)?;
+                .map_err(|error| self.operation_error(error))?;
             self.begin();
             self.read_exact(&mut header[1..])?;
             let len = u32::from_be_bytes(header) as usize;
@@ -224,12 +254,12 @@ impl Connection {
     /// Remaining time in the current frame's original request deadline.
     pub fn remaining(&self) -> Result<Duration> {
         if self.failed {
-            return Err(unavailable("connection is closed"));
+            return Err(self.local_error("connection is closed"));
         }
         self.deadline
             .checked_duration_since(transport_now())
             .filter(|d| !d.is_zero())
-            .ok_or_else(|| unavailable("request deadline exceeded"))
+            .ok_or_else(|| self.local_error("request deadline exceeded"))
     }
     /// Invalidate.
     pub fn invalidate(&mut self) {
@@ -280,20 +310,24 @@ impl Connection {
                     {
                         continue;
                     }
-                    Err(e) => return Err(unavailable(e)),
+                    Err(e) => return Err(self.operation_error(e)),
                 },
                 Err(timeout_error) => {
                     // macOS can reject SO_RCVTIMEO after a peer closes, despite a
                     // complete buffered reply. Drain only immediately available data;
                     // never turn failed timeout setup into an unbounded blocking read.
-                    self.stream.set_nonblocking(true).map_err(unavailable)?;
+                    self.stream
+                        .set_nonblocking(true)
+                        .map_err(|error| self.operation_error(error))?;
                     let read = self.stream.read(&mut out[offset..]);
-                    self.stream.set_nonblocking(false).map_err(unavailable)?;
-                    read.map_err(|_| unavailable(timeout_error))?
+                    self.stream
+                        .set_nonblocking(false)
+                        .map_err(|error| self.operation_error(error))?;
+                    read.map_err(|_| self.operation_error(timeout_error))?
                 }
             };
             if count == 0 {
-                return Err(unavailable("provider disconnected"));
+                return Err(self.peer_error("provider disconnected"));
             }
             offset += count;
         }
@@ -325,7 +359,7 @@ impl Connection {
         while offset < bytes.len() {
             self.stream
                 .set_write_timeout(Some(self.remaining()?))
-                .map_err(unavailable)?;
+                .map_err(|error| self.operation_error(error))?;
             let count = match self.write_progress(bytes, offset) {
                 Ok(count) => count,
                 // Early wakes retain progress; the next iteration rechecks the same deadline.
@@ -334,10 +368,10 @@ impl Connection {
                 {
                     continue;
                 }
-                Err(e) => return Err(unavailable(e)),
+                Err(e) => return Err(self.operation_error(e)),
             };
             if count == 0 {
-                return Err(unavailable("provider disconnected"));
+                return Err(self.peer_error("provider disconnected"));
             }
             offset += count;
         }
@@ -582,7 +616,8 @@ impl Client {
 
     /// Attach an already handshaken private stream; intended for injected contract transports.
     /// The caller must establish identity, role, version and capability agreement first.
-    pub fn from_connection(connection: Connection, welcome: Welcome) -> Self {
+    pub fn from_connection(mut connection: Connection, welcome: Welcome) -> Self {
+        connection.set_role(&welcome.role);
         Self {
             connection,
             child: None,
@@ -765,6 +800,7 @@ impl Client {
             next_id: 1,
             welcome,
         };
+        client.connection.set_role(&descriptor.role);
         if managed {
             client.connection.set_deadline(deadline);
         }
@@ -912,6 +948,7 @@ pub fn accept_connection<B>(
     role: &str,
     factory: impl FnOnce(&[u8]) -> Result<(B, std::collections::BTreeSet<String>)>,
 ) -> Result<(Connection, B)> {
+    connection.set_role(role);
     let hello: Hello = connection.receive()?;
     let result = (|| {
         if hello.id != id || hello.role != role || hello.version != PROTOCOL_VERSION {
@@ -1196,7 +1233,8 @@ mod tests {
         assert!(result.is_err(), "expired ancillary send transferred rights");
         assert_eq!(
             result.unwrap_err().to_string(),
-            unavailable("request deadline exceeded").to_string()
+            unavailable("provider connection: this side gave up: request deadline exceeded")
+                .to_string()
         );
         assert!(sender.failed);
         // Shutdown must expose EOF, not an ancillary marker or rights.
@@ -1234,7 +1272,8 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(
             error.to_string(),
-            unavailable("request deadline exceeded").to_string()
+            unavailable("provider connection: this side gave up: request deadline exceeded")
+                .to_string()
         );
         assert!(sender.failed);
         assert!(sender.stream.write_timeout().unwrap().unwrap() <= Duration::from_millis(30));

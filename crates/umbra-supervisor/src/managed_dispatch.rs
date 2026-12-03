@@ -36,9 +36,10 @@ pub fn owner(
 
 fn owner_result(service: &umbra_isolation::managed::owner::Service) -> io::Result<()> {
     if service.failed() {
-        Err(io::Error::other(
-            "cleanup owner collected after failed cleanup",
-        ))
+        Err(io::Error::other(format!(
+            "cleanup owner collected after failed cleanup: {}",
+            service.failures().join("; ")
+        )))
     } else {
         Ok(())
     }
