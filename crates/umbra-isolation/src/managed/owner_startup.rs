@@ -369,6 +369,21 @@ impl OwnerStartup {
             if let Some(path) = std::env::var_os("UMBRA_TEST_CONSTRUCTION_RECORD") {
                 std::fs::write(path, format!("{} {}", std::process::id(), provider.pid))?;
             }
+            if std::env::var("UMBRA_TEST_CONSTRUCTION_STDIO").as_deref() == Ok("1") {
+                let record = std::path::PathBuf::from(
+                    std::env::var_os("UMBRA_TEST_CONSTRUCTION_RECORD")
+                        .ok_or_else(|| invalid("construction record missing"))?,
+                );
+                let hold = std::os::unix::net::UnixDatagram::bind(record.with_file_name("o"))?;
+                hold.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+                hold.send_to(b"held", record.with_file_name("c"))?;
+                let mut release = [0; 7];
+                let size = hold.recv(&mut release)?;
+                if size != release.len() || &release != b"adopted" {
+                    return Err(invalid("construction adoption handshake failed"));
+                }
+                eprintln!("probe: owner failure released after caller stdio adoption");
+            }
             return Err(invalid("test hook: owner runtime construction failed"));
         }
         let owner = self.owner.as_mut().unwrap();
