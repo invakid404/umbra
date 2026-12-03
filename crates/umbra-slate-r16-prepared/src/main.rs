@@ -27,7 +27,7 @@ impl RunObserver for Prepared {
         let mut child = Command::new("docker")
             .args(["exec", "umbra-m1-transport-raw-ganesha", "sh", "-c",
                 "set -eu; mkdir -m 777 -p \"${1%/*}\"; test ! -e \"$1\"; printf 'C16 incumbent must survive unchanged\\n' > \"$1\"; chmod 666 \"$1\"",
-                "c16-seed", &path])
+                "c16-seed", path])
             .stdin(Stdio::null()).spawn().map_err(|e| seed_error(format!("native export seed spawn: {e}")))?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
