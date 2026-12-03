@@ -31,7 +31,11 @@ pub fn owner(
     while !service.as_mut().unwrap().poll()? {
         service.as_mut().unwrap().wait_for_activity()?;
     }
-    if service.as_ref().unwrap().failed() {
+    owner_result(service.as_ref().unwrap())
+}
+
+fn owner_result(service: &umbra_isolation::managed::owner::Service) -> io::Result<()> {
+    if service.failed() {
         Err(io::Error::other(
             "cleanup owner collected after failed cleanup",
         ))
@@ -362,4 +366,63 @@ pub fn caller(
         guard,
         CallerTransport::new(channel, CallerObserver::new(run_id, observer)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    use umbra_core::managed::{Participant, RunIdentity};
+    use umbra_isolation::managed::{
+        owner::{Owner, Service},
+        process::identity,
+        Channel,
+    };
+
+    #[test]
+    fn owner_connection_close_preserves_failure_reasons() {
+        let (cancellation, _cancellation_peer) = UnixStream::pair().unwrap();
+        let (control, peer) = UnixStream::pair().unwrap();
+        let child = Command::new("/bin/sleep").arg("0.1").spawn().unwrap();
+        let provider = identity(child.id(), Role::Provider).unwrap();
+        let local = identity(std::process::id(), Role::CleanupOwner).unwrap();
+        let worker = Participant {
+            role: Role::Worker,
+            ..local
+        };
+        let run = RunIdentity {
+            nonce: uuid::Uuid::new_v4(),
+            generation: 1,
+        };
+        let owner = Owner::new(local, run, 1, child, cancellation, vec![])
+            .unwrap_or_else(|_| panic!("owner construction"));
+        let mut service = Service::new(owner, worker, provider, Channel::new(control).unwrap())
+            .unwrap_or_else(|_| panic!("service construction"));
+        drop(peer);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !service.poll().unwrap() {
+            assert!(Instant::now() < deadline, "owner did not collect the child");
+            std::thread::yield_now();
+        }
+        assert!(service.failed());
+        let reasons = service.failures().to_vec();
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.starts_with("worker control:")));
+        let error = owner_result(&service).unwrap_err();
+        let message = error.to_string();
+        assert!(message.starts_with("cleanup owner collected after failed cleanup"));
+        for reason in reasons {
+            assert!(
+                message.contains(&reason),
+                "missing reason {reason:?}: {message}"
+            );
+        }
+        // The completed Service remains owned here through the error conversion.
+        assert!(service.failed());
+        let mut collected = service.into_owner().into_child();
+        assert!(collected.try_wait().unwrap().is_some());
+    }
 }

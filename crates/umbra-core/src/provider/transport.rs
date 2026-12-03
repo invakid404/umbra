@@ -44,6 +44,51 @@ fn early_wake() {
     FIX264_CLOCK.with(|v| v.set(Some((awake, awake + Duration::from_secs(86400)))));
 }
 
+#[cfg(test)]
+thread_local! {
+    static MESSAGE_READ: std::cell::RefCell<Option<std::io::Result<usize>>> = const { std::cell::RefCell::new(None) };
+    static MESSAGE_WRITE: std::cell::RefCell<Option<std::io::Result<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct MessageInjection {
+    read: bool,
+    previous: Option<std::io::Result<usize>>,
+}
+
+#[cfg(test)]
+impl MessageInjection {
+    fn read(value: std::io::Result<usize>) -> Self {
+        Self {
+            read: true,
+            previous: MESSAGE_READ.with(|slot| slot.replace(Some(value))),
+        }
+    }
+
+    fn write(value: std::io::Result<usize>) -> Self {
+        Self {
+            read: false,
+            previous: MESSAGE_WRITE.with(|slot| slot.replace(Some(value))),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for MessageInjection {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        if self.read {
+            MESSAGE_READ.with(|slot| {
+                slot.replace(previous);
+            });
+        } else {
+            MESSAGE_WRITE.with(|slot| {
+                slot.replace(previous);
+            });
+        }
+    }
+}
+
 fn unavailable(error: impl std::fmt::Display) -> UmbraError {
     UmbraError::new(
         ErrorKind::StorageUnavailable,
@@ -68,6 +113,7 @@ fn is_deadline_timeout(error: &std::io::Error) -> bool {
 /// inside the registry default (`DEFAULT_TIMEOUT_MS`) so their own outcome surfaces
 /// before this deadline; a miss invalidates the connection.
 pub struct Connection {
+    label: String,
     stream: UnixStream,
     deadline: Instant,
     timeout: Duration,
@@ -75,6 +121,9 @@ pub struct Connection {
     cleanup_limit: Option<Instant>,
 }
 impl Connection {
+    fn set_role(&mut self, role: &str) {
+        self.label = format!("{role} provider");
+    }
     fn send_launch_stdio(&mut self, stdio: &crate::launch_stdio::LaunchStdio) -> Result<()> {
         let result = stdio.send_with_budget(&self.stream, || {
             self.stream
@@ -102,6 +151,7 @@ impl Connection {
     /// Construct this value from the supplied configuration or fields.
     pub fn new(stream: UnixStream, timeout: Duration) -> Self {
         Self {
+            label: "provider connection".into(),
             stream,
             deadline: transport_now() + timeout,
             timeout,
@@ -196,6 +246,10 @@ impl Connection {
     }
     fn read_progress(&mut self, out: &mut [u8], offset: usize) -> std::io::Result<usize> {
         #[cfg(test)]
+        if let Some(result) = MESSAGE_READ.with(|slot| slot.borrow_mut().take()) {
+            return result;
+        }
+        #[cfg(test)]
         if FIX264_EARLY.with(|v| v.get()) && offset > 0 {
             FIX264_EARLY.with(|v| v.set(false));
             early_wake();
@@ -246,6 +300,10 @@ impl Connection {
         Ok(())
     }
     fn write_progress(&mut self, bytes: &[u8], offset: usize) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if let Some(result) = MESSAGE_WRITE.with(|slot| slot.borrow_mut().take()) {
+            return result;
+        }
         #[cfg(test)]
         if FIX264_EARLY.with(|v| v.get()) && offset > 0 {
             FIX264_EARLY.with(|v| v.set(false));
@@ -927,6 +985,180 @@ pub fn serve<Q: serde::de::DeserializeOwned, R: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const MESSAGE_ROLES: [&str; 3] = ["platform", "storage", "journal"];
+
+    fn message_pair(role: &str) -> (Connection, Connection) {
+        let (mut local, peer) = pair(Duration::from_secs(5));
+        local.set_role(role);
+        (local, peer)
+    }
+
+    fn assert_message(error: UmbraError, role: &str, action: &str, original: &str) {
+        assert_eq!(error.kind, ErrorKind::StorageUnavailable);
+        assert_eq!(error.operation, "provider.transport");
+        assert_eq!(
+            error.context,
+            format!("{role} provider: {action}: {original}")
+        );
+    }
+
+    #[test]
+    fn provider_connection_peer_close_names_connection() {
+        for role in MESSAGE_ROLES {
+            let (mut local, mut peer) = message_pair(role);
+            peer.stream.write_all(&[0]).unwrap();
+            peer.stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let error = local.receive_request::<Hello>().unwrap_err();
+            assert_message(
+                error,
+                role,
+                "the other side closed the connection",
+                "provider disconnected",
+            );
+        }
+    }
+
+    #[test]
+    fn provider_connection_idle_request_eof_names_connection() {
+        for role in MESSAGE_ROLES {
+            let (mut client, server) = pair(Duration::from_secs(5));
+            let serving = std::thread::spawn(move || {
+                let (mut server, ()) =
+                    accept_connection(server, "fake", role, |_| Ok(((), Default::default())))
+                        .unwrap();
+                server.receive_request::<Hello>().unwrap_err()
+            });
+            client
+                .send(&Hello {
+                    id: "fake".into(),
+                    role: role.into(),
+                    version: PROTOCOL_VERSION,
+                    required_capabilities: Default::default(),
+                    options: vec![],
+                })
+                .unwrap();
+            let reply: Result<Welcome> = client.receive().unwrap();
+            reply.unwrap();
+            client.stream.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_message(
+                serving.join().unwrap(),
+                role,
+                "the other side closed the connection",
+                "failed to fill whole buffer",
+            );
+        }
+    }
+
+    #[test]
+    fn provider_connection_local_close_names_connection() {
+        for role in MESSAGE_ROLES {
+            let (mut local, _peer) = message_pair(role);
+            local.invalidate();
+            assert_message(
+                local.receive_request::<Hello>().unwrap_err(),
+                role,
+                "this side gave up",
+                "connection is closed",
+            );
+            assert_message(
+                local.remaining().unwrap_err(),
+                role,
+                "this side gave up",
+                "connection is closed",
+            );
+        }
+    }
+
+    #[test]
+    fn provider_connection_deadline_names_connection() {
+        for role in MESSAGE_ROLES {
+            let (mut local, peer) = message_pair(role);
+            let file = tempfile::tempfile().unwrap();
+            let stdio = crate::launch_stdio::LaunchStdio::new(std::array::from_fn(|_| {
+                file.try_clone().unwrap().into()
+            }))
+            .unwrap();
+            local.set_deadline(transport_now() - Duration::from_secs(1));
+            let error = local.send_launch_stdio(&stdio).unwrap_err();
+            assert!(local.failed);
+            let mut stream = peer.stream;
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            assert_message(
+                error,
+                role,
+                "this side gave up",
+                "request deadline exceeded",
+            );
+        }
+    }
+
+    #[test]
+    fn provider_connection_handoff_restores_role() {
+        for role in MESSAGE_ROLES {
+            let (local, peer) = pair(Duration::from_secs(5));
+            let mut hello = welcome();
+            hello.role = role.into();
+            let client = Client::from_connection(local, hello);
+            let (stream, hello) = client.into_managed_handoff().unwrap();
+            let mut rebuilt =
+                Client::from_connection(Connection::new(stream, Duration::from_secs(5)), hello);
+            assert_eq!(rebuilt.connection.label, format!("{role} provider"));
+            peer.stream.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_message(
+                rebuilt.connection.receive_request::<Hello>().unwrap_err(),
+                role,
+                "the other side closed the connection",
+                "failed to fill whole buffer",
+            );
+        }
+    }
+
+    #[test]
+    fn provider_connection_operation_error_names_connection() {
+        for role in MESSAGE_ROLES {
+            let (mut local, _peer) = message_pair(role);
+            let injected = std::io::Error::other("injected read failure");
+            assert_eq!(injected.kind(), std::io::ErrorKind::Other);
+            let _guard = MessageInjection::read(Err(injected));
+            let error = local.read_exact(&mut [0]).unwrap_err();
+            assert_message(
+                error,
+                role,
+                "connection operation failed",
+                "injected read failure",
+            );
+        }
+    }
+
+    #[test]
+    fn provider_connection_write_error_names_connection() {
+        for role in MESSAGE_ROLES {
+            for zero in [false, true] {
+                let (mut local, _peer) = message_pair(role);
+                let result = if zero {
+                    Ok(0)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "injected broken pipe",
+                    ))
+                };
+                let _guard = MessageInjection::write(result);
+                let error = local.write_all(&[0]).unwrap_err();
+                assert_message(
+                    error,
+                    role,
+                    "the other side closed the connection",
+                    if zero {
+                        "provider disconnected"
+                    } else {
+                        "injected broken pipe"
+                    },
+                );
+            }
+        }
+    }
+
     fn pair(timeout: Duration) -> (Connection, Connection) {
         let (left, right) = UnixStream::pair().unwrap();
         (
