@@ -597,7 +597,7 @@ fn f284_dispositions() {
             }
         }
         assert!(
-            native == false || failures.is_empty(),
+            !native || failures.is_empty(),
             "native control: {failures:?}"
         );
     }
