@@ -309,37 +309,74 @@ fn connections(
         .into_iter()
         .filter(|peer| *peer < local)
         .count();
-    wait(root, || {
+    let bound = Instant::now() + Duration::from_secs(3);
+    let check_bound = || {
+        if root.join("abort").exists() || Instant::now() >= bound {
+            Err(invalid("fixture startup/observation bound"))
+        } else {
+            Ok(())
+        }
+    };
+    let mut pending = Vec::new();
+    loop {
+        check_bound()?;
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(true)?;
                 stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-                let mut byte = [0];
-                let result = stream.read_exact(&mut byte);
-                if config.hello_order
-                    && local == Role::Relay
-                    && result
-                        .as_ref()
-                        .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-                {
-                    eprintln!("HELLO_ORDER_EMPTY Caller->Relay WouldBlock");
-                    write(root, "hello-empty", &true)?;
-                }
-                result?;
-                let peer = *ROLES
-                    .get(byte[0] as usize)
-                    .ok_or_else(|| invalid("unknown fixture peer"))?;
-                if peer >= local
-                    || !peers(local).contains(&peer)
-                    || streams.insert(peer, stream).is_some()
-                {
-                    return Err(invalid("duplicate fixture peer"));
+                pending.push(stream);
+                if pending.len() + streams.keys().filter(|peer| **peer < local).count() > count {
+                    return Err(invalid("excess fixture peers"));
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
             Err(error) => return Err(error),
         }
-        Ok(streams.keys().filter(|peer| **peer < local).count() == count)
-    })?;
+        let mut index = 0;
+        while index < pending.len() {
+            let mut byte = [0];
+            match pending[index].read(&mut byte) {
+                Ok(0) => return Err(invalid("fixture peer closed before hello")),
+                Ok(_) => {
+                    let peer = *ROLES
+                        .get(byte[0] as usize)
+                        .ok_or_else(|| invalid("unknown fixture peer"))?;
+                    if peer >= local
+                        || !peers(local).contains(&peer)
+                        || streams.insert(peer, pending.remove(index)).is_some()
+                    {
+                        return Err(invalid("duplicate fixture peer"));
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if config.hello_order
+                        && local == Role::Relay
+                        && error.kind() == io::ErrorKind::WouldBlock
+                        && !root.join("hello-empty").exists()
+                    {
+                        eprintln!("HELLO_ORDER_EMPTY Caller->Relay WouldBlock");
+                        write(root, "hello-empty", &true)?;
+                    }
+                    index += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        check_bound()?;
+        if streams.keys().filter(|peer| **peer < local).count() == count {
+            break;
+        }
+        tick();
+    }
     Ok(streams)
 }
 fn participant(inventory: &Inventory, role: Role) -> Participant {
