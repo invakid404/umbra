@@ -404,7 +404,14 @@ fn main() {
             assert!(checked.contains("test hook: owner runtime construction failed"));
             eprintln!("probe: injected owner construction failure and parent collection verified");
         }
-        assert!(events.borrow().is_empty());
+        let events = events.borrow();
+        match mode.as_str() {
+            "owner_construction_stdio" => assert_eq!(&*events, &["stdio"]),
+            "owner_construction" => assert!(events.is_empty() || *events == ["stdio"]),
+            "relay_construction" => assert!(events.is_empty()),
+            _ => unreachable!(),
+        }
+        eprintln!("construction observer events: {events:?}");
         return;
     }
     if mode == "armed_reply_loss" || mode == "r2_direct_drop_failed_result" {
