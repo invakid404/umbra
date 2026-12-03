@@ -67,7 +67,8 @@ durability are not implemented or not qualified; a run's base layer detects
 workspace change rather than snapshotting content. Resume means restarting an
 agent from persisted filesystem and session state, not migrating a live process.
 
-The workspace uses Rust edition 2021 and the toolchain pinned in
+The workspace defaults to Rust edition 2021; the rank-16 test launcher uses
+edition 2024. The toolchain is pinned in
 [rust-toolchain.toml](rust-toolchain.toml).
 [CI](.github/workflows/ci.yml) runs formatting, Clippy with warnings denied,
 workspace checks, tests, and doctests on macOS and Linux for pushes to `master`
