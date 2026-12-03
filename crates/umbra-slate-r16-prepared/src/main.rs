@@ -31,14 +31,21 @@ impl RunObserver for Prepared {
             .stdin(Stdio::null()).spawn().map_err(|e| seed_error(format!("native export seed spawn: {e}")))?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(status) = child.try_wait().map_err(|e| seed_error(format!("native seed wait: {e}")))? {
-                if !status.success() { return Err(seed_error(format!("native export seed failed: {status}"))); }
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| seed_error(format!("native seed wait: {e}")))?
+            {
+                if !status.success() {
+                    return Err(seed_error(format!("native export seed failed: {status}")));
+                }
                 break;
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(seed_error("native export seed deadline; no tracee launched"));
+                return Err(seed_error(
+                    "native export seed deadline; no tracee launched",
+                ));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
