@@ -69,6 +69,7 @@ fn task() -> TaskId {
 /// places; the difference is that here the entry *and* the exit are driven, so
 /// every exit-phase assertion is taken against a suffix.
 enum Recorded {
+    Namespace(String),
     /// Carries no payload, unlike the inline double's: an emulation is always a
     /// failure here — every test below asserts that the exit path emulated
     /// *nothing* — so the value would never be read, and a recorded value no
@@ -82,7 +83,14 @@ enum Recorded {
 
 #[derive(Default)]
 struct Recording {
+    fail_commit: bool,
+    poll_failure: bool,
+    poll_cutoff: bool,
+    interrupt_after_observe: bool,
     events: Vec<Recorded>,
+    resolved_contexts: Vec<ProcessContext>,
+    rewrites: Vec<(ThreadId, BytePath)>,
+    failure: Option<(ThreadId, &'static str)>,
 }
 
 /// A platform double that records what the supervisor drives it to do.
@@ -97,9 +105,26 @@ struct Platform {
     idle: Arc<std::sync::atomic::AtomicBool>,
     log: Arc<Mutex<Recording>>,
     op: Arc<Mutex<Option<FsOp>>>,
+    scripted: Arc<Mutex<Vec<FsOp>>>,
 }
 
 impl Platform {
+    fn fail(&self, thread: ThreadId, phase: &str) -> Result<()> {
+        if self
+            .log
+            .lock()
+            .unwrap()
+            .failure
+            .is_some_and(|(target, at)| target == thread && at == phase)
+        {
+            return Err(umbra_core::UmbraError::new(
+                umbra_core::ErrorKind::InvalidState,
+                "scripted.platform",
+                phase,
+            ));
+        }
+        Ok(())
+    }
     fn push(&self, event: Recorded) {
         self.log.lock().unwrap().events.push(event);
     }
@@ -115,6 +140,20 @@ impl TraceBackend for Platform {
         unreachable!("the harness hands the supervisor its events directly")
     }
     fn poll_event(&mut self, wait: std::time::Duration) -> Result<umbra_platform::EventPoll> {
+        if self.log.lock().unwrap().poll_cutoff {
+            return Err(umbra_core::UmbraError::new(
+                umbra_core::ErrorKind::StorageUnavailable,
+                "provider.transport",
+                "request deadline exceeded",
+            ));
+        }
+        if self.log.lock().unwrap().poll_failure {
+            return Err(umbra_core::UmbraError::new(
+                umbra_core::ErrorKind::InvalidState,
+                "scripted.poll",
+                "provider channel lost",
+            ));
+        }
         assert!(
             self.idle.load(std::sync::atomic::Ordering::SeqCst),
             "unexpected poll"
@@ -132,10 +171,12 @@ impl TraceBackend for Platform {
         unreachable!("the harness supplies the entry's registers")
     }
     fn set_registers(&mut self, thread: ThreadId, _: &RegisterSet) -> Result<()> {
+        self.fail(thread, "rewrite")?;
         self.push(Recorded::SetRegisters(thread));
         Ok(())
     }
     fn resume(&mut self, command: ResumeCommand) -> Result<()> {
+        self.fail(command.thread, "resume")?;
         self.push(Recorded::Resume(command));
         Ok(())
     }
@@ -153,10 +194,15 @@ impl TraceControl for Platform {
     }
     fn prepare_rewrite(
         &mut self,
-        _: ThreadId,
+        thread: ThreadId,
         path: &BytePath,
         operation: FsOp,
     ) -> Result<PreparedRewrite> {
+        self.log
+            .lock()
+            .unwrap()
+            .rewrites
+            .push((thread, path.clone()));
         Ok(PreparedRewrite {
             operation: PhysicalOperation {
                 operation,
@@ -172,7 +218,17 @@ impl TraceControl for Platform {
 }
 
 impl SyscallAbi for Platform {
-    fn decode_entry(&self, _: &RegisterSet, _: &mut dyn TraceMemory) -> Result<Option<FsOp>> {
+    fn decode_entry(
+        &self,
+        registers: &RegisterSet,
+        _: &mut dyn TraceMemory,
+    ) -> Result<Option<FsOp>> {
+        if registers.as_bytes().len() == 272 {
+            let bytes: [u8; 8] = registers.as_bytes()[31 * 8..32 * 8].try_into().unwrap();
+            return Ok(Some(
+                self.scripted.lock().unwrap()[u64::from_le_bytes(bytes) as usize].clone(),
+            ));
+        }
         Ok(Some(
             self.op
                 .lock()
@@ -187,7 +243,11 @@ impl SyscallAbi for Platform {
         // assertion carry a step no inline test spells.
         Ok(())
     }
-    fn emulate_result(&self, _: &mut RegisterSet, _: &EmulatedResult) -> Result<()> {
+    fn emulate_result(&self, _: &mut RegisterSet, result: &EmulatedResult) -> Result<()> {
+        self.push(Recorded::Namespace(format!(
+            "emulated {:?}",
+            result.outcome
+        )));
         self.push(Recorded::Emulate);
         Ok(())
     }
@@ -231,6 +291,128 @@ impl NamespaceSession for SkewedOutcome {
     }
     fn abort(&mut self, operation: OperationId, reason: &AbortReason) -> Result<()> {
         self.inner.abort(operation, reason)
+    }
+    fn checkpoint(&mut self, request: &CheckpointRequest) -> Result<Checkpoint> {
+        self.inner.checkpoint(request)
+    }
+    fn renew_writer(&mut self) -> Result<WriterLease> {
+        self.inner.renew_writer()
+    }
+}
+
+/// Receipts describe calls into the real namespace and successful returns only.
+struct Receipts {
+    inner: Box<dyn NamespaceSession + Send>,
+    log: Arc<Mutex<Recording>>,
+}
+
+/// Retains the real backends for in-process recovery after supervisor loss.
+struct SharedOverlay(Arc<Mutex<Option<Overlay>>>);
+impl NamespaceResolver for SharedOverlay {
+    fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .resolve(context, operation)
+    }
+}
+impl NamespaceSession for SharedOverlay {
+    fn prepare(&mut self, id: OperationId, action: &ResolvedAction) -> Result<PreparedAction> {
+        self.0.lock().unwrap().as_mut().unwrap().prepare(id, action)
+    }
+    fn observe_result(&mut self, id: OperationId, outcome: &OperationOutcome) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .observe_result(id, outcome)
+    }
+    fn commit(&mut self, id: OperationId) -> Result<CommitReceipt> {
+        self.0.lock().unwrap().as_mut().unwrap().commit(id)
+    }
+    fn abort(&mut self, id: OperationId, reason: &AbortReason) -> Result<()> {
+        self.0.lock().unwrap().as_mut().unwrap().abort(id, reason)
+    }
+    fn checkpoint(&mut self, request: &CheckpointRequest) -> Result<Checkpoint> {
+        self.0.lock().unwrap().as_mut().unwrap().checkpoint(request)
+    }
+    fn renew_writer(&mut self) -> Result<WriterLease> {
+        self.0.lock().unwrap().as_mut().unwrap().renew_writer()
+    }
+}
+impl Receipts {
+    fn record(&self, value: String) {
+        self.log
+            .lock()
+            .unwrap()
+            .events
+            .push(Recorded::Namespace(value));
+    }
+}
+impl NamespaceResolver for Receipts {
+    fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
+        self.log
+            .lock()
+            .unwrap()
+            .resolved_contexts
+            .push(context.clone());
+        self.record(format!("resolve enter {operation:?}"));
+        let result = self.inner.resolve(context, operation)?;
+        self.record(format!("resolve ok {result:?}"));
+        Ok(result)
+    }
+}
+impl NamespaceSession for Receipts {
+    fn set_routed_request(&mut self, request: umbra_core::RoutedRequest) -> Result<()> {
+        self.inner.set_routed_request(request)
+    }
+    fn routed_descriptor(&self) -> Result<Option<(umbra_core::TracedFd, umbra_core::FdState)>> {
+        self.inner.routed_descriptor()
+    }
+    fn prepare(
+        &mut self,
+        operation: OperationId,
+        action: &ResolvedAction,
+    ) -> Result<PreparedAction> {
+        self.record(format!("prepare enter {operation:?} {action:?}"));
+        let result = self.inner.prepare(operation, action)?;
+        self.record(format!("prepare ok {operation:?} {action:?}"));
+        Ok(result)
+    }
+    fn observe_result(&mut self, operation: OperationId, outcome: &OperationOutcome) -> Result<()> {
+        self.record(format!("observe_result enter {operation:?} {outcome:?}"));
+        self.inner.observe_result(operation, outcome)?;
+        self.record(format!("observe_result ok {operation:?} {outcome:?}"));
+        if self.log.lock().unwrap().interrupt_after_observe {
+            return Err(umbra_core::UmbraError::new(
+                umbra_core::ErrorKind::InvalidState,
+                "scripted.after_observe",
+                "interrupt after durable result",
+            ));
+        }
+        Ok(())
+    }
+    fn commit(&mut self, operation: OperationId) -> Result<CommitReceipt> {
+        self.record(format!("commit enter {operation:?}"));
+        if self.log.lock().unwrap().fail_commit {
+            return Err(umbra_core::UmbraError::new(
+                umbra_core::ErrorKind::InvalidState,
+                "scripted.commit",
+                "commit unavailable",
+            ));
+        }
+        let result = self.inner.commit(operation)?;
+        self.record(format!("commit ok {operation:?}"));
+        Ok(result)
+    }
+    fn abort(&mut self, operation: OperationId, reason: &AbortReason) -> Result<()> {
+        self.record(format!("abort enter {operation:?} {reason:?}"));
+        self.inner.abort(operation, reason)?;
+        self.record(format!("abort ok {operation:?} {reason:?}"));
+        Ok(())
     }
     fn checkpoint(&mut self, request: &CheckpointRequest) -> Result<Checkpoint> {
         self.inner.checkpoint(request)
@@ -284,6 +466,10 @@ fn native(path: &BytePath) -> PathBuf {
 
 /// A real `Overlay` over real storage, inside a real `Supervisor`.
 pub struct Harness {
+    retained_overlay: Option<Arc<Mutex<Option<Overlay>>>>,
+    recovery_binding: RunBinding,
+    recovery_base_binding: RunBinding,
+    recovery_lease: WriterLease,
     /// The supervisor under test; assertions read `is_poisoned` and `state`.
     pub supervisor: Supervisor,
     /// Physical root of the shadow run, where every materialised object lands.
@@ -298,25 +484,209 @@ pub struct Harness {
     pub base_root: PathBuf,
     log: Arc<Mutex<Recording>>,
     op: Arc<Mutex<Option<FsOp>>>,
+    scripted: Arc<Mutex<Vec<FsOp>>>,
     thread: ThreadId,
     idle: Arc<std::sync::atomic::AtomicBool>,
     records: Arc<Mutex<Vec<umbra_core::JournalRecord>>>,
+    durable_flushes: Arc<Mutex<Vec<umbra_core::DurableSequence>>>,
     _dirs: [TempDir; 2],
 }
 
+#[allow(dead_code)]
+pub struct Interrupted {
+    pub storage: Box<dyn Storage>,
+    pub journal: Box<dyn umbra_journal::Journal>,
+    pub binding: RunBinding,
+    pub base_binding: RunBinding,
+    pub old_lease: WriterLease,
+    pub dirs: [TempDir; 2],
+}
+
+impl Interrupted {
+    #[allow(dead_code)]
+    pub fn reopen(mut self, control: &std::path::Path) -> (Overlay, [TempDir; 2]) {
+        self.journal.close().unwrap();
+        // FileJournal close flushes its session; reopen needs a new client.
+        self.journal = Box::new(umbra_journal_file::FileJournal::new());
+        self.storage.release_writer(&self.old_lease).unwrap();
+        let lease = self
+            .storage
+            .acquire_writer(&AcquireWriterRequest {
+                run_id: self.binding.run_id,
+                writer_id: WriterId("recovery".into()),
+                takeover: TakeoverPolicy::Refuse,
+            })
+            .unwrap();
+        assert_eq!(lease.epoch.0, self.old_lease.epoch.0 + 1);
+        assert_eq!(
+            self.storage.renew_writer(&self.old_lease).unwrap_err().kind,
+            umbra_core::ErrorKind::LeaseLost,
+        );
+        let request = durable_journal_request(control, self.binding.run_id, lease.epoch.0);
+        let inventory = self.journal.open(&request).unwrap();
+        assert_eq!(inventory.pending.len(), 1);
+        let old = &inventory.pending[0];
+        assert_eq!(
+            self.journal
+                .append(&umbra_core::JournalRecord {
+                    format_version: 1,
+                    sequence: umbra_core::Sequence(0),
+                    operation_id: old.operation_id,
+                    writer_epoch: old.writer_epoch,
+                    payload: umbra_core::JournalPayload::Commit,
+                })
+                .unwrap_err()
+                .kind,
+            umbra_core::ErrorKind::LeaseLost
+        );
+        let mut base = LocalStorage::new(self.dirs[0].path()).unwrap();
+        base.open_run(&OpenRunRequest {
+            run_id: self.base_binding.run_id,
+            intent: OpenRunIntent::OpenExisting,
+            immutable_base: ImmutableBaseContract {
+                identity: "test-base".into(),
+                fingerprint: vec![1],
+            },
+            policy: StoragePolicy {
+                read_only: false,
+                require_strict_remote_persistence: false,
+                require_kernel_shadow: false,
+                format_version: 1,
+            },
+        })
+        .unwrap();
+        let base_context = context(self.base_binding.run_id, None);
+        let base = StorageBase::new(Box::new(base), self.base_binding, base_context).unwrap();
+        let mut overlay = Overlay::new(self.storage, self.journal);
+        overlay
+            .bind(
+                SessionConfig {
+                    context: context(self.binding.run_id, Some(lease.epoch)),
+                    recovery: inventory,
+                    binding: self.binding,
+                    lease,
+                },
+                Box::new(base),
+            )
+            .unwrap();
+        (overlay, self.dirs)
+    }
+}
+
 impl Harness {
+    #[allow(dead_code)]
+    pub fn durable_flushes(&self) -> Vec<umbra_core::DurableSequence> {
+        self.durable_flushes.lock().unwrap().clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn expire_poll(&mut self) {
+        self.log.lock().unwrap().poll_cutoff = true;
+    }
+    #[allow(dead_code)]
+    pub fn fail_commit(&mut self) {
+        self.log.lock().unwrap().fail_commit = true;
+    }
+    #[allow(dead_code)]
+    pub fn fail_poll(&mut self) {
+        self.log.lock().unwrap().poll_failure = true;
+    }
+    #[allow(dead_code)]
+    pub fn interrupt_with_backends(self) -> Interrupted {
+        let Self {
+            supervisor,
+            retained_overlay,
+            recovery_binding,
+            recovery_base_binding,
+            recovery_lease,
+            _dirs,
+            ..
+        } = self;
+        drop(supervisor);
+        let shared = retained_overlay.expect("durable recovery fixture");
+        let overlay = shared.lock().unwrap().take().unwrap();
+        let (storage, journal) = overlay.into_backends();
+        Interrupted {
+            storage,
+            journal,
+            binding: recovery_binding,
+            base_binding: recovery_base_binding,
+            old_lease: recovery_lease,
+            dirs: _dirs,
+        }
+    }
+    #[allow(dead_code)]
+    pub fn interrupt_after_observe(&mut self) {
+        self.log.lock().unwrap().interrupt_after_observe = true;
+    }
+    #[allow(dead_code)]
+    pub fn clear_receipts(&mut self) {
+        self.log.lock().unwrap().events.clear();
+    }
+    #[allow(dead_code)]
+    pub fn fail_platform(&mut self, task: TaskId, phase: &'static str) {
+        self.log.lock().unwrap().failure = Some((ThreadId(task.0), phase));
+    }
     /// A base holding `files`, and an unskewed namespace.
     pub fn new(files: &[(&[u8], &[u8])]) -> Self {
-        Self::build(files, None)
+        Self::build(files, None, false)
     }
 
     /// The same, with `observe_result` recording `skew` instead of the outcome
     /// the supervisor observed. See [`SkewedOutcome`].
     pub fn with_skewed_outcome(files: &[(&[u8], &[u8])], skew: Errno) -> Self {
-        Self::build(files, Some(skew))
+        Self::build(files, Some(skew), false)
     }
 
-    fn build(files: &[(&[u8], &[u8])], skew: Option<Errno>) -> Self {
+    #[allow(dead_code)]
+    pub fn with_receipts(files: &[(&[u8], &[u8])]) -> Self {
+        Self::build(files, None, true)
+    }
+
+    #[allow(dead_code)]
+    pub fn with_routed_receipts(files: &[(&[u8], &[u8])]) -> Self {
+        Self::build_with_mode(files, None, true, None, true)
+    }
+
+    fn build(files: &[(&[u8], &[u8])], skew: Option<Errno>, receipts: bool) -> Self {
+        Self::build_with_journal(files, skew, receipts, None)
+    }
+
+    #[allow(dead_code)]
+    pub fn with_durable_receipts(
+        files: &[(&[u8], &[u8])],
+        control: &std::path::Path,
+    ) -> (Self, umbra_core::JournalOpenRequest) {
+        let harness = Self::build_with_journal(files, None, true, Some(control));
+        let request = durable_journal_request(control, harness.supervisor.state().run_id, 1);
+        (harness, request)
+    }
+
+    #[allow(dead_code)]
+    pub fn interrupt_preserving_storage(self) -> [TempDir; 2] {
+        let Self {
+            supervisor, _dirs, ..
+        } = self;
+        drop(supervisor);
+        _dirs
+    }
+
+    fn build_with_journal(
+        files: &[(&[u8], &[u8])],
+        skew: Option<Errno>,
+        receipts: bool,
+        control: Option<&std::path::Path>,
+    ) -> Self {
+        Self::build_with_mode(files, skew, receipts, control, false)
+    }
+
+    fn build_with_mode(
+        files: &[(&[u8], &[u8])],
+        skew: Option<Errno>,
+        receipts: bool,
+        control: Option<&std::path::Path>,
+        routed: bool,
+    ) -> Self {
         let base_dir = tempfile::tempdir().unwrap();
         let shadow_dir = tempfile::tempdir().unwrap();
 
@@ -337,7 +707,7 @@ impl Harness {
         )
         .unwrap();
 
-        let (shadow, binding, lease) = open_storage(&shadow_dir);
+        let (shadow, mut binding, lease) = open_storage(&shadow_dir);
         // Hoisted before `binding` moves into `SessionConfig`, and then used by
         // every layer: the storage run, the journal, the session context, the
         // recovery inventory and the supervisor all name one run. In production
@@ -347,17 +717,45 @@ impl Harness {
         // test assert across two unrelated runs.
         let run_id = binding.run_id;
         let shadow_root = native(binding.root.physical_path.as_ref().unwrap());
+        if routed {
+            binding.root.physical_path = None;
+        }
         let journal = MemoryJournal::new(run_id, lease.epoch);
         let records = journal.records.clone();
+        let durable_flushes = Arc::new(Mutex::new(Vec::new()));
+        let (journal, inventory): (Box<dyn umbra_journal::Journal + Send>, _) =
+            if let Some(control) = control {
+                use umbra_journal::Journal;
+                assert_eq!(lease.epoch.0, 1, "fresh fixture writer epoch");
+                let mut journal = umbra_journal_file::FileJournal::new();
+                let request = durable_journal_request(control, run_id, lease.epoch.0);
+                let inventory = journal.open(&request).unwrap();
+                (
+                    Box::new(journal::ObservedJournal {
+                        inner: Box::new(journal),
+                        records: records.clone(),
+                        flushes: durable_flushes.clone(),
+                    }),
+                    inventory,
+                )
+            } else {
+                (Box::new(journal), recovery(run_id))
+            };
         let config = SessionConfig {
             context: context(run_id, Some(lease.epoch)),
-            recovery: recovery(run_id),
-            binding,
-            lease,
+            recovery: inventory,
+            binding: binding.clone(),
+            lease: lease.clone(),
         };
-        let mut overlay = Overlay::new(Box::new(shadow), Box::new(journal));
+        let mut overlay = Overlay::new(Box::new(shadow), journal);
         overlay.bind(config, Box::new(base)).unwrap();
+        let mut retained_overlay = None;
         let namespace: Box<dyn NamespaceSession + Send> = match skew {
+            None if control.is_some() => {
+                let shared = Arc::new(Mutex::new(Some(overlay)));
+                retained_overlay = Some(shared.clone());
+                Box::new(SharedOverlay(shared))
+            }
             None => Box::new(overlay),
             Some(skew) => Box::new(SkewedOutcome {
                 inner: overlay,
@@ -366,7 +764,16 @@ impl Harness {
         };
 
         let log = Arc::new(Mutex::new(Recording::default()));
+        let namespace: Box<dyn NamespaceSession + Send> = if receipts {
+            Box::new(Receipts {
+                inner: namespace,
+                log: log.clone(),
+            })
+        } else {
+            namespace
+        };
         let op = Arc::new(Mutex::new(None));
+        let scripted = Arc::new(Mutex::new(Vec::new()));
         let idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut supervisor = Supervisor::with_namespace(
             run_id,
@@ -375,11 +782,13 @@ impl Harness {
                     idle: idle.clone(),
                     log: log.clone(),
                     op: op.clone(),
+                    scripted: scripted.clone(),
                 }),
                 abi: Box::new(Platform {
                     idle: idle.clone(),
                     log: log.clone(),
                     op: op.clone(),
+                    scripted: scripted.clone(),
                 }),
             },
             namespace,
@@ -393,13 +802,19 @@ impl Harness {
             .expect("the platform double launches");
 
         Self {
+            retained_overlay,
+            recovery_binding: binding,
+            recovery_base_binding: base_binding,
+            recovery_lease: lease,
             supervisor,
             idle,
             records,
+            durable_flushes,
             shadow_root,
             base_root,
             log,
             op,
+            scripted,
             thread: ThreadId(task().0),
             _dirs: [base_dir, shadow_dir],
         }
@@ -437,6 +852,83 @@ impl Harness {
             task: task(),
             thread,
             registers: RegisterSet::new(Architecture::Aarch64, vec![]).unwrap(),
+        })
+    }
+
+    /// Register a stopped child through the normal inheritance path.
+    #[allow(dead_code)]
+    pub fn child(&mut self, id: u64) -> TaskId {
+        self.child_kind(id, umbra_core::ChildKind::Spawn)
+    }
+
+    #[allow(dead_code)]
+    pub fn child_kind(&mut self, id: u64, kind: umbra_core::ChildKind) -> TaskId {
+        let child = TaskId(TaskIdentity {
+            native_id: id,
+            generation: id,
+        });
+        self.supervisor
+            .handle_event(TraceEvent::Child {
+                parent: task(),
+                child: ProcessHandle(child),
+                kind,
+            })
+            .unwrap();
+        child
+    }
+
+    #[allow(dead_code)]
+    pub fn resolved_contexts(&self) -> Vec<ProcessContext> {
+        self.log.lock().unwrap().resolved_contexts.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn rewritten_path(&self, task: TaskId) -> std::path::PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        let log = self.log.lock().unwrap();
+        let (_, path) = log
+            .rewrites
+            .iter()
+            .rev()
+            .find(|(thread, _)| *thread == ThreadId(task.0))
+            .expect("admitted rewrite");
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes()))
+    }
+
+    /// Keep each scripted operand tied to its saved entry, including deferred decode.
+    #[allow(dead_code)]
+    pub fn entry_for(&mut self, task: TaskId, operation: FsOp) -> Result<()> {
+        self.entry_with_flags(task, operation, 0)
+    }
+
+    #[allow(dead_code)]
+    pub fn entry_with_flags(&mut self, task: TaskId, operation: FsOp, flags: u64) -> Result<()> {
+        let mut script = self.scripted.lock().unwrap();
+        let index = script.len() as u64;
+        script.push(operation);
+        drop(script);
+        let mut registers = vec![0; 272];
+        registers[16 * 8..17 * 8].copy_from_slice(&5_u64.to_le_bytes());
+        registers[8..16].copy_from_slice(&flags.to_le_bytes());
+        registers[31 * 8..32 * 8].copy_from_slice(&index.to_le_bytes());
+        self.supervisor.handle_event(TraceEvent::SyscallEntry {
+            task,
+            thread: ThreadId(task.0),
+            registers: RegisterSet::new(Architecture::Aarch64, registers).unwrap(),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn outcome_for(&mut self, task: TaskId, outcome: OperationOutcome) -> Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .events
+            .push(Recorded::Namespace(format!("outcome {task:?} {outcome:?}")));
+        self.supervisor.handle_event(TraceEvent::SyscallExit {
+            task,
+            thread: ThreadId(task.0),
+            outcome,
         })
     }
 
@@ -478,10 +970,28 @@ impl Harness {
     pub fn order_since(&self, mark: usize) -> Vec<&'static str> {
         self.log.lock().unwrap().events[mark..]
             .iter()
-            .map(|e| match e {
-                Recorded::Emulate => "emulate",
-                Recorded::SetRegisters(_) => "set_registers",
-                Recorded::Resume(_) => "resume",
+            .filter_map(|e| match e {
+                Recorded::Namespace(_) => None,
+                Recorded::Emulate => Some("emulate"),
+                Recorded::SetRegisters(_) => Some("set_registers"),
+                Recorded::Resume(_) => Some("resume"),
+            })
+            .collect()
+    }
+
+    /// Unified namespace/platform sequence; errors have no successful-return receipt.
+    #[allow(dead_code)]
+    pub fn receipts(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|event| match event {
+                Recorded::Namespace(value) => value.clone(),
+                Recorded::Resume(command) => format!("resume {:?}", command.thread),
+                Recorded::SetRegisters(thread) => format!("registers {thread:?}"),
+                Recorded::Emulate => "emulate".into(),
             })
             .collect()
     }
@@ -552,11 +1062,13 @@ pub fn idle_namespace(
 ) -> Box<dyn NamespaceSession + Send> {
     let log = Arc::new(Mutex::new(Recording::default()));
     let op = Arc::new(Mutex::new(None));
+    let scripted = Arc::new(Mutex::new(Vec::new()));
     let idle = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let platform = || Platform {
         idle: idle.clone(),
         log: log.clone(),
         op: op.clone(),
+        scripted: scripted.clone(),
     };
     let mut supervisor = Supervisor::with_namespace(
         run_id,
@@ -574,5 +1086,48 @@ pub fn idle_namespace(
         "Idle must not resume"
     );
     assert!(!supervisor.is_poisoned());
-    supervisor.into_parts().namespace
+    match supervisor.into_parts().namespace {
+        umbra_supervisor::namespace_owner::NamespaceOwner::Unmanaged(namespace) => namespace,
+        #[cfg(target_os = "macos")]
+        umbra_supervisor::namespace_owner::NamespaceOwner::Managed(_) => {
+            panic!("raw fixture unexpectedly acquired managed custody")
+        }
+    }
+}
+
+fn durable_journal_request(
+    control: &std::path::Path,
+    run_id: RunId,
+    epoch: u64,
+) -> umbra_core::JournalOpenRequest {
+    use umbra_core::{
+        JournalAccess, JournalControlBinding, JournalFencingEvidence, JournalFormatPolicy,
+        JournalOpenRequest, JournalWriterAuthority,
+    };
+    let request = JournalOpenRequest {
+        control: JournalControlBinding {
+            run_id,
+            directory: PhysicalPath(
+                BytePath::new(control.as_os_str().as_bytes().to_vec()).unwrap(),
+            ),
+        },
+        access: JournalAccess::Writer(JournalWriterAuthority {
+            run_id,
+            writer_instance_id: "creator".into(),
+            host_fingerprint: "test".into(),
+            supervisor_version: "test".into(),
+            acquired_at: 0,
+            renewed_at: 0,
+            lease_epoch: umbra_core::LeaseEpoch(epoch),
+            fencing: JournalFencingEvidence::Fenced {
+                mechanism: "test".into(),
+                evidence: vec![],
+            },
+        }),
+        format: JournalFormatPolicy {
+            readable_versions: vec![1],
+            write_version: 1,
+        },
+    };
+    request
 }

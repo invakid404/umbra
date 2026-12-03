@@ -2,7 +2,8 @@
 //! path, and today's terminal semantics, pinned.
 //!
 //! **Where these run.** The two `jobc_` cases check the sampler's selection and
-//! its log's line kinds without a run, and run anywhere. Every other case
+//! its log's line kinds without a run. The `isolation_reader_` cases use ordinary
+//! pipes and children without provider tracing. The provider cases
 //! starts real runs, so it needs the qualified host (debugger permission). It
 //! runs when `UMBRA_INTEGRATION_REQUIRED` or `UMBRA_TEST_ISOLATION` is set and
 //! is skipped otherwise. The `sid1_` cases
@@ -332,6 +333,7 @@ struct Tree {
     relay: Option<i32>,
     guardian: Option<i32>,
     supervisor: i32,
+    cleanup_owner: i32,
     platform: i32,
     journal: i32,
     storage: i32,
@@ -350,6 +352,53 @@ impl Tree {
     }
 }
 
+fn managed_worker(rows: &[Proc], guardian: i32) -> i32 {
+    let workers: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.ppid == guardian
+                && row.comm == "umbra"
+                && ["umbra-journal", "umbra-storage"].iter().all(|prefix| {
+                    rows.iter()
+                        .filter(|child| child.ppid == row.pid && child.comm.starts_with(prefix))
+                        .count()
+                        == 1
+                })
+        })
+        .collect();
+    assert_eq!(
+        workers.len(),
+        1,
+        "one worker must own journal and storage: {rows:?}"
+    );
+    workers[0].pid
+}
+
+#[test]
+fn managed_worker_discovery_ignores_sibling_enumeration_order() {
+    let process = |pid, ppid, comm: &str| Proc {
+        pid,
+        ppid,
+        pgid: 20,
+        sid: 20,
+        stat: 2,
+        start_us: i64::from(pid),
+        comm: comm.into(),
+    };
+    let rows = vec![
+        process(21, 20, "umbra"),
+        process(22, 20, "umbra"),
+        process(23, 21, "umbra-platform-macos"),
+        process(24, 22, "umbra-journal-file"),
+        process(25, 22, "umbra-storage-local"),
+    ];
+    assert_eq!(
+        managed_worker(&rows, 20),
+        22,
+        "the cleanup owner is not the worker"
+    );
+}
+
 #[derive(Debug)]
 struct Outcome {
     /// The launcher's raw wait status of `umbra`, if it reported one.
@@ -364,7 +413,7 @@ struct Outcome {
     jobc: Jobc,
     /// Observer deliveries: (image, signal, sender).
     delivered: Vec<(String, i32, i32)>,
-    /// The isolation record of session S, if any.
+    /// Managed parent collection observations from this run's private file.
     record: Vec<Value>,
     stderr: String,
 }
@@ -382,6 +431,71 @@ impl Outcome {
     }
 }
 
+/// Completion means the stream and shared capture have been fully published.
+struct ReaderResult {
+    result: std::io::Result<()>,
+    bytes: Vec<u8>,
+    published: Instant,
+}
+
+fn capture_reader(mut input: impl BufRead, sink: &Mutex<Vec<String>>, log: &Path) -> ReaderResult {
+    let mut file = std::fs::File::create(log).ok();
+    let mut bytes = Vec::new();
+    let result = loop {
+        let mut line = Vec::new();
+        let read = input.read_until(b'\n', &mut line);
+        bytes.extend_from_slice(&line);
+        if !line.is_empty() {
+            let text = String::from_utf8_lossy(&line);
+            if let Some(f) = file.as_mut() {
+                use std::io::Write;
+                let _ = write!(f, "{} {text}", now_us());
+            }
+            sink.lock()
+                .unwrap()
+                .push(text.trim_end_matches('\n').to_owned());
+        }
+        match read {
+            Ok(0) => break Ok(()),
+            Ok(_) => {}
+            Err(error) => break Err(error),
+        }
+    };
+    ReaderResult {
+        result,
+        bytes,
+        published: Instant::now(),
+    }
+}
+
+fn reader_completion(
+    receiver: &std::sync::mpsc::Receiver<ReaderResult>,
+    end: Instant,
+    now: impl Fn() -> Instant,
+) -> Result<Vec<u8>, String> {
+    use std::sync::mpsc::TryRecvError;
+    let result = match receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Disconnected) => return Err("stderr reader disconnected".into()),
+        Err(TryRecvError::Empty) => {
+            let remaining = end.saturating_duration_since(now());
+            if remaining.is_zero() {
+                return Err("stderr reader deadline exhausted".into());
+            }
+            receiver
+                .recv_timeout(remaining)
+                .map_err(|error| format!("stderr reader completion: {error}"))?
+        }
+    };
+    if result.published > end {
+        return Err("stderr reader published after deadline".into());
+    }
+    result
+        .result
+        .map_err(|error| format!("stderr reader I/O: {error}"))?;
+    Ok(result.bytes)
+}
+
 struct Run {
     dir: PathBuf,
     _temp: Option<tempfile::TempDir>,
@@ -389,6 +503,8 @@ struct Run {
     sampler: Option<Child>,
     g0: Option<i32>,
     lines: Arc<Mutex<Vec<String>>>,
+    reader: std::sync::mpsc::Receiver<ReaderResult>,
+    reader_waiting: Option<std::sync::mpsc::Sender<()>>,
     /// (pid, start time) of every process discovered for this run.
     recorded: Vec<(i32, i64)>,
     /// S and an instant when the guardian was seen as the relay's child.
@@ -420,6 +536,7 @@ impl Run {
             .arg(if fresh { "fresh" } else { "group" })
             .arg("--")
             .args(umbra_command(&dir, platform_timeout_ms, tracee))
+            .env("UMBRA_FIX_271_EVIDENCE_FILE", dir.join("managed.jsonl"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -428,6 +545,21 @@ impl Run {
         }
         if case == "P1" {
             command.env("UMBRA_TEARDOWN_LOG", "1");
+        }
+        #[cfg(feature = "test-managed-session")]
+        if case == "OWN-P4" || case == "OWN-P4-EXIT" {
+            command.env("UMBRA_TEST_MANAGED_SESSION", "1");
+        }
+        #[cfg(feature = "test-exit-before-wait")]
+        if case == "OWN-P4-EXIT" {
+            command.env(
+                "UMBRA_TEST_WORKER_EXIT_BEFORE_WAIT",
+                dir.join("worker-exit-before-wait"),
+            );
+            command.env(
+                "UMBRA_TEST_PROVIDER_EXIT_BEFORE_WAIT",
+                dir.join("provider-exit-before-wait"),
+            );
         }
         if observe {
             std::fs::create_dir(dir.join("signals")).unwrap();
@@ -454,16 +586,10 @@ impl Run {
         let stderr = launcher.stderr.take().unwrap();
         let sink = lines.clone();
         let log = dir.join("stderr.log");
+        let (completion, reader) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut file = std::fs::File::create(log).ok();
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                if let Some(f) = file.as_mut() {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{} {line}", now_us());
-                }
-                sink.lock().unwrap().push(line);
-            }
+            let result = capture_reader(BufReader::new(stderr), &sink, &log);
+            let _ = completion.send(result);
         });
         Run {
             dir,
@@ -472,6 +598,8 @@ impl Run {
             sampler,
             g0,
             lines,
+            reader,
+            reader_waiting: None,
             recorded: Vec::new(),
             session: None,
             finished: None,
@@ -513,6 +641,26 @@ impl Run {
         let root = kv(&ready, "pid").unwrap();
         let before = now_us();
         let rows = procs();
+        // Record the actual descendant tree before any topology assertion can fail.
+        // Terminal runs share a session with their launcher, so session-wide
+        // cleanup would include processes that this run does not own.
+        let mut descendants = std::collections::BTreeSet::from([umbra]);
+        loop {
+            let count = descendants.len();
+            for row in &rows {
+                if descendants.contains(&row.ppid) {
+                    descendants.insert(row.pid);
+                }
+            }
+            if count == descendants.len() {
+                break;
+            }
+        }
+        self.recorded.extend(
+            rows.iter()
+                .filter(|row| descendants.contains(&row.pid))
+                .map(|row| (row.pid, row.start_us)),
+        );
         let kids = |p: i32| {
             rows.iter()
                 .filter(move |r| r.ppid == p)
@@ -523,23 +671,51 @@ impl Run {
             root,
             ..Tree::default()
         };
-        match kids(umbra).into_iter().find(|r| r.comm == "umbra") {
+        let guardians: Vec<_> = kids(umbra)
+            .into_iter()
+            .filter(|r| r.comm == "umbra")
+            .collect();
+        assert_eq!(guardians.len(), 1, "relay must have exactly one guardian");
+        match guardians.into_iter().next() {
             Some(guardian) => {
                 tree.relay = Some(umbra);
                 tree.guardian = Some(guardian.pid);
-                tree.supervisor = kids(guardian.pid)
+                tree.supervisor = managed_worker(&rows, guardian.pid);
+                let owners: Vec<_> = kids(guardian.pid)
                     .into_iter()
-                    .find(|r| r.comm == "umbra")
-                    .expect("supervisor")
-                    .pid;
+                    .filter(|row| {
+                        row.comm == "umbra"
+                            && kids(row.pid)
+                                .iter()
+                                .filter(|child| child.comm.starts_with("umbra-platform"))
+                                .count()
+                                == 1
+                    })
+                    .collect();
+                assert_eq!(owners.len(), 1, "one cleanup owner must own the platform");
+                tree.cleanup_owner = owners[0].pid;
+                assert_ne!(tree.cleanup_owner, tree.supervisor);
+                assert_eq!(
+                    kids(guardian.pid)
+                        .iter()
+                        .filter(|row| row.comm == "umbra")
+                        .count(),
+                    2,
+                    "guardian must own exactly worker and cleanup owner"
+                );
                 // The guardian is the relay's unreaped child now and was alive
                 // at `before`: S is this run's session at that instant.
                 assert!(guardian.start_us < before);
-                self.session = Some((guardian.pid, before));
+                if guardian.sid == guardian.pid {
+                    self.session = Some((guardian.pid, before));
+                }
             }
-            None => tree.supervisor = umbra,
+            None => panic!("managed guardian missing from relay children"),
         }
-        for r in kids(tree.supervisor) {
+        for r in kids(tree.supervisor)
+            .into_iter()
+            .chain(kids(tree.cleanup_owner))
+        {
             if r.comm.starts_with("umbra-platform") {
                 tree.platform = r.pid;
             } else if r.comm.starts_with("umbra-journal") {
@@ -557,6 +733,7 @@ impl Run {
         let mut pids = vec![
             umbra,
             tree.supervisor,
+            tree.cleanup_owner,
             tree.platform,
             tree.journal,
             tree.storage,
@@ -661,11 +838,18 @@ impl Run {
         let jobc =
             parse_jobc(&std::fs::read_to_string(self.dir.join("jobc.log")).unwrap_or_default());
         let delivered = observer_deliveries(&self.dir.join("signals"));
-        let record = self
-            .session
-            .map(|(s, _)| isolation_record(s))
-            .unwrap_or_default();
-        let stderr = self.lines.lock().unwrap().join("\n");
+        let record = managed_record(&self.dir);
+        let waiting = self.reader_waiting.take();
+        let completion = reader_completion(&self.reader, end, || {
+            if let Some(waiting) = &waiting {
+                waiting.send(()).unwrap();
+            }
+            Instant::now()
+        });
+        let stderr = match &completion {
+            Ok(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Err(_) => self.lines.lock().unwrap().join("\n"),
+        };
         if let Ok(record_text) = serde_json::to_string_pretty(&record) {
             let _ = std::fs::write(self.dir.join("isolation-record.json"), record_text);
         }
@@ -682,6 +866,12 @@ impl Run {
         let _ = std::fs::write(self.dir.join("outcome.txt"), format!("{outcome:#?}\n"));
         eprintln!("outcome: {outcome:#?}");
         self.finished = Some(outcome);
+        if let Err(error) = completion {
+            panic!(
+                "{error}; captured stderr: {:?}",
+                self.finished.as_ref().unwrap().stderr
+            );
+        }
         self.finished.as_ref().unwrap()
     }
 
@@ -800,29 +990,160 @@ fn observer_deliveries(directory: &Path) -> Vec<(String, i32, i32)> {
     rows
 }
 
-/// The isolation record of session `sid` (`~/Library/Logs/umbra/isolation/`).
-fn isolation_record(sid: i32) -> Vec<Value> {
-    let out = Command::new(fixture()).arg("home").output().unwrap();
-    let home = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let dir = home.join("Library/Logs/umbra/isolation");
-    let suffix = format!("-s{sid}.jsonl");
-    let mut matches: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
-        .unwrap_or_default();
-    matches.retain(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(&suffix))
-    });
-    matches.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-    let Some(path) = matches.last() else {
-        return Vec::new();
-    };
-    std::fs::read_to_string(path)
-        .unwrap()
+/// Read only the private run's actual parent collection observations.
+fn managed_record(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("managed.jsonl"))
+        .unwrap_or_default()
         .lines()
         .map(|l| serde_json::from_str(l).expect("every record line is one JSON object"))
+        .filter(|row: &Value| {
+            matches!(
+                row["event"].as_str(),
+                Some("managed-guard-completed" | "provider-parent-wait")
+            )
+        })
         .collect()
+}
+
+fn assert_managed_collection(tree: &Tree, outcome: &Outcome) {
+    let participant = |value: &Value, pid: i32, role: &str| {
+        let process = tree.rows.iter().find(|row| row.pid == pid).unwrap();
+        assert_eq!(value["pid"].as_i64(), Some(i64::from(pid)));
+        assert_eq!(value["role"], role);
+        let birth = value["birth"].as_array().unwrap();
+        assert_eq!(
+            birth[0].as_i64().unwrap() * 1_000_000 + birth[1].as_i64().unwrap(),
+            process.start_us,
+            "parent receipt must name the observed process instance"
+        );
+    };
+    let guards: Vec<_> = outcome
+        .record
+        .iter()
+        .filter(|row| row["event"] == "managed-guard-completed")
+        .collect();
+    assert_eq!(
+        guards.len(),
+        2,
+        "relay and guardian must each report actual collection"
+    );
+    for (pid, role, children) in [
+        (
+            tree.relay.unwrap(),
+            "Relay",
+            vec![(tree.guardian.unwrap(), "Guardian")],
+        ),
+        (
+            tree.guardian.unwrap(),
+            "Guardian",
+            vec![
+                (tree.supervisor, "Worker"),
+                (tree.cleanup_owner, "CleanupOwner"),
+            ],
+        ),
+    ] {
+        let records: Vec<_> = guards
+            .iter()
+            .filter(|row| row["writer_pid"].as_i64() == Some(i64::from(pid)))
+            .collect();
+        assert_eq!(records.len(), 1);
+        let details = &records[0]["details"];
+        participant(&details["participant"], pid, role);
+        assert_eq!(details["expired"], false);
+        assert_eq!(details["unresolved"], 0);
+        assert_eq!(details["opportunities_expired"], 0);
+        let collected = details["collected"].as_array().unwrap();
+        assert_eq!(collected.len(), children.len());
+        for (child, child_role) in children {
+            let receipts: Vec<_> = collected
+                .iter()
+                .filter(|receipt| receipt["participant"]["pid"].as_i64() == Some(i64::from(child)))
+                .collect();
+            assert_eq!(receipts.len(), 1);
+            participant(&receipts[0]["participant"], child, child_role);
+            let status = receipts[0]["status"].as_i64().unwrap() as i32;
+            assert_eq!(
+                status & 0x7f,
+                0,
+                "normal run must collect a normally exited helper"
+            );
+            if role == "Relay" {
+                assert_eq!(
+                    outcome.status,
+                    Some(status),
+                    "relay mirrors its collected guardian status"
+                );
+            }
+        }
+    }
+    let waits: Vec<_> = outcome
+        .record
+        .iter()
+        .filter(|row| row["event"] == "provider-parent-wait")
+        .collect();
+    assert!(
+        !waits.is_empty(),
+        "provider must have an actual parent receipt"
+    );
+    for row in waits {
+        assert_eq!(row["writer_pid"].as_i64(), Some(i64::from(tree.supervisor)));
+        participant(&row["receipt"]["owner"], tree.cleanup_owner, "CleanupOwner");
+        participant(&row["receipt"]["provider"], tree.platform, "Provider");
+        assert_eq!(row["receipt"]["status"], 0);
+    }
+}
+
+fn assert_guardian_collected_after_relay_loss(tree: &Tree, outcome: &Outcome) {
+    let records: Vec<_> = outcome
+        .record
+        .iter()
+        .filter(|row| {
+            row["event"] == "managed-guard-completed"
+                && row["writer_pid"].as_i64() == Some(i64::from(tree.guardian.unwrap()))
+        })
+        .collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "guardian must record its real child waits"
+    );
+    let details = &records[0]["details"];
+    assert_eq!(details["unresolved"], 0);
+    assert_eq!(details["expired"], false);
+    let same_process = |value: &Value, pid| {
+        let row = tree.rows.iter().find(|row| row.pid == pid).unwrap();
+        value["pid"].as_i64() == Some(i64::from(pid))
+            && value["birth"][0].as_i64().unwrap() * 1_000_000 + value["birth"][1].as_i64().unwrap()
+                == row.start_us
+    };
+    assert!(same_process(
+        &details["participant"],
+        tree.guardian.unwrap()
+    ));
+    assert!(
+        details["observed_exits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|peer| peer["role"] == "Relay" && same_process(peer, tree.relay.unwrap())),
+        "guardian must observe the actual relay instance ending"
+    );
+    let collected = details["collected"].as_array().unwrap();
+    assert_eq!(collected.len(), 2);
+    for (pid, role) in [
+        (tree.supervisor, "Worker"),
+        (tree.cleanup_owner, "CleanupOwner"),
+    ] {
+        let receipts: Vec<_> = collected
+            .iter()
+            .filter(|receipt| {
+                receipt["participant"]["role"] == role && same_process(&receipt["participant"], pid)
+            })
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        let status = receipts[0]["status"].as_i64().unwrap() as i32;
+        assert!(status & 0x7f != 0x7f, "a stopped child is not collected");
+    }
 }
 
 /// The `jobc` sampler's log (fixture `jobc` mode), by line kind.
@@ -1134,6 +1455,48 @@ fn sid1_p3_platform_killed() {
 /// survives the guardian's sweep, and the relay reports the supervisor's
 /// SIGKILL.
 #[test]
+#[cfg(feature = "test-managed-session")]
+fn own_session_worker_killed_with_a_stopped_provider() {
+    own_session_stopped_provider("OWN-P4", false);
+}
+
+#[test]
+#[cfg(feature = "test-exit-before-wait")]
+fn own_session_worker_exit_before_parent_wait() {
+    own_session_stopped_provider("OWN-P4-EXIT", true);
+}
+
+#[cfg(feature = "test-managed-session")]
+fn own_session_stopped_provider(case: &str, forced: bool) {
+    if !qualified() {
+        return;
+    }
+    let mut run = Run::start(case, true, false, 20_000, &["sleep"]);
+    std::thread::sleep(Duration::from_millis(500));
+    let tree = run.discover();
+    assert_ne!(tree.sid(tree.supervisor), 1);
+    assert_eq!(tree.sid(tree.supervisor), tree.guardian.unwrap());
+    signal(tree.journal, "STOP");
+    std::thread::sleep(Duration::from_millis(100));
+    signal(tree.supervisor, "KILL");
+    let marker = run.dir.join("worker-exit-before-wait");
+    let provider_marker = run.dir.join("provider-exit-before-wait");
+    let o = run.finish(Duration::from_secs(30));
+    if forced {
+        assert_eq!(std::fs::read(marker).unwrap(), b"exit-before-parent-wait\n");
+        assert_eq!(
+            std::fs::read(provider_marker).unwrap(),
+            b"exit-before-parent-wait\n"
+        );
+    }
+    assert!(
+        o.term_signal() == Some(SIGKILL) && o.survivors.is_empty(),
+        "worker status must be mirrored and no provider left running: {o:?}"
+    );
+    assert_nothing_survives(o);
+}
+
+#[test]
 fn sid1_p4_supervisor_killed_with_a_stopped_provider() {
     if !qualified() || !in_launchd_session() {
         return;
@@ -1187,6 +1550,7 @@ fn sid1_topology_status_and_record() {
     }
     for (what, pid) in [
         ("supervisor", tree.supervisor),
+        ("cleanup owner", tree.cleanup_owner),
         ("platform", tree.platform),
         ("journal", tree.journal),
         ("storage", tree.storage),
@@ -1196,25 +1560,12 @@ fn sid1_topology_status_and_record() {
         assert_eq!(tree.sid(pid), s, "{what} {pid} is in the run's session");
     }
     let o = run.finish(Duration::from_secs(30));
-    let outcome = o
-        .record
-        .iter()
-        .find(|v| v["event"] == "outcome")
-        .expect("an outcome line");
-    assert_eq!(outcome["cleanup"], "COMPLETE");
-    let supervisor_status = outcome["supervisor_status"].as_i64().unwrap() as i32;
-    assert_eq!(
-        o.status,
-        Some(supervisor_status),
-        "the relay mirrors the supervisor's status"
-    );
+    assert_managed_collection(&tree, o);
     assert_eq!(
         o.exit_code(),
         Some(1),
         "a failing program is umbra's exit 1, as before"
     );
-    assert_eq!(o.record.first().unwrap()["event"], "relay-start");
-    assert_eq!(o.record.last().unwrap()["event"], "guardian-reaped");
     assert_caller_group_untouched(o);
     assert_nothing_survives(o);
 }
@@ -1300,14 +1651,7 @@ fn sid1_killpg_with_a_stopped_tracer_leaves_nothing() {
         decoy_alive,
         "a same-named process outside the run's session was touched"
     );
-    if tree.guardian.is_some() {
-        let death = o
-            .record
-            .iter()
-            .find(|v| v["event"] == "relay-death")
-            .expect("the guardian recorded relay death");
-        assert_eq!(death["outcome"], "COMPLETE", "{death}");
-    }
+    assert_guardian_collected_after_relay_loss(&tree, o);
 }
 
 /// O9: an external terminating signal to the relay cancels the run; it is
@@ -1329,12 +1673,7 @@ fn sid1_sigterm_to_the_relay_cancels_the_run() {
     assert!(left.is_empty(), "the run survived its relay: {left:?}");
     assert_eq!(o.term_signal(), Some(15), "{o:?}");
     assert_caller_group_untouched(o);
-    let death = o
-        .record
-        .iter()
-        .find(|v| v["event"] == "relay-death")
-        .expect("the guardian recorded relay death");
-    assert_eq!(death["outcome"], "COMPLETE", "{death}");
+    assert_guardian_collected_after_relay_loss(&tree, o);
     // The guardian reports only members it enrolled; the finish census also
     // counts a launchd-parented zombie of the run that was never enrolled.
     assert!(
@@ -1344,9 +1683,8 @@ fn sid1_sigterm_to_the_relay_cancels_the_run() {
     );
 }
 
-/// Outside launchd's session nothing changes: no relay, no guardian; the
-/// supervisor is the launched process and the tracee is in the caller's
-/// session.
+/// Outside launchd's session every managed role and the tracee retain the
+/// caller's session.
 #[test]
 fn fresh_session_is_unchanged() {
     if !qualified() {
@@ -1355,11 +1693,9 @@ fn fresh_session_is_unchanged() {
     let mut run = Run::start("FRESH", true, false, 20_000, &["exit", "3"]);
     let launcher_sid = kv(&run.line("ISO LAUNCH", Duration::from_secs(10)), "sid").unwrap();
     let tree = run.discover();
-    assert!(
-        tree.guardian.is_none(),
-        "no guardian outside SID 1: {:?}",
-        tree.relay
-    );
+    let guardian = tree
+        .guardian
+        .expect("managed guardian in the caller session");
     assert!(!tree.debugservers.is_empty());
     for d in &tree.debugservers {
         let args = args_of(*d);
@@ -1368,10 +1704,26 @@ fn fresh_session_is_unchanged() {
             "debugserver {d} has {PIN} outside an isolated run: {args}"
         );
     }
-    assert_eq!(tree.sid(tree.supervisor), launcher_sid);
-    assert_eq!(tree.sid(tree.root), launcher_sid);
+    for pid in [
+        tree.relay.unwrap(),
+        guardian,
+        tree.supervisor,
+        tree.cleanup_owner,
+        tree.platform,
+        tree.journal,
+        tree.storage,
+        tree.root,
+        tree.root_tracer,
+    ] {
+        assert_eq!(
+            tree.sid(pid),
+            launcher_sid,
+            "managed role {pid} changed the caller session"
+        );
+    }
     let o = run.finish(Duration::from_secs(30));
     assert_eq!(o.exit_code(), Some(1), "{o:?}");
+    assert_managed_collection(&tree, o);
     assert_nothing_survives(o);
 }
 
@@ -1633,4 +1985,213 @@ fn f201_pipe_eof_isolated() {
     );
     assert_eq!(out.stdout, payload);
     eprintln!("f201_pipe_eof_isolated: exact bytes and stdout EOF at CLI exit");
+}
+
+/// Preserve the primary message and status measured on the frozen base CLI.
+#[test]
+fn missing_storage_preserves_base_cli_error() {
+    use std::os::unix::process::CommandExt;
+    if !qualified() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = registry(temp.path(), 25_000);
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    value["providers"]["storage"]["executable"] =
+        json!(temp.path().join("missing-storage").as_os_str().as_bytes());
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let invoke = |binary: &Path| {
+        let mut command = Command::new(binary);
+        command
+            .args(["run", "--registry"])
+            .arg(&path)
+            .arg("--workspace")
+            .arg(&workspace)
+            .args(["--experimental", "--local-dev", "--", "/usr/bin/true"])
+            .stdin(std::process::Stdio::null());
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                assert_ne!(libc::getsid(0), 1);
+                Ok(())
+            });
+        }
+        command.output().unwrap()
+    };
+    // Frozen b052 CLI: exit 1 with this exact primary message. Helpers retain
+    // their existing failure diagnostics; only the final primary is authoritative.
+    const PRIMARY: &str = "StorageUnavailable during provider.transport: No such file or directory (os error 2) (errno: None)";
+    let managed = invoke(&bin_dir().join("umbra"));
+    let stderr = String::from_utf8(managed.stderr).unwrap();
+    eprintln!("managed status={:?} stderr={stderr}", managed.status.code());
+    assert_eq!(managed.status.code(), Some(1));
+    let mut lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(lines.pop(), Some(PRIMARY), "original primary must be last");
+    for diagnostic in lines {
+        assert!(
+            [
+                PRIMARY,
+                "peer activity interrupted namespace preparation",
+                "unexpected end of file"
+            ]
+            .contains(&diagnostic),
+            "unexpected managed role diagnostic: {diagnostic}"
+        );
+    }
+    assert!(managed.stdout.is_empty());
+}
+
+// Ordinary-child fixtures exercise the actual finish path without a provider.
+fn reader_test_run() -> (Run, std::sync::mpsc::Sender<ReaderResult>) {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_owned();
+    std::fs::write(dir.join("umbra.status"), "0").unwrap();
+    let launcher = Command::new("/usr/bin/true").spawn().unwrap();
+    let (sender, reader) = std::sync::mpsc::channel();
+    (
+        Run {
+            dir,
+            _temp: Some(temp),
+            launcher,
+            sampler: None,
+            g0: None,
+            lines: Arc::new(Mutex::new(Vec::new())),
+            reader,
+            reader_waiting: None,
+            recorded: vec![],
+            session: None,
+            finished: None,
+            since_us: now_us(),
+            supervisor: None,
+            debuggers: vec![],
+        },
+        sender,
+    )
+}
+
+#[test]
+fn isolation_reader_delayed_publication() {
+    let (mut run, sender) = reader_test_run();
+    let (waiting, entered) = std::sync::mpsc::channel();
+    run.reader_waiting = Some(waiting);
+    let sink = run.lines.clone();
+    let log = run.dir.join("stderr.log");
+    let reader = std::thread::spawn(move || {
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        sender
+            .send(capture_reader(
+                std::io::Cursor::new(b"terminal-marker"),
+                &sink,
+                &log,
+            ))
+            .unwrap();
+    });
+    let captured = run.finish(Duration::from_secs(10)).stderr.clone();
+    reader.join().unwrap();
+    assert_eq!(captured, "terminal-marker");
+}
+
+#[test]
+fn isolation_reader_eof_terminal_bytes() {
+    let (mut run, sender) = reader_test_run();
+    let (input, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    input
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    std::io::Write::write_all(&mut writer, b"line\nunterminated").unwrap();
+    drop(writer);
+    sender
+        .send(capture_reader(
+            BufReader::new(input),
+            &run.lines,
+            &run.dir.join("stderr.log"),
+        ))
+        .unwrap();
+    assert_eq!(
+        run.finish(Duration::from_secs(10)).stderr,
+        "line\nunterminated"
+    );
+}
+
+#[test]
+fn isolation_reader_error_is_loud() {
+    let (mut run, sender) = reader_test_run();
+    struct FailingRead(bool);
+    impl std::io::Read for FailingRead {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 {
+                return Err(std::io::Error::other("injected read error"));
+            }
+            self.0 = true;
+            let bytes = b"known-prefix";
+            out[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+    sender
+        .send(capture_reader(
+            BufReader::new(FailingRead(false)),
+            &run.lines,
+            &run.dir.join("stderr.log"),
+        ))
+        .unwrap();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run.finish(Duration::from_secs(10));
+    }))
+    .is_err());
+    assert_eq!(run.finished.as_ref().unwrap().stderr, "known-prefix");
+    assert!(std::fs::read_to_string(run.dir.join("outcome.txt"))
+        .unwrap()
+        .contains("known-prefix"));
+}
+
+#[test]
+fn isolation_reader_disconnect_is_loud() {
+    let (mut run, sender) = reader_test_run();
+    run.lines.lock().unwrap().push("known-prefix".into());
+    drop(sender);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run.finish(Duration::from_secs(10));
+    }))
+    .is_err());
+    assert_eq!(run.finished.as_ref().unwrap().stderr, "known-prefix");
+}
+
+#[test]
+fn isolation_reader_deadline_exhausted() {
+    let end = Instant::now();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    assert!(reader_completion(&receiver, end, || end)
+        .unwrap_err()
+        .contains("deadline exhausted"));
+    sender
+        .send(ReaderResult {
+            result: Ok(()),
+            bytes: b"on-time".to_vec(),
+            published: end,
+        })
+        .unwrap();
+    assert_eq!(
+        reader_completion(&receiver, end, || end + Duration::from_secs(1)).unwrap(),
+        b"on-time"
+    );
+    sender
+        .send(ReaderResult {
+            result: Ok(()),
+            bytes: b"late".to_vec(),
+            published: end + Duration::from_nanos(1),
+        })
+        .unwrap();
+    assert!(reader_completion(&receiver, end, || end)
+        .unwrap_err()
+        .contains("after deadline"));
+    let (mut run, _sender) = reader_test_run();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run.finish(Duration::ZERO);
+    }))
+    .is_err());
 }

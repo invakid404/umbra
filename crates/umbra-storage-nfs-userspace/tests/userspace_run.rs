@@ -901,6 +901,133 @@ fn routed_run(scratch: &Path, host: &str, port: u16) -> Run {
     launch(scratch, host, port, &toy, &[], &[])
 }
 
+#[test]
+fn f302_nofollow_any_enforced_refusal() {
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    // The refusal and unchanged-state oracles also apply during routing probes.
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    for ancestor in root.ancestors() {
+        assert!(!std::fs::symlink_metadata(ancestor)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+    let program = fixture_binary(&root, "umbra-fix-302-refusal", "UMBRA_FIX_302_PATH");
+    let seed = b"f302 unchanged bytes\n";
+    let native = root.join("native.txt");
+    std::fs::write(&native, seed).unwrap();
+    std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let control = Command::new(&program).arg(&native).output().unwrap();
+    eprintln!(
+        "native raw control: status={:?}, {}, mode={:o}",
+        control.status.code(),
+        String::from_utf8_lossy(&control.stdout),
+        std::fs::metadata(&native).unwrap().permissions().mode() & 0o777
+    );
+    assert_eq!(std::fs::read(&native).unwrap(), seed);
+    assert!(control.status.success(), "{control:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&control.stdout).trim(),
+        "raw fchmodat rc=0 errno=0"
+    );
+    assert_eq!(
+        std::fs::metadata(&native).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let operand = workspace.join("out.txt");
+    std::fs::write(&operand, seed).unwrap();
+    std::fs::set_permissions(&operand, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_no_nfs_mount(&host, port, &[&root], "before f302");
+    let run = launch(&root, &host, port, &program, &[], &[]);
+    assert_no_nfs_mount(&host, port, &[&root], "after f302");
+    assert_ne!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("UnsupportedCapability during macos: *at flags 0x800"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("finished:"), "{}", run.stderr);
+    assert_eq!(std::fs::read(&operand).unwrap(), seed);
+    assert_eq!(
+        std::fs::metadata(&operand).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    // This is a base operand: refusal must not create a shadow override for
+    // either its bytes or metadata. Check the remote root first so an absent
+    // export cannot masquerade as an absent override.
+    let shadow = utility_shadow(&run, &operand);
+    assert!(
+        f302_shadow_is_absent(&host, port, &shadow),
+        "refused chmod created a shadow byte or metadata override"
+    );
+    assert_host_write_root_empty(&run);
+}
+
+// A failed observation is not absence. The run root must exist; only a
+// LOOKUP NOENT below it proves that no byte or metadata override was created.
+fn f302_shadow_is_absent(host: &str, port: u16, components: &[Vec<u8>]) -> bool {
+    assert!(components.len() > 4);
+    let mut config = RawTransportConfig::loopback(port);
+    config.host = host.to_owned();
+    config.limits.default_deadline = Deadline { millis: 10_000 };
+    let deadline = config.limits.default_deadline;
+    let mut transport = LibnfsRawTransport::connect(config).expect("connect to the fixture");
+    let mut handle = transport
+        .root_filehandle(deadline)
+        .expect("read remote root");
+    for (index, component) in components.iter().enumerate() {
+        let name = ComponentName::new(component.clone()).expect("component");
+        match transport.lookup(&handle, &name, AttrMask::STAT, deadline) {
+            Ok((next, _)) => handle = next,
+            Err(error) if f302_missing_shadow_component(index, &error) => return true,
+            Err(error) => {
+                panic!("shadow absence observation failed at component {index}: {error:?}")
+            }
+        }
+    }
+    false
+}
+
+fn f302_missing_shadow_component(
+    index: usize,
+    error: &umbra_storage_nfs_userspace::error::FacadeError,
+) -> bool {
+    use umbra_storage_nfs_userspace::error::{FacadeError, Nfs4Status};
+    use umbra_storage_nfs_userspace::transport::OpCode;
+    index >= 4
+        && matches!(error, FacadeError::Protocol(error)
+            if error.status == Nfs4Status::NOENT
+                && error.op == OpCode::Lookup
+                && error.index == 1)
+}
+
+#[test]
+fn f302_absence_rejects_observation_errors() {
+    use umbra_storage_nfs_userspace::error::{FacadeError, Nfs4Status, TransportError};
+    use umbra_storage_nfs_userspace::transport::OpCode;
+
+    let missing = FacadeError::protocol(Nfs4Status::NOENT, OpCode::Lookup, 1);
+    assert!(f302_missing_shadow_component(4, &missing));
+    assert!(f302_missing_shadow_component(5, &missing));
+    for index in 0..4 {
+        assert!(!f302_missing_shadow_component(index, &missing));
+    }
+    for error in [
+        FacadeError::Transport(TransportError::Connect("unreachable".into())),
+        FacadeError::protocol(Nfs4Status::ACCESS, OpCode::Lookup, 1),
+        FacadeError::protocol(Nfs4Status::NOENT, OpCode::PutFh, 0),
+        FacadeError::protocol(Nfs4Status::NOENT, OpCode::Lookup, 2),
+    ] {
+        assert!(!f302_missing_shadow_component(4, &error));
+    }
+}
+
 /// The edge fixture again, copied to a basename of its own, for the cases whose
 /// tracee `exec`s a **different image**.
 ///
@@ -1354,16 +1481,44 @@ fn shadow_path(run: &Run) -> Vec<Vec<u8>> {
 /// before any payload is looked at. Every failure panics rather than answering
 /// `false`: a log this cannot read is not a log without a completion record.
 fn journal_records_completion(run: &Run) -> bool {
-    journal_has_lifecycle(run, |lifecycle| {
-        matches!(lifecycle, JournalLifecycle::RunCompleted { .. })
-    })
+    let (recovery, records) = journal_records(run);
+    if let Some(custody) = recovery.custody {
+        // Complete custody also settles cleanup after logical failure. Only a
+        // prepared observed root result records normal run completion.
+        let observed_root = records.iter().any(|record| {
+            matches!(&record.payload, JournalPayload::Custody(record)
+                if matches!(record.state, umbra_core::CustodyPhase::FinishPrepared {
+                    root_result, ..
+                } if root_result != i32::MIN))
+        });
+        recovery.clean
+            && observed_root
+            && matches!(
+                custody.record.state,
+                umbra_core::CustodyPhase::Complete { .. }
+            )
+    } else {
+        records.iter().any(|record| {
+            matches!(
+                record.payload,
+                JournalPayload::Lifecycle(JournalLifecycle::RunCompleted { .. })
+            )
+        })
+    }
 }
 
 fn journal_has_lifecycle(run: &Run, predicate: impl Fn(&JournalLifecycle) -> bool) -> bool {
+    journal_records(run).1.iter().any(|record| {
+        matches!(&record.payload,
+        JournalPayload::Lifecycle(lifecycle) if predicate(lifecycle))
+    })
+}
+
+fn journal_records(run: &Run) -> (umbra_core::RecoveryState, Vec<umbra_core::JournalRecord>) {
     let control = run.state_root().join("journal");
     let directory = PhysicalPath(BytePath::new(control.as_os_str().as_bytes().to_vec()).unwrap());
     let mut journal = FileJournal::new();
-    journal
+    let recovery = journal
         .open(&JournalOpenRequest {
             control: JournalControlBinding {
                 run_id: run.run_id,
@@ -1376,17 +1531,12 @@ fn journal_has_lifecycle(run: &Run, predicate: impl Fn(&JournalLifecycle) -> boo
             },
         })
         .unwrap_or_else(|e| panic!("opening {} read-only: {e}", control.display()));
-    let completed = journal
+    let records = journal
         .replay(Sequence(0))
         .unwrap_or_else(|e| panic!("replaying {}: {e}", control.display()))
         .map(|record| record.unwrap_or_else(|e| panic!("undecodable journal record: {e}")))
-        .any(|record| {
-            matches!(
-                record.payload,
-                JournalPayload::Lifecycle(ref lifecycle) if predicate(lifecycle)
-            )
-        });
-    completed
+        .collect();
+    (recovery, records)
 }
 
 /// Every NFS filesystem this host currently has mounted, as `(from, on)`.
@@ -8315,15 +8465,32 @@ fn slate_run_members(
     Ok(members)
 }
 
+// #324: green master full-test spans were 19.333–44.855 s (runs
+// 44969696993, 46143299654, 46335260290). Quiet-admitted routed comparisons
+// were 25.854–53.954 s; another hit 60 s at 360/400 records. 120 s gives
+// 2.224x the longest completed comparison; later host load can still cut loudly.
+const OFD_RACE_EXECUTION_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+// #324: the same green runs measured 23.191–46.217 s full-test spans.
+// Quiet-admitted routed comparisons were 33.757–44.097 s; another hit 60 s
+// at 210/400 writes (roughly 114 s projected). 180 s gives 4.082x the longest
+// completed comparison. That projection sizes margin, not guaranteed throughput.
+const FOUR_HUNDRED_WRITES_EXECUTION_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(180);
+
 /// `slate_bounded` with a rank-11 watch: same 60-second deadline.
 fn slate_watched(command: &mut Command, evidence: &Path, watch: &SlateWatch) -> SlateOutput {
-    let (output, timed_out) = slate_launch(
-        command,
-        evidence,
-        std::time::Duration::from_secs(60),
-        Some(watch),
-    );
+    slate_watched_for(command, evidence, watch, std::time::Duration::from_secs(60))
+}
+fn slate_watched_for(
+    command: &mut Command,
+    evidence: &Path,
+    watch: &SlateWatch,
+    timeout: std::time::Duration,
+) -> SlateOutput {
+    let (output, timed_out) = slate_launch(command, evidence, timeout, Some(watch));
     if timed_out {
+        eprintln!("external execution deadline elapsed (limit: {timeout:?})");
         slate_cleanup_failure("external execution deadline elapsed".into());
     }
     output
@@ -8332,6 +8499,7 @@ fn slate_bounded(command: &mut Command, evidence: &Path) -> SlateOutput {
     let (output, timed_out) =
         slate_bounded_for(command, evidence, std::time::Duration::from_secs(60));
     if timed_out {
+        eprintln!("external execution deadline elapsed (limit: 60s)");
         slate_cleanup_failure("external execution deadline elapsed".into());
     }
     output
@@ -9917,15 +10085,14 @@ fn slate_c10_10_fork_helper_refusal() {
         digest.status.success(),
         "native.rs SHA-256 prerequisite failed"
     );
-    // Re-characterized after merging #300 (internal resume/stop accounting) into
-    // #247 (packed-spawn layout qualification and child-snapshot lifecycle
-    // assertions): the complete single_thread function and its Delivery::Fork
-    // and WaitPlan::Park call sites are byte-identical to base 55c6c248. The
-    // structural unit and native/routed refusal run below retain the existing
-    // classification and runtime-witness limitation.
+    // Re-characterized for bounded stop headers: the complete
+    // single_thread function and its Delivery::Fork and WaitPlan::Park call
+    // sites are byte-identical to base f1b8472c. The guard unit and native/routed
+    // refusal retain the existing classification, writer-reopen oracle and
+    // runtime-witness limitation.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("a1a719e61f08f7ad41ac836e85886f8e1ef76bc6fffef6967200e58217b27ce1"),
+        Some("8891ec14ce9337024a73efa0a830028d9fe47ab7dbf9a44cf6a5cfcab6e2999d"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -10321,6 +10488,14 @@ fn expected_spawn_capture() -> String {
 }
 
 fn slate_spawn_routed(spawn: &SlateSpawn, mode: &str, names: &[&str]) -> SlateRouted {
+    slate_spawn_routed_for(spawn, mode, names, std::time::Duration::from_secs(60))
+}
+fn slate_spawn_routed_for(
+    spawn: &SlateSpawn,
+    mode: &str,
+    names: &[&str],
+    timeout: std::time::Duration,
+) -> SlateRouted {
     let (host, port) = fixture().expect("live Ganesha required; no skipped qualification");
     let workspace = spawn.scratch.path().join("workspace");
     let state = spawn.scratch.path().join("state");
@@ -10353,7 +10528,7 @@ fn slate_spawn_routed(spawn: &SlateSpawn, mode: &str, names: &[&str]) -> SlateRo
                 spawn.evidence.join("guardian"),
             );
     }
-    let output = slate_watched(
+    let output = slate_watched_for(
         command
             .env("UMBRA_SPAWN_LOG", "1")
             .envs(
@@ -10375,6 +10550,7 @@ fn slate_spawn_routed(spawn: &SlateSpawn, mode: &str, names: &[&str]) -> SlateRo
             .arg(&spawn.helper),
         &spawn.evidence.join("routed"),
         &watch,
+        timeout,
     );
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let cleanup = std::fs::read_to_string(spawn.evidence.join("routed.cleanup"))
@@ -12190,7 +12366,7 @@ fn a_parent_and_its_spawned_child_writing_one_descriptor_at_once_lose_no_record(
         Some(&expected),
         "native control records"
     );
-    let routed = slate_spawn_routed(&spawn, "ofd-race", &["out.txt"]);
+    let routed = slate_spawn_routed_for(&spawn, "ofd-race", &["out.txt"], OFD_RACE_EXECUTION_LIMIT);
     let stored = routed.object("out.txt").map(<[u8]>::to_vec);
     let intact = stored.as_deref().and_then(race_records).as_ref() == Some(&expected);
     let completed = slate_two_exit_completion(&routed);
@@ -14390,9 +14566,7 @@ fn f214_native_mount_identity_preserved() {
 }
 
 fn f214_metadata_case(mode: &str) -> Option<RunId> {
-    let Some(root) = slate_evidence() else {
-        return None;
-    };
+    let root = slate_evidence()?;
     let evidence = root.join(format!("f214_{mode}"));
     slate_fresh_dir(&evidence);
     let scratch = tempfile::tempdir().unwrap();
@@ -17317,6 +17491,15 @@ fn fix_274_identity_and_status_controls() {
 // #196: each native/routed pair crosses a replay-capacity boundary. The
 // existing slate harness retains both raw readings and proves writer release.
 fn fix_196_writes(mode: &str, count: usize, size: usize, exits: usize) {
+    fix_196_writes_for(mode, count, size, exits, std::time::Duration::from_secs(60));
+}
+fn fix_196_writes_for(
+    mode: &str,
+    count: usize,
+    size: usize,
+    exits: usize,
+    timeout: std::time::Duration,
+) {
     let Some(mut spawn) = slate_spawn(&format!("fix-196-{mode}")) else {
         return;
     };
@@ -17362,7 +17545,7 @@ fn fix_196_writes(mode: &str, count: usize, size: usize, exits: usize) {
         expected.len()
     );
     let started = std::time::Instant::now();
-    let routed = slate_spawn_routed(&spawn, mode, &["out.txt"]);
+    let routed = slate_spawn_routed_for(&spawn, mode, &["out.txt"], timeout);
     let routed_elapsed = started.elapsed().as_secs_f64();
     let complete = routed.run.status == Some(0)
         && routed.run.stderr.contains(&format!(
@@ -17390,7 +17573,7 @@ fn fix_196_writes(mode: &str, count: usize, size: usize, exits: usize) {
 
 #[test]
 fn fix_196_four_hundred_small_writes_complete() {
-    fix_196_writes("many", 400, 6, 1);
+    fix_196_writes_for("many", 400, 6, 1, FOUR_HUNDRED_WRITES_EXECUTION_LIMIT);
 }
 #[test]
 fn fix_196_cumulative_payload_exceeds_replay_budget() {

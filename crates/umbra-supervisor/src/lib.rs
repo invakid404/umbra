@@ -35,10 +35,28 @@ pub mod base;
 /// The production directory encoder and its per-syscall buffer binding.
 pub mod directory;
 mod events;
+#[cfg(target_os = "macos")]
+pub mod managed_dispatch;
+#[cfg(target_os = "macos")]
+pub mod managed_entry;
+pub mod managed_finish;
+pub mod managed_input;
+pub mod managed_observer;
+pub mod namespace_owner;
+mod native_admission;
+
+#[cfg(test)]
+extern crate self as umbra_supervisor;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/mod.rs"]
+mod native_test_support;
 /// Open file descriptions routed descriptors share across fork and spawn.
 mod ofd;
 /// Staged composition of one command run.
 pub mod run;
+#[cfg(target_os = "macos")]
+pub mod run_owner;
 /// Runtime rendering of the single Seatbelt policy template.
 pub mod sandbox;
 mod spawn;
@@ -333,7 +351,7 @@ mod filesystem;
 pub struct Supervisor {
     terminal_journal: Option<crate::shutdown_journal::TerminalJournal>,
     platform: PlatformSession,
-    namespace: Box<dyn NamespaceSession + Send>,
+    namespace: namespace_owner::NamespaceOwner,
     agent: Option<Box<dyn Agent>>,
     state: SupervisorState,
     budget: Option<RunBudget>,
@@ -342,6 +360,7 @@ pub struct Supervisor {
     root_status: Option<ExitStatus>,
     renew_at: Option<Instant>,
     operations: BTreeMap<ThreadId, OperationId>,
+    native_admission: native_admission::Admission,
     filesystem_sequence: u64,
     filesystem_queries: crate::filesystem::FilesystemQueries,
     spawns: crate::spawn::PendingSpawns,
@@ -418,7 +437,7 @@ pub struct SupervisorParts {
     /// Platform.
     pub platform: PlatformSession,
     /// Namespace.
-    pub namespace: Box<dyn NamespaceSession + Send>,
+    pub namespace: namespace_owner::NamespaceOwner,
     /// Agent, absent for a raw command run.
     pub agent: Option<Box<dyn Agent>>,
     /// State.
@@ -450,6 +469,31 @@ impl Supervisor {
         namespace: Box<dyn NamespaceSession + Send>,
         agent: Option<Box<dyn Agent>>,
     ) -> Self {
+        Self::assemble(run_id, platform, namespace.into(), agent)
+    }
+
+    /// Assemble a registered worker using retained namespace custody.
+    #[cfg(target_os = "macos")]
+    pub fn with_run_owner(
+        run_id: RunId,
+        platform: PlatformSession,
+        owner: run_owner::RunOwner,
+        agent: Option<Box<dyn Agent>>,
+    ) -> Self {
+        Self::assemble(
+            run_id,
+            platform,
+            namespace_owner::NamespaceOwner::Managed(Box::new(owner)),
+            agent,
+        )
+    }
+
+    fn assemble(
+        run_id: RunId,
+        platform: PlatformSession,
+        namespace: namespace_owner::NamespaceOwner,
+        agent: Option<Box<dyn Agent>>,
+    ) -> Self {
         Self {
             terminal_journal: None,
             platform,
@@ -467,6 +511,7 @@ impl Supervisor {
             root_status: None,
             renew_at: None,
             operations: BTreeMap::new(),
+            native_admission: native_admission::Admission::default(),
             filesystem_sequence: 0,
             filesystem_queries: Default::default(),
             spawns: Default::default(),

@@ -218,8 +218,11 @@ Use a fresh `UMBRA_SLATE_EVIDENCE` directory, the live userspace Ganesha fixture
 and `UMBRA_INTEGRATION_REQUIRED=1`. Run through the serial wrapper while the
 shared runner is idle, with at least 5 GiB free. Select one
 `slate_r10_deferred_` test with `--exact --nocapture`. Each leaf uses the
-existing 60-second launcher and 10-second cleanup grace, running its native
-control before its routed comparison. Evidence includes native/routed streams,
+existing 60-second launcher, running its native control before its routed
+comparison. Timeout or census-error cleanup uses a separate grace of
+`9 + 4 * max(D, 1)` seconds after debugger drain, where `D` is the recorded
+debugger count. Normal-exit cleanup keeps a 10-second grace, paused during
+debugger drain when remaining members require it. Evidence includes native/routed streams,
 cleanup and census records, independent NFS objects, run ID and resume output.
 No mounted-NFS run is needed. Missing census evidence does not qualify cleanup.
 
@@ -304,8 +307,10 @@ umbra-storage-nfs-userspace --features mutation-probe-spawn-lifecycle --example
 umbra243relay`. The guardian fault cases require a COMPLETE sweep, independent
 child-identity disappearance and CLEAN cleanup without harness kills. Retained local
 readings passed the provider-loss, unregistered-child, copyout-failure and
-free-failure guardian cases. CI selects all four with
-`mutation-probe-spawn-lifecycle`; a COMPLETE sweep alone does not establish reap.
+free-failure guardian cases. Those historical readings did not establish actual
+parent collection. CI now selects only the unregistered-child case; the provider,
+copyout and free-failure loss cases remain excluded because they leave
+launchd-parented zombies. A COMPLETE sweep alone does not establish reap.
 
 ## Quiet-program regression fixtures
 
@@ -316,7 +321,8 @@ tests compile these fixtures themselves and run native controls before traced
 comparisons. The CLI requires Code(0) for an 8-second quiet interval; the native
 platform test requires Idle across child/exec phases and all exits successful.
 These tests require macOS arm64, a C compiler and debugger permission. They do
-not qualify arbitrary-duration runs beyond the platform session watchdog.
+not qualify arbitrary workloads. The platform has no default session-age or
+inactivity limit; an explicitly configured watchdog is a separate mechanism.
 
 ## Inherited stdio controls (#201)
 

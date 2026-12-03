@@ -1054,6 +1054,9 @@ impl SyscallAbi for DarwinArm64Abi {
                 }
             }
             467 => {
+                // AT_SYMLINK_NOFOLLOW_ANY (0x800) remains an exact refusal,
+                // including combinations with AT_SYMLINK_NOFOLLOW (0x20).
+                // Accepting it here would not provide overlay Chmod support.
                 let flags = at_flags(get(regs, 3)?, AT_SYMLINK_NOFOLLOW)?;
                 FsOp::Chmod {
                     dir: dir_ref(get(regs, 0)?),
@@ -1578,6 +1581,36 @@ mod tests {
     /// The literal AT_FDCWD register value, spelled out rather than derived
     /// from the constant under test.
     const CWD: u64 = -2i32 as u32 as u64;
+
+    #[test]
+    fn f302_fchmodat_flag_matrix() {
+        for flags in [0x800, 0x820, 0x4800, 0x4820, 0x4000] {
+            let mut memory = strings();
+            let err = DarwinArm64Abi
+                .decode_entry(&entry(467, [CWD, ABS, 0o600, flags, 0]), &mut memory)
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::UnsupportedCapability);
+            assert_eq!(err.operation, "macos");
+            assert_eq!(err.context, format!("*at flags {flags:#x}"));
+            assert_eq!(err.errno, None);
+            assert_eq!(memory.reads, 0, "refusal must precede path reads");
+        }
+        for (flags, follow) in [(0, true), (0x20, false)] {
+            let mut memory = strings();
+            assert_eq!(
+                DarwinArm64Abi
+                    .decode_entry(&entry(467, [CWD, ABS, 0o600, flags, 0]), &mut memory)
+                    .unwrap(),
+                Some(FsOp::Chmod {
+                    dir: DirRef::Cwd,
+                    path: BytePath::new(b"/abs/one".to_vec()).unwrap(),
+                    mode: 0o600,
+                    follow,
+                })
+            );
+            assert!(memory.reads > 0);
+        }
+    }
 
     #[test]
     fn dirfd_relative_syscalls_decode_their_declared_operands() {

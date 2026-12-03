@@ -37,6 +37,45 @@ mounted adapter is a separate boundary at
 [umbra-storage-nfs](../umbra-storage-nfs/README.md); the contract this crate
 implements is [umbra-storage](../umbra-storage/README.md).
 
+## Managed-run custody and completion
+
+Managed macOS runs use this storage provider with a host-side journal and
+separate process-cleanup custody. Releasing the storage writer lease is not
+proof that the native provider and its children were collected.
+
+The shared `journal_records_completion` reader in `userspace_run.rs` accepts
+legacy `RunCompleted` records. For managed runs it instead requires a clean
+journal, a latest custody record of `Complete` with both closure proofs set,
+and a `FinishPrepared` record carrying an observed root exit rather than the
+supervisor-failure sentinel `i32::MIN`. Cleanup without an observed root result
+therefore does not become logical run completion. Historical `RunCompleted`
+descriptions below record the earlier journal format; current completion
+assertions use this shared reader.
+
+Durable managed recovery is also exercised against an explicitly selected raw
+storage descriptor in the overlay custody tests. Set
+`UMBRA_CUSTODY_REGISTRY_REQUIRED=1` and
+`UMBRA_CUSTODY_STORAGE_DESCRIPTOR` to that descriptor's JSON file; the fixture
+requires userspace capabilities, an admitted writer lease, and no kernel-visible
+root. Its journal remains host-side. The managed-library failed-closure test
+uses the same selection and the routed 12-second provider timeout. These checks
+cover persisted custody and refusal of competing writers; they do not convert
+unconfirmed process cleanup into a released obligation.
+
+Managed cleanup activation is implemented. The final local performance series
+passed the owner's whole-invocation and admission criteria with zero guard,
+protocol and deadline failures; original stage misses remain follow-up costs.
+See the [performance report](../../experiments/fixtures/umbra-fix-299b-performance/checkpoint12-acceptance.md)
+for retained distributions and the accepted descriptor census limitations.
+The region-cap writer-reopen and exact shutdown cases subsequently passed.
+C15's original diagnostic assertion also passed after typed errors were
+preserved; its oracle was not weakened or re-pinned. Earlier failed readings
+remain historical evidence. The historical after-root-exit tree failure is
+tracked separately in #314; the pre-GO preparation failure was repaired.
+Hosted endpoint socket provenance and self-hosted SID-1 checkpoint failures
+remain CI qualification obligations. Local filesystem success does not settle
+those findings or qualify the known provider-loss residuals.
+
 ## Packed-spawn qualification
 
 The `fix_243_*` and rank-11 cases in `tests/userspace_run.rs` compare native
@@ -54,7 +93,9 @@ Packed spawn uses the platform's exact reviewed layout contract: current
 refused. See the [platform matrix and requalification procedure](../umbra-platform-macos/README.md#packed-spawn-descriptors-experimental).
 The 54 cases exercise their qualified bodies directly: 24 ordinary
 cases, 29 lifecycle-feature cases, and the #205 fork-window SETSID refusal.
-Qualification covers 51 of these 54 arms. The three guardian provider-loss
+The earlier qualification covered 51 of these 54 arms; the managed-run failures
+above prevent carrying that count forward as a complete current qualification.
+The three guardian provider-loss
 arms are blocked by [#303](https://github.com/invakid404/umbra/issues/303)
 and kept, with unchanged bodies and oracles, out of CI until that defect is fixed.
 The separate `fix_243_provider_loss_no_spawn_reading` and
@@ -77,8 +118,8 @@ profile-refusal reading is not positive coverage.
 The optional `mutation-probe-spawn-lifecycle` feature enables lifecycle fault
 tests. CI builds both the CLI and platform provider with that feature and
 builds the `umbra243relay` example for guardian cases. The selected tests cover
-registered cleanup, policy and completion failures, guardian-contained provider
-loss, overlapping backing regions, the 16-token cap, repeated mapping release,
+registered cleanup, policy and completion failures, guardian handling of an
+unregistered child, overlapping backing regions, the 16-token cap, repeated mapping release,
 and allocation/write errors. Tests retain ownership observations separately from
 cleanup results. Guardian completion does not prove a child was reaped;
 provider-loss comparisons outside the guardian remain distinct
@@ -187,7 +228,8 @@ that same path. The selected root must not already contain `C15-01`. Missing
 optional prerequisites return before creating it; `UMBRA_INTEGRATION_REQUIRED=1`
 makes missing prerequisites fail.
 Run the named case through the serial-test wrapper while the runner is idle.
-It reuses the 60-second slate launcher and 10-second cleanup grace, requires
+It reuses the 60-second slate launcher and its cleanup grace
+(10 seconds on normal exit; debugger-count-based after a timeout or census error), requires
 clean reap with no zombies, and retains source/binary identities, stdout/stderr,
 census, cleanup and disposition records. CI builds both binaries, runs the case
 in its baseline suite and uploads the evidence. Locking, readlink, PATH search
@@ -217,8 +259,8 @@ by the other, and one-session-one-Umbra admission remains product-wide.
 - **Protocol ownership is not writer authority.** A successful `RENEW` proves the
   NFS lease is alive. It never authorises taking over an abandoned session.
   `error::AuthorityError` is a separate domain for exactly that reason.
-- **Locking:** the M2 syscall contract (design snapshot `docs/design/syscall-matrix.md`,
-  not tracked in this repository) defers `flock` to an M2 gate and admits only
+- **Locking:** the M2 syscall contract (design snapshot `docs/design/syscall-matrix.md`)
+  defers `flock` to an M2 gate and admits only
   `fcntl` record locks meanwhile, so the only locks in scope are NFSv4.0
   **advisory** byte-range record locks. `LOCK` and `LOCKU` are frozen in the
   transport facade so the M2 gate does not reopen the seam; no consumer path in
@@ -274,10 +316,10 @@ about whether the server acted on it, so `DeadlineExpired` classifies
 
 Three rules shape it.
 
-1. **Illegal transitions do not compile.** A `ConfirmedClient` is reachable only
+1. **Ownership and confirmation constrain transitions.** A `ConfirmedClient` is reachable only
    through a `SETCLIENTID_CONFIRM` the server accepted; an `OwnerLease` is consumed
-   by its OPEN attempt; `close` consumes the `OpenFile`; an unconfirmed open's
-   `stateid()` keeps refusing. None of these is a runtime guard. Seqid authority
+   by its OPEN attempt; `close` consumes the `OpenFile`. An unconfirmed open's
+   `stateid()` refuses access through a runtime check. Seqid authority
    is not duplicable either: `OwnerSequence`, `OwnerLease` and `LockOwnerLease`
    implement neither `Clone` nor `Copy`, because a copy is a second claim on one
    owner's counter — two copies would issue the same seqid, and poisoning one
@@ -876,6 +918,17 @@ at or above 4096, which the kernel's own range can no longer reach.
 
 ### Unsupported operations
 
+The macOS provider refuses `fchmodat` with `AT_SYMLINK_NOFOLLOW_ANY` before
+constructing an overlay operation. Flags `0x800`, `0x820`, an unknown bit alone,
+and combinations with that unknown bit return `UnsupportedCapability`; `0` and
+`0x20` retain decoder acceptance. Decoder acceptance does not imply routed
+`Chmod` support. See the [provider flag matrix](../umbra-platform-macos/README.md)
+for the exact boundary and the distinction between raw calls and libc retries.
+`f302_nofollow_any_enforced_refusal` first observes the raw native success on a
+path without symlinks, then checks the enforced refusal and unchanged file mode
+and bytes through host and effective userspace views. The separate pass-through
+fixture is a native-equivalence control, not evidence of routed chmod support.
+
 The entries distinguish explicit refusals, kernel-bare calls and operations
 whose post-effect checks can stop the run. Read this before assuming an
 operation is covered; adding one to the interposer is not sufficient, because
@@ -1024,8 +1077,20 @@ export UMBRA_SLATE_EVIDENCE="$(mktemp -d /tmp/umbra-slate.XXXXXX)"
 
 Set `UMBRA_SERIAL_TEST` to the path of your serial wrapper; it is a local test prerequisite. C10-10 builds its guard-test
 executable before entering the bounded execution window; build failure is a
-prerequisite failure. The launcher uses a 60-second execution deadline and a
-10-second cleanup grace (`slate_bounded`/`slate_bounded_for`). The group-scoped census permits at most three attempts for missing readings,
+prerequisite failure. The launcher defaults to a 60-second execution deadline.
+The routed 400-record parent/child race uses 120 seconds, and the routed
+four-hundred-small-writes regression uses 180 seconds; their native controls
+and reopen checks retain 60 seconds. These finite limits preserve loud failure
+with partial evidence on expiry. After a timed-out launch returns from cleanup,
+the caller prints `external execution deadline elapsed (limit: …)` to stderr
+before queuing the failure. The line survives a later completion assertion
+that fails before the queued failures are reported; a test whose output carries that line was cut by its limit.
+The constants in `userspace_run.rs` record
+measured durations and sizing margins (Refs #324).
+Timeout or census-error cleanup has a separate grace of
+`9 + 4 * max(D, 1)` seconds after debugger drain, where `D` is the recorded
+debugger count. Normal-exit cleanup keeps a 10-second grace; if remaining
+members require debugger drain, that grace pauses during the drain. The group-scoped census permits at most three attempts for missing readings,
 each capped at 400ms including a 100ms kill/reap reserve and by the phase
 deadline. Completed readings return immediately; cleanup actions may produce
 progress observations while grace remains. Terminal failure or exhausted
@@ -1220,6 +1285,12 @@ surfacing on a live run. Regenerate deliberately with `UMBRA_GOLDEN_UPDATE=1` an
 review the diff.
 
 ## Tests
+
+`tests/workflow_evidence.rs` checks the slate CI evidence roots, consumers and
+artifact names against an explicit reference inventory. It evaluates two attempts
+of one run and rejects stale, missing, duplicate or unexpected references. This
+ordinary test needs no live server; it checks workflow isolation, not the routed
+cases themselves.
 
 `cargo test -p umbra-storage-nfs-userspace` runs the unit tests, the golden and
 provider-template suites, `tests/fake_fault_matrix.rs`,
@@ -1673,7 +1744,8 @@ The existing live-server configuration, `UMBRA_SLATE_EVIDENCE`, and
 `UMBRA_INTEGRATION_REQUIRED=1` are required for qualification. CI builds the
 fixture and includes all five cases in the baseline userspace invocation.
 Each case uses the existing slate launcher with a 30-second execution deadline
-and 10-second cleanup grace, retains logs and journal evidence, and independently
+and the same cleanup grace (10 seconds on normal exit; debugger-count-based after a timeout or census error),
+retains logs and journal evidence, and independently
 checks server bytes and the unchanged host namespace. Evidence directories must
 be fresh. Mutation-probe invocations do not qualify these baseline statuses.
 
@@ -1698,7 +1770,8 @@ Use a fresh `UMBRA_SLATE_EVIDENCE` directory, the live userspace Ganesha fixture
 and `UMBRA_INTEGRATION_REQUIRED=1`. Run through the serial wrapper while the
 shared runner is idle, with at least 5 GiB free. Select one
 `slate_r10_deferred_` test with `--exact --nocapture`. Each leaf uses the
-existing 60-second launcher and 10-second cleanup grace, running its native
+existing 60-second launcher and its cleanup grace
+(10 seconds on normal exit; debugger-count-based after a timeout or census error), running its native
 control before its routed comparison. Evidence includes native/routed streams,
 cleanup and census records, independent NFS objects, run ID and resume output.
 No mounted-NFS run is needed. Missing census evidence does not qualify cleanup.
