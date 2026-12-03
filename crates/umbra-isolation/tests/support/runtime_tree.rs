@@ -152,6 +152,8 @@ struct Config {
     case: Case,
     #[serde(default)]
     order: bool,
+    #[serde(default)]
+    hello_order: bool,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Reading {
@@ -292,9 +294,14 @@ fn connections(
     local: Role,
     listener: &UnixListener,
 ) -> io::Result<BTreeMap<Role, UnixStream>> {
+    let config: Config = read(root, "config")?.ok_or_else(|| invalid("missing config"))?;
     let mut streams = BTreeMap::new();
     for peer in peers(local).into_iter().filter(|peer| *peer > local) {
         let mut stream = UnixStream::connect(root.join(name("socket", peer)))?;
+        if config.hello_order && local == Role::Caller && peer == Role::Relay {
+            write(root, "hello-held", &true)?;
+            wait(root, || Ok(root.join("hello-empty").exists()))?;
+        }
         stream.write_all(&[local as u8])?;
         streams.insert(peer, stream);
     }
@@ -307,7 +314,17 @@ fn connections(
             Ok((mut stream, _)) => {
                 stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                 let mut byte = [0];
-                stream.read_exact(&mut byte)?;
+                let result = stream.read_exact(&mut byte);
+                if config.hello_order
+                    && local == Role::Relay
+                    && result
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                {
+                    eprintln!("HELLO_ORDER_EMPTY Caller->Relay WouldBlock");
+                    write(root, "hello-empty", &true)?;
+                }
+                result?;
                 let peer = *ROLES
                     .get(byte[0] as usize)
                     .ok_or_else(|| invalid("unknown fixture peer"))?;
@@ -1001,7 +1018,7 @@ fn ordered_provider(root: &Path, config: &Config, local: Participant) -> io::Res
 }
 
 pub fn run(case: Case) -> io::Result<()> {
-    run_inner(case, false)
+    run_inner(case, false, false)
 }
 
 pub fn run_ordered_trigger(case: Case) -> io::Result<()> {
@@ -1009,7 +1026,7 @@ pub fn run_ordered_trigger(case: Case) -> io::Result<()> {
         case,
         Case::ShutdownError | Case::Unwind | Case::Cancellation
     ));
-    run_inner(case, true)
+    run_inner(case, true, false)
 }
 
 pub fn run_ordered(emergency: bool) -> io::Result<()> {
@@ -1020,10 +1037,15 @@ pub fn run_ordered(emergency: bool) -> io::Result<()> {
             Case::Normal
         },
         true,
+        false,
     )
 }
 
-fn run_inner(case: Case, order: bool) -> io::Result<()> {
+pub fn run_hello_before_write() -> io::Result<()> {
+    run_inner(Case::RelayStalled, false, true)
+}
+
+fn run_inner(case: Case, order: bool, hello_order: bool) -> io::Result<()> {
     let directory = tempfile::Builder::new()
         .prefix("u-tree-")
         .tempdir_in("/tmp")?;
@@ -1038,6 +1060,7 @@ fn run_inner(case: Case, order: bool) -> io::Result<()> {
         clock: clock.path(),
         case,
         order,
+        hello_order,
     };
     clock.set(config.t0);
     let _scope = clock.install();
@@ -1515,6 +1538,10 @@ fn run_inner(case: Case, order: bool) -> io::Result<()> {
             "ordered cleanup receipts: {}",
             serde_json::to_string(&ordered)?
         );
+    }
+    if hello_order {
+        assert_eq!(read::<bool>(root, "hello-held")?, Some(true));
+        assert_eq!(read::<bool>(root, "hello-empty")?, Some(true));
     }
     Ok(())
 }
