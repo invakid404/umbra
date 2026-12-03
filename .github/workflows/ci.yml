@@ -305,6 +305,11 @@ jobs:
           git clone --filter=blob:none https://github.com/sahlberg/libnfs third_party/libnfs
           git -C third_party/libnfs -c advice.detachedHead=false checkout "$LIBNFS_PIN"
 
+      - name: Clippy with transport-raw
+        # The workspace Clippy job builds without this feature, so the
+        # feature-gated code and test targets are linted only here.
+        run: cargo clippy -p umbra-storage-nfs-userspace --features transport-raw --all-targets -- -D warnings
+
       - name: Build and start the NFS-Ganesha fixture
         run: |
           docker compose \
