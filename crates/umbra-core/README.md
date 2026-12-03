@@ -181,13 +181,17 @@ five trait crates. Runtime executable paths/options never belong in checkpoint i
 `provider::accept_connection` exposes the same identity/role/version/capability
 handshake as `accept` for injected private connections such as test socketpairs.
 
-Transport failures on established connections retain `StorageUnavailable` and
-`provider.transport`, while naming the connection's provider role. EOF and
-broken-pipe messages report an
+Frame I/O failures on established provider connections retain
+`StorageUnavailable` and `provider.transport`, while naming the connection's
+provider role. For these operations, EOF and broken-pipe messages report an
 observed peer closure; invalidated connections and expired request deadlines
 report local closure. Other I/O errors retain their underlying cause without
 attributing who closed the connection. The role survives managed handoff. This
 context identifies the connection, not the process or event that caused its end.
+The one-shot launch-stdio descriptor transfer is an exception: its send and
+receive I/O failures are `Io` errors in `launch.stdio` without the provider role,
+while its deadline checks and socket-timeout setup use the transport context.
+Received-descriptor validation can also return `UnsupportedCapability` errors.
 
 A registry's `timeout_ms` (default `provider::DEFAULT_TIMEOUT_MS`, 5000, bounded to
 1–60000) is the authoritative deadline for a whole request, callbacks included: it is
