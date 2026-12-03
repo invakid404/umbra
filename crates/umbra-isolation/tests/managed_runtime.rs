@@ -132,6 +132,11 @@ fn r2_total_publication_loss_preserves_custody() {
 }
 
 #[test]
+fn r2_runtime_tree_hello_before_write() {
+    runtime_tree::run_hello_before_write().unwrap();
+}
+
+#[test]
 fn r2_library_relay_stalls_before_start() {
     runtime_tree::run(runtime_tree::Case::RelayStalled).unwrap();
 }
