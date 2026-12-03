@@ -513,6 +513,15 @@ Stated, not closed here:
     under launchd is reported and keeps the outcome from `COMPLETE`, and so
     does one whose final check cannot be read (named in `error`);
   - spawn: no SIGPIPE inheritance, a new session, exact descriptor passing.
+- `tests/managed_runtime.rs`: ordinary child trees exercise managed custody,
+  original deadlines, acknowledgement loss and exact child collection.
+  `r2_runtime_tree_hello_before_write` holds the Caller hello until Relay has
+  observed an empty nonblocking read, then checks the RelayStalled case's
+  ticket, acknowledgement checkpoint, live custody and collection assertions.
+  The shared fixture retains pending hello sockets under one three-second
+  startup deadline; EOF and other errors fail immediately. A startup finishing
+  at the deadline fails. CI runs this regression by name in the macOS
+  `Managed caller original clock` step and through the workspace tests.
 - `tests/t1_kernel.rs`, on the real kernel:
   - with the anchor forced off, claimants are reported `UNVERIFIABLE` and not
     signalled, and with it held they are killed (the frozen-set half of T1);
