@@ -1740,6 +1740,8 @@ they do not qualify publication. These local readings do not replace CI.
 
 Build the isolated `experiments/fixtures/umbra-slate-r16-publication` package
 with its lockfile into the workspace target and set `UMBRA_SLATE_R16_PATH`.
+Build the separate workspace launcher with
+`cargo build --locked -p umbra-slate-r16-prepared` into the same target directory.
 The existing live-server configuration, `UMBRA_SLATE_EVIDENCE`, and
 `UMBRA_INTEGRATION_REQUIRED=1` are required for qualification. CI builds the
 fixture and includes all five cases in the baseline userspace invocation.
