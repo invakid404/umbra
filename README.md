@@ -190,7 +190,8 @@ Provider executables can be checked through the [runtime registry](docs/provider
 
 ## Crate and experiment index
 
-Every crate and experiment keeps its own README; this index links all of them.
+The index links the production crates and experiments. The test-only rank-16
+launcher is documented with the fixtures.
 
 - [crates/umbra-agent](crates/umbra-agent/README.md)
 - [crates/umbra-agent-claude](crates/umbra-agent-claude/README.md)

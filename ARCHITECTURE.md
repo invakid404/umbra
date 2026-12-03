@@ -18,14 +18,15 @@ enforcement remain incomplete. Per-crate READMEs describe local implementation s
 
 The [engineering handoff](docs/handoff.md) supplies the product and filesystem
 semantics. Its illustrative `fsvirt-*` decomposition is superseded by the following
-18-member `umbra-*` workspace. [M0 Gate 2](docs/m0/gate-2.md) records the prototype
+`umbra-*` workspace. [M0 Gate 2](docs/m0/gate-2.md) records the prototype
 evidence and outstanding qualification work.
 
 ## Crate topology
 
-Each package lives under `crates/` and owns its README. A backend's
-library and provider binary belong to the same package. Existing
-[fixtures](experiments/fixtures/README.md) are not a nineteenth workspace member.
+Workspace packages live under `crates/`. A backend's library and provider
+binary belong to the same package. The rank-16 prepared launcher is a test-only
+workspace package; the pinned publication program remains an isolated
+[fixture](experiments/fixtures/README.md).
 
 | Crate documentation | Responsibility | Allowed direct Umbra dependencies |
 | --- | --- | --- |
@@ -47,6 +48,10 @@ library and provider binary belong to the same package. Existing
 | [umbra-supervisor](crates/umbra-supervisor/README.md) | Ordered event loop, process tree, transactions, recovery and checkpoint/handoff assembly | `umbra-core`, the five trait crates, `umbra-isolation` on macOS |
 | [umbra-cli](crates/umbra-cli/README.md) | `run`, `stop`, `checkpoint`, `resume`, `inspect`; configuration and provider connections | `umbra-core`, `umbra-supervisor`, the five trait crates as needed, `umbra-isolation` |
 | [umbra-isolation](crates/umbra-isolation/README.md) | Per-run managed process custody, admission and notification on macOS; retained legacy session isolation | `umbra-core`, `umbra-platform` |
+
+The test-only `umbra-slate-r16-prepared` package composes `umbra-cli`,
+`umbra-core`, `umbra-supervisor` and `umbra-isolation` for native export
+preparation before launching the rank-16 publication program.
 
 The five trait crates are platform, storage, overlay, journal, and agent. Overlay
 also owns the backend-independent namespace engine: it receives `dyn Storage` and
