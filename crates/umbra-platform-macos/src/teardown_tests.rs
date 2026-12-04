@@ -499,7 +499,6 @@ fn f306_timeout_hook(
     reply: F306Reply,
 ) -> F306HookGuard {
     let mut continuing = false;
-    let mut received = false;
     let mut partial_received = false;
     let mut blocked = false;
     rsp::F306_HOOK.with(|slot| {
@@ -508,12 +507,10 @@ fn f306_timeout_hook(
             match event {
                 rsp::F306Event::Request(body) => {
                     continuing = body == "c";
-                    received = false;
                     partial_received = false;
                     blocked = false;
                 }
                 rsp::F306Event::Received(buffer) if continuing => {
-                    received = true;
                     partial_received =
                         matches!(reply, F306Reply::PartialFrame) && buffer.ends_with(b"$T05");
                 }
@@ -537,9 +534,12 @@ fn f306_timeout_hook(
                     }
                     let request_quiet = !teardown
                         && continuing
-                        && release.reply_sent.load(Ordering::Acquire)
-                        && (received || matches!(reply, F306Reply::NoResponse));
-                    // Release the peer only after this Ready has observed reply_sent.
+                        && match reply {
+                            F306Reply::PartialFrame => partial_received,
+                            F306Reply::NoResponse => release.reply_sent.load(Ordering::Acquire),
+                            _ => false,
+                        };
+                    // Release the peer only after this Ready has decided whether to block.
                     // An acknowledgement alone must not release the partial reply.
                     if !teardown && continuing && partial_received {
                         release.partial_ready.store(true, Ordering::Release);
