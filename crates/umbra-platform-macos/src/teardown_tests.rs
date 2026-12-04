@@ -459,6 +459,8 @@ struct F306Release {
     watchdog_fired: AtomicBool,
     failures: std::sync::Mutex<Vec<String>>,
     reply_sent: AtomicBool,
+    force_partial_reply_order: AtomicBool,
+    partial_ready: AtomicBool,
     interrupt_seen: AtomicBool,
     second_resume: AtomicBool,
 }
@@ -498,6 +500,7 @@ fn f306_timeout_hook(
 ) -> F306HookGuard {
     let mut continuing = false;
     let mut received = false;
+    let mut partial_received = false;
     let mut blocked = false;
     rsp::F306_HOOK.with(|slot| {
         assert!(slot.borrow().is_none(), "nested timeout hook");
@@ -506,9 +509,14 @@ fn f306_timeout_hook(
                 rsp::F306Event::Request(body) => {
                     continuing = body == "c";
                     received = false;
+                    partial_received = false;
                     blocked = false;
                 }
-                rsp::F306Event::Received if continuing => received = true,
+                rsp::F306Event::Received(buffer) if continuing => {
+                    received = true;
+                    partial_received =
+                        matches!(reply, F306Reply::PartialFrame) && buffer.ends_with(b"$T05");
+                }
                 rsp::F306Event::ReadBlocked if continuing => blocked = true,
                 rsp::F306Event::Ready {
                     event,
@@ -531,6 +539,11 @@ fn f306_timeout_hook(
                         && continuing
                         && release.reply_sent.load(Ordering::Acquire)
                         && (received || matches!(reply, F306Reply::NoResponse));
+                    // Release the peer only after this Ready has observed reply_sent.
+                    // An acknowledgement alone must not release the partial reply.
+                    if !teardown && continuing && partial_received {
+                        release.partial_ready.store(true, Ordering::Release);
+                    }
                     if request_quiet && !blocked {
                         rsp::F306_BLOCKED_READ.with(|slot| slot.set(true));
                     }
@@ -688,6 +701,10 @@ struct F306Observation {
 }
 
 fn f306_body_matrix(method: F306Resume) -> Vec<String> {
+    f306_body_cases(method, false)
+}
+
+fn f306_body_cases(method: F306Resume, force_partial_reply_order: bool) -> Vec<String> {
     let mut failures = Vec::new();
     for acknowledgements in [false, true] {
         for &reply in F306Reply::BODY_CASES.iter().chain(
@@ -699,7 +716,17 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
             ]
             .iter(),
         ) {
-            let observation = f306_observe(method, reply, acknowledgements);
+            if force_partial_reply_order && !matches!(reply, F306Reply::PartialFrame) {
+                continue;
+            }
+            let observation = f306_observe_ordered(
+                method,
+                reply,
+                acknowledgements,
+                None,
+                false,
+                force_partial_reply_order,
+            );
             eprintln!(
                 "f306 method={method:?} reply={reply:?} ack={acknowledgements} \
                  stopped={} collected={} events={:?} report={:?}",
@@ -895,6 +922,12 @@ fn f306_body_matrix(method: F306Resume) -> Vec<String> {
 }
 
 #[test]
+fn f306_run_to_partial_reply_before_peer_store() {
+    let failures = f306_body_cases(F306Resume::RunTo, true);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn f306_run_to_invalid_stop() {
     f306_matrix(F306Resume::RunTo);
 }
@@ -1036,10 +1069,24 @@ fn f306_observe_sequence(
     fault: Option<F306Fault>,
     second: bool,
 ) -> F306Observation {
+    f306_observe_ordered(method, reply, acknowledgements, fault, second, false)
+}
+
+fn f306_observe_ordered(
+    method: F306Resume,
+    reply: F306Reply,
+    acknowledgements: bool,
+    fault: Option<F306Fault>,
+    second: bool,
+    force_partial_reply_order: bool,
+) -> F306Observation {
     let instruction = [0u8; 4];
     let address = instruction.as_ptr() as u64;
     let image_info = method.image_info(address);
     let (mut child, release) = f306_child();
+    release
+        .force_partial_reply_order
+        .store(force_partial_reply_order, Ordering::Release);
     F306_TEARDOWN_RELEASE.with(|slot| {
         assert!(slot.borrow().is_none(), "nested teardown observation");
         *slot.borrow_mut() = Some(release.clone());
@@ -1263,6 +1310,20 @@ fn f306_peer(
                 break;
             }
             if reading.continues > 0 {
+                if matches!(reply, F306Reply::PartialFrame)
+                    && release.force_partial_reply_order.load(Ordering::Acquire)
+                {
+                    while !release.partial_ready.load(Ordering::Acquire)
+                        && !done.load(Ordering::Acquire)
+                        && !release.clock_released.load(Ordering::Acquire)
+                    {
+                        if started.elapsed() >= Duration::from_secs(5) {
+                            release.fail("peer lifetime backstop");
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
                 release.reply_sent.store(true, Ordering::Release);
             }
         }
@@ -1307,7 +1368,7 @@ fn f306_request_fault(
             let mut state = observed.borrow_mut();
             match event {
                 rsp::F306Event::Ready { .. }
-                | rsp::F306Event::Received
+                | rsp::F306Event::Received(_)
                 | rsp::F306Event::ReadBlocked => {}
                 rsp::F306Event::Request(body) => {
                     state.generation += 1;
