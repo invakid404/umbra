@@ -2909,7 +2909,10 @@ mod tests {
                 let failure = connection.receive::<u8>().unwrap_err();
                 let closed = connection.receive::<u8>().unwrap_err();
                 assert_eq!(closed.kind, ErrorKind::StorageUnavailable);
-                assert_eq!(closed.context, "connection is closed");
+                assert_eq!(
+                    closed.context,
+                    "provider connection: this side gave up: connection is closed"
+                );
                 return Err(failure);
             }
             if self.0 == 4 {
@@ -3300,8 +3303,8 @@ mod tests {
                 0 | 1 => ("test.provider", "provider failed before reply"),
                 2 | 3 => ("filesystem.query", "stale or mismatched reply"),
                 4 => ("provider.call", "request deadline expired"),
-                5 => ("provider.transport", "provider disconnected"),
-                6 => ("provider.transport", "request deadline exceeded"),
+                5 => ("provider.transport", "provider connection: the other side closed the connection: provider disconnected"),
+                6 => ("provider.transport", "provider connection: this side gave up: request deadline exceeded"),
                 _ => unreachable!(),
             };
             assert_eq!(failure.operation, operation);

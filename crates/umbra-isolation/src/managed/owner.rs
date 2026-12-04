@@ -826,6 +826,11 @@ impl Service {
         self.owner.failed()
     }
 
+    /// Reasons retained by the cleanup owner, without releasing service custody.
+    pub fn failures(&self) -> &[String] {
+        self.owner.failures()
+    }
+
     /// Bind the identities established before GO to an exclusively owned channel.
     pub fn new(
         owner: Owner,

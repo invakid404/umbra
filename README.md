@@ -6,15 +6,14 @@ mutation reaches the selected shadow or is denied by an independent enforcement
 boundary. Strict remote persistence requires qualified remote storage; local
 storage is an explicit development or local-persistence mode.
 
-Start with [ARCHITECTURE.md](ARCHITECTURE.md) for the 18-crate workspace,
+Start with [ARCHITECTURE.md](ARCHITECTURE.md) for the workspace,
 per-trait extension points, runtime provider design, dependency rules, and links
 to crate documentation. The [engineering handoff](docs/handoff.md) explains the
 product contract, namespace semantics, feasibility plan, and qualification work.
 Its illustrative `fsvirt-*` crate names are superseded by the `umbra-*` topology
 in the architecture document.
 
-M1 and M1.5 have delivered the pluggable workspace (18 crates since #193 added
-`umbra-isolation`), a working
+M1 and M1.5 have delivered the pluggable workspace, a working
 [Darwin arm64 Rust tracer](crates/umbra-platform-macos/README.md), real local,
 NFS and tar storage backends, and an overlay with copy-up, read-through,
 whiteouts and logical symlinks. All thirteen Rust fixture cases are CAPTURED and
@@ -68,7 +67,8 @@ durability are not implemented or not qualified; a run's base layer detects
 workspace change rather than snapshotting content. Resume means restarting an
 agent from persisted filesystem and session state, not migrating a live process.
 
-The workspace uses Rust edition 2021 and the toolchain pinned in
+The workspace defaults to Rust edition 2021; the rank-16 test launcher uses
+edition 2024. The toolchain is pinned in
 [rust-toolchain.toml](rust-toolchain.toml).
 [CI](.github/workflows/ci.yml) runs formatting, Clippy with warnings denied,
 workspace checks, tests, and doctests on macOS and Linux for pushes to `master`
@@ -190,7 +190,8 @@ Provider executables can be checked through the [runtime registry](docs/provider
 
 ## Crate and experiment index
 
-Every crate and experiment keeps its own README; this index links all of them.
+The index links the production crates and experiments. The test-only rank-16
+launcher is documented with the fixtures.
 
 - [crates/umbra-agent](crates/umbra-agent/README.md)
 - [crates/umbra-agent-claude](crates/umbra-agent-claude/README.md)

@@ -800,6 +800,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "umbra-slate-r16-prepared"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "umbra-cli",
+ "umbra-core",
+ "umbra-isolation",
+ "umbra-supervisor",
+]
+
+[[package]]
 name = "umbra-storage"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,12 @@
+[package]
+name = "umbra-slate-r16-prepared"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+clap.workspace = true
+umbra-cli = { path = "../umbra-cli" }
+umbra-core = { path = "../umbra-core" }
+umbra-supervisor = { path = "../umbra-supervisor" }
+umbra-isolation = { path = "../umbra-isolation" }

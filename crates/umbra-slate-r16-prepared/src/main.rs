@@ -27,18 +27,25 @@ impl RunObserver for Prepared {
         let mut child = Command::new("docker")
             .args(["exec", "umbra-m1-transport-raw-ganesha", "sh", "-c",
                 "set -eu; mkdir -m 777 -p \"${1%/*}\"; test ! -e \"$1\"; printf 'C16 incumbent must survive unchanged\\n' > \"$1\"; chmod 666 \"$1\"",
-                "c16-seed", &path])
+                "c16-seed", path])
             .stdin(Stdio::null()).spawn().map_err(|e| seed_error(format!("native export seed spawn: {e}")))?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(status) = child.try_wait().map_err(|e| seed_error(format!("native seed wait: {e}")))? {
-                if !status.success() { return Err(seed_error(format!("native export seed failed: {status}"))); }
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| seed_error(format!("native seed wait: {e}")))?
+            {
+                if !status.success() {
+                    return Err(seed_error(format!("native export seed failed: {status}")));
+                }
                 break;
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(seed_error("native export seed deadline; no tracee launched"));
+                return Err(seed_error(
+                    "native export seed deadline; no tracee launched",
+                ));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
