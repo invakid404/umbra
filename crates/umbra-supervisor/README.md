@@ -151,6 +151,7 @@ The staged order is fixed, and each stage's failure decides what may be released
    stdin/stdout references. The default leaves embedding callers' originals
    unchanged; stderr remains available for CLI diagnostics. Provider stdin/stdout
    remain null. The platform consumes its received copies at root spawn.
+   Endpoint adoption does not mean every role has been constructed; startup can still fail after this event.
    Ordinary and hostile-payload unwinds from `stdio_adopted` become
    `run.observer` errors. Once Armed, managed failure handling retains unresolved
    custody; the unarmed preparation path closes the journal and releases writer

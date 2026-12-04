@@ -37,6 +37,7 @@ fn main() {
     assert!([
         "success",
         "owner_construction",
+        "owner_construction_stdio",
         "missing_storage",
         "relay_construction",
         "slow_preparation",
@@ -99,7 +100,24 @@ fn main() {
         .unwrap_or(64);
     let temp = tempfile::tempdir().unwrap();
     let construction_record = temp.path().join("construction");
-    if ["owner_construction", "relay_construction"].contains(&mode.as_str()) {
+    let construction_hold = if mode == "owner_construction_stdio" {
+        let socket =
+            std::os::unix::net::UnixDatagram::bind(construction_record.with_file_name("c"))
+                .unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        Some(socket)
+    } else {
+        None
+    };
+    if [
+        "owner_construction",
+        "owner_construction_stdio",
+        "relay_construction",
+    ]
+    .contains(&mode.as_str())
+    {
         #[cfg(not(feature = "test-managed-construction-failure"))]
         panic!("construction cases require test-managed-construction-failure");
         // This test entry is single-threaded and helpers have not been spawned.
@@ -110,6 +128,9 @@ fn main() {
                 mode.split('_').next().unwrap(),
             );
             std::env::set_var("UMBRA_TEST_CONSTRUCTION_RECORD", &construction_record);
+            if mode == "owner_construction_stdio" {
+                std::env::set_var("UMBRA_TEST_CONSTRUCTION_STDIO", "1");
+            }
         }
     }
     let drop_returned = temp.path().join("owner-drop-returned");
@@ -211,6 +232,7 @@ fn main() {
             BytePath::new(silent.as_os_str().as_bytes().to_vec()).unwrap();
     }
     struct Observer {
+        construction_hold: Option<std::os::unix::net::UnixDatagram>,
         caller: u32,
         events: Rc<RefCell<Vec<&'static str>>>,
         run: Rc<Cell<Option<RunId>>>,
@@ -220,6 +242,16 @@ fn main() {
         fn stdio_adopted(&mut self) -> umbra_core::Result<()> {
             assert_eq!(std::process::id(), self.caller);
             self.events.borrow_mut().push("stdio");
+            if let Some(socket) = &self.construction_hold {
+                let mut held = [0; 4];
+                let (size, owner) = socket.recv_from(&mut held).unwrap();
+                assert_eq!(size, held.len());
+                assert_eq!(&held, b"held");
+                eprintln!("probe: caller recorded stdio before owner failure");
+                socket
+                    .send_to(b"adopted", owner.as_pathname().unwrap())
+                    .unwrap();
+            }
             Ok(())
         }
         fn prepared(&mut self, run: RunId) -> umbra_core::Result<()> {
@@ -291,6 +323,7 @@ fn main() {
         experimental: true,
         state_root: temp.path().join("state"),
         observer: Some(Box::new(Observer {
+            construction_hold,
             caller: std::process::id(),
             events: events.clone(),
             run: observed_run.clone(),
@@ -355,13 +388,30 @@ fn main() {
         assert!(events.borrow().is_empty());
         return;
     }
-    if ["owner_construction", "relay_construction"].contains(&mode.as_str()) {
+    if [
+        "owner_construction",
+        "owner_construction_stdio",
+        "relay_construction",
+    ]
+    .contains(&mode.as_str())
+    {
         assert!(result.is_err(), "construction failure became success");
         let checked = std::fs::read_to_string(construction_record.with_extension("checked"))
             .expect("construction hook must execute and its real parent must verify collection");
         assert!(checked.contains("test hook:"));
         assert!(checked.contains("construction failed"));
-        assert!(events.borrow().is_empty());
+        if mode == "owner_construction_stdio" {
+            assert!(checked.contains("test hook: owner runtime construction failed"));
+            eprintln!("probe: injected owner construction failure and parent collection verified");
+        }
+        let events = events.borrow();
+        match mode.as_str() {
+            "owner_construction_stdio" => assert_eq!(&*events, &["stdio"]),
+            "owner_construction" => assert!(events.is_empty() || *events == ["stdio"]),
+            "relay_construction" => assert!(events.is_empty()),
+            _ => unreachable!(),
+        }
+        eprintln!("construction observer events: {events:?}");
         return;
     }
     if mode == "armed_reply_loss" || mode == "r2_direct_drop_failed_result" {

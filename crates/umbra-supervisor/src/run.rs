@@ -124,6 +124,7 @@ pub enum RunLaunch {
 pub trait RunObserver {
     /// The platform owns the launch endpoints. Embedded callers retain their
     /// original streams; CLI observers may release stdin and stdout here.
+    /// Endpoint adoption does not mean every role has been constructed; startup can still fail after this event.
     fn stdio_adopted(&mut self) -> Result<()> {
         Ok(())
     }
