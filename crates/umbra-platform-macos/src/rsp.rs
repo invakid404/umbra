@@ -748,7 +748,7 @@ impl Rsp {
                     }
                     self.buffer.extend_from_slice(&bytes[..n]);
                     #[cfg(test)]
-                    f306_event(F306Event::Received)?;
+                    f306_event(F306Event::Received(&self.buffer))?;
                 }
                 Err(e)
                     if matches!(
@@ -1029,7 +1029,7 @@ pub(crate) enum F306Event<'a> {
         limit: Instant,
         teardown: bool,
     },
-    Received,
+    Received(&'a [u8]),
     ReadBlocked,
 }
 #[cfg(test)]
