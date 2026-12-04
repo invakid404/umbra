@@ -602,6 +602,10 @@ jobs:
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo test -p umbra-supervisor --features test-managed-construction-failure --test managed_library -- owner_construction 64 --exact --nocapture --test-threads=1
+      - name: Qualify registered library owner_construction_stdio
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo test -p umbra-supervisor --features test-managed-construction-failure --test managed_library -- owner_construction_stdio 64 --exact --nocapture --test-threads=1
       - name: Qualify registered library relay_construction
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
