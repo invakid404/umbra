@@ -33,7 +33,7 @@ reviewed in the source.
 The platform can close after its Final and actual collection. Journal/storage
 service Close and later socket destruction are combined after their last required
 step. Failure invalidates pending work and enters parent collection. Parents
-collect children in dependency order before overall completion.
+collect children in dependency order before successful completion.
 
 Properties:
 
@@ -82,7 +82,7 @@ Parse errors, deadlock exit 11, and wrong property violations are never success.
 Checked collection abstraction: done means the modeled
 teardown attempt ended; custody=collected alone denotes successful collection.
 Expiry/error witnesses preserve unresolved children. These outcomes are not a
-repair for Refs #346. Deadline failure enters a separate teardown phase before
+repair for the cleanup defect tracked in #346. Deadline failure enters a separate teardown phase before
 connection abandonment. CollectionBeforeCompletion applies only to successful
 custody; it does not certify every forced cleanup.
 
@@ -91,6 +91,22 @@ wait-cycle oracle. The mutation can still escape through Tick/RequestTimeout.
 All temporal claims here are qualitative under fairness. The single abstract
 age resets across callbacks and does not model preservation of the outer ABI
 decode deadline at platform/provider.rs:514-518. Therefore this model does not
-establish S10's real-time within-bound result; that remains a concrete timeout
+establish a real-time completion bound; that remains a concrete timeout
 implementation/qualification obligation. RequestCompletion means eventual
 answer or terminal teardown attempt, which may have failed custody.
+
+Expected checker results:
+
+| Configuration | Exit | Required result |
+| --- | ---: | --- |
+| as-built | 0 | Model checking completed. No error has been found. |
+| no-request-deadline | 12 | Invariant NoGlobalStall is violated. |
+| no-event-retention | 12 | Invariant NoLostRoutedCall is violated. |
+| no-connection-guard | 12 | Invariant ConnectionsNeeded is violated. |
+| no-collection-guard | 12 | Invariant CollectionBeforeCompletion is violated. |
+| no-nested-read-service | 12 | Invariant NestedReadServiceAvailable is violated. |
+| no-event-retention-liveness | 13 | Temporal properties were violated. |
+| success-witness | 12 | Invariant NoSuccessWitness is violated. |
+| deadline-teardown-witness | 12 | Invariant NoDeadlineTeardownWitness is violated. |
+| expired-custody-witness | 12 | Invariant NoExpiredCustodyWitness is violated. |
+| error-custody-witness | 12 | Invariant NoErrorCustodyWitness is violated. |
