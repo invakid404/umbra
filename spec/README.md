@@ -26,3 +26,5 @@ For routed-request, executable coverage includes the deadline-capture provider
 hold proof, ordinary routed C12 cases, transport timeout/framing tests, ABI
 callback tests, and existing managed collection tests. The capture proof tests
 the diagnostic instrument; it is not a reproduction of the historical stall.
+
+Current model: [routed requests and completion](routed-request/README.md).

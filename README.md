@@ -170,6 +170,10 @@ workflow does not establish a passing performance result. Provisioning paths and
 The first SID-1 performance dispatch is tracked in #315; it is not a merge
 requirement for PR #313.
 
+The [protocol models](spec/README.md) check abstract request and completion
+ordering on hosted CI. They state their fairness assumptions and deliberately
+check missing safeguards; a passing model does not exclude runtime stalls.
+
 If you're contributing, [the Memoria guide](docs/memoria.md) explains how we keep
 READMEs connected to the code they describe. It covers the review flow and the
 documentation check that runs in CI.
