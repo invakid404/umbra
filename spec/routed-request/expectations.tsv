@@ -1,0 +1,11 @@
+as-built	0	Model checking completed. No error has been found.
+no-request-deadline	12	Invariant NoGlobalStall is violated.
+no-event-retention	12	Invariant NoLostRoutedCall is violated.
+no-connection-guard	12	Invariant ConnectionsNeeded is violated.
+no-collection-guard	12	Invariant CollectionBeforeCompletion is violated.
+no-nested-read-service	12	Invariant NestedReadServiceAvailable is violated.
+no-event-retention-liveness	13	Temporal properties were violated.
+success-witness	12	Invariant NoSuccessWitness is violated.
+deadline-teardown-witness	12	Invariant NoDeadlineTeardownWitness is violated.
+expired-custody-witness	12	Invariant NoExpiredCustodyWitness is violated.
+error-custody-witness	12	Invariant NoErrorCustodyWitness is violated.

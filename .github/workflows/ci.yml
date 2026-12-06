@@ -14,6 +14,34 @@ permissions:
   contents: read
 
 jobs:
+  protocol-models:
+    name: Protocol models
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare Java 21 and verified TLC
+        run: |
+          mkdir -p "$RUNNER_TEMP/tla"
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$RUNNER_TEMP/tla/tla2tools.jar"
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla/tla2tools.jar" | sha256sum --check
+          echo "JAVA=$JAVA_HOME_21_X64/bin/java" >> "$GITHUB_ENV"
+          echo "TLA_JAR=$RUNNER_TEMP/tla/tla2tools.jar" >> "$GITHUB_ENV"
+      - name: Check every protocol model
+        run: |
+          "$JAVA" -version
+          for checker in spec/*/check.sh; do
+            subject=$(basename "$(dirname "$checker")")
+            TLC_RESULTS="$RUNNER_TEMP/model-results/$subject" sh "$checker"
+          done
+      - name: Upload protocol model results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: protocol-model-results
+          path: ${{ runner.temp }}/model-results
+          if-no-files-found: warn
+
   rust:
     name: Rust workspace (${{ matrix.os }})
     strategy:
