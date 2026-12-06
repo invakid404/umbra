@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build rank-12 fixtures from this checkout's already-built libraries."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ artifacts = build(["cargo", "build", "-p", "umbra-storage-nfs-userspace",
                    "--features", "transport-raw", "--message-format=json"],
                   stdout=subprocess.PIPE, text=True)
 required = {name: set() for name in
-            ["umbra_core", "umbra_storage", "umbra_storage_nfs_userspace", "serde_json"]}
+            ["umbra_core", "umbra_storage", "umbra_storage_nfs_userspace", "serde_json", "libc"]}
 dependency_dirs = set()
 native_paths = set()
 for line in artifacts.stdout.splitlines():
@@ -33,12 +34,17 @@ for line in artifacts.stdout.splitlines():
             if path.suffix in {".rlib", ".rmeta", ".dylib", ".so"}:
                 dependency_dirs.add(str(path.parent))
             name = message["target"]["name"]
+            # libc also appears as a no-std host build dependency.
+            if name == "libc" and "std" not in message.get("features", []):
+                continue
             if name in required and path.suffix == ".rlib":
                 required[name].add(filename)
     elif message.get("reason") == "build-script-executed":
         native_paths.update(message["linked_paths"])
 args = ["rustc", "--edition=2021", "experiments/fixtures/umbra-slate-r12-provider.rs",
         "-o", str(out / "provider")]
+if os.environ.get("UMBRA_BUILD_DEADLINE_CAPTURE") == "1":
+    args += ["--cfg", 'feature="test-deadline-capture"']
 for crate, paths in required.items():
     if len(paths) != 1:
         raise SystemExit("expected one current " + crate + " artifact: " + repr(paths))
