@@ -268,6 +268,7 @@ by the other, and one-session-one-Umbra admission remains product-wide.
   `flock`, `fcntl(F_SETLK)` and Rust `File::try_lock` on a routed descriptor
   answer `EBADF` and the run survives (`slate_c13_01` to `slate_c13_03`).
 
+<!-- memoria:section id="routed-deadline-evidence" files="Cargo.toml tests/userspace_run.rs tests/deadline_capture/**" -->
 ## Routed deadline evidence
 
 The routed integration harness records process state and CPU time twice when a
@@ -292,6 +293,7 @@ ordinary C12 cases retain thirty seconds. All proof cases run explicitly in the
 self-hosted routed job. These diagnostics do not identify the historical stall's
 cause. Refs #338; the separate late-program cleanup defect remains tracked in
 #346.
+<!-- /memoria:section -->
 
 <!-- memoria:section id="the-five-facades" files="src/transport.rs src/handle.rs src/error.rs src/replay.rs src/fake.rs" -->
 ## The five facades
