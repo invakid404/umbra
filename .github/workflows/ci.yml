@@ -1223,7 +1223,8 @@ jobs:
           status=0
           "$HOME/.local/bin/umbra-serial-test" cargo test \
             -p umbra-storage-nfs-userspace --features transport-raw,test-deadline-capture \
-            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE=\"$proof_dir\"" \
+            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE.value=\"$proof_dir\"" \
+            --config env.UMBRA_SLATE_EVIDENCE.force=true \
             -- deadline_capture_forced_provider_wait --exact --nocapture --test-threads=1 \
             > "$proof_dir/command-output.txt" 2>&1 || status=$?
           cat "$proof_dir/command-output.txt"
@@ -1238,7 +1239,8 @@ jobs:
           status=0
           "$HOME/.local/bin/umbra-serial-test" cargo test \
             -p umbra-storage-nfs-userspace --features transport-raw,test-deadline-capture \
-            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE=\"$proof_dir\"" \
+            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE.value=\"$proof_dir\"" \
+            --config env.UMBRA_SLATE_EVIDENCE.force=true \
             -- deadline_capture_provider_timeout_precedes_run_bound --exact --nocapture --test-threads=1 \
             > "$proof_dir/command-output.txt" 2>&1 || status=$?
           cat "$proof_dir/command-output.txt"
@@ -1253,7 +1255,8 @@ jobs:
           status=0
           "$HOME/.local/bin/umbra-serial-test" cargo test \
             -p umbra-storage-nfs-userspace --features transport-raw,test-deadline-capture \
-            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE=\"$proof_dir\"" \
+            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE.value=\"$proof_dir\"" \
+            --config env.UMBRA_SLATE_EVIDENCE.force=true \
             -- deadline_capture::capture_output_stall_is_bounded --exact --nocapture --test-threads=1 \
             > "$proof_dir/command-output.txt" 2>&1 || status=$?
           cat "$proof_dir/command-output.txt"
@@ -1268,7 +1271,8 @@ jobs:
           status=0
           "$HOME/.local/bin/umbra-serial-test" cargo test \
             -p umbra-storage-nfs-userspace --features transport-raw,test-deadline-capture \
-            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE=\"$proof_dir\"" \
+            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE.value=\"$proof_dir\"" \
+            --config env.UMBRA_SLATE_EVIDENCE.force=true \
             -- deadline_capture::sampling_policy_excludes_protected_members --exact --nocapture --test-threads=1 \
             > "$proof_dir/command-output.txt" 2>&1 || status=$?
           cat "$proof_dir/command-output.txt"
@@ -1283,7 +1287,8 @@ jobs:
           status=0
           "$HOME/.local/bin/umbra-serial-test" cargo test \
             -p umbra-storage-nfs-userspace --features transport-raw,test-deadline-capture \
-            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE=\"$proof_dir\"" \
+            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE.value=\"$proof_dir\"" \
+            --config env.UMBRA_SLATE_EVIDENCE.force=true \
             -- deadline_capture::capture_stall_collects_sampler_group --exact --nocapture --test-threads=1 \
             > "$proof_dir/command-output.txt" 2>&1 || status=$?
           cat "$proof_dir/command-output.txt"
@@ -1294,86 +1299,6 @@ jobs:
       - name: Restore ordinary publication provider after deadline proofs
         if: always()
         run: env -u UMBRA_BUILD_DEADLINE_CAPTURE python3 experiments/fixtures/umbra-slate-r12-build.py
-
-      # Temporary diagnostic admission: one authorized PR head only; next push removes.
-      # No reopen, dispatch, or second admission; proofs/suites are separate from charged repetitions.
-      - name: TEMPORARY issue 338 capture repetitions (12 C12-01 + 12 C12-03)
-        if: github.event_name == 'pull_request' && github.event.action != 'reopened' && github.run_attempt == 1
-        timeout-minutes: 25
-        run: |
-          set -u
-          diagnostic_root="$UMBRA_SLATE_EVIDENCE/issue-338-temporary"
-          mkdir -p "$diagnostic_root"
-          failed=0
-          charged=20
-          echo "BASE=20 CEILING=44; single admitted head, remove next push" > "$diagnostic_root/ledger.txt"
-          for iteration in $(seq 1 12); do
-            for case_name in slate_c12_01_closed_replacement slate_c12_03_open_destination_replacement; do
-              reading_dir="$diagnostic_root/$case_name-$iteration"
-              mkdir -p "$reading_dir"
-              charged=$((charged + 1))
-              test "$charged" -le 44
-              echo "$case_name $iteration START charged=$charged" >> "$diagnostic_root/ledger.txt"
-              if "$HOME/.local/bin/umbra-serial-test" cargo test \
-                -p umbra-storage-nfs-userspace --features transport-raw \
-                --test userspace_run \
-                --config "env.UMBRA_SLATE_EVIDENCE=\"$reading_dir\"" \
-                -- "$case_name" --exact --nocapture --test-threads=1 \
-                > "$reading_dir/command-output.txt" 2>&1 \
-                && grep -q '^running 1 test$' "$reading_dir/command-output.txt" \
-                && grep -q '^test result: ok\. 1 passed;' "$reading_dir/command-output.txt"; then
-                echo "$case_name $iteration PASS" >> "$diagnostic_root/ledger.txt"
-              else
-                status=$?
-                echo "$case_name $iteration FAIL exit=$status" >> "$diagnostic_root/ledger.txt"
-                cat "$reading_dir/command-output.txt"
-                failed=1
-                # A new leftover is a host-safety stop, never an invitation to continue.
-                if [ "$status" -eq 86 ]; then
-                  echo "ABORT remaining readings: new leftover" >> "$diagnostic_root/ledger.txt"
-                  break 2
-                fi
-                break 2
-              fi
-            done
-          done
-          exit "$failed"
-
-      # Add an always-upload for this temporary step so clean controls are retained too.
-      # The existing failure upload already includes the full
-      # evidence tree, including routed.capture.json and routed.samples/.
-      - name: TEMPORARY upload issue 338 captures and controls
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: issue-338-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.UMBRA_SLATE_EVIDENCE }}/issue-338-temporary
-          if-no-files-found: warn
-          retention-days: 7
-
-      - name: TEMPORARY report deadline sampler access
-        if: always()
-        shell: bash
-        run: |
-          python3 - <<'PYREPORT'
-          import json, os
-          from pathlib import Path
-          root = Path(os.environ['UMBRA_SLATE_EVIDENCE'])
-          paths = sorted(root.rglob('*.capture.json'))
-          if not paths:
-              print('No deadline capture: sampler access was not exercised.')
-          for path in paths:
-              try:
-                  value = json.loads(path.read_text())
-              except (OSError, ValueError) as error:
-                  print(str(path), "incomplete deadline report:", str(error))
-                  continue
-              samples = {item['pid']: item for item in value.get('samples', [])}
-              refusals = value.get('sample_refusals', [])
-              print(str(path), 'sample_refusals:', refusals)
-              for member in value.get('activity', []):
-                  print(member['role'], member['pid'], samples.get(member['pid'], 'not sampled; see refusal record'))
-          PYREPORT
 
       - name: Proof 1 -- end to end, the toy and the Rust I/O fixture must exit 0
         run: |
