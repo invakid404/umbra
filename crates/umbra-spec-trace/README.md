@@ -22,6 +22,8 @@ without fabricating End. Capture failures are printed and saved in
 `capture.json`; they prevent a successful trace verdict.
 
 `spec-trace-clock` uses a child process to measure 64 monotonic-clock brackets.
+Its Unix socket lives in a fresh private directory under `/tmp`, independent
+of the artifact key and output directory. Returning or unwinding removes it.
 It writes every sample and the run/platform identity to `clock.json`; any
 bracket above 50 microseconds or containing an out-of-bracket child timestamp
 fails qualification. `tests/clock.rs` requires `UMBRA_SPEC_TRACE_OUTPUT` and
@@ -35,6 +37,9 @@ checker compares this output to the reviewed model manifest.
 Hosted CI runs recorder unit tests and the missing-sink integration test with
 `spec-trace`, the clock test by exact name, and the parser tests with
 `static-check`. Ordinary workspace tests exercise macro erasure.
+The clock binary's `declared_capture_socket_paths_fit_both_platforms` test checks
+the longest declared artifact name against both Unix socket path limits and
+verifies local binding and directory cleanup.
 The [protocol guide](../../spec/README.md) defines the pinned tools, resource
 limits and model-extension contract; the
 [callback profile](../../spec/routed-request/README.md) lists the exact CI

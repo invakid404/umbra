@@ -190,6 +190,7 @@ jobs:
         run: |
           cargo test -p umbra-spec-trace --features spec-trace --lib
           cargo test -p umbra-spec-trace --features spec-trace --test missing_sink
+          cargo test -p umbra-spec-trace --features spec-trace --bin spec-trace-clock tests::declared_capture_socket_paths_fit_both_platforms -- --exact --nocapture
           cargo clippy -p umbra-platform -p umbra-core -p umbra-spec-trace --all-targets --features spec-trace,static-check -- -D warnings
           cargo test -p umbra-platform --lib --features spec-trace --no-run
           cargo test -p umbra-platform --lib --features spec-trace provider::poll_tests::memory_concurrent_access_returns_error_without_sending -- --exact --nocapture
