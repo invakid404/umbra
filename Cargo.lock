@@ -817,7 +817,9 @@ name = "umbra-spec-trace"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "quote",
  "serde_json",
+ "syn 2.0.119",
 ]
 
 [[package]]
