@@ -13,6 +13,27 @@ pub(super) fn monotonic_ms() -> Option<u64> {
         .then_some(time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000)
 }
 
+fn ticks_to_ns(ticks: u64, _numer: u32, _denom: u32) -> u64 {
+    ticks
+}
+
+#[test]
+fn cpu_ticks_are_nanoseconds() {
+    assert_eq!(ticks_to_ns(24_000_000, 125, 3), 1_000_000_000);
+    assert!(ticks_to_ns(200_000, 125, 3) > 5_000_000);
+}
+
+fn recheck_allowed(
+    pid: i32,
+    _root: i32,
+    original: &super::SlateProcess,
+    fresh: &BTreeMap<i32, super::SlateProcess>,
+) -> bool {
+    fresh
+        .get(&pid)
+        .is_some_and(|now| now.start == original.start)
+}
+
 fn cpu(pid: i32) -> Option<(u64, u64)> {
     let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of_val(&info) as i32;
@@ -545,8 +566,30 @@ fn sampling_policy_excludes_protected_members() {
     for pid in 8..=12 {
         assert!(!sampling_allowed(pid, 1, &map), "protected {pid}");
     }
+    let original = super::SlateProcess {
+        pid: 3,
+        ppid: 2,
+        pgid: 1,
+        sid: 1,
+        tty: None,
+        tpgid: 0,
+        status: 2,
+        start: (1, 0),
+        command: "umbra".into(),
+    };
+    assert!(recheck_allowed(3, 1, &original, &map));
+    map.get_mut(&3).unwrap().ppid = 5;
+    assert!(!recheck_allowed(3, 1, &original, &map));
+    map.get_mut(&3).unwrap().ppid = 8;
+    assert!(!recheck_allowed(3, 1, &original, &map));
+    map.get_mut(&3).unwrap().ppid = 2;
+    map.get_mut(&3).unwrap().start = (2, 0);
+    assert!(!recheck_allowed(3, 1, &original, &map));
+    map.get_mut(&3).unwrap().start = (1, 0);
     map.get_mut(&3).unwrap().status = 4;
     assert!(!sampling_allowed(3, 1, &map));
+    assert!(!recheck_allowed(3, 1, &original, &map));
+    assert!(!recheck_allowed(99, 1, &original, &map));
     assert!(!sampling_allowed(99, 1, &map));
 }
 
