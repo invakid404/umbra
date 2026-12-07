@@ -13,6 +13,9 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 GIB = 1024**3
+STATE_LIMIT = min(GIB, int(os.environ.get("TLC_STATE_LIMIT_BYTES", GIB)))
+if STATE_LIMIT < 0:
+    raise ValueError("TLC_STATE_LIMIT_BYTES must be nonnegative")
 JAVA = os.environ.get("JAVA", "java")
 JAR = Path(os.environ.get("TLA_JAR", "tla2tools.jar"))
 RESULTS = Path(os.environ.get("TLC_RESULTS", "results")).resolve()
@@ -72,8 +75,8 @@ def run(config, expected_exit, required):
                     states = max((int(n.replace(",", "")) for n in counts),
                                  default=0)
                     elapsed = time.monotonic() - started
-                    if peak > GIB:
-                        stop = "state directory exceeds 1 GiB"
+                    if peak > STATE_LIMIT:
+                        stop = "state directory exceeds limit during sampling"
                     elif shutil.disk_usage("/").free < 5 * GIB:
                         stop = "free space below 5 GiB"
                     elif elapsed >= 120:
@@ -96,13 +99,15 @@ def run(config, expected_exit, required):
         counts = re.findall(r"([\d,]+) distinct states", text)
         states = max((int(n.replace(",", "")) for n in counts), default=0)
         elapsed = time.monotonic() - started
-        valid = (stop is None and child.returncode == expected_exit
-                 and required in text and states > 0
-                 and states < 1_000_000 and elapsed < 120)
         final_disk = int(subprocess.check_output(
             ["du", "-sk", state], text=True
         ).split()[0]) * 1024
         peak = max(peak, final_disk)
+        if peak > STATE_LIMIT:
+            stop = stop or "state directory exceeds limit at final measurement"
+        valid = (stop is None and child.returncode == expected_exit
+                 and required in text and states > 0
+                 and states < 1_000_000 and elapsed < 120)
         result = dict(config=config, expected_exit=expected_exit,
                       actual_exit=child.returncode, required_output=required,
                       distinct_states=states, seconds=elapsed,

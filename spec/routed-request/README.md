@@ -112,3 +112,5 @@ Expected checker results:
 | error-custody-witness | 12 | Invariant NoErrorCustodyWitness is violated. |
 
 Before TLC starts, the checker rejects configuration files without manifest rows, rows without configuration files, and duplicate rows.
+
+`TLC_STATE_LIMIT_BYTES` may lower the state-allocation limit for qualification; values above 1 GiB cannot raise it. Both sampled and final allocation measurements participate in the verdict.

@@ -271,6 +271,8 @@ by the other, and one-session-one-Umbra admission remains product-wide.
 <!-- memoria:section id="routed-deadline-evidence" files="Cargo.toml tests/userspace_run.rs tests/deadline_capture/**" -->
 ## Routed deadline evidence
 
+CPU counters are converted from host Mach ticks to nanoseconds before classification. Immediately before sampling, a fresh process census rechecks identity, stopped state and protected ancestry. A small race window remains between this recheck and the stack reading.
+
 The routed integration harness records process state and CPU time twice when a
 run reaches its existing deadline. Capture runs in a private process group;
 the caller stops it after eight seconds and bounds immediate collection at nine

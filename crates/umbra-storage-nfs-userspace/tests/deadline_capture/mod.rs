@@ -13,8 +13,8 @@ pub(super) fn monotonic_ms() -> Option<u64> {
         .then_some(time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000)
 }
 
-fn ticks_to_ns(ticks: u64, _numer: u32, _denom: u32) -> u64 {
-    ticks
+fn ticks_to_ns(ticks: u64, numer: u32, denom: u32) -> u64 {
+    ((ticks as u128 * numer as u128) / denom as u128).min(u64::MAX as u128) as u64
 }
 
 #[test]
@@ -25,13 +25,23 @@ fn cpu_ticks_are_nanoseconds() {
 
 fn recheck_allowed(
     pid: i32,
-    _root: i32,
+    root: i32,
     original: &super::SlateProcess,
     fresh: &BTreeMap<i32, super::SlateProcess>,
 ) -> bool {
     fresh
         .get(&pid)
         .is_some_and(|now| now.start == original.start)
+        && sampling_allowed(pid, root, fresh)
+}
+
+#[repr(C)]
+struct Timebase {
+    numer: u32,
+    denom: u32,
+}
+unsafe extern "C" {
+    fn mach_timebase_info(info: *mut Timebase) -> i32;
 }
 
 fn cpu(pid: i32) -> Option<(u64, u64)> {
@@ -46,7 +56,14 @@ fn cpu(pid: i32) -> Option<(u64, u64)> {
             size,
         )
     };
-    (read == size).then_some((info.pti_total_user, info.pti_total_system))
+    let mut timebase: Timebase = unsafe { std::mem::zeroed() };
+    if read != size || unsafe { mach_timebase_info(&mut timebase) } != 0 || timebase.denom == 0 {
+        return None;
+    }
+    Some((
+        ticks_to_ns(info.pti_total_user, timebase.numer, timebase.denom),
+        ticks_to_ns(info.pti_total_system, timebase.numer, timebase.denom),
+    ))
 }
 
 fn snapshot(pids: &BTreeSet<i32>) -> Vec<serde_json::Value> {
@@ -63,7 +80,7 @@ fn snapshot(pids: &BTreeSet<i32>) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn members(root: i32, sid: Option<i32>) -> Result<BTreeMap<i32, super::SlateProcess>, String> {
+fn read_members(root: i32, sid: Option<i32>) -> Result<BTreeMap<i32, super::SlateProcess>, String> {
     let all = super::slate_processes()?;
     let mut selected = BTreeSet::from([root]);
     loop {
@@ -330,7 +347,7 @@ fn capture_inner(
     let deadline = started + remaining;
     let directory = evidence.with_extension("samples");
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    let members = members(root, session)?;
+    let members = read_members(root, session)?;
     let pids = members.keys().copied().collect();
     let first = snapshot(&pids);
     let first_ms = started.elapsed().as_millis();
@@ -346,12 +363,11 @@ fn capture_inner(
             ));
             continue;
         }
-        if !super::slate_process(pid)
-            .ok()
-            .flatten()
-            .is_some_and(|now| now.start == p.start)
-        {
-            refusals.push(format!("{pid}: process identity changed before sampling"));
+        let fresh = read_members(root, session)?;
+        if !recheck_allowed(pid, root, p, &fresh) {
+            refusals.push(format!(
+                "{pid}: identity or sampling eligibility changed before sampling"
+            ));
             continue;
         }
         let stderr = File::create(directory.join(format!("{pid}.stderr")));
