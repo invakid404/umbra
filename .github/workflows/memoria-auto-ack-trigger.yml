@@ -1,0 +1,16 @@
+name: Memoria auto-ack trigger
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [master]
+
+permissions: {}
+
+jobs:
+  trigger:
+    if: startsWith(github.head_ref, 'renovate/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Memoria auto-ack trigger completed."

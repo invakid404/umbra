@@ -1,28 +1,17 @@
 name: Memoria Auto-Ack on Renovate
 
-# `pull_request_target` runs from the BASE branch's workflow file, not
-# from the PR head. This is the security anchor: an attacker who can push
-# to a matching branch (or the Renovate app itself, if compromised)
-# cannot modify the logic that reviews the PR by editing this workflow.
-#
-# We deliberately never `actions/checkout` the PR head — the PAT would
-# otherwise be available to untrusted `renovate/**` branch code, which
-# runs before the safe-diff allowlist has a chance to reject it. Instead
-# we check out master (trusted), fetch the PR head as a `refs/remotes`
-# ref, and use `git worktree` + git-plumbing commands to inspect the
-# head's content and produce the ack commit without executing any code
-# from the head.
+# The PR trigger uses no token and only signals completion. `workflow_run`
+# runs master's copy of this file, which has access to MEMORIA_AUTO_ACK_TOKEN.
+# The read-only resolve job re-checks the open PR before the token job starts.
+# That job runs master's scripts and reads the PR head in a separate worktree.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-    branches: [master]
+  workflow_run:
+    workflows: ["Memoria auto-ack trigger"]
+    types: [completed]
 
 concurrency:
-  # One in-flight run per PR. A `github-actions[bot]` push produced by
-  # this workflow does NOT open a new PR event, so a concurrency
-  # author-name selective cancel is unnecessary — every trigger here is
-  # a genuine PR update.
-  group: memoria-auto-ack-pr-${{ github.event.pull_request.number }}
+  # Include the source repo so a fork's branch cannot cancel a run for ours.
+  group: memoria-auto-ack-${{ github.event.workflow_run.head_repository.full_name }}:${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
 # Minimal default token scope; the auto-ack job elevates `contents: write`
@@ -31,7 +20,59 @@ permissions:
   contents: read
 
 jobs:
+  resolve:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'renovate/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.pr.outputs.eligible }}
+      number: ${{ steps.pr.outputs.number }}
+      head_ref: ${{ steps.pr.outputs.head_ref }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      base_ref: ${{ steps.pr.outputs.base_ref }}
+    steps:
+      - name: Resolve open Renovate PR at the triggering SHA
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          skip() {
+            echo "Skipping auto-ack: $1"
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # Two results are enough to reject an ambiguous head. Check the
+          # base after counting so PRs to other bases count too.
+          prs=$(gh api --method GET "repos/$REPO/pulls" -f state=open \
+            -f head="${REPO%%/*}:$HEAD_BRANCH" -f per_page=2) || skip "PR lookup failed"
+          reason=$(jq -r --arg repo "$REPO" --arg branch "$HEAD_BRANCH" --arg sha "$HEAD_SHA" '
+            if length != 1 then "expected exactly one open PR"
+            elif .[0].base.ref != "master" then "base is not master"
+            elif .[0].user.login != "renovate[bot]" then "author is not Renovate"
+            elif .[0].head.repo.full_name != $repo then "head is from another repository"
+            elif .[0].head.ref != $branch or ($branch | startswith("renovate/") | not) then "unexpected head branch"
+            elif .[0].head.sha != $sha then "PR head has changed"
+            else "" end' <<< "$prs")
+          if [ -n "$reason" ]; then skip "$reason"; fi
+
+          jq -r '.[0] | "number=\(.number)", "head_ref=\(.head.ref)",
+            "head_sha=\(.head.sha)", "base_ref=\(.base.ref)", "eligible=true"' \
+            <<< "$prs" >> "$GITHUB_OUTPUT"
+
   auto-ack:
+    needs: resolve
+    if: needs.resolve.outputs.eligible == 'true'
     # Exact label, not `ubuntu-latest`: the setup-memoria Action below supports
     # Ubuntu 24.04 only and refuses any other release, so the alias moving to a
     # newer image would fail this job at setup. Change it in step with the Action.
@@ -39,14 +80,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-    # Only Renovate PRs from within this repo (no forks — a fork could
-    # otherwise open a Renovate-looking PR against master and receive
-    # a write-scoped token). `pull_request_target` gates on branch of
-    # the BASE, but not on the HEAD or the author, so we filter here.
-    if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.login == 'renovate[bot]' &&
-      startsWith(github.event.pull_request.head.ref, 'renovate/')
 
     steps:
       # Checkout the BASE branch (master) — the trusted source of the
@@ -55,7 +88,7 @@ jobs:
       - name: Checkout master (trusted scripts source)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: ${{ needs.resolve.outputs.base_ref }}
           fetch-depth: 0
           # PAT (not GITHUB_TOKEN): a GITHUB_TOKEN-authored push is
           # suppressed from re-triggering downstream workflows, so the
@@ -69,8 +102,8 @@ jobs:
 
       - name: Fetch PR head as a ref (no checkout of head content)
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ needs.resolve.outputs.number }}
+          PR_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
         run: |
           # `refs/pull/<n>/head` is populated by GitHub for every PR and
           # points at the exact head commit even if the branch is later
@@ -78,11 +111,10 @@ jobs:
           # commit graph available for `git diff`/`git worktree` without
           # ever writing PR-head files into the trusted checkout.
           git fetch origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr-head"
-          # Sanity: the fetched tip must match the PR event's advertised head.
+          # Reject a push that raced with the resolve job.
           fetched=$(git rev-parse refs/remotes/pr-head)
-          expected="${{ github.event.pull_request.head.sha }}"
-          if [ "$fetched" != "$expected" ]; then
-            echo "ERROR: fetched PR head $fetched != event head $expected"
+          if [ "$fetched" != "$PR_HEAD_SHA" ]; then
+            echo "ERROR: fetched PR head $fetched != event head $PR_HEAD_SHA"
             exit 1
           fi
 
@@ -94,7 +126,7 @@ jobs:
         # that's what the auto-ack will target later.
         env:
           GIT_TERMINAL_PROMPT: "0"
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REF: ${{ needs.resolve.outputs.head_ref }}
         run: git push --dry-run origin "refs/remotes/pr-head:refs/heads/${PR_HEAD_REF}"
 
       # The memoria CLI comes from the first-party setup Action, which
@@ -110,11 +142,10 @@ jobs:
       # unless marked immutable, and v0.9.2 is not -- so anyone able to replace
       # the archive could replace its sidecar too. This input is an independent
       # expected value that a sidecar swap cannot satisfy. It matters most here:
-      # this is the repo's highest-privilege job, `pull_request_target` with a
-      # write-scoped PAT. One digest suffices because the runner is x86_64 only;
-      # a matrix over architectures would need one per architecture. Update it
-      # with `version` -- a stale digest fails the job closed, which is the safe
-      # direction. Its counterpart in .github/workflows/memoria.yml cannot carry
+      # this job holds the write-scoped PAT. One digest suffices because the
+      # runner is x86_64 only; a matrix over architectures would need one per
+      # architecture. Update it with `version` -- a stale digest fails the job
+      # closed, which is the safe direction. Its counterpart in .github/workflows/memoria.yml cannot carry
       # a digest: that file is generated by `memoria integrations github`, which
       # exposes no sha256 input, and hand-editing it would forfeit Memoria's
       # management of the file.
@@ -140,7 +171,7 @@ jobs:
 
       - name: Rebase PR head onto current master (fingerprint anchor)
         env:
-          BASE_REF: origin/${{ github.event.pull_request.base.ref }}
+          BASE_REF: origin/${{ needs.resolve.outputs.base_ref }}
         working-directory: ${{ env.PR_HEAD_WORKTREE }}
         run: |
           # `memoria ack` records the input_manifest for EVERY tracked
@@ -189,7 +220,7 @@ jobs:
       - name: Attempt auto-ack (trusted script, PR head worktree cwd)
         if: env.SKIP_AUTO_ACK != 'true'
         env:
-          BASE_REF: origin/${{ github.event.pull_request.base.ref }}
+          BASE_REF: origin/${{ needs.resolve.outputs.base_ref }}
           # Absolute path to master's scripts dir — the auto-ack script
           # references its helper (check-cargo-toml-diff.py) through this
           # so it never resolves to the PR head's copy of the file.
@@ -200,7 +231,8 @@ jobs:
       - name: Validate diff allowlist, commit, and push
         if: env.SKIP_AUTO_ACK != 'true'
         env:
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REF: ${{ needs.resolve.outputs.head_ref }}
+          BASE_BRANCH: ${{ needs.resolve.outputs.base_ref }}
         working-directory: ${{ env.PR_HEAD_WORKTREE }}
         run: |
           # The auto-ack script (or an unrelated bug) must NOT produce
@@ -296,14 +328,14 @@ jobs:
           echo "Initial push rejected; attempting one rebase/retry."
           git fetch origin \
             "+refs/heads/${PR_HEAD_REF}:refs/remotes/pr-head" \
-            "${{ github.event.pull_request.base.ref }}"
+            "$BASE_BRANCH"
           git reset --hard refs/remotes/pr-head
           # Re-anchor the fingerprint to current master: same rebase
           # semantics as the initial pass. If the retry rebase conflicts
           # (e.g., Renovate's own new rebase collided with unrelated
           # master churn), abort cleanly so the workflow re-fires on
           # Renovate's next push.
-          RETRY_BASE="origin/${{ github.event.pull_request.base.ref }}"
+          RETRY_BASE="origin/$BASE_BRANCH"
           if git merge-base --is-ancestor "$RETRY_BASE" HEAD; then
             REBASED=false
           elif git rebase "$RETRY_BASE"; then

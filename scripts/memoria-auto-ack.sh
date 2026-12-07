@@ -14,10 +14,9 @@
 set -euo pipefail
 
 BASE_REF="${BASE_REF:-origin/master}"
-# When the workflow invokes this script from master's checkout with the
-# PR head worktree as cwd (the `pull_request_target` topology), the
-# workflow sets SCRIPTS_ROOT to master's `scripts/` so this script never
-# resolves its helper via cwd — which would be untrusted PR-head content.
+# The workflow_run job invokes this script from master's checkout with
+# the PR head worktree as cwd. It sets SCRIPTS_ROOT to master's `scripts/`
+# so this script never runs a helper from the PR head.
 # For local dev / manual use, fall back to `scripts/` relative to cwd
 # (the auto-ack worktree in that context is fully trusted).
 SCRIPTS_ROOT="${SCRIPTS_ROOT:-scripts}"
