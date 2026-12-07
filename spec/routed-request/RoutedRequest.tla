@@ -19,7 +19,7 @@ Init == s = [
   decode |-> "none", borrowed |-> FALSE, memory |-> "none", renewal |-> "none"]
 
 \* Native trace stop and queue insertion are separated so loss is observable.
-\* platform-macos/native.rs:3558-3576; native session.entry retains stopped thread.
+\* crates/umbra-platform-macos/src/native.rs:3558-3576; native session.entry retains stopped thread.
 ProgramTrap ==
   /\ ~s.failed /\ s.program = "running"
   /\ s' = [s EXCEPT !.program = "trapped", !.trap = TRUE]
@@ -28,8 +28,8 @@ ObserveTrap ==
   /\ s' = [s EXCEPT !.trap = FALSE, !.event = EventRetention]
 
 \* Supervisor calls serialized platform/storage/journal clients:
-\* events.rs:207-235,850-856; core/provider/transport.rs:855-880.
-\* Native admission Slot (native_admission.rs:16-23) is owned by this Worker:
+\* crates/umbra-supervisor/src/events.rs:207-235,850-856; crates/umbra-core/src/provider/transport.rs:855-880.
+\* Native admission Slot (crates/umbra-supervisor/src/native_admission.rs:16-23) is owned by this Worker:
 \* no second routed dispatch enters while it owns the in-flight request.
 Send ==
   /\ ~s.failed /\ s.phase < 8 /\ s.req = 0
@@ -41,14 +41,14 @@ Send ==
                     !.sent = @ \cup {s.phase + 1}]
 
 \* One-element request queue, one serial server dispatch; no shared Worker lock.
-\* core/provider/transport.rs:1000-1018. External backend may remain blocked.
+\* crates/umbra-core/src/provider/transport.rs:1000-1018. External backend may remain blocked.
 ServerTake ==
   /\ ~s.failed /\ s.server = "queued"
   /\ \E outcome \in {"working", "blocked"}:
        s' = [s EXCEPT !.server = outcome]
 
 \* Platform poll drives event acquisition and returns queued event or bounded Idle:
-\* native.rs:5654-5692; storage dispatch response: transport.rs:1015-1018.
+\* crates/umbra-platform-macos/src/native.rs:5654-5692; storage dispatch response: crates/umbra-core/src/provider/transport.rs:1015-1018.
 ServerReply ==
   /\ ~s.failed /\ s.server = "working"
   /\ s' = [s EXCEPT !.server = "replied",
@@ -57,9 +57,9 @@ ServerReply ==
                     ELSE "ok",
        !.event = IF s.phase = 0 THEN FALSE ELSE @]
 
-\* Matching response id and synchronous consumption: transport.rs:870-883.
-\* Resume after routed result: supervisor/events.rs:1006-1020.
-\* Terminal receipt dependencies: overlay/engine.rs:814-825,878-880.
+\* Matching response id and synchronous consumption: crates/umbra-core/src/provider/transport.rs:870-883.
+\* Resume after routed result: crates/umbra-supervisor/src/events.rs:1006-1020.
+\* Terminal receipt dependencies: crates/umbra-overlay/src/engine.rs:814-825,878-880.
 WorkerReceive ==
   /\ ~s.failed /\ s.server = "replied"
   /\ s' = [s EXCEPT
@@ -76,29 +76,29 @@ WorkerReceive ==
 
 \* Program may exit after its routed call resumes. No session-age or idle limit:
 \* the bounded fixture workload is assumed to terminate, not every user program.
-\* supervisor/run.rs:1518-1536.
+\* crates/umbra-supervisor/src/run.rs:1518-1536.
 ProgramExit ==
   /\ ~s.failed /\ s.program = "resumed"
   /\ s' = [s EXCEPT !.program = "exited"]
 
 \* Platform ABI decode is an outer request with one representative callback.
-\* provider.rs:503-518 sends Decode and releases the RefCell borrow.
+\* crates/umbra-platform/src/provider.rs:503-518 sends Decode and releases the RefCell borrow.
 DecodeStart ==
   /\ ~s.failed /\ s.phase = 1 /\ s.req = 0 /\ s.decode = "none"
   /\ s' = [s EXCEPT !.decode = "requested", !.age = 0]
-\* Server queues memory callback before waiting: provider.rs:695-711.
+\* Server queues memory callback before waiting: crates/umbra-platform/src/provider.rs:695-711.
 QueueCallback ==
   /\ ~s.failed /\ s.decode = "requested"
   /\ s' = [s EXCEPT !.decode = "callback"]
-\* Borrow is released before invoking user TraceMemory: provider.rs:518,533-543.
+\* Borrow is released before invoking user TraceMemory: crates/umbra-platform/src/provider.rs:518,533-543.
 \* TaskMemory may renew the separate storage connection before ReadMemory:
-\* supervisor/events.rs:58-61. Explore both due and not-due renewal.
+\* crates/umbra-supervisor/src/events.rs:58-61. Explore both due and not-due renewal.
 ReceiveCallback ==
   /\ ~s.failed /\ s.decode = "callback"
   /\ \E renewal \in {"none", "queued"}:
        s' = [s EXCEPT !.decode = "memory", !.borrowed = FALSE,
                       !.renewal = renewal, !.age = 0]
-\* Separate storage server uses transport.rs:1000-1018. Its I/O may stall.
+\* Separate storage server uses crates/umbra-core/src/provider/transport.rs:1000-1018. Its I/O may stall.
 RenewalReply ==
   /\ ~s.failed /\ s.renewal = "queued"
   /\ s' = [s EXCEPT !.renewal = "replied"]
@@ -110,20 +110,20 @@ MemorySend ==
   /\ ~s.failed /\ s.decode = "memory" /\ ~s.borrowed
   /\ s.renewal \in {"none", "done"} /\ s.memory = "none"
   /\ s' = [s EXCEPT !.memory = "queued", !.age = 0]
-\* Read-only nested requests are explicitly serviced: provider.rs:722-734.
+\* Read-only nested requests are explicitly serviced: crates/umbra-platform/src/provider.rs:722-734.
 MemoryReply ==
   /\ NestedReadService /\ ~s.failed /\ s.memory = "queued"
   /\ s' = [s EXCEPT !.memory = "replied"]
 MemoryReceive ==
   /\ ~s.failed /\ s.memory = "replied"
   /\ s' = [s EXCEPT !.memory = "done", !.decode = "result"]
-\* Callback result then outer decoded response: provider.rs:539-543,712-720.
+\* Callback result then outer decoded response: crates/umbra-platform/src/provider.rs:539-543,712-720.
 DecodeFinish ==
   /\ ~s.failed /\ s.decode = "result"
   /\ s' = [s EXCEPT !.decode = "done", !.age = 0]
 
 \* Abstract two-tick request deadline, not two seconds.
-\* core/provider/transport.rs:251-262,301-311; actual registry uses 12 seconds.
+\* crates/umbra-core/src/provider/transport.rs:251-262,301-311; actual registry uses 12 seconds.
 Tick ==
   /\ ~s.failed /\ (s.req # 0 \/ s.decode \notin {"none", "done"}) /\ s.age < 2
   /\ s' = [s EXCEPT !.age = @ + 1]
@@ -134,19 +134,21 @@ RequestTimeout ==
        !.response = "none", !.phase = 9]
 
 \* Mutation only: remove lifetime protection, close a connection still needed.
-\* Production dependency: run_owner.rs:208-213 destroys namespace after finish;
-\* core/provider/transport.rs:539-545 invalidates dropped clients.
+\* Production dependency: crates/umbra-supervisor/src/run_owner.rs:208-213 destroys namespace after finish;
+\* crates/umbra-core/src/provider/transport.rs:539-545 invalidates dropped clients.
 PrematureClose ==
   /\ ~ConnectionGuard /\ ~s.failed /\ s.req # 0
   /\ Endpoint(s.phase) \in s.open
   /\ s' = [s EXCEPT !.open = @ \ {Endpoint(s.phase)}]
 
-\* Each parent collects its own child: owner.rs:1066-1107;
-\* guardian_startup.rs:129-132, relay_startup.rs:133, guard.rs:765-772.
+\* Cleanup owner collection: crates/umbra-isolation/src/managed/owner.rs:1066-1107;
+\* Parent child creation/ownership: crates/umbra-isolation/src/managed/guardian_startup.rs:129-132,
+\* crates/umbra-isolation/src/managed/relay_startup.rs:133.
+\* Parent collection: crates/umbra-isolation/src/managed/guard.rs:765-772.
 \* Successful custody is distinct from expiry/error with unresolved children.
-\* guard.rs:378-388 exits on collected OR expired; owner.rs:1104-1105 errors.
+\* crates/umbra-isolation/src/managed/guard.rs:378-388 exits on collected OR expired; crates/umbra-isolation/src/managed/owner.rs:1104-1105 errors.
 \* Request timeout first fails the protocol; abandonment/teardown is separate.
-\* run_owner.rs:217-230 fail_stop; this abstracts initiation, not success.
+\* crates/umbra-supervisor/src/run_owner.rs:217-230 fail_stop; this abstracts initiation, not success.
 BeginTeardown ==
   /\ s.failed /\ s.phase = 9 /\ ~s.done
   /\ s' = [s EXCEPT !.phase = 8, !.open = {}]
@@ -166,7 +168,7 @@ Collect ==
            \/ (role = "Relay" /\ "Guardian" \in s.collected))
        /\ s' = [s EXCEPT !.collected = @ \cup {role}]
 
-\* guard.rs:378-388; external caller confirms root collection.
+\* crates/umbra-isolation/src/managed/guard.rs:378-388; external caller confirms root collection.
 Finish ==
   /\ s.phase = 8 /\ ~s.done
   /\ (~CollectionGuard \/ s.collected = Roles)

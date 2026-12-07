@@ -28,3 +28,5 @@ callback tests, and existing managed collection tests. The capture proof tests
 the diagnostic instrument; it is not a reproduction of the historical stall.
 
 Current model: [routed requests and completion](routed-request/README.md).
+
+Before TLC starts, the checker rejects configuration files without manifest rows, rows without configuration files, and duplicate rows.

@@ -125,6 +125,20 @@ def main():
         raise RuntimeError("no configurations")
     if any(int(code) not in (0, 12, 13) for _, code, _ in rows):
         raise RuntimeError("only success, safety violation or liveness violation allowed")
+    names = [name for name, _, _ in rows]
+    files = {path.stem for path in ROOT.glob("*.cfg") if path.is_file()}
+    missing_rows = files - set(names)
+    missing_files = set(names) - files
+    duplicates = {name for name in names if names.count(name) > 1}
+    problems = []
+    for label, values in (("configurations without manifest rows", missing_rows),
+                          ("manifest rows without configurations", missing_files),
+                          ("duplicate manifest rows", duplicates)):
+        if values:
+            problems.append(label + ": " + ", ".join(
+                name + ".cfg" for name in sorted(values)))
+    if problems:
+        raise RuntimeError("; ".join(problems))
     RESULTS.mkdir(parents=True, exist_ok=True)
     results = [run(name, int(code), required) for name, code, required in rows]
     target = RESULTS / "model-results.json"

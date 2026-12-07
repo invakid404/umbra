@@ -90,7 +90,7 @@ NestedReadServiceAvailable is a service-availability invariant, not a closed
 wait-cycle oracle. The mutation can still escape through Tick/RequestTimeout.
 All temporal claims here are qualitative under fairness. The single abstract
 age resets across callbacks and does not model preservation of the outer ABI
-decode deadline at platform/provider.rs:514-518. Therefore this model does not
+decode deadline at crates/umbra-platform/src/provider.rs:514-518. Therefore this model does not
 establish a real-time completion bound; that remains a concrete timeout
 implementation/qualification obligation. RequestCompletion means eventual
 answer or terminal teardown attempt, which may have failed custody.
@@ -110,3 +110,5 @@ Expected checker results:
 | deadline-teardown-witness | 12 | Invariant NoDeadlineTeardownWitness is violated. |
 | expired-custody-witness | 12 | Invariant NoExpiredCustodyWitness is violated. |
 | error-custody-witness | 12 | Invariant NoErrorCustodyWitness is violated. |
+
+Before TLC starts, the checker rejects configuration files without manifest rows, rows without configuration files, and duplicate rows.
