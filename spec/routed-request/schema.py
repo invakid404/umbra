@@ -72,6 +72,24 @@ def validate(events, settings):
         for key in ("failed", "borrow_held", "connection_failed", "assertions_complete"):
             if key in fields and type(fields[key]) is not bool:
                 raise ValueError(f"invalid boolean {key}")
+        for key in ("operation", "abi_class", "decoded_kind", "reason", "error_kind",
+                    "incoming_kind", "test", "scenario"):
+            if key in fields and (type(fields[key]) is not str or len(fields[key]) > 256):
+                raise ValueError(f"invalid string {key}")
+        if "error" in fields and fields["error"] is not None:
+            if type(fields["error"]) is not str or len(fields["error"]) > 256:
+                raise ValueError("invalid error")
+        if "thread" in fields:
+            natural(fields["thread"], "thread")
+        if "task" in fields:
+            if action == "MemorySend":
+                task = fields["task"]
+                if type(task) is not dict or set(task) != {"native_id", "generation"}:
+                    raise ValueError("invalid task identity")
+                for value in task.values():
+                    natural(value, "task")
+            else:
+                natural(fields["task"], "task")
         if "result_kind" in fields and fields["result_kind"] not in {"ok", "error"}:
             raise ValueError("invalid result kind")
         if "class" in fields and fields["class"] not in {"Decode", "ReadMemory", "Launch", "Poll"}:
