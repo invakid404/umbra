@@ -32,6 +32,7 @@ class Inventory(unittest.TestCase):
                 ("capture.json", '{"failures":0,"reader_ok":false}'),
                 ("identity.json", '{"run":"41","platform":"linux"}'),
                 ("clock.log", "test result: ok. 0 passed; 0 failed;\n"),
+                ("test.log", "test result: ok. 1 passed; 0 failed; 1 ignored;\n"),
                 ("test.log", contents["test.log"] * 2),
             ]:
                 with self.subTest(name=name, value=value):

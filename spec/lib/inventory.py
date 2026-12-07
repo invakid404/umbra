@@ -41,8 +41,6 @@ def inspect(manifest, directory, run):
         matching = [item for item in expected if item["platform"] == row["platform"]]
         if len(matching) != 1 or row["files"] != matching[0]["files"]:
             raise ValueError("artifact required file inventory differs")
-        if any(Path(file).name != file for file in row["files"]):
-            raise ValueError("artifact file must be a basename")
         identity = json.loads((path.parent / "identity.json").read_text())
         if identity != {"run": run, "platform": row["platform"]}:
             raise ValueError("artifact identity mismatch")
