@@ -40,6 +40,8 @@ const EXPECTED: &[(&str, &str)] = &[
     ("Remove this attempt's qualification evidence files", "rm -f -- \"/tmp/spawn-abi-247-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json\""),
     ("Remove this attempt's qualification evidence files", "rm -rf -- \"/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT\""),
     ("Remove this attempt's qualification evidence files", "rm -f -- \"/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl\""),
+    ("Remove this attempt's qualification evidence files", "rm -rf -- \"/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-emergency\""),
+    ("Remove this attempt's qualification evidence files", "rm -f -- \"/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl.emergency\""),
     ("Remove this attempt's qualification evidence files", "rm -f -- \"/tmp/umbra-shutdown-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl\""),
     ("Remove this attempt's slate evidence root", "run: rm -rf -- \"/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT\""),
  ];

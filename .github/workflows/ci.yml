@@ -896,6 +896,8 @@ jobs:
           rm -f -- "/tmp/spawn-abi-247-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
           rm -rf -- "/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           rm -f -- "/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl"
+          rm -rf -- "/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-emergency"
+          rm -f -- "/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl.emergency"
           rm -f -- "/tmp/umbra-shutdown-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl"
 
   native-userspace-routing:
