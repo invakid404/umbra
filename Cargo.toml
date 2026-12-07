@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/umbra-spec-trace",
     "crates/umbra-slate-r16-prepared",
     "crates/umbra-core",
     "crates/umbra-platform",

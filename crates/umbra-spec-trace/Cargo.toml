@@ -1,0 +1,15 @@
+[package]
+name = "umbra-spec-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = []
+spec-trace = ["dep:serde_json", "dep:libc"]
+
+[dependencies]
+serde_json = { workspace = true, optional = true }
+libc = { version = "=0.2.191", optional = true }
