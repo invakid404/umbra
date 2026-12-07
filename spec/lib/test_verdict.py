@@ -33,3 +33,9 @@ class Verdict(unittest.TestCase):
     def test_invalid_frontier_count_fails(self):
         with self.assertRaises(ValueError):
             interpret(self.events, self.result, '<<"frontier-summary", 1, {}>>')
+
+    def test_trace_closure_exhaustion_no_verdict(self):
+        result = interpret(self.events, self.result,
+                           "Invariant ClosureWithinBound is violated.")
+        self.assertTrue(result["no_verdict"])
+        self.assertTrue(result["closure_exhausted"])

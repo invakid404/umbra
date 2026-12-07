@@ -19,6 +19,10 @@ pub fn snapshot() -> Map<String, Value> {
     CURRENT.with(|current| current.borrow().clone())
 }
 
+pub fn get(name: &str) -> Value {
+    CURRENT.with(|current| current.borrow().get(name).cloned().unwrap_or(Value::Null))
+}
+
 pub fn enter(fields: Map<String, Value>) -> Guard {
     let previous = CURRENT.with(|current| {
         let mut current = current.borrow_mut();

@@ -21,3 +21,8 @@ quote = { version = "=1.0.47", optional = true }
 name = "spec-trace-sites"
 path = "src/bin/sites.rs"
 required-features = ["static-check"]
+
+[[bin]]
+name = "spec-trace-clock"
+path = "src/bin/clock.rs"
+required-features = ["spec-trace"]

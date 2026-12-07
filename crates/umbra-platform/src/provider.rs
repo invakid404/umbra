@@ -332,10 +332,37 @@ fn connect_inner(
     })
 }
 fn call(client: &RefCell<Client>, request: &Request) -> Result<Response> {
+    #[cfg(feature = "spec-trace")]
+    let _trace = trace_request(request);
     client
         .try_borrow_mut()
         .map_err(|_| protocol_error("concurrent platform request"))?
         .call(request)
+}
+#[cfg(feature = "spec-trace")]
+fn trace_request(request: &Request) -> umbra_spec_trace::context::Guard {
+    let class = match request {
+        Request::Decode(_) => "Decode",
+        Request::ReadMemory { .. } => "ReadMemory",
+        Request::Launch(_) => "Launch",
+        Request::NextEvent | Request::PollEvent { .. } => "Poll",
+        Request::Registers(_) => "Registers",
+        Request::Capabilities => "Capabilities",
+        _ => "Other",
+    };
+    let peer = if umbra_spec_trace::context::get("peer") == "PlatformServerThread" {
+        "PlatformServerThread"
+    } else if class == "Decode" {
+        "ABIClient"
+    } else {
+        "ControlClient"
+    };
+    umbra_spec_trace::context::enter(
+        umbra_spec_trace::json!({"class": class, "operation": class, "peer": peer})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
 }
 fn bounds(address: u64, len: usize) -> Result<()> {
     if len > MAX_IO_BYTES || address.checked_add(len as u64).is_none() {
@@ -389,21 +416,77 @@ impl TraceBackend for Control {
         }
     }
     fn read_memory(&mut self, task: TaskId, address: u64, out: &mut [u8]) -> Result<()> {
-        bounds(address, out.len())?;
-        match call(
-            &self.client,
-            &Request::ReadMemory {
-                task,
-                address,
-                len: out.len() as u32,
-            },
-        )? {
-            Response::Bytes(bytes) if bytes.len() == out.len() => {
-                out.copy_from_slice(&bytes);
-                Ok(())
+        #[cfg(feature = "spec-trace")]
+        let _memory_context = umbra_spec_trace::context::enter(
+            umbra_spec_trace::json!({"peer": "ControlClient"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        #[cfg(feature = "spec-trace")]
+        let memory_id = self.client.borrow().trace_next_id();
+        umbra_core::spec_event!("routed-request.MemorySend", {
+            "connection": umbra_spec_trace::context::get("connection"),
+            "memory_id": memory_id,
+            "outer_id": umbra_spec_trace::context::get("outer_id"),
+            "token": umbra_spec_trace::context::get("callback_token"),
+            "task": task, "address": address, "bytes": out.len()
+        });
+        #[cfg(feature = "spec-trace")]
+        let mut validation_failure = true;
+        #[cfg(feature = "spec-trace")]
+        let mut actual_length = None;
+        let result = (|| {
+            bounds(address, out.len())?;
+            #[cfg(feature = "spec-trace")]
+            {
+                validation_failure = false;
             }
-            _ => Err(protocol_error("platform.read_memory response")),
+            let response = call(
+                &self.client,
+                &Request::ReadMemory {
+                    task,
+                    address,
+                    len: out.len() as u32,
+                },
+            )?;
+            #[cfg(feature = "spec-trace")]
+            {
+                validation_failure = true;
+                actual_length = if let Response::Bytes(bytes) = &response {
+                    Some(bytes.len())
+                } else {
+                    None
+                };
+            }
+            match response {
+                Response::Bytes(bytes) if bytes.len() == out.len() => {
+                    out.copy_from_slice(&bytes);
+                    umbra_core::spec_event!("routed-request.MemoryReceive", {
+                        "connection": umbra_spec_trace::context::get("connection"),
+                        "memory_id": memory_id,
+                        "outer_id": umbra_spec_trace::context::get("outer_id"),
+                        "token": umbra_spec_trace::context::get("callback_token"),
+                        "bytes": bytes.len()
+                    });
+                    Ok(())
+                }
+                _ => Err(protocol_error("platform.read_memory response")),
+            }
+        })();
+        #[cfg(feature = "spec-trace")]
+        if validation_failure {
+            if let Err(error) = &result {
+                umbra_core::spec_event!("routed-request.MemoryReject", {
+                    "connection": umbra_spec_trace::context::get("connection"),
+                    "memory_id": memory_id,
+                    "token": umbra_spec_trace::context::get("callback_token"),
+                    "expected_length": out.len(), "actual_length": actual_length,
+                    "reason": error.to_string()
+                });
+            }
         }
+        result
     }
     fn write_memory(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<()> {
         bounds(address, bytes.len())?;
@@ -507,6 +590,14 @@ impl SyscallAbi for Abi {
         regs: &RegisterSet,
         memory: &mut dyn TraceMemory,
     ) -> Result<Option<FsOp>> {
+        #[cfg(feature = "spec-trace")]
+        let _trace = trace_request(&Request::Decode(regs.clone()));
+        umbra_core::spec_event!("routed-request.DecodeStart", {
+            "connection": umbra_spec_trace::context::get("connection"),
+            "id": self.client.borrow().trace_next_id(),
+            "task": umbra_spec_trace::context::get("task"),
+            "thread": umbra_spec_trace::context::get("thread"), "abi_class": "Decode"
+        });
         let id = self
             .client
             .borrow_mut()
@@ -516,12 +607,62 @@ impl SyscallAbi for Abi {
         loop {
             self.client.borrow_mut().connection.set_deadline(deadline);
             let frame = { self.client.borrow_mut().connection.receive()? };
+            #[cfg(feature = "spec-trace")]
+            if let Frame::Callback {
+                id: got,
+                token,
+                payload,
+            } = &frame
+            {
+                umbra_core::spec_event!("routed-request.ReceiveCallbackFrame", {
+                    "connection": umbra_spec_trace::context::get("connection"),
+                    "outer_id": got, "token": token,
+                    "requested_bytes": wire::decode::<MemoryRead>(payload).ok().map(|read| read.len)
+                });
+            }
+            #[cfg(feature = "spec-trace")]
+            let incoming = match &frame {
+                Frame::Response { id, .. } => (Some(*id), None),
+                Frame::Callback { id, token, .. } => (Some(*id), Some(*token)),
+                _ => (None, None),
+            };
             match frame {
                 Frame::Response { id: got, result } if got == id => {
-                    return match wire::decode(&result?)? {
-                        Response::Decoded(v) => Ok(v),
-                        _ => Err(protocol_error("platform.decode response")),
+                    #[cfg(feature = "spec-trace")]
+                    let mut rejection_reason = if result.is_err() {
+                        "application error"
+                    } else {
+                        "malformed decoded payload"
                     };
+                    umbra_core::spec_event!("routed-request.ReceiveDecoded", {
+                        "connection": umbra_spec_trace::context::get("connection"),
+                        "outer_id": id, "result_kind": if result.is_ok() { "ok" } else { "error" }
+                    });
+                    let decoded = (|| match wire::decode(&result?)? {
+                        Response::Decoded(v) => {
+                            umbra_core::spec_event!("routed-request.ValidateDecoded", {
+                                "connection": umbra_spec_trace::context::get("connection"),
+                                "outer_id": id, "operation": v, "error": null
+                            });
+                            Ok(v)
+                        }
+                        _ => {
+                            #[cfg(feature = "spec-trace")]
+                            {
+                                rejection_reason = "platform.decode response";
+                            }
+                            Err(protocol_error("platform.decode response"))
+                        }
+                    })();
+                    #[cfg(feature = "spec-trace")]
+                    if decoded.is_err() {
+                        umbra_core::spec_event!("routed-request.DecodeReject", {
+                            "connection": umbra_spec_trace::context::get("connection"),
+                            "outer_id": id, "reason": rejection_reason,
+                            "connection_failed": false
+                        });
+                    }
+                    return decoded;
                 }
                 Frame::Callback {
                     id: got,
@@ -529,14 +670,35 @@ impl SyscallAbi for Abi {
                     payload,
                 } if got == id && token == expected_token && token <= 256 => {
                     expected_token += 1;
+                    #[cfg(feature = "spec-trace")]
+                    let _callback = umbra_spec_trace::context::enter(
+                        umbra_spec_trace::json!({"outer_id": id, "callback_token": token})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    );
                     let result = (|| {
                         let read: MemoryRead = wire::decode(&payload)?;
                         bounds(read.address, read.len as usize)?;
+                        umbra_core::spec_event!("routed-request.ValidateCallback", {
+                            "connection": umbra_spec_trace::context::get("connection"),
+                            "outer_id": id, "token": token, "requested_bytes": read.len
+                        });
                         let mut out = vec![0; read.len as usize];
                         // No connection borrow or mutex is held during user memory access.
+                        umbra_core::spec_event!("routed-request.ReleaseBorrow", {
+                            "connection": umbra_spec_trace::context::get("connection"),
+                            "outer_id": id, "token": token, "borrow_held": false
+                        });
                         memory.read(read.address, &mut out)?;
                         Ok(out)
                     })();
+                    umbra_core::spec_event!("routed-request.CallbackResult", {
+                        "connection": umbra_spec_trace::context::get("connection"),
+                        "outer_id": id, "token": token,
+                        "result_kind": if result.is_ok() { "ok" } else { "error" },
+                        "bytes": result.as_ref().map(|bytes| bytes.len()).unwrap_or(0)
+                    });
                     self.client
                         .borrow_mut()
                         .connection
@@ -544,6 +706,11 @@ impl SyscallAbi for Abi {
                 }
                 _ => {
                     self.client.borrow_mut().connection.invalidate();
+                    umbra_core::spec_event!("routed-request.CallbackReject", {
+                        "connection": umbra_spec_trace::context::get("connection"),
+                        "outer_id": id, "received_id": incoming.0, "token": incoming.1,
+                        "reason": "invalid ABI callback frame"
+                    });
                     return Err(protocol_error("invalid ABI callback frame"));
                 }
             }
@@ -628,6 +795,11 @@ fn control_request(control: &mut dyn TraceControl, request: Request) -> Result<R
         Request::Capabilities => Ok(Response::Capabilities(control.capabilities())),
         Request::Launch(spec) => {
             if matches!(spec.sandbox, SandboxRequirement::UnsandboxedExperiment) {
+                umbra_core::spec_event!("routed-request.LaunchCapabilityReject", {
+                    "connection": umbra_spec_trace::context::get("connection"),
+                    "id": umbra_spec_trace::context::get("envelope_id"),
+                    "reason": "unsandboxed launch"
+                });
                 return Err(UmbraError::new(
                     ErrorKind::UnsupportedCapability,
                     "platform.launch",
@@ -692,13 +864,45 @@ struct Memory<'a> {
     id: u64,
     token: u64,
 }
+#[cfg(feature = "spec-trace")]
+impl Memory<'_> {
+    fn trace_result<T>(
+        &self,
+        result: Result<T>,
+        incoming_kind: Option<&str>,
+        incoming_id: Option<u64>,
+        reason: &str,
+    ) -> Result<T> {
+        if result.is_err() {
+            self.reject_callback(incoming_kind, incoming_id, reason);
+        }
+        result
+    }
+
+    fn reject_callback(&self, incoming_kind: Option<&str>, incoming_id: Option<u64>, reason: &str) {
+        umbra_core::spec_event!("routed-request.CallbackReplyReject", {
+            "connection": umbra_spec_trace::context::get("connection"),
+            "outer_id": self.id, "token": self.token,
+            "incoming_kind": incoming_kind, "incoming_id": incoming_id, "reason": reason
+        });
+    }
+}
 impl TraceMemory for Memory<'_> {
     fn read(&mut self, address: u64, out: &mut [u8]) -> Result<()> {
+        #[cfg(feature = "spec-trace")]
+        self.trace_result(bounds(address, out.len()), None, None, "memory bounds")?;
+        #[cfg(not(feature = "spec-trace"))]
         bounds(address, out.len())?;
         self.token += 1;
         if self.token > 256 {
+            #[cfg(feature = "spec-trace")]
+            self.reject_callback(None, None, "callback budget exceeded");
             return Err(protocol_error("ABI callback budget exceeded"));
         }
+        umbra_core::spec_event!("routed-request.QueueCallback", {
+            "connection": umbra_spec_trace::context::get("connection"),
+            "outer_id": self.id, "token": self.token, "requested_bytes": out.len()
+        });
         self.connection.send(&Frame::Callback {
             id: self.id,
             token: self.token,
@@ -712,28 +916,83 @@ impl TraceMemory for Memory<'_> {
                 Frame::CallbackResult { id, token, result }
                     if id == self.id && token == self.token =>
                 {
+                    #[cfg(feature = "spec-trace")]
+                    let result = self.trace_result(
+                        result,
+                        Some("CallbackResult"),
+                        Some(id),
+                        "callback result error",
+                    );
                     let bytes = result?;
                     if bytes.len() != out.len() {
+                        #[cfg(feature = "spec-trace")]
+                        self.reject_callback(Some("CallbackResult"), Some(id), "length mismatch");
                         return Err(protocol_error("callback read length mismatch"));
                     }
+                    umbra_core::spec_event!("routed-request.ReceiveCallbackResult", {
+                        "connection": umbra_spec_trace::context::get("connection"),
+                        "outer_id": self.id, "token": self.token, "bytes": bytes.len(),
+                        "result_kind": "ok"
+                    });
                     out.copy_from_slice(&bytes);
                     return Ok(());
                 }
                 Frame::Request { id, payload } if id > *self.previous => {
                     *self.previous = id;
+                    #[cfg(feature = "spec-trace")]
+                    let request = self.trace_result(
+                        wire::decode(&payload),
+                        Some("Request"),
+                        Some(id),
+                        "nested request decode",
+                    )?;
+                    #[cfg(not(feature = "spec-trace"))]
                     let request = wire::decode(&payload)?;
                     // Only reads may interleave with decoding a stopped task.
                     if !matches!(
                         request,
                         Request::ReadMemory { .. } | Request::Registers(_) | Request::Capabilities
                     ) {
+                        #[cfg(feature = "spec-trace")]
+                        self.reject_callback(Some("Request"), Some(id), "mutating request");
                         return Err(protocol_error("mutating request during ABI callback"));
                     }
-                    let result =
-                        control_request(self.control, request).and_then(|r| wire::encode(&r));
+                    #[cfg(feature = "spec-trace")]
+                    let _trace = trace_request(&request);
+                    #[cfg(feature = "spec-trace")]
+                    let _envelope = umbra_spec_trace::context::enter(
+                        umbra_spec_trace::json!({"envelope_id": id})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    );
+                    umbra_core::spec_event!("routed-request.MemoryTake", {
+                        "connection": umbra_spec_trace::context::get("connection"),
+                        "memory_id": id, "outer_id": self.id, "token": self.token,
+                        "class": umbra_spec_trace::context::get("class")
+                    });
+                    #[cfg(feature = "spec-trace")]
+                    let response_bytes = std::cell::Cell::new(None);
+                    let result = control_request(self.control, request).and_then(|r| {
+                        #[cfg(feature = "spec-trace")]
+                        if let Response::Bytes(bytes) = &r {
+                            response_bytes.set(Some(bytes.len()));
+                        }
+                        wire::encode(&r)
+                    });
+                    umbra_core::spec_event!("routed-request.MemoryReply", {
+                        "connection": umbra_spec_trace::context::get("connection"),
+                        "memory_id": id, "outer_id": self.id, "token": self.token,
+                        "bytes": response_bytes.get(),
+                        "result_kind": if result.is_ok() { "ok" } else { "error" }
+                    });
                     self.connection.send(&Frame::Response { id, result })?;
                 }
-                _ => return Err(protocol_error("invalid callback reply")),
+                _ => {
+                    #[cfg(feature = "spec-trace")]
+                    self.reject_callback(None, None, "invalid callback reply");
+                    return Err(protocol_error("invalid callback reply"));
+                }
             }
         }
     }
@@ -782,7 +1041,25 @@ pub fn serve_session(mut connection: Connection, mut platform: PlatformSession) 
                 return Err(protocol_error("unordered platform request"));
             }
             previous = id;
-            let result = match wire::decode(&payload)? {
+            #[cfg(feature = "spec-trace")]
+            let request: Request = wire::decode(&payload)?;
+            #[cfg(feature = "spec-trace")]
+            let _trace = trace_request(&request);
+            #[cfg(feature = "spec-trace")]
+            let _envelope = umbra_spec_trace::context::enter(
+                umbra_spec_trace::json!({"envelope_id": id})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            umbra_core::spec_event!("routed-request.ServerTake", {
+                "connection": umbra_spec_trace::context::get("connection"),
+                "id": id, "class": umbra_spec_trace::context::get("class"),
+                "operation": umbra_spec_trace::context::get("operation")
+            });
+            #[cfg(not(feature = "spec-trace"))]
+            let request = wire::decode(&payload)?;
+            let result = match request {
                 Request::AdoptStdio => connection
                     .receive_launch_stdio()
                     .and_then(|stdio| platform.control.adopt_stdio(stdio))
@@ -851,6 +1128,11 @@ pub fn serve_session(mut connection: Connection, mut platform: PlatformSession) 
             if let Ok(Response::Process(process)) = &result {
                 roots.push(*process);
             }
+            umbra_core::spec_event!("routed-request.ServerReply", {
+                "connection": umbra_spec_trace::context::get("connection"),
+                "id": id, "class": umbra_spec_trace::context::get("class"),
+                "result_kind": if result.is_ok() { "ok" } else { "error" }
+            });
             connection.send(&Frame::Response {
                 id,
                 result: result.and_then(|r| wire::encode(&r)),
@@ -1041,8 +1323,27 @@ mod tests {
     }
     #[test]
     fn abi_callbacks_can_use_the_paired_control_proxy_without_deadlock() {
+        let callback_started = std::time::Instant::now();
+        #[cfg(feature = "spec-trace")]
+        let capture = umbra_spec_trace::harness::Capture::start(
+            "provider::tests::abi_callbacks_can_use_the_paired_control_proxy_without_deadlock",
+        );
+        #[cfg(feature = "spec-trace")]
+        let _trace = umbra_spec_trace::context::enter(
+            umbra_spec_trace::json!({"connection": "platform-1", "peer": "ABIClient",
+                                   "task": 1, "thread": 1})
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
         let (left, right) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || {
+            #[cfg(feature = "spec-trace")]
+            let _trace = umbra_spec_trace::context::enter(
+                umbra_spec_trace::json!({"connection": "platform-1", "peer": "PlatformServerThread",
+                                       "task": 1, "thread": 1})
+                    .as_object().unwrap().clone()
+            );
             serve_session(
                 Connection::new(right, Duration::from_secs(2)),
                 PlatformSession {
@@ -1101,6 +1402,14 @@ mod tests {
         drop(control);
         drop(client);
         assert!(worker.join().unwrap().is_err());
+        umbra_core::spec_event!("routed-request.TestComplete", {
+            "test": "provider::tests::abi_callbacks_can_use_the_paired_control_proxy_without_deadlock",
+            "scenario": "callback", "expected_peer_ids": ["ABIClient", "ControlClient", "PlatformServerThread"],
+            "assertions_complete": true
+        });
+        #[cfg(feature = "spec-trace")]
+        capture.finish();
+        eprintln!("callback_wall_ns={}", callback_started.elapsed().as_nanos());
     }
 }
 

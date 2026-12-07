@@ -8,23 +8,44 @@ struct Sites {
     function: String,
     conditions: Vec<String>,
     sites: Vec<Value>,
+    rejection_callers: Vec<Value>,
 }
 
 impl Sites {
     fn attributes(&mut self, attrs: &[syn::Attribute]) {
-        self.conditions
-            .extend(attrs.iter().map(|a| a.to_token_stream().to_string()));
+        self.conditions.extend(
+            attrs
+                .iter()
+                .filter(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+                .map(|a| a.to_token_stream().to_string()),
+        );
     }
 
     fn collect(source: &str) -> syn::Result<Vec<Value>> {
         let file = syn::parse_file(source)?;
         let mut visitor = Self::default();
         visitor.visit_file(&file);
+        for site in &mut visitor.sites {
+            if site["action"] == "routed-request.CallbackReplyReject" {
+                site["callers"] = json!(visitor.rejection_callers);
+            }
+        }
         Ok(visitor.sites)
     }
 }
 
 impl<'ast> Visit<'ast> for Sites {
+    fn visit_expr_method_call(&mut self, expr: &'ast syn::ExprMethodCall) {
+        if expr.method == "reject_callback" || expr.method == "trace_result" {
+            self.rejection_callers.push(json!({
+                "function": self.function,
+                "conditions": self.conditions,
+                "call": expr.to_token_stream().to_string(),
+            }));
+        }
+        visit::visit_expr_method_call(self, expr);
+    }
+
     fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
         let depth = self.conditions.len();
         self.attributes(&expr.attrs);
@@ -215,6 +236,24 @@ mod tests {
         assert_eq!(
             Sites::collect(&source).unwrap(),
             Sites::collect(SOURCE).unwrap()
+        );
+        let documented = format!("/// A comment.\n{SOURCE}");
+        assert_eq!(
+            Sites::collect(&documented).unwrap(),
+            Sites::collect(SOURCE).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_rejection_helper_call_deleted() {
+        let source = r#"fn reject_callback() {
+            spec_event!("routed-request.CallbackReplyReject", {});
+        }
+        fn read() { self.reject_callback(None, None, "invalid"); }"#;
+        let deleted = source.replace("self.reject_callback(None, None, \"invalid\");", "");
+        assert_ne!(
+            Sites::collect(source).unwrap(),
+            Sites::collect(&deleted).unwrap()
         );
     }
 

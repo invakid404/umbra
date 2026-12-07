@@ -108,6 +108,15 @@ impl Recorder {
         self.failures.load(Ordering::Acquire)
     }
 
+    /// Close an interrupted capture without inventing a normal end record.
+    pub fn close(&self) {
+        let _ = self.shutdown.shutdown(Shutdown::Write);
+    }
+
+    pub fn from_harness(stream: UnixStream, run: String, producer: String) -> io::Result<Self> {
+        Self::new(Sink::Unix(stream), producer, "Harness".into(), run)
+    }
+
     fn lock_until<'a, T>(
         &self,
         mutex: &'a Mutex<T>,

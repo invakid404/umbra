@@ -11,6 +11,9 @@ mod sink;
 pub mod context;
 
 #[cfg(feature = "spec-trace")]
+pub mod harness;
+
+#[cfg(feature = "spec-trace")]
 pub use serde_json::json;
 
 #[cfg(feature = "spec-trace")]

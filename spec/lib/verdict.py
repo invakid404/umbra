@@ -25,12 +25,15 @@ def interpret(events, result, text):
                 and any(len(f) == len(events) for f in frontiers))
     rejected = (healthy and result["exit"] == 0
                 and "Model checking completed. No error has been found." in text)
-    if "Invariant ClosureBound" in text:
+    closure_exhausted = any(f"Invariant {name}" in text
+                            for name in ("ClosureBound", "ClosureWithinBound"))
+    if closure_exhausted:
         healthy = False
         accepted = rejected = False
     event = unmatched(events, frontiers)
     return dict(accepted=accepted, rejected=rejected,
                 no_verdict=not (accepted or rejected), events=len(events),
+                closure_exhausted=closure_exhausted,
                 consumed=max(map(len, frontiers)),
                 first_unmatched=None if accepted else
                 (event if event else {"terminal": "required terminal absent"}))

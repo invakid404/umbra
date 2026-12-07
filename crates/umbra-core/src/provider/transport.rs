@@ -853,27 +853,84 @@ impl Client {
         Ok(client)
     }
     /// Begin one request; callers serialize access, except documented callback nesting.
+    #[cfg(feature = "spec-trace")]
+    #[doc(hidden)]
+    pub fn trace_next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Begin one request; callers serialize access, except documented callback nesting.
     pub fn start<T: Serialize>(&mut self, request: &T) -> Result<u64> {
         let id = self.next_id;
         self.next_id = self
             .next_id
             .checked_add(1)
             .ok_or_else(|| protocol_error("request id exhausted"))?;
+        crate::spec_event!("routed-request.Send", {
+            "connection": crate::spec_trace::context::get("connection"),
+            "request_id": id,
+            "class": crate::spec_trace::context::get("class"),
+            "operation": crate::spec_trace::context::get("operation"),
+            "task": crate::spec_trace::context::get("task"),
+            "thread": crate::spec_trace::context::get("thread"),
+            "callback_token": crate::spec_trace::context::get("callback_token"),
+            "span_id": crate::spec_trace::context::get("span_id")
+        });
         self.connection.begin();
         self.connection.send(&Frame::Request {
             id,
             payload: encode(request)?,
         })?;
+        crate::spec_event!("routed-request.Transmitted", {
+            "connection": crate::spec_trace::context::get("connection"),
+            "id": id, "class": crate::spec_trace::context::get("class"),
+            "span_id": crate::spec_trace::context::get("span_id")
+        });
         Ok(id)
     }
     /// Call.
     pub fn call<Q: Serialize, R: serde::de::DeserializeOwned>(&mut self, request: &Q) -> Result<R> {
         let id = self.start(request)?;
-        match self.connection.receive()? {
+        #[cfg(feature = "spec-trace")]
+        let frame = {
+            let frame = self.connection.receive()?;
+            if let Frame::Response { id: got, result } = &frame {
+                crate::spec_event!("routed-request.ReceiveFrame", {
+                    "connection": crate::spec_trace::context::get("connection"),
+                    "expected_id": id, "received_id": got,
+                    "result_kind": if result.is_ok() { "ok" } else { "error" }
+                });
+            }
+            frame
+        };
+        #[cfg(not(feature = "spec-trace"))]
+        let frame = self.connection.receive()?;
+        #[cfg(feature = "spec-trace")]
+        let rejection_reason = match &frame {
+            Frame::Response { id: got, .. } if *got == id => "malformed response payload",
+            _ => "unexpected response or request ID",
+        };
+        let response = match frame {
             Frame::Response { id: got, result } if id == got => {
+                #[cfg(feature = "spec-trace")]
+                if let Err(error) = &result {
+                    crate::spec_event!("routed-request.OperationError", {
+                        "connection": crate::spec_trace::context::get("connection"),
+                        "id": id, "class": crate::spec_trace::context::get("class"),
+                        "error_kind": format!("{:?}", error.kind), "failed": false
+                    });
+                }
                 let decoded = decode(&result?);
                 if decoded.is_err() {
                     self.connection.invalidate();
+                }
+                #[cfg(feature = "spec-trace")]
+                if decoded.is_ok() {
+                    crate::spec_event!("routed-request.ValidateResponse", {
+                        "connection": crate::spec_trace::context::get("connection"),
+                        "id": id, "class": crate::spec_trace::context::get("class"),
+                        "decoded_kind": "typed", "result_kind": "ok"
+                    });
                 }
                 decoded
             }
@@ -881,7 +938,15 @@ impl Client {
                 self.connection.invalidate();
                 Err(protocol_error("unexpected response or request ID"))
             }
+        };
+        #[cfg(feature = "spec-trace")]
+        if response.is_err() {
+            crate::spec_event!("routed-request.ResponseReject", {
+                "connection": crate::spec_trace::context::get("connection"),
+                "id": id, "reason": rejection_reason, "failed": true
+            });
         }
+        response
     }
 
     /// Send a platform-only request followed by its owned descriptor payload.

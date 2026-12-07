@@ -2,6 +2,11 @@
 EXTENDS Naturals, FiniteSets
 CONSTANTS RequestDeadline, EventRetention, ConnectionGuard, CollectionGuard,
           NestedReadService
+Workloads == {[extra |-> 0, renewal |-> TRUE]}
+ReplyOutcomes == {"ok"}
+InitialPhase == 0
+InitialProgram == "running"
+CallbackCount == 1
 VARIABLE s
 vars == <<s>>
 Connections == {"platform", "journal", "storage"}
@@ -10,13 +15,15 @@ Roles == {"Platform", "Worker", "CleanupOwner", "Guardian", "Relay"}
 \* release, storage-close, collection. Each request is unique and serial.
 Endpoint(p) == IF p \in {0,3} THEN "platform"
                ELSE IF p = 5 THEN "journal" ELSE "storage"
-Init == s = [
-  phase |-> 0, program |-> "running", trap |-> FALSE, event |-> FALSE,
+Init == \E workload \in Workloads: s = [
+  extraMetadata |-> workload.extra, tailRenewal |-> workload.renewal, receipt |-> "none",
+  phase |-> InitialPhase, program |-> InitialProgram, trap |-> FALSE, event |-> FALSE,
   req |-> 0, server |-> "idle", response |-> "none", age |-> 0,
   sent |-> {}, answered |-> {}, open |-> Connections,
-  failed |-> FALSE, flushed |-> FALSE, released |-> FALSE,
+  namespaceFinished |-> FALSE, failed |-> FALSE, flushed |-> FALSE, released |-> FALSE,
   collected |-> {}, done |-> FALSE, custody |-> "pending",
-  decode |-> "none", borrowed |-> FALSE, memory |-> "none", renewal |-> "none"]
+  decode |-> "none", borrowed |-> FALSE, memory |-> "none", renewal |-> "none",
+  callbacksRemaining |-> CallbackCount]
 
 \* Native trace stop and queue insertion are separated so loss is observable.
 \* crates/umbra-platform-macos/src/native.rs:3558-3576; native session.entry retains stopped thread.
@@ -40,6 +47,7 @@ Send ==
                     !.response = "none", !.age = 0,
                     !.sent = @ \cup {s.phase + 1}]
 
+
 \* One-element request queue, one serial server dispatch; no shared Worker lock.
 \* crates/umbra-core/src/provider/transport.rs:1000-1018. External backend may remain blocked.
 ServerTake ==
@@ -49,23 +57,35 @@ ServerTake ==
 
 \* Platform poll drives event acquisition and returns queued event or bounded Idle:
 \* crates/umbra-platform-macos/src/native.rs:5654-5692; storage dispatch response: crates/umbra-core/src/provider/transport.rs:1015-1018.
-ServerReply ==
+ServerReplyValue(outcome) ==
+  /\ outcome \in ReplyOutcomes /\ (s.phase # 1 => outcome = "ok")
   /\ ~s.failed /\ s.server = "working"
   /\ s' = [s EXCEPT !.server = "replied",
        !.response = IF s.phase = 0
                     THEN IF s.event THEN "event" ELSE "idle"
-                    ELSE "ok",
+                    ELSE outcome,
        !.event = IF s.phase = 0 THEN FALSE ELSE @]
+
+ServerReply == \E outcome \in ReplyOutcomes: ServerReplyValue(outcome)
 
 \* Matching response id and synchronous consumption: crates/umbra-core/src/provider/transport.rs:870-883.
 \* Resume after routed result: crates/umbra-supervisor/src/events.rs:1006-1020.
 \* Terminal receipt dependencies: crates/umbra-overlay/src/engine.rs:814-825,878-880.
 WorkerReceive ==
+  /\ ~s.failed /\ s.server = "replied" /\ s.receipt = "none"
+  /\ s' = [s EXCEPT !.receipt = "frame"]
+
+WorkerReceiveCommit ==
+  /\ s.receipt = "frame"
   /\ ~s.failed /\ s.server = "replied"
   /\ s' = [s EXCEPT
        !.answered = @ \cup {s.req},
-       !.phase = IF s.phase = 0 /\ s.response = "idle" THEN 0 ELSE @ + 1,
-       !.program = IF s.phase = 1 THEN "resumed" ELSE @,
+       !.receipt = "none",
+       !.extraMetadata = IF s.phase = 1 /\ @ > 0 THEN @ - 1 ELSE @,
+       !.phase = IF s.phase = 0 /\ s.response = "idle" THEN 0
+                 ELSE IF s.phase = 1 /\ s.extraMetadata > 0 THEN 1
+                 ELSE IF s.phase = 1 /\ ~s.tailRenewal THEN 3 ELSE @ + 1,
+       !.program = IF s.phase = 1 /\ s.extraMetadata = 0 /\ @ # "exited" THEN "resuming" ELSE @,
        !.req = 0, !.server = "idle", !.response = "none", !.age = 0,
        !.flushed = @ \/ s.phase = 4,
        !.released = @ \/ s.phase = 6,
@@ -77,6 +97,10 @@ WorkerReceive ==
 \* Program may exit after its routed call resumes. No session-age or idle limit:
 \* the bounded fixture workload is assumed to terminate, not every user program.
 \* crates/umbra-supervisor/src/run.rs:1518-1536.
+Resume ==
+  /\ ~s.failed /\ s.program = "resuming"
+  /\ s' = [s EXCEPT !.program = "resumed"]
+
 ProgramExit ==
   /\ ~s.failed /\ s.program = "resumed"
   /\ s' = [s EXCEPT !.program = "exited"]
@@ -89,12 +113,21 @@ DecodeStart ==
 \* Server queues memory callback before waiting: crates/umbra-platform/src/provider.rs:695-711.
 QueueCallback ==
   /\ ~s.failed /\ s.decode = "requested"
-  /\ s' = [s EXCEPT !.decode = "callback"]
+  /\ s.callbacksRemaining > 0
+  /\ s' = [s EXCEPT !.decode = "callback", !.callbacksRemaining = @ - 1]
+QueueNextCallback ==
+  /\ ~s.failed /\ s.decode = "result" /\ s.callbacksRemaining > 0
+  /\ s' = [s EXCEPT !.decode = "callback", !.memory = "none",
+                    !.callbacksRemaining = @ - 1]
 \* Borrow is released before invoking user TraceMemory: crates/umbra-platform/src/provider.rs:518,533-543.
 \* TaskMemory may renew the separate storage connection before ReadMemory:
 \* crates/umbra-supervisor/src/events.rs:58-61. Explore both due and not-due renewal.
 ReceiveCallback ==
   /\ ~s.failed /\ s.decode = "callback"
+  /\ s' = [s EXCEPT !.decode = "callback-received"]
+
+ReceiveCallbackCommit ==
+  /\ ~s.failed /\ s.decode = "callback-received"
   /\ \E renewal \in {"none", "queued"}:
        s' = [s EXCEPT !.decode = "memory", !.borrowed = FALSE,
                       !.renewal = renewal, !.age = 0]
@@ -120,6 +153,7 @@ MemoryReceive ==
 \* Callback result then outer decoded response: crates/umbra-platform/src/provider.rs:539-543,712-720.
 DecodeFinish ==
   /\ ~s.failed /\ s.decode = "result"
+  /\ s.callbacksRemaining = 0
   /\ s' = [s EXCEPT !.decode = "done", !.age = 0]
 
 \* Abstract two-tick request deadline, not two seconds.
@@ -130,7 +164,7 @@ Tick ==
 RequestTimeout ==
   /\ RequestDeadline /\ ~s.failed
   /\ (s.req # 0 \/ s.decode \notin {"none", "done"}) /\ s.age = 2
-  /\ s' = [s EXCEPT !.failed = TRUE, !.server = "idle",
+  /\ s' = [s EXCEPT !.failed = TRUE, !.receipt = "none", !.server = "idle",
        !.response = "none", !.phase = 9]
 
 \* Mutation only: remove lifetime protection, close a connection still needed.
@@ -156,30 +190,49 @@ CollectionExpired ==
   /\ s.phase = 8 /\ ~s.done /\ s.collected # Roles
   /\ s' = [s EXCEPT !.custody = "expired", !.failed = TRUE, !.done = TRUE]
 CollectionError ==
+  /\ s.phase = 8 /\ ~s.done /\ s.collected # Roles /\ s.custody = "pending"
+  /\ s' = [s EXCEPT !.custody = "error-observed"]
+
+CollectionErrorCommit ==
+  /\ s.custody = "error-observed"
   /\ s.phase = 8 /\ ~s.done /\ s.collected # Roles
   /\ s' = [s EXCEPT !.custody = "error", !.failed = TRUE, !.done = TRUE]
 
 Collect ==
   /\ s.phase = 8 /\ ~s.done /\ s.collected # Roles
   /\ \E role \in Roles \ s.collected:
+       /\ (role # "Worker" \/ s.failed \/ s.namespaceFinished)
        /\ (role = "Platform"
            \/ (role \in {"Worker", "CleanupOwner"} /\ "Platform" \in s.collected)
            \/ (role = "Guardian" /\ {"Worker","CleanupOwner"} \subseteq s.collected)
            \/ (role = "Relay" /\ "Guardian" \in s.collected))
        /\ s' = [s EXCEPT !.collected = @ \cup {role}]
 
-\* crates/umbra-isolation/src/managed/guard.rs:378-388; external caller confirms root collection.
+\* Namespace receipt follows Flush, JournalClose, Release and StorageClose in
+\* ManagedFinish/commit_custody; this is separate from the platform Final receipt.
+FinishReceipt ==
+  /\ "Worker" \notin s.collected
+  /\ ~s.failed /\ s.phase = 8 /\ s.req = 0
+  /\ s.flushed /\ s.released /\ s.open = {}
+  /\ ~s.namespaceFinished
+  /\ s' = [s EXCEPT !.namespaceFinished = TRUE]
+
 Finish ==
   /\ s.phase = 8 /\ ~s.done
+  /\ (s.failed \/ s.namespaceFinished)
   /\ (~CollectionGuard \/ s.collected = Roles)
   /\ s' = [s EXCEPT !.done = TRUE, !.custody = "collected"]
 
-Next == ProgramTrap \/ ObserveTrap \/ Send \/ ServerTake \/ ServerReply
+Next == QueueNextCallback \/ Resume \/ FinishReceipt \/ WorkerReceiveCommit \/ ReceiveCallbackCommit \/ CollectionErrorCommit
+        \/ ProgramTrap \/ ObserveTrap \/ Send \/ ServerTake \/ ServerReply
         \/ WorkerReceive \/ ProgramExit \/ Tick \/ RequestTimeout
         \/ PrematureClose \/ BeginTeardown \/ CollectionExpired \/ CollectionError \/ Collect \/ Finish
         \/ DecodeStart \/ QueueCallback \/ ReceiveCallback \/ RenewalReply
         \/ RenewalReceive \/ MemorySend \/ MemoryReply \/ MemoryReceive \/ DecodeFinish
 Spec == Init /\ [][Next]_vars
+  /\ WF_vars(Resume)
+  /\ WF_vars(FinishReceipt)
+  /\ WF_vars(WorkerReceiveCommit) /\ WF_vars(ReceiveCallbackCommit) /\ WF_vars(CollectionErrorCommit)
   /\ WF_vars(ProgramTrap) /\ WF_vars(ObserveTrap) /\ WF_vars(Send)
   /\ WF_vars(ServerTake) /\ WF_vars(ServerReply) /\ WF_vars(WorkerReceive)
   /\ WF_vars(ProgramExit) /\ WF_vars(Tick) /\ WF_vars(RequestTimeout)
