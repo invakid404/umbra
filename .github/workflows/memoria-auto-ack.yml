@@ -10,8 +10,9 @@ on:
     types: [completed]
 
 concurrency:
-  # Include the source repo so a fork's branch cannot cancel a run for ours.
-  group: memoria-auto-ack-${{ github.event.workflow_run.head_repository.full_name }}:${{ github.event.workflow_run.head_branch }}
+  # Only cancel duplicates for the same repository, branch, and SHA.
+  # A late completion for an older push cannot cancel the newer run.
+  group: memoria-auto-ack-${{ github.event.workflow_run.head_repository.full_name }}:${{ github.event.workflow_run.head_branch }}:${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: true
 
 # Minimal default token scope; the auto-ack job elevates `contents: write`
