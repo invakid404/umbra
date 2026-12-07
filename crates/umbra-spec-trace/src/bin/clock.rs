@@ -55,6 +55,25 @@ fn child(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// The upper median requires a strict majority of the 64 brackets to fit.
+// Scheduling outliers remain recorded; every peer must still lie in its bracket.
+fn calibration(samples: &[[u64; 3]]) -> (Vec<u64>, u64, u64, bool) {
+    let widths: Vec<_> = samples
+        .iter()
+        .map(|[before, _, after]| after.saturating_sub(*before))
+        .collect();
+    let mut sorted = widths.clone();
+    sorted.sort_unstable();
+    let bound = sorted.get(sorted.len() / 2).copied().unwrap_or(u64::MAX);
+    let maximum = sorted.last().copied().unwrap_or(u64::MAX);
+    let valid = samples.len() == 64
+        && bound <= 50_000
+        && samples
+            .iter()
+            .all(|[before, peer, after]| before <= peer && peer <= after);
+    (widths, bound, maximum, valid)
+}
+
 fn measure(output: &Path, run: &str) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(output)?;
     let path = socket_path(output)?;
@@ -104,26 +123,17 @@ fn measure(output: &Path, run: &str) -> Result<(), Box<dyn std::error::Error>> {
     };
     std::fs::remove_file(&path.0)?;
     let samples = result?;
-    let bound = samples
-        .iter()
-        .map(|[before, _, after]| after - before)
-        .max()
-        .unwrap();
+    let (widths, bound, maximum, valid) = calibration(&samples);
     let value = serde_json::json!({
         "run": run, "platform": std::env::consts::OS,
-        "samples": samples, "bound_ns": bound
+        "samples": samples, "bound_ns": bound, "max_ns": maximum, "widths_ns": widths
     });
     std::fs::write(
         output.join("clock.json"),
         serde_json::to_vec_pretty(&value)?,
     )?;
-    println!("clock bracket bound: {bound} ns");
-    if !status.success()
-        || bound > 50_000
-        || samples
-            .iter()
-            .any(|[before, peer, after]| !(before <= peer && peer <= after))
-    {
+    println!("clock upper median: {bound} ns; maximum: {maximum} ns");
+    if !status.success() || !valid {
         return Err("clock calibration outside fixed window".into());
     }
     Ok(())
@@ -141,6 +151,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_scheduling_outlier_is_qualified() {
+        let mut samples = [[0, 10, 20]; 64];
+        samples[63] = [0, 10, 100_000];
+        let (widths, bound, maximum, valid) = calibration(&samples);
+        assert!(valid);
+        assert_eq!(bound, 20);
+        assert_eq!(maximum, 100_000);
+        assert_eq!(widths[63], 100_000);
+        samples[33..].fill([0, 10, 100_000]);
+        assert!(calibration(&samples).3);
+        samples[32] = [0, 10, 100_000];
+        assert!(!calibration(&samples).3);
+    }
+
+    #[test]
+    fn outside_bracket_is_refused() {
+        let mut samples = [[0, 10, 20]; 64];
+        samples[63] = [0, 21, 20];
+        assert!(!calibration(&samples).3);
+    }
+
+    #[test]
+    fn majority_wide_is_refused() {
+        let mut samples = [[0, 10, 20]; 64];
+        samples[31..].fill([0, 10, 100_000]);
+        assert!(!calibration(&samples).3);
+    }
 
     #[test]
     fn declared_capture_socket_paths_fit_both_platforms() {

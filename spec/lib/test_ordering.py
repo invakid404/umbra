@@ -74,6 +74,19 @@ class Ordering(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 self.clock(**patch)
 
+    def test_clock_single_scheduling_outlier(self):
+        samples = [[0, 10, 20]] * 63 + [[0, 10, 100_000]]
+        self.clock(samples=samples, bound_ns=20)
+        self.clock(samples=[[0, 10, 20]] * 33 + [[0, 10, 100_000]] * 31, bound_ns=20)
+        with self.assertRaises(ValueError):
+            self.clock(samples=[[0, 10, 20]] * 32 + [[0, 10, 100_000]] * 32,
+                       bound_ns=100_000)
+
+    def test_clock_majority_wide(self):
+        with self.assertRaises(ValueError):
+            self.clock(samples=[[0, 10, 20]] * 31 + [[0, 10, 100_000]] * 33,
+                       bound_ns=100_000)
+
 
 if __name__ == "__main__":
     unittest.main()

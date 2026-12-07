@@ -58,8 +58,12 @@ checker requires declared producers and the model's terminal predicate; a
 valid prefix is insufficient.
 
 Each producing job uploads 64 parent/child clock brackets from that run.
-All child samples must fall within their brackets and the maximum bracket must
-be at most 50 microseconds. The ordering window stays fixed at 50 microseconds:
+All child samples must fall within their brackets. The upper median bracket
+(sorted width at index 32) must be at most 50 microseconds: a strict majority
+of the 64 samples must fit. This tolerates isolated scheduling delays without
+retrying calibration. `clock.json` records every sample, `widths_ns`, `max_ns`
+and the upper median as `bound_ns`. This statistic qualifies measurement
+quality; it does not set the merge window. The ordering window stays fixed at 50 microseconds:
 same-process order is strict, and every event more than that window earlier
 precedes the later event. Overlapping windows do not form transitive buckets.
 Missing or failed calibration gives no verdict.

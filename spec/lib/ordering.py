@@ -54,6 +54,7 @@ def validate_clock(clock, run, platform):
             raise ValueError("invalid clock sample")
         if not sent <= child <= received:
             raise ValueError("child clock outside IPC bracket")
-    bound = max(received - sent for sent, _, received in samples)
+    widths = [received - sent for sent, _, received in samples]
+    bound = sorted(widths)[len(widths) // 2]  # upper median, strict majority
     if clock["bound_ns"] != bound or bound > WINDOW_NS:
         raise ValueError("clock bound exceeds fixed tie window or is inconsistent")
