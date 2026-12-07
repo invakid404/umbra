@@ -150,8 +150,8 @@ Hosted CI runs these steps:
 
 | Checks | Execution step | Trace validation |
 | --- | --- | --- |
-| Exact callback test, `spec-trace` | `rust`: Collect declared protocol traces, both platforms | `protocol-traces`: Check declared protocol traces (reports exact test name) |
-| Clock test, `spec-trace` | `rust`: Collect declared protocol traces | Artifact inventory and trace runner |
+| Exact callback test, `spec-trace` | `trace-capture`: Collect declared protocol traces, both platforms | `protocol-traces`: Check declared protocol traces (reports exact test name) |
+| Clock test, `spec-trace` | `trace-capture`: Collect declared protocol traces | Artifact inventory and trace runner |
 | Conflicting-borrow memory regression, traced build | `rust`: Check recorder contracts and traced build | Original error and no-send assertions |
 | Recorder unit tests and missing-sink test | `rust`: Check recorder contracts and traced build | Test assertions |
 | Ordinary macro erasure tests | `rust`: Test workspace | Test assertions and ordinary-build-free-of-trace |

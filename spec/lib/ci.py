@@ -23,11 +23,13 @@ def ordinary_graphs():
         print(f"ordinary graph isolated: {package['name']}")
 
 
-def produce(root, directory, platform, run):
+def produce(root, directory, platform, run, artifact=None):
     failed = False
-    for row in plan(root):
-        if row["platform"] != platform:
-            continue
+    selected = [row for row in plan(root) if row["platform"] == platform
+                and (artifact is None or row["artifact"] == artifact)]
+    if not selected:
+        raise ValueError("no declared trace matches capture selection")
+    for row in selected:
         output = directory / row["artifact"]
         output.mkdir(parents=True, exist_ok=False)
         identity = {"run": run, "platform": platform}
@@ -80,19 +82,22 @@ def validate_traces(root, directory, run, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["ordinary-graphs", "plan", "produce", "validate"])
+    parser.add_argument("command", choices=["ordinary-graphs", "plan", "matrix", "produce", "validate"])
     parser.add_argument("--root", type=Path, default=Path("spec"))
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--platform")
     parser.add_argument("--run")
+    parser.add_argument("--artifact")
     args = parser.parse_args()
     if args.command == "ordinary-graphs":
         ordinary_graphs()
     elif args.command == "plan":
         print(json.dumps(plan(args.root), indent=2))
+    elif args.command == "matrix":
+        print(json.dumps({"include": plan(args.root)}, separators=(",", ":")))
     elif args.command == "produce":
-        return produce(args.root, args.directory, args.platform, args.run)
+        return produce(args.root, args.directory, args.platform, args.run, args.artifact)
     else:
         return validate_traces(args.root, args.directory, args.run, args.output)
     return 0

@@ -27,6 +27,7 @@ def plan(root):
                 row = declaration | {
                     "platform": platform, "build": ",".join(declaration["features"]),
                     "files": FILES, "directory": str(path.parent),
+                    "runner": {"macos": "macos-15", "linux": "ubuntu-latest"}[platform],
                 }
                 if key(row) in seen:
                     raise ValueError("duplicate declared trace key")

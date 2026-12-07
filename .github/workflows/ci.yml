@@ -42,25 +42,58 @@ jobs:
           path: ${{ runner.temp }}/model-results
           if-no-files-found: warn
 
+  trace-plan:
+    name: Plan declared protocol captures
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: plan
+        run: echo "matrix=$(python3 spec/lib/ci.py matrix)" >> "$GITHUB_OUTPUT"
+
+  trace-capture:
+    name: Capture ${{ matrix.model }} / ${{ matrix.profile }} / ${{ matrix.test }} (${{ matrix.platform }})
+    needs: [trace-plan]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.trace-plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Collect declared protocol traces
+        env:
+          TRACE_PLATFORM: ${{ matrix.platform }}
+          TRACE_ARTIFACT: ${{ matrix.artifact }}
+        run: python3 spec/lib/ci.py produce --platform "$TRACE_PLATFORM" --artifact "$TRACE_ARTIFACT" --directory "$RUNNER_TEMP/protocol-traces" --run '${{ github.run_id }}-${{ github.run_attempt }}'
+      - name: Upload declared protocol traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/protocol-traces/${{ matrix.artifact }}
+          if-no-files-found: error
+
   protocol-traces:
     name: Protocol traces
     if: always()
-    needs: [rust]
+    needs: [rust, trace-capture]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: protocol-traces-*
+          pattern: protocol-trace-*
           path: ${{ runner.temp }}/trace-artifacts
-          merge-multiple: true
       - name: Require complete declared artifact inventory
         env:
-          SOURCE_RESULT: ${{ needs.rust.result }}
+          SOURCE_RESULT: ${{ needs.trace-capture.result }}
+          WORKSPACE_RESULT: ${{ needs.rust.result }}
         run: |
           python3 spec/lib/inventory.py spec "$RUNNER_TEMP/trace-artifacts" --run '${{ github.run_id }}-${{ github.run_attempt }}'
           test "$SOURCE_RESULT" = success
+          test "$WORKSPACE_RESULT" = success
       - name: Check trace checker contracts
         run: |
           python3 -m unittest discover -s spec/lib -p 'test_*.py' -v
@@ -341,17 +374,6 @@ jobs:
       - name: Test contract documentation
         run: cargo test --workspace --doc
 
-      - name: Collect declared protocol traces
-        run: |
-          if [ '${{ runner.os }}' = macOS ]; then platform=macos; else platform=linux; fi
-          python3 spec/lib/ci.py produce --platform "$platform" --directory "$RUNNER_TEMP/protocol-traces" --run '${{ github.run_id }}-${{ github.run_attempt }}'
-      - name: Upload declared protocol traces
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: protocol-traces-${{ runner.os }}
-          path: ${{ runner.temp }}/protocol-traces
-          if-no-files-found: error
 
   raw-transport:
     name: Raw NFS transport (ubuntu-latest)

@@ -36,8 +36,8 @@ Before TLC starts, the checker rejects configuration files without manifest rows
 ## Trace validation
 
 The callback foundation is part 1 of 3 for Refs #350. Transport-test and C12
-profiles remain future work. The hosted `rust` jobs capture the exact callback
-test on macOS and Linux; `protocol-traces` depends only on those jobs and runs
+profiles remain future work. The hosted `trace-capture` matrix captures the exact callback
+test on macOS and Linux; `protocol-traces` depends on capture and workspace jobs and runs
 even when they fail. It requires both artifacts before model checking. Fork
 pull requests need no native artifact for this profile.
 
@@ -111,6 +111,7 @@ the declared finite abstraction.
    cargo package and target, exact test name, features, platforms and producers.
    The shared CI planner derives an artifact key from model/profile/test/platform.
    Several tests may target one platform; duplicate and missing keys fail.
+   Each matrix entry uploads its own artifact named from that tuple.
    Adding a model or test requires no workflow or generic runner edits.
    Build traced dependencies before capture, select each test with `--exact`,
    require exactly one pass with no ignored tests, and upload even on failure.

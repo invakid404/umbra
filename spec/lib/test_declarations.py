@@ -43,6 +43,16 @@ class DeclarationHandoff(unittest.TestCase):
                 self.assertIn("integration", command)
                 self.assertIn("--exact", command)
             self.assertEqual(len(inspect(root / "models", root / "output", "run")), 2)
+            from declarations import plan
+            selected = plan(root / "models")[1]
+            commands.clear()
+            with patch("ci.subprocess.run", side_effect=execute):
+                self.assertEqual(produce(root / "models", root / "selected", "linux",
+                                         "run", selected["artifact"]), 0)
+            self.assertEqual(len(commands), 2)
+            self.assertIn("second", commands[1])
+            with self.assertRaisesRegex(ValueError, "no declared trace"):
+                produce(root / "models", root / "absent", "linux", "run", "unknown")
 
     def test_second_model_two_tests_plan_and_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -60,6 +70,11 @@ class DeclarationHandoff(unittest.TestCase):
                  "--root", str(models)], text=True))
             self.assertEqual(len(planned), 3)
             self.assertEqual(len({row["artifact"] for row in planned}), 3)
+            matrix = json.loads(subprocess.check_output(
+                [sys.executable, str(Path(__file__).with_name("ci.py")), "matrix",
+                 "--root", str(models)], text=True))
+            self.assertEqual(matrix["include"], planned)
+            self.assertEqual({row["runner"] for row in planned}, {"ubuntu-latest"})
             artifacts = root / "artifacts"
             for row in planned:
                 folder = artifacts / row["artifact"]
