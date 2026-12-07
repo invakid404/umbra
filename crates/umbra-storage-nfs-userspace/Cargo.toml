@@ -11,6 +11,8 @@ publish = false
 # build needs no native toolchain: enabling it builds the pinned libnfs from
 # `third_party/libnfs` and generates the allowlisted raw FFI.
 transport-raw = []
+# Test-harness proof of deadline diagnostics; no product behavior changes.
+test-deadline-capture = []
 # Explicit local lifecycle comparisons; excluded from ordinary suites.
 mutation-probe-spawn-lifecycle = []
 

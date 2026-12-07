@@ -14,6 +14,34 @@ permissions:
   contents: read
 
 jobs:
+  protocol-models:
+    name: Protocol models
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare Java 21 and verified TLC
+        run: |
+          mkdir -p "$RUNNER_TEMP/tla"
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$RUNNER_TEMP/tla/tla2tools.jar"
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla/tla2tools.jar" | sha256sum --check
+          echo "JAVA=$JAVA_HOME_21_X64/bin/java" >> "$GITHUB_ENV"
+          echo "TLA_JAR=$RUNNER_TEMP/tla/tla2tools.jar" >> "$GITHUB_ENV"
+      - name: Check every protocol model
+        run: |
+          "$JAVA" -version
+          for checker in spec/*/check.sh; do
+            subject=$(basename "$(dirname "$checker")")
+            TLC_RESULTS="$RUNNER_TEMP/model-results/$subject" sh "$checker"
+          done
+      - name: Upload protocol model results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: protocol-model-results
+          path: ${{ runner.temp }}/model-results
+          if-no-files-found: warn
+
   rust:
     name: Rust workspace (${{ matrix.os }})
     strategy:
@@ -1175,6 +1203,102 @@ jobs:
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           clang -arch arm64 -O1 -Wall -Wextra -Werror experiments/fixtures/umbra-fix-196-writes.c -o "$GITHUB_WORKSPACE/target/debug/umbra-fix-196-writes"
           echo "UMBRA_FIX_196_WRITES_PATH=$GITHUB_WORKSPACE/target/debug/umbra-fix-196-writes" >> "$GITHUB_ENV"
+
+      - name: Build routed executables for deadline proofs and diagnostics
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo build --workspace --bins
+          cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness
+          cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness,shutdown-witness
+          cargo build -p umbra-cli --features probe-idle-renewal
+          cargo build -p umbra-storage-nfs-userspace --features transport-raw --bins
+
+      - name: Build deadline-proof fixture
+        run: UMBRA_BUILD_DEADLINE_CAPTURE=1 python3 experiments/fixtures/umbra-slate-r12-build.py
+
+      - name: Deadline capture names a held provider request
+        run: |
+          proof_dir="$UMBRA_SLATE_EVIDENCE/capture-proof"
+          mkdir -p "$proof_dir"
+          status=0
+          "$HOME/.local/bin/umbra-serial-test" cargo test \
+            -p umbra-storage-nfs-userspace --features transport-raw,test-deadline-capture \
+            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE.value=\"$proof_dir\"" \
+            --config env.UMBRA_SLATE_EVIDENCE.force=true \
+            -- deadline_capture_forced_provider_wait --exact --nocapture --test-threads=1 \
+            > "$proof_dir/command-output.txt" 2>&1 || status=$?
+          cat "$proof_dir/command-output.txt"
+          test "$status" -eq 0
+          grep -q '^running 1 test$' "$proof_dir/command-output.txt"
+          grep -q '^test result: ok\. 1 passed;' "$proof_dir/command-output.txt"
+
+      - name: Provider request deadline precedes run deadline
+        run: |
+          proof_dir="$UMBRA_SLATE_EVIDENCE/request-deadline-proof"
+          mkdir -p "$proof_dir"
+          status=0
+          "$HOME/.local/bin/umbra-serial-test" cargo test \
+            -p umbra-storage-nfs-userspace --features transport-raw,test-deadline-capture \
+            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE.value=\"$proof_dir\"" \
+            --config env.UMBRA_SLATE_EVIDENCE.force=true \
+            -- deadline_capture_provider_timeout_precedes_run_bound --exact --nocapture --test-threads=1 \
+            > "$proof_dir/command-output.txt" 2>&1 || status=$?
+          cat "$proof_dir/command-output.txt"
+          test "$status" -eq 0
+          grep -q '^running 1 test$' "$proof_dir/command-output.txt"
+          grep -q '^test result: ok\. 1 passed;' "$proof_dir/command-output.txt"
+
+      - name: Deadline capture blocked I/O is bounded
+        run: |
+          proof_dir="$UMBRA_SLATE_EVIDENCE/capture-output-proof"
+          mkdir -p "$proof_dir"
+          status=0
+          "$HOME/.local/bin/umbra-serial-test" cargo test \
+            -p umbra-storage-nfs-userspace --features transport-raw,test-deadline-capture \
+            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE.value=\"$proof_dir\"" \
+            --config env.UMBRA_SLATE_EVIDENCE.force=true \
+            -- deadline_capture::capture_output_stall_is_bounded --exact --nocapture --test-threads=1 \
+            > "$proof_dir/command-output.txt" 2>&1 || status=$?
+          cat "$proof_dir/command-output.txt"
+          test "$status" -eq 0
+          grep -q '^running 1 test$' "$proof_dir/command-output.txt"
+          grep -q '^test result: ok\. 1 passed;' "$proof_dir/command-output.txt"
+
+      - name: Deadline capture excludes protected members
+        run: |
+          proof_dir="$UMBRA_SLATE_EVIDENCE/capture-policy-proof"
+          mkdir -p "$proof_dir"
+          status=0
+          "$HOME/.local/bin/umbra-serial-test" cargo test \
+            -p umbra-storage-nfs-userspace --features transport-raw,test-deadline-capture \
+            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE.value=\"$proof_dir\"" \
+            --config env.UMBRA_SLATE_EVIDENCE.force=true \
+            -- deadline_capture::sampling_policy_excludes_protected_members --exact --nocapture --test-threads=1 \
+            > "$proof_dir/command-output.txt" 2>&1 || status=$?
+          cat "$proof_dir/command-output.txt"
+          test "$status" -eq 0
+          grep -q '^running 1 test$' "$proof_dir/command-output.txt"
+          grep -q '^test result: ok\. 1 passed;' "$proof_dir/command-output.txt"
+
+      - name: Deadline capture collects sampler descendants
+        run: |
+          proof_dir="$UMBRA_SLATE_EVIDENCE/capture-custody-proof"
+          mkdir -p "$proof_dir"
+          status=0
+          "$HOME/.local/bin/umbra-serial-test" cargo test \
+            -p umbra-storage-nfs-userspace --features transport-raw,test-deadline-capture \
+            --test userspace_run --config "env.UMBRA_SLATE_EVIDENCE.value=\"$proof_dir\"" \
+            --config env.UMBRA_SLATE_EVIDENCE.force=true \
+            -- deadline_capture::capture_stall_collects_sampler_group --exact --nocapture --test-threads=1 \
+            > "$proof_dir/command-output.txt" 2>&1 || status=$?
+          cat "$proof_dir/command-output.txt"
+          test "$status" -eq 0
+          grep -q '^running 1 test$' "$proof_dir/command-output.txt"
+          grep -q '^test result: ok\. 1 passed;' "$proof_dir/command-output.txt"
+
+      - name: Restore ordinary publication provider after deadline proofs
+        if: always()
+        run: env -u UMBRA_BUILD_DEADLINE_CAPTURE python3 experiments/fixtures/umbra-slate-r12-build.py
 
       - name: Proof 1 -- end to end, the toy and the Rust I/O fixture must exit 0
         run: |

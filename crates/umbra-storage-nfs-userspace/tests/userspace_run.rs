@@ -132,6 +132,8 @@
 ))]
 
 use std::ffi::OsString;
+#[path = "deadline_capture/mod.rs"]
+mod deadline_capture;
 #[path = "signals284/mod.rs"]
 mod signals284;
 #[path = "stdio201/mod.rs"]
@@ -8884,6 +8886,9 @@ fn slate_launch(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let capture_enabled = command.get_envs().any(|(key, value)| {
+        key == "UMBRA_DEADLINE_CAPTURE" && value.is_some_and(|value| value == "1")
+    });
     let mut child = command.spawn().expect("bounded launch");
     let group = child.id();
     watched.input = child.stdin.take();
@@ -8960,6 +8965,13 @@ fn slate_launch(
     drop(watched.input.take());
     let mut grace_budget = Duration::from_secs(10);
     if timed_out || census_error.is_some() {
+        if timed_out && capture_enabled {
+            deadline_capture::capture(
+                child.id() as i32,
+                run_session.map(|session| session.sid),
+                evidence,
+            );
+        }
         // #205: end the run debugger-last before the group kill, and give the
         // cleanup census room for the guardian's own drain and sweep in SID 1.
         let SlateDrain {
@@ -10520,6 +10532,7 @@ fn slate_spawn_routed_for(
     } else {
         binaries().join("umbra")
     });
+    command.env("UMBRA_DEADLINE_CAPTURE", "1");
     if spawn.guardian {
         command
             .env("UMBRA_FIX_243_RELAY_EXE", binaries().join("umbra"))
@@ -12782,7 +12795,23 @@ fn c12_launch(command: &mut Command, evidence: &Path) -> SlateOutput {
     assert!(!timed_out, "C12 run deadline expired");
     out
 }
+#[test]
+#[cfg(feature = "test-deadline-capture")]
+fn deadline_capture_forced_provider_wait() {
+    c12_case_with_capture(1, 1);
+}
+
+#[test]
+#[cfg(feature = "test-deadline-capture")]
+fn deadline_capture_provider_timeout_precedes_run_bound() {
+    c12_case_with_capture(1, 3);
+}
+
 fn c12_case(mode: u8) {
+    c12_case_with_capture(mode, 0);
+}
+
+fn c12_case_with_capture(mode: u8, force_capture: u8) {
     // Mutation jobs exercise other preregistrations; C12 runs on baseline only.
     if declared_probe().is_some() {
         return;
@@ -12858,22 +12887,89 @@ fn c12_case(mode: u8) {
     )
     .unwrap();
     assert_no_nfs_mount(&host, port, &[&workspace], "C12 before");
-    let output = c12_launch(
-        Command::new(binaries().join("umbra"))
-            .env("UMBRA_R12_PROVIDER_LOG", evidence.join("provider.jsonl"))
-            .env("UMBRA_R12_DST", serde_json::to_string(&dst).unwrap())
-            .args(["run", "--registry"])
-            .arg(&registry)
-            .arg("--workspace")
-            .arg(&workspace)
-            .arg("--state-dir")
-            .arg(&state)
-            .args(["--experimental", "--"])
-            .arg(&program)
-            .arg(mode.to_string())
-            .arg(&workspace),
-        &evidence.join("routed"),
-    );
+    let mut routed_command = Command::new(binaries().join("umbra"));
+    routed_command.env("UMBRA_DEADLINE_CAPTURE", "1");
+    if let Some(started_ms) = deadline_capture::monotonic_ms() {
+        routed_command.env("UMBRA_CAPTURE_START_MS", started_ms.to_string());
+    }
+    routed_command
+        .env("UMBRA_R12_PROVIDER_LOG", evidence.join("provider.jsonl"))
+        .env("UMBRA_R12_DST", serde_json::to_string(&dst).unwrap())
+        .args(["run", "--registry"])
+        .arg(&registry)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["--experimental", "--"])
+        .arg(&program)
+        .arg(mode.to_string())
+        .arg(&workspace);
+    if force_capture != 0 {
+        routed_command.env("UMBRA_R12_HOLD_REQUEST", "1");
+        let (output, timed_out) = slate_launch(
+            &mut routed_command,
+            &evidence.join("routed"),
+            std::time::Duration::from_secs(match force_capture {
+                3 => 30,
+                _ => 5,
+            }),
+            None,
+        );
+        let log = std::fs::read_to_string(evidence.join("provider.jsonl")).unwrap();
+        assert!(
+            log.contains("\"test-request-held\""),
+            "hold was not reached"
+        );
+        if force_capture == 3 {
+            assert!(
+                !timed_out,
+                "provider request timeout must precede run bound"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("request deadline exceeded"), "{stderr}");
+            assert!(!evidence.join("routed.capture.json").exists());
+            slate_finish_cleanup();
+            return;
+        }
+        assert!(
+            timed_out,
+            "forced provider hold must reach the proof deadline"
+        );
+        let capture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(evidence.join("routed.capture.json")).unwrap())
+                .unwrap();
+        assert!(deadline_capture::last_elapsed().unwrap() < std::time::Duration::from_secs(10));
+        assert!(capture["elapsed_ms"].as_u64().unwrap() < 10_000);
+        assert!(capture["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |m| m["role"].as_str().is_some_and(|r| r.starts_with("Worker"))
+                    && m["classification"] == "waiting_or_idle"
+            ));
+        assert!(
+            capture["second_ms"].as_u64().unwrap() >= capture["first_ms"].as_u64().unwrap() + 1000
+        );
+        assert!(capture["provider_tail"]
+            .as_str()
+            .unwrap()
+            .contains("test-request-held"));
+        assert!(capture["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"].as_str().is_some_and(|r| r.starts_with("Worker"))));
+        assert!(capture["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "StorageProvider"));
+        slate_finish_cleanup();
+        return;
+    }
+    let output = c12_launch(&mut routed_command, &evidence.join("routed"));
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let id = stderr
         .lines()

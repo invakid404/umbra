@@ -170,6 +170,18 @@ workflow does not establish a passing performance result. Provisioning paths and
 The first SID-1 performance dispatch is tracked in #315; it is not a merge
 requirement for PR #313.
 
+<!-- memoria:section id="ci-checks" files=".github/workflows/ci.yml" -->
+## CI checks
+
+The [protocol models](spec/README.md) check abstract request and completion
+ordering on hosted CI. They state their fairness assumptions and deliberately
+check missing safeguards; a passing model does not exclude runtime stalls.
+The self-hosted routed job also exercises the deadline-capture instrument with
+explicit policy, blocked-I/O, sampler-custody and provider-deadline proofs before
+its ordinary workload tests. These prove the diagnostic instrument, not a cause
+for the historical stall.
+<!-- /memoria:section -->
+
 If you're contributing, [the Memoria guide](docs/memoria.md) explains how we keep
 READMEs connected to the code they describe. It covers the review flow and the
 documentation check that runs in CI.

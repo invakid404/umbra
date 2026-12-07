@@ -268,6 +268,35 @@ by the other, and one-session-one-Umbra admission remains product-wide.
   `flock`, `fcntl(F_SETLK)` and Rust `File::try_lock` on a routed descriptor
   answer `EBADF` and the run survives (`slate_c13_01` to `slate_c13_03`).
 
+<!-- memoria:section id="routed-deadline-evidence" files="Cargo.toml tests/userspace_run.rs tests/deadline_capture/**" -->
+## Routed deadline evidence
+
+CPU counters are converted from host Mach ticks to nanoseconds before classification. Immediately before sampling, a fresh process census rechecks identity, stopped state and protected ancestry. A small race window remains between this recheck and the stack reading.
+
+The routed integration harness records process state and CPU time twice when a
+run reaches its existing deadline. Capture runs in a private process group;
+the caller stops it after eight seconds and bounds immediate collection at nine
+seconds before continuing the existing forced cleanup. Eligible members receive
+short stack samples. Stopped, unknown, workload and platform-held members are
+recorded without sampling. CPU progress is a diagnostic hint, not a deadlock
+verdict.
+
+An early state record and final report are published atomically beside the case
+output as `routed.capture.json`; sample files and sampler custody records share
+the evidence directory. A sampler reaper continues while journal/report I/O is
+blocked. The report retains the provider journal tail; fixture timestamps and
+record-cost measurements describe logging, not response receipt.
+
+The `test-deadline-capture` feature enables the diagnostic request hold and
+policy, blocked-I/O and sampler-custody proofs. CI builds the provider fixture
+with `UMBRA_BUILD_DEADLINE_CAPTURE=1` for the two routed hold proofs, then restores
+the ordinary fixture. The capture proof uses a five-second diagnostic run bound;
+ordinary C12 cases retain thirty seconds. All proof cases run explicitly in the
+self-hosted routed job. These diagnostics do not identify the historical stall's
+cause. Refs #338; the separate late-program cleanup defect remains tracked in
+#346.
+<!-- /memoria:section -->
+
 <!-- memoria:section id="the-five-facades" files="src/transport.rs src/handle.rs src/error.rs src/replay.rs src/fake.rs" -->
 ## The five facades
 
