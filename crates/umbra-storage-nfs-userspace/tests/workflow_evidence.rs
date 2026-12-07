@@ -36,7 +36,20 @@ const EXPECTED: &[(&str, &str)] = &[
     ("Upload rank-10 deferred readings", "path: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/C10-*-deferred"),
     ("Upload userspace slate evidence on failure", "name: userspace-slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}"),
     ("Upload userspace slate evidence on failure", "path: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}"),
+    ("Prune stale slate evidence roots from earlier runs", "find /tmp/ -maxdepth 1 -type d -name 'slate-evidence-*' -mtime +3 -print -exec rm -rf -- {} +"),
+    ("Remove this attempt's qualification evidence files", "rm -f -- \"/tmp/spawn-abi-247-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json\""),
+    ("Remove this attempt's qualification evidence files", "rm -rf -- \"/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT\""),
+    ("Remove this attempt's qualification evidence files", "rm -f -- \"/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl\""),
+    ("Remove this attempt's qualification evidence files", "rm -rf -- \"/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-emergency\""),
+    ("Remove this attempt's qualification evidence files", "rm -f -- \"/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl.emergency\""),
+    ("Remove this attempt's qualification evidence files", "rm -f -- \"/tmp/umbra-shutdown-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl\""),
+    ("Remove this attempt's slate evidence root", "run: rm -rf -- \"/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT\""),
  ];
+
+/// Steps that remove stale roots left by earlier runs. They match every
+/// attempt's root by name pattern, so they are the one place a slate-evidence
+/// reference is meant to be the same across attempts.
+const PRUNE_STEPS: &[&str] = &["Prune stale slate evidence roots from earlier runs"];
 
 fn expand(text: &str, attempt: &str) -> String {
     let expanded = text
@@ -120,6 +133,7 @@ fn slate_evidence_root_is_attempt_scoped() {
             }
         }
         if (value.contains("slate-evidence") || (key.1 == "name" && key.0.starts_with("Upload")))
+            && !PRUNE_STEPS.contains(&key.0)
             && expand(value, "1") == expand(value, "2")
         {
             failures.push(format!("{} / {} collides across attempts", key.0, key.1));
