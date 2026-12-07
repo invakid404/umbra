@@ -177,6 +177,7 @@ mod tests {
     #[test]
     fn majority_wide_is_refused() {
         let mut samples = [[0, 10, 20]; 64];
+        assert!(!calibration(&samples[..63]).3);
         samples[31..].fill([0, 10, 100_000]);
         assert!(!calibration(&samples).3);
     }
