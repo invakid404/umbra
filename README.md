@@ -86,6 +86,13 @@ and the requalification procedure; unknown profiles fail closed.
 Slate evidence roots and artifact names include both the workflow run ID and
 attempt, so a later attempt cannot reuse an earlier case directory. Cases still
 refuse an existing directory; evidence is never cleared to obtain a fresh reading.
+A successful attempt removes its own evidence at the end of its job. A failed or
+cancelled attempt keeps it on the runner for diagnosis; a step at the start of
+each later run removes evidence more than three days old. That step never
+touches the current attempt's evidence, so cleanup is never a way to obtain a
+fresh reading. The routed job also uploads its whole evidence root when a
+failure is detected before that upload step; a failure first seen at fixture
+teardown or the final census leaves it on the runner only.
 Its jobs run in launchd's session,
 where `umbra run` moves the run into a session of its own
 ([umbra-isolation](crates/umbra-isolation/README.md), #193), so the same job also

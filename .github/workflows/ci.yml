@@ -479,6 +479,12 @@ jobs:
             awk 'FILENAME == ARGV[1] { seen[$2 " " $5 " " $6 " " $7 " " $8 " " $9] = 1; next }
                  !(($2 " " $5 " " $6 " " $7 " " $8 " " $9) in seen)' "$previous" "$census" || true
           fi
+      - name: Prune stale qualification evidence files from earlier runs
+        # A successful attempt removes its own files at job end. Failed or
+        # cancelled attempts keep them on the host for diagnosis; this removes
+        # them once they are more than three days old.
+        run: |
+          find /tmp/ -maxdepth 1 \( -name 'spawn-abi-247-*.json' -o -name 'umbra-order-*' -o -name 'umbra-shutdown-*.jsonl' \) -mtime +3 -print -exec rm -rf -- {} +
       - name: Build providers and fixture
         run: |
           test "$(uname -m)" = arm64
@@ -884,6 +890,16 @@ jobs:
           [ "$status" -eq 0 ] && echo "no new launchd-parented zombie and no leftover"
           exit "$status"
 
+      - name: Remove this attempt's qualification evidence files
+        if: success()
+        run: |
+          rm -f -- "/tmp/spawn-abi-247-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          rm -rf -- "/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rm -f -- "/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl"
+          rm -rf -- "/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-emergency"
+          rm -f -- "/tmp/umbra-order-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl.emergency"
+          rm -f -- "/tmp/umbra-shutdown-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl"
+
   native-userspace-routing:
     name: Userspace-routed run over the live NFSv4 client
     # Fork PR code must never run on this persistent, privileged runner.
@@ -928,6 +944,14 @@ jobs:
             awk 'FILENAME == ARGV[1] { seen[$2 " " $5 " " $6 " " $7 " " $8 " " $9] = 1; next }
                  !(($2 " " $5 " " $6 " " $7 " " $8 " " $9) in seen)' "$previous" "$census" || true
           fi
+
+      - name: Prune stale slate evidence roots from earlier runs
+        # A successful attempt removes its own root at job end. Failed or
+        # cancelled attempts keep theirs on the host for diagnosis (a failed
+        # attempt also uploads it); this removes them once they are more than
+        # three days old.
+        run: |
+          find /tmp/ -maxdepth 1 -type d -name 'slate-evidence-*' -mtime +3 -print -exec rm -rf -- {} +
 
       - name: Verify libnfs.pin matches workflow constant
         run: |
@@ -1734,3 +1758,7 @@ jobs:
           fi
           [ "$status" -eq 0 ] && echo "no new launchd-parented zombie and no leftover"
           exit "$status"
+
+      - name: Remove this attempt's slate evidence root
+        if: success()
+        run: rm -rf -- "/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
