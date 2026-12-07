@@ -1,0 +1,21 @@
+[
+  {
+    "model": "routed-request",
+    "profile": "callback",
+    "package": "umbra-platform",
+    "target": [
+      "--lib"
+    ],
+    "test": "provider::tests::abi_callbacks_can_use_the_paired_control_proxy_without_deadlock",
+    "features": [
+      "spec-trace"
+    ],
+    "platforms": [
+      "macos",
+      "linux"
+    ],
+    "producers": [
+      "harness"
+    ]
+  }
+]

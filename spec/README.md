@@ -107,7 +107,11 @@ the declared finite abstraction.
    producer completeness, clock qualification, resource limits and adapter
    immutability. Show that a temporary real implementation mutation is detected
    by both the original test and its trace, then revert it.
-6. Declare exact test/platform/build/run/producer artifacts and required files.
+6. Tag tests in each model's `traced-tests.json`: declare the model, profile,
+   cargo package and target, exact test name, features, platforms and producers.
+   The shared CI planner derives an artifact key from model/profile/test/platform.
+   Several tests may target one platform; duplicate and missing keys fail.
+   Adding a model or test requires no workflow or generic runner edits.
    Build traced dependencies before capture, select each test with `--exact`,
    require exactly one pass with no ignored tests, and upload even on failure.
    Run inventory validation before Java on hosted Ubuntu. Never run TLC on a

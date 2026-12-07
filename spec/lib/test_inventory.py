@@ -11,7 +11,7 @@ class Inventory(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             files = ["capture.json", "identity.json", "clock.log", "test.log"]
-            expected = dict(test="callback", platform="linux", build="spec-trace",
+            expected = dict(model="example", profile="sample", test="callback", platform="linux", build="spec-trace",
                             producers=["p"], files=files)
             artifact = expected | dict(run="42", source_status="success", failures=0)
             manifest = root / "expected.json"
@@ -45,7 +45,7 @@ class Inventory(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "trace.ndjson"
             path.write_text("" if empty else "{}\n")
-            expected = dict(test="callback", platform="linux", build="spec-trace", producers=["p"])
+            expected = dict(model="example", profile="sample", test="callback", platform="linux", build="spec-trace", producers=["p"])
             actual = expected | dict(run="42", source_status="success", failures=0, files=[str(path)])
             if patch:
                 actual.update(patch)

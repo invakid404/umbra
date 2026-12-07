@@ -120,7 +120,8 @@ Before TLC starts, the checker rejects configuration files without manifest rows
 ## Callback trace profile
 
 `manifest.json` declares the callback profile and its finite bounds;
-`artifacts.json` requires the macOS and Linux artifacts.
+`traced-tests.json` tags the test for macOS and Linux; the shared planner derives
+the required artifact inventory from that declaration.
 The selected test is
 `provider::tests::abi_callbacks_can_use_the_paired_control_proxy_without_deadlock`
 in `umbra-platform`. Its real socketpair exchange includes two memory callbacks,
@@ -133,6 +134,7 @@ transport and the platform provider, its enclosing conditions, and relevant
 rejection-helper callers. `Callback.tla` maps those observations to the shared
 `RoutedRequest.tla` actions and concrete request/callback state. Send attempts,
 completed transmissions, received frames, validation and rejection are distinct.
+`QueueCallback.address` must match the nested `MemorySend.address`. Memory completion requires a successful result; launch rejection requires the launch operation, the unsandboxed request and an error result.
 `ValidateResponse` does not resume a task. `TestComplete` follows thread join;
 the harness then writes an exact-count End and closes the stream.
 
@@ -148,20 +150,21 @@ Hosted CI runs these steps:
 
 | Checks | Execution step | Trace validation |
 | --- | --- | --- |
-| Exact callback test, `spec-trace` | `rust`: Trace ABI callback, both platforms | `protocol-traces`: Check callback trace (exact test name) |
-| Clock test, `spec-trace` | `rust`: Qualify callback clock | Artifact inventory and trace runner |
+| Exact callback test, `spec-trace` | `rust`: Collect declared protocol traces, both platforms | `protocol-traces`: Check declared protocol traces (reports exact test name) |
+| Clock test, `spec-trace` | `rust`: Collect declared protocol traces | Artifact inventory and trace runner |
+| Conflicting-borrow memory regression, traced build | `rust`: Check recorder contracts and traced build | Original error and no-send assertions |
 | Recorder unit tests and missing-sink test | `rust`: Check recorder contracts and traced build | Test assertions |
-| Ordinary macro erasure tests | `rust`: Test workspace | Test assertions and Check ordinary dependency graphs |
+| Ordinary macro erasure tests | `rust`: Test workspace | Test assertions and ordinary-build-free-of-trace |
 | Rust source parser tests and mapping | `protocol-traces`: Build and check source-site parser | Static inventory assertions |
 | Python refusal, ordering, inventory and resource tests | `protocol-traces`: Check trace checker contracts | Test assertions |
-| Bad traces, receipt guards, adapter and extension tests | `protocol-traces`: Check callback fixtures and receipt guards | Named TLC outcomes and test assertions |
+| Bad traces, receipt guards, adapter and extension tests | `protocol-traces`: Check declared model fixtures and receipt guards | Named TLC outcomes and test assertions |
 | Eleven exhaustive configurations | `protocol-models`: Check every protocol model | `expectations.tsv` |
 
 For a local capture, set `UMBRA_SPEC_TRACE_OUTPUT` to a new harness directory
 and `UMBRA_SPEC_TRACE_RUN` to the producing run identity. Build the traced test,
 run `cross_process_clock_spread` from `umbra-spec-trace --test clock` with
 `spec-trace`, then run the exact callback test with the same environment.
-`lib/ci.py artifact` records identity and step outcomes for CI; the checker
+`lib/ci.py produce` records identity and test outcomes for each declaration; the checker
 consumes `events.ndjson`, `clock.json` and `identity.json`.
 Run `python3 spec/lib/check_trace.py --help` from the repository root for the explicit
 model/profile/output/tool arguments. Use Java 21 and both pins in `lib/tools.py`.

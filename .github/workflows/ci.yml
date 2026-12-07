@@ -43,7 +43,7 @@ jobs:
           if-no-files-found: warn
 
   protocol-traces:
-    name: Callback protocol traces
+    name: Protocol traces
     if: always()
     needs: [rust]
     runs-on: ubuntu-latest
@@ -52,21 +52,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: callback-trace-*
-          path: trace-artifacts
-      - name: Require complete callback artifact inventory
+          pattern: protocol-traces-*
+          path: ${{ runner.temp }}/trace-artifacts
+          merge-multiple: true
+      - name: Require complete declared artifact inventory
         env:
           SOURCE_RESULT: ${{ needs.rust.result }}
         run: |
-          python3 spec/lib/inventory.py spec/routed-request/artifacts.json trace-artifacts --run '${{ github.run_id }}-${{ github.run_attempt }}'
+          python3 spec/lib/inventory.py spec "$RUNNER_TEMP/trace-artifacts" --run '${{ github.run_id }}-${{ github.run_attempt }}'
           test "$SOURCE_RESULT" = success
       - name: Check trace checker contracts
-        run: python3 -m unittest discover -s spec/lib -p 'test_*.py' -v
+        run: |
+          python3 -m unittest discover -s spec/lib -p 'test_*.py' -v
+          for model in spec/*/traced-tests.json; do
+            python3 -m unittest discover -s "$(dirname "$model")" -p 'test_*.py' -v
+          done
       - name: Build and check source-site parser
         run: |
           cargo test -p umbra-spec-trace --features static-check --bin spec-trace-sites
           cargo build -p umbra-spec-trace --features static-check --bin spec-trace-sites
-          python3 spec/lib/static_sites.py --parser target/debug/spec-trace-sites spec/routed-request/sites.json
+          for sites in spec/*/sites.json; do
+            python3 spec/lib/static_sites.py --parser target/debug/spec-trace-sites "$sites"
+          done
       - name: Prepare Java 21 and both pinned trace tools
         run: |
           mkdir -p "$RUNNER_TEMP/tla"
@@ -78,24 +85,20 @@ jobs:
           echo "JAVAC=$JAVA_HOME_21_X64/bin/javac" >> "$GITHUB_ENV"
           echo "TLA_JAR=$RUNNER_TEMP/tla/tla2tools.jar" >> "$GITHUB_ENV"
           echo "COMMUNITY_JAR=$RUNNER_TEMP/tla/community.jar" >> "$GITHUB_ENV"
-      - name: Check callback fixtures and receipt guards
+      - name: Check declared model fixtures and receipt guards
         env:
           TRACE_TEST_RESULTS: ${{ runner.temp }}/trace-results/contracts
         run: |
           python3 spec/lib/adapter_tests.py -v
           python3 spec/lib/extension_tests.py -v
-          python3 spec/routed-request/model_tests.py -v
-      - name: Check callback trace provider::tests::abi_callbacks_can_use_the_paired_control_proxy_without_deadlock
-        run: |
-          for platform in macos linux; do
-            artifact="trace-artifacts/callback-trace-$platform"
-            python3 spec/lib/check_trace.py --model spec/routed-request --profile callback --clock "$artifact/clock.json" --identity "$artifact/identity.json" --output "$RUNNER_TEMP/trace-results/$platform" --tla "$TLA_JAR" --community "$COMMUNITY_JAR" --java "$JAVA" --javac "$JAVAC" "$artifact/events.ndjson"
-          done
-      - name: Upload callback validation results
+          for tests in spec/*/model_tests.py; do python3 "$tests" -v; done
+      - name: Check declared protocol traces
+        run: python3 spec/lib/ci.py validate --directory "$RUNNER_TEMP/trace-artifacts" --output "$RUNNER_TEMP/trace-results" --run '${{ github.run_id }}-${{ github.run_attempt }}'
+      - name: Upload protocol validation results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: callback-validation-results
+          name: protocol-validation-results
           path: ${{ runner.temp }}/trace-results
           if-no-files-found: error
 
@@ -148,7 +151,7 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace --all-targets
-      - name: Check ordinary dependency graphs
+      - name: ordinary-build-free-of-trace
         run: python3 spec/lib/ci.py ordinary-graphs
       - name: Check recorder contracts and traced build
         run: |
@@ -156,37 +159,7 @@ jobs:
           cargo test -p umbra-spec-trace --features spec-trace --test missing_sink
           cargo clippy -p umbra-platform -p umbra-core -p umbra-spec-trace --all-targets --features spec-trace,static-check -- -D warnings
           cargo test -p umbra-platform --lib --features spec-trace --no-run
-      - name: Set callback artifact identity
-        run: |
-          if [ '${{ runner.os }}' = macOS ]; then platform=macos; else platform=linux; fi
-          echo "TRACE_PLATFORM=$platform" >> "$GITHUB_ENV"
-          echo "UMBRA_SPEC_TRACE_OUTPUT=$RUNNER_TEMP/callback-trace-$platform" >> "$GITHUB_ENV"
-          echo 'UMBRA_SPEC_TRACE_RUN=${{ github.run_id }}-${{ github.run_attempt }}' >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/callback-trace-$platform"
-      - name: Qualify callback clock
-        id: callback_clock
-        run: |
-          set -o pipefail
-          cargo test -p umbra-spec-trace --features spec-trace --test clock cross_process_clock_spread -- --exact --nocapture --test-threads=1 2>&1 | tee "$UMBRA_SPEC_TRACE_OUTPUT/clock.log"
-      - name: Trace ABI callback
-        id: callback_test
-        run: |
-          set -o pipefail
-          cargo test -p umbra-platform --lib --features spec-trace provider::tests::abi_callbacks_can_use_the_paired_control_proxy_without_deadlock -- --exact --nocapture --test-threads=1 2>&1 | tee "$UMBRA_SPEC_TRACE_OUTPUT/test.log"
-      - name: Record callback artifact status
-        if: always() && env.UMBRA_SPEC_TRACE_OUTPUT != ''
-        env:
-          CLOCK_STATUS: ${{ steps.callback_clock.outcome }}
-          CALLBACK_STATUS: ${{ steps.callback_test.outcome }}
-        run: python3 spec/lib/ci.py artifact --directory "$UMBRA_SPEC_TRACE_OUTPUT"
-      - name: Upload callback traces
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: callback-trace-${{ env.TRACE_PLATFORM }}
-          path: ${{ env.UMBRA_SPEC_TRACE_OUTPUT }}
-          if-no-files-found: error
-
+          cargo test -p umbra-platform --lib --features spec-trace provider::poll_tests::memory_concurrent_access_returns_error_without_sending -- --exact --nocapture
       - name: K2 poll bounds and refusal matrix
         if: runner.os == 'macOS'
         run: |
@@ -367,6 +340,18 @@ jobs:
 
       - name: Test contract documentation
         run: cargo test --workspace --doc
+
+      - name: Collect declared protocol traces
+        run: |
+          if [ '${{ runner.os }}' = macOS ]; then platform=macos; else platform=linux; fi
+          python3 spec/lib/ci.py produce --platform "$platform" --directory "$RUNNER_TEMP/protocol-traces" --run '${{ github.run_id }}-${{ github.run_attempt }}'
+      - name: Upload declared protocol traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: protocol-traces-${{ runner.os }}
+          path: ${{ runner.temp }}/protocol-traces
+          if-no-files-found: error
 
   raw-transport:
     name: Raw NFS transport (ubuntu-latest)
