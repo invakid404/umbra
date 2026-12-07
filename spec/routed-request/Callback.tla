@@ -5,8 +5,9 @@ VARIABLE c
 
 CallbackInit ==
   /\ Init
-  /\ c = [outer |-> 0, token |-> 0, bytes |-> 0, memory |-> 0,
+  /\ c = [outer |-> 0, token |-> 0, bytes |-> 0, memory |-> 0, address |-> 0,
           rawToken |-> 0, rawBytes |-> 0, rawOuter |-> 0, badReceipt |-> FALSE,
+          resultBytes |-> 0, decodedSuccess |-> FALSE,
           stage |-> "idle", attempts |-> {}, transmitted |-> {}, taken |-> {},
           replies |-> {}, received |-> {}, completed |-> {}, launchRejected |-> FALSE,
           classes |-> [id \in RequestIds |-> "none"]]
@@ -37,7 +38,8 @@ CallbackTransition(e) ==
        /\ c.stage \in {"intent", "result-received"}
        /\ e.token = c.token + 1 /\ e.bytes > 0
        /\ (IF c.stage = "intent" THEN QueueCallback ELSE QueueNextCallback)
-       /\ c' = [c EXCEPT !.token = e.token, !.bytes = e.bytes, !.stage = "queued"]
+       /\ c' = [c EXCEPT !.token = e.token, !.bytes = e.bytes,
+                         !.address = e.address, !.stage = "queued"]
   [] e.action = "ReceiveCallbackFrame" ->
        /\ c.stage = "queued" /\ ReceiveCallback
        /\ c' = [c EXCEPT !.stage = "arrived",
@@ -54,7 +56,7 @@ CallbackTransition(e) ==
        /\ c' = [c EXCEPT !.stage = "released"]
   [] e.action = "MemorySend" ->
        /\ c.stage = "released" /\ e.outer = c.outer /\ e.token = c.token
-       /\ e.bytes = c.bytes /\ MemorySend
+       /\ e.bytes = c.bytes /\ e.address = c.address /\ MemorySend
        /\ c' = [c EXCEPT !.memory = e.id, !.stage = "memory-sent"]
   [] e.action = "MemoryTake" ->
        /\ c.stage = "memory-sent" /\ e.id = c.memory /\ e.outer = c.outer
@@ -73,18 +75,19 @@ CallbackTransition(e) ==
        /\ c' = [c EXCEPT !.completed = @ \cup {e.id}] /\ UNCHANGED s
   [] e.action = "MemoryReceive" ->
        /\ e.id = c.memory /\ e.id \in c.completed /\ e.outer = c.outer
-       /\ e.token = c.token /\ e.bytes = c.bytes /\ MemoryReceive
+       /\ e.token = c.token /\ e.bytes = c.bytes /\ e.success /\ MemoryReceive
        /\ c' = [c EXCEPT !.stage = "memory-done"]
   [] e.action = "CallbackResult" ->
        /\ c.stage = "memory-done" /\ e.outer = c.outer /\ e.token = c.token
-       /\ e.bytes = c.bytes /\ e.success
-       /\ c' = [c EXCEPT !.stage = "result-sent"] /\ UNCHANGED s
+       /\ e.success
+       /\ c' = [c EXCEPT !.stage = "result-sent", !.resultBytes = e.bytes] /\ UNCHANGED s
   [] e.action = "ReceiveCallbackResult" ->
        /\ c.stage = "result-sent" /\ e.outer = c.outer /\ e.token = c.token
-       /\ e.bytes = c.bytes /\ e.success
+       /\ e.bytes = c.bytes /\ e.bytes = c.resultBytes /\ e.success
        /\ c' = [c EXCEPT !.stage = "result-received"] /\ UNCHANGED s
   [] e.action = "LaunchCapabilityReject" ->
        /\ e.id \in c.taken /\ c.classes[e.id] = "Launch"
+       /\ e.valid /\ ~e.success
        /\ c' = [c EXCEPT !.launchRejected = TRUE] /\ UNCHANGED s
   [] e.action = "ServerReply" ->
        /\ e.id \in c.taken \ c.replies /\ e.class = c.classes[e.id]
@@ -92,10 +95,12 @@ CallbackTransition(e) ==
           ELSE ~e.success /\ (e.class = "Launch" => c.launchRejected)
        /\ c' = [c EXCEPT !.replies = @ \cup {e.id}] /\ UNCHANGED s
   [] e.action = "ReceiveDecoded" ->
-       /\ e.outer = c.outer /\ c.outer \in c.replies /\ e.success
-       /\ c' = [c EXCEPT !.stage = "decoded-arrived"] /\ UNCHANGED s
+       /\ e.outer = c.outer /\ c.outer \in c.replies
+       /\ c' = [c EXCEPT !.stage = "decoded-arrived", !.decodedSuccess = e.success]
+       /\ UNCHANGED s
   [] e.action = "ValidateDecoded" ->
-       /\ c.stage = "decoded-arrived" /\ e.outer = c.outer /\ e.valid /\ DecodeFinish
+       /\ c.stage = "decoded-arrived" /\ c.decodedSuccess
+       /\ e.outer = c.outer /\ e.valid /\ DecodeFinish
        /\ c' = [c EXCEPT !.completed = @ \cup {c.outer}, !.stage = "decoded"]
   [] e.action = "OperationError" ->
        /\ e.id \in c.received \ c.completed /\ ~e.success
@@ -112,8 +117,9 @@ CallbackTransition(e) ==
        /\ (c.rawOuter # c.outer \/ c.rawToken # c.token)
        /\ c' = [c EXCEPT !.stage = "failed"] /\ UNCHANGED s
   [] e.action = "DecodeReject" ->
-       /\ c.outer \in c.replies /\ e.outer = c.outer
+       /\ c.stage = "decoded-arrived" /\ c.outer \in c.replies /\ e.outer = c.outer
        /\ e.reason \in {"application error", "malformed decoded payload", "platform.decode response"}
+       /\ (e.reason = "application error") = ~c.decodedSuccess
        /\ c' = [c EXCEPT !.stage = "failed"] /\ UNCHANGED s
   [] e.action = "MemoryReject" ->
        /\ e.id = c.memory /\ e.token = c.token
@@ -125,7 +131,8 @@ CallbackTransition(e) ==
                   e.incoming \in c.attempts /\
                   c.classes[e.incoming] \notin {"ReadMemory", "Registers", "Capabilities"}
             [] e.reason = "callback budget exceeded" -> e.token > 256
-            [] e.reason = "length mismatch" -> c.stage = "result-sent" /\ e.valid = FALSE
+            [] e.reason = "length mismatch" ->
+                  c.stage = "result-sent" /\ c.resultBytes # c.bytes
             [] e.reason \in {"invalid callback reply", "nested request decode",
                             "callback result error", "memory bounds"} ->
                   e.incoming \notin c.attempts

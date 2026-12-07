@@ -2,10 +2,12 @@ import copy
 import json
 from pathlib import Path
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from check_trace import plugin
 from trace_input import load
 
-MODEL = Path(__file__).resolve().parents[1] / "routed-request"
+MODEL = Path(__file__).resolve().parent
 SCHEMA = plugin(MODEL / "schema.py", "callback_schema_contracts")
 
 
@@ -16,6 +18,27 @@ class SchemaFields(unittest.TestCase):
             "model": manifest["model"], "actions": manifest["actions"]}
         self.events, errors = load([MODEL / "fixtures/good.ndjson"], self.settings, "fixture")
         self.assertEqual(errors, [])
+
+    def test_every_observation_rejects_other_registered_peers(self):
+        SCHEMA.validate(copy.deepcopy(self.events), self.settings)
+        for index, event in enumerate(self.events):
+            for peer in self.settings["peers"]:
+                if peer == event["context"]["peer"]:
+                    continue
+                events = copy.deepcopy(self.events)
+                events[index]["context"]["peer"] = peer
+                with self.subTest(action=event["action"], index=index, peer=peer):
+                    with self.assertRaises(ValueError):
+                        SCHEMA.validate(events, self.settings)
+
+    def test_shared_class_cannot_override_context(self):
+        for action in ("Send", "Transmitted", "ValidateResponse", "OperationError"):
+            events = copy.deepcopy(self.events)
+            event = next(e for e in events if e["action"] == action)
+            event["context"]["class"] = "ReadMemory" if event["fields"]["class"] == "Decode" else "Decode"
+            with self.subTest(action=action):
+                with self.assertRaises(ValueError):
+                    SCHEMA.validate(events, self.settings)
 
     def test_callback_field_types_and_bounds(self):
         SCHEMA.validate(copy.deepcopy(self.events), self.settings)

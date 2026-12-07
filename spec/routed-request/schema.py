@@ -16,9 +16,9 @@ FIELDS = {
     "ReleaseBorrow": "connection outer_id token borrow_held",
     "CallbackResult": "connection outer_id token result_kind bytes",
     "CallbackReject": "connection outer_id received_id token reason",
-    "QueueCallback": "connection outer_id token requested_bytes",
+    "QueueCallback": "connection outer_id token requested_bytes address",
     "MemorySend": "connection memory_id outer_id token task address bytes",
-    "MemoryReceive": "connection memory_id outer_id token bytes",
+    "MemoryReceive": "connection memory_id outer_id token bytes result_kind",
     "MemoryReject": "connection memory_id token expected_length actual_length reason",
     "MemoryTake": "connection memory_id outer_id token class",
     "MemoryReply": "connection memory_id outer_id token bytes result_kind",
@@ -26,12 +26,15 @@ FIELDS = {
     "CallbackReplyReject": "connection outer_id token incoming_kind incoming_id reason",
     "ServerTake": "connection id class operation",
     "ServerReply": "connection id class result_kind",
-    "LaunchCapabilityReject": "connection id reason",
+    "LaunchCapabilityReject": "connection id operation sandbox result_kind",
     "TestComplete": "test scenario expected_peer_ids assertions_complete",
 }
 SERVER = {"QueueCallback", "MemoryTake", "MemoryReply", "ReceiveCallbackResult",
           "CallbackReplyReject", "ServerTake", "ServerReply", "LaunchCapabilityReject"}
 CONTROL = {"MemorySend", "MemoryReceive", "MemoryReject"}
+SHARED = {"Send", "Transmitted", "ReceiveFrame", "ValidateResponse",
+          "ResponseReject", "OperationError"}
+ABI = set(FIELDS) - SERVER - CONTROL - SHARED
 REJECTIONS = {"ResponseReject", "DecodeReject", "CallbackReject", "MemoryReject",
               "CallbackReplyReject"}
 
@@ -61,6 +64,17 @@ def validate(events, settings):
             raise ValueError("wrong logical role")
         if action in CONTROL and context["peer"] != "ControlClient":
             raise ValueError("wrong control peer")
+        if action in ABI and context["peer"] != "ABIClient":
+            raise ValueError("wrong ABI peer")
+        if action in SHARED:
+            request_class = fields.get("class", context.get("class"))
+            if request_class not in {"Decode", "ReadMemory", "Launch", "Poll"}:
+                raise ValueError("missing or unknown client class")
+            if context.get("class") != request_class:
+                raise ValueError("conflicting client class")
+            peer = "ABIClient" if request_class == "Decode" else "ControlClient"
+            if context["peer"] != peer:
+                raise ValueError("wrong shared client peer")
         for key in ("id", "request_id", "memory_id", "outer_id", "expected_id", "received_id",
                     "incoming_id", "token", "callback_token", "span_id"):
             if key in fields:
@@ -73,7 +87,7 @@ def validate(events, settings):
             if key in fields and type(fields[key]) is not bool:
                 raise ValueError(f"invalid boolean {key}")
         for key in ("operation", "abi_class", "decoded_kind", "reason", "error_kind",
-                    "incoming_kind", "test", "scenario"):
+                    "incoming_kind", "test", "scenario", "sandbox"):
             if key in fields and (type(fields[key]) is not str or len(fields[key]) > 256):
                 raise ValueError(f"invalid string {key}")
         if "error" in fields and fields["error"] is not None:
@@ -115,6 +129,9 @@ def validate(events, settings):
             valid = fields["operation"] == "GetCwd" and fields["error"] is None
         elif action == "TestComplete":
             valid = fields["assertions_complete"]
+        elif action == "LaunchCapabilityReject":
+            valid = (fields["operation"] == "Launch"
+                     and fields["sandbox"] == "UnsandboxedExperiment")
         event["observation"] = {
             "action": action, "id": ident or 0, "outer": fields.get("outer_id") or 0,
             "token": fields.get("token") or 0,
@@ -127,6 +144,7 @@ def validate(events, settings):
             "actual": fields.get("actual_length") or 0,
             "failed": fields.get("failed", fields.get("connection_failed", False)),
             "reason": fields.get("reason", ""),
+            "address": fields.get("address", 0),
         }
     if not ids or len(ids) > settings["max_requests"] or 0 in ids:
         raise ValueError("invalid finite request domain")

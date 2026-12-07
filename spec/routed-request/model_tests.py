@@ -80,6 +80,21 @@ class ModelContracts(unittest.TestCase):
     def test_trace_wrong_request_id(self):
         self.rejected("wrong-request-id", "MemoryReply")
 
+    def test_trace_wrong_memory_address(self):
+        self.rejected("wrong-memory-address", "MemorySend")
+
+    def test_memory_receive_requires_success(self):
+        self.rejected("memory-receive-error", "MemoryReceive")
+
+    def test_launch_rejection_requires_error(self):
+        self.rejected("launch-reject-success", "LaunchCapabilityReject")
+
+    def test_launch_rejection_requires_sandbox(self):
+        self.rejected("launch-reject-sandbox", "LaunchCapabilityReject")
+
+    def test_launch_rejection_requires_operation(self):
+        self.rejected("launch-reject-operation", "LaunchCapabilityReject")
+
     def test_trace_wrong_role(self):
         with self.assertRaisesRegex(ValueError, "wrong role"):
             self.fixture("wrong-role")
@@ -103,6 +118,15 @@ class ModelContracts(unittest.TestCase):
 
     def test_callback_reply_reject(self):
         self.rejected("callback-reply-reject", "CallbackReplyReject")
+
+    def test_decode_rejection_consumed_after_response(self):
+        self.rejected("decode-reject-valid", "ValidateDecoded")
+
+    def test_callback_length_rejection_consumed(self):
+        self.rejected("callback-length-consistent", "QueueCallback")
+
+    def test_callback_length_rejection_contradiction(self):
+        self.rejected("callback-length-contradiction", "CallbackReplyReject")
 
     def test_trace_cut_off(self):
         verdict = self.fixture("cut-off")

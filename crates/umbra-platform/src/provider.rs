@@ -424,7 +424,11 @@ impl TraceBackend for Control {
                 .clone(),
         );
         #[cfg(feature = "spec-trace")]
-        let memory_id = self.client.borrow().trace_next_id();
+        let memory_id = self
+            .client
+            .try_borrow()
+            .ok()
+            .map(|client| client.trace_next_id());
         umbra_core::spec_event!("routed-request.MemorySend", {
             "connection": umbra_spec_trace::context::get("connection"),
             "memory_id": memory_id,
@@ -467,7 +471,7 @@ impl TraceBackend for Control {
                         "memory_id": memory_id,
                         "outer_id": umbra_spec_trace::context::get("outer_id"),
                         "token": umbra_spec_trace::context::get("callback_token"),
-                        "bytes": bytes.len()
+                        "bytes": bytes.len(), "result_kind": "ok"
                     });
                     Ok(())
                 }
@@ -798,7 +802,8 @@ fn control_request(control: &mut dyn TraceControl, request: Request) -> Result<R
                 umbra_core::spec_event!("routed-request.LaunchCapabilityReject", {
                     "connection": umbra_spec_trace::context::get("connection"),
                     "id": umbra_spec_trace::context::get("envelope_id"),
-                    "reason": "unsandboxed launch"
+                    "operation": "Launch", "sandbox": "UnsandboxedExperiment",
+                    "result_kind": "error"
                 });
                 return Err(UmbraError::new(
                     ErrorKind::UnsupportedCapability,
@@ -901,7 +906,8 @@ impl TraceMemory for Memory<'_> {
         }
         umbra_core::spec_event!("routed-request.QueueCallback", {
             "connection": umbra_spec_trace::context::get("connection"),
-            "outer_id": self.id, "token": self.token, "requested_bytes": out.len()
+            "outer_id": self.id, "token": self.token, "requested_bytes": out.len(),
+            "address": address
         });
         self.connection.send(&Frame::Callback {
             id: self.id,
@@ -1590,6 +1596,33 @@ mod poll_tests {
             );
         }
         assert!(wire::decode::<Response>(br#"{"EventPoll":"unknown"}"#).is_err());
+    }
+
+    #[test]
+    fn memory_concurrent_access_returns_error_without_sending() {
+        use umbra_core::TaskIdentity;
+        let (left, mut right) = UnixStream::pair().unwrap();
+        let mut control = proxy(left, false, 1000);
+        let shared = control.client.clone();
+        let _borrow = shared.borrow_mut();
+        let error = control
+            .read_memory(
+                TaskId(TaskIdentity {
+                    native_id: 1,
+                    generation: 1,
+                }),
+                100,
+                &mut [0u8; 4],
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ProtocolMismatch);
+        assert!(error.to_string().contains("concurrent platform request"));
+        right.set_nonblocking(true).unwrap();
+        use std::io::Read;
+        assert_eq!(
+            right.read(&mut [0u8]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

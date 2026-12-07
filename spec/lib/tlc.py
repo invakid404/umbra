@@ -1,9 +1,12 @@
 """One bounded TLC invocation. Resource failures never imply a verdict."""
 import json
+import contextlib
+import functools
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -11,6 +14,30 @@ import time
 from tools import compile_adapter, sha256, verify
 
 GIB = 1024 ** 3
+
+
+@contextlib.contextmanager
+def cancellation():
+    """Unwind resource owners on termination, including unittest entry points."""
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def terminate(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def cancellable(function):
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        with cancellation():
+            return function(*args, **kwargs)
+    return wrapped
 
 
 def directory_bytes(path):
@@ -29,6 +56,7 @@ def state_count(text):
                 re.findall(r"([\d,]+) distinct states", text)), default=0)
 
 
+@cancellable
 def run(module, config, trace, output, tla, community, java="java", javac="javac"):
     module, config, trace = (Path(p).resolve() for p in (module, config, trace))
     output = Path(output).resolve()
@@ -43,19 +71,27 @@ def run(module, config, trace, output, tla, community, java="java", javac="javac
         classpath = compile_adapter(tla, community, adapter, javac)
         verify(tla, community)
         # mktemp gives each invocation a fresh metadir outside the source tree.
-        state = Path(subprocess.check_output(["mktemp", "-d"], text=True).strip())
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        state = None
         log_path = output / "tlc.log"
         peak, failure, child = 0, None, None
         started = time.monotonic()
         command = [str(java), "-Xmx2g", "-cp", classpath, "tlc2.TLC",
                    "-workers", "1", "-checkpoint", "0", "-metadir", str(state),
                    "-config", str(config), str(module)]
-        (output / "command.json").write_text(json.dumps(command) + "\n")
         try:
+            state = Path(subprocess.check_output(["mktemp", "-d"], text=True).strip())
+            command[command.index("-metadir") + 1] = str(state)
+            signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+            (output / "command.json").write_text(json.dumps(command) + "\n")
             with log_path.open("w") as log:
-                child = subprocess.Popen(command, cwd=module.parent, stdout=log,
-                                         stderr=subprocess.STDOUT)
                 try:
+                    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+                    child = subprocess.Popen(command, cwd=module.parent, stdout=log,
+                                             stderr=subprocess.STDOUT,
+                                             preexec_fn=lambda: signal.pthread_sigmask(
+                                                 signal.SIG_SETMASK, blocked))
+                    signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
                     while True:
                         peak = max(peak, directory_bytes(state))
                         elapsed = time.monotonic() - started
@@ -73,7 +109,8 @@ def run(module, config, trace, output, tla, community, java="java", javac="javac
                             break
                         time.sleep(0.1)
                 finally:
-                    if child.poll() is None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+                    if child is not None and child.poll() is None:
                         child.terminate()
                         try:
                             child.wait(timeout=2)
@@ -95,7 +132,10 @@ def run(module, config, trace, output, tla, community, java="java", javac="javac
                           peak_state_bytes=peak, resource_failure=failure,
                           trace_sha256=before)
         finally:
-            shutil.rmtree(state)
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            if state is not None:
+                shutil.rmtree(state)
+            signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
         result["state_directory_removed"] = not state.exists()
         (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         return result
