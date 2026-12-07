@@ -44,14 +44,35 @@ class Ordering(unittest.TestCase):
         rows = events([0, 1, 2], ["a", "b", "c"])
         self.assertEqual(unmatched(rows, [{1}, {2, 3}, {1, 3}])["index"], 2)
 
-    def test_clock_contract(self):
+    def clock(self, **patch):
         good = dict(run="r", platform="linux", samples=[[0, 10, 20]] * 64, bound_ns=20)
-        validate_clock(good, "r", "linux")
-        for patch in (dict(run="other"), dict(platform="macos"), dict(samples=[]),
-                      dict(bound_ns=21), dict(samples=[[0, 30, 20]] * 64),
-                      dict(samples=[[0, 10, 50_001]] * 64, bound_ns=50_001)):
-            with self.assertRaises(ValueError):
-                validate_clock(good | patch, "r", "linux")
+        validate_clock(good | patch, "r", "linux")
+
+    def test_clock_valid(self):
+        self.clock()
+
+    def test_clock_missing(self):
+        with self.assertRaises((ValueError, KeyError)):
+            validate_clock({}, "r", "linux")
+        with self.assertRaises(ValueError):
+            self.clock(samples=[])
+
+    def test_clock_bracket_violation(self):
+        with self.assertRaises(ValueError):
+            self.clock(samples=[[0, 30, 20]] * 64)
+
+    def test_clock_above_window(self):
+        with self.assertRaises(ValueError):
+            self.clock(samples=[[0, 10, 50_001]] * 64, bound_ns=50_001)
+
+    def test_clock_wrong_run(self):
+        with self.assertRaises(ValueError):
+            self.clock(run="other")
+
+    def test_clock_wrong_platform_or_bound(self):
+        for patch in (dict(platform="macos"), dict(bound_ns=21)):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                self.clock(**patch)
 
 
 if __name__ == "__main__":
