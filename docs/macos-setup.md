@@ -30,13 +30,15 @@ xcode-select --install   # if not already installed
 
 ### Ad-hoc re-signing of traced binaries
 
-The vendor `codex` 0.153.4 and `claude` 2.1.263 binaries tested in M0 had hardened runtime enabled and lacked the `com.apple.security.get-task-allow` entitlement, so Apple's AMFI denies debugger attach as-shipped. Umbra re-signs each binary it traces with an ad-hoc identity + `get-task-allow`, preserving the hardened-runtime flag. The signed twin is cached under:
+The vendor `codex` 0.153.4 and `claude` 2.1.263 binaries tested in M0 had hardened runtime enabled and lacked the `com.apple.security.get-task-allow` entitlement, so Apple's AMFI denies debugger attach as-shipped. Umbra re-signs each binary it traces with an ad-hoc identity + `get-task-allow`, preserving the identifier and resetting signing options with `--options 0`, including hardened runtime. The private copy omits `com.apple.quarantine` while retaining other copy metadata. The signed twin is cached under:
 
 ```
-~/Library/Caches/umbra/twins/<sha256>/<basename>
+~/Library/Caches/umbra/twins/trace-v2-<sha256>/<basename>
 ```
 
 The vendor binary at `/opt/homebrew/bin/codex` (etc.) is not modified. Vendor updates (`brew upgrade`, in-app updates) continue to work against the vendor binary; umbra observes the new binary's SHA-256 and rebuilds the twin on next launch.
+
+Ordinary cache lookup and a cached executable passed directly both require the current policy. Older twins are rebuilt; their old cache folders are retained.
 
 **Trust-model implication:** the local twin is adhoc-signed by umbra, not by the vendor. The vendor's Developer ID signature and notarization ticket apply to the vendor binary. Umbra never modifies vendor bytes on disk.
 
