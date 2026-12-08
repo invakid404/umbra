@@ -1398,6 +1398,52 @@ mod tests {
     }
 
     #[test]
+    fn scan_without_launch_context_uses_setup_bound_beyond_admission_window() {
+        struct Authority;
+        impl umbra_core::AdmissionTransport for Authority {
+            fn exchange(
+                &mut self,
+                _: umbra_core::AdmissionOperation,
+                _: u64,
+            ) -> std::io::Result<std::result::Result<u64, umbra_core::AdmissionError>> {
+                Ok(Ok(1))
+            }
+        }
+        let ledger = umbra_platform::shutdown::Ledger::new();
+        ledger
+            .install_admission(
+                umbra_platform::admission::Admission::new(Box::new(Authority)),
+                Box::new(|| Ok(crate::clock::boot_nanos()? + 5_000_000_000)),
+            )
+            .unwrap();
+        let ownership = ledger
+            .reserve(umbra_core::shutdown::ResourceKind::Tracee, None, 1, 0)
+            .unwrap();
+        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+        rsp.set_test_ownership(ownership);
+        rsp.torn_down = true;
+        struct ResetClock;
+        impl Drop for ResetClock {
+            fn drop(&mut self) {
+                crate::clock::SCRIPT.with(|clock| clock.set(None));
+            }
+        }
+        let _reset = ResetClock;
+        let start = std::time::Instant::now();
+        crate::clock::SCRIPT.with(|clock| clock.set(Some((start, start))));
+        assert_eq!(umbra_platform::provider::launch_request_deadline(), None);
+        rsp.begin_setup();
+        let setup = rsp.setup_deadline.unwrap();
+        let selected = rsp.request_deadline_for(None).unwrap();
+        let later = start + std::time::Duration::from_secs(6);
+        crate::clock::SCRIPT.with(|clock| clock.set(Some((later, later))));
+        assert!(rsp.check_scan_deadline(selected).is_ok(), "rolling admission must not freeze the scan at five seconds");
+        assert_eq!(selected, setup);
+        crate::clock::SCRIPT.with(|clock| clock.set(Some((setup, setup))));
+        assert!(rsp.check_scan_deadline(selected).is_err());
+    }
+
+    #[test]
     fn scan_selects_request_deadline_beyond_admission_window() {
         struct Authority;
         impl umbra_core::AdmissionTransport for Authority {
