@@ -78,6 +78,7 @@
     {
       "action": "routed-request.ReceiveFrame",
       "conditions": [
+        "# [cfg (feature = \"spec-trace\")]",
         "if let Frame :: Response { id : got , result } = & frame"
       ],
       "file": "crates/umbra-core/src/provider/transport.rs",
@@ -257,7 +258,9 @@
         },
         {
           "call": "self . trace_result (bounds (address , out . len ()) , None , None , \"memory bounds\")",
-          "conditions": [],
+          "conditions": [
+            "# [cfg (feature = \"spec-trace\")]"
+          ],
           "function": "read"
         },
         {
@@ -272,7 +275,8 @@
           "conditions": [
             "match self . connection . receive () ?",
             "arm Frame :: CallbackResult { id , token , result }",
-            "guard id == self . id && token == self . token"
+            "guard id == self . id && token == self . token",
+            "# [cfg (feature = \"spec-trace\")]"
           ],
           "function": "read"
         },
@@ -291,7 +295,8 @@
           "conditions": [
             "match self . connection . receive () ?",
             "arm Frame :: Request { id , payload }",
-            "guard id > * self . previous"
+            "guard id > * self . previous",
+            "# [cfg (feature = \"spec-trace\")]"
           ],
           "function": "read"
         },

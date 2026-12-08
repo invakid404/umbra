@@ -35,6 +35,20 @@ impl Sites {
 }
 
 impl<'ast> Visit<'ast> for Sites {
+    fn visit_expr_try(&mut self, expr: &'ast syn::ExprTry) {
+        let depth = self.conditions.len();
+        self.attributes(&expr.attrs);
+        visit::visit_expr_try(self, expr);
+        self.conditions.truncate(depth);
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        let depth = self.conditions.len();
+        self.attributes(&local.attrs);
+        visit::visit_local(self, local);
+        self.conditions.truncate(depth);
+    }
+
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
         let depth = self.conditions.len();
         self.attributes(&item.attrs);
@@ -214,6 +228,34 @@ mod tests {
         let without_cfg = source.replace(
             "#[cfg(feature = \"spec-trace\")]\nimpl Memory<'_>",
             "impl Memory<'_>",
+        );
+        assert_ne!(source, without_cfg);
+        assert_ne!(
+            Sites::collect(source).unwrap(),
+            Sites::collect(&without_cfg).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_receive_frame_local_cfg_is_recorded() {
+        let source = include_str!("../../../umbra-core/src/provider/transport.rs");
+        let without_cfg = source.replace(
+            "#[cfg(feature = \"spec-trace\")]\n        let frame = {",
+            "let frame = {",
+        );
+        assert_ne!(source, without_cfg);
+        assert_ne!(
+            Sites::collect(source).unwrap(),
+            Sites::collect(&without_cfg).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_memory_bounds_try_cfg_is_recorded() {
+        let source = include_str!("../../../umbra-platform/src/provider.rs");
+        let without_cfg = source.replace(
+            "#[cfg(feature = \"spec-trace\")]\n        self.trace_result(bounds",
+            "self.trace_result(bounds",
         );
         assert_ne!(source, without_cfg);
         assert_ne!(
