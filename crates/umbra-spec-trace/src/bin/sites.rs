@@ -158,9 +158,14 @@ impl<'ast> Visit<'ast> for Sites {
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
         let depth = self.conditions.len();
         self.attributes(&arm.attrs);
+        // syn 3 carries a match guard inside the arm's pattern.
+        let (pat, guard) = match &arm.pat {
+            syn::Pat::Guard(guarded) => (&*guarded.pat, Some(&guarded.guard)),
+            pat => (pat, None),
+        };
         self.conditions
-            .push(format!("arm {}", arm.pat.to_token_stream()));
-        if let Some((_, guard)) = &arm.guard {
+            .push(format!("arm {}", pat.to_token_stream()));
+        if let Some(guard) = guard {
             self.conditions
                 .push(format!("guard {}", guard.to_token_stream()));
         }
