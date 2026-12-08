@@ -227,6 +227,9 @@ impl Rsp {
     }
     /// The absolute request cutoff, without starting another operation budget.
     pub(crate) fn request_deadline(&self) -> Result<Instant> {
+        self.request_deadline_for(None)
+    }
+    fn request_deadline_for(&self, _request: Option<Instant>) -> Result<Instant> {
         if let Some(cutoff) = self.managed_cutoff()? {
             let now = crate::clock::now();
             let remaining = cutoff.saturating_sub(crate::clock::boot_nanos()?);
@@ -1358,6 +1361,44 @@ mod tests {
             "cutoff shortened during poll must be re-read"
         );
         assert_eq!(deadline_readings, [true, false, false]);
+    }
+
+    #[test]
+    fn scan_selects_request_deadline_beyond_admission_window() {
+        struct Authority;
+        impl umbra_core::AdmissionTransport for Authority {
+            fn exchange(
+                &mut self,
+                _: umbra_core::AdmissionOperation,
+                _: u64,
+            ) -> std::io::Result<std::result::Result<u64, umbra_core::AdmissionError>> {
+                Ok(Ok(1))
+            }
+        }
+        let admission = crate::clock::boot_nanos().unwrap() + 5_000_000_000;
+        let ledger = umbra_platform::shutdown::Ledger::new();
+        ledger
+            .install_admission(
+                umbra_platform::admission::Admission::new(Box::new(Authority)),
+                Box::new(move || Ok(admission)),
+            )
+            .unwrap();
+        let ownership = ledger
+            .reserve(umbra_core::shutdown::ResourceKind::Tracee, None, 1, 0)
+            .unwrap();
+        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+        rsp.set_test_ownership(ownership);
+        rsp.torn_down = true;
+        let request = crate::clock::now() + std::time::Duration::from_secs(25);
+        assert!(!rsp
+            .wakeup
+            .cancelled
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            rsp.request_deadline_for(Some(request)).unwrap(),
+            request,
+            "scan must select the request deadline, not the admission window"
+        );
     }
 
     #[test]
