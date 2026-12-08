@@ -707,6 +707,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "umbra-spec-trace",
  "uuid",
 ]
 
@@ -769,6 +770,7 @@ dependencies = [
  "serde_json",
  "umbra-core",
  "umbra-isolation",
+ "umbra-spec-trace",
  "uuid",
 ]
 
@@ -808,6 +810,16 @@ dependencies = [
  "umbra-core",
  "umbra-isolation",
  "umbra-supervisor",
+]
+
+[[package]]
+name = "umbra-spec-trace"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "quote",
+ "serde_json",
+ "syn 2.0.119",
 ]
 
 [[package]]

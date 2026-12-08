@@ -3,7 +3,12 @@
 Synchronous tracing contracts, provider transport, admission grants, and shutdown
 ledger support. This document covers those modules, directory encodings, and their
 tests. Runtime dependencies are `umbra-core` and `serde`, with optional
-`serde_json` for shutdown evidence. The crate has no native bindings or backend
+`serde_json` for shutdown evidence and `umbra-spec-trace` for opt-in protocol
+observations. The `spec-trace` feature forwards tracing to core and enables
+harness capture for the exact paired-control ABI callback test. Its
+[model profile](../../spec/routed-request/README.md) documents the source
+inventory and capture limits. Ordinary builds erase observation arguments.
+The crate has no native bindings or backend
 selection; tracing traits have no mandatory `Send` bound. Shared DTOs are defined
 in core and re-exported here.
 

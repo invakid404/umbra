@@ -5,6 +5,34 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Record a protocol observation only in explicitly traced builds.
+#[cfg(feature = "spec-trace")]
+#[macro_export]
+macro_rules! spec_event {
+    ($name:literal, $($fields:tt)*) => {
+        $crate::spec_trace::spec_event!($name, $crate::spec_trace::json!($($fields)*))
+    };
+}
+
+/// Ordinary builds erase observations, including argument evaluation.
+#[cfg(not(feature = "spec-trace"))]
+#[macro_export]
+macro_rules! spec_event {
+    ($($tokens:tt)*) => {};
+}
+
+#[cfg(feature = "spec-trace")]
+#[doc(hidden)]
+pub use umbra_spec_trace as spec_trace;
+
+#[cfg(all(test, not(feature = "spec-trace")))]
+mod trace_compile_out {
+    #[test]
+    fn observation_arguments_are_erased() {
+        crate::spec_event!("example.Action", {"value": nonexistent_value()});
+    }
+}
+
 pub mod capabilities;
 #[doc(hidden)]
 pub mod cost_witness;

@@ -1,0 +1,28 @@
+[package]
+name = "umbra-spec-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = []
+spec-trace = ["dep:serde_json", "dep:libc"]
+static-check = ["dep:serde_json", "dep:syn", "dep:quote"]
+
+[dependencies]
+serde_json = { workspace = true, optional = true }
+libc = { version = "=0.2.191", optional = true }
+syn = { version = "=2.0.119", features = ["full", "visit"], optional = true }
+quote = { version = "=1.0.47", optional = true }
+
+[[bin]]
+name = "spec-trace-sites"
+path = "src/bin/sites.rs"
+required-features = ["static-check"]
+
+[[bin]]
+name = "spec-trace-clock"
+path = "src/bin/clock.rs"
+required-features = ["spec-trace"]

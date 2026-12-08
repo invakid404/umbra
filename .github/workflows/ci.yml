@@ -42,6 +42,99 @@ jobs:
           path: ${{ runner.temp }}/model-results
           if-no-files-found: warn
 
+  trace-plan:
+    name: Plan declared protocol captures
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: plan
+        run: echo "matrix=$(python3 spec/lib/ci.py matrix)" >> "$GITHUB_OUTPUT"
+
+  trace-capture:
+    name: Capture ${{ matrix.model }} / ${{ matrix.profile }} / ${{ matrix.test }} (${{ matrix.platform }})
+    needs: [trace-plan]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.trace-plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Collect declared protocol traces
+        env:
+          TRACE_PLATFORM: ${{ matrix.platform }}
+          TRACE_ARTIFACT: ${{ matrix.artifact }}
+        run: python3 spec/lib/ci.py produce --platform "$TRACE_PLATFORM" --artifact "$TRACE_ARTIFACT" --directory "$RUNNER_TEMP/protocol-traces" --run '${{ github.run_id }}-${{ github.run_attempt }}'
+      - name: Upload declared protocol traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/protocol-traces/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  protocol-traces:
+    name: Protocol traces
+    if: always()
+    needs: [rust, trace-capture]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: protocol-trace-*
+          path: ${{ runner.temp }}/trace-artifacts
+      - name: Require complete declared artifact inventory
+        env:
+          SOURCE_RESULT: ${{ needs.trace-capture.result }}
+          WORKSPACE_RESULT: ${{ needs.rust.result }}
+        run: |
+          python3 spec/lib/inventory.py spec "$RUNNER_TEMP/trace-artifacts" --run '${{ github.run_id }}-${{ github.run_attempt }}'
+          test "$SOURCE_RESULT" = success
+          test "$WORKSPACE_RESULT" = success
+      - name: Check trace checker contracts
+        run: |
+          python3 -m unittest discover -s spec/lib -p 'test_*.py' -v
+          for model in spec/*/traced-tests.json; do
+            python3 -m unittest discover -s "$(dirname "$model")" -p 'test_*.py' -v
+          done
+      - name: Build and check source-site parser
+        run: |
+          cargo test -p umbra-spec-trace --features static-check --bin spec-trace-sites
+          cargo build -p umbra-spec-trace --features static-check --bin spec-trace-sites
+          for sites in spec/*/sites.json; do
+            python3 spec/lib/static_sites.py --parser target/debug/spec-trace-sites "$sites"
+          done
+      - name: Prepare Java 21 and both pinned trace tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/tla"
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$RUNNER_TEMP/tla/tla2tools.jar"
+          curl -fsSL https://github.com/tlaplus/CommunityModules/releases/download/202303072243/CommunityModules-deps.jar -o "$RUNNER_TEMP/tla/community.jar"
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla/tla2tools.jar" | sha256sum --check
+          echo "c11d8435576681f48e98774a4ebf36090071516ed559cf194edb1671d4aa04e0  $RUNNER_TEMP/tla/community.jar" | sha256sum --check
+          echo "JAVA=$JAVA_HOME_21_X64/bin/java" >> "$GITHUB_ENV"
+          echo "JAVAC=$JAVA_HOME_21_X64/bin/javac" >> "$GITHUB_ENV"
+          echo "TLA_JAR=$RUNNER_TEMP/tla/tla2tools.jar" >> "$GITHUB_ENV"
+          echo "COMMUNITY_JAR=$RUNNER_TEMP/tla/community.jar" >> "$GITHUB_ENV"
+      - name: Check declared model fixtures and receipt guards
+        env:
+          TRACE_TEST_RESULTS: ${{ runner.temp }}/trace-results/contracts
+        run: |
+          python3 spec/lib/adapter_tests.py -v
+          python3 spec/lib/extension_tests.py -v
+          for tests in spec/*/model_tests.py; do python3 "$tests" -v; done
+      - name: Check declared protocol traces
+        run: python3 spec/lib/ci.py validate --directory "$RUNNER_TEMP/trace-artifacts" --output "$RUNNER_TEMP/trace-results" --run '${{ github.run_id }}-${{ github.run_attempt }}'
+      - name: Upload protocol validation results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: protocol-validation-results
+          path: ${{ runner.temp }}/trace-results
+          if-no-files-found: error
+
   rust:
     name: Rust workspace (${{ matrix.os }})
     strategy:
@@ -91,6 +184,19 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace --all-targets
+      - name: ordinary-build-free-of-trace
+        run: python3 spec/lib/ci.py ordinary-graphs
+      - name: Check recorder contracts and traced build
+        run: |
+          cargo test -p umbra-spec-trace --features spec-trace --lib
+          cargo test -p umbra-spec-trace --features spec-trace --test missing_sink
+          cargo test -p umbra-spec-trace --features spec-trace --bin spec-trace-clock tests::declared_capture_socket_paths_fit_both_platforms -- --exact --nocapture
+          cargo test -p umbra-spec-trace --features spec-trace --bin spec-trace-clock tests::single_scheduling_outlier_is_qualified -- --exact --nocapture
+          cargo test -p umbra-spec-trace --features spec-trace --bin spec-trace-clock tests::outside_bracket_is_refused -- --exact --nocapture
+          cargo test -p umbra-spec-trace --features spec-trace --bin spec-trace-clock tests::majority_wide_is_refused -- --exact --nocapture
+          cargo clippy -p umbra-platform -p umbra-core -p umbra-spec-trace --all-targets --features spec-trace,static-check -- -D warnings
+          cargo test -p umbra-platform --lib --features spec-trace --no-run
+          cargo test -p umbra-platform --lib --features spec-trace provider::poll_tests::memory_concurrent_access_returns_error_without_sending -- --exact --nocapture
       - name: K2 poll bounds and refusal matrix
         if: runner.os == 'macOS'
         run: |
@@ -271,6 +377,7 @@ jobs:
 
       - name: Test contract documentation
         run: cargo test --workspace --doc
+
 
   raw-transport:
     name: Raw NFS transport (ubuntu-latest)

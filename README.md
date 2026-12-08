@@ -183,6 +183,10 @@ requirement for PR #313.
 The [protocol models](spec/README.md) check abstract request and completion
 ordering on hosted CI. They state their fairness assumptions and deliberately
 check missing safeguards; a passing model does not exclude runtime stalls.
+An opt-in callback trace also checks the real paired-control ABI exchange on
+hosted macOS and Linux. Its recorder is absent from ordinary dependency graphs.
+The hosted trace job requires complete artifacts from both platforms and rejects
+failed capture or clock qualification before checking the finite model.
 The self-hosted routed job also exercises the deadline-capture instrument with
 explicit policy, blocked-I/O, sampler-custody and provider-deadline proofs before
 its ordinary workload tests. These prove the diagnostic instrument, not a cause
@@ -224,6 +228,7 @@ launcher is documented with the fixtures.
 - [crates/umbra-platform](crates/umbra-platform/README.md)
 - [crates/umbra-platform-linux](crates/umbra-platform-linux/README.md)
 - [crates/umbra-platform-macos](crates/umbra-platform-macos/README.md)
+- [crates/umbra-spec-trace](crates/umbra-spec-trace/README.md)
 - [crates/umbra-storage](crates/umbra-storage/README.md)
 - [crates/umbra-storage-local](crates/umbra-storage-local/README.md)
 - [crates/umbra-storage-nfs](crates/umbra-storage-nfs/README.md)

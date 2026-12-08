@@ -4,8 +4,12 @@ Shared byte paths, stable IDs, filesystem IR, storage/journal/namespace/agent DT
 and structured errors. Persisted and wire DTO families support serde; BytePath, RegisterSet and
 StoragePath validate during deserialization, and write payloads have an explicit bound.
 Storage types are available both at the root and through `storage` for compatibility.
-This document covers the crate's manifest, `src/` and tests. Core has no Umbra
-dependencies and forbids unsafe code.
+This document covers the crate's manifest, `src/` and tests. Ordinary core builds
+have no Umbra dependencies and the crate forbids unsafe code. The optional
+`spec-trace` feature adds `umbra-spec-trace` for protocol observations.
+Without that feature, `spec_event!` erases its arguments before name resolution.
+The [callback trace profile](../../spec/routed-request/README.md) checks send,
+transmission, receipt and validation as separate observations.
 
 ## Managed cleanup contracts
 

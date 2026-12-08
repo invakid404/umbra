@@ -1,0 +1,391 @@
+{
+  "source_files": [
+    "crates/umbra-core/src/provider/transport.rs",
+    "crates/umbra-platform/src/provider.rs"
+  ],
+  "observable": [
+    "routed-request.Send",
+    "routed-request.Transmitted",
+    "routed-request.ReceiveFrame",
+    "routed-request.OperationError",
+    "routed-request.ValidateResponse",
+    "routed-request.ResponseReject",
+    "routed-request.MemorySend",
+    "routed-request.MemoryReceive",
+    "routed-request.MemoryReject",
+    "routed-request.DecodeStart",
+    "routed-request.ReceiveCallbackFrame",
+    "routed-request.ReceiveDecoded",
+    "routed-request.ValidateDecoded",
+    "routed-request.DecodeReject",
+    "routed-request.ValidateCallback",
+    "routed-request.ReleaseBorrow",
+    "routed-request.CallbackResult",
+    "routed-request.CallbackReject",
+    "routed-request.LaunchCapabilityReject",
+    "routed-request.CallbackReplyReject",
+    "routed-request.QueueCallback",
+    "routed-request.ReceiveCallbackResult",
+    "routed-request.MemoryTake",
+    "routed-request.MemoryReply",
+    "routed-request.ServerTake",
+    "routed-request.ServerReply",
+    "routed-request.TestComplete"
+  ],
+  "internal": [],
+  "actions": [
+    "routed-request.Send",
+    "routed-request.Transmitted",
+    "routed-request.ReceiveFrame",
+    "routed-request.OperationError",
+    "routed-request.ValidateResponse",
+    "routed-request.ResponseReject",
+    "routed-request.MemorySend",
+    "routed-request.MemoryReceive",
+    "routed-request.MemoryReject",
+    "routed-request.DecodeStart",
+    "routed-request.ReceiveCallbackFrame",
+    "routed-request.ReceiveDecoded",
+    "routed-request.ValidateDecoded",
+    "routed-request.DecodeReject",
+    "routed-request.ValidateCallback",
+    "routed-request.ReleaseBorrow",
+    "routed-request.CallbackResult",
+    "routed-request.CallbackReject",
+    "routed-request.LaunchCapabilityReject",
+    "routed-request.CallbackReplyReject",
+    "routed-request.QueueCallback",
+    "routed-request.ReceiveCallbackResult",
+    "routed-request.MemoryTake",
+    "routed-request.MemoryReply",
+    "routed-request.ServerTake",
+    "routed-request.ServerReply",
+    "routed-request.TestComplete"
+  ],
+  "sites": [
+    {
+      "action": "routed-request.Send",
+      "conditions": [],
+      "file": "crates/umbra-core/src/provider/transport.rs",
+      "function": "start"
+    },
+    {
+      "action": "routed-request.Transmitted",
+      "conditions": [],
+      "file": "crates/umbra-core/src/provider/transport.rs",
+      "function": "start"
+    },
+    {
+      "action": "routed-request.ReceiveFrame",
+      "conditions": [
+        "# [cfg (feature = \"spec-trace\")]",
+        "if let Frame :: Response { id : got , result } = & frame"
+      ],
+      "file": "crates/umbra-core/src/provider/transport.rs",
+      "function": "call"
+    },
+    {
+      "action": "routed-request.OperationError",
+      "conditions": [
+        "match frame",
+        "arm Frame :: Response { id : got , result }",
+        "guard id == got",
+        "# [cfg (feature = \"spec-trace\")]",
+        "if let Err (error) = & result"
+      ],
+      "file": "crates/umbra-core/src/provider/transport.rs",
+      "function": "call"
+    },
+    {
+      "action": "routed-request.ValidateResponse",
+      "conditions": [
+        "match frame",
+        "arm Frame :: Response { id : got , result }",
+        "guard id == got",
+        "# [cfg (feature = \"spec-trace\")]",
+        "if decoded . is_ok ()"
+      ],
+      "file": "crates/umbra-core/src/provider/transport.rs",
+      "function": "call"
+    },
+    {
+      "action": "routed-request.ResponseReject",
+      "conditions": [
+        "# [cfg (feature = \"spec-trace\")]",
+        "if response . is_err ()"
+      ],
+      "file": "crates/umbra-core/src/provider/transport.rs",
+      "function": "call"
+    },
+    {
+      "action": "routed-request.MemorySend",
+      "conditions": [],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "read_memory"
+    },
+    {
+      "action": "routed-request.MemoryReceive",
+      "conditions": [
+        "closure ",
+        "match response",
+        "arm Response :: Bytes (bytes)",
+        "guard bytes . len () == out . len ()"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "read_memory"
+    },
+    {
+      "action": "routed-request.MemoryReject",
+      "conditions": [
+        "# [cfg (feature = \"spec-trace\")]",
+        "if validation_failure",
+        "if let Err (error) = & result"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "read_memory"
+    },
+    {
+      "action": "routed-request.DecodeStart",
+      "conditions": [],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "decode_entry"
+    },
+    {
+      "action": "routed-request.ReceiveCallbackFrame",
+      "conditions": [
+        "# [cfg (feature = \"spec-trace\")]",
+        "if let Frame :: Callback { id : got , token , payload , } = & frame"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "decode_entry"
+    },
+    {
+      "action": "routed-request.ReceiveDecoded",
+      "conditions": [
+        "match frame",
+        "arm Frame :: Response { id : got , result }",
+        "guard got == id"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "decode_entry"
+    },
+    {
+      "action": "routed-request.ValidateDecoded",
+      "conditions": [
+        "match frame",
+        "arm Frame :: Response { id : got , result }",
+        "guard got == id",
+        "closure ",
+        "match wire :: decode (& result ?) ?",
+        "arm Response :: Decoded (v)"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "decode_entry"
+    },
+    {
+      "action": "routed-request.DecodeReject",
+      "conditions": [
+        "match frame",
+        "arm Frame :: Response { id : got , result }",
+        "guard got == id",
+        "# [cfg (feature = \"spec-trace\")]",
+        "if decoded . is_err ()"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "decode_entry"
+    },
+    {
+      "action": "routed-request.ValidateCallback",
+      "conditions": [
+        "match frame",
+        "arm Frame :: Callback { id : got , token , payload , }",
+        "guard got == id && token == expected_token && token <= 256",
+        "closure "
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "decode_entry"
+    },
+    {
+      "action": "routed-request.ReleaseBorrow",
+      "conditions": [
+        "match frame",
+        "arm Frame :: Callback { id : got , token , payload , }",
+        "guard got == id && token == expected_token && token <= 256",
+        "closure "
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "decode_entry"
+    },
+    {
+      "action": "routed-request.CallbackResult",
+      "conditions": [
+        "match frame",
+        "arm Frame :: Callback { id : got , token , payload , }",
+        "guard got == id && token == expected_token && token <= 256"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "decode_entry"
+    },
+    {
+      "action": "routed-request.CallbackReject",
+      "conditions": [
+        "match frame",
+        "arm _"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "decode_entry"
+    },
+    {
+      "action": "routed-request.LaunchCapabilityReject",
+      "conditions": [
+        "match request",
+        "arm Request :: Launch (spec)",
+        "if matches ! (spec . sandbox , SandboxRequirement :: UnsandboxedExperiment)"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "control_request"
+    },
+    {
+      "action": "routed-request.CallbackReplyReject",
+      "callers": [
+        {
+          "call": "self . reject_callback (incoming_kind , incoming_id , reason)",
+          "conditions": [
+            "# [cfg (feature = \"spec-trace\")]",
+            "if result . is_err ()"
+          ],
+          "function": "trace_result"
+        },
+        {
+          "call": "self . trace_result (bounds (address , out . len ()) , None , None , \"memory bounds\")",
+          "conditions": [
+            "# [cfg (feature = \"spec-trace\")]"
+          ],
+          "function": "read"
+        },
+        {
+          "call": "# [cfg (feature = \"spec-trace\")] self . reject_callback (None , None , \"callback budget exceeded\")",
+          "conditions": [
+            "if self . token > 256"
+          ],
+          "function": "read"
+        },
+        {
+          "call": "self . trace_result (result , Some (\"CallbackResult\") , Some (id) , \"callback result error\" ,)",
+          "conditions": [
+            "match self . connection . receive () ?",
+            "arm Frame :: CallbackResult { id , token , result }",
+            "guard id == self . id && token == self . token",
+            "# [cfg (feature = \"spec-trace\")]"
+          ],
+          "function": "read"
+        },
+        {
+          "call": "# [cfg (feature = \"spec-trace\")] self . reject_callback (Some (\"CallbackResult\") , Some (id) , \"length mismatch\")",
+          "conditions": [
+            "match self . connection . receive () ?",
+            "arm Frame :: CallbackResult { id , token , result }",
+            "guard id == self . id && token == self . token",
+            "if bytes . len () != out . len ()"
+          ],
+          "function": "read"
+        },
+        {
+          "call": "self . trace_result (wire :: decode (& payload) , Some (\"Request\") , Some (id) , \"nested request decode\" ,)",
+          "conditions": [
+            "match self . connection . receive () ?",
+            "arm Frame :: Request { id , payload }",
+            "guard id > * self . previous",
+            "# [cfg (feature = \"spec-trace\")]"
+          ],
+          "function": "read"
+        },
+        {
+          "call": "# [cfg (feature = \"spec-trace\")] self . reject_callback (Some (\"Request\") , Some (id) , \"mutating request\")",
+          "conditions": [
+            "match self . connection . receive () ?",
+            "arm Frame :: Request { id , payload }",
+            "guard id > * self . previous",
+            "if ! matches ! (request , Request :: ReadMemory { .. } | Request :: Registers (_) | Request :: Capabilities)"
+          ],
+          "function": "read"
+        },
+        {
+          "call": "# [cfg (feature = \"spec-trace\")] self . reject_callback (None , None , \"invalid callback reply\")",
+          "conditions": [
+            "match self . connection . receive () ?",
+            "arm _"
+          ],
+          "function": "read"
+        }
+      ],
+      "conditions": [
+        "# [cfg (feature = \"spec-trace\")]"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "reject_callback"
+    },
+    {
+      "action": "routed-request.QueueCallback",
+      "conditions": [],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "read"
+    },
+    {
+      "action": "routed-request.ReceiveCallbackResult",
+      "conditions": [
+        "match self . connection . receive () ?",
+        "arm Frame :: CallbackResult { id , token , result }",
+        "guard id == self . id && token == self . token"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "read"
+    },
+    {
+      "action": "routed-request.MemoryTake",
+      "conditions": [
+        "match self . connection . receive () ?",
+        "arm Frame :: Request { id , payload }",
+        "guard id > * self . previous"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "read"
+    },
+    {
+      "action": "routed-request.MemoryReply",
+      "conditions": [
+        "match self . connection . receive () ?",
+        "arm Frame :: Request { id , payload }",
+        "guard id > * self . previous"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "read"
+    },
+    {
+      "action": "routed-request.ServerTake",
+      "conditions": [
+        "closure "
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "serve_session"
+    },
+    {
+      "action": "routed-request.ServerReply",
+      "conditions": [
+        "closure "
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "serve_session"
+    },
+    {
+      "action": "routed-request.TestComplete",
+      "conditions": [
+        "# [cfg (test)]"
+      ],
+      "file": "crates/umbra-platform/src/provider.rs",
+      "function": "abi_callbacks_can_use_the_paired_control_proxy_without_deadlock"
+    }
+  ],
+  "model": "routed-request",
+  "mapping": "spec/routed-request/Callback.tla"
+}

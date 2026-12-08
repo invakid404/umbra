@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "model": "routed-request",
+  "actions": [
+    "Send",
+    "Transmitted",
+    "ReceiveFrame",
+    "ValidateResponse",
+    "ResponseReject",
+    "OperationError",
+    "DecodeStart",
+    "ReceiveDecoded",
+    "ValidateDecoded",
+    "DecodeReject",
+    "ReceiveCallbackFrame",
+    "ValidateCallback",
+    "ReleaseBorrow",
+    "CallbackResult",
+    "CallbackReject",
+    "QueueCallback",
+    "MemorySend",
+    "MemoryReceive",
+    "MemoryReject",
+    "MemoryTake",
+    "MemoryReply",
+    "ReceiveCallbackResult",
+    "CallbackReplyReject",
+    "ServerTake",
+    "ServerReply",
+    "LaunchCapabilityReject",
+    "TestComplete"
+  ],
+  "profiles": {
+    "callback": {
+      "test": "provider::tests::abi_callbacks_can_use_the_paired_control_proxy_without_deadlock",
+      "producers": {
+        "harness": {
+          "role": "Harness"
+        }
+      },
+      "peers": [
+        "ABIClient",
+        "ControlClient",
+        "PlatformServerThread"
+      ],
+      "connections": [
+        "platform-1"
+      ],
+      "max_events": 128,
+      "max_requests": 5,
+      "internal": [],
+      "closure_bound": 1,
+      "callbacks": 2
+    }
+  }
+}

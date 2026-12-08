@@ -7,6 +7,7 @@ edition.workspace = true
 publish = false
 
 [features]
+spec-trace = ["dep:umbra-spec-trace"]
 # Explicit owned-child adapter for protocol contract tests only.
 test-owned-exit = []
 # Explicit startup descriptor/process census; absent from ordinary builds.
@@ -15,6 +16,7 @@ cost-witness = []
 startup-witness = []
 
 [dependencies]
+umbra-spec-trace = { path = "../umbra-spec-trace", optional = true, features = ["spec-trace"] }
 serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

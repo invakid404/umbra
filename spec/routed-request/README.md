@@ -1,6 +1,8 @@
 # Routed request and completion protocol
 
-Current state: checked protocol abstraction; it does not rule out the historical stall. Scope: the routed request and completion model in this directory.
+Current state: checked protocol abstraction and real ABI callback trace
+validation; neither rules out the historical stall. Scope: the routed request
+model and callback profile in this directory.
 
 The model covers a bounded workload with one routed metadata call, optional
 renewal during decode memory access, another renewal, and terminal finalization.
@@ -24,7 +26,8 @@ multi-threaded admission interleaving. The model is evidence about the stated
 protocol, not proof that the implementation is free of races.
 
 Each abstract IPC wait has a two-tick deadline. These ticks are not seconds.
-Nested callback work is finite (one representative callback rather than the
+Nested callback work is finite (one representative callback in the exhaustive
+configurations, two in the callback trace profile, rather than the
 implementation's limit of 256); the model checks qualitative eventual progress or termination of a teardown
 attempt; it does not guarantee successful custody or a wall-clock bound. The original decode
 deadline restoration and each concrete nested timeout must remain separately
@@ -90,7 +93,8 @@ NestedReadServiceAvailable is a service-availability invariant, not a closed
 wait-cycle oracle. The mutation can still escape through Tick/RequestTimeout.
 All temporal claims here are qualitative under fairness. The single abstract
 age resets across callbacks and does not model preservation of the outer ABI
-decode deadline at crates/umbra-platform/src/provider.rs:514-518. Therefore this model does not
+decode deadline in `Abi::decode_entry` in
+`crates/umbra-platform/src/provider.rs`. Therefore this model does not
 establish a real-time completion bound; that remains a concrete timeout
 implementation/qualification obligation. RequestCompletion means eventual
 answer or terminal teardown attempt, which may have failed custody.
@@ -112,5 +116,68 @@ Expected checker results:
 | error-custody-witness | 12 | Invariant NoErrorCustodyWitness is violated. |
 
 Before TLC starts, the checker rejects configuration files without manifest rows, rows without configuration files, and duplicate rows.
+
+## Callback trace profile
+
+`manifest.json` declares the callback profile and its finite bounds;
+`traced-tests.json` tags the test for macOS and Linux; the shared planner derives
+the required artifact inventory from that declaration.
+The selected test is
+`provider::tests::abi_callbacks_can_use_the_paired_control_proxy_without_deadlock`
+in `umbra-platform`. Its real socketpair exchange includes two memory callbacks,
+with the paired control proxy issuing nested reads while ABI decode remains
+outstanding. The original byte and decode assertions still decide test success.
+
+`sites.json` is the checked source mapping, replacing line-number citations for
+this profile. It names each literal `routed-request.*` observation in core
+transport and the platform provider, its enclosing conditions, and relevant
+rejection-helper callers. `Callback.tla` maps those observations to the shared
+`RoutedRequest.tla` actions and concrete request/callback state. Send attempts,
+completed transmissions, received frames, validation and rejection are distinct.
+`QueueCallback.address` must match the nested `MemorySend.address`. Memory completion requires a successful result; launch rejection requires the launch operation, the unsandboxed request and an error result.
+`ValidateResponse` does not resume a task. `TestComplete` follows thread join;
+the harness then writes an exact-count End and closes the stream.
+
+Each callback uses a fresh memory request ID and its nested Send carries the
+active callback token. Receipt validity is tracked per request. Failed
+operations, duplicate decoded replies, an outer reply before both callbacks
+finish, and observations after TestComplete are rejected. The bad fixtures
+`reused-memory`, `receipt-overwritten`, `wrong-send-token`, `duplicate-decoded`,
+`failed-operation`, `early-decode-reply` and `after-complete` cover these guards.
+The shared terminal witness requires complete consumption and the callback
+terminal state. The exhaustive model also prevents collection from reporting
+clean custody after an observed collection error.
+
+The initial phase is decode with an already stopped task. Launch and poll
+exchanges are tracked as concrete setup observations, not evidence of native
+trap delivery. The profile has no internal steps, allows five request IDs and
+at most 128 protocol events, and requires both callbacks to finish. It makes no
+storage-renewal, native supervision, cleanup-custody or full C12 trace claim.
+Default core parameters retain the original exhaustive workload and all eleven
+configuration expectations.
+
+Hosted CI runs these steps:
+
+| Checks | Execution step | Trace validation |
+| --- | --- | --- |
+| Exact callback test, `spec-trace` | `trace-capture`: Collect declared protocol traces, both platforms | `protocol-traces`: Check declared protocol traces (reports exact test name) |
+| Clock test, `spec-trace` | `trace-capture`: Collect declared protocol traces | Artifact inventory and trace runner |
+| Conflicting-borrow memory regression, traced build | `rust`: Check recorder contracts and traced build | Original error and no-send assertions |
+| Recorder unit tests and missing-sink test | `rust`: Check recorder contracts and traced build | Test assertions |
+| Ordinary macro erasure tests | `rust`: Test workspace | Test assertions and ordinary-build-free-of-trace |
+| Rust source parser tests and mapping | `protocol-traces`: Build and check source-site parser | Static inventory assertions |
+| Python refusal, ordering, inventory and resource tests | `protocol-traces`: Check trace checker contracts | Test assertions |
+| Bad traces, receipt guards, adapter and extension tests | `protocol-traces`: Check declared model fixtures and receipt guards | Named TLC outcomes and test assertions |
+| Eleven exhaustive configurations | `protocol-models`: Check every protocol model | `expectations.tsv` |
+
+For a local capture, set `UMBRA_SPEC_TRACE_OUTPUT` to a new harness directory
+and `UMBRA_SPEC_TRACE_RUN` to the producing run identity. Build the traced test,
+run `cross_process_clock_spread` from `umbra-spec-trace --test clock` with
+`spec-trace`, then run the exact callback test with the same environment.
+`lib/ci.py produce` records identity and test outcomes for each declaration; the checker
+consumes `events.ndjson`, `clock.json` and `identity.json`.
+Run `python3 spec/lib/check_trace.py --help` from the repository root for the explicit
+model/profile/output/tool arguments. Use Java 21 and both pins in `lib/tools.py`.
+There is no automatic clock retry or wider ordering window.
 
 `TLC_STATE_LIMIT_BYTES` may lower the state-allocation limit for qualification; values above 1 GiB cannot raise it. Both sampled and final allocation measurements participate in the verdict.

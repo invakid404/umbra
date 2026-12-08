@@ -7,12 +7,14 @@ edition.workspace = true
 publish = false
 
 [features]
+spec-trace = ["umbra-core/spec-trace", "dep:umbra-spec-trace"]
 # Qualification-only evidence; absent from ordinary provider builds.
 shutdown-witness = ["dep:serde_json"]
 # Test-only fault at the provider closure boundary.
 mutation-probe-spawn-lifecycle = []
 
 [dependencies]
+umbra-spec-trace = { path = "../umbra-spec-trace", optional = true, features = ["spec-trace"] }
 umbra-core = { path = "../umbra-core" }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }

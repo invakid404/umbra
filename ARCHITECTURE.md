@@ -31,6 +31,7 @@ workspace package; the pinned publication program remains an isolated
 | Crate documentation | Responsibility | Allowed direct Umbra dependencies |
 | --- | --- | --- |
 | [umbra-core](crates/umbra-core/README.md) | Byte paths, filesystem operation IR, stable IDs, structured errors, process/thread/fd state, shared DTOs, policy and persistent records | None |
+| [umbra-spec-trace](crates/umbra-spec-trace/README.md) | Opt-in protocol observations, test capture, clock and source-site checks | None |
 | [umbra-platform](crates/umbra-platform/README.md) | Tracing, syscall ABI, memory and lifecycle contracts; platform protocol | `umbra-core` |
 | [umbra-platform-macos](crates/umbra-platform-macos/README.md) | macOS transport, Darwin arm64 ABI, descendant capture and sandbox integration | `umbra-platform`, `umbra-core`, `umbra-isolation` on macOS |
 | [umbra-platform-linux](crates/umbra-platform-linux/README.md) | Linux ptrace, aarch64/x86-64 ABIs and enforcement | `umbra-platform`, `umbra-core` |
@@ -62,6 +63,11 @@ also owns the backend-independent namespace engine: it receives `dyn Storage` an
 Dependencies point from consumers to contracts to core. Leaf implementations
 depend on their own contract and core. The table specifies allowed edges, not a
 requirement to import every allowed crate.
+
+The opt-in `spec-trace` feature adds a diagnostic edge from core and platform to
+`umbra-spec-trace`, which has no Umbra dependencies. It records protocol
+observations for the [callback model](spec/routed-request/README.md).
+Ordinary dependency graphs exclude this recorder; it is not a backend.
 
 - Core and trait crates have no runtime dependencies on or re-exports of
   implementation crates, including optional, feature-selected, target-specific
