@@ -14,7 +14,7 @@ static-check = ["dep:serde_json", "dep:syn", "dep:quote"]
 [dependencies]
 serde_json = { workspace = true, optional = true }
 libc = { version = "=0.2.191", optional = true }
-syn = { version = "=2.0.119", features = ["full", "visit"], optional = true }
+syn = { version = "=3.0.10", features = ["full", "visit"], optional = true }
 quote = { version = "=1.0.47", optional = true }
 
 [[bin]]
