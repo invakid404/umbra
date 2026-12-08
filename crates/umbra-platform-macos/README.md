@@ -264,8 +264,16 @@ Probe controls are listed under [Provider binary](#provider-binary).
 
 The M1 mechanisms named in the tracker spec are all present:
 
-1. **Resign twin cache** at `$HOME/Library/Caches/umbra/twins/<sha256>/<basename>`
-   via `codesign -f -s - --entitlements … --preserve-metadata=identifier,flags,runtime`.
+1. **Resign twin cache** at `$HOME/Library/Caches/umbra/twins/trace-v2-<sha256>/<basename>`
+   via `codesign -f -s - --entitlements … --preserve-metadata=identifier --options 0`.
+   New twins omit the download-origin attribute while retaining other copy
+   metadata. The original executable is unchanged. Removal errors other than
+   an absent attribute fail launch with the attribute name and twin path.
+   Re-signing preserves the identifier and resets original signing options,
+   including hardened runtime. Cache metadata carries the policy version;
+   both ordinary lookup and a cached executable passed directly are checked
+   against the current policy. Older twins are rebuilt, and their old cache
+   folders are retained.
    Entitlements match `experiments/gate-1/ent.plist`; a copy is shipped as
    `ent.plist` alongside `src/`.
    Both the cache root and each digest folder are created with mode `0700`,
@@ -276,6 +284,12 @@ The M1 mechanisms named in the tracker spec are all present:
    `libsystem_kernel` for `__open`, `__open_nocancel`, `__openat`,
    `__openat_nocancel`, `__execve`, `__posix_spawn`, `__fork`,
    `__wait4`, `__wait4_nocancel`, and the dirfd-relative family below.
+   Main-image and interposer code sections are scanned in instruction-aligned
+   chunks of at most `MAX_IO_BYTES`, with one reused buffer per image and
+   overflow-checked section ends. There is no 16 MiB section refusal. One
+   request deadline spans the sections, reads and breakpoint installs; existing
+   transport operation bounds remain in force. The scan adds no session-age
+   or inactivity limit.
 3. **Bounded 4 KiB path decode** from `x0`/`x1` with page-boundary-aware
    chunked reads (`abi::read_path`).
 4. **Rewrite** via scratch allocation on the tracee task plus register
@@ -1128,6 +1142,26 @@ UMBRA_TEST_FIXTURE_PATH=<abs> UMBRA_TEST_REDIRECT_ROOT=<abs> \
 
 <!-- memoria:section id="test-coverage" files="tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Test coverage
+
+`tests/sandbox_launch.rs` requires macOS arm64, debugger permission and
+`UMBRA_INTEGRATION_REQUIRED=1`. Its image regressions build small programs
+with runtime signing, synthetic download-origin metadata, an executable
+section above 16 MiB, and a prior-policy cached executable. They require a
+stopped handle; the large-code case also requires interception of a marked
+syscall beyond the first chunk. Metadata checks require the original attribute
+and unrelated twin metadata to survive, and the old-cache case requires a
+newly signed twin. Each test uses a fresh cache. Run these cases with
+`cargo test -p umbra-platform-macos --test sandbox_launch program_returns_stopped_handle -- --nocapture --test-threads=1`.
+
+The `test-native-cleanup-order` feature adds
+`code_scan_deadline_expires_across_chunk_boundary`. Its scoped probe expires
+the scan deadline after a multi-chunk section's first chunk; the test requires
+the probe receipt and the scan-deadline error. Run it with
+`cargo test -p umbra-platform-macos --features test-native-cleanup-order --test sandbox_launch code_scan_deadline_expires_across_chunk_boundary -- --exact --nocapture`.
+The probe is absent from production builds. `cache::policy_tests` checks
+attribute preservation/error reporting and normal/direct reuse of current
+policy twins without supervised execution. The self-hosted native job lists
+these cases explicitly after fixture builds.
 
 The tracing cases in `tests/launch_stdio.rs` require macOS arm64 and
 `UMBRA_INTEGRATION_REQUIRED=1`; otherwise they report an explicit skip.

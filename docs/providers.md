@@ -72,6 +72,11 @@ requiring replacement and qualification before runtime use. Claude, file journal
 the Linux platform stub require empty options. The macOS provider accepts JSON
 `Options { debugserver, twin_cache, timeout_ms }`, or empty options for defaults;
 `timeout_ms` is an optional platform lifetime, disabled when omitted or null.
+This provider option differs from the registry's top-level `timeout_ms`, whose
+5,000 ms default bounds each provider request. Large executable preparation
+can exceed that request budget; choose an explicit value based on measured
+launch time while preserving the writer-lease and renewal constraints.
+
 Explicit values 1..=3,600,000 ms opt in; they are separate from registry RPC bounds.
 The executable monitors authenticated supervisor exit and socket EOF, with no
 inactivity detector. See the [macOS provider](../crates/umbra-platform-macos/README.md#session-lifetime-and-supervisor-loss)

@@ -205,6 +205,14 @@ SID-1 behavior requires its named CI qualification. See
 route. `--storage-root` no longer defaults to `.umbra` and is rejected outright by
 `run` and `resume`, since storage lives in the registry.
 
+The registry's top-level `timeout_ms` is a provider request budget; omitting it
+uses 5,000 ms. Preparing a large executable can need more time than this
+budget. Set an explicit request budget appropriate to measured launch time;
+it must remain below half the writer lease and satisfy renewal headroom.
+This field is separate from the macOS provider's optional lifetime setting in
+`options`. See [provider configuration](../../docs/providers.md).
+
+
 <!-- memoria:section id="composition" files="src/composition.rs" -->
 ## Composition
 
