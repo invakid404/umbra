@@ -9,6 +9,15 @@ from check_trace import check
 
 class Extension(unittest.TestCase):
     def test_second_model_without_runner_edits(self):
+        self.probe(terminal=True)
+
+    def test_missing_terminal_refused(self):
+        self.probe(terminal=None)
+
+    def test_false_terminal_rejected(self):
+        self.probe(terminal=False)
+
+    def probe(self, terminal):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "manifest.json").write_text(json.dumps({
@@ -40,6 +49,12 @@ Next == \/ /\ ~prepared /\ prepared' = TRUE
 NoFullTrace == ~AllConsumed
 ====
 ''')
+            if terminal is not None:
+                path = root / "Trace.tla"
+                path.write_text(path.read_text().replace(
+                    "NoFullTrace == ~AllConsumed",
+                    "Terminal == " + ("prepared" if terminal else "FALSE") +
+                    "\nNoFullTrace == ~TerminalWitness(Terminal)"))
             common = dict(pid=1, producer="p", role="Harness", run="probe", thread=1,
                           context={}, fields={})
             rows = [common | dict(model=model, action=action, seq=i, monotonic_ns=i,
@@ -55,7 +70,7 @@ NoFullTrace == ~AllConsumed
                            {"run": "probe", "platform": "synthetic"}, output,
                            os.environ["TLA_JAR"], os.environ["COMMUNITY_JAR"],
                            os.environ.get("JAVA", "java"), os.environ.get("JAVAC", "javac"))
-            self.assertTrue(result["accepted"], result)
+            self.assertEqual(result["accepted"], terminal is True, result)
             self.assertEqual(result["consumed"], 1)
 
 

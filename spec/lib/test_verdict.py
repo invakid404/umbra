@@ -12,10 +12,12 @@ class Verdict(unittest.TestCase):
                            states=4, exit=12)
 
     def test_only_named_complete_witness_accepts(self):
-        text = '<<"frontier-summary", 2, {}>>\nInvariant NoFullTrace is violated.'
+        text = ('<<"frontier-summary", 2, {}>>\n'
+                '<<"terminal-witness", 2, {}>>\nInvariant NoFullTrace is violated.')
         self.assertTrue(interpret(self.events, self.result, text)["accepted"])
         for bad in (text.replace("NoFullTrace", "Other"),
-                    text.replace('2, {}', '1, {2}')):
+                    text.replace('2, {}', '1, {2}'),
+                    text.replace("terminal-witness", "missing-terminal")):
             self.assertFalse(interpret(self.events, self.result, bad)["accepted"])
 
     def test_resource_failure_never_accepts(self):

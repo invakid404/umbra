@@ -6,7 +6,7 @@ VARIABLE c
 CallbackInit ==
   /\ Init
   /\ c = [outer |-> 0, token |-> 0, bytes |-> 0, memory |-> 0, address |-> 0,
-          rawToken |-> 0, rawBytes |-> 0, rawOuter |-> 0, badReceipt |-> FALSE,
+          rawToken |-> 0, rawBytes |-> 0, rawOuter |-> 0, badReceipts |-> {},
           resultBytes |-> 0, decodedSuccess |-> FALSE,
           stage |-> "idle", attempts |-> {}, transmitted |-> {}, taken |-> {},
           replies |-> {}, received |-> {}, completed |-> {}, launchRejected |-> FALSE,
@@ -23,6 +23,7 @@ CallbackTransition(e) ==
        /\ e.id \in RequestIds \ c.attempts
        /\ e.id = Cardinality(c.attempts) + 1
        /\ e.class \in {"Decode", "ReadMemory", "Launch", "Poll"}
+       /\ (e.class = "ReadMemory" => e.token = c.token)
        /\ c' = [c EXCEPT !.attempts = @ \cup {e.id}, !.classes[e.id] = e.class]
        /\ UNCHANGED s
   [] e.action = "Transmitted" ->
@@ -56,6 +57,7 @@ CallbackTransition(e) ==
        /\ c' = [c EXCEPT !.stage = "released"]
   [] e.action = "MemorySend" ->
        /\ c.stage = "released" /\ e.outer = c.outer /\ e.token = c.token
+       /\ e.id \notin c.attempts
        /\ e.bytes = c.bytes /\ e.address = c.address /\ MemorySend
        /\ c' = [c EXCEPT !.memory = e.id, !.stage = "memory-sent"]
   [] e.action = "MemoryTake" ->
@@ -69,9 +71,12 @@ CallbackTransition(e) ==
        /\ c' = [c EXCEPT !.replies = @ \cup {e.id}, !.stage = "memory-replied"]
   [] e.action = "ReceiveFrame" ->
        /\ e.id \in c.replies \ c.received
-       /\ c' = [c EXCEPT !.received = @ \cup {e.id}, !.badReceipt = ~e.valid] /\ UNCHANGED s
+       /\ c' = [c EXCEPT !.received = @ \cup {e.id},
+                        !.badReceipts = IF e.valid THEN @ ELSE @ \cup {e.id}]
+       /\ UNCHANGED s
   [] e.action = "ValidateResponse" ->
-       /\ e.id = c.memory /\ e.id \in c.received /\ e.success /\ ~c.badReceipt
+       /\ e.id = c.memory /\ e.id \in c.received
+       /\ e.success /\ e.id \notin c.badReceipts
        /\ c' = [c EXCEPT !.completed = @ \cup {e.id}] /\ UNCHANGED s
   [] e.action = "MemoryReceive" ->
        /\ e.id = c.memory /\ e.id \in c.completed /\ e.outer = c.outer
@@ -92,9 +97,11 @@ CallbackTransition(e) ==
   [] e.action = "ServerReply" ->
        /\ e.id \in c.taken \ c.replies /\ e.class = c.classes[e.id]
        /\ IF e.class = "Decode" THEN c.stage = "result-received" /\ e.success
+                                      /\ s.callbacksRemaining = 0
           ELSE ~e.success /\ (e.class = "Launch" => c.launchRejected)
        /\ c' = [c EXCEPT !.replies = @ \cup {e.id}] /\ UNCHANGED s
   [] e.action = "ReceiveDecoded" ->
+       /\ c.stage = "result-received"
        /\ e.outer = c.outer /\ c.outer \in c.replies
        /\ c' = [c EXCEPT !.stage = "decoded-arrived", !.decodedSuccess = e.success]
        /\ UNCHANGED s
@@ -104,12 +111,12 @@ CallbackTransition(e) ==
        /\ c' = [c EXCEPT !.completed = @ \cup {c.outer}, !.stage = "decoded"]
   [] e.action = "OperationError" ->
        /\ e.id \in c.received \ c.completed /\ ~e.success
-       /\ ~c.badReceipt
+       /\ e.id \notin c.badReceipts /\ ~e.failed
        /\ c.classes[e.id] \in {"Launch", "Poll"}
        /\ c' = [c EXCEPT !.completed = @ \cup {e.id}] /\ UNCHANGED s
   [] e.action = "ResponseReject" ->
        /\ e.id \in c.received /\ e.failed
-       /\ (c.badReceipt \/ e.reason = "malformed response payload")
+       /\ (e.id \in c.badReceipts \/ e.reason = "malformed response payload")
        /\ c' = [c EXCEPT !.stage = "failed"] /\ UNCHANGED s
   [] e.action = "CallbackReject" ->
        /\ c.stage = "arrived" /\ e.outer = c.outer
@@ -144,5 +151,5 @@ CallbackTransition(e) ==
        /\ {c.classes[id] : id \in c.attempts} = {"Decode", "ReadMemory", "Launch", "Poll"}
        /\ c' = [c EXCEPT !.stage = "complete"] /\ UNCHANGED s
   [] OTHER -> FALSE
-CallbackStep(e) == c.stage # "failed" /\ CallbackTransition(e)
+CallbackStep(e) == c.stage \notin {"failed", "complete"} /\ CallbackTransition(e)
 =================================================

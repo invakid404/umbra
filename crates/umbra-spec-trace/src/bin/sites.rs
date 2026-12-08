@@ -35,6 +35,13 @@ impl Sites {
 }
 
 impl<'ast> Visit<'ast> for Sites {
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let depth = self.conditions.len();
+        self.attributes(&item.attrs);
+        visit::visit_item_impl(self, item);
+        self.conditions.truncate(depth);
+    }
+
     fn visit_expr_method_call(&mut self, expr: &'ast syn::ExprMethodCall) {
         if expr.method == "reject_callback" || expr.method == "trace_result" {
             self.rejection_callers.push(json!({
@@ -200,6 +207,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     const SOURCE: &str = r#"fn f() { spec_event!("m.Action", {}); }"#;
+
+    #[test]
+    fn test_callback_impl_cfg_is_recorded() {
+        let source = include_str!("../../../umbra-platform/src/provider.rs");
+        let without_cfg = source.replace(
+            "#[cfg(feature = \"spec-trace\")]\nimpl Memory<'_>",
+            "impl Memory<'_>",
+        );
+        assert_ne!(source, without_cfg);
+        assert_ne!(
+            Sites::collect(source).unwrap(),
+            Sites::collect(&without_cfg).unwrap()
+        );
+    }
 
     #[test]
     fn test_site_deleted() {

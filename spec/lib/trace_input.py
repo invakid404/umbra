@@ -52,6 +52,8 @@ def load(paths, manifest, run):
                 if event["action"] == "Start" and expected == 1:
                     continue
                 if event["action"] == "End":
+                    if previous is None:
+                        raise ValueError("absent producer start")
                     if event["fields"] != {"count": event["seq"] - 1, "failures": 0}:
                         raise ValueError("end count mismatch or write failure")
                     ended.add(producer)

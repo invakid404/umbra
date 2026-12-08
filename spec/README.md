@@ -94,7 +94,11 @@ the declared finite abstraction.
    The runner copies the model's `.tla` files and shared `TraceValidation.tla`.
    A new model must require no generic runner or Java edits.
 3. Conjoin each observable model action with `Consume(i)` for an eligible event.
-   Define a per-profile terminal predicate and `NoFullTrace`; report
+   Define a per-profile `Terminal` predicate and
+   `NoFullTrace == ~TerminalWitness(Terminal)` (using the ordering instance
+   qualifier when applicable). The shared operator emits the terminal witness
+   required by the verdict checker only when the trace is consumed and the
+   terminal predicate holds. Report
    `<<"frontier-summary", consumedCount', pending'>>` after consumption.
    Explicitly declare internal actions in the site manifest, leave the ordering
    variables unchanged for them, and bound their closure in the model.

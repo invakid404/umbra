@@ -57,6 +57,27 @@ class ModelContracts(unittest.TestCase):
         self.assertFalse(verdict["accepted"])
         self.assertEqual(verdict["first_unmatched"]["action"], action)
 
+    def test_reused_memory(self):
+        self.rejected("reused-memory", "MemorySend")
+
+    def test_receipt_overwritten(self):
+        self.rejected("receipt-overwritten", "OperationError")
+
+    def test_wrong_send_token(self):
+        self.rejected("wrong-send-token", "Send")
+
+    def test_duplicate_decoded(self):
+        self.rejected("duplicate-decoded", "ReceiveDecoded")
+
+    def test_failed_operation(self):
+        self.rejected("failed-operation", "OperationError")
+
+    def test_after_complete(self):
+        self.rejected("after-complete", "ValidateResponse")
+
+    def test_early_decode_reply(self):
+        self.rejected("early-decode-reply", "ServerReply")
+
     def test_trace_good(self):
         self.assertTrue(self.fixture("good")["accepted"])
 
@@ -133,18 +154,26 @@ class ModelContracts(unittest.TestCase):
         self.assertFalse(verdict["accepted"])
         self.assertIn("absent end", verdict["completeness_errors"])
 
-    def receipt(self, invariant, expected):
+    def receipt(self, invariant, expected, history=False):
         with tempfile.TemporaryDirectory(prefix="receipt-fixture-") as directory:
             work = Path(directory)
             shutil.copyfile(ROOT / "RoutedRequest.tla", work / "RoutedRequest.tla")
             module = work / "Receipt.tla"
             module.write_text(
                 "---- MODULE Receipt ----\nEXTENDS RoutedRequest\n"
+                + ("VARIABLE observed\n"
+                "ProbeInit == Init /\\ observed = FALSE\n"
+                "ProbeNext == Next /\\ observed' = (observed \\/ "
+                "s'.custody \\in {\"error\", \"error-observed\"})\n"
+                "NoCleanAfterError == observed => s.custody # \"collected\"\n"
+                if history else "") +
                 "BeforeClose == s.phase < 8 => ~ENABLED FinishReceipt\n"
                 "AfterClose == ~ENABLED FinishReceipt\n====\n")
             config = work / "Receipt.cfg"
             config.write_text(
-                "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT " + invariant +
+                ("INIT ProbeInit\nNEXT ProbeNext\n" if history else
+                 "INIT Init\nNEXT Next\n") +
+                "CHECK_DEADLOCK FALSE\nINVARIANT " + invariant +
                 "\nCONSTANTS\nRequestDeadline=TRUE\nEventRetention=TRUE\n"
                 "ConnectionGuard=TRUE\nCollectionGuard=TRUE\nNestedReadService=TRUE\n")
             trace = work / "fixture.json"
@@ -160,6 +189,9 @@ class ModelContracts(unittest.TestCase):
 
     def test_premature_finish_receipt_before_storage_close(self):
         self.receipt("BeforeClose", 0)
+
+    def test_collection_error_never_becomes_clean(self):
+        self.receipt("NoCleanAfterError", 0, history=True)
 
     def test_finish_receipt_after_storage_close(self):
         self.receipt("AfterClose", 12)

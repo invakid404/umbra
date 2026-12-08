@@ -22,6 +22,9 @@ def interpret(events, result, text):
                and 0 < result["states"] < 1_000_000)
     accepted = (healthy and result["exit"] == 12
                 and "Invariant NoFullTrace is violated." in text
+                and re.search(
+                    r'<<\s*"terminal-witness",\s*' + str(len(events)) +
+                    r',\s*\{\s*\}\s*>>', text) is not None
                 and any(len(f) == len(events) for f in frontiers))
     rejected = (healthy and result["exit"] == 0
                 and "Model checking completed. No error has been found." in text)

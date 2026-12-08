@@ -67,6 +67,14 @@ class InputContracts(unittest.TestCase):
     def test_trace_absent_end(self):
         self.assertIn("absent end", self.read(self.rows[:-1])[1])
 
+    def test_end_without_start(self):
+        manifest = self.manifest | {
+            "producers": self.manifest["producers"] | {"q": {"role": "Harness"}}}
+        end = self.rows[-1] | {
+            "producer": "q", "seq": 1, "fields": {"count": 0, "failures": 0}}
+        with self.assertRaisesRegex(ValueError, "absent producer start"):
+            self.read(self.rows + [end], manifest)
+
     def test_trace_sequence_gap(self):
         with self.assertRaisesRegex(ValueError, "gap"):
             self.read(self.change(1, seq=4))

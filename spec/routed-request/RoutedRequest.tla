@@ -200,6 +200,7 @@ CollectionErrorCommit ==
   /\ s' = [s EXCEPT !.custody = "error", !.failed = TRUE, !.done = TRUE]
 
 Collect ==
+  /\ s.custody # "error-observed"
   /\ s.phase = 8 /\ ~s.done /\ s.collected # Roles
   /\ \E role \in Roles \ s.collected:
        /\ (role # "Worker" \/ s.failed \/ s.namespaceFinished)
@@ -219,6 +220,7 @@ FinishReceipt ==
   /\ s' = [s EXCEPT !.namespaceFinished = TRUE]
 
 Finish ==
+  /\ s.custody # "error-observed"
   /\ s.phase = 8 /\ ~s.done
   /\ (s.failed \/ s.namespaceFinished)
   /\ (~CollectionGuard \/ s.collected = Roles)

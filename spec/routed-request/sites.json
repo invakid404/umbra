@@ -250,6 +250,7 @@
         {
           "call": "self . reject_callback (incoming_kind , incoming_id , reason)",
           "conditions": [
+            "# [cfg (feature = \"spec-trace\")]",
             "if result . is_err ()"
           ],
           "function": "trace_result"
@@ -313,7 +314,9 @@
           "function": "read"
         }
       ],
-      "conditions": [],
+      "conditions": [
+        "# [cfg (feature = \"spec-trace\")]"
+      ],
       "file": "crates/umbra-platform/src/provider.rs",
       "function": "reject_callback"
     },

@@ -1,5 +1,5 @@
 ---- MODULE TraceValidation ----
-EXTENDS Naturals, Sequences, FiniteSets, Json
+EXTENDS Naturals, Sequences, FiniteSets, Json, TLC
 
 CONSTANT TraceFile
 VARIABLES consumedCount, pending
@@ -19,6 +19,9 @@ Consume(i) == /\ Eligible(i)
                    (IF OEvents[i].process_successor = 0
                     THEN {} ELSE {OEvents[i].process_successor})
 AllConsumed == pending = {} /\ consumedCount = Len(OEvents)
+TerminalWitness(terminal) ==
+  /\ AllConsumed /\ terminal
+  /\ PrintT(<<"terminal-witness", consumedCount, pending>>)
 
 \* A mapping conjoins Consume with its observable action. Internal actions
 \* leave these variables unchanged and use the mapping's finite closure bound.

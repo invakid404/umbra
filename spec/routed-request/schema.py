@@ -134,7 +134,7 @@ def validate(events, settings):
                      and fields["sandbox"] == "UnsandboxedExperiment")
         event["observation"] = {
             "action": action, "id": ident or 0, "outer": fields.get("outer_id") or 0,
-            "token": fields.get("token") or 0,
+            "token": fields.get("token", fields.get("callback_token")) or 0,
             "bytes": fields.get("bytes", fields.get("requested_bytes")) or 0,
             "class": fields.get("class", "none"), "valid": valid,
             "success": fields.get("result_kind") == "ok",

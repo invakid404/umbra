@@ -138,6 +138,16 @@ completed transmissions, received frames, validation and rejection are distinct.
 `ValidateResponse` does not resume a task. `TestComplete` follows thread join;
 the harness then writes an exact-count End and closes the stream.
 
+Each callback uses a fresh memory request ID and its nested Send carries the
+active callback token. Receipt validity is tracked per request. Failed
+operations, duplicate decoded replies, an outer reply before both callbacks
+finish, and observations after TestComplete are rejected. The bad fixtures
+`reused-memory`, `receipt-overwritten`, `wrong-send-token`, `duplicate-decoded`,
+`failed-operation`, `early-decode-reply` and `after-complete` cover these guards.
+The shared terminal witness requires complete consumption and the callback
+terminal state. The exhaustive model also prevents collection from reporting
+clean custody after an observed collection error.
+
 The initial phase is decode with an already stopped task. Launch and poll
 exchanges are tracked as concrete setup observations, not evidence of native
 trap delivery. The profile has no internal steps, allows five request IDs and

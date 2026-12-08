@@ -13,5 +13,6 @@ TraceNext == \E i \in pending:
                /\ CallbackStep(O!OEvents[i].observation)
                /\ O!Consume(i)
                /\ PrintT(<<"frontier-summary", consumedCount', pending'>>)
-NoFullTrace == ~(O!AllConsumed /\ c.stage = "complete" /\ s.decode = "done")
+Terminal == c.stage = "complete" /\ s.decode = "done"
+NoFullTrace == ~O!TerminalWitness(Terminal)
 =================================================
