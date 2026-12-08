@@ -345,3 +345,305 @@ fn failed_installer_reports_checked_reaping_evidence() {
         "failed installer must report checked reaping: {e}"
     );
 }
+
+// Only attribute names and the signing flags line are recorded, never values.
+fn record_twin_metadata(cache: &Path) {
+    eprintln!("fresh test cache: {}", cache.display());
+    if let Ok(entries) = std::fs::read_dir(cache) {
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                record_twin_metadata(&path);
+            } else if path.file_name().is_some_and(|name| name == "hello") {
+                let names = std::process::Command::new("/usr/bin/xattr")
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(names.status.success());
+                eprintln!(
+                    "twin attribute names: {}",
+                    String::from_utf8_lossy(&names.stdout)
+                );
+                let signature = std::process::Command::new("/usr/bin/codesign")
+                    .args(["-dv", "--verbose=4"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(signature.status.success());
+                for line in String::from_utf8_lossy(&signature.stderr).lines() {
+                    if line.starts_with("CodeDirectory ") {
+                        eprintln!("twin signing flags: {line}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn runtime_signed_program_returns_stopped_handle() {
+    if std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("hello.c");
+    let program = root.path().join("hello");
+    std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    assert!(std::process::Command::new("/usr/bin/clang")
+        .arg(&source)
+        .arg("-o")
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("/usr/bin/codesign")
+        .args(["--sign", "-", "--force", "--options", "runtime"])
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    let mut tracer = MacosTraceBackend::new(Options {
+        twin_cache: Some(root.path().join("twins")),
+        timeout_ms: Some(29_999),
+        ..Options::default()
+    });
+    let launched = tracer.launch(LaunchSpec {
+        executable: byte_path(&program),
+        argv: vec![program.as_os_str().as_bytes().to_vec()],
+        environment: vec![],
+        cwd: byte_path(root.path()),
+        policy: LaunchPolicy {
+            persistence: PersistencePolicy::LocalDevelopment,
+            inherited_fds: vec![TracedFd(0), TracedFd(1), TracedFd(2)],
+            interpose: false,
+            descriptor_limit: None,
+        },
+        sandbox: SandboxRequirement::Required(profile(root.path())),
+    });
+    record_twin_metadata(&root.path().join("twins"));
+    let process = launched.expect("runtime signed program returns a stopped handle");
+    let first = tracer.next_event();
+    tracer
+        .terminate(process, TerminationPolicy::Immediate)
+        .unwrap();
+    assert!(matches!(first.unwrap(), TraceEvent::ThreadStarted { .. }));
+}
+
+#[test]
+fn quarantined_program_returns_stopped_handle() {
+    if std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("hello.c");
+    let program = root.path().join("hello");
+    std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    assert!(std::process::Command::new("/usr/bin/clang")
+        .arg(&source)
+        .arg("-o")
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("/usr/bin/codesign")
+        .args(["--sign", "-", "--force", "--options", "0"])
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("/usr/bin/xattr")
+        .args(["-w", "com.apple.quarantine", "0181;67500000;UmbraTest;"])
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    let mut tracer = MacosTraceBackend::new(Options {
+        twin_cache: Some(root.path().join("twins")),
+        timeout_ms: Some(29_999),
+        ..Options::default()
+    });
+    let launched = tracer.launch(LaunchSpec {
+        executable: byte_path(&program),
+        argv: vec![program.as_os_str().as_bytes().to_vec()],
+        environment: vec![],
+        cwd: byte_path(root.path()),
+        policy: LaunchPolicy {
+            persistence: PersistencePolicy::LocalDevelopment,
+            inherited_fds: vec![TracedFd(0), TracedFd(1), TracedFd(2)],
+            interpose: false,
+            descriptor_limit: None,
+        },
+        sandbox: SandboxRequirement::Required(profile(root.path())),
+    });
+    record_twin_metadata(&root.path().join("twins"));
+    let process = launched.expect("quarantined program returns a stopped handle");
+    let first = tracer.next_event();
+    tracer
+        .terminate(process, TerminationPolicy::Immediate)
+        .unwrap();
+    assert!(matches!(first.unwrap(), TraceEvent::ThreadStarted { .. }));
+}
+
+#[test]
+fn large_code_program_returns_stopped_handle() {
+    if std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("hello.c");
+    let program = root.path().join("hello");
+    std::fs::write(
+        &source,
+        "extern long late_syscall(void); int main(void) { return late_syscall() > 0 ? 0 : 1; }\n",
+    )
+    .unwrap();
+    let assembly = root.path().join("large.S");
+    std::fs::write(&assembly, ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n.space 17825792,0\n.globl _late_syscall\n_late_syscall:\nmov x0, #23117\nmov x16, #20\nsvc #0x80\nret\n").unwrap();
+    assert!(std::process::Command::new("/usr/bin/clang")
+        .arg(&source)
+        .arg(&assembly)
+        .arg("-o")
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("/usr/bin/codesign")
+        .args(["--sign", "-", "--force", "--options", "0"])
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    let mut tracer = MacosTraceBackend::new(Options {
+        twin_cache: Some(root.path().join("twins")),
+        timeout_ms: Some(29_999),
+        ..Options::default()
+    });
+    let launched = tracer.launch(LaunchSpec {
+        executable: byte_path(&program),
+        argv: vec![program.as_os_str().as_bytes().to_vec()],
+        environment: vec![],
+        cwd: byte_path(root.path()),
+        policy: LaunchPolicy {
+            persistence: PersistencePolicy::LocalDevelopment,
+            inherited_fds: vec![TracedFd(0), TracedFd(1), TracedFd(2)],
+            interpose: false,
+            descriptor_limit: None,
+        },
+        sandbox: SandboxRequirement::Required(profile(root.path())),
+    });
+    record_twin_metadata(&root.path().join("twins"));
+    let process = launched.expect("large code program returns a stopped handle");
+    let mut intercepted = false;
+    loop {
+        let event = tracer.next_event().expect("large-code event");
+        let thread = match event {
+            TraceEvent::SyscallEntry {
+                thread, registers, ..
+            } => {
+                // The assembly places this marker only at the getpid instruction
+                // beyond the first scan chunk (and the former section cap).
+                let bytes = registers.as_bytes();
+                if u64::from_le_bytes(bytes[..8].try_into().unwrap()) == 23117
+                    && u64::from_le_bytes(bytes[128..136].try_into().unwrap()) == 20
+                {
+                    intercepted = true;
+                }
+                Some(thread)
+            }
+            TraceEvent::ThreadStarted { thread, .. }
+            | TraceEvent::SyscallExit { thread, .. }
+            | TraceEvent::Exec { thread, .. } => Some(thread),
+            TraceEvent::Exit { task, .. } if task == process.0 => break,
+            _ => None,
+        };
+        if let Some(thread) = thread {
+            tracer
+                .resume(ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Syscall,
+                    signal: None,
+                })
+                .unwrap();
+        }
+    }
+    assert!(
+        intercepted,
+        "the syscall beyond the first chunk must be intercepted"
+    );
+}
+
+#[test]
+fn old_policy_cached_program_returns_stopped_handle() {
+    if std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("hello.c");
+    let old_dir = root.path().join("twins/old-policy");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    let program = old_dir.join("hello");
+    let entitlements = root.path().join("ent.plist");
+    std::fs::write(&entitlements, include_str!("../ent.plist")).unwrap();
+    std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    assert!(std::process::Command::new("/usr/bin/clang")
+        .arg(&source)
+        .arg("-o")
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("/usr/bin/codesign")
+        .args([
+            "--sign",
+            "-",
+            "--force",
+            "--options",
+            "runtime",
+            "--entitlements"
+        ])
+        .arg(&entitlements)
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    let digest = std::process::Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(digest.status.success());
+    std::fs::write(
+        old_dir.join("hello.sha256"),
+        String::from_utf8(digest.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut tracer = MacosTraceBackend::new(Options {
+        twin_cache: Some(root.path().join("twins")),
+        timeout_ms: Some(29_999),
+        ..Options::default()
+    });
+    let launched = tracer.launch(LaunchSpec {
+        executable: byte_path(&program),
+        argv: vec![program.as_os_str().as_bytes().to_vec()],
+        environment: vec![],
+        cwd: byte_path(root.path()),
+        policy: LaunchPolicy {
+            persistence: PersistencePolicy::LocalDevelopment,
+            inherited_fds: vec![TracedFd(0), TracedFd(1), TracedFd(2)],
+            interpose: false,
+            descriptor_limit: None,
+        },
+        sandbox: SandboxRequirement::Required(profile(root.path())),
+    });
+    record_twin_metadata(&root.path().join("twins"));
+    let process = launched.expect("runtime signed program returns a stopped handle");
+    let first = tracer.next_event();
+    tracer
+        .terminate(process, TerminationPolicy::Immediate)
+        .unwrap();
+    assert!(matches!(first.unwrap(), TraceEvent::ThreadStarted { .. }));
+}
