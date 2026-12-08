@@ -126,3 +126,39 @@ mod option_tests {
 ))]
 #[path = "../../../experiments/fixtures/umbra-fix-299b-performance/observation.rs"]
 mod performance_observation;
+
+/// Deterministic scan expiry witness; absent from production providers.
+#[cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    feature = "test-native-cleanup-order"
+))]
+pub mod scan_deadline_probe {
+    use std::cell::Cell;
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static FIRED: Cell<bool> = const { Cell::new(false) };
+    }
+    pub struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ARMED.set(false);
+        }
+    }
+    pub fn arm() -> Guard {
+        ARMED.set(true);
+        FIRED.set(false);
+        Guard
+    }
+    pub fn fired() -> bool {
+        FIRED.get()
+    }
+    pub(crate) fn at_chunk_boundary() -> bool {
+        if ARMED.replace(false) {
+            FIRED.set(true);
+            true
+        } else {
+            false
+        }
+    }
+}

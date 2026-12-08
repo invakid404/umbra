@@ -457,6 +457,12 @@ fn quarantined_program_returns_stopped_handle() {
         .status()
         .unwrap()
         .success());
+    assert!(std::process::Command::new("/usr/bin/xattr")
+        .args(["-w", "com.umbra.test-metadata", "preserved"])
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
     let mut tracer = MacosTraceBackend::new(Options {
         twin_cache: Some(root.path().join("twins")),
         timeout_ms: Some(29_999),
@@ -482,10 +488,51 @@ fn quarantined_program_returns_stopped_handle() {
         .terminate(process, TerminationPolicy::Immediate)
         .unwrap();
     assert!(matches!(first.unwrap(), TraceEvent::ThreadStarted { .. }));
+    let original = std::process::Command::new("/usr/bin/xattr")
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&original.stdout)
+        .lines()
+        .any(|name| name == "com.apple.quarantine"));
+    let mut checked_twins = 0;
+    for folder in std::fs::read_dir(root.path().join("twins")).unwrap() {
+        let twin = folder.unwrap().path().join("hello");
+        if !twin.is_file() {
+            continue;
+        }
+        checked_twins += 1;
+        let names = std::process::Command::new("/usr/bin/xattr")
+            .arg(&twin)
+            .output()
+            .unwrap();
+        assert!(names.status.success());
+        assert!(!String::from_utf8_lossy(&names.stdout)
+            .lines()
+            .any(|name| name == "com.apple.quarantine"));
+        let value = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.umbra.test-metadata"])
+            .arg(&twin)
+            .output()
+            .unwrap();
+        assert!(value.status.success());
+        assert_eq!(String::from_utf8(value.stdout).unwrap().trim(), "preserved");
+    }
+    assert_eq!(checked_twins, 1);
 }
 
 #[test]
 fn large_code_program_returns_stopped_handle() {
+    large_code_launch(false);
+}
+
+#[cfg(feature = "test-native-cleanup-order")]
+#[test]
+fn code_scan_deadline_expires_across_chunk_boundary() {
+    large_code_launch(true);
+}
+
+fn large_code_launch(expire: bool) {
     if std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
         return;
     }
@@ -518,6 +565,8 @@ fn large_code_program_returns_stopped_handle() {
         timeout_ms: Some(29_999),
         ..Options::default()
     });
+    #[cfg(feature = "test-native-cleanup-order")]
+    let _probe = expire.then(umbra_platform_macos::scan_deadline_probe::arm);
     let launched = tracer.launch(LaunchSpec {
         executable: byte_path(&program),
         argv: vec![program.as_os_str().as_bytes().to_vec()],
@@ -532,6 +581,16 @@ fn large_code_program_returns_stopped_handle() {
         sandbox: SandboxRequirement::Required(profile(root.path())),
     });
     record_twin_metadata(&root.path().join("twins"));
+    if expire {
+        let failure = launched.expect_err("scan must stop at the existing deadline");
+        assert!(
+            failure.to_string().contains("code scan deadline exceeded"),
+            "{failure}"
+        );
+        #[cfg(feature = "test-native-cleanup-order")]
+        assert!(umbra_platform_macos::scan_deadline_probe::fired());
+        return;
+    }
     let process = launched.expect("large code program returns a stopped handle");
     let mut intercepted = false;
     loop {
@@ -646,4 +705,19 @@ fn old_policy_cached_program_returns_stopped_handle() {
         .terminate(process, TerminationPolicy::Immediate)
         .unwrap();
     assert!(matches!(first.unwrap(), TraceEvent::ThreadStarted { .. }));
+    let rebuilt: Vec<_> = std::fs::read_dir(root.path().join("twins"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("hello"))
+        .filter(|path| path.is_file() && path != &program)
+        .collect();
+    assert_eq!(rebuilt.len(), 1, "old-policy twin must be rebuilt");
+    let signature = std::process::Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=4"])
+        .arg(&rebuilt[0])
+        .output()
+        .unwrap();
+    assert!(signature.status.success());
+    assert!(String::from_utf8_lossy(&signature.stderr)
+        .lines()
+        .any(|line| line.starts_with("CodeDirectory ") && line.contains("flags=0x2(adhoc)")));
 }

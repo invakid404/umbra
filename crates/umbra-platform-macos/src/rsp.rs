@@ -225,6 +225,20 @@ impl Rsp {
     pub fn deadline(&self) -> Instant {
         self.limit(Duration::from_secs(10))
     }
+    /// The absolute request cutoff, without starting another operation budget.
+    pub(crate) fn request_deadline(&self) -> Result<Instant> {
+        if let Some(cutoff) = self.managed_cutoff()? {
+            let now = crate::clock::now();
+            let remaining = cutoff.saturating_sub(crate::clock::boot_nanos()?);
+            let managed = now
+                .checked_add(Duration::from_nanos(remaining))
+                .ok_or_else(|| error("scan deadline", "request cutoff overflow"))?;
+            return Ok(self
+                .deadline
+                .map_or(managed, |deadline| deadline.min(managed)));
+        }
+        Ok(self.deadline.unwrap_or_else(|| self.deadline()))
+    }
     fn limit(&self, budget: Duration) -> Instant {
         let mut limit = crate::clock::now() + budget;
         for d in [self.deadline, self.setup_deadline].into_iter().flatten() {
