@@ -212,7 +212,7 @@ it must remain below half the writer lease and satisfy renewal headroom.
 For a large program such as Codex, start with an explicit 29,999 ms for local
 storage, or 14,999 ms for userspace NFSv4 with a 30,000 ms writer renewal
 interval. On macOS 27.2.1, one Codex 0.174.0 version run in each mode returned
-the launch handle in 7,102.6 ms locally and 7,301.8 ms over userspace NFSv4,
+the launch handle in 6,437.2 ms locally and 6,566.6 ms over userspace NFSv4,
 with protocol logging off. Both exited 0. These are individual observations,
 not worst-case bounds; measure on the target host. The NFS renewal guard
 rejects 15,000 ms and above for that interval. Defaults and leases are unchanged.

@@ -287,9 +287,14 @@ The M1 mechanisms named in the tracker spec are all present:
    Main-image and interposer code sections are scanned in instruction-aligned
    chunks of at most `MAX_IO_BYTES`, with one reused buffer per image and
    overflow-checked section ends. There is no 16 MiB section refusal. One
-   request deadline spans the sections, reads and breakpoint installs; existing
-   transport operation bounds remain in force. The scan adds no session-age
-   or inactivity limit.
+   launch request deadline spans the sections, reads and breakpoint installs.
+   The provider supplies its original connection deadline during synchronous
+   Launch dispatch; the scan does not freeze the rolling admission window as
+   its total budget. Owner cancellation and current admission, setup and
+   lifetime cutoffs are rechecked around reads and stop installs, so they can
+   end the scan earlier. Transport operation bounds remain in force. Direct
+   library calls and later fork/exec scans retain their existing bounded
+   fallback. The scan adds no session-age or inactivity limit.
 3. **Bounded 4 KiB path decode** from `x0`/`x1` with page-boundary-aware
    chunked reads (`abi::read_path`).
 4. **Rewrite** via scratch allocation on the tracee task plus register
@@ -1152,6 +1157,12 @@ syscall beyond the first chunk. Metadata checks require the original attribute
 and unrelated twin metadata to survive, and the old-cache case requires a
 newly signed twin. Each test uses a fresh cache. Run these cases with
 `cargo test -p umbra-platform-macos --test sandbox_launch program_returns_stopped_handle -- --nocapture --test-threads=1`.
+
+The library test `rsp::tests::scan_selects_request_deadline_beyond_admission_window`
+selects a 25-second request over a five-second managed admission window, then
+shortens the live managed cutoff and requires the scan check to stop.
+`rsp::tests::scan_checks_live_phase_cutoff_and_cancellation` separately checks
+setup expiry and owner cancellation. Both are explicitly listed in native CI.
 
 The `test-native-cleanup-order` feature adds
 `code_scan_deadline_expires_across_chunk_boundary`. Its scoped probe expires
