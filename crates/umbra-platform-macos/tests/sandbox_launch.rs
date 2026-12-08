@@ -699,7 +699,7 @@ fn old_policy_cached_program_returns_stopped_handle() {
         sandbox: SandboxRequirement::Required(profile(root.path())),
     });
     record_twin_metadata(&root.path().join("twins"));
-    let process = launched.expect("runtime signed program returns a stopped handle");
+    let process = launched.expect("old-policy cached program returns a stopped handle");
     let first = tracer.next_event();
     tracer
         .terminate(process, TerminationPolicy::Immediate)
