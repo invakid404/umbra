@@ -235,16 +235,6 @@ impl Rsp {
                 .deadline
                 .map_or(request, |lifetime| lifetime.min(request)));
         }
-        if let Some(cutoff) = self.managed_cutoff()? {
-            let now = crate::clock::now();
-            let remaining = cutoff.saturating_sub(crate::clock::boot_nanos()?);
-            let managed = now
-                .checked_add(Duration::from_nanos(remaining))
-                .ok_or_else(|| error("scan deadline", "request cutoff overflow"))?;
-            return Ok(self
-                .deadline
-                .map_or(managed, |deadline| deadline.min(managed)));
-        }
         Ok(self.deadline.unwrap_or_else(|| self.deadline()))
     }
     /// Recheck live cancellation and phase cutoffs without renewing the scan budget.
@@ -1437,7 +1427,10 @@ mod tests {
         let selected = rsp.request_deadline_for(None).unwrap();
         let later = start + std::time::Duration::from_secs(6);
         crate::clock::SCRIPT.with(|clock| clock.set(Some((later, later))));
-        assert!(rsp.check_scan_deadline(selected).is_ok(), "rolling admission must not freeze the scan at five seconds");
+        assert!(
+            rsp.check_scan_deadline(selected).is_ok(),
+            "rolling admission must not freeze the scan at five seconds"
+        );
         assert_eq!(selected, setup);
         crate::clock::SCRIPT.with(|clock| clock.set(Some((setup, setup))));
         assert!(rsp.check_scan_deadline(selected).is_err());

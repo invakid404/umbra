@@ -293,8 +293,8 @@ The M1 mechanisms named in the tracker spec are all present:
    its total budget. Owner cancellation and current admission, setup and
    lifetime cutoffs are rechecked around reads and stop installs, so they can
    end the scan earlier. Transport operation bounds remain in force. Direct
-   library calls and later fork/exec scans retain their existing bounded
-   fallback. The scan adds no session-age or inactivity limit.
+   library calls and later fork/exec scans use the session/setup fallback,
+   without freezing the rolling admission cutoff. The scan adds no session-age or inactivity limit.
 3. **Bounded 4 KiB path decode** from `x0`/`x1` with page-boundary-aware
    chunked reads (`abi::read_path`).
 4. **Rewrite** via scratch allocation on the tracee task plus register

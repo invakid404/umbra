@@ -638,6 +638,7 @@ jobs:
           cargo test -p umbra-platform --lib provider::tests::launch_deadline_context_restores_after_error -- --exact --nocapture
           cargo test -p umbra-platform-macos --lib rsp::tests::scan_selects_request_deadline_beyond_admission_window -- --exact --nocapture
           cargo test -p umbra-platform-macos --lib rsp::tests::scan_checks_live_phase_cutoff_and_cancellation -- --exact --nocapture
+          cargo test -p umbra-platform-macos --lib rsp::tests::scan_without_launch_context_uses_setup_bound_beyond_admission_window -- --exact --nocapture
           cargo test -p umbra-platform-macos --test sandbox_launch runtime_signed_program_returns_stopped_handle -- --exact --nocapture
           cargo test -p umbra-platform-macos --test sandbox_launch quarantined_program_returns_stopped_handle -- --exact --nocapture
           cargo test -p umbra-platform-macos --test sandbox_launch large_code_program_returns_stopped_handle -- --exact --nocapture
