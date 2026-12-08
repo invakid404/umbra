@@ -13,6 +13,35 @@ use umbra_core::{
 #[path = "shutdown_transport.rs"]
 mod closing;
 
+thread_local! {
+    static LAUNCH_REQUEST_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The original deadline while this thread synchronously dispatches Launch.
+/// Backends must not retain this context for later requests or other threads.
+pub fn launch_request_deadline() -> Option<std::time::Instant> {
+    LAUNCH_REQUEST_DEADLINE.with(std::cell::Cell::get)
+}
+
+struct LaunchRequestDeadline {
+    previous: Option<std::time::Instant>,
+    _thread: std::marker::PhantomData<Rc<()>>,
+}
+impl LaunchRequestDeadline {
+    fn enter(deadline: std::time::Instant) -> Self {
+        Self {
+            previous: LAUNCH_REQUEST_DEADLINE.with(|slot| slot.replace(Some(deadline))),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+impl Drop for LaunchRequestDeadline {
+    fn drop(&mut self) {
+        LAUNCH_REQUEST_DEADLINE.with(|slot| slot.set(self.previous));
+    }
+}
+
 /// Platform control and ABI methods in protocol version 3.
 /// Bounded polling is negotiated by capability; legacy messages remain supported.
 #[derive(Serialize, Deserialize)]
@@ -1065,6 +1094,8 @@ pub fn serve_session(mut connection: Connection, mut platform: PlatformSession) 
             });
             #[cfg(not(feature = "spec-trace"))]
             let request = wire::decode(&payload)?;
+            let _launch_deadline = matches!(&request, Request::Launch(_))
+                .then(|| LaunchRequestDeadline::enter(connection.deadline()));
             let result = match request {
                 Request::AdoptStdio => connection
                     .receive_launch_stdio()
@@ -1162,6 +1193,26 @@ pub fn serve_session(mut connection: Connection, mut platform: PlatformSession) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_deadline_context_restores_after_error() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        assert_eq!(launch_request_deadline(), None);
+        let outcome: Result<()> = (|| {
+            let _outer = LaunchRequestDeadline::enter(deadline);
+            assert_eq!(launch_request_deadline(), Some(deadline));
+            {
+                let shorter = deadline - std::time::Duration::from_secs(1);
+                let _inner = LaunchRequestDeadline::enter(shorter);
+                assert_eq!(launch_request_deadline(), Some(shorter));
+            }
+            assert_eq!(launch_request_deadline(), Some(deadline));
+            Err(protocol_error("test launch failure"))
+        })();
+        assert!(outcome.is_err());
+        assert_eq!(launch_request_deadline(), None);
+    }
+
     use std::{os::unix::net::UnixStream, time::Duration};
     use umbra_core::{Architecture, TaskIdentity};
 

@@ -1927,16 +1927,16 @@ impl Session {
                 .ok_or_else(|| error("Mach-O", "section end overflow"))?;
             let mut offset = 0;
             while offset < size {
-                check_scan_deadline(scan_deadline)?;
+                self.rsp.check_scan_deadline(scan_deadline)?;
                 let length = (size - offset).min(code.len() as u64) as usize;
                 let chunk = &mut code[..length];
                 self.task.read(address + offset, chunk)?;
-                check_scan_deadline(scan_deadline)?;
+                self.rsp.check_scan_deadline(scan_deadline)?;
                 for (i, insn) in chunk.as_chunks::<4>().0.iter().enumerate() {
                     if *insn == [1, 16, 0, 212] {
-                        check_scan_deadline(scan_deadline)?;
+                        self.rsp.check_scan_deadline(scan_deadline)?;
                         self.breakpoint(address + offset + (i * 4) as u64, true)?;
-                        check_scan_deadline(scan_deadline)?;
+                        self.rsp.check_scan_deadline(scan_deadline)?;
                     }
                 }
                 offset += length as u64;
@@ -1944,19 +1944,12 @@ impl Session {
                 if offset < size && crate::scan_deadline_probe::at_chunk_boundary() {
                     scan_deadline = crate::clock::now();
                 }
-                check_scan_deadline(scan_deadline)?;
+                self.rsp.check_scan_deadline(scan_deadline)?;
             }
         }
         Ok(())
     }
 }
-fn check_scan_deadline(deadline: Instant) -> Result<()> {
-    if crate::clock::now() >= deadline {
-        return Err(error("Mach-O", "code scan deadline exceeded"));
-    }
-    Ok(())
-}
-
 /// The address of the `svc` each [`abi::TRACED_STUBS`] row breakpoints, read
 /// from this process's own copy of libsystem_kernel (the shared cache is
 /// system-wide on this native host, so the address is the tracee's too).
