@@ -81,6 +81,14 @@ This provider option differs from the registry's top-level `timeout_ms`, whose
 5,000 ms default bounds each provider request. Large executable preparation
 can exceed that request budget; choose an explicit value based on measured
 launch time while preserving the writer-lease and renewal constraints.
+For Codex-sized programs, use an explicit 29,999 ms with local storage, or
+14,999 ms with userspace NFSv4 when its writer renewal interval is 30,000 ms.
+The latter must stay strictly below 15,000 ms to pass the renewal guard.
+On macOS 27.2.1, individual Codex 0.174.0 version runs returned their launch
+handles in 7,102.6 ms locally and 7,301.8 ms over userspace NFSv4, with protocol
+logging off; both exited 0. These observations guide the starting budgets,
+not a worst-case guarantee. Measure on the target host; no default or lease
+changes are needed.
 
 A passthrough call blocked while sibling threads are held, such as a pipe read
 whose only writer is a frozen sibling, waits until it returns, supervising umbra
