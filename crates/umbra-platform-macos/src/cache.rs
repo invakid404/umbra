@@ -1,7 +1,9 @@
 //! Content-addressed, verified ad-hoc signed twins; originals are never modified.
 use crate::{error, Options};
 use std::{
+    ffi::CString,
     fs,
+    os::unix::ffi::OsStrExt,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -9,6 +11,55 @@ use std::{
 };
 use umbra_core::Result;
 pub const ENTITLEMENTS: &str = include_str!("../ent.plist");
+// A policy version is part of both lookup identity and self-exec metadata.
+const TWIN_POLICY: &str = "trace-v2";
+
+/// Private tracing twins omit only `com.apple.quarantine`; all other copy
+/// metadata is retained and the original executable is never modified.
+fn download_origin_policy(twin: &Path, creating: bool) -> Result<()> {
+    let path = CString::new(twin.as_os_str().as_bytes()).map_err(|e| {
+        error(
+            "twin attribute",
+            format!("com.apple.quarantine on {}: {e}", twin.display()),
+        )
+    })?;
+    let result = if creating {
+        unsafe { libc::removexattr(path.as_ptr(), c"com.apple.quarantine".as_ptr(), 0) as isize }
+    } else {
+        let size = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                c"com.apple.quarantine".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+            )
+        };
+        if size >= 0 {
+            return Err(error(
+                "twin attribute",
+                format!("com.apple.quarantine remains on {}", twin.display()),
+            ));
+        }
+        size
+    };
+    if result != 0 {
+        let failure = std::io::Error::last_os_error();
+        if failure.raw_os_error() != Some(libc::ENOATTR) {
+            return Err(error(
+                "twin attribute",
+                format!("com.apple.quarantine on {}: {failure}", twin.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn policy_digest(metadata: &str) -> Option<&str> {
+    metadata.strip_prefix(TWIN_POLICY)?.strip_prefix(' ')
+}
+
 pub fn cached<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -153,6 +204,7 @@ fn verify(
     deadline: Instant,
     ledger: Option<&umbra_platform::shutdown::Ledger>,
 ) -> Result<()> {
+    download_origin_policy(path, false)?;
     command_with_ledger(
         Command::new("/usr/bin/codesign")
             .args(["--verify", "--strict"])
@@ -162,11 +214,22 @@ fn verify(
     )?;
     let out = command_with_ledger(
         Command::new("/usr/bin/codesign")
-            .args(["-d", "--entitlements", ":-"])
+            .args(["-d", "--verbose=4", "--entitlements", ":-"])
             .arg(path),
         deadline,
         ledger,
     )?;
+    let signature = String::from_utf8_lossy(&out.stderr);
+    let flags = signature.split_whitespace().find_map(|field| {
+        let hex = field.strip_prefix("flags=0x")?.split('(').next()?;
+        u32::from_str_radix(hex, 16).ok()
+    });
+    if flags.is_none_or(|flags| flags & !0x2 != 0) {
+        return Err(error(
+            "codesign",
+            "twin signing options do not match current policy",
+        ));
+    }
     let text = String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .collect::<String>();
@@ -210,13 +273,13 @@ pub fn resign(
             "{}.sha256",
             source.file_name().unwrap().to_string_lossy()
         ));
-        if fs::read_to_string(meta).is_ok_and(|s| s.trim() == digest)
+        if fs::read_to_string(meta).is_ok_and(|s| policy_digest(s.trim()) == Some(digest.as_str()))
             && cached(verify(&source, deadline, ledger))?.is_some()
         {
             return Ok(source);
         }
     }
-    let folder = root.join(&digest);
+    let folder = root.join(format!("{TWIN_POLICY}-{digest}"));
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -232,7 +295,8 @@ pub fn resign(
     meta_name.push(".sha256");
     let meta = folder.join(meta_name);
     if let Ok(saved) = fs::read_to_string(&meta) {
-        if cached(hash(&twin, deadline, ledger))?.is_some_and(|h| h == saved.trim())
+        if cached(hash(&twin, deadline, ledger))?
+            .is_some_and(|h| policy_digest(saved.trim()) == Some(h.as_str()))
             && cached(verify(&twin, deadline, ledger))?.is_some()
         {
             return Ok(twin);
@@ -250,6 +314,7 @@ pub fn resign(
     let result = (|| {
         let candidate = staging.join(name);
         fs::copy(&source, &candidate).map_err(|e| error("twin copy", e))?;
+        download_origin_policy(&candidate, true)?;
         if hash(&candidate, deadline, ledger)? != digest {
             return Err(error("twin", "source changed while copying"));
         }
@@ -259,14 +324,19 @@ pub fn resign(
             Command::new("/usr/bin/codesign")
                 .args(["-f", "-s", "-", "--entitlements"])
                 .arg(&ent)
-                .arg("--preserve-metadata=identifier,flags,runtime")
+                .arg("--preserve-metadata=identifier")
+                .args(["--options", "0"])
                 .arg(&candidate),
             deadline,
             ledger,
         )?;
         verify(&candidate, deadline, ledger)?;
         let signed_hash = hash(&candidate, deadline, ledger)?;
-        fs::write(staging.join("metadata"), signed_hash).map_err(|e| error("twin metadata", e))?;
+        fs::write(
+            staging.join("metadata"),
+            format!("{TWIN_POLICY} {signed_hash}"),
+        )
+        .map_err(|e| error("twin metadata", e))?;
         fs::rename(candidate, &twin).map_err(|e| error("twin publish", e))?;
         fs::rename(staging.join("metadata"), meta).map_err(|e| error("twin metadata", e))?;
         Ok(twin)
@@ -401,5 +471,71 @@ mod admission_tests {
         assert!(result.is_err());
         assert!(!exists, "refused helper must not execute");
         assert_eq!(authority.lock().unwrap().current(), 0);
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn download_origin_policy_preserves_other_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("program");
+        fs::write(&file, b"fixture").unwrap();
+        for (name, value) in [
+            ("com.apple.quarantine", "0181;67500000;UmbraTest;"),
+            ("com.umbra.test-metadata", "preserved"),
+        ] {
+            assert!(Command::new("/usr/bin/xattr")
+                .args(["-w", name, value])
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success());
+        }
+        assert!(download_origin_policy(&file, false).is_err());
+        download_origin_policy(&file, true).unwrap();
+        download_origin_policy(&file, false).unwrap();
+        let value = Command::new("/usr/bin/xattr")
+            .args(["-p", "com.umbra.test-metadata"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(value.status.success());
+        assert_eq!(String::from_utf8(value.stdout).unwrap().trim(), "preserved");
+        // Missing attributes are harmless, missing files are not.
+        download_origin_policy(&file, true).unwrap();
+        fs::remove_file(&file).unwrap();
+        let failure = download_origin_policy(&file, true).unwrap_err().to_string();
+        assert!(
+            failure.contains("com.apple.quarantine") && failure.contains(file.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn current_policy_twins_reuse_both_cache_entry_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("hello.c");
+        let program = root.path().join("hello");
+        fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+        assert!(Command::new("/usr/bin/clang")
+            .arg(&source)
+            .arg("-o")
+            .arg(&program)
+            .status()
+            .unwrap()
+            .success());
+        let options = Options {
+            twin_cache: Some(root.path().join("twins")),
+            ..Options::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let twin = resign(&program, &options, deadline, None).unwrap();
+        let modified = fs::metadata(&twin).unwrap().modified().unwrap();
+        assert_eq!(resign(&program, &options, deadline, None).unwrap(), twin);
+        assert_eq!(resign(&twin, &options, deadline, None).unwrap(), twin);
+        assert_eq!(fs::metadata(&twin).unwrap().modified().unwrap(), modified);
+        assert!(policy_digest("legacy-digest").is_none());
     }
 }

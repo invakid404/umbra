@@ -1436,13 +1436,14 @@ impl Session {
             }
         }
         let main = main_image_base(&self.loaded_images()?)?;
-        self.install_image(main)?;
+        let scan_deadline = self.rsp.request_deadline()?;
+        self.install_image(main, scan_deadline)?;
         // The interposer's trap is an `svc` in *its* text, so its sites have to
         // be breakpointed explicitly: `install_image` covers one image at a time,
         // and the main image is the only other one scanned. That is also why a
         // tracee's self-injected `svc` is not intercepted -- it is in neither.
         if let Some((base, floor, inherited_arming)) = interposer {
-            self.install_image(base)?;
+            self.install_image(base, scan_deadline)?;
             // Last, and the order is the mechanism rather than a preference: the
             // library is inert until this call, so every instruction between
             // dyld mapping it and this poke -- the whole library-initializer
@@ -1881,7 +1882,9 @@ impl Session {
     /// that syscall is not intercepted. That limit is architectural rather than an
     /// oversight -- see `README.md` -- and what fail-closes host writes under it is
     /// the kernel-enforced Seatbelt profile, never this scan.
-    fn install_image(&mut self, base: u64) -> Result<()> {
+    fn install_image(&mut self, base: u64, scan_deadline: Instant) -> Result<()> {
+        #[cfg(feature = "test-native-cleanup-order")]
+        let mut scan_deadline = scan_deadline;
         let (header, commands) = self.load_commands(base)?;
         let mut cursor = 0;
         let mut text_vm = None;
@@ -1910,10 +1913,8 @@ impl Session {
             cursor += size;
         }
         let vm = text_vm.ok_or_else(|| error("Mach-O", "missing __TEXT"))?;
+        let mut code = vec![0; MAX_IO_BYTES / 4 * 4];
         for (address, size) in sections {
-            if size > 16 * 1024 * 1024 {
-                return Err(unsupported("code section exceeds 16 MiB scan limit"));
-            }
             let address = base
                 .checked_add(
                     address
@@ -1921,14 +1922,29 @@ impl Session {
                         .ok_or_else(|| error("Mach-O", "invalid section address"))?,
                 )
                 .ok_or_else(|| error("Mach-O", "address overflow"))?;
-            let mut code = vec![0; size as usize];
-            for (i, chunk) in code.chunks_mut(MAX_IO_BYTES).enumerate() {
-                self.task.read(address + (i * MAX_IO_BYTES) as u64, chunk)?;
-            }
-            for (i, insn) in code.as_chunks::<4>().0.iter().enumerate() {
-                if *insn == [1, 16, 0, 212] {
-                    self.breakpoint(address + (i * 4) as u64, true)?;
+            address
+                .checked_add(size)
+                .ok_or_else(|| error("Mach-O", "section end overflow"))?;
+            let mut offset = 0;
+            while offset < size {
+                self.rsp.check_scan_deadline(scan_deadline)?;
+                let length = (size - offset).min(code.len() as u64) as usize;
+                let chunk = &mut code[..length];
+                self.task.read(address + offset, chunk)?;
+                self.rsp.check_scan_deadline(scan_deadline)?;
+                for (i, insn) in chunk.as_chunks::<4>().0.iter().enumerate() {
+                    if *insn == [1, 16, 0, 212] {
+                        self.rsp.check_scan_deadline(scan_deadline)?;
+                        self.breakpoint(address + offset + (i * 4) as u64, true)?;
+                        self.rsp.check_scan_deadline(scan_deadline)?;
+                    }
                 }
+                offset += length as u64;
+                #[cfg(feature = "test-native-cleanup-order")]
+                if offset < size && crate::scan_deadline_probe::at_chunk_boundary() {
+                    scan_deadline = crate::clock::now();
+                }
+                self.rsp.check_scan_deadline(scan_deadline)?;
             }
         }
         Ok(())

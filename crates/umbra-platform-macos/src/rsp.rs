@@ -225,6 +225,47 @@ impl Rsp {
     pub fn deadline(&self) -> Instant {
         self.limit(Duration::from_secs(10))
     }
+    /// The absolute request cutoff, without starting another operation budget.
+    pub(crate) fn request_deadline(&self) -> Result<Instant> {
+        self.request_deadline_for(umbra_platform::provider::launch_request_deadline())
+    }
+    fn request_deadline_for(&self, request: Option<Instant>) -> Result<Instant> {
+        if let Some(request) = request {
+            return Ok(self
+                .deadline
+                .map_or(request, |lifetime| lifetime.min(request)));
+        }
+        Ok(self.deadline.unwrap_or_else(|| self.deadline()))
+    }
+    /// Recheck live cancellation and phase cutoffs without renewing the scan budget.
+    pub(crate) fn check_scan_deadline(&self, deadline: Instant) -> Result<()> {
+        if self
+            .wakeup
+            .cancelled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if self
+                .wakeup
+                .deadline_latched
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(error("watchdog", "session timed out"));
+            }
+            return Err(error(
+                "rsp",
+                "ordinary work cancelled; stream retained for teardown",
+            ));
+        }
+        let mut limit = deadline;
+        for phase in [self.deadline, self.setup_deadline].into_iter().flatten() {
+            limit = limit.min(phase);
+        }
+        let limit = crate::clock::clamp_deadline(limit, self.managed_cutoff()?)?;
+        if crate::clock::now() >= limit {
+            return Err(error("Mach-O", "code scan deadline exceeded"));
+        }
+        Ok(())
+    }
     fn limit(&self, budget: Duration) -> Instant {
         let mut limit = crate::clock::now() + budget;
         for d in [self.deadline, self.setup_deadline].into_iter().flatten() {
@@ -1344,6 +1385,118 @@ mod tests {
             "cutoff shortened during poll must be re-read"
         );
         assert_eq!(deadline_readings, [true, false, false]);
+    }
+
+    #[test]
+    fn scan_without_launch_context_uses_setup_bound_beyond_admission_window() {
+        struct Authority;
+        impl umbra_core::AdmissionTransport for Authority {
+            fn exchange(
+                &mut self,
+                _: umbra_core::AdmissionOperation,
+                _: u64,
+            ) -> std::io::Result<std::result::Result<u64, umbra_core::AdmissionError>> {
+                Ok(Ok(1))
+            }
+        }
+        let ledger = umbra_platform::shutdown::Ledger::new();
+        ledger
+            .install_admission(
+                umbra_platform::admission::Admission::new(Box::new(Authority)),
+                Box::new(|| Ok(crate::clock::boot_nanos()? + 5_000_000_000)),
+            )
+            .unwrap();
+        let ownership = ledger
+            .reserve(umbra_core::shutdown::ResourceKind::Tracee, None, 1, 0)
+            .unwrap();
+        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+        rsp.set_test_ownership(ownership);
+        rsp.torn_down = true;
+        struct ResetClock;
+        impl Drop for ResetClock {
+            fn drop(&mut self) {
+                crate::clock::SCRIPT.with(|clock| clock.set(None));
+            }
+        }
+        let _reset = ResetClock;
+        let start = std::time::Instant::now();
+        crate::clock::SCRIPT.with(|clock| clock.set(Some((start, start))));
+        assert_eq!(umbra_platform::provider::launch_request_deadline(), None);
+        rsp.begin_setup();
+        let setup = rsp.setup_deadline.unwrap();
+        let selected = rsp.request_deadline_for(None).unwrap();
+        let later = start + std::time::Duration::from_secs(6);
+        crate::clock::SCRIPT.with(|clock| clock.set(Some((later, later))));
+        assert!(
+            rsp.check_scan_deadline(selected).is_ok(),
+            "rolling admission must not freeze the scan at five seconds"
+        );
+        assert_eq!(selected, setup);
+        crate::clock::SCRIPT.with(|clock| clock.set(Some((setup, setup))));
+        assert!(rsp.check_scan_deadline(selected).is_err());
+    }
+
+    #[test]
+    fn scan_selects_request_deadline_beyond_admission_window() {
+        struct Authority;
+        impl umbra_core::AdmissionTransport for Authority {
+            fn exchange(
+                &mut self,
+                _: umbra_core::AdmissionOperation,
+                _: u64,
+            ) -> std::io::Result<std::result::Result<u64, umbra_core::AdmissionError>> {
+                Ok(Ok(1))
+            }
+        }
+        let admission = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            crate::clock::boot_nanos().unwrap() + 5_000_000_000,
+        ));
+        let live_admission = admission.clone();
+        let ledger = umbra_platform::shutdown::Ledger::new();
+        ledger
+            .install_admission(
+                umbra_platform::admission::Admission::new(Box::new(Authority)),
+                Box::new(move || Ok(live_admission.load(std::sync::atomic::Ordering::Acquire))),
+            )
+            .unwrap();
+        let ownership = ledger
+            .reserve(umbra_core::shutdown::ResourceKind::Tracee, None, 1, 0)
+            .unwrap();
+        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+        rsp.set_test_ownership(ownership);
+        rsp.torn_down = true;
+        let request = crate::clock::now() + std::time::Duration::from_secs(25);
+        assert!(!rsp
+            .wakeup
+            .cancelled
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            rsp.request_deadline_for(Some(request)).unwrap(),
+            request,
+            "scan must select the request deadline, not the admission window"
+        );
+        assert!(rsp.check_scan_deadline(request).is_ok());
+        admission.store(0, std::sync::atomic::Ordering::Release);
+        assert!(rsp.check_scan_deadline(request).is_err());
+    }
+
+    #[test]
+    fn scan_checks_live_phase_cutoff_and_cancellation() {
+        let (mut rsp, _peer) = super::Rsp::retirement_test_pair();
+        rsp.torn_down = true;
+        let request = crate::clock::now() + std::time::Duration::from_secs(25);
+        assert!(rsp.check_scan_deadline(request).is_ok());
+        rsp.setup_deadline = Some(crate::clock::now());
+        assert!(rsp.check_scan_deadline(request).is_err());
+        rsp.setup_deadline = None;
+        rsp.wakeup
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(rsp
+            .check_scan_deadline(request)
+            .unwrap_err()
+            .context
+            .contains("cancelled"));
     }
 
     #[test]

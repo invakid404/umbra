@@ -99,6 +99,14 @@ both tracing and lifecycle methods, avoiding trait-object upcasting. Construct
 thread-affine objects on the dedicated debug-control thread and destroy them on
 that same thread.
 
+During synchronous provider Launch dispatch, `provider::launch_request_deadline`
+exposes the connection's original absolute deadline on the dispatch thread.
+A scope guard restores the previous context on return or error; later requests
+and direct library calls do not inherit it. Backends may use it for an aggregate
+launch operation while retaining live cancellation and narrower phase bounds.
+`provider::tests::launch_deadline_context_restores_after_error` checks nested
+restoration and error return, and is listed in native CI.
+
 `PlatformSession::shutdown` consumes the session. A supervised remote provider
 must advertise `platform.shutdown-ledger.v1` before launch. `BeginShutdown`
 freezes a complete inventory; each subsequent `PollShutdown` receives one

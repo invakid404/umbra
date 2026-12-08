@@ -205,6 +205,20 @@ SID-1 behavior requires its named CI qualification. See
 route. `--storage-root` no longer defaults to `.umbra` and is rejected outright by
 `run` and `resume`, since storage lives in the registry.
 
+The registry's top-level `timeout_ms` is a provider request budget; omitting it
+uses 5,000 ms. Preparing a large executable can need more time than this
+budget. Set an explicit request budget appropriate to measured launch time;
+it must remain below half the writer lease and satisfy renewal headroom.
+For a large program such as Codex, start with an explicit 29,999 ms for local
+storage, or 14,999 ms for userspace NFSv4 with a 30,000 ms writer renewal
+interval. On macOS 27.2.1, one Codex 0.174.0 version run in each mode returned
+the launch handle in 6,437.2 ms locally and 6,566.6 ms over userspace NFSv4,
+with protocol logging off. Both exited 0. These are individual observations,
+not worst-case bounds; measure on the target host. The NFS renewal guard
+rejects 15,000 ms and above for that interval. Defaults and leases are unchanged.
+This field is separate from the macOS provider's optional lifetime setting in
+`options`. See [provider configuration](../../docs/providers.md).
+
 <!-- memoria:section id="composition" files="src/composition.rs" -->
 ## Composition
 
