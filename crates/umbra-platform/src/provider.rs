@@ -1198,7 +1198,7 @@ mod tests {
     fn launch_deadline_context_restores_after_error() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         assert_eq!(launch_request_deadline(), None);
-        let outcome: Result<()> = (|| {
+        let launch = || -> Result<()> {
             let _outer = LaunchRequestDeadline::enter(deadline);
             assert_eq!(launch_request_deadline(), Some(deadline));
             {
@@ -1208,8 +1208,8 @@ mod tests {
             }
             assert_eq!(launch_request_deadline(), Some(deadline));
             Err(protocol_error("test launch failure"))
-        })();
-        assert!(outcome.is_err());
+        };
+        assert!(launch().is_err());
         assert_eq!(launch_request_deadline(), None);
     }
 
