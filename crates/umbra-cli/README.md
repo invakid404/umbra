@@ -212,7 +212,6 @@ it must remain below half the writer lease and satisfy renewal headroom.
 This field is separate from the macOS provider's optional lifetime setting in
 `options`. See [provider configuration](../../docs/providers.md).
 
-
 <!-- memoria:section id="composition" files="src/composition.rs" -->
 ## Composition
 

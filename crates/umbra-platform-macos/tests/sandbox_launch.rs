@@ -545,7 +545,7 @@ fn large_code_launch(expire: bool) {
     )
     .unwrap();
     let assembly = root.path().join("large.S");
-    std::fs::write(&assembly, ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n.space 17825792,0\n.globl _late_syscall\n_late_syscall:\nmov x0, #23117\nmov x16, #20\nsvc #0x80\nret\n").unwrap();
+    std::fs::write(&assembly, ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n.space 17825792,0\n.globl _late_syscall\n_late_syscall:\nmov x0, #-1\nmov x16, #6\nsvc #0x80\nret\n").unwrap();
     assert!(std::process::Command::new("/usr/bin/clang")
         .arg(&source)
         .arg(&assembly)
@@ -599,11 +599,11 @@ fn large_code_launch(expire: bool) {
             TraceEvent::SyscallEntry {
                 thread, registers, ..
             } => {
-                // The assembly places this marker only at the getpid instruction
+                // The assembly places this marker only at the close(-1) instruction
                 // beyond the first scan chunk (and the former section cap).
                 let bytes = registers.as_bytes();
-                if u64::from_le_bytes(bytes[..8].try_into().unwrap()) == 23117
-                    && u64::from_le_bytes(bytes[128..136].try_into().unwrap()) == 20
+                if u64::from_le_bytes(bytes[..8].try_into().unwrap()) == u64::MAX
+                    && u64::from_le_bytes(bytes[128..136].try_into().unwrap()) == 6
                 {
                     intercepted = true;
                 }
