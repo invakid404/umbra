@@ -1162,7 +1162,11 @@ The library test `rsp::tests::scan_selects_request_deadline_beyond_admission_win
 selects a 25-second request over a five-second managed admission window, then
 shortens the live managed cutoff and requires the scan check to stop.
 `rsp::tests::scan_checks_live_phase_cutoff_and_cancellation` separately checks
-setup expiry and owner cancellation. Both are explicitly listed in native CI.
+setup expiry and owner cancellation.
+`rsp::tests::scan_without_launch_context_uses_setup_bound_beyond_admission_window`
+checks that later fork/exec scans retain the setup bound past the initial
+five-second admission window and expire at that setup bound. All three are
+explicitly listed in native CI.
 
 The `test-native-cleanup-order` feature adds
 `code_scan_deadline_expires_across_chunk_boundary`. Its scoped probe expires
