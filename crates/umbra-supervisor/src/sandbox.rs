@@ -20,7 +20,8 @@ const TEMPLATE: &str = include_str!("../../../experiments/seatbelt/umbra.sb");
 /// The only substitution point; it stands for a whole quoted string literal.
 pub const RUN_ROOT_TOKEN: &str = "{{UMBRA_RUN_ROOT}}";
 
-/// What the profile must permit: writes under exactly one absolute run root.
+/// The ordinary-volume write grant: exactly one absolute run root.
+/// The template separately permits devfs writes by filesystem identity.
 ///
 /// This is the runtime physical path of the opened run's `root` binding, never
 /// the backing store as a whole, a sibling run, `control/`, or a base snapshot.

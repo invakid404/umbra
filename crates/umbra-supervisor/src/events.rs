@@ -891,7 +891,7 @@ impl Supervisor {
         // it needs no journaled preparation and no operation slot: answer the
         // tracee here, before minting an OperationId.
         //
-        // **Nine things reach it**, and the list is kept current because it is
+        // The cases below reach it, and the list is kept current because it is
         // the only place they are enumerated together. Every one names the
         // `umbra-overlay` *function* that produces it, never a line: this block
         // carried twelve line citations that were all correct on master and all
@@ -972,6 +972,9 @@ impl Supervisor {
         //     existing target, including the namespace root. Overlay answers
         //     before operation-ID allocation and prepare, so no collision
         //     intent is journaled and the existing object remains unchanged.
+        // 11. `EXDEV` for a local rename or link crossing a selected mount
+        //     boundary, after ordinary operand validation in `resolve_special`.
+        //     Its special-link probe also uses `hidden_or` for `ELOOP`.
         //
         // Another tracee-visible refusal exists and deliberately does *not*
         // reach this point: a bad `fstat` output pointer is bound and answered
