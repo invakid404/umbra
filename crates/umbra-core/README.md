@@ -11,6 +11,17 @@ Without that feature, `spec_event!` erases its arguments before name resolution.
 The [callback trace profile](../../spec/routed-request/README.md) checks send,
 transmission, receipt and validation as separate observations.
 
+`special_mount::Mount` carries copied filesystem type bytes, native flags and
+mount-point bytes. `Rule` is a small data predicate; the production list contains
+only `FsType(b"devfs")`. Matching uses the longest mount point on a component
+boundary across all mounts, so an ordinary nested mount overrides a selected
+ancestor. Platform code captures the data; core performs no mount-table I/O.
+
+`ResolvedAction::LocalHost(PhysicalOperation)` is a runtime local-mode decision.
+It preserves the original operation and resolved operands for native execution,
+without allocating a journal operation or entering namespace preparation.
+Neither mount snapshots nor native completion state is persisted for replay.
+
 ## Managed cleanup contracts
 
 `AdmissionLedger` is the pure per-run state machine used by the cleanup owner.
