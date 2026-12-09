@@ -205,11 +205,11 @@ new resolutions are blocked while a transaction is pending.
   Refusing at `resolve` keeps the journal and the overlay session clean, but it
   does **not** hand the tracee an errno: it ends the run. `Fchownat` is
   `Materialise`, so `mutation` is true, and the non-mutating outcomes above have
-  equivalent for these ownership refusals — their `resolve` errors propagate and
+  no equivalent for these ownership refusals — their `resolve` errors propagate and
   mark the run recovery-required, and the `!mutation` guard on the whiteout
   denial keeps it off this path. Link-loop refusals are answered by `hidden_or`
-  on the mutation path too because a denial mutates nothing. Existing-target
-  creation collisions separately answer `EEXIST` before prepare. That covers both refusals above plus an absent
+  on the mutation path too because a denial mutates nothing. That covers both
+  refusals above plus an absent
   target, and it is sharper than a non-mutating probe, which either resumes as
   host passthrough (truly absent) or is answered with a clean `ENOENT`
   (whiteout-hidden). The shapes ordinary
@@ -220,6 +220,8 @@ new resolutions are blocked while a transaction is pending.
   every `fchownat` ended the run at decode — but it is the current ceiling on how
   useful mediated `fchownat` is, and lifting it needs ownership-preserving
   copy-up.
+
+  Existing-target creation collisions separately answer `EEXIST` before prepare.
 
   The journaled `JournalIntent::Chown` carries the logical path and a `copy_up`
   flag, not just an object id: `object` is read before copy-up, so for a base-only
