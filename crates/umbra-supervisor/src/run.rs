@@ -1723,9 +1723,14 @@ mod unix {
 
         let timeout = spec.registry.timeout_ms;
         // Capture before acquiring storage or a lease: failure owns no run resources.
+        #[cfg(target_os = "macos")]
         let mut platform =
             umbra_platform::provider::connect(spec.registry.get("platform")?, timeout)?;
+        #[cfg(target_os = "macos")]
         let mounts = platform.control.mount_table()?;
+        // Linux retains inspection-only resume; its tracing backend is a stub.
+        #[cfg(not(target_os = "macos"))]
+        let mounts = Vec::new();
         let captured_mount_count = mounts.len();
 
         let mut storage: Box<dyn Storage> = Box::new(umbra_storage::provider::Proxy::connect(

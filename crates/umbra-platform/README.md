@@ -46,6 +46,12 @@ pub trait SyscallAbi {
 }
 
 pub trait TraceControl: TraceBackend {
+    fn mount_table(&mut self) -> Result<Vec<umbra_core::special_mount::Mount>>;
+    fn prepare_local_host(
+        &mut self,
+        thread: ThreadId,
+        operation: PhysicalOperation,
+    ) -> Result<PreparedRewrite>;
     fn capabilities(&self) -> PlatformCapabilities;
     fn quiesce(&mut self, process: ProcessHandle) -> Result<QuiescedTree>;
     fn terminate(&mut self, process: ProcessHandle, policy: TerminationPolicy) -> Result<()>;
@@ -67,6 +73,15 @@ operation, whose flags may differ from the ones the tracee issued, because the
 namespace may already have created the target. Its default
 implementation refuses, so a backend without a qualified scratch
 mechanism cannot be mistaken for one that has it.
+
+`mount_table` returns copied platform mount facts for namespace preparation and
+resume. The managed provider's preparation exchange accepts only this read-only
+request before `Go`; ordinary dispatch remains behind startup authorization.
+`prepare_local_host` plans all resolved operands for a local host operation in
+task-owned scratch. Its proxy validates the returned operation and operands
+against the request. Both methods default to refusal for unsupported backends.
+The host operation retains the program's flags and is never a prepared namespace
+transaction.
 
 Every `LaunchSpec` carries a `SandboxRequirement`. A backend that accepts
 `Required(profile)` must apply that profile and return only once the target is
