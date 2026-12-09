@@ -88,7 +88,7 @@ Identity/interrupt tests fault-inject dispatch metadata after capturing a genuin
 SIGUSR1 packet; they do not claim a live interrupt race. Production builds do
 not contain these hooks. The userspace `signals284` cases cover native controls,
 handler shadow writes, thread ownership, concurrency, fork/exec pending state,
-completed-run reopen without a platform, and the exact refusal outcomes. The
+completed-run reopen without launching a program, and the exact refusal outcomes. The
 rate test is a separate ignored measurement explicitly invoked by CI, with no
 accepted refusal-rate threshold.
 
@@ -650,7 +650,7 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
   path, outside the namespace. On Darwin `access()` is its own syscall rather
   than a `faccessat` wrapper, and it is the more common libc entry point, so
   decoding 466 and 468 narrows the unmediated surface without closing it.
-- **`linkat` and `fchmodat` decode but do not execute.** The overlay MVP
+- **Ordinary-volume `linkat` and `fchmodat` decode but do not execute.** The overlay MVP
   answers `FsOp::Link` and `FsOp::Chmod` with
   `operation requires descriptor or metadata support beyond MVP`; hard links
   and mode changes need copy-up, identity and mode semantics that are not
@@ -773,8 +773,9 @@ validates any managed re-entry as a Provider parented by CleanupOwner. It calls
 accepts the `macos` handshake, installs the owner watch, and calls
 `umbra_platform::provider::serve_session` with a
 `PlatformSession { control: MacosTraceBackend, abi: DarwinArm64Abi }`.
-Managed entry completes startup and installs admission plus independent
-cancellation before serving worker requests; a direct provider uses the ordinary
+Managed entry publishes readiness, serves one mount-table request, and waits
+for Go before installing admission plus independent cancellation and serving
+ordinary worker requests; a direct provider uses the ordinary
 owner connection. It decodes JSON `Options` from opaque provider options (empty
 falls back to `Options::default()`). Register it via `umbra providers --registry <path>
 --role platform`.
@@ -879,7 +880,17 @@ sanitize inherited descriptors, and install the same syscall interception loop
 before returning. Launch requires explicit `LocalDevelopment` or
 `NfsClientFsync` persistence, stdio descriptors only, absolute executable/cwd,
 and non-empty argv. A backend accepts one run, including after termination.
-The caller must rewrite write-intent opens before resuming.
+The caller must rewrite ordinary-volume write-intent opens before resuming.
+Local operations selected for native devfs handling retain the kernel result.
+
+`mounts.rs` captures the mount table with `getmntinfo(MNT_NOWAIT)` and copies
+the filesystem names, flags and mount-point bytes immediately. Local preparation
+and resume each capture a fresh snapshot. The shared matcher selects the longest
+component-boundary mount, with only devfs enabled; ordinary nested mounts return
+to overlay handling. Native preparation rewrites each pathname operand into
+scratch memory and retains a transient completion frame, without creating an
+overlay transaction. This does not add interception coverage for bare syscall
+entries or descriptor-relative paths.
 
 The `SandboxRequirement` on the spec decides enforcement, and there is no
 default. `Required(profile)` launches an explicitly addressed
@@ -1504,7 +1515,7 @@ because `fixture_argv` launches `UnsandboxedExperiment` with `interpose: false`
 and no descriptor fence — it measures interception, not the boundary. Under a
 real enforced `umbra run` it does not: 20 enforced runs, 10 of them release,
 exited 1 every time with no host file ever created, because the rendered Seatbelt
-profile grants `file-write*` to exactly one subpath (the run's own root inside the
+profile grants ordinary-volume `file-write*` to exactly one subpath (the run's own root inside the
 store) and the escaped write is denied `EPERM`. So on the shipped path this is an
 **availability and correctness** defect, not a namespace escape.
 
@@ -1757,7 +1768,8 @@ This option is independent of the registry's per-request IPC timeout. All timing
 uses awake uptime: laptop sleep does not expire a budget, and early timeout
 wakeups retain partial transport/RSP progress. A new provider launch gets a fresh
 opt-in budget; fork/exec do not renew the current session's budget. CLI `resume`
-currently classifies recovery without launching a provider.
+currently captures a fresh local mount table through the provider and classifies
+recovery without launching a program.
 
 The executable binds its actual parent's process generation to the Unix socket
 peer, registers NOTE_EXIT and EOF observation, then revalidates before launch.

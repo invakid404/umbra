@@ -1,10 +1,12 @@
 //! The bounded event loop on the debug-control thread.
 //!
-//! Ordering per stopped syscall entry is: decode through the negotiated ABI,
+//! Ordering per ordinary stopped syscall entry is: decode through the negotiated ABI,
 //! resolve through the namespace, prepare (which journals intent and performs any
 //! copy-up or creation), ask the platform to prepare a physical rewrite, apply it,
 //! and only then resume to the matching exit. At the exit the observed outcome is
 //! recorded, the transaction is committed or aborted, and the thread is resumed.
+//! A LocalHost action instead retains only a transient operand plan, preserves
+//! the kernel result at exit, and never enters namespace preparation.
 //!
 //! Every failure in that chain poisons the run: nothing is resumed afterwards, the
 //! tree is terminated by the caller, and the original error is preserved. A

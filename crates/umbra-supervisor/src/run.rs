@@ -1,7 +1,7 @@
 //! Staged composition of one supervised command run.
 //!
 //! [`run`] owns the whole order: validate the request and the registry's declared
-//! capabilities before opening anything, connect storage, open the run, take the
+//! capabilities before opening anything, capture platform mounts, connect storage, open the run, take the
 //! single writer lease, open the journal against `control/`, bind the namespace
 //! over those already-open sessions, render enforcement from the run's own root,
 //! launch stopped, drive events, and tear down in a fixed order.

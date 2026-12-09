@@ -74,8 +74,9 @@ role. `validate` calls it and then adds what describes the *launch* — the
 `--experimental` acknowledgement, the `RunLaunch` shape,
 `experimental-open-rewrite-v1` and the required platform capabilities. `resume` calls it
 and adds nothing, because it resolves nothing, rewrites nothing, launches nothing
-and never connects the platform role; requiring capabilities it does not exercise
-would turn an unqualified claim into a passing check.
+and requires no launch capabilities. On macOS it connects the platform only to
+capture mounts before storage acquisition; Linux retains inspection-only resume.
+`ResumeOutcome::captured_mount_count` reports that capture, not a tracing claim.
 
 That split is a correction, and worth stating as one: this path first re-derived
 `run`'s admission and dropped a clause twice — the persistence capability, then the
@@ -127,7 +128,9 @@ The staged order is fixed, and each stage's failure decides what may be released
    so first, but declaring it does not admit the run.
 2. Capture and validate owned copies of the caller's standard streams, then
    inventory the approved workspace and derive the run's `ImmutableBaseContract`.
-   This precedes provider creation; no stream bytes are read or recorded.
+   No stream bytes are read or recorded. Capture the platform mount table before
+   opening storage: managed runs use the existing connection in the read-only
+   preparation phase; unarmed runs connect once and retain the session.
 3. Connect storage, `open_run(CreateNew)`, then `acquire_writer` with
    `TakeoverPolicy::Refuse`. There is no stale-writer takeover. The writer
    identity is the backend's when the backend already has one:
@@ -143,7 +146,7 @@ The staged order is fixed, and each stage's failure decides what may be released
 5. Bind the namespace over those already-open sessions, handing it the lease so
    one owner renews, releases and mutates.
 6. Render enforcement from the run's own root, re-verify the workspace inventory,
-   then connect the platform, require exactly one advertised architecture and one
+   then finish platform adoption, require exactly one advertised architecture and one
    matching ABI capability `<platform>-<arch>-abi-v<decimal version>`,
    require `bounded-event-poll-v1` and `platform.shutdown-ledger.v1`, and launch stopped.
    Before launch, the platform must acknowledge the one-shot `launch-stdio-v1`
@@ -178,7 +181,7 @@ session has no authority to sweep it.
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use
 the ordinary event/namespace path. Signal stops themselves are not journaled;
-a completed-run reopen does not replay delivery or launch a platform. The library
+a completed-run reopen does not replay delivery or launch a program. The library
 installs no process-wide signal guard and does not change an embedding caller's
 dispositions or thread mask, including overlapping run calls.
 
@@ -247,6 +250,13 @@ the namespace reconciles instead of poisoning, so the tracee is resumed and the
 errno already sitting in its return register stands
 ([#53](https://github.com/invakid404/umbra/issues/53)). No register work is
 needed there, because the rewritten syscall actually executed.
+
+`LocalHost` is handled before operation-ID allocation and namespace preparation.
+The platform plans resolved operands in task-owned scratch; the supervisor applies
+the writes and ABI rewrite and retains one transient frame for that thread.
+At the matching exit it drops the frame and leaves the kernel return registers
+unchanged. Thread/task retirement clears the frame too. No storage mutation or
+journal operation is created, and ordinary transaction handling remains separate.
 
 Native file entries use a per-run FIFO admission queue. An entry waits for the
 current operation's matching return and successful commit or abort before it
@@ -409,7 +419,7 @@ Three things change for a routed run and nothing else does:
    `None`, descriptor routing stays disabled and native file-entry admission
    applies.
 2. **The journal** lives at `<state_root>/<run-id>/journal`, not in the store.
-3. **The enforcement profile's one write allowance** names
+3. **The enforcement profile's ordinary-volume write allowance** names
    `<state_root>/<run-id>/host`, an empty per-run quarantine directory rather
    than the store, which is not on this host. It is strictly narrower than the
    store-root grant a kernel-path run receives, and anything appearing under it

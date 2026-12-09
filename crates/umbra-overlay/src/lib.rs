@@ -1,9 +1,10 @@
 //! Storage-independent MVP overlay with explicit runtime and immutable-base injection.
 //!
 //! Reads prefer the shadow, respect whiteouts, then consult the immutable base.
-//! Writes require journaled materialisation into the selected shadow. Classification
-//! alone never authorizes a syscall: mutation requires journaled preparation.
-//! No backend selection, host filesystem I/O, or physical mount identity lives here.
+//! Ordinary writes require journaled materialisation into the selected shadow.
+//! Local selected-mount operations return a runtime native action before preparation.
+//! Mount facts are injected; the crate performs no direct host filesystem I/O
+//! and selects no backend.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

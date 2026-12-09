@@ -110,6 +110,16 @@ fn registry(storage_root: &Path, bins: (PathBuf, PathBuf)) -> ProviderRegistry {
     let (storage_bin, journal_bin) = bins;
     let root = BytePath::new(storage_root.as_os_str().as_bytes().to_vec()).unwrap();
     let mut providers = std::collections::BTreeMap::new();
+    #[cfg(target_os = "macos")]
+    providers.insert(
+        "platform".to_owned(),
+        descriptor(
+            "macos",
+            "platform",
+            journal_bin.with_file_name("umbra-platform-macos"),
+            vec![],
+        ),
+    );
     let mut storage = descriptor("local", "storage", storage_bin, encode(&root).unwrap());
     // The persistence mode this registry is qualified for. `resume` requires it
     // exactly as `run` does, so an empty capability set here would be refused --

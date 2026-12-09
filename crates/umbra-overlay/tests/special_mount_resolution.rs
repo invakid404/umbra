@@ -380,6 +380,41 @@ fn special_link_returns_to_overlay() {
 }
 
 #[test]
+fn special_link_loop_answers_eloop_without_effects() {
+    let mut f = Fixture::new(mounts());
+    std::os::unix::fs::symlink("/dev/loop", f.base_root.join("dev/loop")).unwrap();
+    let records = f.record_count();
+    let mutations = f.mutation_count();
+    assert!(matches!(
+        f.resolve(&open(b"/dev/loop", read_flags())).unwrap(),
+        ResolvedAction::Deny(umbra_core::Errno(62))
+    ));
+    assert_eq!(f.record_count(), records);
+    assert_eq!(f.mutation_count(), mutations);
+}
+
+#[test]
+fn special_link_missing_ordinary_target_can_be_created_in_shadow() {
+    let mut f = Fixture::new(mounts());
+    std::os::unix::fs::symlink("/ordinary/new", f.base_root.join("dev/outside")).unwrap();
+    let flags = OpenFlags {
+        write: true,
+        create: true,
+        ..OpenFlags::default()
+    };
+    let ResolvedAction::Rewrite(physical) = f.resolve(&open(b"/dev/outside", flags)).unwrap()
+    else {
+        panic!("ordinary create must use the shadow");
+    };
+    assert!(physical.paths[0]
+        .path
+        .0
+        .as_bytes()
+        .ends_with(b"/ordinary/new"));
+    assert!(!f.base_root.join("ordinary/new").exists());
+}
+
+#[test]
 fn native_resume_replay_has_nothing_to_restore() {
     let mut f = Fixture::new(mounts());
     let records = f.record_count();

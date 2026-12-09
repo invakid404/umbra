@@ -102,6 +102,7 @@ impl Overlay {
                 self.resolved_local_path = Some(path);
                 Ok(None)
             }
+            Probe::Ordinary(Err(error), true) => self.hidden_or(error, false).map(Some),
             _ => Ok(None),
         }
     }
@@ -204,6 +205,11 @@ impl Overlay {
                 Ok(entry) => entry,
                 Err(_) if selected => {
                     return Self::native_suffix(prefix, queue);
+                }
+                Err(e) if touched_special && queue.is_empty() && e.kind == ErrorKind::NotFound => {
+                    // The ordinary handler decides whether this leaf may be
+                    // created. Preserve the resolved operand, not its alias.
+                    return Ok(Probe::Ordinary(Ok(prefix), true));
                 }
                 Err(e) => return Ok(Probe::Ordinary(Err(e), touched_special)),
             };
