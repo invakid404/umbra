@@ -2944,32 +2944,10 @@ fn a_creating_open_under_an_absent_parent_succeeds_against_live_ganesha_67() {
     assert_workspace_pristine(&run);
 }
 
-/// **A second `O_CREAT|O_EXCL` on a path the run already created ends the run**
-/// rather than answering the tracee `EEXIST` --
-/// [#156](https://github.com/invakid404/umbra/issues/156).
-///
-/// `resolve` returns `Err(ErrorKind::AlreadyExists, "exclusive create target
-/// exists")`, which is not the one recovered shape, so it propagates out of
-/// `syscall_entry` (`events.rs:579`) and `handle_event` poisons the run
-/// (`:197-204`). The tracee never sees the collision
-/// and is never resumed, which is why the sentinel is written **before** it and
-/// why `child_exit()` is not called here: a run stopped this way never prints
-/// the `finished:` line that function parses, and calling it would panic.
-///
-/// **What this pins, exactly.** `status != Some(0)` is the weakest of the three
-/// assertions and would hold for a merely-nonzero child as well -- the fixture
-/// returns 71 if the refusal ever stops firing, and that lands here too. The
-/// absent `RunCompleted` record is what tells those apart, because a run that
-/// ended with a nonzero child still reaches `finish_run` and still records it.
-/// And the sentinel's bytes, read back out of a run with no completion record,
-/// are the structural half: the writes made before the refusal are in the run's
-/// shadow.
-///
-/// When #156 is fixed, the tracee sees `EEXIST` and the run finishes: this case
-/// then returns 71. Rewrite it to require `child_exit() == 17`, drop the journal
-/// assertion, and change the fixture to report the `errno` rather than 71.
+/// An exclusive create collision answers EEXIST and permits a later write.
+/// The original object survives, and the completed journal has no collision intent.
 #[test]
-fn an_exclusive_create_collision_ends_the_run_rather_than_answering_eexist() {
+fn an_exclusive_create_collision_answers_eexist() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -2983,12 +2961,7 @@ fn an_exclusive_create_collision_ends_the_run_rather_than_answering_eexist() {
     let run = routed_edge(scratch.path(), &host, port, "exclcollide", &[]);
     assert_no_nfs_mount(&host, port, &paths, "after the run");
 
-    assert_ne!(
-        run.status,
-        Some(0),
-        "the refused exclusive create did not stop the run:\n{}",
-        run.stderr
-    );
+    assert_eq!(run.child_exit(), 17, "{}", run.stderr);
 
     // The sentinel was written before the collision, so these bytes say the run
     // was alive up to it -- and they name this case, so a cross-wired read-back
@@ -3015,39 +2988,23 @@ fn an_exclusive_create_collision_ends_the_run_rather_than_answering_eexist() {
         "the collision took the bytes written before it"
     );
 
-    assert!(
-        !journal_records_completion(&run),
-        "a run stopped by a refused exclusive create still recorded RunCompleted"
+    assert_eq!(
+        read_through_client(&host, port, &rustio_sibling(&run, b".exclafterlive", None)).unwrap(),
+        b"exclafter"
+    );
+    assert_collision_history(&run, b"out.txt");
+    assert_eq!(
+        read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+        b"exclcollide"
     );
     assert_host_write_root_empty(&run);
     assert_workspace_pristine(&run);
 }
 
-/// **`std::fs::create_dir_all` on a directory that already exists ends a routed
-/// run** -- [#156](https://github.com/invakid404/umbra/issues/156).
-///
-/// That framing is the measured one and it is deliberately not the weaker
-/// "wrong errno" or "false success": there is no wrong errno here and nothing
-/// reports success. `resolve` returns `Err(ErrorKind::AlreadyExists, "mkdir
-/// target exists")` and the run dies.
-///
-/// **Why `create_dir_all` is the headline rather than a bare `mkdir`.** Measured
-/// on this host: `create_dir_all` on an already-existing directory issues
-/// exactly one `mkdir`(2) on that path, unconditionally and before any existence
-/// check, then swallows the `EEXIST` and returns `Ok`. `mkdir` is a
-/// `TRACED_STUBS` row, so that call reaches `FsOp::Mkdir` and the run is gone.
-/// Every Rust program that ensures an output directory before writing into it
-/// does this, which is what makes the case worth a run of its own.
-///
-/// Sentinel **before**, `child_exit()` not called, and the absent
-/// `RunCompleted` record carrying the claim -- all for the reasons
-/// `an_exclusive_create_collision_ends_the_run_rather_than_answering_eexist`
-/// states. When #156 is fixed this case returns 71; rewrite it to require
-/// `child_exit() == 17` and drop the journal assertion -- which also needs the
-/// matching fixture change `case_mkdirexists` names, reporting the second
-/// `mkdir`'s `errno` instead of reaching 71.
+/// Mkdir on an existing directory answers EEXIST and permits a later write.
+/// The original object survives, and the completed journal has no collision intent.
 #[test]
-fn a_mkdir_on_an_existing_directory_ends_the_run_rather_than_answering_eexist() {
+fn a_mkdir_on_an_existing_directory_answers_eexist() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -3061,12 +3018,7 @@ fn a_mkdir_on_an_existing_directory_ends_the_run_rather_than_answering_eexist() 
     let run = routed_edge(scratch.path(), &host, port, "mkdirexists", &[]);
     assert_no_nfs_mount(&host, port, &paths, "after the run");
 
-    assert_ne!(
-        run.status,
-        Some(0),
-        "the refused mkdir on an existing directory did not stop the run:\n{}",
-        run.stderr
-    );
+    assert_eq!(run.child_exit(), 17, "{}", run.stderr);
 
     assert_eq!(
         read_through_client(
@@ -3092,9 +3044,16 @@ fn a_mkdir_on_an_existing_directory_ends_the_run_rather_than_answering_eexist() 
         "the first mkdir did not leave a directory behind"
     );
 
-    assert!(
-        !journal_records_completion(&run),
-        "a run stopped by a refused mkdir still recorded RunCompleted"
+    assert_eq!(
+        read_through_client(&host, port, &rustio_sibling(&run, b".mkdirafterlive", None)).unwrap(),
+        b"mkdirafter"
+    );
+    assert_collision_history(&run, b"out.txt.me");
+    assert_eq!(
+        attributes_through_client(&host, port, &rustio_sibling(&run, b".me", None))
+            .unwrap()
+            .file_type,
+        Some(Nfs4Type::Directory)
     );
     assert_host_write_root_empty(&run);
     assert_workspace_pristine(&run);
@@ -17685,4 +17644,44 @@ fn fix_196_spawn_inherits_descriptor_across_retirement() {
 #[test]
 fn fix_196_exec_preserves_only_surviving_descriptors() {
     fix_196_writes("exec", 160, 6, 1);
+}
+
+fn assert_collision_history(run: &Run, suffix: &[u8]) {
+    assert!(journal_records_completion(run));
+    let (state, records) = journal_records(run);
+    assert!(state.clean);
+    let mut pending = std::collections::HashSet::new();
+    let mut target_creates = 0;
+    for r in &records {
+        match &r.payload {
+            JournalPayload::Prepare { intent } => {
+                assert!(pending.insert(r.operation_id));
+                if let umbra_core::JournalIntent::Create { path, .. } = intent {
+                    if path.as_bytes().ends_with(suffix) {
+                        target_creates += 1;
+                    }
+                }
+                if let umbra_core::JournalIntent::CopyUp { path, .. } = intent {
+                    assert!(
+                        !path.as_bytes().ends_with(suffix),
+                        "collision must not copy up"
+                    );
+                }
+            }
+            JournalPayload::Commit | JournalPayload::Abort { .. } => {
+                assert!(pending.remove(&r.operation_id));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        target_creates, 1,
+        "only the successful first creation may be journaled"
+    );
+    assert!(pending.is_empty(), "dangling prepare");
+    assert_eq!(
+        journal_records(run).1,
+        records,
+        "reopen/replay changed records"
+    );
 }

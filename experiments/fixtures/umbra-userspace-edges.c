@@ -1149,17 +1149,7 @@ static int case_missingparent(const char *path) {
     return sentinel(path, "missingparent");
 }
 
-/*
- * A second exclusive create of the same path -- #156.
- *
- * `resolve` returns `Err(AlreadyExists)`, which is not the recovered arm, so it
- * propagates and the run ends. This function does not return in a working tree;
- * the `return 71` is the refusal failing to fire, exactly as in
- * `case_rollbackchild`.
- *
- * When #156 is fixed, require the second open to fail and report `errno`
- * (EEXIST, 17) instead of reaching 71.
- */
+/* An existing target answers EEXIST; subsequent writes prove continuation. */
 static int case_exclcollide(const char *path) {
     int failure = sentinel(path, "exclcollide");
     if (failure) {
@@ -1173,6 +1163,12 @@ static int case_exclcollide(const char *path) {
         return 72;
     }
     fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (fd < 0) {
+        int saved = errno;
+        if (saved != 17) return saved;
+        int progress = sentinel(path, "exclafter");
+        return progress ? progress : saved;
+    }
     if (fd >= 0) {
         /* Already failing; a close error cannot make this clearer. */
         (void)close(fd);
@@ -1180,19 +1176,7 @@ static int case_exclcollide(const char *path) {
     return 71;
 }
 
-/*
- * `mkdir` on a directory that is already there -- #156.
- *
- * `std::fs::create_dir_all` on an existing directory issues exactly this call
- * and absorbs its EEXIST, so this is the shape of every Rust program that
- * ensures an output directory. The routed namespace answers
- * `Err(AlreadyExists)` and the run ends: there is no wrong errno here and no
- * false success to characterize, which is why the claim is "the run dies" and
- * nothing weaker.
- *
- * When #156 is fixed, require the second `mkdir` to fail with EEXIST (17)
- * instead of reaching 71.
- */
+/* An existing target answers EEXIST; subsequent writes prove continuation. */
 static int case_mkdirexists(const char *path) {
     char directory[1024];
     int failure = derive(directory, sizeof directory, path, ".me");
@@ -1206,8 +1190,13 @@ static int case_mkdirexists(const char *path) {
     if (mkdir(directory, 0755) != 0) {
         return 72;
     }
-    /* The collision. Does not return in a working tree. */
-    (void)mkdir(directory, 0755);
+    /* The collision must return EEXIST. */
+    if (mkdir(directory, 0755) < 0) {
+        int saved = errno;
+        if (saved != 17) return saved;
+        int progress = sentinel(path, "mkdirafter");
+        return progress ? progress : saved;
+    }
     return 71;
 }
 

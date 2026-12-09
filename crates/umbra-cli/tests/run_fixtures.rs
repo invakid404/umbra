@@ -972,3 +972,228 @@ fn a_sigkilled_child_fails_closed() {
 fn a_sigsegv_child_fails_closed() {
     crash_case(Crash::Signal(11));
 }
+
+fn collision_matrix(case: &str) {
+    let Some(fixture) = input("UMBRA_EEXIST_LOCAL_PATH") else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let store = scratch.join("store");
+    let binary = Path::new(env!("CARGO_BIN_EXE_umbra"));
+    let registry_path = provider_registry(&scratch, &store, false, 5_000);
+    let cases: &[(&str, &[u8])] = &[(case, b"after\n")];
+    for (case, expected) in cases {
+        let workspace = scratch.join(case);
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("seed.txt"), b"seed\n").unwrap();
+        let destination = workspace.join("output");
+        std::fs::write(&destination, b"seed\n").unwrap();
+        std::fs::create_dir(workspace.join("output.dir")).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .args(["run", "--registry"])
+            .arg(&registry_path)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--experimental");
+        command.arg("--local-dev");
+        let started = Instant::now();
+        let output = command
+            .arg("--")
+            .arg(&fixture)
+            .arg(case)
+            .arg(&destination)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _output_cleanup = RunOutputCleanup {
+            store: &store,
+            stderr: &stderr,
+        };
+        assert!(
+            stderr.contains("finished: Some(Code(17))"),
+            "{case} after {:.3}s: {stderr}",
+            elapsed.as_secs_f64()
+        );
+        let id = prepared_id(&stderr).expect("prepared run ID");
+        let id = uuid::Uuid::parse_str(id).unwrap();
+        let run_dir = store.join(id.to_string());
+        let _cleanup = RunDirectory(run_dir.clone());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"seed\n");
+        assert!(workspace.join("output.dir").is_dir());
+        let shadow = run_dir
+            .join("root")
+            .join(workspace.join("output.after").strip_prefix("/").unwrap());
+        assert_eq!(std::fs::read(shadow).unwrap(), *expected, "{case}");
+        fn no_lease(path: &Path) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                assert_ne!(entry.file_name(), "writer.lock", "writer lease retained");
+                if entry.file_type().unwrap().is_dir() {
+                    no_lease(&entry.path());
+                }
+            }
+        }
+        no_lease(&run_dir);
+        assert!(
+            journal_records_completion(&run_dir, RunId(id), case),
+            "{case}: no completion record"
+        );
+        eprintln!(
+            "PASS {} {case}: {} exact bytes, host absent, lease released, journal complete, elapsed={:.3}s",
+            "local",
+            expected.len(),
+            elapsed.as_secs_f64()
+        );
+        assert!(!workspace.join("output.before").exists());
+        assert!(!workspace.join("output.after").exists());
+        let before_resume = collision_snapshot(&run_dir);
+        let resumed = Command::new(binary)
+            .arg("resume")
+            .arg(id.to_string())
+            .arg("--registry")
+            .arg(&registry_path)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--local-dev")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            resumed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&resumed.stderr)
+        );
+        assert!(String::from_utf8_lossy(&resumed.stderr).contains("requires no reconciliation"));
+        assert_eq!(
+            collision_snapshot(&run_dir),
+            before_resume,
+            "resume changed journal or objects"
+        );
+        assert_collision_journal(&run_dir, RunId(id), &destination);
+        assert_eq!(
+            std::fs::read(
+                run_dir
+                    .join("root")
+                    .join(workspace.join("output.before").strip_prefix("/").unwrap())
+            )
+            .unwrap(),
+            b"before\n"
+        );
+        std::fs::remove_dir_all(run_dir).unwrap();
+    }
+}
+
+#[test]
+fn local_exclusive_collision_answers_eexist() {
+    collision_matrix("exclusive");
+}
+#[test]
+fn local_mkdir_collision_answers_eexist() {
+    collision_matrix("mkdir");
+}
+
+fn assert_collision_journal(run_dir: &Path, run_id: RunId, target: &Path) {
+    fn replay(run_dir: &Path, run_id: RunId) -> Vec<umbra_core::JournalRecord> {
+        let mut journal = FileJournal::new();
+        let recovery = journal
+            .open(&JournalOpenRequest {
+                control: JournalControlBinding {
+                    run_id,
+                    directory: PhysicalPath(
+                        BytePath::new(bytes(&run_dir.join("control")).to_vec()).unwrap(),
+                    ),
+                },
+                access: JournalAccess::ReadOnly,
+                format: JournalFormatPolicy {
+                    readable_versions: vec![1],
+                    write_version: 1,
+                },
+            })
+            .unwrap();
+        assert!(recovery.clean);
+        let records = journal
+            .replay(Sequence(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        journal.close().unwrap();
+        records
+    }
+    let records = replay(run_dir, run_id);
+    let mut pending = std::collections::HashSet::new();
+    let mut creates = Vec::new();
+    for record in &records {
+        match &record.payload {
+            JournalPayload::Prepare { intent } => {
+                assert!(pending.insert(record.operation_id));
+                if let umbra_core::JournalIntent::Create { path, .. }
+                | umbra_core::JournalIntent::CopyUp { path, .. } = intent
+                {
+                    assert!(
+                        !path.as_bytes().ends_with(b"/output"),
+                        "collision file intent"
+                    );
+                    assert!(
+                        !path.as_bytes().ends_with(b"/output.dir"),
+                        "collision directory intent"
+                    );
+                    creates.push(path.as_bytes().to_vec());
+                }
+            }
+            JournalPayload::Commit | JournalPayload::Abort { .. } => {
+                assert!(pending.remove(&record.operation_id));
+            }
+            _ => {}
+        }
+    }
+    assert!(pending.is_empty(), "dangling prepare");
+    assert!(creates.iter().any(|p| p.ends_with(b"output.before")));
+    assert!(creates.iter().any(|p| p.ends_with(b"output.after")));
+    let object = std::fs::read(target).unwrap();
+    let progress = run_dir.join("root").join(
+        target
+            .with_file_name("output.after")
+            .strip_prefix("/")
+            .unwrap(),
+    );
+    let progress_bytes = std::fs::read(&progress).unwrap();
+    assert_eq!(replay(run_dir, run_id), records, "reopen altered journal");
+    assert_eq!(std::fs::read(target).unwrap(), object);
+    assert_eq!(std::fs::read(&progress).unwrap(), progress_bytes);
+    assert!(target.with_file_name("output.dir").is_dir());
+}
+
+// Compare directory entries and bytes, including the journal and shadow objects.
+fn collision_snapshot(
+    root: &Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+    fn visit(
+        root: &Path,
+        path: &Path,
+        entries: &mut std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+    ) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let directory = entry.file_type().unwrap().is_dir();
+            entries.insert(
+                path.strip_prefix(root).unwrap().to_owned(),
+                if directory {
+                    None
+                } else {
+                    Some(std::fs::read(&path).unwrap())
+                },
+            );
+            if directory {
+                visit(root, &path, entries);
+            }
+        }
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    visit(root, root, &mut entries);
+    entries
+}
