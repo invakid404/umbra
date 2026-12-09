@@ -77,6 +77,18 @@ impl Overlay {
                     absent(self.lookup(&destination))?;
                     Ok(Some(ResolvedAction::Deny(Errno(18))))
                 }
+                (
+                    Probe::Ordinary(source, source_traversed),
+                    Probe::Ordinary(destination, destination_traversed),
+                ) if matches!(operation, FsOp::Rename { .. }) => {
+                    if source_traversed {
+                        self.resolved_local_path = Some(source?);
+                    }
+                    if destination_traversed {
+                        self.resolved_local_destination = Some(destination?);
+                    }
+                    Ok(None)
+                }
                 _ => Ok(None),
             })();
             return match result {

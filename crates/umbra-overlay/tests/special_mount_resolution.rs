@@ -398,6 +398,24 @@ fn boundary_uses_ordinary_path_after_special_link() {
 }
 
 #[test]
+fn ordinary_rename_accepts_operands_after_special_link() {
+    let mut f = Fixture::new(mounts());
+    std::os::unix::fs::symlink("/ordinary", f.base_root.join("dev/outside")).unwrap();
+    f.ordinary_write(b"/ordinary/file", b"shadow");
+    let expected = f
+        .resolve(&rename(b"/ordinary/file", b"/ordinary/new"))
+        .unwrap();
+    let actual = f
+        .resolve(&rename(b"/dev/outside/file", b"/dev/outside/new"))
+        .unwrap();
+    let (ResolvedAction::Rewrite(actual), ResolvedAction::Rewrite(expected)) = (actual, expected)
+    else {
+        panic!("ordinary rename must prepare a shadow rewrite");
+    };
+    assert_eq!(actual.paths, expected.paths);
+}
+
+#[test]
 fn special_link_loop_answers_eloop_without_effects() {
     let mut f = Fixture::new(mounts());
     std::os::unix::fs::symlink("/dev/loop", f.base_root.join("dev/loop")).unwrap();

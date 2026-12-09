@@ -706,6 +706,7 @@ pub struct Overlay {
     /// reset precedes every read.
     whiteout_hit: bool,
     resolved_local_path: Option<StoragePath>,
+    resolved_local_destination: Option<StoragePath>,
 }
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 impl Overlay {
@@ -963,6 +964,7 @@ impl Overlay {
             routed_cwd: None,
             whiteout_hit: false,
             resolved_local_path: None,
+            resolved_local_destination: None,
         }
     }
     /// Report the injected storage capabilities without claiming qualification.
@@ -2762,6 +2764,7 @@ impl NamespaceResolver for Overlay {
         self.planned = None;
         self.whiteout_hit = false;
         self.resolved_local_path = None;
+        self.resolved_local_destination = None;
         // Consumed here, at the head, so a resolution that fails anywhere below
         // cannot leave a binding for the next, unrelated operation to pick up --
         // the rule `set_readlink_buffer` already states.
@@ -3138,7 +3141,11 @@ impl NamespaceResolver for Overlay {
                         "directory rename requires subtree materialisation",
                     ));
                 }
-                let dest = match self.resolve_path_follow(context, *to_dir, to, true, false) {
+                let resolved_destination = match self.resolved_local_destination.take() {
+                    Some(path) => Ok(path),
+                    None => self.resolve_path_follow(context, *to_dir, to, true, false),
+                };
+                let dest = match resolved_destination {
                     Ok(dest) => dest,
                     Err(e) => return self.hidden_or(e, mutation),
                 };
