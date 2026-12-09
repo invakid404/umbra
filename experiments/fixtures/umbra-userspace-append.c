@@ -92,7 +92,7 @@
  * read-back.
  *
  * For `bare-existing` and `create-absent` it is written **before** the refusal,
- * per the rule `exclcollide` and `mkdirexists` establish: a case whose refusal
+ * because a case whose refusal
  * stops the run cannot put its sentinel after, because the process is never
  * resumed to write it. It is what gives the harness a positive datum proving
  * the run was alive and routing right up to the refusal.

@@ -44,6 +44,16 @@ Unbound engines return `InvalidState`.
 <!-- memoria:section id="mvp-behavior" files="src/engine.rs" guidance="../../docs/guides/reviewing-provider-ops.md" -->
 ## MVP behavior
 
+Existing-target exclusive creates, mkdirs and symlink creates answer `EEXIST`
+through `ResolvedAction::Deny`, including when the target is the namespace root.
+Symlink target-length validation still precedes collision handling. Other root
+mutations retain their refusal. The answer precedes operation-ID allocation and
+prepare, so it leaves the existing object unchanged and adds no journal intent.
+Local and routed collision tests require subsequent writes and clean completion;
+local tests also resume the completed run and compare journal and object bytes.
+Resume does not restore a lost process or promise exactly-once syscall delivery.
+
+
 `resolve` performs lookups and plans actions without mutating storage or journal.
 Only the most recently resolved plan can be prepared. Calls are serialized through
 `resolve -> prepare -> observe_result -> commit` (or `abort`); logical reads and
@@ -1062,12 +1072,3 @@ metadata after successful unlink and after an exact rename refusal with an
 unchanged namespace. A deterministic namespace test renames the backing
 namespace directly and verifies the retained descriptor binding, old-path
 absence and the new backing-file contents. It does not claim live routed rename support.
-
-Existing-target exclusive creates, mkdirs and symlink creates answer `EEXIST`
-through `ResolvedAction::Deny`, including when the target is the namespace root.
-Symlink target-length validation still precedes collision handling. Other root
-mutations retain their refusal. The answer precedes operation-ID allocation and
-prepare, so it leaves the existing object unchanged and adds no journal intent.
-Local and routed collision tests require subsequent writes and clean completion;
-local tests also resume the completed run and compare journal and object bytes.
-Resume does not restore a lost process or promise exactly-once syscall delivery.

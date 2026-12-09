@@ -1119,9 +1119,7 @@ static int case_missingparent(const char *path) {
     if (close(fd) != 0) {
         return errno ? errno : 81;
     }
-    /* After, not before: this is the one case whose characterized operation is
-     * expected to return, so a write that follows it is what proves the tracee
-     * was resumed rather than merely that it was alive beforehand. */
+    /* A write after the operation proves that the tracee was resumed. */
     return sentinel(path, "missingparent");
 }
 
