@@ -982,114 +982,102 @@ fn collision_matrix(case: &str) {
     let store = scratch.join("store");
     let binary = Path::new(env!("CARGO_BIN_EXE_umbra"));
     let registry_path = provider_registry(&scratch, &store, false, 5_000);
-    let cases: &[(&str, &[u8])] = &[(case, b"after\n")];
-    for (case, expected) in cases {
-        let workspace = scratch.join(case);
-        std::fs::create_dir(&workspace).unwrap();
-        std::fs::write(workspace.join("seed.txt"), b"seed\n").unwrap();
-        let destination = workspace.join("output");
-        std::fs::write(&destination, b"seed\n").unwrap();
-        std::fs::create_dir(workspace.join("output.dir")).unwrap();
-        let mut command = Command::new(binary);
-        command
-            .args(["run", "--registry"])
-            .arg(&registry_path)
-            .arg("--workspace")
-            .arg(&workspace)
-            .arg("--experimental");
-        command.arg("--local-dev");
-        let started = Instant::now();
-        let output = command
-            .arg("--")
-            .arg(&fixture)
-            .arg(case)
-            .arg(&destination)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let elapsed = started.elapsed();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let _output_cleanup = RunOutputCleanup {
-            store: &store,
-            stderr: &stderr,
-        };
-        assert!(
-            stderr.contains("finished: Some(Code(17))"),
-            "{case} after {:.3}s: {stderr}",
-            elapsed.as_secs_f64()
-        );
-        let id = prepared_id(&stderr).expect("prepared run ID");
-        let id = uuid::Uuid::parse_str(id).unwrap();
-        let run_dir = store.join(id.to_string());
-        let _cleanup = RunDirectory(run_dir.clone());
-        assert_eq!(std::fs::read(&destination).unwrap(), b"seed\n");
-        assert!(workspace.join("output.dir").is_dir());
-        let shadow = run_dir
-            .join("root")
-            .join(workspace.join("output.after").strip_prefix("/").unwrap());
-        assert_eq!(std::fs::read(shadow).unwrap(), *expected, "{case}");
-        fn no_lease(path: &Path) {
-            for entry in std::fs::read_dir(path).unwrap() {
-                let entry = entry.unwrap();
-                assert_ne!(entry.file_name(), "writer.lock", "writer lease retained");
-                if entry.file_type().unwrap().is_dir() {
-                    no_lease(&entry.path());
-                }
-            }
-        }
-        no_lease(&run_dir);
-        assert!(
-            journal_records_completion(&run_dir, RunId(id), case),
-            "{case}: no completion record"
-        );
-        eprintln!(
-            "PASS {} {case}: {} exact bytes, host absent, lease released, journal complete, elapsed={:.3}s",
-            "local",
+    let expected = b"after\n";
+    let workspace = scratch.join(case);
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("seed.txt"), b"seed\n").unwrap();
+    let destination = workspace.join("output");
+    std::fs::write(&destination, b"seed\n").unwrap();
+    std::fs::create_dir(workspace.join("output.dir")).unwrap();
+    let mut command = Command::new(binary);
+    command
+        .args(["run", "--registry"])
+        .arg(&registry_path)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--experimental");
+    command.arg("--local-dev");
+    let started = Instant::now();
+    let output = command
+        .arg("--")
+        .arg(&fixture)
+        .arg(case)
+        .arg(&destination)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _output_cleanup = RunOutputCleanup {
+        store: &store,
+        stderr: &stderr,
+    };
+    assert!(
+        stderr.contains("finished: Some(Code(17))"),
+        "{case} after {:.3}s: {stderr}",
+        elapsed.as_secs_f64()
+    );
+    let id = prepared_id(&stderr).expect("prepared run ID");
+    let id = uuid::Uuid::parse_str(id).unwrap();
+    let run_dir = store.join(id.to_string());
+    let _cleanup = RunDirectory(run_dir.clone());
+    assert_eq!(std::fs::read(&destination).unwrap(), b"seed\n");
+    assert!(workspace.join("output.dir").is_dir());
+    let shadow = run_dir
+        .join("root")
+        .join(workspace.join("output.after").strip_prefix("/").unwrap());
+    assert_eq!(std::fs::read(shadow).unwrap(), *expected, "{case}");
+    assert_lease_released(&run_dir, case);
+    assert!(
+        journal_records_completion(&run_dir, RunId(id), case),
+        "{case}: no completion record"
+    );
+    eprintln!(
+            "PASS local {case}: {} exact bytes, host absent, lease released, journal complete, elapsed={:.3}s",
             expected.len(),
             elapsed.as_secs_f64()
         );
-        assert!(!workspace.join("output.before").exists());
-        assert!(!workspace.join("output.after").exists());
-        let mut before_resume = collision_snapshot(&run_dir);
-        // Reopening acquires a new writer epoch. Journal and object bytes stay
-        // equal; the epoch must advance exactly once rather than being ignored.
-        let epoch = before_resume.get_mut(Path::new("epoch")).unwrap();
-        let previous = u64::from_le_bytes(epoch.as_ref().unwrap().as_slice().try_into().unwrap());
-        *epoch = Some(previous.checked_add(1).unwrap().to_le_bytes().to_vec());
-        let resumed = Command::new(binary)
-            .arg("resume")
-            .arg(id.to_string())
-            .arg("--registry")
-            .arg(&registry_path)
-            .arg("--workspace")
-            .arg(&workspace)
-            .arg("--local-dev")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            resumed.status.success(),
-            "{}",
-            String::from_utf8_lossy(&resumed.stderr)
-        );
-        assert!(String::from_utf8_lossy(&resumed.stderr).contains("requires no reconciliation"));
-        assert_eq!(
-            collision_snapshot(&run_dir),
-            before_resume,
-            "resume changed journal or objects"
-        );
-        assert_collision_journal(&run_dir, RunId(id), &destination);
-        assert_eq!(
-            std::fs::read(
-                run_dir
-                    .join("root")
-                    .join(workspace.join("output.before").strip_prefix("/").unwrap())
-            )
-            .unwrap(),
-            b"before\n"
-        );
-        std::fs::remove_dir_all(run_dir).unwrap();
-    }
+    assert!(!workspace.join("output.before").exists());
+    assert!(!workspace.join("output.after").exists());
+    let mut before_resume = collision_snapshot(&run_dir);
+    // Reopening acquires a new writer epoch. Journal and object bytes stay
+    // equal; the epoch must advance exactly once rather than being ignored.
+    let epoch = before_resume.get_mut(Path::new("epoch")).unwrap();
+    let previous = u64::from_le_bytes(epoch.as_ref().unwrap().as_slice().try_into().unwrap());
+    *epoch = Some(previous.checked_add(1).unwrap().to_le_bytes().to_vec());
+    let resumed = Command::new(binary)
+        .arg("resume")
+        .arg(id.to_string())
+        .arg("--registry")
+        .arg(&registry_path)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--local-dev")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&resumed.stderr).contains("requires no reconciliation"));
+    assert_eq!(
+        collision_snapshot(&run_dir),
+        before_resume,
+        "resume changed journal or objects"
+    );
+    assert_collision_journal(&run_dir, RunId(id), &destination);
+    assert_eq!(
+        std::fs::read(
+            run_dir
+                .join("root")
+                .join(workspace.join("output.before").strip_prefix("/").unwrap())
+        )
+        .unwrap(),
+        b"before\n"
+    );
+    std::fs::remove_dir_all(run_dir).unwrap();
 }
 
 #[test]
