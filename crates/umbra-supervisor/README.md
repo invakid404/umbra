@@ -63,7 +63,7 @@ diagnoses, it does not repair.
 ## `resume(ResumeSpec) -> Result<ResumeOutcome>`
 
 `ResumeSpec` carries the provider registry, the run ID, the workspace as it was at
-creation, and the persistence selection. There is nothing to launch, so there is
+creation, and the persistence selection. No program is launched, so there is
 no `RunLaunch` and no observer.
 
 Admission is **shared with `run`, not restated**. `admit_run` holds everything
@@ -73,7 +73,7 @@ storage descriptor's persistence-mode capability, and the presence of the journa
 role. `validate` calls it and then adds what describes the *launch* — the
 `--experimental` acknowledgement, the `RunLaunch` shape,
 `experimental-open-rewrite-v1` and the required platform capabilities. `resume` calls it
-and adds nothing, because it resolves nothing, rewrites nothing, launches nothing
+and adds nothing, because it resolves nothing, rewrites nothing, launches no program
 and requires no launch capabilities. On macOS it connects the platform only to
 capture mounts before storage acquisition; Linux retains inspection-only resume.
 `ResumeOutcome::captured_mount_count` reports that capture, not a tracing claim.
@@ -88,7 +88,7 @@ with `OpenRunIntent::OpenExisting` rather than `CreateNew`. The journal gate is
 narrower: `run` refuses *any* non-fresh journal, which is right for what it guards
 — a `CreateNew` that comes back non-fresh is a storage/journal disagreement, not
 recovery — while a reopen refuses only what `Overlay::bind` refuses, a checkpoint
-or a torn tail, and lets `bind` classify the rest. And nothing launches, so
+or a torn tail, and lets `bind` classify the rest. And no program launches, so
 teardown is `fail_run` with `tree_terminated: true`: honest rather than
 pessimistic, because no tree was ever started, and the only teardown a poisoned
 session accepts.
