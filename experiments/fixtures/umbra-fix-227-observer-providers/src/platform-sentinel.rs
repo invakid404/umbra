@@ -57,6 +57,10 @@ fn main() {
                 std::fs::write(root.join("platform-capabilities"), b"Capabilities\n").unwrap();
                 Ok(Response::Capabilities(caps.clone()))
             }
+            Request::MountTable => {
+                std::fs::write(root.join("platform-mounts"), b"MountTable\n").unwrap();
+                Ok(Response::MountTable(Vec::new()))
+            }
             Request::Launch(_) => {
                 std::fs::write(root.join("platform-started"), b"unexpected Launch\n").unwrap();
                 Err(UmbraError::new(

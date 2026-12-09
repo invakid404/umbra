@@ -431,6 +431,10 @@ fn scenario(label: &str, failure: u8) {
     );
     if failure != 0 {
         assert_eq!(
+            std::fs::read(dir.path().join("platform-mounts")).unwrap(),
+            b"MountTable\n"
+        );
+        assert_eq!(
             std::fs::read(dir.path().join("platform-capabilities")).unwrap(),
             b"Capabilities\n"
         );
@@ -453,7 +457,7 @@ fn scenario(label: &str, failure: u8) {
         assert!(!journal_events.lines().any(|line| line == "Completed"));
     }
     let resumed = Supervisor::resume(ResumeSpec {
-        registry: registry(&store, false),
+        registry: registry(&store, true),
         run_id,
         workspace,
         persistence: RunPersistence::LocalDevelopment,

@@ -78,9 +78,11 @@ fn provider_bin(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Both provider executables, or `None` when either is absent and skipping is
-/// allowed. Probed together so a suite skips as a whole rather than half-running.
+/// Required provider executables, or `None` when one is absent and skipping is
+/// allowed. Probe the macOS snapshot provider before creating any run fixtures.
 fn providers() -> Option<(PathBuf, PathBuf)> {
+    #[cfg(target_os = "macos")]
+    provider_bin("umbra-platform-macos")?;
     Some((
         provider_bin("umbra-storage-local")?,
         provider_bin("umbra-journal-file")?,
