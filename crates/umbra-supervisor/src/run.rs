@@ -996,6 +996,39 @@ mod unix {
         let immutable_base = inventory.contract();
 
         let timeout = spec.registry.timeout_ms;
+        let mut prepared_platform = None;
+        let captured = (|| -> Result<Vec<umbra_core::special_mount::Mount>> {
+            #[cfg(target_os = "macos")]
+            if let Some(startup) = startup.as_mut() {
+                let client = startup.client.as_mut().ok_or_else(|| {
+                    error(
+                        ErrorKind::InvalidState,
+                        "run.mounts",
+                        "platform connection missing before binding",
+                    )
+                })?;
+                return match client.call::<_, umbra_platform::provider::Response>(
+                    &umbra_platform::provider::Request::MountTable,
+                )? {
+                    umbra_platform::provider::Response::MountTable(mounts) => Ok(mounts),
+                    _ => Err(error(
+                        ErrorKind::ProtocolMismatch,
+                        "run.mounts",
+                        "unexpected mount-table response",
+                    )),
+                };
+            }
+            let mut platform = umbra_platform::provider::connect_with_stdio(
+                spec.registry.get("platform")?,
+                timeout,
+                launch_stdio.take().expect("stdio captured once"),
+            )?;
+            let mounts = platform.control.mount_table()?;
+            prepared_platform = Some(platform);
+            Ok(mounts)
+        })();
+        let mounts = captured?;
+
         let mut storage: Box<dyn Storage> = Box::new(umbra_storage::provider::Proxy::connect(
             spec.registry.get("storage")?,
             timeout,
@@ -1268,46 +1301,6 @@ mod unix {
                 return Err(with_cleanup(e, storage.close_run()));
             }
         }
-
-        let mut prepared_platform = None;
-        let captured = (|| -> Result<Vec<umbra_core::special_mount::Mount>> {
-            #[cfg(target_os = "macos")]
-            if let Some(startup) = startup.as_mut() {
-                let client = startup.client.as_mut().ok_or_else(|| {
-                    error(
-                        ErrorKind::InvalidState,
-                        "run.mounts",
-                        "platform connection missing before binding",
-                    )
-                })?;
-                return match client.call::<_, umbra_platform::provider::Response>(
-                    &umbra_platform::provider::Request::MountTable,
-                )? {
-                    umbra_platform::provider::Response::MountTable(mounts) => Ok(mounts),
-                    _ => Err(error(
-                        ErrorKind::ProtocolMismatch,
-                        "run.mounts",
-                        "unexpected mount-table response",
-                    )),
-                };
-            }
-            let mut platform = umbra_platform::provider::connect_with_stdio(
-                spec.registry.get("platform")?,
-                timeout,
-                launch_stdio.take().expect("stdio captured once"),
-            )?;
-            let mounts = platform.control.mount_table()?;
-            prepared_platform = Some(platform);
-            Ok(mounts)
-        })();
-        let mounts = match captured {
-            Ok(mounts) => mounts,
-            Err(e) => {
-                let e = with_cleanup(e, journal.close());
-                let e = with_cleanup(e, storage.release_writer(&lease));
-                return Err(with_cleanup(e, storage.close_run()));
-            }
-        };
 
         // From here the namespace owns storage and journal; failures go through
         // its own fail path so one owner decides what is released.

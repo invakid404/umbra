@@ -82,8 +82,10 @@ run's journal evidence refuses rather than reporting that the run needs no
 recovery. Storage that exposes kernel paths never reads it. `resume` requires
 neither set: it resolves nothing, rewrites nothing and launches nothing, so
 demanding capabilities it never exercises would turn an unqualified claim into a
-passing check. It connects storage and journal only, and enforces the persistence
-mode exactly as `run` does.
+passing check. On macOS it also connects the platform to capture a fresh mount
+table before namespace binding, so its registry needs a platform descriptor.
+Linux retains inspection-only resume without a tracing backend. It enforces
+the persistence mode exactly as `run` does.
 `--strict-remote` is a deterministic `UnsupportedCapability` error: no storage
 provider qualifies strict remote durability. A registry that configures a
 `namespace` role is refused the same way, whatever that descriptor declares: the
@@ -147,7 +149,8 @@ its invocation's current endpoints.
 Foreground terminal reads from fd 2 are supported. Background terminal reads
 from fd 2, and now stdin, encounter the existing fatal `T15` stop and CLI exit 1;
 stdin previously returned EOF. Job-control stop/continue parity is deferred.
-Opening `/dev/tty` and setting terminal modes remain unsupported. Existing
+Routed opening of `/dev/tty` remains unsupported; local devfs pathname operations
+now receive native handling. Terminal-mode changes are not newly qualified. Existing
 SIGWINCH, SIGCONT and SIGCHLD absorption remains a limitation.
 
 At safe stops, SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM use the
@@ -243,6 +246,14 @@ connections and starts trusted provider processes but no tracees. See
 cargo check -p umbra-cli
 cargo test -p umbra-cli
 ```
+
+`tests/special_mount.rs` qualifies local devfs I/O, cross-boundary `EXDEV`,
+descriptor aliases, native access/listing/create/unlink results, and the
+root-plus-devfs write policy. Its lifecycle case resumes the completed run and
+checks fresh mount capture. Build provider binaries first and set
+`UMBRA_INTEGRATION_REQUIRED=1` on a qualified macOS ARM64 host; hosted skips are
+not native evidence. Boundary tests use the intercepted `renameat`/`linkat`
+forms; bare rename/link interception is not added by this change.
 
 `tests/native_transaction_order.rs` runs the native `f311_native_tree5` and
 `f311_native_parent_child` regressions on macOS with
@@ -404,12 +415,9 @@ created through `StorageOperation::Create` in `prepare`. The repo carries a test
 whose name is the whole finding:
 `mkdir_resolves_to_an_emulated_answer_with_no_rewrite_to_depend_on`.
 
-So `mkdir`'s row in the operand table is **inert**: `path_operands` is consulted
-only when an action is a rewrite, which a `Mkdir` never is. It is there because
-the operand shape is a fact about the syscall and a future rewrite-taking caller
-would need it, not because this path uses it — worth stating, because a reader
-debugging a `mkdir` regression will otherwise look at a table that cannot be the
-cause.
+For ordinary paths, `mkdir` is emulated and does not consult the operand table.
+Local devfs `mkdir` uses native operand rewriting instead, preserving the host's
+result without creating a shadow directory.
 
 `/bin/rm` holds the row `mkdir` vacated — it issues bare `unlink`(10), which is
 in neither table, so its operand reaches the kernel unrewritten, the
