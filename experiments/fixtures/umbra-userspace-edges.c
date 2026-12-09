@@ -260,38 +260,14 @@
  *       side to assert the nested object is absent.
  *
  *   umbra-userspace-edges exclcollide <path>
- *       A second `O_CREAT|O_EXCL` open of a path this same run already created
- *       exclusively. POSIX answers EEXIST to the caller; the routed namespace
- *       returns `Err(AlreadyExists)` out of `resolve`, which no arm recovers,
- *       so it propagates and **ends the run** --
- *       [#156](https://github.com/invakid404/umbra/issues/156), the same class
- *       as #81.
- *
- *       The tracee therefore never observes the collision, and this case does
- *       not return in a working tree: the `return 71` is the refusal failing to
- *       fire. The sentinel comes **before** the collision for that reason, and
- *       what it proves is narrower than "supervision survived" -- it is "the
- *       run was alive up to the refusal, and its pre-refusal writes are in the
- *       run's shadow". The Rust side carries the other half, the absent
- *       terminal `RunCompleted` record. When #156 is fixed this case returns
- *       71: rewrite it to require the second open to fail and to report
- *       `errno`, which POSIX says is EEXIST (17).
+ *       Create a file, then require a second exclusive create to answer EEXIST.
+ *       Write a sentinel after the collision and return the saved errno (17).
+ *       The Rust test checks original bytes and the completed journal.
  *
  *   umbra-userspace-edges mkdirexists <path>
- *       `mkdir` on a directory this run already created. **This is what
- *       `std::fs::create_dir_all` on an already-existing directory issues**:
- *       exactly one `mkdir`(2) on the path, unconditionally and before any
- *       existence check, whose EEXIST the library then swallows. So the shape
- *       is not exotic -- it is what every Rust program that ensures an output
- *       directory does. The routed namespace answers `Err(AlreadyExists)` and
- *       **ends the run** --
- *       [#156](https://github.com/invakid404/umbra/issues/156).
- *
- *       The framing matters and is narrower than it looks: there is no wrong
- *       errno here and no false success. The run dies. Sentinel **before**, a
- *       `return 71` for a refusal that stopped firing, and the Rust side reads
- *       the missing completion record. When #156 is fixed this case returns 71:
- *       rewrite it to require the second `mkdir` to fail with EEXIST (17).
+ *       Create a directory, then require another mkdir to answer EEXIST.
+ *       Write a sentinel after the collision and return the saved errno (17).
+ *       The Rust test checks the directory and the completed journal.
  *
  *   umbra-userspace-edges rmdirfull <path>
  *       Build `<path>.rf` and one child inside it, both through routing, then
@@ -313,7 +289,7 @@
  *
  *       The directory is built inside this same run because there is no
  *       cross-run state to inherit and the read-only base carries no such
- *       name. Sentinel **before**, for the reason `exclcollide` states. When
+ *       name. Sentinel **before**, because the refusal ends supervision. When
  *       #81 lands its `Deny(ENOTEMPTY)` this case returns 71: rewrite it to
  *       require the `unlinkat` to fail and to report `errno`, which is 66 on
  *       Darwin.

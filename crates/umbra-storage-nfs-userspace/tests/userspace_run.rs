@@ -2810,35 +2810,10 @@ fn a_path_operation_on_an_untouched_base_object_still_succeeds() {
 // Recoverable application errors on a routed run, each paired with a liveness
 // sentinel.
 //
-// Four cases, and **three of the four end the run**. That is the finding rather
-// than an inconvenience, and it decides the shape of every assertion below.
-// `Overlay::resolve` answers an exclusive-create collision and a
-// mkdir-on-existing with `Err(AlreadyExists)` and a non-empty removal with
-// `Err(Denied)`; the one recovering arm in `syscall_entry` takes only a
-// `NotFound` that is neither a mutation nor routed, so none of the three
-// qualifies, the `Err` propagates, and `handle_event` poisons the run. The
-// tracee is never resumed.
-//
-// The chain, in `crates/umbra-supervisor/src/events.rs`: `syscall_entry` opens
-// at `:301`, the `resolve` call is `:552`, the sole recovering arm `:571`, the
-// propagation `:579`, and the poisoning itself is in `handle_event`, `:197-204`.
-//
-// So a sentinel after the refusal cannot run, and these three place it
-// **before**. What it proves is correspondingly narrower, and the narrow version
-// is the one claimed: *the run was alive up to the refusal, and the writes it
-// made before it are in the run's shadow.* Not "supervision survived the
-// error" -- it did not. `journal_records_completion` is what carries that half,
-// exactly as it does for `rollbackchild` above, and `run.status != Some(0)`
-// alone would be vacuous without it: a fixture that merely returned 71 lands
-// there too.
-//
-// Only `missingparent` is non-fatal, so it is the only one that places its
-// sentinel after the operation and the only one that can call `child_exit()`.
-//
-// **All four assert today's measured answer, not the answer POSIX gives.** Two
-// of them characterize #156 and one #81, and each doc comment says what to
-// change when its issue is fixed. The #127 pair at the top of this file is the
-// precedent.
+// Exclusive-create and mkdir collisions answer EEXIST and permit post-collision
+// sentinels. Missing-parent creation also returns. Non-empty removal still ends
+// the run (Refs #81), so only that case uses the absent completion record and
+// a sentinel written before the refusal to characterize the current behavior.
 // ---------------------------------------------------------------------------
 
 /// **A creating `open` under an ancestor that is not there succeeds, and its
@@ -6860,13 +6835,8 @@ fn a_symlink_in_a_parent_component_is_followed_although_the_leaf_open_is_no_foll
 /// `Err` out of `resolve` is raised and ends the run -- only an
 /// `Ok(ResolvedAction::Deny(Errno))` is answered to the tracee and resumed. The
 /// fix is that one arm, now `Ok(ResolvedAction::Deny(Errno(62)))`. This is the
-/// #81 / #156 / #161 class -- "the refusal ends the run instead of being
-/// answered" -- and it is the third member of that class living inside the one
-/// `FsOp::Open` arm of `Overlay::resolve`: #156's `"exclusive create target
-/// exists"` is eight lines above this fix and #161's `"routed open with
-/// O_APPEND"` some fifty below it, so both neighbours are `open` refusals and
-/// not descriptor ones. Only #81, `"rmdir target is not empty"`, is a namespace
-/// operation, and none of the three is a descriptor operation.
+/// same family of pathname refusals as non-empty removal (Refs #81).
+/// Exclusive-create collisions now answer EEXIST through Deny as well.
 ///
 /// **Nor is this fix in path resolution, despite being about a path flag.**
 /// `resolve_path_follow` has already returned successfully and `lookup` has

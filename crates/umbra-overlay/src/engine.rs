@@ -2956,9 +2956,9 @@ impl NamespaceResolver for Overlay {
                     // the tracee can observe.
                     //
                     // An `Err`, not `Emulate(Failure(ENOTEMPTY))`, joining the
-                    // three sibling POSIX refusals in this function
-                    // (`Mkdir`/`AlreadyExists`, absent-target/`NotFound`,
-                    // kind-mismatch/`InvalidPath`). The supervisor refuses an
+                    // sibling refusals absent-target/`NotFound` and
+                    // kind-mismatch/`InvalidPath`. Collisions use `Deny`
+                    // before prepare instead. The supervisor refuses an
                     // `Emulate` only *after* `prepare` has journaled, so a
                     // failure-shaped `Emulate` would leave a dangling `Prepare`
                     // for an unlink that never happened; and the engine has no
