@@ -21,7 +21,7 @@ that report `not implemented` on stderr and exit 1; they no longer echo their
 parsed arguments, because argv and environment carry paths and secrets.
 
 `resume` reopens an existing run and reports whether what the last session left
-can be reconciled. It does not relaunch anything — that would need checkpoint-based
+can be reconciled. It does not relaunch the program — that would need checkpoint-based
 recovery, which is unimplemented. A run that requires recovery prints a status line
 on stderr and exits nonzero, so a script cannot read success from a run it cannot
 use; a healthy run exits 0. Run enumeration is out of scope: the run ID is an
@@ -80,7 +80,7 @@ profile grants the tracee. Neither holds the run's data. It defaults to
 **`umbra resume` must be given the same value**: a reopen that cannot find the
 run's journal evidence refuses rather than reporting that the run needs no
 recovery. Storage that exposes kernel paths never reads it. `resume` requires
-neither set: it resolves nothing, rewrites nothing and launches nothing, so
+neither set: it resolves nothing, rewrites nothing and launches no program, so
 demanding capabilities it never exercises would turn an unqualified claim into a
 passing check. On macOS it also connects the platform to capture a fresh mount
 table before namespace binding, so its registry needs a platform descriptor.
@@ -150,7 +150,10 @@ Foreground terminal reads from fd 2 are supported. Background terminal reads
 from fd 2, and now stdin, encounter the existing fatal `T15` stop and CLI exit 1;
 stdin previously returned EOF. Job-control stop/continue parity is deferred.
 Routed opening of `/dev/tty` remains unsupported; local devfs pathname operations
-now receive native handling. Terminal-mode changes are not newly qualified. Existing
+now receive native handling. `pty_t1_local_terminal_read_uses_devfs` opens the
+local `/dev/tty`, polls successfully and reads the harness's six input bytes;
+it requires the same qualified macOS host as the other `isolation` pty cases.
+Terminal-mode changes are not newly qualified. Existing
 SIGWINCH, SIGCONT and SIGCHLD absorption remains a limitation.
 
 At safe stops, SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM use the

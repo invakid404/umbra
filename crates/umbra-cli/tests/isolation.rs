@@ -1743,7 +1743,8 @@ struct Pty {
 /// `umbra run … -- fixture <tracee>` as its foreground job; the harness types
 /// the case's input half a second after the tracee is ready. A terminal is
 /// never launchd's session, so #193's isolation is inert here; these pin the
-/// terminal semantics the #193 design measured on master (B-T1…B-T10).
+/// terminal semantics the #193 design measured on master (B-T1…B-T10),
+/// with local `/dev/tty` reads now delegated to devfs.
 fn pty(case: &str, tracee: &[&str]) -> Option<Pty> {
     if !qualified() {
         return None;
@@ -1817,11 +1818,20 @@ fn ended(p: &Pty, expected: &str) {
 }
 
 #[test]
-fn pty_t1_terminal_read_is_refused() {
+fn pty_t1_local_terminal_read_uses_devfs() {
     let Some(p) = pty("T1", &["ttyread"]) else {
         return;
     };
-    ended(&p, "exit:1");
+    ended(&p, "exit:0");
+    let read = p
+        .transcript
+        .lines()
+        .find(|line| line.starts_with("ISO TTYREAD "))
+        .expect("tracee reports its terminal read");
+    assert!(kv(read, "fd").is_some_and(|fd| fd >= 0), "{read}");
+    assert_eq!(kv(read, "errno"), Some(0), "{read}");
+    assert_eq!(kv(read, "poll"), Some(1), "{read}");
+    assert_eq!(kv(read, "read"), Some(6), "{read}");
 }
 
 #[test]
