@@ -973,8 +973,8 @@ fn create_parents_exclusive_and_no_mutation_during_resolve() {
     f.run(&op);
     assert!(f.shadow_root.join("new/deep/file").is_file());
     assert_eq!(
-        f.overlay.resolve(&f.process, &op).unwrap_err().kind,
-        ErrorKind::AlreadyExists
+        f.overlay.resolve(&f.process, &op).unwrap(),
+        ResolvedAction::Deny(Errno(17))
     );
     assert_eq!(
         f.overlay
@@ -2060,20 +2060,22 @@ fn symlink_rename_unlink_exclusive_and_nofollow_act_on_link_identity() {
             .unwrap(),
         ResolvedAction::Deny(Errno(62)),
     );
-    assert!(f
-        .overlay
-        .resolve(
-            &f.process,
-            &open(
-                b"link",
-                OpenFlags {
-                    create: true,
-                    exclusive: true,
-                    ..OpenFlags::default()
-                }
+    assert_eq!(
+        f.overlay
+            .resolve(
+                &f.process,
+                &open(
+                    b"link",
+                    OpenFlags {
+                        create: true,
+                        exclusive: true,
+                        ..OpenFlags::default()
+                    }
+                )
             )
-        )
-        .is_err());
+            .unwrap(),
+        ResolvedAction::Deny(Errno(17))
+    );
     f.run(&rename(b"link", b"moved"));
     assert_eq!(
         f.overlay
@@ -9111,4 +9113,86 @@ fn f311_recovery_required_still_refuses() {
     );
     assert!(f.overlay.poisoned);
     assert_eq!(f.log.lock().unwrap().records, records);
+}
+
+// Collision answers leave the existing object and journal unchanged.
+fn assert_collision_denied(op: FsOp) {
+    let mut f = Fixture::new(&[(b"existing", b"original")]);
+    let before = f.log.lock().unwrap().records.len();
+    assert_eq!(
+        f.overlay.resolve(&f.process, &op).unwrap(),
+        ResolvedAction::Deny(Errno(17))
+    );
+    assert_eq!(f.log.lock().unwrap().records.len(), before);
+    assert_eq!(f.read(b"existing").unwrap(), b"original");
+    assert!(!f.shadow_root.join("existing").exists());
+    // Resolving an unrelated operation remains possible after the denial.
+    f.overlay.resolve(&f.process, &stat(b"existing")).unwrap();
+}
+
+#[test]
+fn collision_exclusive_create_answers_eexist() {
+    assert_collision_denied(open(
+        b"existing",
+        OpenFlags {
+            write: true,
+            create: true,
+            exclusive: true,
+            ..Default::default()
+        },
+    ));
+}
+
+#[test]
+fn collision_mkdir_answers_eexist() {
+    assert_collision_denied(FsOp::Mkdir {
+        dir: DirRef::Cwd,
+        path: bytes(b"existing"),
+        mode: 0o755,
+    });
+}
+
+#[test]
+fn collision_symlink_answers_eexist() {
+    assert_collision_denied(symlink(b"existing", b"target"));
+}
+
+#[test]
+fn collision_root_exclusive_create_answers_eexist() {
+    assert_collision_denied(open(
+        b".",
+        OpenFlags {
+            write: true,
+            create: true,
+            exclusive: true,
+            ..Default::default()
+        },
+    ));
+}
+
+#[test]
+fn collision_root_mkdir_answers_eexist() {
+    assert_collision_denied(FsOp::Mkdir {
+        dir: DirRef::Cwd,
+        path: bytes(b"."),
+        mode: 0o755,
+    });
+}
+
+#[test]
+fn collision_root_symlink_answers_eexist() {
+    assert_collision_denied(symlink(b".", b"target"));
+}
+
+#[test]
+fn collision_root_unlink_remains_denied() {
+    let mut f = Fixture::new(&[]);
+    assert_eq!(
+        f.overlay
+            .resolve(&f.process, &unlink(b"."))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Denied
+    );
+    assert!(f.log.lock().unwrap().records.is_empty());
 }

@@ -238,7 +238,9 @@ the outcome and commit or abort. Not every operation reaches the kernel: when th
 namespace answers `resolve` with a refusal for the tracee, `deny_to_tracee`
 emulates that errno into the return register and resumes, so no intent is
 journalled, no rewrite is prepared and the syscall never executes. Its call sites share that implementation, and the refusals that reach it are
-enumerated over it in `src/events.rs`. A kernel errno is an observed outcome, not
+enumerated over it in `src/events.rs`. Overlay collision answers use this path
+for existing-target exclusive creates, mkdirs and symlink creates, including
+namespace-root targets. A kernel errno is an observed outcome, not
 an
 interception failure: it is aborted as `AbortReason::KernelRefused(errno)`, which
 the namespace reconciles instead of poisoning, so the tracee is resumed and the

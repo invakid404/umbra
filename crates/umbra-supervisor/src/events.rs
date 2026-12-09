@@ -963,7 +963,12 @@ impl Supervisor {
         //    denial mutates nothing, so a mutating open of a looping path gets
         //    the same answer.
         //
-        // A seventh tracee-visible refusal exists and deliberately does *not*
+        // 10. `EEXIST` for an exclusive create, mkdir or symlink create on an
+        //     existing target, including the namespace root. Overlay answers
+        //     before operation-ID allocation and prepare, so no collision
+        //     intent is journaled and the existing object remains unchanged.
+        //
+        // Another tracee-visible refusal exists and deliberately does *not*
         // reach this point: a bad `fstat` output pointer is bound and answered
         // above, before `set_routed_request`, because skipping `resolve` after
         // binding a routing request would strand it. It answers through the

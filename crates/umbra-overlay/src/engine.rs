@@ -2834,7 +2834,11 @@ impl NamespaceResolver for Overlay {
             Err(e) => return self.hidden_or(e, mutation),
         };
         let existing = absent(self.lookup(&path))?;
-        if mutation && path.as_bytes().is_empty() {
+        // These operations reach their collision checks even at the root,
+        // which always exists. Symlink target validation retains precedence.
+        let collision_operation = matches!(operation, FsOp::Mkdir { .. } | FsOp::Symlink { .. })
+            || matches!(operation, FsOp::Open { flags, .. } if flags.create && flags.exclusive);
+        if mutation && path.as_bytes().is_empty() && !collision_operation {
             return Err(error(ErrorKind::Denied, "cannot mutate namespace root"));
         }
         let mut destination = None;
@@ -2845,10 +2849,9 @@ impl NamespaceResolver for Overlay {
                         .hidden_or(error(ErrorKind::NotFound, "open target absent"), mutation);
                 }
                 if existing.is_some() && flags.create && flags.exclusive {
-                    return Err(error(
-                        ErrorKind::AlreadyExists,
-                        "exclusive create target exists",
-                    ));
+                    // EEXIST is 17 on Darwin and Linux. Deny answers before
+                    // operation-ID allocation and prepare, so nothing is journaled.
+                    return Ok(ResolvedAction::Deny(Errno(17)));
                 }
                 if let Some((stat, _)) = &existing {
                     if stat.kind == ObjectKind::LogicalSymlink {
@@ -2923,12 +2926,12 @@ impl NamespaceResolver for Overlay {
                     ));
                 }
                 if existing.is_some() {
-                    return Err(error(ErrorKind::AlreadyExists, "symlink target exists"));
+                    return Ok(ResolvedAction::Deny(Errno(17))); // EEXIST, before prepare
                 }
             }
             FsOp::Mkdir { .. } => {
                 if existing.is_some() {
-                    return Err(error(ErrorKind::AlreadyExists, "mkdir target exists"));
+                    return Ok(ResolvedAction::Deny(Errno(17))); // EEXIST, before prepare
                 }
             }
             FsOp::Unlink { directory, .. } => {
@@ -2953,9 +2956,9 @@ impl NamespaceResolver for Overlay {
                     // the tracee can observe.
                     //
                     // An `Err`, not `Emulate(Failure(ENOTEMPTY))`, joining the
-                    // three sibling POSIX refusals in this function
-                    // (`Mkdir`/`AlreadyExists`, absent-target/`NotFound`,
-                    // kind-mismatch/`InvalidPath`). The supervisor refuses an
+                    // sibling refusals absent-target/`NotFound` and
+                    // kind-mismatch/`InvalidPath`. Collisions use `Deny`
+                    // before prepare instead. The supervisor refuses an
                     // `Emulate` only *after* `prepare` has journaled, so a
                     // failure-shaped `Emulate` would leave a dangling `Prepare`
                     // for an unlink that never happened; and the engine has no

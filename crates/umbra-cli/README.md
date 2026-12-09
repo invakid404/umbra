@@ -296,6 +296,14 @@ commands report their captured stderr before any required run-ID parse. Cleanup
 uses an emitted prepared ID even when that status assertion fails; without one,
 it touches no directory in the shared NFS mount.
 
+The local collision cases additionally require `UMBRA_EEXIST_LOCAL_PATH` to name
+`experiments/fixtures/umbra-eexist-local.c` compiled as an executable. They seed
+existing targets before launch, require EEXIST and later writes, and reopen the
+completed run with `resume`. Resume must report no reconciliation and leave the
+journal and stored objects unchanged; it does not restore process execution.
+The native CI job binds this fixture before both the exact collision selections
+and the whole fixture suite.
+
 `tests/child_retention.rs` qualifies #274 on the same production CLI/local
 storage path. Its native control waits for 200 successful children; the
 supervised census samples provider fds and direct child zombies three seconds
@@ -390,7 +398,7 @@ invocation, each against its own freshly seeded workspace.
 ([#114](https://github.com/invakid404/umbra/issues/114)). Bare `mkdir(2)` joined
 the tracer's stub table, so the call is intercepted instead of reaching the
 kernel — and then it is **emulated, not rewritten**. `Overlay::resolve` answers
-`FsOp::Mkdir` with `success()`, which is `ResolvedAction::Emulate`, above both
+`FsOp::Mkdir` on an absent target with `success()`, which is `ResolvedAction::Emulate`, above both
 the routed fallthrough and the `_ => self.rewrite(…)` arm; the directory is
 created through `StorageOperation::Create` in `prepare`. The repo carries a test
 whose name is the whole finding:

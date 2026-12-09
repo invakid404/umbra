@@ -44,6 +44,16 @@ Unbound engines return `InvalidState`.
 <!-- memoria:section id="mvp-behavior" files="src/engine.rs" guidance="../../docs/guides/reviewing-provider-ops.md" -->
 ## MVP behavior
 
+Existing-target exclusive creates, mkdirs and symlink creates answer `EEXIST`
+through `ResolvedAction::Deny`, including when the target is the namespace root.
+Symlink target-length validation still precedes collision handling. Other root
+mutations retain their refusal. The answer precedes operation-ID allocation and
+prepare, so it leaves the existing object unchanged and adds no journal intent.
+Local and routed collision tests require subsequent writes and clean completion;
+local tests also resume the completed run and compare journal and object bytes.
+Resume does not restore a lost process or promise exactly-once syscall delivery.
+
+
 `resolve` performs lookups and plans actions without mutating storage or journal.
 Only the most recently resolved plan can be prepared. Calls are serialized through
 `resolve -> prepare -> observe_result -> commit` (or `abort`); logical reads and
@@ -195,11 +205,11 @@ new resolutions are blocked while a transaction is pending.
   Refusing at `resolve` keeps the journal and the overlay session clean, but it
   does **not** hand the tracee an errno: it ends the run. `Fchownat` is
   `Materialise`, so `mutation` is true, and the non-mutating outcomes above have
-  no equivalent on the mutation path — every other `resolve` error propagates and
-  marks the run recovery-required, and the `!mutation` guard on the whiteout
-  denial is what keeps it off this path. The one exception is the link-loop
-  refusal, which `hidden_or` answers on the mutation path too because a denial
-  mutates nothing. That covers both refusals above plus an absent
+  no equivalent for these ownership refusals — their `resolve` errors propagate and
+  mark the run recovery-required, and the `!mutation` guard on the whiteout
+  denial keeps it off this path. Link-loop refusals are answered by `hidden_or`
+  on the mutation path too because a denial mutates nothing. That covers both
+  refusals above plus an absent
   target, and it is sharper than a non-mutating probe, which either resumes as
   host passthrough (truly absent) or is answered with a clean `ENOENT`
   (whiteout-hidden). The shapes ordinary
@@ -210,6 +220,8 @@ new resolutions are blocked while a transaction is pending.
   every `fchownat` ended the run at decode — but it is the current ceiling on how
   useful mediated `fchownat` is, and lifting it needs ownership-preserving
   copy-up.
+
+  Existing-target creation collisions separately answer `EEXIST` before prepare.
 
   The journaled `JournalIntent::Chown` carries the logical path and a `copy_up`
   flag, not just an object id: `object` is read before copy-up, so for a base-only
