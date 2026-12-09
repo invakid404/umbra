@@ -10,7 +10,8 @@ static int boundary(const char *kind, const char *ordinary, const char *special)
     const char *source = from_dev ? special : ordinary;
     const char *destination = from_dev ? ordinary : special;
     int result = strncmp(kind, "rename-", 7) == 0
-        ? rename(source, destination) : link(source, destination);
+        ? renameat(AT_FDCWD, source, AT_FDCWD, destination)
+        : linkat(AT_FDCWD, source, AT_FDCWD, destination, 0);
     int error = errno;
     fprintf(stderr, "%s result=%d errno=%d\n", kind, result, error);
     if (result != -1 || error != EXDEV) return 30;
@@ -23,7 +24,7 @@ static int access_probe(void) {
     const char *paths[] = {"/dev/null", "/dev/urandom", "/dev"};
     for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
         errno = 0;
-        int result = access(paths[i], R_OK);
+        int result = faccessat(AT_FDCWD, paths[i], R_OK, 0);
         printf("access %s result=%d errno=%d\n", paths[i], result, errno);
     }
     puts("special-mount-continued");
@@ -77,11 +78,11 @@ static int disposable_probe(const char *kind, const char *path) {
         if (fd >= 0) {
             close(fd);
             // Only our successfully created O_EXCL fixture can be removed.
-            if (unlink(path)) { perror("fixture cleanup"); return 60; }
+            if (unlinkat(AT_FDCWD, path, 0)) { perror("fixture cleanup"); return 60; }
         }
         printf("create result=%d errno=%d\n", fd < 0 ? -1 : 0, error);
     } else {
-        int result = unlink(path);
+        int result = unlinkat(AT_FDCWD, path, 0);
         int error = result < 0 ? errno : 0;
         printf("unlink result=%d errno=%d\n", result, error);
     }

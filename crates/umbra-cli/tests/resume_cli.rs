@@ -123,7 +123,14 @@ fn registry_file(path: &Path, storage_root: &Path, bins: &(PathBuf, PathBuf)) {
         umbra_core::provider::PROTOCOL_VERSION,
         bytes_array(bins.1.as_os_str().as_bytes()),
     );
-    let body = format!(r#"{{"timeout_ms":5000,"providers":{{{storage},{journal}}}}}"#);
+    let platform_bin = provider_bin("umbra-platform-macos")
+        .expect("resume mount capture requires the platform provider");
+    let platform = format!(
+        r#""platform":{{"id":"macos","role":"platform","protocol_version":{},"executable":[{}],"capabilities":[],"options":[]}}"#,
+        umbra_core::provider::PROTOCOL_VERSION,
+        bytes_array(platform_bin.as_os_str().as_bytes()),
+    );
+    let body = format!(r#"{{"timeout_ms":5000,"providers":{{{storage},{journal},{platform}}}}}"#);
     let mut file = std::fs::File::create(path).unwrap();
     file.write_all(body.as_bytes()).unwrap();
 }

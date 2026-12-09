@@ -4,6 +4,8 @@ use serde_json::{json, Value};
 use std::{os::unix::ffi::OsStrExt, path::Path, process::Command};
 
 fn special_mount(case: &str) {
+    let check_resume = case == "lifecycle";
+    let case = if check_resume { "io" } else { case };
     if std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
         eprintln!(
             "SKIP: special_mount requires UMBRA_INTEGRATION_REQUIRED and debugger permission"
@@ -101,6 +103,34 @@ fn special_mount(case: &str) {
     }
     assert_eq!(std::fs::read(&ordinary).unwrap(), b"unchanged");
     assert!(!Path::new(&special).exists());
+    if check_resume {
+        let id = stderr
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("umbra: run ")
+                    .and_then(|line| line.strip_suffix(" prepared"))
+            })
+            .expect("fresh run reports its prepared identity");
+        let outcome = umbra_supervisor::run::resume(umbra_supervisor::run::ResumeSpec {
+            registry: serde_json::from_value(registry).unwrap(),
+            run_id: umbra_core::RunId(uuid::Uuid::parse_str(id).unwrap()),
+            workspace,
+            persistence: umbra_supervisor::run::RunPersistence::LocalDevelopment,
+            state_root: root.join("state"),
+        })
+        .unwrap();
+        assert!(
+            outcome.captured_mount_count > 0,
+            "resume did not capture mounts"
+        );
+        assert!(!outcome.recovery_required);
+        assert_eq!(std::fs::read(&ordinary).unwrap(), b"unchanged");
+    }
+}
+
+#[test]
+fn fresh_and_resumed_runs_capture_mount_table() {
+    special_mount("lifecycle");
 }
 
 #[test]
