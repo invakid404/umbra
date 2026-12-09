@@ -24,7 +24,7 @@ pub struct RunArgs {
     /// Host directory approved as this run's workspace.
     #[arg(long, default_value = ".", value_name = "PATH")]
     pub workspace: PathBuf,
-    /// Where a routed run keeps its journal and its one host write allowance.
+    /// Where a routed run keeps its journal and ordinary-volume write allowance.
     /// See `commands::default_state_root`; `umbra resume` must be given the same
     /// value. Ignored by storage that exposes kernel-visible run paths.
     #[arg(long, value_name = "PATH")]

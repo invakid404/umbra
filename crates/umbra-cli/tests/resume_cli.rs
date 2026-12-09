@@ -91,6 +91,8 @@ fn provider_bin(name: &str) -> Option<PathBuf> {
 /// Both provider executables, or `None` when either is absent and skipping is
 /// allowed. Probed together so a test skips as a whole rather than half-running.
 fn providers() -> Option<(PathBuf, PathBuf)> {
+    #[cfg(target_os = "macos")]
+    provider_bin("umbra-platform-macos")?;
     Some((
         provider_bin("umbra-storage-local")?,
         provider_bin("umbra-journal-file")?,
@@ -123,14 +125,19 @@ fn registry_file(path: &Path, storage_root: &Path, bins: &(PathBuf, PathBuf)) {
         umbra_core::provider::PROTOCOL_VERSION,
         bytes_array(bins.1.as_os_str().as_bytes()),
     );
-    let platform_bin = provider_bin("umbra-platform-macos")
-        .expect("resume mount capture requires the platform provider");
-    let platform = format!(
-        r#""platform":{{"id":"macos","role":"platform","protocol_version":{},"executable":[{}],"capabilities":[],"options":[]}}"#,
-        umbra_core::provider::PROTOCOL_VERSION,
-        bytes_array(platform_bin.as_os_str().as_bytes()),
-    );
-    let body = format!(r#"{{"timeout_ms":5000,"providers":{{{storage},{journal},{platform}}}}}"#);
+    #[cfg(target_os = "macos")]
+    let platform = {
+        let platform_bin = provider_bin("umbra-platform-macos")
+            .expect("platform prerequisite checked before creating the registry");
+        format!(
+            r#","platform":{{"id":"macos","role":"platform","protocol_version":{},"executable":[{}],"capabilities":[],"options":[]}}"#,
+            umbra_core::provider::PROTOCOL_VERSION,
+            bytes_array(platform_bin.as_os_str().as_bytes()),
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let platform = "";
+    let body = format!(r#"{{"timeout_ms":5000,"providers":{{{storage},{journal}{platform}}}}}"#);
     let mut file = std::fs::File::create(path).unwrap();
     file.write_all(body.as_bytes()).unwrap();
 }

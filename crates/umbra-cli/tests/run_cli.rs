@@ -325,12 +325,10 @@ fn repeated_environment_names_are_rejected_across_both_flags() {
 /// A registry that clears every check `run` can make before it opens a
 /// connection, so the first thing able to fail is the provider spawn itself.
 ///
-/// `storage` is the nonexistent one: `run` connects storage first
-/// (`umbra-supervisor/src/run.rs:511-514`), before the journal and long before
-/// the platform, so naming a missing storage executable is what reaches the
-/// spawn. A declared capability is operator-written JSON — a claim, not
+/// `platform` is the nonexistent one: local preparation captures the mount
+/// table before connecting storage. A declared capability is operator-written JSON — a claim, not
 /// evidence — which is exactly why this registry parses and admits.
-fn registry_naming_a_missing_storage_executable(path: &std::path::Path) {
+fn registry_naming_a_missing_platform_executable(path: &std::path::Path) {
     let executable = |path: &str| {
         path.bytes()
             .map(|b| b.to_string())
@@ -350,14 +348,14 @@ fn registry_naming_a_missing_storage_executable(path: &std::path::Path) {
             descriptor(
                 "local",
                 "storage",
-                "/nonexistent/umbra-storage-local",
+                "/bin/true",
                 r#""local-development-v1","experimental-open-rewrite-v1""#
             ),
             descriptor("file", "journal", "/bin/true", ""),
             descriptor(
                 "macos",
                 "platform",
-                "/bin/true",
+                "/nonexistent/umbra-platform",
                 r#""sandboxed-stopped-launch-v1","experimental-syscall-rewrite-v1""#
             ),
         ]
@@ -371,7 +369,7 @@ fn registry_naming_a_missing_storage_executable(path: &std::path::Path) {
 fn a_missing_backend_executable_fails_without_installing_or_asking() {
     let dir = scratch("missing-backend");
     let path = dir.join("registry.json");
-    registry_naming_a_missing_storage_executable(&path);
+    registry_naming_a_missing_platform_executable(&path);
     let (code, stdout, stderr) = run(&[
         "run",
         "--registry",
@@ -393,7 +391,11 @@ fn a_missing_backend_executable_fails_without_installing_or_asking() {
     assert!(stderr.contains("provider.transport"), "{stderr}");
     assert!(
         stderr.contains("StorageUnavailable"),
-        "the storage role is named as unavailable: {stderr}"
+        "the provider connection is unavailable: {stderr}"
+    );
+    assert!(
+        stderr.contains("os error 2"),
+        "missing executable: {stderr}"
     );
     // No run was prepared, so nothing was opened and there is nothing to clean.
     assert!(!stderr.contains(" prepared"), "{stderr}");
