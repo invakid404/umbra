@@ -882,6 +882,12 @@ impl Entry {
     /// The owner's validated topology determines whether an external caller
     /// exists; providers do not launch descendants or install role watches.
     pub fn complete_provider_startup(&mut self) -> io::Result<()> {
+        self.publish_provider_readiness()?;
+        self.await_provider_go()
+    }
+
+    /// Publish provider readiness before read-only namespace preparation.
+    pub fn publish_provider_readiness(&mut self) -> io::Result<()> {
         if self.role != Role::Provider || !self.descendants.is_empty() {
             return Err(invalid("provider startup used by another role"));
         }
@@ -897,6 +903,11 @@ impl Entry {
             self.wait_for_bootstrap(&readiness)?;
         }
         drop(readiness);
+        Ok(())
+    }
+
+    /// Finish provider startup once namespace preparation and arming complete.
+    pub fn await_provider_go(&mut self) -> io::Result<()> {
         while !self.await_go(u64::MAX)? {
             self.wait_for_preparation(None)?;
         }

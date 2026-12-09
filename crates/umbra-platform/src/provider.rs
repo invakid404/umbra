@@ -46,6 +46,15 @@ impl Drop for LaunchRequestDeadline {
 /// Bounded polling is negotiated by capability; legacy messages remain supported.
 #[derive(Serialize, Deserialize)]
 pub enum Request {
+    /// Prepare operands for a local host operation.
+    PrepareLocalHost {
+        /// Stopped program thread.
+        thread: ThreadId,
+        /// Original operation and resolved operands.
+        operation: umbra_core::PhysicalOperation,
+    },
+    /// Capture the current platform mount table.
+    MountTable,
     /// One-shot ancillary descriptor adoption; its ordered response is the ACK.
     AdoptStdio,
     /// Freeze the provider's complete resource inventory.
@@ -157,6 +166,8 @@ pub enum Request {
 /// Owned method results, including buffers copied only after response validation.
 #[derive(Serialize, Deserialize)]
 pub enum Response {
+    /// Copied platform mount table.
+    MountTable(Vec<umbra_core::special_mount::Mount>),
     /// Frozen inventory, not a completion acknowledgment.
     ShutdownAccepted(umbra_core::shutdown::Accepted),
     /// Terminal closure progress.
@@ -563,6 +574,28 @@ impl TraceBackend for Control {
     }
 }
 impl TraceControl for Control {
+    fn prepare_local_host(
+        &mut self,
+        thread: ThreadId,
+        operation: umbra_core::PhysicalOperation,
+    ) -> Result<PreparedRewrite> {
+        match call(
+            &self.client,
+            &Request::PrepareLocalHost {
+                thread,
+                operation: operation.clone(),
+            },
+        )? {
+            Response::Prepared(plan) if plan.operation == operation => Ok(plan),
+            _ => Err(protocol_error("platform.prepare_local_host response")),
+        }
+    }
+    fn mount_table(&mut self) -> Result<Vec<umbra_core::special_mount::Mount>> {
+        match call(&self.client, &Request::MountTable)? {
+            Response::MountTable(mounts) => Ok(mounts),
+            _ => Err(protocol_error("platform.mount_table response")),
+        }
+    }
     fn begin_shutdown(&mut self, nonce: umbra_core::shutdown::Nonce) -> Result<shutdown::Start> {
         if Rc::strong_count(&self.client) != 1 {
             return Err(protocol_error(
@@ -876,6 +909,10 @@ fn control_request(control: &mut dyn TraceControl, request: Request) -> Result<R
         Request::SetRegisters { thread, regs } => control
             .set_registers(thread, &regs)
             .map(|()| Response::Unit),
+        Request::PrepareLocalHost { thread, operation } => control
+            .prepare_local_host(thread, operation)
+            .map(Response::Prepared),
+        Request::MountTable => control.mount_table().map(Response::MountTable),
         Request::Resume(command) => control.resume(command).map(|()| Response::Unit),
         Request::Quiesce(process) => control.quiesce(process).map(Response::Quiesced),
         Request::Terminate { process, policy } => {
@@ -1190,6 +1227,26 @@ pub fn serve_session(mut connection: Connection, mut platform: PlatformSession) 
     result.map(|_| ())
 }
 
+/// Serve the single read-only mount request needed before managed namespace
+/// binding. No launch, memory access, or mutation is admitted before Go.
+pub fn serve_preparation_mount_table(
+    connection: &mut Connection,
+    control: &mut dyn TraceControl,
+) -> Result<()> {
+    connection.begin();
+    let Frame::Request { id, payload } = connection.receive_request()? else {
+        return Err(protocol_error("expected preparation mount request"));
+    };
+    if !matches!(wire::decode::<Request>(&payload)?, Request::MountTable) {
+        return Err(protocol_error("only mount capture is allowed before Go"));
+    }
+    let result = control.mount_table().map(Response::MountTable);
+    connection.send(&Frame::Response {
+        id,
+        result: result.and_then(|response| wire::encode(&response)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1305,6 +1362,21 @@ mod tests {
         }
     }
     struct FakeControl;
+    #[test]
+    fn preparation_exchange_rejects_non_mount_requests() {
+        let (left, right) = UnixStream::pair().unwrap();
+        let mut peer = Connection::new(left, Duration::from_secs(2));
+        peer.begin();
+        peer.send(&Frame::Request {
+            id: 1,
+            payload: wire::encode(&Request::NextEvent).unwrap(),
+        })
+        .unwrap();
+        let mut connection = Connection::new(right, Duration::from_secs(2));
+        let error = serve_preparation_mount_table(&mut connection, &mut FakeControl).unwrap_err();
+        assert!(error.context.contains("only mount capture"));
+    }
+
     impl TraceBackend for FakeControl {
         fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
             Err(UmbraError::not_implemented("fake.launch"))

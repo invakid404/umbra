@@ -200,6 +200,8 @@ pub struct ResumeSpec {
 /// reopen that could not be performed at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeOutcome {
+    /// Number of mount entries freshly captured before binding this resume.
+    pub captured_mount_count: usize,
     /// Stable run identity; independent of the physical mount root.
     pub run_id: RunId,
     /// `bind` classified this run as requiring recovery and poisoned the session.
@@ -311,9 +313,8 @@ fn host_label() -> String {
 /// `--experimental` acknowledgement, the `RunLaunch` shape, storage's
 /// `experimental-open-rewrite-v1` (it qualifies kernel-visible rewrite targets)
 /// and the two platform capabilities. A reopen resolves nothing, rewrites
-/// nothing, launches nothing and never connects the platform role, so requiring
-/// those would turn an unqualified claim into a passing check -- the shape this
-/// codebase refuses elsewhere. `validate` adds them; `resume` does not.
+/// nothing and launches nothing. It connects the platform only to capture a
+/// fresh mount table; launch capabilities remain a `validate` requirement.
 ///
 /// `operation` labels the caller so an error from a `umbra resume` invocation
 /// does not claim to come from `run`.
@@ -982,7 +983,7 @@ mod unix {
         }
         validate(&spec)?;
         stage("worker-validation-end");
-        let launch_stdio = umbra_core::launch_stdio::LaunchStdio::capture()?;
+        let mut launch_stdio = Some(umbra_core::launch_stdio::LaunchStdio::capture()?);
         let mut observer = spec.observer.take();
         let RunLaunch::Command(command) = spec.launch.clone() else {
             unreachable!("validated above");
@@ -1268,6 +1269,46 @@ mod unix {
             }
         }
 
+        let mut prepared_platform = None;
+        let captured = (|| -> Result<Vec<umbra_core::special_mount::Mount>> {
+            #[cfg(target_os = "macos")]
+            if let Some(startup) = startup.as_mut() {
+                let client = startup.client.as_mut().ok_or_else(|| {
+                    error(
+                        ErrorKind::InvalidState,
+                        "run.mounts",
+                        "platform connection missing before binding",
+                    )
+                })?;
+                return match client.call::<_, umbra_platform::provider::Response>(
+                    &umbra_platform::provider::Request::MountTable,
+                )? {
+                    umbra_platform::provider::Response::MountTable(mounts) => Ok(mounts),
+                    _ => Err(error(
+                        ErrorKind::ProtocolMismatch,
+                        "run.mounts",
+                        "unexpected mount-table response",
+                    )),
+                };
+            }
+            let mut platform = umbra_platform::provider::connect_with_stdio(
+                spec.registry.get("platform")?,
+                timeout,
+                launch_stdio.take().expect("stdio captured once"),
+            )?;
+            let mounts = platform.control.mount_table()?;
+            prepared_platform = Some(platform);
+            Ok(mounts)
+        })();
+        let mounts = match captured {
+            Ok(mounts) => mounts,
+            Err(e) => {
+                let e = with_cleanup(e, journal.close());
+                let e = with_cleanup(e, storage.release_writer(&lease));
+                return Err(with_cleanup(e, storage.close_run()));
+            }
+        };
+
         // From here the namespace owns storage and journal; failures go through
         // its own fail path so one owner decides what is released.
         let (journal, terminal_journal) =
@@ -1291,7 +1332,7 @@ mod unix {
             recovery,
             lease: lease.clone(),
         };
-        let base = Box::new(HostReadOnlyBase::new(inventory.clone()));
+        let base = Box::new(HostReadOnlyBase::new(inventory.clone()).with_mounts(mounts));
         if let Err(e) = namespace.bind(session, base) {
             // Nothing has launched, so the tree is trivially gone.
             return Err(fail(namespace, run_id, e, true));
@@ -1341,13 +1382,13 @@ mod unix {
                 sandbox: SandboxRequirement::Required(profile),
             })
         })();
+        stage("namespace-prepared");
         let launch_spec = match prepared {
             Ok(spec) => spec,
             Err(e) => return Err(fail(namespace, run_id, e, true)),
         };
 
         let namespace: crate::namespace_owner::NamespaceOwner = namespace.into();
-        stage("namespace-prepared");
         #[cfg(target_os = "macos")]
         let (namespace, platform_result) = if let Some(mut startup) = startup.take() {
             let crate::namespace_owner::NamespaceOwner::Unmanaged(raw) = namespace else {
@@ -1397,25 +1438,21 @@ mod unix {
                 client,
                 timeout,
                 Box::new(cleanup),
-                launch_stdio,
+                launch_stdio.take().expect("managed stdio not yet adopted"),
             );
             (namespace, platform)
         } else {
             (
                 namespace,
-                umbra_platform::provider::connect_with_stdio(
-                    spec.registry.get("platform")?,
-                    timeout,
-                    launch_stdio,
-                ),
+                Ok(prepared_platform
+                    .take()
+                    .expect("platform captured before binding")),
             )
         };
         #[cfg(not(target_os = "macos"))]
-        let platform_result = umbra_platform::provider::connect_with_stdio(
-            spec.registry.get("platform")?,
-            timeout,
-            launch_stdio,
-        );
+        let platform_result = Ok(prepared_platform
+            .take()
+            .expect("platform captured before binding"));
         let platform = match platform_result {
             Ok(platform) => platform,
             Err(e) => return Err(fail(namespace, run_id, e, true)),
@@ -1685,6 +1722,12 @@ mod unix {
         let immutable_base = inventory.contract();
 
         let timeout = spec.registry.timeout_ms;
+        // Capture before acquiring storage or a lease: failure owns no run resources.
+        let mut platform =
+            umbra_platform::provider::connect(spec.registry.get("platform")?, timeout)?;
+        let mounts = platform.control.mount_table()?;
+        let captured_mount_count = mounts.len();
+
         let mut storage: Box<dyn Storage> = Box::new(umbra_storage::provider::Proxy::connect(
             spec.registry.get("storage")?,
             timeout,
@@ -1862,7 +1905,7 @@ mod unix {
             recovery,
             lease,
         };
-        let base = Box::new(HostReadOnlyBase::new(inventory));
+        let base = Box::new(HostReadOnlyBase::new(inventory).with_mounts(mounts));
         if let Err(e) = namespace.bind(session, base) {
             // A refused bind owns nothing yet, and nothing launched.
             return Err(fail(namespace, run_id, e, true));
@@ -1895,6 +1938,7 @@ mod unix {
         closed?;
 
         Ok(ResumeOutcome {
+            captured_mount_count,
             run_id,
             recovery_required,
             unfinished,

@@ -497,6 +497,9 @@ impl Supervisor {
     }
 
     fn retire_native_entries(&mut self, task: TaskId, thread: Option<ThreadId>) -> Result<()> {
+        self.local_host.retain(|owner, (owner_task, _)| {
+            *owner_task != task || thread.is_some_and(|thread| thread != *owner)
+        });
         let matches = |entry: &crate::native_admission::Entry| {
             entry.task == task && thread.is_none_or(|thread| thread == entry.thread)
         };
@@ -979,6 +982,29 @@ impl Supervisor {
         if let ResolvedAction::Deny(errno) = action {
             return self.deny_to_tracee(thread, &mut registers, errno);
         }
+        if let ResolvedAction::LocalHost(physical) = &action {
+            self.service_renewal()?;
+            let plan = self
+                .platform
+                .control
+                .prepare_local_host(thread, physical.clone())?;
+            for write in &plan.memory_writes {
+                self.service_renewal()?;
+                self.platform
+                    .control
+                    .write_memory(task, write.address, &write.bytes)?;
+            }
+            self.platform.abi.apply_rewrite(&mut registers, &plan)?;
+            self.platform.control.set_registers(thread, &registers)?;
+            if self.local_host.insert(thread, (task, plan)).is_some() {
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "supervisor.local_host",
+                    "thread already owns a native completion frame",
+                ));
+            }
+            return self.resume_thread(thread);
+        }
         let id = OperationId(Uuid::new_v4());
         self.service_renewal()?;
         let prepared = self.namespace.prepare(id, &action)?;
@@ -990,6 +1016,11 @@ impl Supervisor {
                 crate::native_admission::Slot::PreparedOwner(entry.clone(), id);
         }
         match &prepared.action {
+            ResolvedAction::LocalHost(_) => Err(error(
+                ErrorKind::InvalidState,
+                "supervisor.local_host",
+                "native operation reached namespace preparation",
+            )),
             ResolvedAction::Rewrite(physical) => {
                 self.apply_rewrite(task, thread, &mut registers, physical, &operation)?;
                 self.resume_thread(thread)
@@ -1897,6 +1928,17 @@ impl Supervisor {
         outcome: OperationOutcome,
     ) -> Result<()> {
         self.track_thread(task, thread, StopReason::SyscallExit)?;
+        if let Some((owner, _frame)) = self.local_host.remove(&thread) {
+            if owner != task || self.operations.contains_key(&thread) {
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "supervisor.local_host",
+                    "native completion ownership mismatch",
+                ));
+            }
+            // The kernel return registers, including errno/carry, stand untouched.
+            return self.resume_thread(thread);
+        }
         let Some(id) = self.operations.remove(&thread) else {
             // An exit for a call we never intercepted: nothing was rewritten, so
             // the kernel result stands as-is.

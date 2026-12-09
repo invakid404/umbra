@@ -141,9 +141,7 @@ mod tests {
             .filter(|line| line.trim_start().starts_with("(allow file-write"))
             .collect();
         // The extra grant is tied to the object's filesystem, not its path.
-        assert!(source.contains(
-            r#"(with-filter (filesystem-name "devfs") (allow file-write*))"#
-        ));
+        assert!(source.contains(r#"(with-filter (filesystem-name "devfs") (allow file-write*))"#));
         assert_eq!(
             writes,
             vec![r#"(allow file-write* (subpath "/runs/a/root"))"#]

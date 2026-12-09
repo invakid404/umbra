@@ -32,6 +32,7 @@ use umbra_storage::Storage;
 
 /// Approved workspace inventory and the read-only base built from it.
 pub mod base;
+pub use umbra_core::special_mount;
 /// The production directory encoder and its per-syscall buffer binding.
 pub mod directory;
 mod events;
@@ -360,6 +361,8 @@ pub struct Supervisor {
     root_status: Option<ExitStatus>,
     renew_at: Option<Instant>,
     operations: BTreeMap<ThreadId, OperationId>,
+    // Transient operand plans only: these never acquire journal operation IDs.
+    local_host: BTreeMap<ThreadId, (TaskId, umbra_core::PreparedRewrite)>,
     native_admission: native_admission::Admission,
     filesystem_sequence: u64,
     filesystem_queries: crate::filesystem::FilesystemQueries,
@@ -511,6 +514,7 @@ impl Supervisor {
             root_status: None,
             renew_at: None,
             operations: BTreeMap::new(),
+            local_host: BTreeMap::new(),
             native_admission: native_admission::Admission::default(),
             filesystem_sequence: 0,
             filesystem_queries: Default::default(),

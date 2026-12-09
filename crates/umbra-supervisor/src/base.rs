@@ -4,8 +4,16 @@
 //! module supplies that base as a **frozen read-only view of the host
 //! filesystem**: bounded `std::fs` reads, no writes, no symlink rewriting, and a
 //! physical mapping that hands the kernel back the very path it was already
-//! opening. Freezing is enforced by the installed sandbox — a tracee may write
-//! only inside its own run root — not by copying the host.
+//! opening. The installed sandbox confines ordinary-volume writes to the run
+//! root. It also permits writes to devfs objects by filesystem identity.
+//!
+//! Local resolution delegates selected mount operations before base conversion,
+//! preparation, or journaling. The platform captures mounts at preparation and
+//! again at resume. Mount topology and devfs contents are assumed stable within
+//! a run; root-level changes during the run are outside this contract.
+//! Routed operations and special entries on ordinary volumes retain the base
+//! refusals. Native chdir does not update the tracked cwd (Refs #133), and
+//! special-directory-fd relative operations retain existing handling.
 //!
 //! Separately, the *approved workspace* is inventoried before the run opens and
 //! re-inventoried immediately before launch. That inventory supplies the run's
@@ -235,12 +243,22 @@ fn join_relative(root: &Path, relative: &[u8]) -> PathBuf {
 /// the host cannot change during the run comes from the installed sandbox.
 pub struct HostReadOnlyBase {
     inventory: WorkspaceInventory,
+    mounts: Vec<umbra_core::special_mount::Mount>,
 }
 
 impl HostReadOnlyBase {
     /// Wrap an already-captured approved workspace inventory. No I/O occurs here.
     pub fn new(inventory: WorkspaceInventory) -> Self {
-        Self { inventory }
+        Self {
+            inventory,
+            mounts: Vec::new(),
+        }
+    }
+
+    /// Attach the platform snapshot captured for this preparation or resume.
+    pub fn with_mounts(mut self, mounts: Vec<umbra_core::special_mount::Mount>) -> Self {
+        self.mounts = mounts;
+        self
     }
 
     /// The inventory this base was frozen against.
@@ -310,6 +328,26 @@ fn not_found(operation: &str, path: &Path, e: std::io::Error) -> UmbraError {
 }
 
 impl Base for HostReadOnlyBase {
+    fn mounts(&self) -> &[umbra_core::special_mount::Mount] {
+        &self.mounts
+    }
+
+    fn host_entry(&mut self, path: &StoragePath) -> Result<umbra_overlay::HostEntry> {
+        let host = self.host_path(path)?;
+        let metadata =
+            fs::symlink_metadata(&host).map_err(|e| not_found("base.host_entry", &host, e))?;
+        let link = if metadata.is_symlink() {
+            let target =
+                fs::read_link(&host).map_err(|e| not_found("base.host_entry", &host, e))?;
+            Some(BytePath::new(target.as_os_str().as_bytes().to_vec())?)
+        } else {
+            None
+        };
+        Ok(umbra_overlay::HostEntry {
+            directory: metadata.is_dir(),
+            link,
+        })
+    }
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat> {
         let host = self.host_path(path)?;
         let metadata = fs::symlink_metadata(&host).map_err(|e| not_found("base.stat", &host, e))?;

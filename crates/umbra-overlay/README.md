@@ -21,6 +21,22 @@ Construction does no I/O. The owner must call `NamespaceSession::bind` with:
   session and validates its fingerprint; the overlay never opens arbitrary host
   paths or chooses a base/storage implementation.
 
+For local runs, the base also supplies a platform mount snapshot and no-follow
+host entry facts. Resolution walks the whole operand, following logical links
+between ordinary and special mounts. The longest mount point on a component
+boundary wins; the only production selection rule is filesystem type `devfs`.
+`LocalHost` carries the original operation and resolved operands to the supervisor
+without preparation, storage mutation or journaling. Resume captures new mount
+facts and has no delegated device work to replay. Routed runs retain their
+existing resolution path (Refs #244).
+
+Cross-boundary rename/link operations validate the ordinary operand first and
+then answer `EXDEV`; they do not reproduce the host's competing special-operand
+error order. Terminal `/dev/fd/N` aliases retain the program's descriptor identity,
+while any suffix falls back to existing resolution. Mount topology is assumed
+stable for the run. Relative paths after native chdir (Refs #133) and operations
+relative to special directory descriptors retain their existing handling.
+
 The owner opens the injected Journal against `binding.control` with the same run
 and writer epoch. Binding validates matching identities, then classifies the
 recovery inventory it was handed

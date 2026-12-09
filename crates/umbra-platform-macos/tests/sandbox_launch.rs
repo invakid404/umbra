@@ -30,8 +30,8 @@ impl TraceMemory for Memory<'_> {
     }
 }
 
-/// The same policy shape the supervisor renders: read the host, write only under
-/// one run root. Built here because a backend may not depend on the supervisor.
+/// The supervisor's policy shape: host reads, writes under one run root and to
+/// devfs objects. Built here because a backend may not depend on the supervisor.
 fn profile(write_root: &Path) -> SandboxProfile {
     let literal = format!(
         "\"{}\"",

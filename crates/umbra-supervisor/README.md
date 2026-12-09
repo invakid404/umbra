@@ -459,10 +459,24 @@ is not implemented.
 
 `base::HostReadOnlyBase` serves the overlay's base layer as a read-only view of
 the host filesystem, mapping logical paths back to host paths. Directory pages
-skip unrepresentable special entries and advance past them; listings of `/dev`
-and its descendants, including resolved aliases, are refused. Freezing is
-enforced by the installed sandbox — a tracee may write only inside its own run
-root — not by copying the host. One consequence is deliberate: when the namespace
+skip unrepresentable special entries and advance past them. In local mode,
+resolved devfs operations go to the program's kernel before namespace preparation:
+no operation ID, shadow mutation or journal record is created. The sandbox grants
+writes to the run root and devfs objects by filesystem name, without a `/dev`
+path grant. Ordinary mounts nested under devfs remain ordinary. Routed devfs
+operations retain the existing base refusals (Refs #244).
+
+The platform captures one mount table before binding a fresh run and captures
+another on resume. Topology and devfs contents are assumed stable during a run;
+root-level changes are outside this contract. A rename or link crossing the
+special-mount boundary answers `EXDEV` after ordinary-operand validation; special
+operand errors do not override those ordinary errors. Terminal descriptor aliases
+stay native; aliases with traversal suffixes use the existing resolver. Native
+chdir tracking (Refs #133) and special-directory-fd relative operations remain
+outside this support. Only the installed syscall interception surface is covered;
+bare rename/link/access/unlink entry points are not newly intercepted.
+
+One consequence of the ordinary host base is deliberate: when the namespace
 resolves a non-mutating open to `NotFound` — a *truly-absent* target — the syscall
 resumes unmodified, because with this base the kernel produces exactly the outcome
 the namespace predicted. That equivalence holds only while the base is the host. A

@@ -20,17 +20,18 @@ fn run() -> umbra_core::Result<()> {
         "provider-accept-begin",
         Some(umbra_core::managed::Role::Provider),
     );
-    let (connection, mut backend) = umbra_core::provider::accept("macos", "platform", |options| {
-        let options = if options.is_empty() {
-            umbra_platform_macos::Options::default()
-        } else {
-            serde_json::from_slice(options)
-                .map_err(|e| umbra_core::provider::protocol_error(e.to_string()))?
-        };
-        let backend = umbra_platform_macos::MacosTraceBackend::new(options);
-        let caps = backend.capabilities().capabilities;
-        Ok((backend, caps))
-    })?;
+    let (mut connection, mut backend) =
+        umbra_core::provider::accept("macos", "platform", |options| {
+            let options = if options.is_empty() {
+                umbra_platform_macos::Options::default()
+            } else {
+                serde_json::from_slice(options)
+                    .map_err(|e| umbra_core::provider::protocol_error(e.to_string()))?
+            };
+            let backend = umbra_platform_macos::MacosTraceBackend::new(options);
+            let caps = backend.capabilities().capabilities;
+            Ok((backend, caps))
+        })?;
     umbra_isolation::managed::executable::startup_observation(
         "provider-accept-end",
         Some(umbra_core::managed::Role::Provider),
@@ -38,7 +39,11 @@ fn run() -> umbra_core::Result<()> {
     backend.observe_owner(owner, connection.observation_stream()?)?;
     if let Some(entry) = managed.as_mut() {
         entry
-            .complete_provider_startup()
+            .publish_provider_readiness()
+            .map_err(|e| umbra_core::provider::protocol_error(e.to_string()))?;
+        umbra_platform::provider::serve_preparation_mount_table(&mut connection, &mut backend)?;
+        entry
+            .await_provider_go()
             .map_err(|e| umbra_core::provider::protocol_error(e.to_string()))?;
         backend.install_managed_admission(
             entry,

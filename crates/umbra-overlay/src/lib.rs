@@ -453,8 +453,8 @@ pub fn components(path: &BytePath) -> impl Iterator<Item = Component<'_>> {
 
 mod engine;
 pub use engine::{
-    Base, DirectoryEncoder, EncodedDirectory, Overlay, SessionConfig, StatEncoder, StorageBase,
-    MAX_SYMLINK_EXPANSIONS,
+    Base, DirectoryEncoder, EncodedDirectory, HostEntry, Overlay, SessionConfig, StatEncoder,
+    StorageBase, MAX_SYMLINK_EXPANSIONS,
 };
 
 #[cfg(test)]

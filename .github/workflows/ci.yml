@@ -182,6 +182,12 @@ jobs:
       - name: Build provider executables for the suites that spawn them
         run: cargo build --workspace --bins
 
+      - name: Special mount match rules
+        run: cargo test -p umbra-supervisor --test special_mount_rules -- --nocapture
+      - name: Special mount local resolution
+        run: cargo test -p umbra-overlay --test special_mount_resolution -- --nocapture
+      - name: Special mount write invariant
+        run: cargo test -p umbra-supervisor --lib sandbox -- --nocapture
       - name: Test workspace
         run: cargo test --workspace --all-targets
       - name: ordinary-build-free-of-trace
@@ -606,6 +612,26 @@ jobs:
           clang -arch arm64 -O1 -Wall -Wextra -Werror experiments/fixtures/umbra-fix-205-exitwin.c -o "$fixture_dir/umbra-fix-205-exitwin"
           codesign --force --sign - --entitlements experiments/fixtures/umbra-fix-205-exitwin.entitlements "$fixture_dir/umbra-fix-205-exitwin"
           echo "UMBRA_FIX205_EXITWIN=$fixture_dir/umbra-fix-205-exitwin" >> "$GITHUB_ENV"
+      - name: Special mount local I/O
+        run: |
+          cargo test -p umbra-cli --test special_mount special_mount_local_io_continues -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount fresh_and_resumed_runs_capture_mount_table -- --exact --nocapture
+      - name: Special mount local boundaries
+        run: |
+          cargo test -p umbra-cli --test special_mount rename_ordinary_into_dev_exdev_continues -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount rename_dev_into_ordinary_exdev_continues -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount link_ordinary_into_dev_exdev_continues -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount link_dev_into_ordinary_exdev_continues -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount special_mount_access_matches_host -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount special_mount_directory_listing_matches_host -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount special_mount_create_errno_matches_host -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount special_mount_unlink_errno_matches_host -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount special_mount_descriptor_aliases -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount ordinary_fifo_socket_refusal_retained -- --exact --nocapture
+      - name: Special mount local write invariant
+        run: |
+          cargo test -p umbra-cli --test special_mount write_policy_run_root_and_null_succeed -- --exact --nocapture
+          cargo test -p umbra-cli --test special_mount write_policy_ordinary_host_path_refused -- --exact --nocapture
       - name: Build local collision fixture
         run: |
           fixture_dir=$(mktemp -d)
