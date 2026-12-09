@@ -52,18 +52,24 @@ impl Overlay {
                     (PathOperand::Source, from),
                     (PathOperand::Destination, to),
                 ])),
-                (Probe::Ordinary(_, _), Probe::Special(_)) => {
-                    let source =
-                        self.resolve_path_follow(context, *from_dir, from, false, follow)?;
+                (Probe::Ordinary(resolved, traversed), Probe::Special(_)) => {
+                    let source = if traversed {
+                        resolved?
+                    } else {
+                        self.resolve_path_follow(context, *from_dir, from, false, follow)?
+                    };
                     absent(self.lookup(&source))?
                         .ok_or_else(|| error(ErrorKind::NotFound, "rename source absent"))?;
                     Ok(Some(ResolvedAction::Deny(Errno(18))))
                 }
-                (Probe::Special(_), Probe::Ordinary(_, _)) => {
+                (Probe::Special(_), Probe::Ordinary(resolved, traversed)) => {
                     // A missing destination leaf is legal, but its parent and
                     // every earlier component must pass the ordinary resolver.
-                    let destination =
-                        self.resolve_path_follow(context, *to_dir, to, false, false)?;
+                    let destination = if traversed {
+                        resolved?
+                    } else {
+                        self.resolve_path_follow(context, *to_dir, to, false, false)?
+                    };
                     let parent = Self::parent_of(&destination)?.ok_or_else(|| {
                         error(ErrorKind::InvalidPath, "destination has no parent")
                     })?;

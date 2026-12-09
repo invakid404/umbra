@@ -380,6 +380,24 @@ fn special_link_returns_to_overlay() {
 }
 
 #[test]
+fn boundary_uses_ordinary_path_after_special_link() {
+    let mut f = Fixture::new(mounts());
+    std::os::unix::fs::symlink("/ordinary", f.base_root.join("dev/outside")).unwrap();
+    f.ordinary_write(b"/ordinary/file", b"shadow");
+    for operation in [
+        rename(b"/dev/outside/file", b"/dev/null"),
+        rename(b"/dev/null", b"/dev/outside/new"),
+        link(b"/dev/outside/file", b"/dev/null"),
+        link(b"/dev/null", b"/dev/outside/new"),
+    ] {
+        assert!(matches!(
+            f.resolve(&operation).unwrap(),
+            ResolvedAction::Deny(umbra_core::Errno(18))
+        ));
+    }
+}
+
+#[test]
 fn special_link_loop_answers_eloop_without_effects() {
     let mut f = Fixture::new(mounts());
     std::os::unix::fs::symlink("/dev/loop", f.base_root.join("dev/loop")).unwrap();

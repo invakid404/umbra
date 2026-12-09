@@ -239,8 +239,9 @@ fn join_relative(root: &Path, relative: &[u8]) -> PathBuf {
 ///
 /// Logical paths arrive anchored at the storage root, whose bytes are the
 /// absolute logical path without its leading separator; this maps them straight
-/// back to host paths. Every method is read-only and bounded. Enforcement that
-/// the host cannot change during the run comes from the installed sandbox.
+/// back to host paths. These methods do not mutate the host. The installed
+/// sandbox confines the program's ordinary-volume writes to the run root;
+/// it permits selected devfs writes and does not freeze other host processes.
 pub struct HostReadOnlyBase {
     inventory: WorkspaceInventory,
     mounts: Vec<umbra_core::special_mount::Mount>,
