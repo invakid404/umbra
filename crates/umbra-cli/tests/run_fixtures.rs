@@ -1050,7 +1050,12 @@ fn collision_matrix(case: &str) {
         );
         assert!(!workspace.join("output.before").exists());
         assert!(!workspace.join("output.after").exists());
-        let before_resume = collision_snapshot(&run_dir);
+        let mut before_resume = collision_snapshot(&run_dir);
+        // Reopening acquires a new writer epoch. Journal and object bytes stay
+        // equal; the epoch must advance exactly once rather than being ignored.
+        let epoch = before_resume.get_mut(Path::new("epoch")).unwrap();
+        let previous = u64::from_le_bytes(epoch.as_ref().unwrap().as_slice().try_into().unwrap());
+        *epoch = Some(previous.checked_add(1).unwrap().to_le_bytes().to_vec());
         let resumed = Command::new(binary)
             .arg("resume")
             .arg(id.to_string())
