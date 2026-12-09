@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use umbra_core::{
@@ -313,6 +313,28 @@ impl Base for HostReadOnlyBase {
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat> {
         let host = self.host_path(path)?;
         let metadata = fs::symlink_metadata(&host).map_err(|e| not_found("base.stat", &host, e))?;
+        let entry = metadata.file_type();
+        if !entry.is_file() && !entry.is_dir() && !entry.is_symlink() {
+            let kind = if entry.is_char_device() {
+                "character device"
+            } else if entry.is_block_device() {
+                "block device"
+            } else if entry.is_socket() {
+                "socket"
+            } else if entry.is_fifo() {
+                "FIFO"
+            } else {
+                "unknown"
+            };
+            return Err(error(
+                ErrorKind::UnsupportedCapability,
+                "base.stat",
+                format!(
+                    "{}: special host entry ({kind}) is unsupported",
+                    host.display()
+                ),
+            ));
+        }
         blob_stat(&metadata)
     }
 
@@ -473,6 +495,20 @@ mod tests {
                 ErrorKind::UnsupportedCapability
             );
         }
+    }
+
+    #[test]
+    fn stat_refusal_names_host_path_and_entry_type() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut base = HostReadOnlyBase::new(WorkspaceInventory::capture(scratch.path()).unwrap());
+        let err = base
+            .stat(&storage_path(Path::new("/dev/null")))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::UnsupportedCapability);
+        let message = err.to_string();
+        assert!(message.contains("base.stat"));
+        assert!(message.contains("/dev/null"));
+        assert!(message.contains("character device"));
     }
 
     #[test]
