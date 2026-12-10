@@ -91,13 +91,7 @@ impl Overlay {
                         )?);
                     }
                     if destination_traversed {
-                        self.resolved_local_destination = Some(self.resolve_path_follow(
-                            context,
-                            DirRef::Cwd,
-                            &destination?,
-                            true,
-                            false,
-                        )?);
+                        self.resolved_local_destination = Some(destination);
                     }
                     Ok(None)
                 }

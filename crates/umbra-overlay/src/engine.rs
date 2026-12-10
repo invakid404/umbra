@@ -706,7 +706,7 @@ pub struct Overlay {
     /// reset precedes every read.
     whiteout_hit: bool,
     resolved_local_path: Option<StoragePath>,
-    resolved_local_destination: Option<StoragePath>,
+    resolved_local_destination: Option<Result<BytePath>>,
 }
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 impl Overlay {
@@ -3142,7 +3142,9 @@ impl NamespaceResolver for Overlay {
                     ));
                 }
                 let resolved_destination = match self.resolved_local_destination.take() {
-                    Some(path) => Ok(path),
+                    Some(path) => path.and_then(|path| {
+                        self.resolve_path_follow(context, DirRef::Cwd, &path, true, false)
+                    }),
                     None => self.resolve_path_follow(context, *to_dir, to, true, false),
                 };
                 let dest = match resolved_destination {
