@@ -336,6 +336,14 @@ descriptor reports `EBADF`. A backend whose
 `emulate_result` cannot skip the trap, such as the Linux stub, fails closed
 instead.
 
+For `readlink` and `readlinkat`, delivery obtains the program's buffer through
+`SyscallAbi::io_buffer` in both local and routed modes and binds it before
+resolution. A wrapping address range stays unbound so native routes, missing
+paths and non-symlink EINVAL keep their precedence. An ordinary symlink with
+that range still ends the run when its answer needs a buffer. Normal targets
+are copied without a terminating NUL; zero capacity returns zero without a write.
+Readlink adds no journal record.
+
 **`Emulate` is now executed rather than refused**, and that is not only the
 routed `Open` it was wired for. The entry path asks the platform to install the
 emulated result and skip the trapped syscall, so `Symlink`, `Mkdir`, `Unlink`, a

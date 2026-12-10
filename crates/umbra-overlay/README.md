@@ -934,8 +934,14 @@ still prohibit unchecked physical symlink traversal.
 
 `NamespaceSession::read_link` returns the complete logical `BytePath`.
 `FsOp::ReadLink` covers both readlink and readlinkat: bind the next stopped syscall's
-buffer with `set_readlink_buffer(address, len)`. Resolution consumes the binding,
-returns up to `len` target bytes without a NUL, and reports the copied byte count.
+buffer with `set_readlink_buffer(address, len)`. The supervisor binds both syscall
+forms in local and routed modes. Resolution consumes the binding before its idle
+check on every attempt, including failures and unrelated operations. A non-symlink
+answers EINVAL before target lookup; typed lookups retain their existing errors.
+A symlink returns up to `len` target bytes without a NUL and reports the copied
+byte count. Zero capacity returns zero without writing. Readlink adds no journal
+record. Wrapping address ranges remain unbound and preserve resolution precedence;
+an ordinary symlink with such a buffer still ends the run.
 The core FsOp has no output address, so a native call without a binding fails with
 `UnsupportedCapability`. Typed `stat(path, follow)` exposes logical symlink kind,
 identity, and target length. Native no-follow stat of a link requires an injected

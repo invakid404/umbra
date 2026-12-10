@@ -691,7 +691,7 @@ runs. Reads are answered from that metadata. Three ABI pieces make that work:
 - **Readlink output buffer.** `abi::readlink_buffer` reads the tracee's buffer
   and length — x1/x2 for `readlink`, x2/x3 for `readlinkat` — and the caller
   binds them with `NamespaceSession::set_readlink_buffer` before resolution.
-  The ABI reads the full 64-bit `size_t` length and rejects values above
+  The ABI reads the full 64-bit `size_t` length and clamps values to
   `MAX_IO_BYTES` before narrowing to the buffer contract.
   The overlay then truncates the target to that length, appends no NUL, and
   returns the number of bytes copied.
