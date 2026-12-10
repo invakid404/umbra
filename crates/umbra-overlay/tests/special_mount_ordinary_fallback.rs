@@ -1,4 +1,6 @@
 use std::os::unix::ffi::OsStrExt;
+// The shared fixture also serves the broader mount-resolution suite.
+#[allow(dead_code)]
 #[path = "support/special_mount.rs"]
 mod support;
 use support::{open, Fixture};
