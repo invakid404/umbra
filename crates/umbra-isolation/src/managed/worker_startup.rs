@@ -148,6 +148,8 @@ impl WorkerStartup {
     }
 
     /// Transfer GO-authorized runtime state without any provider child handle.
+    /// GO authorizes runtime adoption; the worker separately waits for owner
+    /// setup success before reporting prepared.
     pub fn take_runtime(
         &mut self,
     ) -> io::Result<(

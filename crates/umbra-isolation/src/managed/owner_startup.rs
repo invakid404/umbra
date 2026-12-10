@@ -342,6 +342,8 @@ impl OwnerStartup {
 
     /// Adopt all runtime routes after GO. On error this object still owns the
     /// provider through either `launch` or `owner`, for bounded rollback.
+    /// Publish the setup result under the existing GO cutoff. Failed publication
+    /// retains provider custody for startup rollback.
     pub fn take_service(&mut self) -> io::Result<super::owner::Service> {
         if self.failed || self.phase != 5 {
             return Err(invalid("runtime adoption before GO or after failure"));

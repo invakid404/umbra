@@ -46,7 +46,7 @@ checks callback refusal and actual helper collection.
 Managed startup, observer forwarding and parent collection wait on descriptor
 readiness or process-exit events under their original cutoffs. A silent observer
 does not prevent independent cleanup notification. Once the managed completion
-channel is installed, reported errors retain their original structured cause;
+channel delivers a structured result, reported errors retain their original cause;
 helper failure details precede it, with normal helper termination reported as an
 exit code. Before arming, storage setup failures use the existing worker-to-relay route
 and caller channel to carry the structured cause. Delivery makes one nonblocking
@@ -195,7 +195,12 @@ A failed launch uses the same shutdown barrier. The legacy
 `launch_tree_terminated` diagnostic alone cannot establish closure.
 
 `RunObserver::prepared` returns `Result<()>`. It runs after namespace preparation
-and the platform capability handshake, before target launch. A returned error or
+and the platform capability handshake, before target launch. Managed runs also
+require the cleanup owner's successful setup result, published within the existing
+GO authorization deadline. Failed owner setup reports neither `prepared` nor
+`finished`; `stdio_adopted` may come first. Cleanup can close the result route
+before the caller receives the original setup error, leaving an aggregate role
+or transport error. A returned error or
 an unwind panic enters failure cleanup. An Armed managed namespace remains
 recovery-only unless its terminal custody proof is completed; an unarmed
 namespace can release its writer with a proven-empty launch tree. No `finished`

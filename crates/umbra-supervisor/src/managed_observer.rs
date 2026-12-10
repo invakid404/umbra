@@ -7,7 +7,7 @@ use umbra_core::{ErrorKind, Result, RunId, UmbraError};
 pub enum Event {
     /// Platform has adopted stdio.
     StdioAdopted,
-    /// Storage is prepared, before target launch.
+    /// Storage and managed owner setup succeeded, before target launch.
     Prepared,
     /// Successful durable finish.
     Finished(RunOutcome),

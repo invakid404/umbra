@@ -140,6 +140,8 @@ pub trait RunObserver {
     /// Neither `finished` nor `teardown_warning` is called after `prepared`
     /// fails. A terminal callback unwind fails the managed observer exchange
     /// while parent guards continue collection; the unarmed path lets it unwind.
+    /// Managed owner setup must succeed before this callback. Failed setup may
+    /// report stdio adoption, but reports neither prepared nor finished.
     fn prepared(&mut self, run_id: RunId) -> Result<()>;
     /// Called once after confirmed platform closure and successful journal finish.
     fn finished(&mut self, outcome: &RunOutcome);
