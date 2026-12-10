@@ -129,8 +129,8 @@ The staged order is fixed, and each stage's failure decides what may be released
    so first, but declaring it does not admit the run.
 2. Capture and validate owned copies of the caller's standard streams, then
    inventory the approved workspace and derive the run's `ImmutableBaseContract`.
-   No stream bytes are read or recorded. Local runs capture the platform mount table
-   before opening storage: managed runs use the existing connection in the read-only
+   No stream bytes are read or recorded. Capture the platform mount table before
+   opening storage: managed runs use the existing connection in the read-only
    preparation phase; unarmed runs connect once and retain the session.
 3. Connect storage, `open_run(CreateNew)`, then `acquire_writer` with
    `TakeoverPolicy::Refuse`. There is no stale-writer takeover. The writer
