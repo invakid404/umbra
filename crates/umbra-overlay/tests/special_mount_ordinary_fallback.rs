@@ -1,3 +1,4 @@
+use std::os::unix::ffi::OsStrExt;
 #[path = "support/special_mount.rs"]
 mod support;
 use support::{open, Fixture};
@@ -145,7 +146,19 @@ fn assert_same(baseline: &mut Fixture, selected: &mut Fixture, control: &FsOp, o
             assert_eq!(a.context, b.context);
             assert_eq!(a.operation, b.operation);
         }
-        (Ok(ResolvedAction::Rewrite(_)), Ok(ResolvedAction::Rewrite(_))) => {}
+        (Ok(ResolvedAction::Rewrite(a)), Ok(ResolvedAction::Rewrite(b))) => {
+            assert_eq!(a.paths.len(), b.paths.len());
+            for (a, b) in a.paths.iter().zip(&b.paths) {
+                assert_eq!(a.operand, b.operand);
+                let a = std::path::Path::new(std::ffi::OsStr::from_bytes(a.path.0.as_bytes()));
+                let b = std::path::Path::new(std::ffi::OsStr::from_bytes(b.path.0.as_bytes()));
+                assert_eq!(
+                    a.strip_prefix(&baseline.shadow_root).unwrap(),
+                    b.strip_prefix(&selected.shadow_root).unwrap()
+                );
+            }
+        }
+        (Ok(ResolvedAction::Emulate(a)), Ok(ResolvedAction::Emulate(b))) => assert_eq!(a, b),
         (Ok(ResolvedAction::Deny(a)), Ok(ResolvedAction::Deny(b))) => assert_eq!(a, b),
         (a, b) => panic!("control={a:?}, selected={b:?}"),
     }
@@ -165,6 +178,54 @@ fn devfs_link_to_missing_ordinary_parent_matches_control() {
         &mut baseline,
         &mut selected,
         &open(b"/ordinary/missing/new", flags),
+        &open(b"/dev/out/new", flags),
+    );
+}
+
+#[test]
+fn devfs_link_preserves_unresolved_suffix() {
+    for suffix in ["x/../new", "new/"] {
+        let mut baseline = Fixture::new(vec![]);
+        let mut selected = Fixture::new(mounts());
+        std::os::unix::fs::symlink("/ordinary/missing", selected.base_root.join("dev/out"))
+            .unwrap();
+        let flags = OpenFlags {
+            write: true,
+            create: true,
+            ..Default::default()
+        };
+        assert_same(
+            &mut baseline,
+            &mut selected,
+            &open(format!("/ordinary/missing/{suffix}").as_bytes(), flags),
+            &open(format!("/dev/out/{suffix}").as_bytes(), flags),
+        );
+    }
+}
+
+#[test]
+fn devfs_link_respects_process_root() {
+    let mut baseline = Fixture::new(vec![]);
+    let mut selected = Fixture::new(vec![special_mount::Mount {
+        fs_type: b"devfs".to_vec(),
+        flags: 0,
+        mount_point: b"/ordinary/dev".to_vec(),
+    }]);
+    for f in [&mut baseline, &mut selected] {
+        std::fs::create_dir_all(f.base_root.join("ordinary/dev")).unwrap();
+        std::os::unix::fs::symlink("/missing", f.base_root.join("ordinary/dev/out")).unwrap();
+        f.process.root = path(b"/ordinary");
+        f.process.cwd = path(b"/ordinary");
+    }
+    let flags = OpenFlags {
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    assert_same(
+        &mut baseline,
+        &mut selected,
+        &open(b"/missing/new", flags),
         &open(b"/dev/out/new", flags),
     );
 }
