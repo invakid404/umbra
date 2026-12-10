@@ -164,7 +164,8 @@ error: shell expansion failed (reason: Operation not permitted). consider launch
 `process launch -X false` avoids that dependency. With terminal allocation
 disabled, the next measured blocker was `/dev/null`; allowing its data writes
 exposed the same-sandbox task-port denial. The historical LLDB profile included both
-measured rules; the shipped template no longer grants either. Evidence from that
+measured rules; the shipped template now grants device writes through devfs
+identity and omits the debugger task-port grant. Evidence from that
 earlier qualification is in
 [sandbox-outside-violations.log](results/sandbox-outside-violations.log),
 [sandbox-outside-null-violations.log](results/sandbox-outside-null-violations.log),
@@ -218,8 +219,9 @@ Gate 3 looks plausible as an M0 path but remains unverified on this OS/session.
 Actual task control and a live-NFS allowed-write result are still required.
 
 The historical `lldb_composition.py` experiment requires the former LLDB grants;
-the current template removed them after sandbox-exec + debugserver qualification
-on 2026-09-09, so rerunning that LLDB experiment against it can fail by design.
+the current template removed the debugger task-port grant after sandbox-exec +
+debugserver qualification on 2026-09-09. Its devfs write grant does not restore
+that debugger permission, so rerunning the LLDB experiment can fail by design.
 
 `render-profile.py` requires an existing run root and resolves path aliases before
 rendering, matching the supervisor's canonical-root preparation.
