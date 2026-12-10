@@ -9,7 +9,7 @@
 //!
 //! Local resolution delegates selected mount operations before base conversion,
 //! preparation, or journaling. The platform captures mounts at preparation and
-//! again at resume. Mount topology and devfs contents are assumed stable within
+//! again at local resume. Mount topology and devfs contents are assumed stable within
 //! a run; root-level changes during the run are outside this contract.
 //! Routed operations and special entries on ordinary volumes retain the base
 //! refusals. Native chdir does not update the tracked cwd (Refs #133), and

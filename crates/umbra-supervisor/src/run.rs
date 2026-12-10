@@ -201,6 +201,7 @@ pub struct ResumeSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeOutcome {
     /// Number of mount entries freshly captured before binding this resume.
+    /// Routed resume captures none.
     pub captured_mount_count: usize,
     /// Stable run identity; independent of the physical mount root.
     pub run_id: RunId,
@@ -313,8 +314,9 @@ fn host_label() -> String {
 /// `--experimental` acknowledgement, the `RunLaunch` shape, storage's
 /// `experimental-open-rewrite-v1` (it qualifies kernel-visible rewrite targets)
 /// and the two platform capabilities. A reopen resolves nothing, rewrites
-/// nothing and launches no program. It connects the platform only to capture a
-/// fresh mount table; launch capabilities remain a `validate` requirement.
+/// nothing and launches no program. On macOS, local resume connects the platform
+/// to capture a fresh mount table; routed resume needs no platform.
+/// Launch capabilities remain a `validate` requirement.
 ///
 /// `operation` labels the caller so an error from a `umbra resume` invocation
 /// does not claim to come from `run`.
