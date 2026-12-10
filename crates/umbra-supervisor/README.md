@@ -74,8 +74,9 @@ role. `validate` calls it and then adds what describes the *launch* — the
 `--experimental` acknowledgement, the `RunLaunch` shape,
 `experimental-open-rewrite-v1` and the required platform capabilities. `resume` calls it
 and adds nothing, because it resolves nothing, rewrites nothing, launches no program
-and requires no launch capabilities. On macOS it connects the platform only to
-capture mounts before storage acquisition; Linux retains inspection-only resume.
+and requires no launch capabilities. On macOS local resume connects the platform
+to capture mounts before storage acquisition. Routed resume requires no platform
+and captures no host mounts; Linux retains inspection-only resume.
 `ResumeOutcome::captured_mount_count` reports that capture, not a tracing claim.
 
 That split is a correction, and worth stating as one: this path first re-derived
@@ -128,8 +129,8 @@ The staged order is fixed, and each stage's failure decides what may be released
    so first, but declaring it does not admit the run.
 2. Capture and validate owned copies of the caller's standard streams, then
    inventory the approved workspace and derive the run's `ImmutableBaseContract`.
-   No stream bytes are read or recorded. Capture the platform mount table before
-   opening storage: managed runs use the existing connection in the read-only
+   No stream bytes are read or recorded. Local runs capture the platform mount table
+   before opening storage: managed runs use the existing connection in the read-only
    preparation phase; unarmed runs connect once and retain the session.
 3. Connect storage, `open_run(CreateNew)`, then `acquire_writer` with
    `TakeoverPolicy::Refuse`. There is no stale-writer takeover. The writer

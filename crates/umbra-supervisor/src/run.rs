@@ -1,7 +1,7 @@
 //! Staged composition of one supervised command run.
 //!
 //! [`run`] owns the whole order: validate the request and the registry's declared
-//! capabilities before opening anything, capture platform mounts, connect storage, open the run, take the
+//! capabilities before opening anything, capture mounts for local storage, connect storage, open the run, take the
 //! single writer lease, open the journal against `control/`, bind the namespace
 //! over those already-open sessions, render enforcement from the run's own root,
 //! launch stopped, drive events, and tear down in a fixed order.
@@ -996,10 +996,14 @@ mod unix {
         let immutable_base = inventory.contract();
 
         let timeout = spec.registry.timeout_ms;
+        let capture_mounts = !declares_routing(spec.registry.get("storage")?);
         let mut prepared_platform = None;
         let captured = (|| -> Result<Vec<umbra_core::special_mount::Mount>> {
             #[cfg(target_os = "macos")]
             if let Some(startup) = startup.as_mut() {
+                if !capture_mounts {
+                    return Ok(Vec::new());
+                }
                 let client = startup.client.as_mut().ok_or_else(|| {
                     error(
                         ErrorKind::InvalidState,
@@ -1023,7 +1027,11 @@ mod unix {
                 timeout,
                 launch_stdio.take().expect("stdio captured once"),
             )?;
-            let mounts = platform.control.mount_table()?;
+            let mounts = if capture_mounts {
+                platform.control.mount_table()?
+            } else {
+                Vec::new()
+            };
             prepared_platform = Some(platform);
             Ok(mounts)
         })();
@@ -1715,12 +1723,16 @@ mod unix {
         let immutable_base = inventory.contract();
 
         let timeout = spec.registry.timeout_ms;
-        // Capture before acquiring storage or a lease: failure owns no run resources.
+        // Only local matching needs a host snapshot. Routed inspection retains
+        // its platform-free reopen, including completed runs.
         #[cfg(target_os = "macos")]
-        let mut platform =
-            umbra_platform::provider::connect(spec.registry.get("platform")?, timeout)?;
-        #[cfg(target_os = "macos")]
-        let mounts = platform.control.mount_table()?;
+        let mounts = if declares_routing(spec.registry.get("storage")?) {
+            Vec::new()
+        } else {
+            let mut platform =
+                umbra_platform::provider::connect(spec.registry.get("platform")?, timeout)?;
+            platform.control.mount_table()?
+        };
         // Linux retains inspection-only resume; its tracing backend is a stub.
         #[cfg(not(target_os = "macos"))]
         let mounts = Vec::new();
