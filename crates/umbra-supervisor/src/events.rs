@@ -857,6 +857,20 @@ impl Supervisor {
             self.service_renewal()?;
             self.namespace.set_routed_request(routing)?;
         }
+        if matches!(operation, FsOp::ReadLink { .. }) {
+            if let Some(buffer) = self.platform.abi.io_buffer(&registers)? {
+                // Leave wrapping ranges unbound so native routes, absence and
+                // non-symlink denial retain their resolution precedence.
+                if buffer
+                    .address
+                    .checked_add(u64::from(buffer.length))
+                    .is_some()
+                {
+                    self.namespace
+                        .set_readlink_buffer(buffer.address, buffer.length)?;
+                }
+            }
+        }
         self.service_renewal()?;
         let action = match self.namespace.resolve(&context, &operation) {
             Ok(action) => action,

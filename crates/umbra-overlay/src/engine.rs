@@ -2760,6 +2760,8 @@ fn success() -> ResolvedAction {
 
 impl NamespaceResolver for Overlay {
     fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
+        // Every attempt consumes the binding, including idle failures and native routes.
+        let readlink_buffer = self.readlink_buffer.take();
         self.idle()?;
         self.planned = None;
         self.whiteout_hit = false;
@@ -2846,11 +2848,6 @@ impl NamespaceResolver for Overlay {
                     "operation requires descriptor or metadata support beyond MVP",
                 ))
             }
-        };
-        let readlink_buffer = if matches!(operation, FsOp::ReadLink { .. }) {
-            self.readlink_buffer.take()
-        } else {
-            None
         };
         let follow_final = Self::follow_final(operation);
         // Hoisted above path resolution so the traversal-failure path can consult
@@ -3182,6 +3179,9 @@ impl NamespaceResolver for Overlay {
             | FsOp::SetTimes { .. } => success(),
             FsOp::ReadLink { .. } => {
                 let (stat, shadow) = existing.as_ref().expect("validated existence");
+                if stat.kind != ObjectKind::LogicalSymlink {
+                    return Ok(ResolvedAction::Deny(Errno(22)));
+                }
                 let target = self.target(&path, stat, *shadow)?;
                 let (address, len) = readlink_buffer.ok_or_else(|| {
                     unsupported(
@@ -3193,7 +3193,11 @@ impl NamespaceResolver for Overlay {
                     outcome: OperationOutcome::Success {
                         return_value: bytes.len() as u64,
                     },
-                    memory_writes: vec![MemoryWrite { address, bytes }],
+                    memory_writes: if bytes.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![MemoryWrite { address, bytes }]
+                    },
                 })
             }
             FsOp::Stat { .. }
@@ -3682,7 +3686,7 @@ impl NamespaceSession for Overlay {
     fn set_readlink_buffer(&mut self, address: u64, len: u32) -> Result<()> {
         self.idle()?;
         self.readlink_buffer = None;
-        if len == 0 || len as usize > MAX_IO_BYTES || address.checked_add(len as u64).is_none() {
+        if len as usize > MAX_IO_BYTES || address.checked_add(len as u64).is_none() {
             return Err(error(ErrorKind::InvalidInput, "invalid readlink buffer"));
         }
         self.readlink_buffer = Some((address, len));

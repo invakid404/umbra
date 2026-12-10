@@ -510,10 +510,7 @@ pub fn readlink_buffer(regs: &RegisterSet) -> Result<(u64, u32)> {
         473 => 2,
         number => return Err(unsupported(format!("readlink buffer for syscall {number}"))),
     };
-    let len = get(regs, slot + 1)?;
-    if len > MAX_IO_BYTES as u64 {
-        return Err(unsupported("readlink buffer exceeds MAX_IO_BYTES"));
-    }
+    let len = get(regs, slot + 1)?.min(MAX_IO_BYTES as u64);
     Ok((get(regs, slot)?, len as u32))
 }
 /// Output buffer address for a stat-family syscall: `fstatat` and `fstatat64`
@@ -1253,6 +1250,10 @@ impl SyscallAbi for DarwinArm64Abi {
         encode_filesystem_metadata(metadata)
     }
     fn io_buffer(&self, regs: &RegisterSet) -> Result<Option<IoBuffer>> {
+        if matches!(get(regs, 16)?, 58 | 473) {
+            let (address, length) = readlink_buffer(regs)?;
+            return Ok(Some(IoBuffer { address, length }));
+        }
         if get(regs, 16)? == 346 {
             // Preserve even invalid addresses until lookup and provider reply
             // have completed: those errors take precedence over copyout.
