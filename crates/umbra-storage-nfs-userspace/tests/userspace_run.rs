@@ -17484,6 +17484,10 @@ fn assert_collision_history(run: &Run, suffix: &[u8]) {
 
 #[test]
 fn routed_readlink_file_answers_einval() {
+    if declared_probe().is_some() {
+        eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
+        return;
+    }
     let Some((host, port)) = fixture() else {
         return;
     };
