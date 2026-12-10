@@ -801,6 +801,22 @@ jobs:
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo test -p umbra-supervisor --features test-managed-construction-failure --test managed_library -- owner_construction_stdio 64 --exact --nocapture --test-threads=1
+      - name: Qualify registered library owner_construction_prepared
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo test -p umbra-supervisor --features test-managed-construction-failure --test managed_library -- owner_construction_prepared 64 --exact --nocapture --test-threads=1
+      - name: Qualify registered library owner_construction_failure_first
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo test -p umbra-supervisor --features test-managed-construction-failure --test managed_library -- owner_construction_failure_first 64 --exact --nocapture --test-threads=1
+      - name: Qualify owner setup_publication_failure_rolls_back_built_service
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo test -p umbra-isolation --features test-managed-construction-failure --lib managed::owner_startup::construction_tests::setup_publication_failure_rolls_back_built_service -- --exact --nocapture --test-threads=1
+      - name: Qualify owner setup_publication_after_deadline_rolls_back_built_service
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo test -p umbra-isolation --features test-managed-construction-failure --lib managed::owner_startup::construction_tests::setup_publication_after_deadline_rolls_back_built_service -- --exact --nocapture --test-threads=1
       - name: Qualify registered library relay_construction
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
