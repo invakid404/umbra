@@ -114,7 +114,8 @@ fn special_mount(case: &str) {
         let outcome = umbra_supervisor::run::resume(umbra_supervisor::run::ResumeSpec {
             registry: serde_json::from_value(registry).unwrap(),
             run_id: umbra_core::RunId(uuid::Uuid::parse_str(id).unwrap()),
-            workspace,
+            // Match the CLI's workspace identity, including temporary-directory aliases.
+            workspace: std::fs::canonicalize(workspace).unwrap(),
             persistence: umbra_supervisor::run::RunPersistence::LocalDevelopment,
             state_root: root.join("state"),
         })
