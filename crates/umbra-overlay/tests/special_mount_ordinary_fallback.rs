@@ -97,3 +97,74 @@ fn final_audit_baseline_missing_parent_prepare() {
         assert_eq!(std::fs::read(target).unwrap(), b"written");
     }
 }
+
+fn path(s: &[u8]) -> BytePath {
+    BytePath::new(s.to_vec()).unwrap()
+}
+
+#[test]
+fn ordinary_fallback_operands_match_control() {
+    let missing = path(b"/dev/../ordinary/missing/new");
+    let file = path(b"/ordinary/file");
+    let operations = [
+        FsOp::Mkdir {
+            dir: DirRef::Cwd,
+            path: missing.clone(),
+            mode: 0o755,
+        },
+        FsOp::Rename {
+            from_dir: DirRef::Cwd,
+            from: file.clone(),
+            to_dir: DirRef::Cwd,
+            to: missing.clone(),
+        },
+        FsOp::Rename {
+            from_dir: DirRef::Cwd,
+            from: missing.clone(),
+            to_dir: DirRef::Cwd,
+            to: file,
+        },
+        FsOp::Symlink {
+            link_dir: DirRef::Cwd,
+            link_name: missing,
+            target: path(b"target"),
+        },
+    ];
+    for op in operations {
+        let mut baseline = Fixture::new(vec![]);
+        let mut selected = Fixture::new(mounts());
+        assert_same(&mut baseline, &mut selected, &op, &op);
+    }
+}
+
+fn assert_same(baseline: &mut Fixture, selected: &mut Fixture, control: &FsOp, op: &FsOp) {
+    match (baseline.resolve(control), selected.resolve(op)) {
+        (Err(a), Err(b)) => {
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.errno, b.errno);
+            assert_eq!(a.context, b.context);
+            assert_eq!(a.operation, b.operation);
+        }
+        (Ok(ResolvedAction::Rewrite(_)), Ok(ResolvedAction::Rewrite(_))) => {}
+        (Ok(ResolvedAction::Deny(a)), Ok(ResolvedAction::Deny(b))) => assert_eq!(a, b),
+        (a, b) => panic!("control={a:?}, selected={b:?}"),
+    }
+}
+
+#[test]
+fn devfs_link_to_missing_ordinary_parent_matches_control() {
+    let mut baseline = Fixture::new(vec![]);
+    let mut selected = Fixture::new(mounts());
+    std::os::unix::fs::symlink("/ordinary/missing", selected.base_root.join("dev/out")).unwrap();
+    let flags = OpenFlags {
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    assert_same(
+        &mut baseline,
+        &mut selected,
+        &open(b"/ordinary/missing/new", flags),
+        &open(b"/dev/out/new", flags),
+    );
+}
