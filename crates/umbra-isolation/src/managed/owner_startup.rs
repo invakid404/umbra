@@ -1,4 +1,18 @@
 //! Cleanup-owner startup retaining process custody on every failed step.
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ConstructionResult {
+    pub run: umbra_core::managed::RunIdentity,
+    pub owner_setup: Result<(), String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum RuntimeMessage {
+    Construction(ConstructionResult),
+    Control(umbra_core::managed::ControlMessage),
+}
+
 #[cfg(all(test, feature = "test-managed-construction-failure"))]
 mod construction_tests {
     use super::*;
@@ -17,6 +31,16 @@ mod construction_tests {
     #[test]
     fn watch_install_failure_still_collects_provider() {
         rollback_collection(2);
+    }
+
+    #[test]
+    fn setup_publication_failure_rolls_back_built_service() {
+        rollback_collection(3);
+    }
+
+    #[test]
+    fn setup_publication_after_deadline_rolls_back_built_service() {
+        rollback_collection(4);
     }
 
     fn rollback_collection(watch_failure: u8) {
@@ -45,7 +69,40 @@ mod construction_tests {
             .unwrap(),
         );
         startup.phase = 5;
-        startup.rollback_watch_failure = watch_failure;
+        startup.rollback_watch_failure = if watch_failure >= 3 { 0 } else { watch_failure };
+        if watch_failure >= 3 {
+            let worker = umbra_core::managed::Participant {
+                role: Role::Worker,
+                ..participant
+            };
+            let provider = super::super::process::identity(pid, Role::Provider).unwrap();
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let service = super::super::owner::Service::new(
+                startup.owner.take().unwrap(),
+                worker,
+                provider,
+                Channel::new(socket).unwrap(),
+            )
+            .map_err(|failure| failure.0)
+            .unwrap();
+            drop(peer);
+            let error = startup
+                .publish_service(
+                    Ok(service),
+                    Ok(if watch_failure == 4 { 0 } else { deadline }),
+                )
+                .err()
+                .unwrap();
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::TimedOut
+            ));
+            assert!(startup.failed);
+            assert!(startup.owner.is_some());
+            assert!(startup.control.is_some());
+        }
         startup.rollback_deadline = Some(deadline);
         // Model the retained state at the construction hook. No service has polled
         // admission, so no program acquisition can have been granted.
@@ -80,7 +137,7 @@ mod construction_tests {
                 child.wait().unwrap();
             }
         }
-        if watch_failure == 0 {
+        if watch_failure == 0 || watch_failure >= 3 {
             result.expect("the real owner must collect its adopted provider");
         } else {
             assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EMFILE));
@@ -118,6 +175,8 @@ pub struct OwnerStartup {
     pub control: Option<Channel>,
     /// Provider custody retained if runtime construction fails after adoption.
     pub owner: Option<super::owner::Owner>,
+    #[cfg(feature = "test-managed-construction-failure")]
+    go_received_at: Option<u64>,
     phase: u8,
     stalled: bool,
     failed: bool,
@@ -269,6 +328,8 @@ impl OwnerStartup {
             bootstrap: None,
             control: None,
             owner: None,
+            #[cfg(feature = "test-managed-construction-failure")]
+            go_received_at: None,
             phase: 0,
             stalled: false,
             failed: false,
@@ -281,15 +342,66 @@ impl OwnerStartup {
 
     /// Adopt all runtime routes after GO. On error this object still owns the
     /// provider through either `launch` or `owner`, for bounded rollback.
+    /// Publish the setup result under the existing GO cutoff. Failed publication
+    /// retains provider custody for startup rollback.
     pub fn take_service(&mut self) -> io::Result<super::owner::Service> {
         if self.failed || self.phase != 5 {
             return Err(invalid("runtime adoption before GO or after failure"));
         }
         let result = self.adopt_service();
+        let deadline = self.entry.authorization_deadline();
+        self.publish_service(result, deadline)
+    }
+
+    fn publish_service(
+        &mut self,
+        mut result: io::Result<super::owner::Service>,
+        deadline: io::Result<u64>,
+    ) -> io::Result<super::owner::Service> {
+        let notice = ConstructionResult {
+            run: self.entry.launch.run,
+            owner_setup: result.as_ref().map(|_| ()).map_err(ToString::to_string),
+        };
+        let publication = (|| {
+            let deadline = deadline?;
+            let channel = match &mut result {
+                Ok(service) => service.construction_channel(),
+                Err(_) => self
+                    .control
+                    .as_mut()
+                    .ok_or_else(|| invalid("construction control missing"))?,
+            };
+            channel.queue(&notice)?;
+            while !channel.flush(deadline)? {
+                channel.wait_until(deadline)?;
+            }
+            #[cfg(feature = "test-managed-construction-failure")]
+            if let Some(began) = self.go_received_at {
+                eprintln!(
+                    "order: GO to setup publication {} ns; margin {} ns",
+                    super::boot_nanos()?.saturating_sub(began),
+                    deadline.saturating_sub(super::boot_nanos()?)
+                );
+            }
+            Ok::<_, io::Error>(())
+        })();
         if result.is_err() {
             self.failed = true;
         }
-        result
+        match result {
+            Err(primary) => Err(primary),
+            Ok(service) => match publication {
+                Ok(()) => Ok(service),
+                Err(error) => {
+                    let (owner, control) = service.into_construction_parts();
+                    self.owner = Some(owner);
+                    self.control = Some(control);
+                    self.phase = 5;
+                    self.failed = true;
+                    Err(error)
+                }
+            },
+        }
     }
 
     fn adopt_service(&mut self) -> io::Result<super::owner::Service> {
@@ -378,9 +490,13 @@ impl OwnerStartup {
                 hold.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
                 hold.send_to(b"held", record.with_file_name("c"))?;
                 let mut release = [0; 7];
-                let size = hold.recv(&mut release)?;
+                let size = hold.recv(&mut release).inspect_err(|_| {
+                    eprintln!("order: hold timeout, no verdict");
+                    let _ = std::fs::write(record.with_extension("hold-timeout"), b"no verdict");
+                })?;
                 if size != release.len() || &release != b"adopted" {
-                    return Err(invalid("construction adoption handshake failed"));
+                    eprintln!("order: hold timeout, no verdict");
+                    return Err(invalid("order: hold timeout, no verdict"));
                 }
                 eprintln!("probe: owner failure released after caller stdio adoption");
             }
@@ -505,6 +621,10 @@ impl OwnerStartup {
             }
             3 => {
                 if self.entry.await_go(u64::MAX)? {
+                    #[cfg(feature = "test-managed-construction-failure")]
+                    {
+                        self.go_received_at = Some(super::boot_nanos()?);
+                    }
                     self.phase = 4;
                 }
             }

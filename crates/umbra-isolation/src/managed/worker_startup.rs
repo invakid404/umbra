@@ -148,6 +148,8 @@ impl WorkerStartup {
     }
 
     /// Transfer GO-authorized runtime state without any provider child handle.
+    /// GO authorizes runtime adoption; the worker separately waits for owner
+    /// setup success before reporting prepared.
     pub fn take_runtime(
         &mut self,
     ) -> io::Result<(
@@ -214,6 +216,7 @@ impl WorkerStartup {
             self.entry.launch.capacity,
             routes,
         )?;
+        cleanup.set_construction_deadline(self.entry.authorization_deadline()?);
         cleanup.install_inventory(&inventory, inventory.external_caller)?;
         Ok((
             self.client

@@ -38,6 +38,8 @@ fn main() {
         "success",
         "owner_construction",
         "owner_construction_stdio",
+        "owner_construction_prepared",
+        "owner_construction_failure_first",
         "missing_storage",
         "relay_construction",
         "slow_preparation",
@@ -100,7 +102,12 @@ fn main() {
         .unwrap_or(64);
     let temp = tempfile::tempdir().unwrap();
     let construction_record = temp.path().join("construction");
-    let construction_hold = if mode == "owner_construction_stdio" {
+    let construction_hold = if matches!(
+        mode.as_str(),
+        "owner_construction_stdio"
+            | "owner_construction_prepared"
+            | "owner_construction_failure_first"
+    ) {
         let socket =
             std::os::unix::net::UnixDatagram::bind(construction_record.with_file_name("c"))
                 .unwrap();
@@ -114,6 +121,8 @@ fn main() {
     if [
         "owner_construction",
         "owner_construction_stdio",
+        "owner_construction_prepared",
+        "owner_construction_failure_first",
         "relay_construction",
     ]
     .contains(&mode.as_str())
@@ -128,11 +137,108 @@ fn main() {
                 mode.split('_').next().unwrap(),
             );
             std::env::set_var("UMBRA_TEST_CONSTRUCTION_RECORD", &construction_record);
-            if mode == "owner_construction_stdio" {
+            if matches!(
+                mode.as_str(),
+                "owner_construction_stdio"
+                    | "owner_construction_prepared"
+                    | "owner_construction_failure_first"
+            ) {
                 std::env::set_var("UMBRA_TEST_CONSTRUCTION_STDIO", "1");
             }
         }
     }
+    #[cfg(feature = "test-managed-construction-failure")]
+    let mut construction_hold = construction_hold;
+    #[cfg(feature = "test-managed-construction-failure")]
+    let failure_first_coordinator = if matches!(
+        mode.as_str(),
+        "owner_construction_failure_first" | "owner_construction_prepared"
+    ) {
+        unsafe {
+            std::env::set_var(
+                "UMBRA_TEST_CONSTRUCTION_ORDER",
+                if mode == "owner_construction_prepared" {
+                    "prepared_first"
+                } else {
+                    "failure_first"
+                },
+            )
+        };
+        let socket = construction_hold.take().unwrap();
+        Some(std::thread::spawn(move || {
+            let mut owner = None;
+            let mut run_held = false;
+            let mut waiting_run = None;
+            let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while owner.is_none() || !run_held {
+                socket
+                    .set_read_timeout(Some(
+                        deadline.saturating_duration_since(std::time::Instant::now()),
+                    ))
+                    .expect("order: hold timeout, no verdict");
+                let mut message = [0; 32];
+                let (size, sender) = socket
+                    .recv_from(&mut message)
+                    .expect("order: hold timeout, no verdict");
+                match &message[..size] {
+                    b"held" => owner = Some(sender),
+                    b"run-held" | b"prepared-recorded" | b"prepared-gate" => {
+                        eprintln!(
+                            "order: coordinator received {}",
+                            std::str::from_utf8(&message[..size])
+                                .expect("order: hold timeout, no verdict")
+                        );
+                        if &message[..size] != b"prepared-gate" {
+                            waiting_run = Some(sender);
+                        }
+                        run_held = true;
+                    }
+                    _ => panic!("order: hold timeout, no verdict"),
+                }
+                deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            }
+            eprintln!("order: both ordering signals received; releasing owner failure");
+            socket
+                .send_to(
+                    b"adopted",
+                    owner
+                        .expect("order: hold timeout, no verdict")
+                        .as_pathname()
+                        .expect("order: hold timeout, no verdict"),
+                )
+                .expect("order: hold timeout, no verdict");
+            socket
+                .set_read_timeout(Some(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                ))
+                .expect("order: hold timeout, no verdict");
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(9)))
+                .expect("order: hold timeout, no verdict");
+            let mut collected = [0; 9];
+            let size = socket
+                .recv(&mut collected)
+                .expect("order: hold timeout, no verdict");
+            assert_eq!(
+                &collected[..size],
+                b"collected",
+                "order: hold timeout, no verdict"
+            );
+            eprintln!("order: owner failed and collected provider; releasing run");
+            if let Some(waiting) = waiting_run {
+                socket
+                    .send_to(
+                        b"released",
+                        waiting
+                            .as_pathname()
+                            .expect("order: hold timeout, no verdict"),
+                    )
+                    .expect("order: hold timeout, no verdict");
+            }
+        }))
+    } else {
+        None
+    };
     let drop_returned = temp.path().join("owner-drop-returned");
     if mode == "r2_direct_drop_failed_result" {
         // SAFETY: this harness-free caller has not started threads or children.
@@ -242,7 +348,8 @@ fn main() {
         fn stdio_adopted(&mut self) -> umbra_core::Result<()> {
             assert_eq!(std::process::id(), self.caller);
             self.events.borrow_mut().push("stdio");
-            if let Some(socket) = &self.construction_hold {
+            if self.mode == "owner_construction_stdio" {
+                let socket = self.construction_hold.as_ref().unwrap();
                 let mut held = [0; 4];
                 let (size, owner) = socket.recv_from(&mut held).unwrap();
                 assert_eq!(size, held.len());
@@ -258,6 +365,27 @@ fn main() {
             assert_eq!(std::process::id(), self.caller);
             self.run.set(Some(run));
             self.events.borrow_mut().push("prepared");
+            #[cfg(feature = "test-managed-construction-failure")]
+            if self.mode == "owner_construction_prepared" {
+                let record = std::path::PathBuf::from(
+                    std::env::var_os("UMBRA_TEST_CONSTRUCTION_RECORD").unwrap(),
+                );
+                eprintln!("order: caller recorded prepared before owner failure release");
+                let hold = std::os::unix::net::UnixDatagram::bind(record.with_file_name("p"))
+                    .expect("order: hold timeout, no verdict");
+                hold.set_read_timeout(Some(std::time::Duration::from_secs(9)))
+                    .expect("order: hold timeout, no verdict");
+                hold.send_to(b"prepared-recorded", record.with_file_name("c"))
+                    .expect("order: hold timeout, no verdict");
+                let mut release = [0; 8];
+                assert_eq!(
+                    hold.recv(&mut release)
+                        .expect("order: hold timeout, no verdict"),
+                    release.len(),
+                    "order: hold timeout, no verdict"
+                );
+                assert_eq!(&release, b"released", "order: hold timeout, no verdict");
+            }
             if self.mode == "prepared_panic" {
                 panic!("managed library prepared sentinel");
             }
@@ -366,6 +494,18 @@ fn main() {
     } else {
         execute(&mut run)
     };
+    if mode.starts_with("owner_construction") || mode == "relay_construction" {
+        eprintln!("order: observer events: {:?}", events.borrow());
+        eprintln!("order: caller result: {result:?}");
+    }
+    #[cfg(feature = "test-managed-construction-failure")]
+    if let Some(coordinator) = failure_first_coordinator {
+        coordinator.join().expect("order: hold timeout, no verdict");
+        assert!(
+            !construction_record.with_extension("hold-timeout").exists(),
+            "order: hold timeout, no verdict"
+        );
+    }
     let elapsed = began.elapsed();
     let bound = if expects_success {
         26.35 + 4.0 * capacity as f64
@@ -391,6 +531,8 @@ fn main() {
     if [
         "owner_construction",
         "owner_construction_stdio",
+        "owner_construction_prepared",
+        "owner_construction_failure_first",
         "relay_construction",
     ]
     .contains(&mode.as_str())
@@ -406,12 +548,15 @@ fn main() {
         }
         let events = events.borrow();
         match mode.as_str() {
-            "owner_construction_stdio" => assert_eq!(&*events, &["stdio"]),
-            "owner_construction" => assert!(events.is_empty() || *events == ["stdio"]),
+            "owner_construction_stdio"
+            | "owner_construction_prepared"
+            | "owner_construction_failure_first" => assert_eq!(&*events, &["stdio"]),
+            "owner_construction" => {
+                assert!(events.is_empty() || *events == ["stdio"])
+            }
             "relay_construction" => assert!(events.is_empty()),
             _ => unreachable!(),
         }
-        eprintln!("construction observer events: {events:?}");
         return;
     }
     if mode == "armed_reply_loss" || mode == "r2_direct_drop_failed_result" {
@@ -568,6 +713,12 @@ fn check_construction_collection(result: &std::io::Result<()>) {
         "registered parent must have collected the construction-failure child"
     );
     std::fs::write(path.with_extension("checked"), error.to_string()).unwrap();
+    if std::env::var_os("UMBRA_TEST_CONSTRUCTION_ORDER").is_some() {
+        std::os::unix::net::UnixDatagram::unbound()
+            .unwrap()
+            .send_to(b"collected", path.with_file_name("c"))
+            .unwrap();
+    }
 }
 
 #[cfg(target_os = "macos")]

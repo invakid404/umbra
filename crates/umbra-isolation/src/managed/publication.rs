@@ -94,6 +94,15 @@ impl Publication {
 
     /// Advance every route once. True means all attempts terminated, not success.
     pub fn progress(&mut self, tickets: &mut TicketState) -> io::Result<bool> {
+        self.progress_with(tickets, |channel, _, deadline| channel.receive(deadline))
+    }
+
+    /// Let the worker retain setup results while preserving the Start/ACK exchange.
+    pub(super) fn progress_with(
+        &mut self,
+        tickets: &mut TicketState,
+        mut receive: impl FnMut(&mut Channel, Participant, u64) -> io::Result<Option<ControlMessage>>,
+    ) -> io::Result<bool> {
         let expired = boot_nanos()? >= self.deadline;
         for (route, state) in &mut self.routes {
             if matches!(state, State::AcknowledgedClosed | State::Failed)
@@ -113,7 +122,7 @@ impl Publication {
                     if *state == State::Writing {
                         *state = State::AwaitingAck;
                     }
-                    let message = match route.channel.receive::<ControlMessage>(self.deadline) {
+                    let message = match receive(&mut route.channel, route.peer, self.deadline) {
                         // The receive clock can cross the cutoff after progress
                         // sampled it. Apply the same completed-route rule as the
                         // expiry branch above, without extending the deadline.

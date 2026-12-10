@@ -47,8 +47,18 @@ inactivity limit.
 Runtime construction failures retain actual-parent custody: the owner closes
 its startup endpoints and collects its adopted provider, and the relay collects
 its guardian without repeating consumed preparation. Both reuse the existing
-rollback allocation and retain the construction error as primary. Incomplete
-collection remains a reported failure.
+rollback allocation and retain the construction error locally as primary. The
+caller can still receive an aggregate transport or role error if cleanup closes
+the result route before delivery. Incomplete collection remains a reported failure.
+
+After GO, the cleanup owner publishes its identity-bound setup result on the
+existing owner-to-worker control channel within the GO authorization deadline.
+The worker retains that result during ordinary control polling and requires
+success before reporting `prepared`. Failed setup produces neither `prepared`
+nor `finished`; stdio adoption may already have been reported. Publication failure
+after service construction returns custody to owner startup for rollback.
+A retained success leaves subsequent observer and cleanup processing unchanged.
+The setup cutoff adds no session-age or inactivity limit.
 
 Managed startup and cleanup wait on descriptor readiness and process-exit
 events. If a provider rollback watch cannot be allocated or installed, its real
