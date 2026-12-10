@@ -4,7 +4,7 @@ use super::*;
 use umbra_core::special_mount::{is_special, mount_for_path, SPECIAL_RULES};
 
 enum Probe {
-    Ordinary(Result<StoragePath>, bool),
+    Ordinary(Result<BytePath>, bool),
     Special(BytePath),
     Existing,
 }
@@ -54,7 +54,7 @@ impl Overlay {
                 ])),
                 (Probe::Ordinary(resolved, traversed), Probe::Special(_)) => {
                     let source = if traversed {
-                        resolved?
+                        self.resolve_path_follow(context, DirRef::Cwd, &resolved?, false, follow)?
                     } else {
                         self.resolve_path_follow(context, *from_dir, from, false, follow)?
                     };
@@ -66,7 +66,7 @@ impl Overlay {
                     // A missing destination leaf is legal, but its parent and
                     // every earlier component must pass the ordinary resolver.
                     let destination = if traversed {
-                        resolved?
+                        self.resolve_path_follow(context, DirRef::Cwd, &resolved?, false, false)?
                     } else {
                         self.resolve_path_follow(context, *to_dir, to, false, false)?
                     };
@@ -82,10 +82,22 @@ impl Overlay {
                     Probe::Ordinary(destination, destination_traversed),
                 ) if matches!(operation, FsOp::Rename { .. }) => {
                     if source_traversed {
-                        self.resolved_local_path = Some(source?);
+                        self.resolved_local_path = Some(self.resolve_path_follow(
+                            context,
+                            DirRef::Cwd,
+                            &source?,
+                            false,
+                            follow,
+                        )?);
                     }
                     if destination_traversed {
-                        self.resolved_local_destination = Some(destination?);
+                        self.resolved_local_destination = Some(self.resolve_path_follow(
+                            context,
+                            DirRef::Cwd,
+                            &destination?,
+                            true,
+                            false,
+                        )?);
                     }
                     Ok(None)
                 }
@@ -114,13 +126,28 @@ impl Overlay {
             _ => return Ok(None),
         };
         let follow = Self::follow_final(operation);
+        let mutation = matches!(
+            super::super::dispatch(operation),
+            super::super::Dispatch::Materialise | super::super::Dispatch::Whiteout
+        );
         match self.probe_operand(context, dir, path, follow)? {
             Probe::Special(path) => Ok(native(vec![(PathOperand::Path, path)])),
             Probe::Ordinary(Ok(path), true) => {
-                self.resolved_local_path = Some(path);
-                Ok(None)
+                let create_parents = match operation {
+                    FsOp::Open { flags, .. } => flags.create,
+                    FsOp::Mkdir { .. } | FsOp::Symlink { .. } => true,
+                    _ => false,
+                };
+                match self.resolve_path_follow(context, DirRef::Cwd, &path, create_parents, follow)
+                {
+                    Ok(path) => {
+                        self.resolved_local_path = Some(path);
+                        Ok(None)
+                    }
+                    Err(error) => self.hidden_or(error, mutation).map(Some),
+                }
             }
-            Probe::Ordinary(Err(error), true) => self.hidden_or(error, false).map(Some),
+            Probe::Ordinary(Err(error), true) => self.hidden_or(error, mutation).map(Some),
             _ => Ok(None),
         }
     }
@@ -174,7 +201,7 @@ impl Overlay {
             .map(<[u8]>::to_vec)
             .collect();
         let mut expansions = 0;
-        let mut touched_special = false;
+        let mut followed_special_link = false;
         while let Some(component) = queue.pop_front() {
             match component.as_slice() {
                 b"" | b"." => {}
@@ -188,7 +215,6 @@ impl Overlay {
             }
             let prefix = root(&parts.join(&b'/'))?;
             let selected = self.special_path(&prefix)?;
-            touched_special |= selected;
             // A terminal descriptor alias is interpreted by the program's
             // kernel. Any suffix must retain the existing resolver.
             if selected
@@ -224,15 +250,14 @@ impl Overlay {
                 Err(_) if selected => {
                     return Self::native_suffix(prefix, queue);
                 }
-                Err(e) if touched_special && queue.is_empty() && e.kind == ErrorKind::NotFound => {
-                    // The ordinary handler decides whether this leaf may be
-                    // created. Preserve the resolved operand, not its alias.
-                    return Ok(Probe::Ordinary(Ok(prefix), true));
+                Err(_) if followed_special_link => {
+                    return Self::ordinary_suffix(&parts, &logical_root, queue, true);
                 }
-                Err(e) => return Ok(Probe::Ordinary(Err(e), touched_special)),
+                Err(e) => return Ok(Probe::Ordinary(Err(e), false)),
             };
             if let Some(target) = entry.link {
                 if follow_final || !queue.is_empty() {
+                    followed_special_link |= selected;
                     expansions += 1;
                     if expansions > MAX_SYMLINK_EXPANSIONS {
                         return Ok(Probe::Ordinary(
@@ -240,13 +265,13 @@ impl Overlay {
                                 error(ErrorKind::SymlinkLoop, "symlink expansion limit exceeded")
                                     .with_errno(Errno(62)),
                             ),
-                            touched_special,
+                            followed_special_link,
                         ));
                     }
                     if target.as_bytes().is_empty() {
                         return Ok(Probe::Ordinary(
                             Err(error(ErrorKind::NotFound, "empty symlink target")),
-                            touched_special,
+                            followed_special_link,
                         ));
                     }
                     parts.pop();
@@ -263,10 +288,7 @@ impl Overlay {
                 return if selected {
                     Self::native_suffix(prefix, queue)
                 } else {
-                    Ok(Probe::Ordinary(
-                        self.directory(&prefix).map(|()| prefix),
-                        touched_special,
-                    ))
+                    Self::ordinary_suffix(&parts, &logical_root, queue, followed_special_link)
                 };
             }
         }
@@ -278,8 +300,34 @@ impl Overlay {
             }
             Ok(Probe::Special(BytePath::new(native)?))
         } else {
-            Ok(Probe::Ordinary(Ok(resolved), touched_special))
+            Self::ordinary_suffix(
+                &parts,
+                &logical_root,
+                VecDeque::new(),
+                followed_special_link,
+            )
         }
+    }
+
+    // Preserve unprocessed components for the ordinary resolver, including
+    // missing parents and dot components. Its absolute operands are relative
+    // to the process root, whereas the probe walks namespace-root paths.
+    fn ordinary_suffix(
+        parts: &[Vec<u8>],
+        logical_root: &[Vec<u8>],
+        queue: VecDeque<Vec<u8>>,
+        followed_special_link: bool,
+    ) -> Result<Probe> {
+        let mut operand = vec![b'/'];
+        operand.extend(parts[logical_root.len()..].join(&b'/'));
+        for component in queue {
+            operand.push(b'/');
+            operand.extend(component);
+        }
+        Ok(Probe::Ordinary(
+            BytePath::new(operand),
+            followed_special_link,
+        ))
     }
 
     fn native_suffix(prefix: StoragePath, queue: VecDeque<Vec<u8>>) -> Result<Probe> {
