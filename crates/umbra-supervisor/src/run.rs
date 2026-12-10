@@ -1505,6 +1505,29 @@ mod unix {
             descriptor_floor: interpose.then_some(DESCRIPTOR_FENCE),
         };
 
+        #[cfg(feature = "test-managed-construction-failure")]
+        if std::env::var("UMBRA_TEST_CONSTRUCTION_ORDER").as_deref() == Ok("failure_first") {
+            let record = std::path::PathBuf::from(
+                std::env::var_os("UMBRA_TEST_CONSTRUCTION_RECORD")
+                    .expect("order: hold timeout, no verdict"),
+            );
+            let hold = std::os::unix::net::UnixDatagram::bind(record.with_file_name("w"))
+                .expect("order: hold timeout, no verdict");
+            hold.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("order: hold timeout, no verdict");
+            hold.send_to(b"run-held", record.with_file_name("c"))
+                .expect("order: hold timeout, no verdict");
+            eprintln!("order: run waiting before prepared for owner failure cleanup");
+            let mut message = [0; 8];
+            match hold.recv(&mut message) {
+                Ok(8) if &message == b"released" => {}
+                _ => {
+                    std::fs::write(record.with_extension("hold-timeout"), b"invalid reading")
+                        .expect("order: hold timeout, no verdict");
+                    panic!("order: hold timeout, no verdict");
+                }
+            }
+        }
         if let Some(observer) = observer.as_mut() {
             let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 observer.prepared(run_id)

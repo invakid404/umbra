@@ -378,9 +378,14 @@ impl OwnerStartup {
                 hold.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
                 hold.send_to(b"held", record.with_file_name("c"))?;
                 let mut release = [0; 7];
-                let size = hold.recv(&mut release)?;
+                let size = hold.recv(&mut release).map_err(|error| {
+                    eprintln!("order: hold timeout, no verdict");
+                    let _ = std::fs::write(record.with_extension("hold-timeout"), b"no verdict");
+                    error
+                })?;
                 if size != release.len() || &release != b"adopted" {
-                    return Err(invalid("construction adoption handshake failed"));
+                    eprintln!("order: hold timeout, no verdict");
+                    return Err(invalid("order: hold timeout, no verdict"));
                 }
                 eprintln!("probe: owner failure released after caller stdio adoption");
             }
