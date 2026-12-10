@@ -1763,7 +1763,7 @@ fn readlink_non_utf8_is_verbatim_and_native_buffer_truncates_without_nul() {
             ErrorKind::UnsupportedCapability
         );
     }
-    assert!(f.overlay.set_readlink_buffer(0, 0).is_err());
+    assert!(f.overlay.set_readlink_buffer(0, 0).is_ok());
     assert!(f.overlay.set_readlink_buffer(u64::MAX, 2).is_err());
     assert_eq!(
         f.overlay
@@ -9195,4 +9195,285 @@ fn collision_root_unlink_remains_denied() {
         ErrorKind::Denied
     );
     assert!(f.log.lock().unwrap().records.is_empty());
+}
+
+#[test]
+fn readlink_binding_consumed_before_idle_failure() {
+    let mut f = Fixture::new(&[]);
+    f.run(&symlink(b"link", b"target"));
+    let op = FsOp::ReadLink {
+        dir: DirRef::Cwd,
+        path: bytes(b"/link"),
+    };
+    f.overlay.set_readlink_buffer(0x1000, 100).unwrap();
+    f.overlay.poisoned = true;
+    assert_eq!(
+        f.overlay.resolve(&f.process, &op).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    f.overlay.poisoned = false;
+    assert_eq!(
+        f.overlay.resolve(&f.process, &op).unwrap_err().kind,
+        ErrorKind::UnsupportedCapability
+    );
+    f.overlay.set_readlink_buffer(0x2000, 100).unwrap();
+    let ResolvedAction::Emulate(result) = f.overlay.resolve(&f.process, &op).unwrap() else {
+        panic!("expected emulation after rebinding");
+    };
+    assert_eq!(result.memory_writes[0].address, 0x2000);
+    assert_eq!(result.memory_writes[0].bytes, b"target");
+}
+
+#[test]
+fn readlink_setter_contract_clears_rejected_binding() {
+    let mut f = Fixture::new(&[]);
+    f.run(&symlink(b"link", b"target"));
+    let op = FsOp::ReadLink {
+        dir: DirRef::Cwd,
+        path: bytes(b"/link"),
+    };
+    for (address, length) in [(u64::MAX, 2), (0x1000, MAX_IO_BYTES as u32 + 1)] {
+        f.overlay.set_readlink_buffer(0x1000, 100).unwrap();
+        assert_eq!(
+            f.overlay
+                .set_readlink_buffer(address, length)
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            f.overlay.resolve(&f.process, &op).unwrap_err().kind,
+            ErrorKind::UnsupportedCapability
+        );
+    }
+    // The highest non-wrapping range remains accepted by the typed setter.
+    f.overlay.set_readlink_buffer(u64::MAX - 1, 1).unwrap();
+    let ResolvedAction::Emulate(result) = f.overlay.resolve(&f.process, &op).unwrap() else {
+        panic!("expected emulation");
+    };
+    assert_eq!(result.memory_writes[0].address, u64::MAX - 1);
+    assert_eq!(result.memory_writes[0].bytes, b"t");
+}
+
+#[test]
+fn readlink_wrapping_range_target_precedence() {
+    let mut f = Fixture::new(&[]);
+    f.run(&symlink(b"link", b"target"));
+    let path = StoragePath::new(StorageAnchor::Root, b"link".to_vec()).unwrap();
+    let (stat, shadow) = f.overlay.lookup(&path).unwrap();
+    assert!(shadow);
+    let target = symlink_target(stat.object_id).unwrap();
+    let context = f.overlay.context().unwrap();
+    f.overlay.storage.unlink(&context, &target).unwrap();
+    // A wrapping range is delivered unbound. The target error must precede the
+    // missing-buffer error, as it does for any other unbound request.
+    let error = f
+        .overlay
+        .resolve(
+            &f.process,
+            &FsOp::ReadLink {
+                dir: DirRef::Cwd,
+                path: bytes(b"/link"),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::CorruptJournal);
+}
+
+#[test]
+fn readlink_valid_wrapping_unbound_sequence() {
+    let mut f = Fixture::new(&[(b"dir/file", b"base")]);
+    f.run(&symlink(b"link", b"target"));
+    let link = FsOp::ReadLink {
+        dir: DirRef::Cwd,
+        path: bytes(b"/link"),
+    };
+    for first_path in [b"/link".as_slice(), b"/absent".as_slice()] {
+        f.overlay.set_readlink_buffer(0x1000, 100).unwrap();
+        let first = f.overlay.resolve(
+            &f.process,
+            &FsOp::ReadLink {
+                dir: DirRef::Cwd,
+                path: bytes(first_path),
+            },
+        );
+        if first_path == b"/link" {
+            assert!(matches!(first.unwrap(), ResolvedAction::Emulate(_)));
+        } else {
+            assert_eq!(first.unwrap_err().kind, ErrorKind::NotFound);
+        }
+        // The supervisor omits binding for a wrapping-range request.
+        for path in [b"/dir/file".as_slice(), b"/dir".as_slice()] {
+            assert!(matches!(
+                f.overlay
+                    .resolve(
+                        &f.process,
+                        &FsOp::ReadLink {
+                            dir: DirRef::Cwd,
+                            path: bytes(path),
+                        }
+                    )
+                    .unwrap(),
+                ResolvedAction::Deny(Errno(22))
+            ));
+        }
+        assert_eq!(
+            f.overlay.resolve(&f.process, &link).unwrap_err().kind,
+            ErrorKind::UnsupportedCapability
+        );
+        f.overlay.set_readlink_buffer(0x2000, 100).unwrap();
+        let ResolvedAction::Emulate(result) = f.overlay.resolve(&f.process, &link).unwrap() else {
+            panic!("expected rebound target");
+        };
+        assert_eq!(result.memory_writes[0].address, 0x2000);
+        assert_eq!(result.memory_writes[0].bytes, b"target");
+    }
+}
+
+#[test]
+fn readlink_file_answers_einval() {
+    let mut f = Fixture::new(&[(b"dir/file", b"base")]);
+    let op = FsOp::ReadLink {
+        dir: DirRef::Cwd,
+        path: bytes(b"/dir/file"),
+    };
+    f.overlay.set_readlink_buffer(0x1000, 100).unwrap();
+    assert!(matches!(
+        f.overlay.resolve(&f.process, &op).unwrap(),
+        ResolvedAction::Deny(umbra_core::Errno(22))
+    ));
+}
+
+#[test]
+fn readlink_directory_answers_einval() {
+    let mut f = Fixture::new(&[(b"dir/file", b"base")]);
+    let op = FsOp::ReadLink {
+        dir: DirRef::Cwd,
+        path: bytes(b"/dir"),
+    };
+    f.overlay.set_readlink_buffer(0x1000, 100).unwrap();
+    assert!(matches!(
+        f.overlay.resolve(&f.process, &op).unwrap(),
+        ResolvedAction::Deny(umbra_core::Errno(22))
+    ));
+}
+
+#[test]
+fn readlink_shadow_and_base_targets_truncate() {
+    let mut f = Fixture::new(&[]);
+    f.run(&symlink(b"shadow-link", b"target/value"));
+    let mut base = Fixture::new(&[]);
+    base.run(&symlink(b"base-link", b"target/value"));
+    let config = base.overlay.config().unwrap().clone();
+    let (storage, _) = base.overlay.into_backends();
+    let mut reader = config.context;
+    reader.writer_epoch = None;
+    f.overlay.base = Some(Box::new(
+        StorageBase::new(storage, config.binding, reader).unwrap(),
+    ));
+    for path in [b"/shadow-link".as_slice(), b"/base-link".as_slice()] {
+        for capacity in [100, 4] {
+            f.overlay.set_readlink_buffer(0x1000, capacity).unwrap();
+            let op = FsOp::ReadLink {
+                dir: DirRef::Cwd,
+                path: bytes(path),
+            };
+            let action = f.overlay.resolve(&f.process, &op).unwrap();
+            let ResolvedAction::Emulate(result) = action else {
+                panic!("expected emulation")
+            };
+            let expected = &b"target/value"[..12.min(capacity as usize)];
+            assert_eq!(
+                result.outcome,
+                OperationOutcome::Success {
+                    return_value: expected.len() as u64
+                }
+            );
+            assert_eq!(
+                result.memory_writes,
+                vec![MemoryWrite {
+                    address: 0x1000,
+                    bytes: expected.to_vec()
+                }]
+            );
+        }
+    }
+}
+
+#[test]
+fn readlink_binding_is_consumed_by_other_operation() {
+    let mut f = Fixture::new(&[]);
+    f.run(&symlink(b"link", b"target"));
+    f.overlay.set_readlink_buffer(0x1000, 100).unwrap();
+    let unrelated = FsOp::ReadLink {
+        dir: DirRef::Cwd,
+        path: bytes(b"/link"),
+    };
+    // Unsupported descriptor operation returns before pathname dispatch.
+    let _ = f.overlay.resolve(
+        &f.process,
+        &FsOp::ReadDir {
+            fd: TracedFd(999),
+            max_bytes: 100,
+        },
+    );
+    assert_eq!(
+        f.overlay.resolve(&f.process, &unrelated).unwrap_err().kind,
+        ErrorKind::UnsupportedCapability
+    );
+}
+
+#[test]
+fn readlink_zero_capacity_writes_nothing() {
+    let mut f = Fixture::new(&[]);
+    f.run(&symlink(b"link", b"target"));
+    f.overlay.set_readlink_buffer(0, 0).unwrap();
+    let action = f
+        .overlay
+        .resolve(
+            &f.process,
+            &FsOp::ReadLink {
+                dir: DirRef::Cwd,
+                path: bytes(b"/link"),
+            },
+        )
+        .unwrap();
+    let ResolvedAction::Emulate(result) = action else {
+        panic!("expected emulation")
+    };
+    assert_eq!(
+        result.outcome,
+        OperationOutcome::Success { return_value: 0 }
+    );
+    assert!(result.memory_writes.is_empty());
+}
+
+#[test]
+fn readlink_answers_do_not_enter_journal() {
+    let mut f = Fixture::new(&[(b"file", b"base")]);
+    f.run(&symlink(b"link", b"file"));
+    let before = f.log.lock().unwrap().records.len();
+    let nonlink = FsOp::ReadLink {
+        dir: DirRef::Cwd,
+        path: bytes(b"/file"),
+    };
+    assert!(matches!(
+        f.overlay.resolve(&f.process, &nonlink).unwrap(),
+        ResolvedAction::Deny(Errno(22))
+    ));
+    assert_eq!(f.log.lock().unwrap().records.len(), before);
+    f.overlay.set_readlink_buffer(0x1000, 100).unwrap();
+    let op = FsOp::ReadLink {
+        dir: DirRef::Cwd,
+        path: bytes(b"/link"),
+    };
+    let prepared = f.prepare(&op);
+    let ResolvedAction::Emulate(result) = prepared.action else {
+        panic!("expected emulation")
+    };
+    f.overlay
+        .observe_result(prepared.operation_id, &result.outcome)
+        .unwrap();
+    f.overlay.commit(prepared.operation_id).unwrap();
+    assert_eq!(f.log.lock().unwrap().records.len(), before);
 }

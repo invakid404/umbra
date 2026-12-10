@@ -7276,59 +7276,22 @@ const LINK_TARGET: &[u8] = b"target.txt";
 /// which is the fixture's own stage (b) and reaches exit 164 when it is wrong.
 /// The target-unmutated assertion stays exactly as it is: a served link read
 /// still must not touch what the link points at.
-fn assert_readlink_binding_gap_stopped_the_run(run: &Run, host: &str, port: u16, case: &str) {
-    // **The order below is the diagnostic contract, not an accident.** Every
-    // assertion must hold, so the VERDICT is identical whatever the order --
-    // but the FIRST one to fire is what a reader is told the defect is, and
-    // this fixture's own exit codes promise to name the first stage that
-    // failed. The assertions therefore ascend the same way the run does: the
-    // run failed, it was routing, its tree is intact, the tracee was never
-    // resumed, and only then WHICH internal error ended it. Asserting the
-    // message earlier reported "did not stop on the unbound readlink buffer"
-    // for a regression in `FsOp::Symlink` three stages below it.
-    //
-    // Exactly `Some(1)` rather than merely non-zero, because that is what was
-    // measured on both arms: `ProcessFailed` out of a run the overlay ended.
-    assert_eq!(
-        run.status,
-        Some(1),
-        "the unbound ReadLink did not fail the {case} run the way it was \
-         measured to:\n{}",
-        run.stderr
-    );
-    // **The write prerequisites, before anything about the refusal.** These are
-    // what keep every negative assertion below from being satisfied by a run
-    // that never routed anything at all -- and putting them first means a break
-    // in them is reported as itself rather than as a ReadLink finding.
-    assert_eq!(
-        read_through_client(
-            host,
-            port,
-            &shadow_leaf(run, format!(".{case}live").as_bytes())
-        )
-        .expect("the pre-sequence sentinel is in the run's shadow")
-        .as_slice(),
-        case.as_bytes(),
-        "the {case} run was not routing into its shadow before the link read, \
-         so nothing below about the run ending means anything"
-    );
-    // **The link's target is intact**, and this is the only place it can be
-    // checked. `assert_workspace_pristine` below is structurally incapable of
-    // covering it: that compares HOST workspace entry *names*, and this object
-    // never exists on the host at all, being built in-run in the shadow. The
-    // fixture's own exit 165 cannot cover it either, because this gap ENDS THE
-    // RUN -- the fixture is never resumed, so its own read-back never runs in
-    // any routed case. Reading the bytes out of the export by their own name is
-    // what is left.
-    //
-    // It is also the second write prerequisite: these bytes being present and
-    // correct is what proves the in-run `create_dir`, write and `symlink` all
-    // succeeded, so a regression in any of them fails HERE rather than at the
-    // message assertion below.
-    //
-    // Spelled out component by component because `shadow_leaf` cannot express
-    // this path -- it only appends a suffix to the *destination's* leaf, and this
-    // object is a sibling three components deeper.
+fn assert_readlink_answer_completed(run: &Run, host: &str, port: u16, case: &str) {
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert_eq!(run.child_exit(), 0, "{}", run.stderr);
+    assert!(journal_records_completion(run));
+    assert!(!run.stderr.contains("ReadLink requires set_readlink_buffer"));
+    for suffix in ["live", "done"] {
+        assert_eq!(
+            read_through_client(
+                host,
+                port,
+                &shadow_leaf(run, format!(".{case}{suffix}").as_bytes())
+            )
+            .as_deref(),
+            Some(case.as_bytes())
+        );
+    }
     let mut leaf = shadow_path(run);
     leaf.pop();
     leaf.extend([
@@ -7338,105 +7301,15 @@ fn assert_readlink_binding_gap_stopped_the_run(run: &Run, host: &str, port: u16,
     ]);
     assert_eq!(
         read_through_client(host, port, &leaf).as_deref(),
-        Some(&b"original bytes\n"[..]),
-        "the {case} run left the link's target changed or missing. Reading a \
-         link is read-only on what it points at, so this must hold whether the \
-         read is served or refused -- and the tree having been built at all is \
-         the prerequisite for everything this helper asserts after it"
-    );
-    // The tracee was never resumed. Ordered before the message assertion
-    // because "the run ended rather than answering" is the disposition this
-    // case owns, while the message only says which internal error ended it --
-    // so a run that completed normally at some other stage is reported as a
-    // resumed tracee rather than as a missing ReadLink message.
-    assert!(
-        !run.stderr.contains("finished:"),
-        "the tracee was resumed and reported a status, so the {case} link read \
-         was answered to it rather than stopping the run -- which is the fix \
-         this case is waiting for, and it must now assert the tracee's own \
-         successful readlink, the target bytes, and this fixture's exit 0:\n{}",
-        run.stderr
-    );
-    // The message, not merely a failure. `UnsupportedCapability` is raised from
-    // more than one site, and this one names the missing binding specifically --
-    // so a run that ended for an unrelated reason fails this case rather than
-    // passing it for the wrong one.
-    assert!(
-        run.stderr.contains("ReadLink requires set_readlink_buffer"),
-        "the {case} run did not stop on the unbound readlink buffer:\n{}",
-        run.stderr
-    );
-    assert!(
-        !journal_records_completion(run),
-        "a {case} run stopped by the unbound readlink buffer still recorded \
-         RunCompleted"
-    );
-    assert_eq!(
-        read_through_client(
-            host,
-            port,
-            &shadow_leaf(run, format!(".{case}done").as_bytes())
-        ),
-        None,
-        "the {case} run wrote its completion sentinel although the unbound \
-         readlink buffer was supposed to have ended it"
+        Some(&b"original bytes\n"[..])
     );
     assert_host_write_root_empty(run);
     assert_workspace_pristine(run);
 }
 
-/// **A routed `readlink` on a symlink in the run's own shadow ENDS THE RUN**
-/// rather than answering the tracee -- because the engine arm that would answer
-/// it requires a buffer no production caller ever binds.
-///
-/// MEASURED against the live fixture, not predicted:
-/// `UnsupportedCapability during overlay: ReadLink requires
-/// set_readlink_buffer; typed read_link is available (errno: None)`. umbra exits
-/// 1, there is no `finished:` line, the journal records no `RunCompleted`, and
-/// the fixture's own exit code is never produced at all. A program cannot branch
-/// on this, because there is nothing to branch on -- the process is gone.
-///
-/// **THE ROOT CLASS IS THE SUPERVISOR BINDING GAP, and it is not any of the
-/// three umbrellas this suite already carries.** Stated per-case rather than
-/// globally, because the four cases this slice adds do not share one class:
-///
-///   * NOT #152. That is `resolve` returning `Deny(Errno(45))` at
-///     `engine.rs:3009` -- an `ENOTSUP` *answered* to the tracee, with the run
-///     surviving -- and its residual is path `Stat` and `Access` only.
-///     `FsOp::ReadLink` was deliberately routed OUT of that arm: its own arm at
-///     `engine.rs:2855` is unconditional, with no `routed()` and no shadow
-///     guard, and it resolves the link's target correctly before it fails. **So
-///     this case does NOT go red when #152 is fixed.**
-///   * NOT #165. That is the KERNEL's `EBADF` on a descriptor above umbra's
-///     `RLIMIT_NOFILE` fence, with the run surviving.
-///   * NOT #167. That was the `FsOp::Open` arm refusing a symlink FINAL
-///     component, and it is now `Deny(Errno(62))` answered to the tracee with
-///     the run surviving; this gap is `FsOp::ReadLink`'s own arm failing on a
-///     buffer nothing binds. The same object kind reached through a different
-///     operation, with the opposite disposition -- so **this case does NOT go
-///     green when #167 is fixed**, and did not.
-///
-/// The gap itself: `readlink_buffer` is populated only by
-/// `Overlay::set_readlink_buffer`, and `routing_for` in
-/// `umbra-supervisor/src/events.rs` binds buffers for `FsOp::Open`, `FsOp::Read`
-/// and `FsOp::Write`, the stat buffer for `FsOp::Fstat` and the directory buffer
-/// for `FsOp::ReadDir` -- while `FsOp::ReadLink` appears nowhere in that file's
-/// complete set of `FsOp` variants. Every `set_readlink_buffer` call site in the
-/// tree is a unit test or a test harness. The engine arm is therefore reached
-/// with `readlink_buffer == None` and raises, and an `Err` out of `resolve` ends
-/// the run.
-///
-/// **This case does not label the current behaviour acceptable.** It reddens the
-/// moment the binding lands: the `!stderr.contains("finished:")` assertion in
-/// the helper fails against the first implementation that answers the tracee.
-/// What to write in its place is recorded there.
-///
-/// **The fix is deliberately not in this slice.** Wiring the buffer means
-/// changing `umbra-supervisor/src/events.rs`, which is production source; this
-/// is a characterization slice, so the test that EXECUTES the gap ships and the
-/// fix is filed separately.
+/// The routed call returns the exact target and length, then execution continues.
 #[test]
-fn a_routed_readlink_on_a_shadow_symlink_ends_the_run_instead_of_answering_the_tracee() {
+fn a_routed_readlink_on_a_shadow_symlink_answers_the_target() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -7448,35 +7321,13 @@ fn a_routed_readlink_on_a_shadow_symlink_ends_the_run_instead_of_answering_the_t
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_metadata(scratch.path(), &host, port, "readlink-shadow");
 
-    assert_readlink_binding_gap_stopped_the_run(&run, &host, port, "readlink-shadow");
+    assert_readlink_answer_completed(&run, &host, port, "readlink-shadow");
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// **The descriptor-relative half: `readlinkat` on the same shadow symlink ends
-/// the run the same way, with the same message.**
-///
-/// This is what makes the case above a statement about the OPERATION rather than
-/// about one libc stub. `readlink`(58) and `readlinkat`(473) are two separate
-/// `TRACED_STUBS` rows that decode to one `FsOp::ReadLink`, so without this half
-/// the finding would be consistent with the path form alone being unbound while
-/// the descriptor-relative form worked -- and the gap would be mis-filed as a
-/// decoder problem with a much smaller blast radius than it has.
-///
-/// MEASURED: byte-identical to the path form, including the message. The run
-/// ends on the link read and not before it -- the `O_SEARCH` open of the
-/// parent directory that precedes it is SERVED, as the walk fixture measured, so
-/// `161` (the fixture's code for that open failing) is not what happens here.
-///
-/// **`readlinkat` has no Rust call site without an `extern "C"` declaration**:
-/// `std::fs::read_link` reaches `readlink`(58), but `std` offers no
-/// descriptor-relative link read at all. That is why the fixture declares its
-/// calls rather than using `std`, and it is a mechanism rather than a style
-/// choice -- this case could not exist otherwise.
-///
-/// Same root class as the case above (the supervisor binding gap), so the same
-/// per-case mapping applies: **this case does NOT go red when #152 is fixed.**
+/// The routed call returns the exact target and length, then execution continues.
 #[test]
-fn a_routed_readlinkat_on_a_shadow_symlink_ends_the_run_the_same_way_the_path_form_does() {
+fn a_routed_readlinkat_on_a_shadow_symlink_answers_the_target() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -7488,7 +7339,7 @@ fn a_routed_readlinkat_on_a_shadow_symlink_ends_the_run_the_same_way_the_path_fo
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_metadata(scratch.path(), &host, port, "readlinkat-shadow");
 
-    assert_readlink_binding_gap_stopped_the_run(&run, &host, port, "readlinkat-shadow");
+    assert_readlink_answer_completed(&run, &host, port, "readlinkat-shadow");
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
@@ -17654,4 +17505,14 @@ fn assert_collision_history(run: &Run, suffix: &[u8]) {
         records,
         "reopen/replay changed records"
     );
+}
+
+#[test]
+fn routed_readlink_file_answers_einval() {
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let run = routed_metadata(scratch.path(), &host, port, "readlink-file");
+    assert_readlink_answer_completed(&run, &host, port, "readlink-file");
 }

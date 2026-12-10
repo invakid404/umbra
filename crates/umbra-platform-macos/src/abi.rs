@@ -2163,7 +2163,7 @@ mod tests {
                 0xffff_ffff_0000_0040,
             ] {
                 set(&mut regs, slot, len).unwrap();
-                assert!(readlink_buffer(&regs).is_err());
+                assert_eq!(readlink_buffer(&regs).unwrap().1, MAX_IO_BYTES as u32);
             }
         }
         assert!(readlink_buffer(&entry(5, [0; 5])).is_err());
@@ -3019,5 +3019,20 @@ mod filesystem_tests {
         bad = metadata;
         bad.binding.filesystem = "unknown".into();
         assert!(encode_filesystem_metadata(&bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod readlink_contract_tests {
+    use super::*;
+    #[test]
+    fn readlink_large_capacity_is_clamped() {
+        for (number, slot) in [(58, 2), (473, 3)] {
+            let mut regs =
+                RegisterSet::new(umbra_core::Architecture::Aarch64, vec![0; 272]).unwrap();
+            set(&mut regs, 16, number).unwrap();
+            set(&mut regs, slot, u64::MAX).unwrap();
+            assert_eq!(readlink_buffer(&regs).unwrap().1, MAX_IO_BYTES as u32);
+        }
     }
 }

@@ -2204,6 +2204,7 @@ mod tests {
     use umbra_platform::{PlatformSession, SyscallAbi, TraceBackend};
 
     include!("shutdown_journal_tests.rs");
+    include!("readlink_tests.rs");
 
     struct Fake;
     impl TraceBackend for Fake {
@@ -4126,6 +4127,17 @@ mod tests {
         }
     }
     impl TraceControl for Recorder {
+        fn prepare_local_host(
+            &mut self,
+            _: ThreadId,
+            operation: PhysicalOperation,
+        ) -> Result<PreparedRewrite> {
+            Ok(PreparedRewrite {
+                operation,
+                arguments: Vec::new(),
+                memory_writes: Vec::new(),
+            })
+        }
         fn capabilities(&self) -> PlatformCapabilities {
             PlatformCapabilities::default()
         }
@@ -4158,13 +4170,27 @@ mod tests {
     // mint an operation, so reaching one is the bug the tests guard against.
     struct Scripted {
         answer: Result<ResolvedAction>,
+        readlink_history: Option<Arc<Mutex<Vec<Option<IoBuffer>>>>>,
+        readlink_buffer: Option<IoBuffer>,
     }
     impl NamespaceResolver for Scripted {
         fn resolve(&mut self, _: &ProcessContext, _: &FsOp) -> Result<ResolvedAction> {
+            if let Some(history) = &self.readlink_history {
+                history.lock().unwrap().push(self.readlink_buffer.take());
+            }
             self.answer.clone()
         }
     }
     impl NamespaceSession for Scripted {
+        fn set_readlink_buffer(&mut self, address: u64, length: u32) -> Result<()> {
+            assert!(
+                self.readlink_history.is_some(),
+                "unexpected readlink binding"
+            );
+            assert!(address.checked_add(u64::from(length)).is_some());
+            self.readlink_buffer = Some(IoBuffer { address, length });
+            Ok(())
+        }
         fn prepare(&mut self, _: OperationId, _: &ResolvedAction) -> Result<PreparedAction> {
             panic!("a denial or passthrough must not reach journaled preparation")
         }
@@ -4202,7 +4228,11 @@ mod tests {
                     log: log.clone(),
                 }),
             },
-            Box::new(Scripted { answer }),
+            Box::new(Scripted {
+                answer,
+                readlink_history: None,
+                readlink_buffer: None,
+            }),
             None,
         );
         s.track_process(task(1), None);

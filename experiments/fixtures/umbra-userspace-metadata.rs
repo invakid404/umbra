@@ -397,6 +397,12 @@ fn case(case: &str, destination: &Path, root: &Path) -> i32 {
         None => return 161,
     };
     let code = match case {
+        "readlink-file" => {
+            let path = cstr(&tree.verify);
+            let mut buffer = [0u8; 256];
+            let count = unsafe { readlink(path.as_ptr(), buffer.as_mut_ptr(), buffer.len()) };
+            if count == -1 && errno() == 22 { 0 } else { 166 }
+        },
         "readlink-shadow" => case_readlink(&tree),
         "readlinkat-shadow" => case_readlinkat(&tree),
         _ => return 160,
@@ -428,7 +434,7 @@ fn dispatch() -> i32 {
         None => return 160,
     };
     let name = name.to_string_lossy().into_owned();
-    if name != "readlink-shadow" && name != "readlinkat-shadow" {
+    if name != "readlink-shadow" && name != "readlinkat-shadow" && name != "readlink-file" {
         return 160;
     }
     case(&name, &destination, &root)
