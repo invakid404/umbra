@@ -73,7 +73,7 @@ operation or durability; inspect the recorded mount table.
 | Operation | Allowance |
 | --- | --- |
 | File reads | `file-read*` globally, with no exclusions; host Unix permissions and other security policies still apply |
-| Persistent filesystem writes | `file-write*` only under the single rendered run root |
+| Persistent filesystem writes | `file-write*` under the rendered run root and on the filesystem named `devfs` |
 | Process launch | `process-fork`, `process-exec` |
 | Signals | Self and children |
 | System information | `sysctl-read` |
@@ -81,8 +81,9 @@ operation or durability; inspect the recorded mount table.
 | Network | `network*`, permissive for M0 agent APIs, downloads, and debugger transport |
 | Everything else | Denied by default |
 
-The current profile has no device-write or debugger task-port grants. Tools that
-need writable runtime directories must use paths under the rendered run root;
+The shared template grants devfs writes in both modes. It has no debugger
+task-port grant. Tools that need writable runtime directories on ordinary
+filesystems must use paths under the rendered run root;
 broad tool usability is not established by these probes.
 
 Network access and the named system-service IPC mean this is an M0 filesystem
