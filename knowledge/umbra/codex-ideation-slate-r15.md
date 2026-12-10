@@ -16,6 +16,8 @@ Umbra handles exec by reading its path, rejecting relative spelling, and calling
 
 Existing tests already isolate routed readlink's buffer-binding refusal and its exact “ReadLink requires set_readlink_buffer” diagnostic (crates/umbra-storage-nfs-userspace/tests/userspace_run.rs:7272, :7346); Refs #170, open in the captured issue list. Symlink-follow and no-follow cases exist at :6693, :6773, :6815. Their trees are created in-run because inventory rejects host-seeded symlinks (:7063). Rust locking and flock already have independent cases C13-01 and C13-02 (:11924, :11929), backed by experiments/fixtures/umbra-slate-r13-primitives.c:69, :79. Existing forkexec uses a direct helper executable and verifies its writes (experiments/fixtures/umbra-userspace-edges.c:884–911). C15-01 extends that executable boundary by changing only its pathname to a shadow alias, rather than adding another direct-exec qualification.
 
+Superseded 2026-12-10 (#170, this PR): A routed readlink on a shadow symlink now copies the exact target into the program's buffer and returns its length. The tests are `a_routed_readlink_on_a_shadow_symlink_answers_the_target` and `a_routed_readlinkat_on_a_shadow_symlink_answers_the_target`. The historical "known refusal" expectation and "successful readlink" falsifier no longer hold: the expected answer is the exact target with no diagnostic.
+
 Open issues were read with gh issue list --state open --limit 200 --json number,title,body; the complete response is open-issues.json beside this document. Refs #217 concerns helper consolidation; reuse the launch harness rather than copying it. Refs #139 is historical exec-image coverage context, not evidence that aliases work. No dedicated shadow-alias execution issue was found in this inventory; any new measured semantic defect requires driver-side dedup before filing.
 
 ## Shared expected pins and measurement contract
@@ -42,6 +44,8 @@ One reading per planned run. A terminal failure is never retried to green. Instr
 
 **Falsifying observation:** Different error/stage, tracee ENOENT instead of supervisor refusal, silent successful completion, wrong executable, escaped write, missing setup evidence, timeout or survivor. Correct mediated execution falsifies the refusal prediction and must be reported supported-and-correct with its full oracle.
 
+Superseded 2026-12-10 (#170, this PR): A routed readlink on a shadow symlink now copies the exact target into the program's buffer and returns its length. The tests are `a_routed_readlink_on_a_shadow_symlink_answers_the_target` and `a_routed_readlinkat_on_a_shadow_symlink_answers_the_target`. The historical "known refusal" expectation and "successful readlink" falsifier no longer hold: the expected answer is the exact target with no diagnostic.
+
 ### C15-02 — Independent lock acquisition (DEFERRED: duplicate)
 
 **Hypothesis:** The startup lock reaches the already characterized routed lock boundary.
@@ -65,6 +69,8 @@ One reading per planned run. A terminal failure is never retried to green. Instr
 **Expected:** Exact known refusal: existing readlink case stops with “ReadLink requires set_readlink_buffer”; creation is checked independently through NFS. Reuse that case, including its disposition assertion.
 
 **Falsifying observation:** Wrong target, host alias, successful readlink or another diagnostic. Existing coverage at userspace_run.rs:7346 owns this measurement; C15-01 uses creation only as a verified prerequisite.
+
+Superseded 2026-12-10 (#170, this PR): A routed readlink on a shadow symlink now copies the exact target into the program's buffer and returns its length. The tests are `a_routed_readlink_on_a_shadow_symlink_answers_the_target` and `a_routed_readlinkat_on_a_shadow_symlink_answers_the_target`. The historical "known refusal" expectation and "successful readlink" falsifier no longer hold: the expected answer is the exact target with no diagnostic.
 
 ### C15-04 — PATH lookup through the helper directory (DEFERRED: later composition)
 

@@ -1,185 +1,14 @@
-// The userspace-routing *symlink-read* fixture: what a routed run does when it
-// asks the namespace to read back a symlink it created inside its own shadow.
-//
-// Both cases below build the same tree and read the same link; the only
-// difference is WHICH SYSCALL asks, because `readlink`(58) and
-// `readlinkat`(473) are two separate `TRACED_STUBS` rows that decode to one
-// `FsOp::ReadLink`. The pair is what makes the finding a statement about the
-// operation rather than about one stub. Two stages, and the fixture's whole
-// contract is that its exit status names the FIRST one that failed:
-//
-//   (a) read the link -- `readlink` on its whole path, or `readlinkat` on its
-//       name relative to a descriptor for its parent
-//   (b) the bytes handed back are the link's target, exactly and entirely
-//
-// MEASURED DISPOSITION AT THE PIN, against live NFS-Ganesha through
-// `umbra-storage-nfs-userspace`, not predicted:
-//
-//   umbra-userspace-metadata readlink-shadow <path>
-//       The run ENDS. `UnsupportedCapability during overlay: ReadLink requires
-//       set_readlink_buffer; typed read_link is available (errno: None)` --
-//       umbra exits 1, the tracee is never resumed, there is no `finished:`
-//       line, the journal records no `RunCompleted`, and this fixture's own
-//       exit code is never produced at all. The harness asserts the
-//       run-ending shape, not a code.
-//
-//   umbra-userspace-metadata readlinkat-shadow <path>
-//       IDENTICAL, byte for byte, including the message. The descriptor-
-//       relative form reaches the same engine arm through the same decode, so
-//       the gap is in the operation's supervisor binding and not in either
-//       stub. Measured, not assumed: the dirfd open that precedes it is
-//       SERVED, so the run dies on the link read rather than before it.
-//
-// THE GAP IS A SUPERVISOR BINDING, NOT A REFUSAL, and that distinction is the
-// finding. `FsOp::ReadLink`'s engine arm EXISTS and is unconditional --
-// `umbra-overlay/src/engine.rs:2855`, no `routed()` guard and no shadow guard --
-// and it resolves the link's target correctly before it fails. What it then
-// needs is a buffer bound by `Overlay::set_readlink_buffer`, and **no
-// production caller on the routed path ever binds one**: `routing_for` in
-// `umbra-supervisor/src/events.rs` binds buffers for `FsOp::Open`, `FsOp::Read`
-// and `FsOp::Write`, the stat buffer for `FsOp::Fstat` and the directory buffer
-// for `FsOp::ReadDir`, and `FsOp::ReadLink` appears nowhere in that file's
-// complete set of `FsOp` variants. Every `set_readlink_buffer` call site in the
-// tree is a unit test or a test harness. So the engine arm is reached with
-// `readlink_buffer == None` and raises -- and an `Err` out of `resolve` is
-// raised rather than answered, which ends the run.
-//
-// THIS IS A DIFFERENT CLASS FROM THE THREE NAMED UMBRELLAS, which is why this
-// fixture exists rather than a case being added to an existing one. It is not
-// #152 (`ENOTSUP` answered to the tracee at engine.rs:3009, run survives, and
-// whose residual is path `Stat`/`Access` only -- `ReadLink` was routed out of
-// that arm deliberately). It is not #165 (the KERNEL's `EBADF` on a descriptor
-// above umbra's `RLIMIT_NOFILE` fence, run survives). It is not #167
-// (path-walk). It is a run-ending internal error on a traced, decoded,
-// path-resolved operation whose engine arm exists and whose supervisor binding
-// does not.
-//
-// THE FIX IS NOT IN THIS FIXTURE'S SCOPE, and these cases are written to go RED
-// when it lands rather than to hold the current behaviour open. What to write
-// in their place is stated in the harness beside each assertion: the tracee's
-// own successful `readlink`, the target bytes `target.txt`, this fixture's exit
-// 0, both sentinels present, and a `RunCompleted` in the journal.
-//
-// WHY `extern "C"` AND NOT `std`, AND NOT THE `libc` CRATE. `std::fs::read_link`
-// reaches `readlink`(58), which is traced, so the path form alone could have
-// been written in safe `std`. `readlinkat`(473) could not: `std` offers no
-// descriptor-relative link read at all, so 473 has no Rust call site without a
-// declaration. Declaring both keeps the pair symmetric -- one call shape, one
-// buffer, one comparison -- so a difference between the two arms is a
-// difference in umbra rather than in how this file reached them. The `libc`
-// crate is not used because this file is built by bare `rustc` with no
-// dependency resolution at all.
-//
-// WHAT THIS FIXTURE DOES NOT COVER, and the reasons are measured rather than
-// editorial:
-//
-//   * `stat` and `lstat`. They are KERNEL-BARE -- `stat` issues 338 and `lstat`
-//     issues 340, measured on this host by scanning each resolved libc stub for
-//     the `movz x16, #imm16` preceding its `svc`, and neither number appears in
-//     `abi::TRACED_STUBS` or the interposer's replaced set. A routed run never
-//     sees the call, so an assertion on one would pin the KERNEL rather than
-//     umbra. `stat_and_lstat_and_the_getdirentries_fallback_are_kernel_bare` in
-//     `userspace_run.rs` pins that classification at the source level instead,
-//     which needs no run at all. `umbra-userspace-rustio.rs`'s DELIBERATELY
-//     ABSENT block reached the same conclusion first.
-//   * `lstat` as a case distinct from `stat`. It CANNOT diverge by
-//     construction: `469`/`470` both decode to one `FsOp::Stat` differing only
-//     in a `follow` bool, and neither relevant engine guard inspects it.
-//   * `fstat`. It is SERVED -- `resolve_routed_fstat` plus `routed_stat` -- and
-//     already covered twice in `userspace_run.rs`. It is the documented
-//     EXCEPTION to #165's descriptor-op family, not a member of it; the four
-//     Rust `File` methods in that family are `seek`, `set_len`, `sync_all` and
-//     `try_clone`.
-//   * Directory enumeration. SERVED through `getattrlistbulk`(461), already
-//     covered by two cases and guarded by two mutation probes. The
-//     `getdirentries`(196) / `__getdirentries64`(344) fallback is kernel-bare
-//     and is reached only by a FAILED 461, which serving 461 means never
-//     entering.
-//   * Metadata on an untouched base-layer object, which is served and already
-//     covered.
-//
-// NO STDIO, DELIBERATELY, for `umbra-userspace-toy.c:21-27`'s reason: the
-// verdict travels in the exit status alone. There is no `println!`, no
-// `eprintln!`, and no `unwrap`/`expect`/`assert` anywhere below -- a panic would
-// write a message and the message is the thing this fixture must not have. That
-// matters more here than in any sibling: the measured disposition is that the
-// process is KILLED mid-sequence, and a fixture that printed would leave output
-// interleaved with the supervisor's own diagnostics on the one stream a reader
-// uses to tell the two apart.
-//
-// TWO SENTINELS, because a run that ENDS produces no exit code and silence has
-// to be told apart from "nothing ever ran". This is load-bearing here rather
-// than defensive -- it is the ONLY evidence that the run was routing when it
-// died, and without it every negative assertion in the harness would be
-// satisfied just as well by a run that failed before it launched:
-//
-//   <leaf>.<case>live   written BEFORE the tree exists. Measured PRESENT in the
-//                       shadow for both cases, holding the case name.
-//   <leaf>.<case>done   written ONLY after stage (b) and the target read-back
-//                       both succeeded. Measured ABSENT for both cases.
-//
-// Exit codes are this program's own, and the slice 160-168 was verified free by
-// stripping comments from all thirteen sibling fixtures and `userspace_run.rs`
-// and enumerating every integer literal in 10..255 -- thirteen rather than the
-// twelve the design gate's audit said, because `umbra-test-child.c` is one of
-// them and the audit's own enumeration listed it while still calling the set
-// twelve -- `toy`/`listing`/
-// `listing-project`/`test-child` hold 0-9, `edges` 70-87, `rustio` 90-107,
-// `buffered` 110-114, `stdio` 120-129, `append` pair 130-134, `descriptor` pair
-// 140-148, `nofollow` 150-158. `edges.c` also passes raw errnos through, and
-// Darwin's `ELAST` is 107 on this host, so that passthrough cannot reach this
-// slice either. Every code names one step:
-//
-//  160  wrong argument count, an unknown case name, or a <path> with no parent
-//       directory to build the tree beside
-//  161  the tree could not be built: the subtree `mkdir`, the target write, the
-//       in-run symlink, the pre-sequence sentinel, or -- for the descriptor
-//       form -- the parent directory open that precedes the link read
-//  162  stage (a): the link read was refused with `ENOTSUP`(45)
-//  163  stage (a): the link read failed with any OTHER errno
-//  164  stage (b): the read succeeded but the bytes are not the link's target
-//  165  the link's target did not survive the read unchanged -- its bytes
-//       differ, or it is gone -- although reading a link is read-only
-//
-// THIS ALLOCATION WAS REVISED FROM THE ONE THE DESIGN GATE'S AUDIT PROPOSED,
-// and the note matters because the audit's table is archived and a later slice
-// may read it rather than this file. The audit's (F) sketch read `162` =
-// stage (a) failed, `163` = stage (b) wrong bytes, `164` = mutated although a
-// stage before it refused, with `165`/`166` reserved for a second syscall arm.
-// Shipped instead: stage (a) splits by errno into `162`/`163`, stage (b)'s
-// wrong-bytes code moves to `164`, and the read-only violation moves to `165`.
-// The reason is the paragraph below -- the per-arm reservation buys nothing the
-// argv does not already say, and the codes it frees buy the errno split, which
-// cannot be recovered from outside the process. WHERE THE TWO DISAGREE, THIS
-// FILE IS AUTHORITATIVE: it is the program that produces the codes. A harness
-// assertion keyed to the audit's meaning of `164` would fire on wrong bytes
-// rather than on a mutation.
-//
-// 166-168 are unallocated. The two arms SHARE one stage-code set rather than
-// taking one each, following `umbra-userspace-nofollow.rs`, whose five cases
-// share nine codes: the case name is already the discriminator, so a per-arm
-// split would spend two codes to say what the argv the harness passed already
-// says. The codes that buys are spent on splitting stage (a) BY ERRNO instead,
-// which is the half that cannot be recovered from outside the process.
-//
-// 162 AND 165 ARE THE TWO THAT MAKE THIS NON-VACUOUS. Neither is reachable at
-// this pin -- the run ends before any exit code is produced -- and both are
-// here for the fix. 162 is what a refusal SOFTENED into #152's shape would
-// produce, and keeping it apart from 163 is what makes "the refusal softened"
-// distinguishable from "the refusal changed into a different defect". 165
-// carries the read-only invariant: reading a link must not touch its target, so
-// a case that refused AND changed the bytes is a far larger defect than the
-// disposition the rest of this file pins, and no code that only checked the
-// exit status would catch it. On a REFUSED read 165 means the bytes changed and
-// nothing else -- a name that no longer resolves is not a mutation, because a
-// refused sequence can leave one and reporting that as a changed object would
-// be a wrong answer that looks like a right one. On a SUCCESSFUL read it also
-// covers the target having vanished, because there a missing target is itself
-// the contradiction: the call just reported the link resolves to it.
-//
-// This file is not a workspace member -- `experiments/` is outside `Cargo.toml`'s
-// member list -- so `cargo fmt` and `clippy` never see it and it is hand-
-// formatted. Build: `rustc --edition 2021 -O <this file> -o <bin>`.
+// Routed readlink fixture: both path and descriptor-relative forms must return
+// the created symlink's exact target and length. A regular file answers EINVAL.
+// Each case continues to completion and preserves the original target bytes.
+// Direct C declarations keep readlink and readlinkat symmetric without a libc
+// dependency: this fixture is built with bare rustc, outside the workspace.
+// The live sentinel precedes tree creation; done follows the target comparison
+// and read-back. The fixture writes no stdio; its exit status names the stage:
+// 160 arguments, 161 setup/sentinel, 162 ENOTSUP, 163 other read error,
+// 164 returned target mismatch, 165 original target changed or lost.
+// Build: rustc --edition 2021 -O <source> -o <binary>.
+
 
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -397,6 +226,12 @@ fn case(case: &str, destination: &Path, root: &Path) -> i32 {
         None => return 161,
     };
     let code = match case {
+        "readlink-file" => {
+            let path = cstr(&tree.verify);
+            let mut buffer = [0u8; 256];
+            let count = unsafe { readlink(path.as_ptr(), buffer.as_mut_ptr(), buffer.len()) };
+            if count == -1 && errno() == 22 { 0 } else { 166 }
+        },
         "readlink-shadow" => case_readlink(&tree),
         "readlinkat-shadow" => case_readlinkat(&tree),
         _ => return 160,
@@ -428,7 +263,7 @@ fn dispatch() -> i32 {
         None => return 160,
     };
     let name = name.to_string_lossy().into_owned();
-    if name != "readlink-shadow" && name != "readlinkat-shadow" {
+    if name != "readlink-shadow" && name != "readlinkat-shadow" && name != "readlink-file" {
         return 160;
     }
     case(&name, &destination, &root)

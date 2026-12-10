@@ -201,13 +201,13 @@ new resolutions are blocked while a transaction is pending.
     The identity a shadow `create` produces is read from the object's
     **prospective parent**, not assumed to be the store's root, since
     [#84](https://github.com/invakid404/umbra/issues/84). Where the backend
-    advertises `storage-parent-identity-v1` — in this PR only `umbra-storage-tar`,
-    unconditionally, because a new node inherits its parent node's uid/gid pair
-    with no kernel in the path — **and the shadow parent already exists**, the
+    advertises `storage-parent-identity-v1` — unconditionally for `umbra-storage-tar`,
+    and for local-storage runs whose per-run probe qualifies parent inheritance —
+    **and the shadow parent already exists**, the
     sentinel is compared against that parent's *observed* identity — an object
     created under it will inherit it, so a base object wearing it is a true no-op
-    to carry. On a backend that does not advertise the name, `umbra-storage-local`
-    included, the predicate falls back to `shadow_identity()` exactly as before
+    to carry. On a backend that does not advertise the name, including a local run
+    whose probe does not qualify it, the predicate falls back to `shadow_identity()` as before
     #84.
     Where the parent is not yet materialised (the usual case at `resolve`,
     before `parents` runs) or the backend stays silent, it falls back to the
@@ -934,8 +934,14 @@ still prohibit unchecked physical symlink traversal.
 
 `NamespaceSession::read_link` returns the complete logical `BytePath`.
 `FsOp::ReadLink` covers both readlink and readlinkat: bind the next stopped syscall's
-buffer with `set_readlink_buffer(address, len)`. Resolution consumes the binding,
-returns up to `len` target bytes without a NUL, and reports the copied byte count.
+buffer with `set_readlink_buffer(address, len)`. The supervisor binds both syscall
+forms in local and routed modes. Resolution consumes the binding before its idle
+check on every attempt, including failures and unrelated operations. A non-symlink
+answers EINVAL before target lookup; typed lookups retain their existing errors.
+A symlink returns up to `len` target bytes without a NUL and reports the copied
+byte count. Zero capacity returns zero without writing. Readlink adds no journal
+record. Wrapping address ranges remain unbound and preserve resolution precedence;
+an ordinary symlink with such a buffer still ends the run.
 The core FsOp has no output address, so a native call without a binding fails with
 `UnsupportedCapability`. Typed `stat(path, follow)` exposes logical symlink kind,
 identity, and target length. Native no-follow stat of a link requires an injected

@@ -503,17 +503,15 @@ pub fn prepare_path(
 }
 /// Output buffer address and length for a readlink-family syscall: `readlink`
 /// keeps them in x1/x2, `readlinkat` in x2/x3. The length is a 64-bit
-/// `size_t`, bounded before narrowing to the output buffer's `u32` contract.
+/// `size_t`, clamped to MAX_IO_BYTES before narrowing to the buffer's `u32`
+/// contract. Range validation is deferred so resolution keeps its precedence.
 pub fn readlink_buffer(regs: &RegisterSet) -> Result<(u64, u32)> {
     let slot = match get(regs, 16)? {
         58 => 1,
         473 => 2,
         number => return Err(unsupported(format!("readlink buffer for syscall {number}"))),
     };
-    let len = get(regs, slot + 1)?;
-    if len > MAX_IO_BYTES as u64 {
-        return Err(unsupported("readlink buffer exceeds MAX_IO_BYTES"));
-    }
+    let len = get(regs, slot + 1)?.min(MAX_IO_BYTES as u64);
     Ok((get(regs, slot)?, len as u32))
 }
 /// Output buffer address for a stat-family syscall: `fstatat` and `fstatat64`
@@ -1253,6 +1251,10 @@ impl SyscallAbi for DarwinArm64Abi {
         encode_filesystem_metadata(metadata)
     }
     fn io_buffer(&self, regs: &RegisterSet) -> Result<Option<IoBuffer>> {
+        if matches!(get(regs, 16)?, 58 | 473) {
+            let (address, length) = readlink_buffer(regs)?;
+            return Ok(Some(IoBuffer { address, length }));
+        }
         if get(regs, 16)? == 346 {
             // Preserve even invalid addresses until lookup and provider reply
             // have completed: those errors take precedence over copyout.
@@ -2163,7 +2165,7 @@ mod tests {
                 0xffff_ffff_0000_0040,
             ] {
                 set(&mut regs, slot, len).unwrap();
-                assert!(readlink_buffer(&regs).is_err());
+                assert_eq!(readlink_buffer(&regs).unwrap().1, MAX_IO_BYTES as u32);
             }
         }
         assert!(readlink_buffer(&entry(5, [0; 5])).is_err());
@@ -3019,5 +3021,20 @@ mod filesystem_tests {
         bad = metadata;
         bad.binding.filesystem = "unknown".into();
         assert!(encode_filesystem_metadata(&bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod readlink_contract_tests {
+    use super::*;
+    #[test]
+    fn readlink_large_capacity_is_clamped() {
+        for (number, slot) in [(58, 2), (473, 3)] {
+            let mut regs =
+                RegisterSet::new(umbra_core::Architecture::Aarch64, vec![0; 272]).unwrap();
+            set(&mut regs, 16, number).unwrap();
+            set(&mut regs, slot, u64::MAX).unwrap();
+            assert_eq!(readlink_buffer(&regs).unwrap().1, MAX_IO_BYTES as u32);
+        }
     }
 }

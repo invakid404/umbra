@@ -232,12 +232,12 @@ This field is separate from the macOS provider's optional lifetime setting in
 `composition::load_registry(path)` performs a bounded read, decode and validate.
 `composition::run_spec(args, registry, observer)` builds a `RunSpec` without
 provider I/O: it canonicalizes the workspace, preserves argument and path bytes,
-rejects NUL, and constructs the explicit environment.
+validates executable and cwd paths, and constructs the explicit environment.
 `composition::build_supervisor(run_id, registry)` remains the `providers`
-diagnostic path, connecting platform, storage and journal, optionally connecting
-an agent when the registry declares one, and delegating
-standard namespace construction to `umbra-overlay`. A configured `namespace`
-provider replaces the standard engine there; `run` refuses one, because the
+diagnostic path, connecting platform and optionally an agent. Without a namespace
+provider it connects storage and journal and delegates standard namespace
+construction to `umbra-overlay`. A configured `namespace` provider instead
+supplies the namespace proxy, without connecting storage or journal; `run` refuses one, because the
 supervisor does not yet route a run to a configured namespace provider — see
 [Selecting a run](#selecting-a-run).
 
@@ -250,6 +250,13 @@ connections and starts trusted provider processes but no tracees. See
 cargo check -p umbra-cli
 cargo test -p umbra-cli
 ```
+
+`tests/readlink_answers.rs` checks both readlink forms against native controls:
+non-symlinks answer EINVAL, and created and host symlinks return exact target bytes
+at zero, short, ordinary and oversized capacities without a terminating NUL.
+Build the macOS, local-storage and file-journal providers with `cargo build --release`
+first. The test needs `UMBRA_INTEGRATION_REQUIRED=1`, debugger permission and a C
+compiler; the self-hosted Readlink local answers step supplies these prerequisites.
 
 `tests/special_mount.rs` qualifies local devfs I/O, cross-boundary `EXDEV`,
 descriptor aliases, native access/listing/create/unlink results, and the

@@ -182,6 +182,12 @@ jobs:
       - name: Build provider executables for the suites that spawn them
         run: cargo build --workspace --bins
 
+      - name: Readlink overlay contracts
+        run: cargo test -p umbra-overlay --lib readlink -- --nocapture
+      - name: Readlink platform buffers
+        run: cargo test -p umbra-platform-macos --lib readlink -- --nocapture
+      - name: Readlink precedence
+        run: cargo test -p umbra-supervisor --lib readlink -- --nocapture
       - name: Special mount match rules
         run: cargo test -p umbra-supervisor --test special_mount_rules -- --nocapture
       - name: Special mount local resolution
@@ -612,6 +618,10 @@ jobs:
           clang -arch arm64 -O1 -Wall -Wextra -Werror experiments/fixtures/umbra-fix-205-exitwin.c -o "$fixture_dir/umbra-fix-205-exitwin"
           codesign --force --sign - --entitlements experiments/fixtures/umbra-fix-205-exitwin.entitlements "$fixture_dir/umbra-fix-205-exitwin"
           echo "UMBRA_FIX205_EXITWIN=$fixture_dir/umbra-fix-205-exitwin" >> "$GITHUB_ENV"
+      - name: Build readlink local providers
+        run: cargo build --release -p umbra-platform-macos -p umbra-storage-local -p umbra-journal-file
+      - name: Readlink local answers
+        run: cargo test -p umbra-cli --test readlink_answers -- --nocapture
       - name: Special mount local I/O
         run: |
           cargo test -p umbra-cli --test special_mount special_mount_local_io_continues -- --exact --nocapture
@@ -1198,9 +1208,9 @@ jobs:
           # back a symlink the run created in its own shadow -- `readlink`(58)
           # on the whole path, and `readlinkat`(473) on the name relative to a
           # descriptor for its parent -- which are two TRACED_STUBS rows
-          # decoding to one `FsOp::ReadLink`. Measured: both END THE RUN,
-          # because that engine arm requires a buffer no production caller
-          # binds. Built here rather than compiled per-invocation for the
+          # decoding to one `FsOp::ReadLink`. Both return the target bytes;
+          # the non-symlink case answers EINVAL and continues.
+          # Built here rather than compiled per-invocation for the
           # reason above: this job runs the suite eight times.
           rustc --edition 2021 -O experiments/fixtures/umbra-userspace-metadata.rs \
             -o "$fixture_dir/umbra-userspace-metadata"
@@ -1261,6 +1271,11 @@ jobs:
           # through the file's `input()` helper, which asserts under
           # `UMBRA_INTEGRATION_REQUIRED`, set for this whole job.
           echo "UMBRA_TEST_FIXTURE_PATH=$fixture_dir/umbra-userspace-toy" >> "$GITHUB_ENV"
+
+      - name: Build readlink routed providers
+        run: cargo build --workspace --bins --features umbra-storage-nfs-userspace/transport-raw
+      - name: Readlink routed answers
+        run: cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run routed_readlink -- --test-threads=1 --nocapture
 
       # Eight invocations, because the mutation probes are cargo features and no
       # two may be enabled at once. The order matters: the baseline runs against
