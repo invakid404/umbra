@@ -531,6 +531,11 @@ Unarmed is therefore a *passthrough*, not a refusal, which is why `install`
 fails the launch outright when it cannot find or arm the library rather than
 continuing with an inert one.
 
+<!-- /memoria:section -->
+
+<!-- memoria:section id="covered-syscall-details" files="src/abi.rs src/interpose.rs src/native.rs" guidance="../../docs/guides/reviewing-syscall-coverage.md" -->
+## Covered syscall behavior
+
 ### Dirfd-relative filesystem calls
 
 `src/abi.rs` classifies these numbers, resolved from the selected SDK's

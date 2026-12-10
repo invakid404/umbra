@@ -201,13 +201,13 @@ new resolutions are blocked while a transaction is pending.
     The identity a shadow `create` produces is read from the object's
     **prospective parent**, not assumed to be the store's root, since
     [#84](https://github.com/invakid404/umbra/issues/84). Where the backend
-    advertises `storage-parent-identity-v1` — in this PR only `umbra-storage-tar`,
-    unconditionally, because a new node inherits its parent node's uid/gid pair
-    with no kernel in the path — **and the shadow parent already exists**, the
+    advertises `storage-parent-identity-v1` — unconditionally for `umbra-storage-tar`,
+    and for local-storage runs whose per-run probe qualifies parent inheritance —
+    **and the shadow parent already exists**, the
     sentinel is compared against that parent's *observed* identity — an object
     created under it will inherit it, so a base object wearing it is a true no-op
-    to carry. On a backend that does not advertise the name, `umbra-storage-local`
-    included, the predicate falls back to `shadow_identity()` exactly as before
+    to carry. On a backend that does not advertise the name, including a local run
+    whose probe does not qualify it, the predicate falls back to `shadow_identity()` as before
     #84.
     Where the parent is not yet materialised (the usual case at `resolve`,
     before `parents` runs) or the backend stays silent, it falls back to the

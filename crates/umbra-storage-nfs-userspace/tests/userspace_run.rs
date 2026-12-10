@@ -1126,14 +1126,9 @@ fn routed_nofollow(scratch: &Path, host: &str, port: u16, case: &str) -> Run {
 /// the cases build their trees **in-run**, so nothing is staged on the host and
 /// the one seeded `seed.txt` is irrelevant to them.
 ///
-/// **`launch` rather than a bespoke sibling, although both cases end the run.**
-/// `attempt_routed_nofollow` exists because its two cases are refused by the
-/// workspace inventory scan *before* a run is prepared, so there is no run id
-/// for `launch` to scrape. These two are not: the run IS prepared, the tracee
-/// launches, it routes a directory create, a write and a symlink into its own
-/// shadow, and only then does the link read end it. The `prepared` line is
-/// there -- measured -- so `launch` works and a `Run` can be built, which is
-/// what makes the shadow read-backs below reachable at all.
+/// `launch` captures the prepared run and its successful completion. The cases
+/// create their trees in the shadow, check the readlink answer, and write a
+/// completion sentinel. The returned `Run` supports independent shadow read-backs.
 fn routed_metadata(scratch: &Path, host: &str, port: u16, case: &str) -> Run {
     let fixture = rust_fixture_binary(scratch, "umbra-userspace-metadata", "UMBRA_METADATA_PATH");
     launch(scratch, host, port, &fixture, &[case], &[])
@@ -3531,14 +3526,12 @@ fn every_mutation_probe_is_wired_into_the_userspace_job() {
         job.contains("UMBRA_NOFOLLOW_PATH="),
         "the userspace job builds the no-follow walk fixture but never exports          UMBRA_NOFOLLOW_PATH, so the suite ignores the build and compiles its          own copy"
     );
-    // The symlink-read fixture, by the same pair and for the same reason. Its
-    // two routed cases END THE RUN, so a dropped build line would not fail
-    // them -- `rust_fixture_binary` would quietly recompile from source eight
-    // times over and every assertion would still hold. Nothing but this would
-    // say so.
+    // The symlink-read fixture needs both its build and exported path. Without
+    // them, `rust_fixture_binary` recompiles from source on each invocation,
+    // so the routed cases alone would not detect missing CI build wiring.
     assert!(
         job.contains("experiments/fixtures/umbra-userspace-metadata.rs"),
-        "the userspace job does not build the symlink-read fixture, so its two \
+        "the userspace job does not build the symlink-read fixture, so its \
          cases each recompile it from source on every invocation"
     );
     assert!(
@@ -7257,25 +7250,13 @@ fn a_host_seeded_regular_leaf_launches_and_walks_as_a_shadow_created_one_does() 
 /// `TARGET`.
 const LINK_TARGET: &[u8] = b"target.txt";
 
-/// Assert the unbound-`ReadLink` gap ENDED the run.
+/// Assert that the readlink answer lets the fixture complete successfully.
 ///
-/// The shape is `assert_nofollow_symlink_refusal_stopped_the_run`'s, for a
-/// related but distinct defect: an `Err` out of `resolve` is raised rather than
-/// answered, so the tracee is never resumed. The discriminators are therefore
-/// all negative -- no `finished:` line, no `RunCompleted` -- and the positive
-/// assertions, the pre-sequence sentinel and the unmutated target, are what keep
-/// the negatives from being satisfied by a run that never routed anything at
-/// all.
-///
-/// **WHAT TO WRITE HERE WHEN THE BINDING LANDS**, so the replacement is not
-/// re-derived from scratch: the message assertion goes, the two `!contains`
-/// assertions invert into `run.child_exit() == 0` and
-/// `journal_records_completion(run)`, the `done` sentinel becomes
-/// `Some(case.as_bytes())`, and one new assertion covers what nothing can
-/// assert today -- that the tracee was handed `LINK_TARGET` and nothing longer,
-/// which is the fixture's own stage (b) and reaches exit 164 when it is wrong.
-/// The target-unmutated assertion stays exactly as it is: a served link read
-/// still must not touch what the link points at.
+/// The symlink cases check exact target bytes and returned length inside the
+/// fixture; the regular-file case checks EINVAL. Zero exit and RunCompleted
+/// establish continuation, and both shadow sentinels establish routed progress.
+/// The independent target read-back also proves that reading the link or
+/// answering EINVAL did not change the original file.
 fn assert_readlink_answer_completed(run: &Run, host: &str, port: u16, case: &str) {
     assert_eq!(run.status, Some(0), "{}", run.stderr);
     assert_eq!(run.child_exit(), 0, "{}", run.stderr);
@@ -7346,14 +7327,10 @@ fn a_routed_readlinkat_on_a_shadow_symlink_answers_the_target() {
 /// **The host control: the same fixture, the same two cases, outside umbra
 /// entirely -- both reach their completion sentinel and exit 0.**
 ///
-/// This is what makes the two routed cases above say something about umbra. A
-/// run-ending disposition is an ABSENCE of evidence -- no exit code, no errno,
-/// no `finished:` line -- and an absence is equally consistent with the fixture
-/// being broken: a sequence that could never succeed anywhere would satisfy
-/// every negative assertion in the helper above. This runs the identical binary
-/// against a plain host tmpdir, where `readlink` and `readlinkat` both work, and
-/// pins that exit 0 IS reachable and that the bytes handed back are the link's
-/// target.
+/// This runs the identical binary against a plain host tmpdir and independently
+/// checks that both syscall forms return the expected target and complete. A
+/// failure here identifies a fixture or host problem before attributing a routed
+/// failure to umbra.
 ///
 /// **It needs neither Ganesha nor umbra**, so it is not gated on the fixture
 /// endpoint and carries no `declared_probe` skip: a mutated `umbra` binary
@@ -7362,9 +7339,9 @@ fn a_routed_readlinkat_on_a_shadow_symlink_answers_the_target() {
 /// the two routed cases skip -- which is exactly when a silently broken fixture
 /// would otherwise go unnoticed.
 ///
-/// What it asserts is the fixture's own contract, so the routed cases do not
-/// have to: stage (a) and stage (b) both pass (exit 0 is only returned after the
-/// bytes compare equal to `LINK_TARGET`), both sentinels are written, and the
+/// It checks the same fixture contract as the routed cases: stages (a) and (b)
+/// both pass (exit 0 requires bytes equal to `LINK_TARGET`), both sentinels are
+/// written, and the
 /// link's target is unmutated.
 #[test]
 fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
@@ -7388,14 +7365,13 @@ fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
         assert_eq!(
             status.code(),
             Some(0),
-            "{case} did not succeed unrouted on the host, so the routed cases' \
-             run-ending assertions are consistent with a broken fixture rather \
-             than with umbra"
+            "{case} did not succeed unrouted on the host; check the fixture and \
+             host before attributing a routed failure to umbra"
         );
         // The completion sentinel, which the fixture writes ONLY after the link
         // read returned `LINK_TARGET` and the target read-back matched. Its
-        // presence here is what gives its measured ABSENCE in both routed cases
-        // its meaning.
+        // presence establishes successful continuation on the host, as the routed
+        // helper also requires in the shadow.
         let mut done = destination.clone().into_os_string();
         done.push(format!(".{case}done"));
         assert_eq!(
@@ -7458,9 +7434,9 @@ fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
 /// encoder the way `Fstat` already is, and a path `Stat` cannot be answered at
 /// all while the calls that issue it carry no breakpoint. So the fix must add
 /// rows here, and the moment it does this case fails by name. The two
-/// `readlink` cases in this group map to a DIFFERENT root class -- the
-/// supervisor binding gap -- and will not move when #152 lands; the mapping is
-/// stated per case rather than as one claim over the group.
+/// `readlink` cases in this group already assert answered targets and successful
+/// completion through the bound output buffer; adding path metadata routing
+/// does not change those expectations.
 ///
 /// **WHAT TO WRITE HERE WHEN THAT LANDS**: the four `assert!(!...)` row
 /// assertions invert into positive ones naming the numbers the new rows carry,
@@ -7515,13 +7491,12 @@ fn stat_and_lstat_and_the_getdirentries_fallback_are_kernel_bare() {
     }
     // The positive half, and it is what the two `readlink` cases in this group
     // rest on: both numbers must still be breakpointed, or those cases are
-    // measuring a kernel-bare call and their run-ending disposition means
-    // something else entirely.
+    // measuring a kernel-bare call instead of the routed target answer.
     for (call, number) in [("readlink", "58"), ("readlinkat", "473")] {
         assert!(
             stubs.contains(&format!("(\"{call}\", {number}")),
             "{call}({number}) no longer has a TRACED_STUBS row, so a routed \
-             link read is kernel-bare and the two run-ending cases in this \
+             link read is kernel-bare and the two target-answer cases in this \
              group are no longer about umbra at all"
         );
     }
