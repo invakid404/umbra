@@ -17,6 +17,10 @@ pub struct RunOwner {
 }
 
 impl RunOwner {
+    pub(crate) fn wait_for_construction(&self) -> Result<()> {
+        self.cleanup.wait_for_construction()
+    }
+
     /// Persist custody through the authoritative namespace and adopt the
     /// registered worker's runtime only after durable GO. From the first
     /// persistence attempt, no failure may unwind namespace destructors.

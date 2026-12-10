@@ -816,6 +816,14 @@ pub struct Service {
 }
 
 impl Service {
+    pub(super) fn into_construction_parts(self) -> (Owner, super::Channel) {
+        (self.owner, self.channel)
+    }
+
+    pub(super) fn construction_channel(&mut self) -> &mut super::Channel {
+        &mut self.channel
+    }
+
     /// Enter notified failure cleanup without releasing provider child custody.
     pub fn fail(&mut self, reason: String) -> io::Result<()> {
         self.disconnect(reason)

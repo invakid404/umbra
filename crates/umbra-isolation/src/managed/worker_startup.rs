@@ -214,6 +214,7 @@ impl WorkerStartup {
             self.entry.launch.capacity,
             routes,
         )?;
+        cleanup.set_construction_deadline(self.entry.authorization_deadline()?);
         cleanup.install_inventory(&inventory, inventory.external_caller)?;
         Ok((
             self.client

@@ -373,7 +373,7 @@ fn main() {
                 eprintln!("order: caller recorded prepared before owner failure release");
                 let hold = std::os::unix::net::UnixDatagram::bind(record.with_file_name("p"))
                     .expect("order: hold timeout, no verdict");
-                hold.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                hold.set_read_timeout(Some(std::time::Duration::from_secs(9)))
                     .expect("order: hold timeout, no verdict");
                 hold.send_to(b"prepared-recorded", record.with_file_name("c"))
                     .expect("order: hold timeout, no verdict");

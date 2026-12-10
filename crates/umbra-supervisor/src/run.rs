@@ -1513,7 +1513,7 @@ mod unix {
             );
             let hold = std::os::unix::net::UnixDatagram::bind(record.with_file_name("w"))
                 .expect("order: hold timeout, no verdict");
-            hold.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            hold.set_read_timeout(Some(std::time::Duration::from_secs(9)))
                 .expect("order: hold timeout, no verdict");
             hold.send_to(b"run-held", record.with_file_name("c"))
                 .expect("order: hold timeout, no verdict");
@@ -1526,6 +1526,21 @@ mod unix {
                         .expect("order: hold timeout, no verdict");
                     panic!("order: hold timeout, no verdict");
                 }
+            }
+        }
+        if let crate::namespace_owner::NamespaceOwner::Managed(owner) = &namespace {
+            #[cfg(feature = "test-managed-construction-failure")]
+            if std::env::var("UMBRA_TEST_CONSTRUCTION_ORDER").as_deref() == Ok("prepared_first") {
+                let record = std::path::PathBuf::from(
+                    std::env::var_os("UMBRA_TEST_CONSTRUCTION_RECORD")
+                        .expect("order: hold timeout, no verdict"),
+                );
+                std::os::unix::net::UnixDatagram::unbound()
+                    .and_then(|socket| socket.send_to(b"prepared-gate", record.with_file_name("c")))
+                    .expect("order: hold timeout, no verdict");
+            }
+            if let Err(error) = owner.wait_for_construction() {
+                return Err(fail(namespace, run_id, error, true));
             }
         }
         if let Some(observer) = observer.as_mut() {

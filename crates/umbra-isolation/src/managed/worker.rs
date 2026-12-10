@@ -17,6 +17,8 @@ pub use umbra_platform::provider::ManagedCleanup;
 
 /// Worker owns control endpoints, never the platform provider child.
 pub struct WorkerCleanup {
+    construction: Option<Result<(), String>>,
+    construction_deadline: u64,
     run: RunIdentity,
     local: Participant,
     owner: Participant,
@@ -45,6 +47,40 @@ pub struct SharedWorkerCleanup {
 }
 
 impl SharedWorkerCleanup {
+    /// Require the owner runtime result before publishing prepared, under the GO cutoff.
+    pub fn wait_for_construction(&self) -> umbra_core::Result<()> {
+        let mut cleanup = self.inner.try_borrow_mut().map_err(error)?;
+        loop {
+            // A retained success leaves subsequent observer progress on its existing path.
+            if let Some(result) = &cleanup.construction {
+                if result.is_err() {
+                    #[cfg(feature = "test-managed-construction-failure")]
+                    eprintln!("order: setup result refused prepared");
+                }
+                return result.clone().map_err(error);
+            }
+            let progress = cleanup.poll_notifications();
+            if let Some(result) = &cleanup.construction {
+                if result.is_err() {
+                    #[cfg(feature = "test-managed-construction-failure")]
+                    eprintln!("order: setup result refused prepared");
+                }
+                return result.clone().map_err(error);
+            }
+            progress.map_err(error)?;
+            if cleanup.tickets.ticket().is_some() {
+                return Err(error("cleanup began before owner construction completed"));
+            }
+            let deadline = cleanup.construction_deadline;
+            if boot_nanos().map_err(error)? >= deadline {
+                return Err(error("owner construction deadline expired"));
+            }
+            cleanup
+                .wait_for_activity_until(None, deadline)
+                .map_err(error)?;
+        }
+    }
+
     /// Progress independent notifications while an observer response is pending.
     pub fn observer_progress(&self) -> umbra_core::Result<Option<u64>> {
         let mut cleanup = self.inner.try_borrow_mut().map_err(error)?;
@@ -135,6 +171,10 @@ fn forwarding_cutoff(start: Option<&Start>, deadline: u64) -> io::Result<u64> {
 }
 
 impl WorkerCleanup {
+    pub(super) fn set_construction_deadline(&mut self, deadline: u64) {
+        self.construction_deadline = deadline;
+    }
+
     fn collection_complete(&self) -> bool {
         self.receipt.is_some()
             && self.pending_ack.iter().all(Option::is_none)
@@ -288,7 +328,15 @@ impl WorkerCleanup {
             if !channel.flush(deadline)? {
                 continue;
             }
-            let Some(message) = channel.receive::<ControlMessage>(deadline)? else {
+            let Some(message) = receive_runtime(
+                channel,
+                deadline,
+                peer,
+                self.owner,
+                self.run,
+                &mut self.construction,
+            )?
+            else {
                 continue;
             };
             if let ControlMessage::Ack(ack) = message {
@@ -471,6 +519,8 @@ impl WorkerCleanup {
             return Err(invalid("cleanup owner route missing"));
         }
         Ok(Self {
+            construction: None,
+            construction_deadline: u64::MAX,
             run,
             local,
             owner,
@@ -542,11 +592,19 @@ impl WorkerCleanup {
     }
 
     fn wait_for_activity(&mut self, external: Option<(&super::Channel, u64)>) -> io::Result<()> {
+        self.wait_for_activity_until(external, u64::MAX)
+    }
+
+    fn wait_for_activity_until(
+        &mut self,
+        external: Option<(&super::Channel, u64)>,
+        cutoff: u64,
+    ) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         let mut deadline = self
             .tickets
             .ticket()
-            .map_or(u64::MAX, |ticket| ticket.deadline);
+            .map_or(cutoff, |ticket| ticket.deadline.min(cutoff));
         let mut descriptors = Vec::new();
         if let Some((channel, cutoff)) = external {
             deadline = deadline.min(cutoff);
@@ -738,7 +796,14 @@ impl ManagedCleanup for WorkerCleanup {
                             continue;
                         }
                     }
-                    let message = match channel.receive::<ControlMessage>(deadline) {
+                    let message = match receive_runtime(
+                        channel,
+                        deadline,
+                        peer,
+                        self.owner,
+                        self.run,
+                        &mut self.construction,
+                    ) {
                         Ok(message) => message,
                         Err(failure) => {
                             self.tickets.fail();
@@ -874,6 +939,173 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     use umbra_core::managed::Role;
+
+    fn setup_fixture() -> (SharedWorkerCleanup, Channel) {
+        let local = identity(std::process::id(), Role::Worker).unwrap();
+        let owner = Participant {
+            role: Role::CleanupOwner,
+            ..local
+        };
+        let provider = Participant {
+            role: Role::Provider,
+            ..local
+        };
+        let run = serde_json::from_str(
+            r#"{"nonce":"00000000-0000-0000-0000-000000000001","generation":1}"#,
+        )
+        .unwrap();
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut worker = WorkerCleanup::new(
+            run,
+            local,
+            owner,
+            provider,
+            1,
+            vec![Route::new(owner, Channel::new(socket).unwrap()).unwrap()],
+        )
+        .unwrap();
+        worker.set_construction_deadline(boot_nanos().unwrap() + 1_000_000_000);
+        (
+            SharedWorkerCleanup::new(worker),
+            Channel::new(peer).unwrap(),
+        )
+    }
+
+    fn publish_setup(
+        cleanup: &SharedWorkerCleanup,
+        peer: &mut Channel,
+        result: Result<(), String>,
+    ) {
+        let worker = cleanup.inner.borrow();
+        peer.queue(&super::super::owner_startup::ConstructionResult {
+            run: worker.run,
+            owner_setup: result,
+        })
+        .unwrap();
+        assert!(peer.flush(worker.construction_deadline).unwrap());
+    }
+
+    #[test]
+    fn setup_result_retained_success_preserves_start_progress() {
+        let (cleanup, mut peer) = setup_fixture();
+        publish_setup(&cleanup, &mut peer, Ok(()));
+        cleanup.wait_for_construction().unwrap();
+        let worker = cleanup.inner.borrow();
+        let start = Start {
+            run: worker.run,
+            origin: worker.owner,
+            ticket: Ticket::new(boot_nanos().unwrap(), CleanupPath::Failed, 1).unwrap(),
+        };
+        peer.queue(&ControlMessage::Start(start.clone())).unwrap();
+        assert!(peer.flush(start.ticket.deadline).unwrap());
+        drop(worker);
+        cleanup.wait_for_construction().unwrap();
+        assert_eq!(
+            cleanup.observer_progress().unwrap(),
+            Some(start.ticket.deadline)
+        );
+        cleanup.wait_for_construction().unwrap();
+    }
+
+    #[test]
+    fn setup_result_missing_with_cleanup_refuses_prepared() {
+        let (cleanup, mut peer) = setup_fixture();
+        let worker = cleanup.inner.borrow();
+        let start = Start {
+            run: worker.run,
+            origin: worker.owner,
+            ticket: Ticket::new(boot_nanos().unwrap(), CleanupPath::Failed, 1).unwrap(),
+        };
+        peer.queue(&ControlMessage::Start(start.clone())).unwrap();
+        assert!(peer.flush(start.ticket.deadline).unwrap());
+        drop(worker);
+        assert!(cleanup.wait_for_construction().is_err());
+        assert_eq!(cleanup.inner.borrow().tickets.ticket(), Some(start.ticket));
+    }
+
+    #[test]
+    fn setup_result_failure_survives_peer_error() {
+        let (cleanup, mut peer) = setup_fixture();
+        publish_setup(&cleanup, &mut peer, Err("forced setup failure".to_owned()));
+        peer.handoff_stream()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        drop(peer);
+        let error = cleanup.wait_for_construction().unwrap_err().to_string();
+        assert!(error.contains("forced setup failure"), "{error}");
+    }
+
+    #[test]
+    fn setup_result_decodes_success_and_failure() {
+        for result in [Ok(()), Err("forced setup failure".to_owned())] {
+            let (cleanup, mut peer) = setup_fixture();
+            publish_setup(&cleanup, &mut peer, result.clone());
+            assert_eq!(cleanup.wait_for_construction().is_ok(), result.is_ok());
+            assert_eq!(cleanup.inner.borrow().construction, Some(result));
+        }
+    }
+
+    #[test]
+    fn setup_result_rejects_identity_mismatch() {
+        let (cleanup, mut peer) = setup_fixture();
+        let wrong_run = serde_json::from_str(
+            r#"{"nonce":"00000000-0000-0000-0000-000000000002","generation":1}"#,
+        )
+        .unwrap();
+        peer.queue(&super::super::owner_startup::ConstructionResult {
+            run: wrong_run,
+            owner_setup: Ok(()),
+        })
+        .unwrap();
+        assert!(peer.flush(u64::MAX).unwrap());
+        assert!(cleanup.wait_for_construction().is_err());
+        assert!(cleanup.inner.borrow().construction.is_none());
+    }
+
+    #[test]
+    fn setup_result_rejects_duplicate() {
+        let (cleanup, mut peer) = setup_fixture();
+        publish_setup(&cleanup, &mut peer, Ok(()));
+        cleanup.wait_for_construction().unwrap();
+        publish_setup(&cleanup, &mut peer, Ok(()));
+        assert!(cleanup.observer_progress().is_err());
+    }
+
+    #[test]
+    fn setup_result_requires_result_before_peer_end() {
+        let (cleanup, peer) = setup_fixture();
+        peer.handoff_stream()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        drop(peer);
+        assert!(cleanup.wait_for_construction().is_err());
+    }
+
+    #[test]
+    fn setup_result_retained_success_survives_callback_delay_and_peer_end() {
+        let (cleanup, mut peer) = setup_fixture();
+        publish_setup(&cleanup, &mut peer, Ok(()));
+        cleanup.wait_for_construction().unwrap();
+        cleanup.inner.borrow_mut().construction_deadline = 0;
+        peer.handoff_stream()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        drop(peer);
+        cleanup.wait_for_construction().unwrap();
+        // The existing observer progress path still reports the peer failure.
+        assert!(cleanup.observer_progress().is_err());
+    }
+
+    #[test]
+    fn setup_result_missing_at_deadline_refuses_prepared() {
+        let (cleanup, _peer) = setup_fixture();
+        cleanup.inner.borrow_mut().construction_deadline = 0;
+        assert!(cleanup.wait_for_construction().is_err());
+        assert!(cleanup.inner.borrow().construction.is_none());
+    }
 
     #[test]
     fn closed_caller_route_does_not_prevent_owner_collection() {
@@ -1598,5 +1830,31 @@ mod tests {
                 "successful wait must retain the triggering failure"
             );
         });
+    }
+}
+
+fn receive_runtime(
+    channel: &mut super::Channel,
+    deadline: u64,
+    peer: Participant,
+    owner: Participant,
+    run: RunIdentity,
+    construction: &mut Option<Result<(), String>>,
+) -> io::Result<Option<ControlMessage>> {
+    use super::owner_startup::RuntimeMessage;
+    match channel.receive::<RuntimeMessage>(deadline) {
+        Ok(Some(RuntimeMessage::Control(message))) => Ok(Some(message)),
+        Ok(Some(RuntimeMessage::Construction(result))) => {
+            if peer != owner || result.run != run || construction.is_some() {
+                return Err(super::invalid("invalid owner construction result"));
+            }
+            *construction = Some(result.owner_setup);
+            Ok(None)
+        }
+        Ok(None) => Ok(None),
+        Err(failure) => match construction {
+            Some(Err(primary)) => Err(io::Error::other(primary.clone())),
+            _ => Err(failure),
+        },
     }
 }
