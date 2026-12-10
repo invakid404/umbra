@@ -70,6 +70,8 @@ Superseded 2026-12-10 (#170, this PR): A routed readlink on a shadow symlink now
 
 **Falsifying observation:** Wrong target, host alias, successful readlink or another diagnostic. Existing coverage at userspace_run.rs:7346 owns this measurement; C15-01 uses creation only as a verified prerequisite.
 
+Superseded 2026-12-10 (#170, this PR): A routed readlink on a shadow symlink now copies the exact target into the program's buffer and returns its length. The tests are `a_routed_readlink_on_a_shadow_symlink_answers_the_target` and `a_routed_readlinkat_on_a_shadow_symlink_answers_the_target`. The historical "known refusal" expectation and "successful readlink" falsifier no longer hold: the expected answer is the exact target with no diagnostic.
+
 ### C15-04 — PATH lookup through the helper directory (DEFERRED: later composition)
 
 **Hypothesis:** Search selection cannot substitute a same-named helper from a later PATH entry.
