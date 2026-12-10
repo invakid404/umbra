@@ -560,7 +560,16 @@ impl WorkerCleanup {
             publication.inventory(inventory);
         }
         let result = loop {
-            match publication.progress(&mut self.tickets) {
+            match publication.progress_with(&mut self.tickets, |channel, peer, deadline| {
+                receive_runtime(
+                    channel,
+                    deadline,
+                    peer,
+                    self.owner,
+                    self.run,
+                    &mut self.construction,
+                )
+            }) {
                 Ok(true) => {
                     break if publication.failures().is_empty() {
                         Ok(())
@@ -983,6 +992,35 @@ mod tests {
         })
         .unwrap();
         assert!(peer.flush(worker.construction_deadline).unwrap());
+    }
+
+    #[test]
+    fn setup_result_is_retained_during_cleanup_publication() {
+        let (cleanup, mut peer) = setup_fixture();
+        publish_setup(&cleanup, &mut peer, Ok(()));
+        let worker = cleanup.inner.borrow();
+        let (run, local, owner) = (worker.run, worker.local, worker.owner);
+        drop(worker);
+        let responder = std::thread::spawn(move || {
+            let deadline = boot_nanos().unwrap() + 1_000_000_000;
+            let start = loop {
+                if let Some(ControlMessage::Start(start)) = peer.receive(deadline).unwrap() {
+                    break start;
+                }
+                peer.wait_until(deadline).unwrap();
+            };
+            let mut tickets = TicketState::new(run, 1).unwrap();
+            let ack = tickets.accept(start, local, owner).unwrap();
+            peer.queue(&ControlMessage::Ack(ack)).unwrap();
+            while !peer.flush(deadline).unwrap() {
+                peer.wait_until(deadline).unwrap();
+            }
+            peer
+        });
+        let result = cleanup.inner.borrow_mut().publish(CleanupPath::Failed);
+        let _peer = responder.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(cleanup.inner.borrow().construction, Some(Ok(())));
     }
 
     #[test]
