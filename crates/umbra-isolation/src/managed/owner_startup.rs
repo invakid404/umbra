@@ -490,10 +490,9 @@ impl OwnerStartup {
                 hold.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
                 hold.send_to(b"held", record.with_file_name("c"))?;
                 let mut release = [0; 7];
-                let size = hold.recv(&mut release).map_err(|error| {
+                let size = hold.recv(&mut release).inspect_err(|_| {
                     eprintln!("order: hold timeout, no verdict");
                     let _ = std::fs::write(record.with_extension("hold-timeout"), b"no verdict");
-                    error
                 })?;
                 if size != release.len() || &release != b"adopted" {
                     eprintln!("order: hold timeout, no verdict");
