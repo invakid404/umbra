@@ -231,3 +231,52 @@ fn devfs_link_respects_process_root() {
         &open(b"/dev/out/new", flags),
     );
 }
+
+fn rename(from: &[u8], to: &[u8]) -> FsOp {
+    FsOp::Rename {
+        from_dir: DirRef::Cwd,
+        from: path(from),
+        to_dir: DirRef::Cwd,
+        to: path(to),
+    }
+}
+
+#[test]
+fn devfs_rename_directory_source_precedes_bad_destination() {
+    rename_bad_destination(b"/ordinary");
+}
+
+#[test]
+fn devfs_rename_absent_source_precedes_bad_destination() {
+    rename_bad_destination(b"/ordinary/absent");
+}
+
+fn rename_bad_destination(source: &[u8]) {
+    let mut baseline = Fixture::new(vec![]);
+    let mut selected = Fixture::new(mounts());
+    std::os::unix::fs::symlink("/ordinary/file", selected.base_root.join("dev/out")).unwrap();
+    assert_same(
+        &mut baseline,
+        &mut selected,
+        &rename(source, b"/ordinary/file/child"),
+        &rename(source, b"/dev/out/child"),
+    );
+}
+
+#[test]
+fn devfs_rename_link_operands_match_control() {
+    for (from, to) in [
+        (&b"/dev/out/file"[..], &b"/ordinary/new"[..]),
+        (&b"/ordinary/file"[..], &b"/dev/out/new"[..]),
+    ] {
+        let mut baseline = Fixture::new(vec![]);
+        let mut selected = Fixture::new(mounts());
+        std::os::unix::fs::symlink("/ordinary", selected.base_root.join("dev/out")).unwrap();
+        assert_same(
+            &mut baseline,
+            &mut selected,
+            &rename(b"/ordinary/file", b"/ordinary/new"),
+            &rename(from, to),
+        );
+    }
+}
