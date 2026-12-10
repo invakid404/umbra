@@ -1530,6 +1530,7 @@ mod unix {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
         if let crate::namespace_owner::NamespaceOwner::Managed(owner) = &namespace {
             #[cfg(feature = "test-managed-construction-failure")]
             if std::env::var("UMBRA_TEST_CONSTRUCTION_ORDER").as_deref() == Ok("prepared_first") {
