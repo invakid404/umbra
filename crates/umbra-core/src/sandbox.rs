@@ -2,8 +2,9 @@
 //!
 //! Rendering belongs to the supervisor, installation to the platform backend.
 //! Nothing here reads a template, touches the filesystem, or installs a policy:
-//! these values only carry an already-rendered, bounded policy plus the single
-//! writable root it grants, so a platform can validate what it is asked to apply.
+//! these values only carry an already-rendered, bounded policy plus its ordinary
+//! writable root, so a platform can validate what it is asked to apply. The
+//! rendered policy also permits devfs writes by filesystem identity.
 
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +21,7 @@ pub const SEATBELT_PROFILE_FORMAT: &str = "seatbelt-v1";
 ///
 /// `source` is complete policy text with every template token already resolved;
 /// a platform installs it verbatim and must not edit, extend or re-render it.
-/// `write_root` restates the single writable root the policy grants so the
+/// `write_root` restates the ordinary writable root the policy grants so the
 /// installer can check it against the run binding it was handed independently.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "SandboxProfileWire", into = "SandboxProfileWire")]

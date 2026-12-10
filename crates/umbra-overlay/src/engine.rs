@@ -2,6 +2,7 @@ use super::{Journal, NamespaceResolver, NamespaceSession, Storage};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use umbra_core::*;
+mod special;
 
 fn error(kind: ErrorKind, message: &str) -> UmbraError {
     UmbraError::new(kind, "overlay", message)
@@ -217,10 +218,27 @@ pub trait StatEncoder: Send {
     ) -> Result<EmulatedResult>;
 }
 
+/// No-follow host metadata used only while resolving a selected mount.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostEntry {
+    /// Whether this entry permits directory traversal.
+    pub directory: bool,
+    /// Link text, without following the link in the supervisor.
+    pub link: Option<BytePath>,
+}
+
 /// Read-only access to a supervisor-approved immutable base; no arbitrary host paths.
 /// Implementations must reject kernel symlink traversal and keep object bytes stable.
 /// Final logical symlinks may be exposed through stat/read_link for overlay expansion.
 pub trait Base: Send {
+    /// Immutable platform mount snapshot for this run.
+    fn mounts(&self) -> &[umbra_core::special_mount::Mount] {
+        &[]
+    }
+    /// Inspect a selected-mount entry without converting it to a stored object.
+    fn host_entry(&mut self, _path: &StoragePath) -> Result<HostEntry> {
+        Err(unsupported("base does not expose special-mount entries"))
+    }
     /// Inspect an anchored logical object, returning NotFound for absence.
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat>;
     /// Read a logical target without following the final component.
@@ -687,9 +705,26 @@ pub struct Overlay {
     /// next reset. Stale sets from lookups outside `resolve` are harmless: the
     /// reset precedes every read.
     whiteout_hit: bool,
+    resolved_local_path: Option<StoragePath>,
+    resolved_local_destination: Option<Result<BytePath>>,
 }
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 impl Overlay {
+    fn follow_final(operation: &FsOp) -> bool {
+        match operation {
+            FsOp::Open { flags, .. } => !(flags.no_follow || flags.create && flags.exclusive),
+            FsOp::Stat { follow, .. } => *follow,
+            // Following is the POSIX default for both; the decoded flag says so
+            // explicitly, so neither may inherit the nofollow default below.
+            FsOp::Access { flags, .. } => flags.follow,
+            FsOp::Fchownat { flags, .. } => flags.follow,
+            // Following is the POSIX default here too, and `FSOPT_NOFOLLOW` is
+            // what `AT_SYMLINK_NOFOLLOW` became by the time the decode saw it.
+            FsOp::SetTimes { follow, .. } => *follow,
+            _ => false,
+        }
+    }
+
     /// Persist a sequenced failure for the current managed generation. Stale
     /// evidence is rejected before append; accepted failure blocks completion.
     pub fn fail_custody(&mut self, record: CustodyRecord) -> Result<Sequence> {
@@ -928,6 +963,8 @@ impl Overlay {
             routed_stat: None,
             routed_cwd: None,
             whiteout_hit: false,
+            resolved_local_path: None,
+            resolved_local_destination: None,
         }
     }
     /// Report the injected storage capabilities without claiming qualification.
@@ -2726,10 +2763,17 @@ impl NamespaceResolver for Overlay {
         self.idle()?;
         self.planned = None;
         self.whiteout_hit = false;
+        self.resolved_local_path = None;
+        self.resolved_local_destination = None;
         // Consumed here, at the head, so a resolution that fails anywhere below
         // cannot leave a binding for the next, unrelated operation to pick up --
         // the rule `set_readlink_buffer` already states.
         let routed = self.routed_request.take();
+        if routed.is_none() && !self.routed()? {
+            if let Some(action) = self.resolve_special(context, operation)? {
+                return Ok(action);
+            }
+        }
         self.routed_open = None;
         self.routed_descriptor = None;
         self.routed_stat = None;
@@ -2808,18 +2852,7 @@ impl NamespaceResolver for Overlay {
         } else {
             None
         };
-        let follow_final = match operation {
-            FsOp::Open { flags, .. } => !(flags.no_follow || flags.create && flags.exclusive),
-            FsOp::Stat { follow, .. } => *follow,
-            // Following is the POSIX default for both; the decoded flag says so
-            // explicitly, so neither may inherit the nofollow default below.
-            FsOp::Access { flags, .. } => flags.follow,
-            FsOp::Fchownat { flags, .. } => flags.follow,
-            // Following is the POSIX default here too, and `FSOPT_NOFOLLOW` is
-            // what `AT_SYMLINK_NOFOLLOW` became by the time the decode saw it.
-            FsOp::SetTimes { follow, .. } => *follow,
-            _ => false,
-        };
+        let follow_final = Self::follow_final(operation);
         // Hoisted above path resolution so the traversal-failure path can consult
         // it: a whiteouted ancestor makes `resolve_path_follow` itself fail with
         // NotFound before the final-component lookup runs. Depends only on
@@ -2828,8 +2861,11 @@ impl NamespaceResolver for Overlay {
             super::dispatch(operation),
             super::Dispatch::Materialise | super::Dispatch::Whiteout
         );
-        let path = match self.resolve_path_follow(context, dir, name, create_parents, follow_final)
-        {
+        let resolved = match self.resolved_local_path.take() {
+            Some(path) => Ok(path),
+            None => self.resolve_path_follow(context, dir, name, create_parents, follow_final),
+        };
+        let path = match resolved {
             Ok(path) => path,
             Err(e) => return self.hidden_or(e, mutation),
         };
@@ -3105,7 +3141,13 @@ impl NamespaceResolver for Overlay {
                         "directory rename requires subtree materialisation",
                     ));
                 }
-                let dest = match self.resolve_path_follow(context, *to_dir, to, true, false) {
+                let resolved_destination = match self.resolved_local_destination.take() {
+                    Some(path) => path.and_then(|path| {
+                        self.resolve_path_follow(context, DirRef::Cwd, &path, true, false)
+                    }),
+                    None => self.resolve_path_follow(context, *to_dir, to, true, false),
+                };
+                let dest = match resolved_destination {
                     Ok(dest) => dest,
                     Err(e) => return self.hidden_or(e, mutation),
                 };
@@ -3911,6 +3953,12 @@ impl NamespaceSession for Overlay {
         action: &ResolvedAction,
     ) -> Result<PreparedAction> {
         self.idle()?;
+        if matches!(action, ResolvedAction::LocalHost(_)) {
+            return Err(error(
+                ErrorKind::InvalidState,
+                "local host operations cannot be prepared",
+            ));
+        }
         if self.used_operations.contains(&operation) {
             return Err(error(
                 ErrorKind::InvalidState,

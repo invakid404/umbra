@@ -1,7 +1,7 @@
 //! Staged composition of one supervised command run.
 //!
 //! [`run`] owns the whole order: validate the request and the registry's declared
-//! capabilities before opening anything, connect storage, open the run, take the
+//! capabilities before opening anything, capture platform mounts, connect storage, open the run, take the
 //! single writer lease, open the journal against `control/`, bind the namespace
 //! over those already-open sessions, render enforcement from the run's own root,
 //! launch stopped, drive events, and tear down in a fixed order.
@@ -172,7 +172,7 @@ pub struct RunSpec {
 
 /// Everything reopening an existing run needs.
 ///
-/// Deliberately not a `RunSpec`: there is nothing to launch. A reopen opens the
+/// Deliberately not a `RunSpec`: there is no program to launch. A reopen opens the
 /// run's storage and journal, lets `bind` classify what the last session left,
 /// and closes again. `workspace` is still required and still fingerprinted,
 /// because a run's base identity is part of what `OpenExisting` validates — a
@@ -200,6 +200,9 @@ pub struct ResumeSpec {
 /// reopen that could not be performed at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeOutcome {
+    /// Number of mount entries freshly captured before binding this resume.
+    /// Routed resume captures none.
+    pub captured_mount_count: usize,
     /// Stable run identity; independent of the physical mount root.
     pub run_id: RunId,
     /// `bind` classified this run as requiring recovery and poisoned the session.
@@ -311,9 +314,9 @@ fn host_label() -> String {
 /// `--experimental` acknowledgement, the `RunLaunch` shape, storage's
 /// `experimental-open-rewrite-v1` (it qualifies kernel-visible rewrite targets)
 /// and the two platform capabilities. A reopen resolves nothing, rewrites
-/// nothing, launches nothing and never connects the platform role, so requiring
-/// those would turn an unqualified claim into a passing check -- the shape this
-/// codebase refuses elsewhere. `validate` adds them; `resume` does not.
+/// nothing and launches no program. On macOS, local resume connects the platform
+/// to capture a fresh mount table; routed resume needs no platform.
+/// Launch capabilities remain a `validate` requirement.
 ///
 /// `operation` labels the caller so an error from a `umbra resume` invocation
 /// does not claim to come from `run`.
@@ -550,23 +553,23 @@ fn declares_routing(descriptor: &ProviderDescriptor) -> bool {
 ///
 /// A routed run's storage has no kernel-visible path, and two things still need
 /// one: umbra's own journal, whose `JournalControlBinding` carries a
-/// `PhysicalPath`, and the Seatbelt profile's single write allowance, which names
+/// `PhysicalPath`, and the Seatbelt profile's ordinary-volume write allowance, which names
 /// a path the kernel resolves. Neither is the tracee's data -- that goes to the
 /// store through the userspace client -- so neither is a weakening of where the
 /// run's contents live.
 ///
 /// The two live in sibling directories under `<state_root>/<run-id>/`, and the
 /// separation is load-bearing rather than tidy: `host/` is the only path the
-/// tracee may write, and the journal must not be inside anything the tracee can
+/// tracee may write on ordinary volumes, and the journal must not be inside anything the tracee can
 /// write. A single directory serving both would put umbra's own log inside the
 /// tracee's write grant.
 struct HostState {
     /// `<state_root>/<run-id>/journal` -- the journal's control directory.
     journal: PathBuf,
-    /// `<state_root>/<run-id>/host` -- the tracee's *only* host write allowance.
+    /// `<state_root>/<run-id>/host` -- the tracee's ordinary-volume host write allowance.
     ///
     /// **What this is: a narrowing.** The Seatbelt template carries exactly one
-    /// write rule and it names a real path; a kernel-path run points it at the
+    /// ordinary-volume write rule and it names a real path; a kernel-path run points it at the
     /// store's own run root, and a routed run has no such path, so it points at
     /// an empty per-run directory instead. That is strictly less than the grant a
     /// kernel-path run receives, and nothing in the tracee's logical namespace
@@ -574,9 +577,9 @@ struct HostState {
     ///
     /// **What it is not: a detector for anything that escaped routing.** It
     /// catches a write that names *this exact absolute path* and nothing else;
-    /// every other host write is refused by the profile and leaves nothing here
+    /// every other ordinary-volume host write is refused by the profile and leaves nothing here
     /// to find. The fixture suite asserts it is empty, and what that assertion
-    /// means is "this run did not use its one host write allowance" -- not "no
+    /// means is "this run did not use its ordinary-volume write allowance" -- not "no
     /// operation reached the host".
     host: PathBuf,
 }
@@ -906,7 +909,7 @@ pub fn run(_spec: RunSpec) -> Result<()> {
 /// Opens with [`OpenRunIntent::OpenExisting`], reacquires writer authority,
 /// replays the journal and binds. `bind` classifies the recovery inventory
 /// ([#65](https://github.com/invakid404/umbra/issues/65)); this reports its
-/// verdict and then closes everything down again. Nothing is launched and no
+/// verdict and then closes everything down again. No program is launched and no
 /// completion record is written, so a reopen of a healthy run leaves it exactly
 /// as it found it, one writer epoch later.
 #[cfg(unix)]
@@ -982,7 +985,7 @@ mod unix {
         }
         validate(&spec)?;
         stage("worker-validation-end");
-        let launch_stdio = umbra_core::launch_stdio::LaunchStdio::capture()?;
+        let mut launch_stdio = Some(umbra_core::launch_stdio::LaunchStdio::capture()?);
         let mut observer = spec.observer.take();
         let RunLaunch::Command(command) = spec.launch.clone() else {
             unreachable!("validated above");
@@ -995,6 +998,39 @@ mod unix {
         let immutable_base = inventory.contract();
 
         let timeout = spec.registry.timeout_ms;
+        let mut prepared_platform = None;
+        let captured = (|| -> Result<Vec<umbra_core::special_mount::Mount>> {
+            #[cfg(target_os = "macos")]
+            if let Some(startup) = startup.as_mut() {
+                let client = startup.client.as_mut().ok_or_else(|| {
+                    error(
+                        ErrorKind::InvalidState,
+                        "run.mounts",
+                        "platform connection missing before binding",
+                    )
+                })?;
+                return match client.call::<_, umbra_platform::provider::Response>(
+                    &umbra_platform::provider::Request::MountTable,
+                )? {
+                    umbra_platform::provider::Response::MountTable(mounts) => Ok(mounts),
+                    _ => Err(error(
+                        ErrorKind::ProtocolMismatch,
+                        "run.mounts",
+                        "unexpected mount-table response",
+                    )),
+                };
+            }
+            let mut platform = umbra_platform::provider::connect_with_stdio(
+                spec.registry.get("platform")?,
+                timeout,
+                launch_stdio.take().expect("stdio captured once"),
+            )?;
+            let mounts = platform.control.mount_table()?;
+            prepared_platform = Some(platform);
+            Ok(mounts)
+        })();
+        let mounts = captured?;
+
         let mut storage: Box<dyn Storage> = Box::new(umbra_storage::provider::Proxy::connect(
             spec.registry.get("storage")?,
             timeout,
@@ -1274,7 +1310,7 @@ mod unix {
             crate::shutdown_journal::TerminalJournal::wrap(journal, lease.epoch);
         let mut namespace = standard_namespace(storage, journal);
         // A routed run's tracee-visible root is not on this host at all, so the
-        // profile's one write allowance names an empty per-run directory instead.
+        // profile's ordinary-volume write allowance names an empty per-run directory instead.
         // It is not where the run's data goes -- every routed operation reaches
         // the store through the userspace client -- and it is strictly narrower
         // than the store-root grant a kernel-path run receives. It is a
@@ -1291,9 +1327,9 @@ mod unix {
             recovery,
             lease: lease.clone(),
         };
-        let base = Box::new(HostReadOnlyBase::new(inventory.clone()));
+        let base = Box::new(HostReadOnlyBase::new(inventory.clone()).with_mounts(mounts));
         if let Err(e) = namespace.bind(session, base) {
-            // Nothing has launched, so the tree is trivially gone.
+            // No program has launched, so the tree is trivially gone.
             return Err(fail(namespace, run_id, e, true));
         }
 
@@ -1341,13 +1377,13 @@ mod unix {
                 sandbox: SandboxRequirement::Required(profile),
             })
         })();
+        stage("namespace-prepared");
         let launch_spec = match prepared {
             Ok(spec) => spec,
             Err(e) => return Err(fail(namespace, run_id, e, true)),
         };
 
         let namespace: crate::namespace_owner::NamespaceOwner = namespace.into();
-        stage("namespace-prepared");
         #[cfg(target_os = "macos")]
         let (namespace, platform_result) = if let Some(mut startup) = startup.take() {
             let crate::namespace_owner::NamespaceOwner::Unmanaged(raw) = namespace else {
@@ -1397,25 +1433,21 @@ mod unix {
                 client,
                 timeout,
                 Box::new(cleanup),
-                launch_stdio,
+                launch_stdio.take().expect("managed stdio not yet adopted"),
             );
             (namespace, platform)
         } else {
             (
                 namespace,
-                umbra_platform::provider::connect_with_stdio(
-                    spec.registry.get("platform")?,
-                    timeout,
-                    launch_stdio,
-                ),
+                Ok(prepared_platform
+                    .take()
+                    .expect("platform captured before binding")),
             )
         };
         #[cfg(not(target_os = "macos"))]
-        let platform_result = umbra_platform::provider::connect_with_stdio(
-            spec.registry.get("platform")?,
-            timeout,
-            launch_stdio,
-        );
+        let platform_result = Ok(prepared_platform
+            .take()
+            .expect("platform captured before binding"));
         let platform = match platform_result {
             Ok(platform) => platform,
             Err(e) => return Err(fail(namespace, run_id, e, true)),
@@ -1481,7 +1513,7 @@ mod unix {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => return Err(fail(namespace, run_id, e, true)),
                 Err(payload) => {
-                    // Nothing has launched. Do not format or drop an arbitrary
+                    // No program has launched. Do not format or drop an arbitrary
                     // panic payload: either operation may itself panic.
                     let e = error(
                         ErrorKind::InvalidState,
@@ -1644,7 +1676,7 @@ mod unix {
     ///    not recovery. That gate is untouched. This path instead refuses exactly
     ///    what `bind` refuses -- a checkpoint, or a torn tail -- and lets `bind`
     ///    classify the rest, because classifying the rest is what #65 built.
-    /// 3. Nothing launches, and no completion record is written. Teardown is
+    /// 3. No program launches, and no completion record is written. Teardown is
     ///    `fail_run` with `tree_terminated: true`, which is honest here rather
     ///    than pessimistic: no tree was ever started, so there is provably none
     ///    left. It is also the only teardown a *poisoned* session accepts --
@@ -1685,6 +1717,21 @@ mod unix {
         let immutable_base = inventory.contract();
 
         let timeout = spec.registry.timeout_ms;
+        // Only local matching needs a host snapshot. Routed inspection retains
+        // its platform-free reopen, including completed runs.
+        #[cfg(target_os = "macos")]
+        let mounts = if declares_routing(spec.registry.get("storage")?) {
+            Vec::new()
+        } else {
+            let mut platform =
+                umbra_platform::provider::connect(spec.registry.get("platform")?, timeout)?;
+            platform.control.mount_table()?
+        };
+        // Linux retains inspection-only resume; its tracing backend is a stub.
+        #[cfg(not(target_os = "macos"))]
+        let mounts = Vec::new();
+        let captured_mount_count = mounts.len();
+
         let mut storage: Box<dyn Storage> = Box::new(umbra_storage::provider::Proxy::connect(
             spec.registry.get("storage")?,
             timeout,
@@ -1862,9 +1909,9 @@ mod unix {
             recovery,
             lease,
         };
-        let base = Box::new(HostReadOnlyBase::new(inventory));
+        let base = Box::new(HostReadOnlyBase::new(inventory).with_mounts(mounts));
         if let Err(e) = namespace.bind(session, base) {
-            // A refused bind owns nothing yet, and nothing launched.
+            // A refused bind owns nothing yet, and no program launched.
             return Err(fail(namespace, run_id, e, true));
         }
 
@@ -1877,7 +1924,7 @@ mod unix {
             Err(e) => return Err(fail(namespace, run_id, e, true)),
         };
 
-        // Close it down again. Nothing launched, so `tree_terminated` is true by
+        // Close it down again. No program launched, so `tree_terminated` is true by
         // construction rather than by assumption, and a reopen must not leave a
         // completion record behind on a run it did not complete.
         let closed = namespace.fail_run(&FailedRunRequest {
@@ -1895,6 +1942,7 @@ mod unix {
         closed?;
 
         Ok(ResumeOutcome {
+            captured_mount_count,
             run_id,
             recovery_required,
             unfinished,

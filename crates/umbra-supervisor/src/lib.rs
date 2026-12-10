@@ -6,10 +6,11 @@
 //! writer renewal. Provider loss must retain enforcement and block mutations.
 //!
 //! Construction performs no I/O. [`run`] owns the staged composition of one
-//! command run: validate, connect storage, open the run, take the writer lease,
-//! open the journal, bind the namespace, render enforcement, launch stopped, drive
-//! events, then tear down in order. Resume reopens and classifies existing state;
-//! checkpoint publication and recovery reconciliation remain unimplemented.
+//! command run: validate, capture local mounts, connect storage, open the run,
+//! take the writer lease, open the journal, bind the namespace, render enforcement,
+//! launch stopped, drive events, then tear down in order. Resume reopens and
+//! classifies existing state; checkpoint publication and recovery reconciliation
+//! remain unimplemented.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -32,6 +33,7 @@ use umbra_storage::Storage;
 
 /// Approved workspace inventory and the read-only base built from it.
 pub mod base;
+pub use umbra_core::special_mount;
 /// The production directory encoder and its per-syscall buffer binding.
 pub mod directory;
 mod events;
@@ -360,6 +362,8 @@ pub struct Supervisor {
     root_status: Option<ExitStatus>,
     renew_at: Option<Instant>,
     operations: BTreeMap<ThreadId, OperationId>,
+    // Transient operand plans only: these never acquire journal operation IDs.
+    local_host: BTreeMap<ThreadId, (TaskId, umbra_core::PreparedRewrite)>,
     native_admission: native_admission::Admission,
     filesystem_sequence: u64,
     filesystem_queries: crate::filesystem::FilesystemQueries,
@@ -511,6 +515,7 @@ impl Supervisor {
             root_status: None,
             renew_at: None,
             operations: BTreeMap::new(),
+            local_host: BTreeMap::new(),
             native_admission: native_admission::Admission::default(),
             filesystem_sequence: 0,
             filesystem_queries: Default::default(),

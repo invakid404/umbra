@@ -1,4 +1,4 @@
-;; M0 only: read the host, mutate only the physical shadow namespace.
+;; Read the host; writes reach the run's shadow namespace and devfs objects.
 (version 1)
 (deny default)
 
@@ -6,15 +6,18 @@
 (allow file-read*)
 ;; The UMBRA_RUN_ROOT token below is a template placeholder, not policy syntax.
 ;; The supervisor replaces it with one complete, quoted Seatbelt literal naming the
-;; opened run's own root binding (`<store>/<run-id>/root`), so this is the only
-;; persistent write allowance and it never covers the whole backing store, a
+;; opened run's own root binding (`<store>/<run-id>/root`). This grant never
+;; covers the whole backing store, a
 ;; sibling run, control/, or the base snapshot. Rendering fails if the token is
 ;; absent, appears more than once, or the template contains an unknown token.
 (allow file-write* (subpath {{UMBRA_RUN_ROOT}}))
-;; 2026-09-09: sandbox-exec + debugserver qualification passes without either
+;; Filesystem identity keeps ordinary mounts nested under /dev protected.
+(with-filter (filesystem-name "devfs") (allow file-write*))
+;; 2026-09-09: sandbox-exec + debugserver qualification passed without either
 ;; /dev/null file-write-data or mach-priv-task-port same-sandbox. The sandbox
-;; pair and IPC capture pass with both grants absent; debugger is outside this
-;; installed tracee sandbox. Do not restore the superseded LLDB allowances.
+;; pair and IPC capture passed with both grants absent; debugger is outside this
+;; installed tracee sandbox. The devfs rule above now permits device writes for
+;; supervised programs. Do not restore the superseded LLDB allowances.
 (allow process-fork)
 (allow process-exec)
 (allow signal (target self) (target children))

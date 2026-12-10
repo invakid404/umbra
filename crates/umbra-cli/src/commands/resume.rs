@@ -1,6 +1,6 @@
 //! `umbra resume`: reopen an existing run and report what the last session left.
 //!
-//! This does not relaunch anything. Reopening classifies the run's journal and
+//! This does not relaunch the program. Reopening classifies the run's journal and
 //! says whether it can be reconciled; relaunching from a checkpoint would need
 //! checkpoint-based recovery, which is not implemented. Like every other command
 //! here, it asks no questions and reads no stdin for configuration.

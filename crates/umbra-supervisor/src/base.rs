@@ -4,8 +4,16 @@
 //! module supplies that base as a **frozen read-only view of the host
 //! filesystem**: bounded `std::fs` reads, no writes, no symlink rewriting, and a
 //! physical mapping that hands the kernel back the very path it was already
-//! opening. Freezing is enforced by the installed sandbox — a tracee may write
-//! only inside its own run root — not by copying the host.
+//! opening. The installed sandbox confines ordinary-volume writes to the run
+//! root. It also permits writes to devfs objects by filesystem identity.
+//!
+//! Local resolution delegates selected mount operations before base conversion,
+//! preparation, or journaling. The platform captures mounts at preparation and
+//! again at local resume. Mount topology and devfs contents are assumed stable within
+//! a run; root-level changes during the run are outside this contract.
+//! Routed operations and special entries on ordinary volumes retain the base
+//! refusals. Native chdir does not update the tracked cwd (Refs #133), and
+//! special-directory-fd relative operations retain existing handling.
 //!
 //! Separately, the *approved workspace* is inventoried before the run opens and
 //! re-inventoried immediately before launch. That inventory supplies the run's
@@ -18,7 +26,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use umbra_core::{
@@ -231,16 +239,27 @@ fn join_relative(root: &Path, relative: &[u8]) -> PathBuf {
 ///
 /// Logical paths arrive anchored at the storage root, whose bytes are the
 /// absolute logical path without its leading separator; this maps them straight
-/// back to host paths. Every method is read-only and bounded. Enforcement that
-/// the host cannot change during the run comes from the installed sandbox.
+/// back to host paths. These methods do not mutate the host. The installed
+/// sandbox confines the program's ordinary-volume writes to the run root;
+/// it permits selected devfs writes and does not freeze other host processes.
 pub struct HostReadOnlyBase {
     inventory: WorkspaceInventory,
+    mounts: Vec<umbra_core::special_mount::Mount>,
 }
 
 impl HostReadOnlyBase {
     /// Wrap an already-captured approved workspace inventory. No I/O occurs here.
     pub fn new(inventory: WorkspaceInventory) -> Self {
-        Self { inventory }
+        Self {
+            inventory,
+            mounts: Vec::new(),
+        }
+    }
+
+    /// Attach the platform snapshot captured for this preparation or resume.
+    pub fn with_mounts(mut self, mounts: Vec<umbra_core::special_mount::Mount>) -> Self {
+        self.mounts = mounts;
+        self
     }
 
     /// The inventory this base was frozen against.
@@ -310,9 +329,51 @@ fn not_found(operation: &str, path: &Path, e: std::io::Error) -> UmbraError {
 }
 
 impl Base for HostReadOnlyBase {
+    fn mounts(&self) -> &[umbra_core::special_mount::Mount] {
+        &self.mounts
+    }
+
+    fn host_entry(&mut self, path: &StoragePath) -> Result<umbra_overlay::HostEntry> {
+        let host = self.host_path(path)?;
+        let metadata =
+            fs::symlink_metadata(&host).map_err(|e| not_found("base.host_entry", &host, e))?;
+        let link = if metadata.is_symlink() {
+            let target =
+                fs::read_link(&host).map_err(|e| not_found("base.host_entry", &host, e))?;
+            Some(BytePath::new(target.as_os_str().as_bytes().to_vec())?)
+        } else {
+            None
+        };
+        Ok(umbra_overlay::HostEntry {
+            directory: metadata.is_dir(),
+            link,
+        })
+    }
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat> {
         let host = self.host_path(path)?;
         let metadata = fs::symlink_metadata(&host).map_err(|e| not_found("base.stat", &host, e))?;
+        let entry = metadata.file_type();
+        if !entry.is_file() && !entry.is_dir() && !entry.is_symlink() {
+            let kind = if entry.is_char_device() {
+                "character device"
+            } else if entry.is_block_device() {
+                "block device"
+            } else if entry.is_socket() {
+                "socket"
+            } else if entry.is_fifo() {
+                "FIFO"
+            } else {
+                "unknown"
+            };
+            return Err(error(
+                ErrorKind::UnsupportedCapability,
+                "base.stat",
+                format!(
+                    "{}: special host entry ({kind}) is unsupported",
+                    host.display()
+                ),
+            ));
+        }
         blob_stat(&metadata)
     }
 
@@ -473,6 +534,20 @@ mod tests {
                 ErrorKind::UnsupportedCapability
             );
         }
+    }
+
+    #[test]
+    fn stat_refusal_names_host_path_and_entry_type() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut base = HostReadOnlyBase::new(WorkspaceInventory::capture(scratch.path()).unwrap());
+        let err = base
+            .stat(&storage_path(Path::new("/dev/null")))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::UnsupportedCapability);
+        let message = err.to_string();
+        assert!(message.contains("base.stat"));
+        assert!(message.contains("/dev/null"));
+        assert!(message.contains("character device"));
     }
 
     #[test]

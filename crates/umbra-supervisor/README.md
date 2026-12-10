@@ -63,7 +63,7 @@ diagnoses, it does not repair.
 ## `resume(ResumeSpec) -> Result<ResumeOutcome>`
 
 `ResumeSpec` carries the provider registry, the run ID, the workspace as it was at
-creation, and the persistence selection. There is nothing to launch, so there is
+creation, and the persistence selection. No program is launched, so there is
 no `RunLaunch` and no observer.
 
 Admission is **shared with `run`, not restated**. `admit_run` holds everything
@@ -73,9 +73,11 @@ storage descriptor's persistence-mode capability, and the presence of the journa
 role. `validate` calls it and then adds what describes the *launch* — the
 `--experimental` acknowledgement, the `RunLaunch` shape,
 `experimental-open-rewrite-v1` and the required platform capabilities. `resume` calls it
-and adds nothing, because it resolves nothing, rewrites nothing, launches nothing
-and never connects the platform role; requiring capabilities it does not exercise
-would turn an unqualified claim into a passing check.
+and adds nothing, because it resolves nothing, rewrites nothing, launches no program
+and requires no launch capabilities. On macOS local resume connects the platform
+to capture mounts before storage acquisition. Routed resume requires no platform
+and captures no host mounts; Linux retains inspection-only resume.
+`ResumeOutcome::captured_mount_count` reports that capture, not a tracing claim.
 
 That split is a correction, and worth stating as one: this path first re-derived
 `run`'s admission and dropped a clause twice — the persistence capability, then the
@@ -87,7 +89,7 @@ with `OpenRunIntent::OpenExisting` rather than `CreateNew`. The journal gate is
 narrower: `run` refuses *any* non-fresh journal, which is right for what it guards
 — a `CreateNew` that comes back non-fresh is a storage/journal disagreement, not
 recovery — while a reopen refuses only what `Overlay::bind` refuses, a checkpoint
-or a torn tail, and lets `bind` classify the rest. And nothing launches, so
+or a torn tail, and lets `bind` classify the rest. And no program launches, so
 teardown is `fail_run` with `tree_terminated: true`: honest rather than
 pessimistic, because no tree was ever started, and the only teardown a poisoned
 session accepts.
@@ -127,7 +129,9 @@ The staged order is fixed, and each stage's failure decides what may be released
    so first, but declaring it does not admit the run.
 2. Capture and validate owned copies of the caller's standard streams, then
    inventory the approved workspace and derive the run's `ImmutableBaseContract`.
-   This precedes provider creation; no stream bytes are read or recorded.
+   No stream bytes are read or recorded. Capture the platform mount table before
+   opening storage: managed runs use the existing connection in the read-only
+   preparation phase; unarmed runs connect once and retain the session.
 3. Connect storage, `open_run(CreateNew)`, then `acquire_writer` with
    `TakeoverPolicy::Refuse`. There is no stale-writer takeover. The writer
    identity is the backend's when the backend already has one:
@@ -143,7 +147,7 @@ The staged order is fixed, and each stage's failure decides what may be released
 5. Bind the namespace over those already-open sessions, handing it the lease so
    one owner renews, releases and mutates.
 6. Render enforcement from the run's own root, re-verify the workspace inventory,
-   then connect the platform, require exactly one advertised architecture and one
+   then finish platform adoption, require exactly one advertised architecture and one
    matching ABI capability `<platform>-<arch>-abi-v<decimal version>`,
    require `bounded-event-poll-v1` and `platform.shutdown-ledger.v1`, and launch stopped.
    Before launch, the platform must acknowledge the one-shot `launch-stdio-v1`
@@ -178,7 +182,7 @@ session has no authority to sweep it.
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use
 the ordinary event/namespace path. Signal stops themselves are not journaled;
-a completed-run reopen does not replay delivery or launch a platform. The library
+a completed-run reopen does not replay delivery or launch a program. The library
 installs no process-wide signal guard and does not change an embedding caller's
 dispositions or thread mask, including overlapping run calls.
 
@@ -247,6 +251,13 @@ the namespace reconciles instead of poisoning, so the tracee is resumed and the
 errno already sitting in its return register stands
 ([#53](https://github.com/invakid404/umbra/issues/53)). No register work is
 needed there, because the rewritten syscall actually executed.
+
+`LocalHost` is handled before operation-ID allocation and namespace preparation.
+The platform plans resolved operands in task-owned scratch; the supervisor applies
+the writes and ABI rewrite and retains one transient frame for that thread.
+At the matching exit it drops the frame and leaves the kernel return registers
+unchanged. Thread/task retirement clears the frame too. No storage mutation or
+journal operation is created, and ordinary transaction handling remains separate.
 
 Native file entries use a per-run FIFO admission queue. An entry waits for the
 current operation's matching return and successful commit or abort before it
@@ -409,7 +420,7 @@ Three things change for a routed run and nothing else does:
    `None`, descriptor routing stays disabled and native file-entry admission
    applies.
 2. **The journal** lives at `<state_root>/<run-id>/journal`, not in the store.
-3. **The enforcement profile's one write allowance** names
+3. **The enforcement profile's ordinary-volume write allowance** names
    `<state_root>/<run-id>/host`, an empty per-run quarantine directory rather
    than the store, which is not on this host. It is strictly narrower than the
    store-root grant a kernel-path run receives, and anything appearing under it
@@ -459,10 +470,24 @@ is not implemented.
 
 `base::HostReadOnlyBase` serves the overlay's base layer as a read-only view of
 the host filesystem, mapping logical paths back to host paths. Directory pages
-skip unrepresentable special entries and advance past them; listings of `/dev`
-and its descendants, including resolved aliases, are refused. Freezing is
-enforced by the installed sandbox — a tracee may write only inside its own run
-root — not by copying the host. One consequence is deliberate: when the namespace
+skip unrepresentable special entries and advance past them. In local mode,
+resolved devfs operations go to the program's kernel before namespace preparation:
+no operation ID, shadow mutation or journal record is created. The sandbox grants
+writes to the run root and devfs objects by filesystem name, without a `/dev`
+path grant. Ordinary mounts nested under devfs remain ordinary. Routed devfs
+operations retain the existing base refusals (Refs #244).
+
+The platform captures one mount table before binding a fresh run and captures
+another on local resume. Topology and devfs contents are assumed stable during a run;
+root-level changes are outside this contract. A rename or link crossing the
+special-mount boundary answers `EXDEV` after ordinary-operand validation; special
+operand errors do not override those ordinary errors. Terminal descriptor aliases
+stay native; aliases with traversal suffixes use the existing resolver. Native
+chdir tracking (Refs #133) and special-directory-fd relative operations remain
+outside this support. Only the installed syscall interception surface is covered;
+bare rename/link/access/unlink entry points are not newly intercepted.
+
+One consequence of the ordinary host base is deliberate: when the namespace
 resolves a non-mutating open to `NotFound` — a *truly-absent* target — the syscall
 resumes unmodified, because with this base the kernel produces exactly the outcome
 the namespace predicted. That equivalence holds only while the base is the host. A

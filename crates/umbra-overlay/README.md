@@ -21,6 +21,22 @@ Construction does no I/O. The owner must call `NamespaceSession::bind` with:
   session and validates its fingerprint; the overlay never opens arbitrary host
   paths or chooses a base/storage implementation.
 
+For local runs, the base also supplies a platform mount snapshot and no-follow
+host entry facts. Resolution walks the whole operand, following logical links
+between ordinary and special mounts. The longest mount point on a component
+boundary wins; the only production selection rule is filesystem type `devfs`.
+`LocalHost` carries the original operation and resolved operands to the supervisor
+without preparation, storage mutation or journaling. Resume captures new mount
+facts and has no delegated device work to replay. Routed runs retain their
+existing resolution path (Refs #244).
+
+Cross-boundary rename/link operations validate the ordinary operand first and
+then answer `EXDEV`; they do not reproduce the host's competing special-operand
+error order. Terminal `/dev/fd/N` aliases retain the program's descriptor identity,
+while any suffix falls back to existing resolution. Mount topology is assumed
+stable for the run. Relative paths after native chdir (Refs #133) and operations
+relative to special directory descriptors retain their existing handling.
+
 The owner opens the injected Journal against `binding.control` with the same run
 and writer epoch. Binding validates matching identities, then classifies the
 recovery inventory it was handed
@@ -43,6 +59,10 @@ Unbound engines return `InvalidState`.
 
 <!-- memoria:section id="mvp-behavior" files="src/engine.rs" guidance="../../docs/guides/reviewing-provider-ops.md" -->
 ## MVP behavior
+
+The transaction behavior below applies to ordinary-volume namespace operations.
+Local selected-mount operations return `LocalHost` before these handlers;
+`prepare` explicitly refuses that outcome.
 
 Existing-target exclusive creates, mkdirs and symlink creates answer `EEXIST`
 through `ResolvedAction::Deny`, including when the target is the namespace root.
@@ -861,8 +881,9 @@ symlink-leaf refusal.
 kind is still not a wired errno path: nothing in production maps `SymlinkLoop` to
 a number, and the tree's only `ErrorKind::SymlinkLoop => Errno(62)` mapping
 remains `umbra-platform-macos`'s own test fixtures. Routing the kind to a number
-at the translator is what would have reproduced #167 under a new name, so the one
-platform number stays at the one refusal site. The errno is equally inert by
+at the translator is what would have reproduced #167 under a new name. The ordinary
+walker and special-mount probe attach the same errno at their expansion limits.
+The errno is equally inert by
 itself: the supervisor does not unwrap errnos from a `resolve` failure — its arm
 is `Err(e) => return Err(e)` — so an errno with no translator never leaves
 `resolve` as anything but an `Err` that ends the run.
@@ -938,6 +959,12 @@ executable regular-file MVP, not complete POSIX coverage.
 
 <!-- memoria:section id="validation" files="src/engine/tests.rs src/engine/tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Validation
+
+`cargo test -p umbra-overlay --test special_mount_resolution` exercises the
+injected mount snapshot, logical traversal, descriptor-alias boundary, ordinary
+error ordering, and absence of storage/journal effects for native outcomes.
+It requires no devfs mount or supervised program. Native qualification belongs
+to the CLI special-mount fixture.
 
 Run `cargo test -p umbra-overlay`. By default, tests inject real
 `umbra-storage-local` base and shadow runs, with no NFS requirement. Selected
@@ -1063,7 +1090,7 @@ The namespace IPC proxy inherits the default metadata refusal; `serve_provider`
 still advertises an empty capability set. This contract adds no namespace IPC
 operation.
 
-All objects in one run share the `overlay-v1` filesystem, including base-only
+All namespace-tracked objects share the `overlay-v1` filesystem, including base-only
 and copied-up objects. Metadata is reconstructed from the run key, independent
 of the provider instance or writer epoch. Aggregate capacity, free space,
 inode counts, block size and optimal I/O size are undefined. No storage

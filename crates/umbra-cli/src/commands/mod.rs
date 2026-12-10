@@ -44,8 +44,8 @@ pub struct RunIdArgs {
 /// Where a *routed* run keeps the per-run state that cannot live in its store.
 ///
 /// A run over storage with no kernel-visible path still needs two host paths:
-/// umbra's own journal, and the single directory the enforcement profile grants
-/// the tracee. Neither holds the run's data — that goes to the store through the
+/// umbra's own journal, and the ordinary-volume directory the enforcement profile
+/// grants the tracee. Neither holds the run's data — that goes to the store through the
 /// userspace client — but both must be somewhere the kernel can name, and both
 /// must be findable again by `umbra resume`, so the location is an argument
 /// rather than a temporary directory.

@@ -20,7 +20,8 @@ const TEMPLATE: &str = include_str!("../../../experiments/seatbelt/umbra.sb");
 /// The only substitution point; it stands for a whole quoted string literal.
 pub const RUN_ROOT_TOKEN: &str = "{{UMBRA_RUN_ROOT}}";
 
-/// What the profile must permit: writes under exactly one absolute run root.
+/// The ordinary-volume write grant: exactly one absolute run root.
+/// The template separately permits devfs writes by filesystem identity.
 ///
 /// This is the runtime physical path of the opened run's `root` binding, never
 /// the backing store as a whole, a sibling run, `control/`, or a base snapshot.
@@ -133,18 +134,32 @@ mod tests {
     }
 
     #[test]
-    fn the_only_persistent_write_rule_is_the_rendered_root() {
+    fn write_policy_root_plus_devfs_only() {
         let source =
             String::from_utf8(render(&spec(b"/runs/a/root")).unwrap().source().to_vec()).unwrap();
         let writes: Vec<_> = source
             .lines()
             .filter(|line| line.trim_start().starts_with("(allow file-write"))
             .collect();
-        // Only the per-run root grants writes.
+        // The extra grant is tied to the object's filesystem, not its path.
+        assert!(source.contains(r#"(with-filter (filesystem-name "devfs") (allow file-write*))"#));
         assert_eq!(
             writes,
             vec![r#"(allow file-write* (subpath "/runs/a/root"))"#]
         );
+        assert!(!source.contains(r#"(subpath "/dev")"#));
+    }
+
+    #[test]
+    fn write_policy_nested_ordinary_has_no_devfs_grant() {
+        let source =
+            String::from_utf8(render(&spec(b"/runs/a/root")).unwrap().source().to_vec()).unwrap();
+        // No ancestor-path rule grants an ordinary mount nested below /dev.
+        // The native denial test separately checks kernel enforcement.
+        assert!(source.contains(r#"(filesystem-name "devfs")"#));
+        assert!(!source.contains(r#"(subpath "/dev")"#));
+        assert!(!source.contains(r#"(filesystem-name "apfs")"#));
+        assert!(!source.contains(r#"(allow file-write* (literal "/dev"#));
     }
 
     #[test]

@@ -239,6 +239,26 @@ pub trait SyscallAbi {
 
 /// Process-tree lifecycle operations required for checkpointing and safe shutdown.
 pub trait TraceControl: TraceBackend {
+    /// Prepare local host operands in task-owned scratch without namespace work.
+    fn prepare_local_host(
+        &mut self,
+        _thread: ThreadId,
+        _operation: umbra_core::PhysicalOperation,
+    ) -> Result<PreparedRewrite> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "platform.prepare_local_host",
+            "backend cannot prepare local host operands",
+        ))
+    }
+    /// Copy the current mount table before namespace binding.
+    fn mount_table(&mut self) -> Result<Vec<umbra_core::special_mount::Mount>> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "platform.mount_table",
+            "backend does not expose a mount table",
+        ))
+    }
     /// Freeze acquisitions and begin terminal provider closure. Default refusal
     /// prevents legacy controls from silently manufacturing an empty proof.
     fn begin_shutdown(&mut self, _nonce: umbra_core::shutdown::Nonce) -> Result<shutdown::Start> {

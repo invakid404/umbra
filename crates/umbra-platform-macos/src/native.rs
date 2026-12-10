@@ -5927,6 +5927,16 @@ impl TraceBackend for MacosTraceBackend {
     }
 }
 impl TraceControl for MacosTraceBackend {
+    fn prepare_local_host(
+        &mut self,
+        thread: ThreadId,
+        operation: PhysicalOperation,
+    ) -> Result<PreparedRewrite> {
+        self.prepare_physical(thread, operation)
+    }
+    fn mount_table(&mut self) -> Result<Vec<umbra_core::special_mount::Mount>> {
+        crate::mounts::snapshot()
+    }
     fn begin_shutdown(
         &mut self,
         nonce: umbra_core::shutdown::Nonce,

@@ -41,6 +41,7 @@ pub mod launch_stdio;
 pub mod managed;
 pub mod managed_handoff;
 pub mod shutdown;
+pub mod special_mount;
 pub mod storage;
 
 mod sandbox;
@@ -640,6 +641,8 @@ pub enum FsOp {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 /// Resolved action.
 pub enum ResolvedAction {
+    /// Execute on a selected local host mount, without preparation or journaling.
+    LocalHost(PhysicalOperation),
     /// Allow base read.
     AllowBaseRead,
     /// Rewrite.
@@ -676,7 +679,8 @@ pub struct PathRewrite {
 }
 
 /// A runtime plan, not evidence that copy-up or journal preparation has occurred.
-/// Only qualified targets inside the selected run may receive mutations.
+/// Ordinary-volume mutations target the selected run. A `LocalHost` action
+/// instead names operands on a selected local host mount.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalOperation {
     /// Operation.
@@ -703,8 +707,9 @@ pub struct ArgumentRewrite {
     pub value: u64,
 }
 
-/// An executable rewrite after namespace preparation. The platform must validate
-/// argument indices and address/length bounds before applying scratch-memory writes.
+/// An executable rewrite after namespace preparation or local-host selection.
+/// The platform must validate argument indices and address/length bounds before
+/// applying scratch-memory writes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedRewrite {
     /// Operation.

@@ -114,6 +114,14 @@ retains the inventories and limits. The library caller returned to its original
 descriptor inventory, including pre-GO rollback. Launchd-session costs require
 CI qualification.
 
+The platform publishes readiness before the worker opens namespace resources.
+The worker then requests the mount snapshot over the existing provider connection;
+the platform admits only that read-only request before waiting for `Go`.
+Storage acquisition, namespace binding and durable custody arming follow.
+`publish_provider_readiness` and `await_provider_go` expose those two phases;
+`complete_provider_startup` still performs both for callers without a preparation
+exchange. No additional process, descriptor route or cleanup allocation is added.
+
 Complete helper readiness must arrive within the original two seconds, before
 namespace preparation. Preparation has the original supervisor's lifetime;
 waiting helpers observe parent closure, notifications and installed process

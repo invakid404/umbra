@@ -78,9 +78,11 @@ fn provider_bin(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Both provider executables, or `None` when either is absent and skipping is
-/// allowed. Probed together so a suite skips as a whole rather than half-running.
+/// Required provider executables, or `None` when one is absent and skipping is
+/// allowed. Probe the macOS snapshot provider before creating any run fixtures.
 fn providers() -> Option<(PathBuf, PathBuf)> {
+    #[cfg(target_os = "macos")]
+    provider_bin("umbra-platform-macos")?;
     Some((
         provider_bin("umbra-storage-local")?,
         provider_bin("umbra-journal-file")?,
@@ -110,6 +112,16 @@ fn registry(storage_root: &Path, bins: (PathBuf, PathBuf)) -> ProviderRegistry {
     let (storage_bin, journal_bin) = bins;
     let root = BytePath::new(storage_root.as_os_str().as_bytes().to_vec()).unwrap();
     let mut providers = std::collections::BTreeMap::new();
+    #[cfg(target_os = "macos")]
+    providers.insert(
+        "platform".to_owned(),
+        descriptor(
+            "macos",
+            "platform",
+            journal_bin.with_file_name("umbra-platform-macos"),
+            vec![],
+        ),
+    );
     let mut storage = descriptor("local", "storage", storage_bin, encode(&root).unwrap());
     // The persistence mode this registry is qualified for. `resume` requires it
     // exactly as `run` does, so an empty capability set here would be refused --
