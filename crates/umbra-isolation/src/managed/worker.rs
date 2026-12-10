@@ -53,16 +53,16 @@ impl SharedWorkerCleanup {
         loop {
             // A retained success leaves subsequent observer progress on its existing path.
             if let Some(result) = &cleanup.construction {
+                #[cfg(feature = "test-managed-construction-failure")]
                 if result.is_err() {
-                    #[cfg(feature = "test-managed-construction-failure")]
                     eprintln!("order: setup result refused prepared");
                 }
                 return result.clone().map_err(error);
             }
             let progress = cleanup.poll_notifications();
             if let Some(result) = &cleanup.construction {
+                #[cfg(feature = "test-managed-construction-failure")]
                 if result.is_err() {
-                    #[cfg(feature = "test-managed-construction-failure")]
                     eprintln!("order: setup result refused prepared");
                 }
                 return result.clone().map_err(error);
@@ -933,6 +933,32 @@ impl ManagedCleanup for WorkerCleanup {
     fn abandon(&mut self) {
         let failure = error("worker platform dropped before completion");
         self.failed(&failure);
+    }
+}
+
+fn receive_runtime(
+    channel: &mut super::Channel,
+    deadline: u64,
+    peer: Participant,
+    owner: Participant,
+    run: RunIdentity,
+    construction: &mut Option<Result<(), String>>,
+) -> io::Result<Option<ControlMessage>> {
+    use super::owner_startup::RuntimeMessage;
+    match channel.receive::<RuntimeMessage>(deadline) {
+        Ok(Some(RuntimeMessage::Control(message))) => Ok(Some(message)),
+        Ok(Some(RuntimeMessage::Construction(result))) => {
+            if peer != owner || result.run != run || construction.is_some() {
+                return Err(super::invalid("invalid owner construction result"));
+            }
+            *construction = Some(result.owner_setup);
+            Ok(None)
+        }
+        Ok(None) => Ok(None),
+        Err(failure) => match construction {
+            Some(Err(primary)) => Err(io::Error::other(primary.clone())),
+            _ => Err(failure),
+        },
     }
 }
 
@@ -1868,31 +1894,5 @@ mod tests {
                 "successful wait must retain the triggering failure"
             );
         });
-    }
-}
-
-fn receive_runtime(
-    channel: &mut super::Channel,
-    deadline: u64,
-    peer: Participant,
-    owner: Participant,
-    run: RunIdentity,
-    construction: &mut Option<Result<(), String>>,
-) -> io::Result<Option<ControlMessage>> {
-    use super::owner_startup::RuntimeMessage;
-    match channel.receive::<RuntimeMessage>(deadline) {
-        Ok(Some(RuntimeMessage::Control(message))) => Ok(Some(message)),
-        Ok(Some(RuntimeMessage::Construction(result))) => {
-            if peer != owner || result.run != run || construction.is_some() {
-                return Err(super::invalid("invalid owner construction result"));
-            }
-            *construction = Some(result.owner_setup);
-            Ok(None)
-        }
-        Ok(None) => Ok(None),
-        Err(failure) => match construction {
-            Some(Err(primary)) => Err(io::Error::other(primary.clone())),
-            _ => Err(failure),
-        },
     }
 }
