@@ -251,6 +251,13 @@ cargo check -p umbra-cli
 cargo test -p umbra-cli
 ```
 
+`tests/readlink_answers.rs` checks both readlink forms against native controls:
+non-symlinks answer EINVAL, and created and host symlinks return exact target bytes
+at zero, short, ordinary and oversized capacities without a terminating NUL.
+Build the macOS, local-storage and file-journal providers with `cargo build --release`
+first. The test needs `UMBRA_INTEGRATION_REQUIRED=1`, debugger permission and a C
+compiler; the self-hosted Readlink local answers step supplies these prerequisites.
+
 `tests/special_mount.rs` qualifies local devfs I/O, cross-boundary `EXDEV`,
 descriptor aliases, native access/listing/create/unlink results, and the
 root-plus-devfs write policy. Its lifecycle case resumes the completed run and

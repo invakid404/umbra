@@ -1,6 +1,13 @@
 // Routed readlink fixture: both path and descriptor-relative forms must return
 // the created symlink's exact target and length. A regular file answers EINVAL.
 // Each case continues to completion and preserves the original target bytes.
+// Direct C declarations keep readlink and readlinkat symmetric without a libc
+// dependency: this fixture is built with bare rustc, outside the workspace.
+// The live sentinel precedes tree creation; done follows the target comparison
+// and read-back. The fixture writes no stdio; its exit status names the stage:
+// 160 arguments, 161 setup/sentinel, 162 ENOTSUP, 163 other read error,
+// 164 returned target mismatch, 165 original target changed or lost.
+// Build: rustc --edition 2021 -O <source> -o <binary>.
 
 
 use std::os::unix::ffi::{OsStrExt, OsStringExt};

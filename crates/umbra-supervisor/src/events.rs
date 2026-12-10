@@ -990,6 +990,9 @@ impl Supervisor {
         //     boundary, after ordinary operand validation in `resolve_special`.
         //     Its special-link probe also uses `hidden_or` for `ELOOP`.
         //
+        // 12. `EINVAL` for readlink of an ordinary non-symlink, before target
+        //     lookup and operation preparation. Typed target lookups keep their errors.
+        //
         // Another tracee-visible refusal exists and deliberately does *not*
         // reach this point: a bad `fstat` output pointer is bound and answered
         // above, before `set_routed_request`, because skipping `resolve` after

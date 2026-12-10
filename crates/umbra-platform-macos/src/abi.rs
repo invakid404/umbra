@@ -503,7 +503,8 @@ pub fn prepare_path(
 }
 /// Output buffer address and length for a readlink-family syscall: `readlink`
 /// keeps them in x1/x2, `readlinkat` in x2/x3. The length is a 64-bit
-/// `size_t`, bounded before narrowing to the output buffer's `u32` contract.
+/// `size_t`, clamped to MAX_IO_BYTES before narrowing to the buffer's `u32`
+/// contract. Range validation is deferred so resolution keeps its precedence.
 pub fn readlink_buffer(regs: &RegisterSet) -> Result<(u64, u32)> {
     let slot = match get(regs, 16)? {
         58 => 1,

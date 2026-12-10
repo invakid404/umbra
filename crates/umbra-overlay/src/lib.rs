@@ -64,7 +64,8 @@ pub trait NamespaceSession: NamespaceResolver {
         ))
     }
     /// Bind the next ReadLink syscall's buffer; returns bytes without a NUL terminator.
-    /// The binding is consumed on resolution, including a failed path lookup.
+    /// Every resolution attempt consumes the binding before checking idle state,
+    /// including failures and unrelated operations. Zero capacity writes nothing.
     fn set_readlink_buffer(&mut self, _address: u64, _len: u32) -> Result<()> {
         Err(umbra_core::UmbraError::new(
             umbra_core::ErrorKind::UnsupportedCapability,
