@@ -82,8 +82,9 @@ run's journal evidence refuses rather than reporting that the run needs no
 recovery. Storage that exposes kernel paths never reads it. `resume` requires
 neither set: it resolves nothing, rewrites nothing and launches no program, so
 demanding capabilities it never exercises would turn an unqualified claim into a
-passing check. On macOS it also connects the platform to capture a fresh mount
+passing check. On macOS local resume connects the platform to capture a fresh mount
 table before namespace binding, so its registry needs a platform descriptor.
+Routed resume captures no host mounts and needs no platform descriptor.
 Linux retains inspection-only resume without a tracing backend. It enforces
 the persistence mode exactly as `run` does.
 `--strict-remote` is a deterministic `UnsupportedCapability` error: no storage
