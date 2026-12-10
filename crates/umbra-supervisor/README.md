@@ -478,7 +478,7 @@ path grant. Ordinary mounts nested under devfs remain ordinary. Routed devfs
 operations retain the existing base refusals (Refs #244).
 
 The platform captures one mount table before binding a fresh run and captures
-another on resume. Topology and devfs contents are assumed stable during a run;
+another on local resume. Topology and devfs contents are assumed stable during a run;
 root-level changes are outside this contract. A rename or link crossing the
 special-mount boundary answers `EXDEV` after ordinary-operand validation; special
 operand errors do not override those ordinary errors. Terminal descriptor aliases
