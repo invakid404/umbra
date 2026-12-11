@@ -258,8 +258,8 @@ errno already sitting in its return register stands
 needed there, because the rewritten syscall actually executed.
 
 For local exclusive create, the overlay first creates the absent target in the
-run's store. The platform then uses the prepared create/exclusive flags for the
-rewritten open, preserving every other flag bit. A second exclusive create
+run's store. The platform then clears the program's exclusive bit for the
+rewritten open, preserving every other bit, including create. A second exclusive create
 returns EEXIST and keeps the first file.
 
 The launch profile permits the directory lookup service

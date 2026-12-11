@@ -190,6 +190,8 @@ jobs:
         run: cargo test -p umbra-platform-macos --lib prepared_open_preserves_other_flag_bits -- --nocapture
       - name: Prepared open matching flags
         run: cargo test -p umbra-platform-macos --lib prepared_open_matching_flags_only_rewrites_path -- --nocapture
+      - name: Prepared create keeps original flags
+        run: cargo test -p umbra-platform-macos --lib prepared_create_only_rewrites_path -- --nocapture
       - name: Readlink precedence
         run: cargo test -p umbra-supervisor --lib readlink -- --nocapture
       - name: Special mount match rules

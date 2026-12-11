@@ -378,9 +378,9 @@ pub fn delivery(number: u64) -> Option<Delivery> {
 
 /// Register slot for each path operand a syscall takes, slot N being xN.
 ///
-/// Non-path arguments keep their original registers except for the prepared
-/// open create/exclusive flag bits. Dirfds stay unchanged: the prepared target
-/// path is absolute, so the kernel ignores the dirfd.
+/// Non-path arguments keep their original registers except for an open's
+/// exclusive bit cleared during target preparation. Dirfds stay unchanged:
+/// the prepared target path is absolute, so the kernel ignores the dirfd.
 pub fn path_operands(number: u64) -> Result<&'static [(PathOperand, usize)]> {
     Ok(match number {
         // open, open_nocancel, execve: path in x0. readlink: path in x0, with
@@ -481,14 +481,11 @@ pub fn prepare_paths(
         if matches!(number, 5 | 398 | 463 | 464) {
             let slot = path_slot(number)? + 1;
             let raw = get(regs, slot)?;
-            // Preserve all other flag bits when opening the prepared target.
-            let value = (raw & !(0x200 | 0x800))
-                | if flags.create { 0x200 } else { 0 }
-                | if flags.exclusive { 0x800 } else { 0 };
-            if value != raw {
+            // Opening an already prepared target must not repeat exclusive creation.
+            if raw & 0x800 != 0 && !flags.exclusive {
                 arguments.push(ArgumentRewrite {
                     index: slot as u8,
-                    value,
+                    value: raw & !0x800,
                 });
             }
         }
@@ -2077,41 +2074,35 @@ mod tests {
     #[test]
     fn prepared_open_preserves_other_flag_bits() {
         for number in [5, 398, 463, 464] {
-            for raw in [0x1000a02, 0x1000002, 0x4000000000000a02, u64::MAX] {
-                for (create, exclusive) in
-                    [(false, false), (true, false), (false, true), (true, true)]
-                {
-                    let slot = path_slot(number).unwrap() + 1;
-                    let mut args = [0; 5];
-                    args[slot] = raw;
-                    let regs = entry(number, args);
-                    let mut flags = open_flags(raw);
-                    flags.create = create;
-                    flags.exclusive = exclusive;
-                    let path = BytePath::new(b"/test".to_vec()).unwrap();
-                    let plan = prepare_path(
-                        &regs,
-                        8192,
-                        &path,
-                        FsOp::Open {
-                            dir: DirRef::Cwd,
-                            path: path.clone(),
-                            flags,
-                            mode: 0o600,
-                        },
-                    )
-                    .unwrap();
-                    let mut rewritten = regs.clone();
-                    DarwinArm64Abi.apply_rewrite(&mut rewritten, &plan).unwrap();
-                    let expected = (raw & !(0x200 | 0x800))
-                        | if create { 0x200 } else { 0 }
-                        | if exclusive { 0x800 } else { 0 };
-                    assert_eq!(
-                        get(&rewritten, slot).unwrap(),
-                        expected,
-                        "create: syscall {number}, prepared create={create}, exclusive={exclusive}"
-                    );
-                }
+            for raw in [0x601, 0x1000a02, 0x1000002, 0x4000000000000a02, u64::MAX] {
+                let slot = path_slot(number).unwrap() + 1;
+                let mut args = [0; 5];
+                args[slot] = raw;
+                let regs = entry(number, args);
+                let mut flags = open_flags(raw);
+                flags.create = false;
+                flags.exclusive = false;
+                let path = BytePath::new(b"/test".to_vec()).unwrap();
+                let plan = prepare_path(
+                    &regs,
+                    8192,
+                    &path,
+                    FsOp::Open {
+                        dir: DirRef::Cwd,
+                        path: path.clone(),
+                        flags,
+                        mode: 0o600,
+                    },
+                )
+                .unwrap();
+                let mut rewritten = regs.clone();
+                DarwinArm64Abi.apply_rewrite(&mut rewritten, &plan).unwrap();
+                let expected = raw & !0x800;
+                assert_eq!(
+                    get(&rewritten, slot).unwrap(),
+                    expected,
+                    "create: syscall {number}, only exclusive may be cleared"
+                );
             }
         }
     }

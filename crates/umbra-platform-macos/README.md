@@ -4,12 +4,11 @@ Darwin arm64 tracing backend. Direct Umbra dependencies are `umbra-core`,
 `umbra-platform`, and, on macOS, `umbra-isolation` for managed process custody.
 `mach2` and `libc` are also gated to `cfg(target_os = "macos")`.
 
-Local rewritten opens use the prepared create/exclusive flags for Darwin calls
-5, 398, 463 and 464, preserving all other original flag bits. This lets the
-program open a target already created in the run's store without repeating an
-exclusive create.
-The flag rewrite is emitted only when the prepared flags differ from the
-original register; matching flags leave only the path argument rewrite.
+For Darwin calls 5, 398, 463 and 464, a local rewritten open clears the program's
+exclusive bit only when target preparation cleared it. Every other bit,
+including create, stays as the program passed it. This lets the program open
+the prepared target without repeating exclusive creation. All other opens
+leave only the path argument rewrite.
 
 The launch profile permits `com.apple.system.opendirectoryd.libinfo` for user
 and group lookups. Loaded preference sources can therefore synchronize with the
@@ -695,8 +694,8 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
 `abi::prepare_paths` (with `MacosTraceBackend::prepare_physical`) allocates one
 bounded, separately NUL-terminated scratch buffer per operand. Every declared
 operand must appear exactly once, so a missing, duplicated or unexpected
-operand is an error rather than a half-applied rewrite. Open create/exclusive
-flag bits follow the prepared operation; other non-path arguments keep their
+operand is an error rather than a half-applied rewrite. An open's exclusive
+bit is cleared only when target preparation cleared it; other non-path arguments keep their
 original registers. This includes dirfds: a qualified physical path is absolute
 and the kernel ignores the anchor for an absolute path.
 `abi::prepare_path` and `prepare_rewrite` remain the single-path wrappers.
