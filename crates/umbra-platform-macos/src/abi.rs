@@ -2012,7 +2012,7 @@ mod tests {
     #[test]
     fn prepared_open_preserves_other_flag_bits() {
         for number in [5, 398, 463, 464] {
-            for raw in [0x1000a02, 0x1000002, 0x4000000000000a02] {
+            for raw in [0x1000a02, 0x1000002, 0x4000000000000a02, u64::MAX] {
                 for (create, exclusive) in
                     [(false, false), (true, false), (false, true), (true, true)]
                 {
