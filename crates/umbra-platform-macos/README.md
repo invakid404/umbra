@@ -693,9 +693,10 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
 `abi::prepare_paths` (with `MacosTraceBackend::prepare_physical`) allocates one
 bounded, separately NUL-terminated scratch buffer per operand. Every declared
 operand must appear exactly once, so a missing, duplicated or unexpected
-operand is an error rather than a half-applied rewrite. Non-path arguments,
-dirfds included, keep their original registers: a qualified physical path is
-absolute and the kernel ignores the anchor for an absolute path.
+operand is an error rather than a half-applied rewrite. Open create/exclusive
+flag bits follow the prepared operation; other non-path arguments keep their
+original registers. This includes dirfds: a qualified physical path is absolute
+and the kernel ignores the anchor for an absolute path.
 `abi::prepare_path` and `prepare_rewrite` remain the single-path wrappers.
 
 ### Logical symlinks

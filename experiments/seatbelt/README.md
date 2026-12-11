@@ -1,5 +1,8 @@
 # Track C — Seatbelt and LLDB, M0
 
+This document covers the launch profile and the historical qualification scripts
+in this directory.
+
 The profile enforces the tested local-write denial, but **Gate 3 is not passed**:
 no test reached a breakpoint in the resigned `ls` twin. The unsandboxed control
 also stalled in task-port acquisition. These results do not establish that

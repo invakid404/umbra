@@ -378,9 +378,9 @@ pub fn delivery(number: u64) -> Option<Delivery> {
 
 /// Register slot for each path operand a syscall takes, slot N being xN.
 ///
-/// Non-path arguments — dirfds included — keep their original registers: a
-/// qualified physical rewrite is absolute, and the kernel ignores the dirfd for
-/// an absolute path.
+/// Non-path arguments keep their original registers except for the prepared
+/// open create/exclusive flag bits. Dirfds stay unchanged: the prepared target
+/// path is absolute, so the kernel ignores the dirfd.
 pub fn path_operands(number: u64) -> Result<&'static [(PathOperand, usize)]> {
     Ok(match number {
         // open, open_nocancel, execve: path in x0. readlink: path in x0, with
