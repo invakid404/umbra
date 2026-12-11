@@ -1,5 +1,8 @@
 # Track C — Seatbelt and LLDB, M0
 
+This document covers the launch profile and the historical qualification scripts
+in this directory.
+
 The profile enforces the tested local-write denial, but **Gate 3 is not passed**:
 no test reached a breakpoint in the resigned `ls` twin. The unsandboxed control
 also stalled in task-port acquisition. These results do not establish that
@@ -77,7 +80,7 @@ operation or durability; inspect the recorded mount table.
 | Process launch | `process-fork`, `process-exec` |
 | Signals | Self and children |
 | System information | `sysctl-read` |
-| Mach lookups | Seven named basic system services, listed explicitly in the profile |
+| Mach lookups | Named system services listed explicitly in the profile, including `com.apple.system.opendirectoryd.libinfo` for user and group lookups |
 | Network | `network*`, permissive for M0 agent APIs, downloads, and debugger transport |
 | Everything else | Denied by default |
 

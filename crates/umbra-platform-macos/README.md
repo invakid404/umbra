@@ -3,6 +3,19 @@
 Darwin arm64 tracing backend. Direct Umbra dependencies are `umbra-core`,
 `umbra-platform`, and, on macOS, `umbra-isolation` for managed process custody.
 `mach2` and `libc` are also gated to `cfg(target_os = "macos")`.
+
+For Darwin calls 5, 398, 463 and 464, a local rewritten open clears the program's
+exclusive bit only when target preparation cleared it. Every other bit,
+including create, stays as the program passed it. This lets the program open
+the prepared target without repeating exclusive creation. All other opens
+leave only the path argument rewrite.
+
+The launch profile permits `com.apple.system.opendirectoryd.libinfo` for user
+and group lookups. Loaded preference sources can therefore synchronize with the
+native answer. The membership and preferences services remain unavailable, and
+ordinary file writes remain confined to the run's store. Preference writes now
+reach the known two-path rename limit (#381), ending with a pending-transaction
+overlay error; resume of that store is unmeasured.
 Non-arm64-macOS builds still compile (through `src/unsupported.rs`) — this
 covers non-macOS targets and macOS on x86_64. Fallible tracing/control calls
 report `UnsupportedCapability`, and capabilities are empty. The pure arm64 ABI
@@ -681,9 +694,10 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
 `abi::prepare_paths` (with `MacosTraceBackend::prepare_physical`) allocates one
 bounded, separately NUL-terminated scratch buffer per operand. Every declared
 operand must appear exactly once, so a missing, duplicated or unexpected
-operand is an error rather than a half-applied rewrite. Non-path arguments,
-dirfds included, keep their original registers: a qualified physical path is
-absolute and the kernel ignores the anchor for an absolute path.
+operand is an error rather than a half-applied rewrite. An open's exclusive
+bit is cleared only when target preparation cleared it; other non-path arguments keep their
+original registers. This includes dirfds: a qualified physical path is absolute
+and the kernel ignores the anchor for an absolute path.
 `abi::prepare_path` and `prepare_rewrite` remain the single-path wrappers.
 
 ### Logical symlinks

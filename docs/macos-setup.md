@@ -62,6 +62,13 @@ The tested mount is `~/umbra-scratch/nfs/mnt/umbra-nfs`. Configure its absolute 
 profile, and returns only at the verified target exec stop. It advertises
 `sandboxed-stopped-launch-v1`; inability to prove enforcement fails the launch.
 
+The launch profile permits `com.apple.system.opendirectoryd.libinfo` for user
+and group lookups, allowing a loaded preference source to synchronize with the
+native answer. The membership and preferences services remain unavailable.
+Ordinary file writes still land in the run's store. A program that writes
+preferences can now reach the known two-path rename limit (#381); that run ends
+with a pending-transaction overlay error. Resume of that store is unmeasured.
+
 The former LLDB-specific `/dev/null` write and `mach-priv-task-port` same-sandbox
 grants were removed after re-measurement with `sandbox-exec` and debugserver on
 2026-09-09. The shipped profile and required native qualification use no such grants.

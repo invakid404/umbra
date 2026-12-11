@@ -186,6 +186,12 @@ jobs:
         run: cargo test -p umbra-overlay --lib readlink -- --nocapture
       - name: Readlink platform buffers
         run: cargo test -p umbra-platform-macos --lib readlink -- --nocapture
+      - name: Prepared open flag bits
+        run: cargo test -p umbra-platform-macos --lib prepared_open_preserves_other_flag_bits -- --nocapture
+      - name: Prepared open matching flags
+        run: cargo test -p umbra-platform-macos --lib prepared_open_matching_flags_only_rewrites_path -- --nocapture
+      - name: Prepared create keeps original flags
+        run: cargo test -p umbra-platform-macos --lib prepared_create_only_rewrites_path -- --nocapture
       - name: Readlink precedence
         run: cargo test -p umbra-supervisor --lib readlink -- --nocapture
       - name: Special mount match rules
@@ -620,6 +626,10 @@ jobs:
           echo "UMBRA_FIX205_EXITWIN=$fixture_dir/umbra-fix-205-exitwin" >> "$GITHUB_ENV"
       - name: Build readlink local providers
         run: cargo build --release -p umbra-platform-macos -p umbra-storage-local -p umbra-journal-file
+      - name: Local preference sync
+        run: cargo test -p umbra-cli --test preference_sync -- --nocapture
+      - name: Local exclusive create
+        run: cargo test -p umbra-cli --test exclusive_create -- --nocapture
       - name: Readlink local answers
         run: cargo test -p umbra-cli --test readlink_answers -- --nocapture
       - name: Special mount local I/O

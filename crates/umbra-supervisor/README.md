@@ -257,6 +257,17 @@ errno already sitting in its return register stands
 ([#53](https://github.com/invakid404/umbra/issues/53)). No register work is
 needed there, because the rewritten syscall actually executed.
 
+For local exclusive create, the overlay first creates the absent target in the
+run's store. The platform then clears the program's exclusive bit for the
+rewritten open, preserving every other bit, including create. A second exclusive create
+returns EEXIST and keeps the first file.
+
+The launch profile permits the directory lookup service
+`com.apple.system.opendirectoryd.libinfo`, so preference sync can find the current
+user. It adds no preferences-service access or file-write allowance. Preference
+writes now reach the known two-path rename limit (#381) and end with a
+pending-transaction overlay error; resume of that store is unmeasured.
+
 `LocalHost` is handled before operation-ID allocation and namespace preparation.
 The platform plans resolved operands in task-owned scratch; the supervisor applies
 the writes and ABI rewrite and retains one transient frame for that thread.
