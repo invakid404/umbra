@@ -2010,6 +2010,37 @@ mod tests {
     }
 
     #[test]
+    fn prepared_open_matching_flags_only_rewrites_path() {
+        for number in [5, 398, 463, 464] {
+            for raw in [0x100000, 0x1000002, 0xa02, u64::MAX] {
+                let slot = path_slot(number).unwrap();
+                let mut args = [0; 5];
+                args[slot + 1] = raw;
+                let regs = entry(number, args);
+                let path = BytePath::new(b"/test".to_vec()).unwrap();
+                let plan = prepare_path(
+                    &regs,
+                    8192,
+                    &path,
+                    FsOp::Open {
+                        dir: DirRef::Cwd,
+                        path: path.clone(),
+                        flags: open_flags(raw),
+                        mode: 0o600,
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    plan.arguments.len(),
+                    1,
+                    "create: unchanged flags must leave only the path rewrite for call {number}"
+                );
+                assert_eq!(plan.arguments[0].index, slot as u8);
+            }
+        }
+    }
+
+    #[test]
     fn prepared_open_preserves_other_flag_bits() {
         for number in [5, 398, 463, 464] {
             for raw in [0x1000a02, 0x1000002, 0x4000000000000a02, u64::MAX] {
