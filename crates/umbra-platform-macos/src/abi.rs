@@ -1995,6 +1995,48 @@ mod tests {
     }
 
     #[test]
+    fn prepared_open_preserves_other_flag_bits() {
+        for number in [5, 398, 463, 464] {
+            for raw in [0x1000a02, 0x1000002, 0x4000000000000a02] {
+                for (create, exclusive) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let slot = path_slot(number).unwrap() + 1;
+                    let mut args = [0; 5];
+                    args[slot] = raw;
+                    let regs = entry(number, args);
+                    let mut flags = open_flags(raw);
+                    flags.create = create;
+                    flags.exclusive = exclusive;
+                    let path = BytePath::new(b"/test".to_vec()).unwrap();
+                    let plan = prepare_path(
+                        &regs,
+                        8192,
+                        &path,
+                        FsOp::Open {
+                            dir: DirRef::Cwd,
+                            path: path.clone(),
+                            flags,
+                            mode: 0o600,
+                        },
+                    )
+                    .unwrap();
+                    let mut rewritten = regs.clone();
+                    DarwinArm64Abi.apply_rewrite(&mut rewritten, &plan).unwrap();
+                    let expected = (raw & !(0x200 | 0x800))
+                        | if create { 0x200 } else { 0 }
+                        | if exclusive { 0x800 } else { 0 };
+                    assert_eq!(
+                        get(&rewritten, slot).unwrap(),
+                        expected,
+                        "create: syscall {number}, prepared create={create}, exclusive={exclusive}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn two_path_rewrites_stay_isolated() {
         let regs = entry(465, [7, SRC, 9, DST, 0]);
         let physical = |paths: Vec<(PathOperand, &[u8])>| PhysicalOperation {
