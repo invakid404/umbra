@@ -3,6 +3,18 @@
 Darwin arm64 tracing backend. Direct Umbra dependencies are `umbra-core`,
 `umbra-platform`, and, on macOS, `umbra-isolation` for managed process custody.
 `mach2` and `libc` are also gated to `cfg(target_os = "macos")`.
+
+Local rewritten opens use the prepared create/exclusive flags for Darwin calls
+5, 398, 463 and 464, preserving all other original flag bits. This lets the
+program open a target already created in the run's store without repeating an
+exclusive create.
+
+The launch profile permits `com.apple.system.opendirectoryd.libinfo` for user
+and group lookups. Loaded preference sources can therefore synchronize with the
+native answer. The membership and preferences services remain unavailable, and
+ordinary file writes remain confined to the run's store. Preference writes now
+reach the known two-path rename limit (#381), ending with a pending-transaction
+overlay error; resume of that store is unmeasured.
 Non-arm64-macOS builds still compile (through `src/unsupported.rs`) — this
 covers non-macOS targets and macOS on x86_64. Fallible tracing/control calls
 report `UnsupportedCapability`, and capabilities are empty. The pure arm64 ABI
