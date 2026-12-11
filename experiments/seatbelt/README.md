@@ -77,7 +77,7 @@ operation or durability; inspect the recorded mount table.
 | Process launch | `process-fork`, `process-exec` |
 | Signals | Self and children |
 | System information | `sysctl-read` |
-| Mach lookups | Seven named basic system services, listed explicitly in the profile |
+| Mach lookups | Named system services listed explicitly in the profile, including `com.apple.system.opendirectoryd.libinfo` for user and group lookups |
 | Network | `network*`, permissive for M0 agent APIs, downloads, and debugger transport |
 | Everything else | Denied by default |
 
