@@ -27,6 +27,8 @@
 (allow network*)
 ;; Basic system services; add measured debugger dependencies separately.
 (allow mach-lookup
+    ; This service answers user and group lookups.
+    (global-name "com.apple.system.opendirectoryd.libinfo")
     (global-name "com.apple.system.logger")
     (global-name "com.apple.system.notification_center")
     (global-name "com.apple.bsd.dirhelper")

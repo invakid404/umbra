@@ -476,6 +476,21 @@ pub fn prepare_paths(
         bytes.push(0);
         memory_writes.push(MemoryWrite { address, bytes });
     }
+    if let FsOp::Open { flags, .. } = &operation.operation {
+        let number = get(regs, 16)?;
+        if matches!(number, 5 | 398 | 463 | 464) {
+            let slot = path_slot(number)? + 1;
+            let raw = get(regs, slot)?;
+            // Preserve all other flag bits when opening the prepared target.
+            let value = (raw & !(0x200 | 0x800))
+                | if flags.create { 0x200 } else { 0 }
+                | if flags.exclusive { 0x800 } else { 0 };
+            arguments.push(ArgumentRewrite {
+                index: slot as u8,
+                value,
+            });
+        }
+    }
     Ok(PreparedRewrite {
         operation,
         arguments,
