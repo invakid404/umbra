@@ -6,7 +6,7 @@ use std::{os::unix::ffi::OsStrExt, path::Path, process::Command};
 fn run_case() {
     if std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
         eprintln!(
-            "SKIP: preference_sync requires UMBRA_INTEGRATION_REQUIRED and debugger permission"
+            "prefs: skipped; requires UMBRA_INTEGRATION_REQUIRED and debugger permission"
         );
         return;
     }

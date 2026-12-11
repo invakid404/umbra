@@ -6,7 +6,7 @@ use std::{os::unix::ffi::OsStrExt, path::Path, process::Command};
 fn run_case() {
     if std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
         eprintln!(
-            "SKIP: exclusive_create requires UMBRA_INTEGRATION_REQUIRED and debugger permission"
+            "create: skipped; requires UMBRA_INTEGRATION_REQUIRED and debugger permission"
         );
         return;
     }

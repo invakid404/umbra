@@ -258,6 +258,15 @@ Build the macOS, local-storage and file-journal providers with `cargo build --re
 first. The test needs `UMBRA_INTEGRATION_REQUIRED=1`, debugger permission and a C
 compiler; the self-hosted Readlink local answers step supplies these prerequisites.
 
+`tests/preference_sync.rs` compares native and supervised test-domain preference
+sync, including the user lookup and a missing key's forced status.
+`tests/exclusive_create.rs` compares native and supervised exclusive create:
+the first succeeds, the second returns EEXIST, and the first file's byte stays
+intact. The supervised target must stay absent on the host. Both use C check
+programs in `experiments/fixtures/` and the same prerequisites as the readlink
+test. The self-hosted Local preference sync and Local exclusive create steps
+run them with `UMBRA_INTEGRATION_REQUIRED=1`.
+
 `tests/special_mount.rs` qualifies local devfs I/O, cross-boundary `EXDEV`,
 descriptor aliases, native access/listing/create/unlink results, and the
 root-plus-devfs write policy. Its lifecycle case resumes the completed run and
