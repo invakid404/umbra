@@ -485,10 +485,12 @@ pub fn prepare_paths(
             let value = (raw & !(0x200 | 0x800))
                 | if flags.create { 0x200 } else { 0 }
                 | if flags.exclusive { 0x800 } else { 0 };
-            arguments.push(ArgumentRewrite {
-                index: slot as u8,
-                value,
-            });
+            if value != raw {
+                arguments.push(ArgumentRewrite {
+                    index: slot as u8,
+                    value,
+                });
+            }
         }
     }
     Ok(PreparedRewrite {

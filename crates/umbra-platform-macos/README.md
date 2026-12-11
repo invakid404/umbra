@@ -8,6 +8,8 @@ Local rewritten opens use the prepared create/exclusive flags for Darwin calls
 5, 398, 463 and 464, preserving all other original flag bits. This lets the
 program open a target already created in the run's store without repeating an
 exclusive create.
+The flag rewrite is emitted only when the prepared flags differ from the
+original register; matching flags leave only the path argument rewrite.
 
 The launch profile permits `com.apple.system.opendirectoryd.libinfo` for user
 and group lookups. Loaded preference sources can therefore synchronize with the
