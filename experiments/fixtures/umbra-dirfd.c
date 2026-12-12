@@ -20,6 +20,21 @@ int main(int argc, char **argv) {
     errno = 0;
     int workspace = answer("workspace open", open(argv[1], O_RDONLY | O_DIRECTORY));
     assert(workspace >= 0);
+    if (argc == 3 && strcmp(argv[2], "retired") == 0) {
+        char path[4096], replacement[8192];
+        snprintf(path, sizeof(path), "%s/empty", argv[1]);
+        snprintf(replacement, sizeof(replacement), "%s/child", path);
+        int old = answer("old directory", open(path, O_RDONLY | O_DIRECTORY));
+        assert(old >= 0);
+        assert(answer("remove", unlinkat(AT_FDCWD, path, AT_REMOVEDIR)) == 0);
+        assert(answer("recreate", mkdir(path, 0700)) == 0);
+        int changed = answer("old fchdir", fchdir(old));
+        if (changed == 0)
+            answer("relative create", open("child", O_CREAT | O_EXCL | O_RDWR, 0600));
+        int child = answer("replacement child", open(replacement, O_RDONLY));
+        assert(child == -1 && errno == ENOENT);
+        return 0;
+    }
     if (argc == 3 && (strcmp(argv[2], "dup") == 0 || strcmp(argv[2], "dup-close") == 0)) {
         int copy = answer("directory copy", dup(workspace));
         assert(copy >= 0);

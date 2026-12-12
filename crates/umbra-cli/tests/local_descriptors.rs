@@ -23,6 +23,9 @@ fn run_case(mode: Option<&str>) {
     let native_workspace = root.join("native-workspace");
     let populate = |path: &Path| {
         std::fs::create_dir_all(path.join("src")).unwrap();
+        if mode == Some("retired") {
+            std::fs::create_dir(path.join("empty")).unwrap();
+        }
         std::fs::write(path.join("Cargo.toml"), b"workspace fixture\n").unwrap();
         std::fs::write(path.join("src/lib.rs"), b"fixture contents\n").unwrap();
     };
@@ -98,6 +101,14 @@ fn run_case(mode: Option<&str>) {
         !workspace.join("umbra-dirfd-created").exists(),
         "dirfd: host target must stay absent"
     );
+    if mode == Some("retired") {
+        assert!(!workspace.join("empty/child").exists());
+        assert!(stdout.contains("dirfd: old fchdir answer=0"), "{stderr}");
+        assert!(!stdout.contains("dirfd: relative create"), "{stdout}");
+        assert!(!out.status.success(), "{stderr}");
+        assert!(stderr.contains("unverified working directory"), "{stderr}");
+        return;
+    }
     if matches!(mode, Some("dup-close" | "aliases")) {
         assert!(!out.status.success(), "{stderr}");
         assert!(
@@ -156,6 +167,11 @@ fn relative_after_chdir() {
 #[test]
 fn relative_after_fchdir() {
     run_case(Some("fchdir"));
+}
+
+#[test]
+fn retired_fchdir_cannot_create_in_replacement() {
+    run_case(Some("retired"));
 }
 
 #[test]
