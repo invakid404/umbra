@@ -808,8 +808,8 @@ impl Supervisor {
                 return self.resume_thread(thread);
             }
         }
-        // Platforms without local cwd tracking retain native passthrough.
-        // On macOS the local branch above stages publication after success.
+        // Mounted NFS and platforms without local cwd tracking retain native passthrough.
+        // Local development on macOS stages publication after success.
         if matches!(&operation, FsOp::Chdir { .. })
             && self
                 .budget
@@ -913,8 +913,8 @@ impl Supervisor {
             },
             _ => self.directory.clear()?,
         }
-        // Routed descriptors use the virtual table. Local directory operands
-        // require live identity validation before entering the same resolver.
+        // Routed descriptors use the virtual table. Only local development
+        // validates native directory operands before entering the resolver.
         let routed = self
             .budget
             .as_ref()
