@@ -250,7 +250,25 @@ pub fn resign(
     deadline: Instant,
     ledger: Option<&umbra_platform::shutdown::Ledger>,
 ) -> Result<PathBuf> {
-    let source = fs::canonicalize(source).map_err(|e| error("twin source", e))?;
+    launch_path(source, options, deadline, ledger, false)
+}
+
+pub(crate) fn launch_path(
+    source: &Path,
+    options: &Options,
+    deadline: Instant,
+    ledger: Option<&umbra_platform::shutdown::Ledger>,
+    local_caller: bool,
+) -> Result<PathBuf> {
+    let source = match fs::canonicalize(source) {
+        Ok(source) => source,
+        // Let the kernel return ENOENT through normal spawn/exec completion.
+        // Never retry the original name or translate a later cache error.
+        Err(e) if local_caller && e.raw_os_error() == Some(libc::ENOENT) => {
+            return Ok(PathBuf::new());
+        }
+        Err(e) => return Err(error("twin source", e)),
+    };
     let root = match &options.twin_cache {
         Some(p) => p.clone(),
         None => PathBuf::from(
@@ -568,7 +586,7 @@ mod policy_tests {
             ..Options::default()
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        let result = resign(&source, &options, deadline, None);
+        let result = launch_path(&source, &options, deadline, None, true);
         println!("twin: cache publication {result:?}");
         let error = result.unwrap_err().to_string();
         assert!(error.contains("twin metadata") && error.contains("os error 2"));
