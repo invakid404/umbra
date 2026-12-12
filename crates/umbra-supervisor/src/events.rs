@@ -930,7 +930,7 @@ impl Supervisor {
             .as_ref()
             .and_then(|b| b.descriptor_floor)
             .is_some();
-        if !routed {
+        if self.budget.as_ref().is_none_or(|b| b.local_descriptors) {
             for fd in crate::local_descriptors::operands(&operation) {
                 match self.platform.control.inspect_descriptor(thread, fd)? {
                     umbra_core::DescriptorInspection::Closed
@@ -3688,6 +3688,7 @@ mod tests {
             architecture: Architecture::Aarch64,
             abi: "test-abi".to_owned(),
             descriptor_floor: Some(fence),
+            local_descriptors: false,
         }
     }
 

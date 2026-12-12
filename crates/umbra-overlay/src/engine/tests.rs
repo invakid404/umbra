@@ -276,6 +276,7 @@ type UnlinkFailure = Arc<Mutex<Option<(ErrorKind, StorageAnchor, Vec<u8>)>>>;
 /// `umask 022` -- it lands as exactly the `0o755` the #56 defect produced. Wraps
 /// `LocalStorage` and delegates, like `BadReceipt`.
 struct Recorder {
+    reused_directory: Arc<Mutex<Option<ObjectId>>>,
     inner: LocalStorage,
     creates: Creates,
     unlinks: Unlinks,
@@ -461,6 +462,14 @@ impl Storage for Recorder {
         // this is a no-op and the response passes straight through.
         if let StorageOperation::Stat { path } = &request.operation {
             if let StorageResponse::Stat(stat) = &response {
+                if let (true, Some(id)) = (
+                    path == &root(b"dir")?,
+                    *self.reused_directory.lock().unwrap(),
+                ) {
+                    let mut stat = stat.clone();
+                    stat.object_id = id;
+                    return Ok(StorageResponse::Stat(stat));
+                }
                 if let Some((_, (uid, gid))) = self.force_shadow_owners.iter().find(|(name, _)| {
                     path.anchor() == StorageAnchor::Root && name.as_slice() == path.as_bytes()
                 }) {
@@ -575,6 +584,7 @@ struct Setup<'a> {
     unlinks: Option<Unlinks>,
     /// Capture the paths the base is asked about.
     base_stats: Option<BaseStats>,
+    reused_directory: Arc<Mutex<Option<ObjectId>>>,
     /// Report this unmasked `st_mode` for every base directory.
     force_directory_mode: Option<u32>,
     /// Handle the test flips to make base directory stats fail.
@@ -710,6 +720,7 @@ impl Fixture {
             }
             (None, Some(creates)) => Box::new(Recorder {
                 inner: shadow,
+                reused_directory: setup.reused_directory,
                 creates,
                 unlinks: setup.unlinks.unwrap_or_default(),
                 metadata: setup.metadata.unwrap_or_default(),
@@ -1157,6 +1168,103 @@ fn rename_updates_source_and_destination_whiteouts_in_one_transaction() {
     drop(log);
     f.run(&rename(b"dest", b"dest"));
     assert_eq!(f.read(b"dest").unwrap(), b"source bytes");
+}
+
+#[test]
+fn review_local_read_prepare_needs_no_more_stats() {
+    let stats = BaseStats::default();
+    let mut f = Fixture::build(
+        &[(b"file", b"data")],
+        Setup {
+            base_stats: Some(stats.clone()),
+            ..Setup::default()
+        },
+    );
+    let action = f
+        .overlay
+        .resolve(
+            &f.process,
+            &open(
+                b"file",
+                OpenFlags {
+                    read: true,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+    assert!(!stats.lock().unwrap().is_empty());
+    stats.lock().unwrap().clear();
+    let prepared = f
+        .overlay
+        .prepare(OperationId(Uuid::new_v4()), &action)
+        .unwrap();
+    assert!(stats.lock().unwrap().is_empty());
+    f.complete(prepared);
+}
+
+fn check_directory_reuse(rollback: bool) {
+    let reuse = Arc::new(Mutex::new(None));
+    let mut f = Fixture::build(
+        &[(b"dir/file", b"data")],
+        Setup {
+            creates: Some(Default::default()),
+            reused_directory: reuse.clone(),
+            ..Setup::default()
+        },
+    );
+    let path = root(b"dir").unwrap();
+    let object = f.overlay.lookup(&path).unwrap().0.object_id;
+    f.process.fds.insert(
+        TracedFd(3),
+        FdState {
+            filesystem: None,
+            object,
+            logical_path: Some(bytes(b"/dir")),
+            directory: true,
+            flags: OpenFlags::default(),
+            offset: 0,
+        },
+    );
+    let prepared = f.prepare(&create_open(b"dir/created"));
+    let retired = f.overlay.shadow_stat(&path).unwrap().unwrap().object_id;
+    if rollback {
+        f.overlay
+            .observe_result(prepared.operation_id, &OperationOutcome::Failure(ENOSPC))
+            .unwrap();
+        f.overlay
+            .abort(prepared.operation_id, &AbortReason::KernelRefused(ENOSPC))
+            .unwrap();
+    } else {
+        f.complete(prepared);
+        f.run(&unlink(b"dir/created"));
+    }
+    f.run(&unlink(b"dir/file"));
+    f.run(&rmdir(b"dir"));
+    f.run(&FsOp::Mkdir {
+        dir: DirRef::Cwd,
+        path: bytes(b"dir"),
+        mode: 0o755,
+    });
+    *reuse.lock().unwrap() = Some(retired);
+    assert_eq!(f.overlay.lookup(&path).unwrap().0.object_id, retired);
+    assert_eq!(
+        f.overlay
+            .resolve_path(&f.process, DirRef::Fd(TracedFd(3)), &bytes(b"new"), false)
+            .unwrap_err()
+            .kind,
+        ErrorKind::StaleHandle
+    );
+}
+
+#[test]
+fn review_local_directory_reuse_after_removal() {
+    check_directory_reuse(false);
+}
+
+#[test]
+fn review_local_directory_reuse_after_rollback() {
+    check_directory_reuse(true);
 }
 
 #[test]

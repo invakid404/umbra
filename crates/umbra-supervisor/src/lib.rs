@@ -346,6 +346,8 @@ pub struct RunBudget {
     /// descriptor and touches `ProcessContext::fds` exactly as often as before,
     /// which is never.
     pub descriptor_floor: Option<u32>,
+    /// Track local directory descriptors and working directory changes.
+    pub local_descriptors: bool,
 }
 
 mod filesystem;

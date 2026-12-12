@@ -651,6 +651,27 @@ fn nonce_path() -> Result<StoragePath> {
 /// source and the two cannot disagree.
 const DESCRIPTOR_FENCE: u32 = 4096;
 
+fn descriptor_policy(interpose: bool, _persistence: RunPersistence) -> (Option<u32>, bool) {
+    (interpose.then_some(DESCRIPTOR_FENCE), !interpose)
+}
+
+#[test]
+fn review_local_descriptor_policy_requires_local_development() {
+    // Both physical bindings launch without the routed interposer.
+    assert_eq!(
+        descriptor_policy(false, RunPersistence::LocalDevelopment),
+        (None, true)
+    );
+    assert_eq!(
+        descriptor_policy(false, RunPersistence::NfsClientFsync),
+        (None, false)
+    );
+    assert_eq!(
+        descriptor_policy(true, RunPersistence::NfsClientFsync),
+        (Some(DESCRIPTOR_FENCE), false)
+    );
+}
+
 /// One request identity per storage call, derived from the run's own.
 ///
 /// A backend may bind an operation id to the first idempotency key it was used
@@ -1496,6 +1517,7 @@ mod unix {
             Ok(abi) => abi,
             Err(e) => return Err(fail(namespace, run_id, e, true)),
         };
+        let (descriptor_floor, local_descriptors) = descriptor_policy(interpose, spec.persistence);
         let budget = RunBudget {
             // Renewal is serviced at every provider boundary, including ABI
             // memory reads. Half the lease adds headroom; the admitted floor
@@ -1504,7 +1526,8 @@ mod unix {
             cwd: command.cwd.clone(),
             architecture,
             abi,
-            descriptor_floor: interpose.then_some(DESCRIPTOR_FENCE),
+            descriptor_floor,
+            local_descriptors,
         };
 
         #[cfg(feature = "test-managed-construction-failure")]
