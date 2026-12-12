@@ -651,8 +651,11 @@ fn nonce_path() -> Result<StoragePath> {
 /// source and the two cannot disagree.
 const DESCRIPTOR_FENCE: u32 = 4096;
 
-fn descriptor_policy(interpose: bool, _persistence: RunPersistence) -> (Option<u32>, bool) {
-    (interpose.then_some(DESCRIPTOR_FENCE), !interpose)
+fn descriptor_policy(interpose: bool, persistence: RunPersistence) -> (Option<u32>, bool) {
+    (
+        interpose.then_some(DESCRIPTOR_FENCE),
+        !interpose && persistence == RunPersistence::LocalDevelopment,
+    )
 }
 
 #[test]

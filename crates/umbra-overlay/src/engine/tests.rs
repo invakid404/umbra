@@ -763,6 +763,7 @@ impl Fixture {
         };
         let mut overlay = Overlay::new(storage, Box::new(journal));
         overlay.bind(config, base).unwrap();
+        overlay.set_local_descriptors(true);
         let process = ProcessContext {
             task: TaskId(TaskIdentity {
                 native_id: 1,

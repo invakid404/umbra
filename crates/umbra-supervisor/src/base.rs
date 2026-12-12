@@ -12,8 +12,10 @@
 //! again at local resume. Mount topology and devfs contents are assumed stable within
 //! a run; root-level changes during the run are outside this contract.
 //! Routed operations and special entries on ordinary volumes retain the base
-//! refusals. Native chdir and fchdir publish a verified logical cwd after
-//! success; otherwise later relative calls stop (Refs #133). A directory
+//! refusals. In local development mode, native chdir and fchdir failure keeps
+//! the prior cwd state. Success publishes a verified logical cwd when available;
+//! otherwise it marks cwd unverified and later cwd-relative access stops
+//! (Refs #133). A directory
 //! descriptor requires agreeing provenance from an observed local open.
 //!
 //! Separately, the *approved workspace* is inventoried before the run opens and

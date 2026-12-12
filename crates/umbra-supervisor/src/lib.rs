@@ -344,7 +344,7 @@ pub struct RunBudget {
     /// switch that keeps a rewrite-backed run's event loop byte-identical to what
     /// it was: with `None` the supervisor binds no routing, allocates no
     /// descriptor and touches `ProcessContext::fds` exactly as often as before,
-    /// which is never.
+    /// which is never. Local development uses a separate descriptor record.
     pub descriptor_floor: Option<u32>,
     /// Track local directory descriptors and working directory changes.
     pub local_descriptors: bool,

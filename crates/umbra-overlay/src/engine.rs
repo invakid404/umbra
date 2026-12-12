@@ -380,6 +380,7 @@ pub struct SessionConfig {
 
 #[derive(Clone)]
 struct Plan {
+    local_open: Option<umbra_core::PreparedOpen>,
     action: ResolvedAction,
     operation: FsOp,
     path: StoragePath,
@@ -708,7 +709,9 @@ pub struct Overlay {
     /// reset precedes every read.
     whiteout_hit: bool,
     resolved_local_path: Option<StoragePath>,
-    local_directory_origins: BTreeMap<ObjectId, ObjectId>,
+    local_descriptors: bool,
+    // Root-relative path -> (live store directory, base directory).
+    local_directory_origins: BTreeMap<Vec<u8>, (ObjectId, ObjectId)>,
     resolved_local_destination: Option<Result<BytePath>>,
 }
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -967,6 +970,7 @@ impl Overlay {
             routed_cwd: None,
             whiteout_hit: false,
             resolved_local_path: None,
+            local_descriptors: false,
             local_directory_origins: BTreeMap::new(),
             resolved_local_destination: None,
         }
@@ -1208,8 +1212,9 @@ impl Overlay {
             self.directory(&anchored)?;
             if let Some(object) = expected {
                 let current = self.lookup(&anchored)?.0.object_id;
-                let materialized =
-                    !self.routed()? && self.local_directory_origins.get(&current) == Some(&object);
+                let materialized = self.local_descriptors
+                    && self.local_directory_origins.get(anchored.as_bytes())
+                        == Some(&(current, object));
                 if current != object && !materialized {
                     return Err(error(ErrorKind::StaleHandle, "dirfd identity changed"));
                 }
@@ -1723,7 +1728,7 @@ impl Overlay {
             } else {
                 let ancestor = self.shadow_parent_mode(&parent, &mut whiteout)?;
                 // Reuse the identity already read for the ancestor mode; no extra query.
-                let origin = if ancestor.shadows_base_directory && !self.routed()? {
+                let origin = if ancestor.shadows_base_directory && self.local_descriptors {
                     ancestor.base_identity
                 } else {
                     None
@@ -1738,8 +1743,10 @@ impl Overlay {
                     },
                 )?;
                 if let Some(origin) = origin {
-                    self.local_directory_origins
-                        .insert(materialized.stat.object_id, origin);
+                    self.local_directory_origins.insert(
+                        parent.as_bytes().to_vec(),
+                        (materialized.stat.object_id, origin),
+                    );
                 }
                 // Ownership after the create, because `CreateOptions` carries a
                 // mode and nothing else, and after `SHADOW_OWNER_BITS` has
@@ -2239,6 +2246,7 @@ impl Overlay {
             memory_writes,
         });
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -2327,6 +2335,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -2385,6 +2394,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -2441,6 +2451,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -2504,6 +2515,7 @@ impl Overlay {
         });
         self.routed_cwd = Some(logical(&path)?);
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -2581,6 +2593,7 @@ impl Overlay {
                 memory_writes: vec![],
             });
             self.planned = Some(Plan {
+                local_open: None,
                 action: action.clone(),
                 operation: operation.clone(),
                 path,
@@ -2839,6 +2852,7 @@ impl NamespaceResolver for Overlay {
                 // A non-mutating plan participates in the normal operation
                 // lifecycle but performs no pathname lookup or journal intent.
                 self.planned = Some(Plan {
+                    local_open: None,
                     action: action.clone(),
                     operation: operation.clone(),
                     path: StoragePath::new(StorageAnchor::Root, Vec::new())?,
@@ -3376,7 +3390,19 @@ impl NamespaceResolver for Overlay {
                 mutation || existing.as_ref().is_some_and(|(_, shadow)| *shadow),
             )?,
         };
+        let local_open = if self.local_descriptors && matches!(operation, FsOp::Open { .. }) {
+            Some(umbra_core::PreparedOpen {
+                logical_path: logical(&path)?,
+                directory: existing
+                    .as_ref()
+                    .filter(|(stat, _)| stat.kind == ObjectKind::Directory)
+                    .map(|(stat, _)| stat.object_id),
+            })
+        } else {
+            None
+        };
         self.planned = Some(Plan {
+            local_open,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -3600,6 +3626,9 @@ fn reconcilable_on_reopen(operation: &JournalPendingOperation) -> bool {
         )
 }
 impl NamespaceSession for Overlay {
+    fn set_local_descriptors(&mut self, enabled: bool) {
+        self.local_descriptors = enabled;
+    }
     fn query_custody(&mut self, run: RunId, generation: uuid::Uuid) -> Result<CustodyState> {
         if !self.custody_durable {
             return Err(error(
@@ -4011,18 +4040,7 @@ impl NamespaceSession for Overlay {
                 "action differs from resolved plan",
             ));
         }
-        // Capture provenance before journaling or materializing any storage.
-        let local_open = if !self.routed()? && matches!(plan.operation, FsOp::Open { .. }) {
-            let directory = absent(self.lookup(&plan.path))?
-                .filter(|(stat, _)| stat.kind == ObjectKind::Directory)
-                .map(|(stat, _)| stat.object_id);
-            Some(umbra_core::PreparedOpen {
-                logical_path: logical(&plan.path)?,
-                directory,
-            })
-        } else {
-            None
-        };
+        let local_open = plan.local_open.clone();
         let intent = if plan.mutation {
             Some(self.intent(&plan, operation)?)
         } else {
@@ -4589,6 +4607,7 @@ impl NamespaceSession for Overlay {
                     if materialised {
                         let context = self.context()?;
                         self.storage.remove_directory(&context, &path)?;
+                        self.local_directory_origins.remove(path.as_bytes());
                     }
                 }
                 None => {}
@@ -4785,6 +4804,7 @@ impl NamespaceSession for Overlay {
                     RollbackEntry::Directory(path) => {
                         let context = self.context()?;
                         self.storage.remove_directory(&context, path)?;
+                        self.local_directory_origins.remove(path.as_bytes());
                     }
                     RollbackEntry::Symlink {
                         backing_index,
@@ -5253,6 +5273,7 @@ impl Overlay {
         }
         let action = ResolvedAction::Emulate(encoded.result);
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,

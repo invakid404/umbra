@@ -507,11 +507,12 @@ another on local resume. Topology and devfs contents are assumed stable during a
 root-level changes are outside this contract. A rename or link crossing the
 special-mount boundary answers `EXDEV` after ordinary-operand validation; special
 operand errors do not override those ordinary errors. Terminal descriptor aliases
-stay native; aliases with traversal suffixes use the existing resolver. Native chdir and fchdir publish the logical working directory after kernel
-success (Refs #133). Special-directory-fd relative operations remain outside
+stay native; aliases with traversal suffixes use the existing resolver. See the local development cwd rules below (Refs #133). Special-directory-fd relative operations remain outside
 this support when no recorded open vouches for the directory. Only the installed syscall interception surface is covered;
 bare rename/link/access/unlink entry points are not newly intercepted.
 
+Only local development mode tracks native directory opens and cwd changes.
+Mounted NFS retains native cwd passthrough and the unknown dirfd stop.
 Local directory opens carry logical provenance from namespace preparation. After
 successful native return, the supervisor records the directory's device, inode,
 birth time and type through a path-free provider query. At a relative use, all
@@ -527,9 +528,9 @@ This includes conflicting logical aliases and a copy whose last provenance
 record was pruned. Failed directory identity capture records nothing and leaves
 the successful open's answer intact. Ordinary file opens add no identity query.
 
-Cwd calls keep the native answer. A successful call publishes the candidate
-logical directory or marks cwd unverified; failure retains the old cwd. Relative
-calls from an unverified cwd stop. Store-only chdir keeps the kernel's ENOENT;
+Cwd calls keep the native answer. Success publishes a verified logical
+directory or marks cwd unverified; failure retains the prior state. Later
+cwd-relative calls from an unverified cwd stop. Store-only chdir keeps the kernel's ENOENT;
 per-thread cwd changes are outside this process-wide model.
 
 A non-mutating local path or descriptor call resolved to NotFound retains the

@@ -155,6 +155,8 @@ impl Supervisor {
                 crate::directory::AbiDirectoryEncoder::new(self.directory.clone()),
             ))?;
         }
+        self.namespace
+            .set_local_descriptors(budget.local_descriptors);
         let process = self.platform.control.launch(spec)?;
         self.renew_at = Some(Instant::now() + budget.renew_after);
         self.budget = Some(budget);
@@ -358,13 +360,9 @@ impl Supervisor {
                 }
                 self.track_process(child.0, Some(parent));
                 self.process_mut(child.0)?.context = context;
-                self.local_descriptors.insert(
-                    child.0,
-                    self.local_descriptors
-                        .get(&parent)
-                        .cloned()
-                        .unwrap_or_default(),
-                );
+                if let Some(records) = self.local_descriptors.get(&parent).cloned() {
+                    self.local_descriptors.insert(child.0, records);
+                }
                 if self.unverified_cwd.contains(&parent) {
                     self.unverified_cwd.insert(child.0);
                 }
@@ -415,13 +413,9 @@ impl Supervisor {
                 if !self.state.processes.processes.contains_key(&child.0) {
                     self.track_process(child.0, Some(parent));
                     self.inherit_descriptors(parent, child.0, kind)?;
-                    self.local_descriptors.insert(
-                        child.0,
-                        self.local_descriptors
-                            .get(&parent)
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
+                    if let Some(records) = self.local_descriptors.get(&parent).cloned() {
+                        self.local_descriptors.insert(child.0, records);
+                    }
                     if self.unverified_cwd.contains(&parent) {
                         self.unverified_cwd.insert(child.0);
                     }
@@ -735,13 +729,9 @@ impl Supervisor {
         // `unserved_directory_request`. Anything later that can refuse a
         // breakpointed call before this point breaks it again, and the way to
         // tell is that the four calls have no other gate: this is it.
+        let local_descriptors = self.budget.as_ref().is_some_and(|b| b.local_descriptors);
         #[cfg(target_os = "macos")]
-        if self
-            .budget
-            .as_ref()
-            .and_then(|b| b.descriptor_floor)
-            .is_none()
-        {
+        if local_descriptors {
             let candidate = match &operation {
                 FsOp::Chdir { dir, path } => {
                     let logical = if self.unverified_cwd.contains(&task) && !path.is_absolute() {
@@ -930,7 +920,7 @@ impl Supervisor {
             .as_ref()
             .and_then(|b| b.descriptor_floor)
             .is_some();
-        if self.budget.as_ref().is_none_or(|b| b.local_descriptors) {
+        if local_descriptors {
             for fd in crate::local_descriptors::operands(&operation) {
                 match self.platform.control.inspect_descriptor(thread, fd)? {
                     umbra_core::DescriptorInspection::Closed
@@ -1890,7 +1880,7 @@ impl Supervisor {
                     self.ofds.release((task, fd)).map_err(ofd_error)?;
                 }
             }
-            // **One of the two things that move `ProcessContext::cwd` after
+            // **One of two routed effects that move `ProcessContext::cwd` after
             // launch; `MovedCwd` below is the other.** This one was the first:
             // the field was populated once, from `command.cwd`, and read for
             // `DirRef::Cwd` resolution, while `FsOp::Chdir`/`Fchdir`/`GetCwd`

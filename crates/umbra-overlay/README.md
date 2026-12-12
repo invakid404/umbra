@@ -34,8 +34,8 @@ Cross-boundary rename/link operations validate the ordinary operand first and
 then answer `EXDEV`; they do not reproduce the host's competing special-operand
 error order. Terminal `/dev/fd/N` aliases retain the program's descriptor identity,
 while any suffix falls back to existing resolution. Mount topology is assumed
-stable for the run. The supervisor publishes logical cwd after successful native chdir/fchdir
-(Refs #133). Operations relative to special directory descriptors still need
+stable for the run. The local development cwd rules below apply to native
+`chdir` and `fchdir` (Refs #133). Operations relative to special directory descriptors still need
 recorded provenance; a LocalHost open alone does not provide it.
 
 The owner opens the injected Journal against `binding.control` with the same run
@@ -1111,18 +1111,21 @@ absence and the new backing-file contents. It does not claim live routed rename 
 
 ## Local directory provenance
 
-Local open preparation carries the resolved logical pathname and directory
-object identity in `PreparedAction::local_open`. Resolution follows the open's
+Only local development sessions enable native descriptor records. Resolution
+carries the logical pathname and directory
+object identity through the plan into `PreparedAction::local_open` without
+repeating the lookup in prepare. Resolution follows the open's
 symbolic-link policy. Provenance is gathered before journaling or changing
 storage; the supervisor does no extra lookup after successful preparation.
 
 Materializing a base directory as a store ancestor preserves its recorded
 logical identity. The base identity is read before creation; the new identity
-comes from the create result. The mapping is keyed by the new object, so a later
-replacement cannot reuse it. Renamed or unlinked open-directory lifetime remains
+comes from the create result. The record binds the path and store object to the
+base directory. Removal and rollback retire the record because storage may reuse
+the object ID. Renamed or unlinked open-directory lifetime remains
 a limitation of path-based resolution.
 
-`local_cwd_path` supplies a candidate without preparing a mutation. The supervisor
-publishes it only after native cwd success. Store-only cwd changes, native
+`local_cwd_path` supplies a candidate without preparing a mutation.
+In local development mode, failed native `chdir` or `fchdir` keeps the prior cwd state. Success publishes a verified logical cwd when available. Any other success marks cwd unverified and later cwd-relative access stops. Store-only cwd changes, native
 directory listings and non-mutating NotFound fallback retain their existing
 limitations; descriptor anchoring does not make those views identical.

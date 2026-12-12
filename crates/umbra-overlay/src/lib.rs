@@ -44,6 +44,9 @@ pub trait NamespaceResolver {
 
 /// Transaction lifecycle; errors require retaining a stopped or recovery-required run.
 pub trait NamespaceSession: NamespaceResolver {
+    /// Enable native directory records only for local development sessions.
+    fn set_local_descriptors(&mut self, _enabled: bool) {}
+
     /// Versioned metadata contracts implemented by this namespace session.
     fn filesystem_metadata_capabilities(&self) -> &'static [&'static str] {
         &[]
