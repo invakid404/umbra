@@ -57,6 +57,10 @@ a README has not been reviewed against its current inputs; it does not by itself
 prove the prose is wrong. Read the diagnostics for outdated imports or structural
 errors too. Passing the gate validates recorded reviews, not proof of prose accuracy.
 
+Renovate creates branches from 20:00 to 04:00 UTC and all weekend. It rebases
+open PRs when they conflict with `master`. Updates to existing branches can
+still happen outside the schedule.
+
 When a `renovate/` PR targeting `master` opens, reopens, or gets a push, the
 [PR trigger](../.github/workflows/memoria-auto-ack-trigger.yml) echoes one line
 without using a token. Its completion starts master's auto-ack workflow via
