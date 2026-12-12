@@ -412,7 +412,7 @@ has its time. A census it cannot read never ends that wait: it waits to its
 cap and reports `ISO DRAIN census_unreadable=<n>` on stderr.
 
 `umbra-dirfd.c` checks local directory descriptors, native non-directory answers,
-copy/reuse and cwd behavior. Build it with `clang -O0 -o umbra-dirfd umbra-dirfd.c`.
+copy/reuse and cwd behavior. Build it with `clang -O0 -o umbra-dirfd experiments/fixtures/umbra-dirfd.c`.
 The CLI `local_descriptors` test target supplies isolated native and supervised
 workspaces, compares answers and asserts that host files remain unchanged.
 The `retired` case removes and recreates an empty directory, then checks that
