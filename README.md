@@ -152,6 +152,13 @@ qualification job or the `native-userspace-routing` routing job -- and neither
 checkout persists job credentials. A labeled runner must be provisioned before
 those checks can supply a CI signal; a queued job is not enforcement evidence.
 
+On a push to `master`, CI skips both jobs only if the pushed commit merged a
+PR and both jobs passed in its latest completed CI run at the final PR head.
+Both job logs must show the same checkout. Its parents must be the pushed
+commit's first parent and the final PR head, in that order, and its Git tree
+must match the pushed tree. The summary names the run, checkout and tree.
+If any evidence is missing or disagrees, CI runs both jobs again.
+
 The separate [managed performance workflow](.github/workflows/managed-performance.yml)
 runs only through manual dispatch and selects four D6 workloads (`native_true`, `registry_true`, `registry_tree5`,
 and `admission_only`) in both own-session and CI-only SID-1 modes.

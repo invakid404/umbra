@@ -14,6 +14,93 @@ permissions:
   contents: read
 
 jobs:
+  self-hosted-plan:
+    name: Check self-hosted coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+    steps:
+      - id: plan
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, re, subprocess
+
+          def api(path, *, log=False, **params):
+              cmd = ["gh", "api", "--method", "GET", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"]
+              if log:
+                  cmd.append("--allow-escape-sequences")
+              for key, value in params.items():
+                  cmd.extend(["-f", f"{key}={value}"])
+              data = subprocess.check_output(cmd, timeout=60)
+              return data.decode() if log else json.loads(data)
+
+          def checkout(job, number):
+              # The persistent runner may print its previous HEAD during cleanup.
+              # Require one PR merge checkout and its full actions/checkout SHA.
+              log = api(f"actions/jobs/{job['id']}/logs", log=True)
+              before, after = re.split(r"(?m)^\S+ \[command\]\S*/git log -1 --format=%H\r?\n", log)
+              ref, = re.findall(r"(?m)^\S+ \[command\]\S*/git checkout .* refs/remotes/pull/(\d+)/merge\r?$", before)
+              if ref != str(number):
+                  return
+              match = re.match(r"\S+ ([0-9a-f]{40})\r?\n", after)
+              return match and match[1]
+
+          def coverage():
+              if os.environ["GITHUB_EVENT_NAME"] != "push":
+                  return
+              sha = os.environ["GITHUB_SHA"]
+              pr, = [p for p in api(f"commits/{sha}/pulls")
+                     if p["merged_at"] and p["merge_commit_sha"] == sha and p["base"]["ref"] == "master"]
+              pushed = api(f"commits/{sha}")
+              parent = pushed["parents"][0]["sha"]
+              tree = pushed["commit"]["tree"]["sha"]
+              # Check the latest completed run before comparing its head or job results.
+              run = api("actions/workflows/ci.yml/runs", event="pull_request", status="completed",
+                        branch=pr["head"]["ref"], per_page=1)["workflow_runs"][0]
+              head = pr["head"]["sha"]
+              if not parent or not tree or not head or run["head_sha"] != head:
+                  return
+              jobs = api(f"actions/runs/{run['id']}/jobs", per_page=100)
+              if len(jobs["jobs"]) != jobs["total_count"]:
+                  return
+              selected = []
+              for name in ("Enforced macOS fixture qualification",
+                           "Userspace-routed run over the live NFSv4 client"):
+                  job, = [j for j in jobs["jobs"] if j["name"] == name]
+                  if job["conclusion"] != "success":
+                      return
+                  selected.append(job)
+
+              # pull_requests[].base.sha is not a historical snapshot; it can
+              # follow the branch tip or disappear after merge.
+              checked, other = (checkout(job, pr["number"]) for job in selected)
+              if not checked or checked != other:
+                  return
+              tested = api(f"commits/{checked}")
+              if tested["sha"] != checked or [p["sha"] for p in tested["parents"]] != [parent, head]:
+                  return
+              if tested["commit"]["tree"]["sha"] == tree:
+                  return run["id"], checked, tree
+
+          try:
+              covered = coverage()
+          except Exception as error:
+              print(f"Could not verify self-hosted coverage: {error}")
+              covered = None
+          if covered:
+              run_id, checked, tree = covered
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  print(f"Both self-hosted jobs passed in PR run {run_id} at `{checked}` (tree `{tree}`).", file=summary)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("run=false" if covered else "run=true", file=output)
+
   protocol-models:
     name: Protocol models
     runs-on: ubuntu-latest
@@ -565,8 +652,10 @@ jobs:
 
   native-qualification:
     name: Enforced macOS fixture qualification
+    needs: self-hosted-plan
+    # A failed or skipped plan means run unless it explicitly said false.
     # Fork PR code must never run on this persistent, privileged runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: ${{ !cancelled() && needs.self-hosted-plan.outputs.run != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     # This runner must provide debugger permission and an existing NFSv4 mount.
     runs-on: [self-hosted, macOS, ARM64, umbra-integration]
     timeout-minutes: 15
@@ -1091,8 +1180,10 @@ jobs:
 
   native-userspace-routing:
     name: Userspace-routed run over the live NFSv4 client
+    needs: self-hosted-plan
+    # A failed or skipped plan means run unless it explicitly said false.
     # Fork PR code must never run on this persistent, privileged runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: ${{ !cancelled() && needs.self-hosted-plan.outputs.run != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     # The same runner as `native-qualification`: it provides debugger
     # permission, which a supervised launch needs, and Docker for the fixture.
     # A routed run needs both halves and neither is available elsewhere -- the
