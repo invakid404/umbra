@@ -764,7 +764,17 @@ impl Supervisor {
                                 crate::local_descriptors::select(records, identity)
                             })
                         })
-                        .and_then(|record| record.logical_path);
+                        .and_then(|record| {
+                            // The native directory can outlive its logical name.
+                            // Resolve "." through the descriptor so the overlay
+                            // checks the object, including parent materialization.
+                            context.fds.insert(*fd, record);
+                            let dot = umbra_core::BytePath::new(b".".to_vec()).ok()?;
+                            self.namespace
+                                .local_cwd_path(&context, umbra_core::DirRef::Fd(*fd), &dot)
+                                .ok()
+                                .flatten()
+                        });
                     Some(crate::local_descriptors::PendingCwd {
                         task,
                         logical,

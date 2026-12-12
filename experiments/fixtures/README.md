@@ -415,3 +415,5 @@ cap and reports `ISO DRAIN census_unreadable=<n>` on stderr.
 copy/reuse and cwd behavior. Build it with `clang -O0 -o umbra-dirfd umbra-dirfd.c`.
 The CLI `local_descriptors` test target supplies isolated native and supervised
 workspaces, compares answers and asserts that host files remain unchanged.
+The `retired` case removes and recreates an empty directory, then checks that
+`fchdir` on its old descriptor cannot direct a create into the replacement.

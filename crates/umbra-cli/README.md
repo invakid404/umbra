@@ -508,6 +508,8 @@ non-SID-1 session, where early EOF is guaranteed.
 compares native and supervised answers. It covers workspace and host reads,
 store-only create/readback with a direct host-unchanged assertion, copies and
 number reuse, non-directory errno answers, and relative opens after cwd changes.
+After removal and recreation, a successful `fchdir` on the old descriptor
+must stop the next relative create before it reaches the replacement.
 Aliases with conflicting provenance and a duplicate after its original closes
 expect the unverified-directory stop. Fixture result lines precede assertions.
 

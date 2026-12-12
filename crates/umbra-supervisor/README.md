@@ -529,7 +529,10 @@ record was pruned. Failed directory identity capture records nothing and leaves
 the successful open's answer intact. Ordinary file opens add no identity query.
 
 Cwd calls keep the native answer. Success publishes a verified logical
-directory or marks cwd unverified; failure retains the prior state. Later
+directory or marks cwd unverified; failure retains the prior state. For
+`fchdir`, the overlay checks that the descriptor still names the recorded
+directory. Materializing that directory in the store preserves its identity;
+removing and recreating it leaves cwd unverified on success. Later
 cwd-relative calls from an unverified cwd stop. Store-only chdir keeps the kernel's ENOENT;
 per-thread cwd changes are outside this process-wide model.
 
