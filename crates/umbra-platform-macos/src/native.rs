@@ -6202,6 +6202,22 @@ fn termination_result(sessions: Vec<String>, unenrolled: Vec<String>) -> Result<
 #[cfg(test)]
 mod tests {
     #[test]
+    fn twin_routed_missing_source_is_fatal() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let options = Options {
+            twin_cache: Some(root.path().join("cache")),
+            ..Options::default()
+        };
+        let deadline = operation_deadline(None, Duration::from_secs(10));
+        let result = cache::resign(&missing, &options, deadline, None);
+        println!("twin: routed source {result:?}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("twin source") && error.contains("os error 2"));
+    }
+
+    #[test]
     fn f247_qualification_cache_is_provider_scoped() {
         use super::*;
         use std::cell::Cell;
