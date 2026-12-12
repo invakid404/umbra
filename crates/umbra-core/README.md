@@ -310,3 +310,11 @@ is promised.
 It is a role capability under common protocol version 3, not a change to common
 framing or the registry timeout. The role request/response remains in
 `umbra-platform`; legacy NextEvent encodings are retained.
+
+## Local open provenance
+
+`PreparedOpen` carries the resolved logical path and optional directory object
+identity in `PreparedAction`. `DescriptorIdentity` carries native device, inode,
+birth time and type, without a pathname. `DescriptorInspection` distinguishes
+a directory, a non-directory descriptor and a closed number; inspection failure
+uses the ordinary error channel. These values describe transient runtime state.

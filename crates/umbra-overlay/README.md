@@ -1107,3 +1107,21 @@ metadata after successful unlink and after an exact rename refusal with an
 unchanged namespace. A deterministic namespace test renames the backing
 namespace directly and verifies the retained descriptor binding, old-path
 absence and the new backing-file contents. It does not claim live routed rename support.
+
+## Local directory provenance
+
+Local open preparation carries the resolved logical pathname and directory
+object identity in `PreparedAction::local_open`. Resolution follows the open's
+symbolic-link policy. Provenance is gathered before journaling or changing
+storage; the supervisor does no extra lookup after successful preparation.
+
+Materializing a base directory as a store ancestor preserves its recorded
+logical identity. The base identity is read before creation; the new identity
+comes from the create result. The mapping is keyed by the new object, so a later
+replacement cannot reuse it. Renamed or unlinked open-directory lifetime remains
+a limitation of path-based resolution.
+
+`local_cwd_path` supplies a candidate without preparing a mutation. The supervisor
+publishes it only after native cwd success. Store-only cwd changes, native
+directory listings and non-mutating NotFound fallback retain their existing
+limitations; descriptor anchoring does not make those views identical.

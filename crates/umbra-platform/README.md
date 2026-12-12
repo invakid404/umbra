@@ -307,3 +307,11 @@ provider accepts 1 through 100000 microseconds per poll; the proxy also caps the
 wait at a quarter of the registry request timeout. Legacy `NextEvent`/`Event`
 messages keep their encoding and behavior. The supervisor requires the new
 capability before launch. Unsupported providers fail explicitly.
+
+## Native descriptor inspection
+
+`TraceControl::inspect_descriptor` queries a descriptor while its syscall owner
+and sibling threads remain stopped. Providers return `DescriptorInspection`
+without a path; unsupported controls return `UnsupportedCapability`. The RPC
+forwards this typed result and rejects an unexpected response variant. Logical
+provenance and agreement between records remain supervisor responsibilities.

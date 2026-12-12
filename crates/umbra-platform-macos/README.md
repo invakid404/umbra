@@ -642,7 +642,9 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
   against the tracee's own root, cwd and tracked descriptor identity — never
   the tracer's cwd, `/dev/fd`, or an `F_GETPATH` host path, which would make a
   physical path stand in for a logical one. An invalid descriptor is decoded
-  rather than rejected: an absolute path ignores its anchor.
+  rather than rejected: an absolute path ignores its anchor. Local validation
+  uses a typed, path-free descriptor query only to confirm or select among
+  the supervisor's own records; it never supplies logical identity.
 - **Unmodelled flags are refused, not dropped.** `abi::at_flags` truncates the
   flag register to its `int` and rejects any bit outside the ones the decode
   represents. `renameatx_np` with `RENAME_SWAP`, `RENAME_EXCL` or
@@ -1831,3 +1833,17 @@ evidence roots. Their socket uses a separately owned short directory under
 cases bind ordinary sockets and run on hosted macOS without tracing permission. The default-options 35-second native/routed control is
 `fix_264_default_idle_survives` in the self-hosted userspace suite. Scripted clocks,
 partial-progress adapters and task-registration policy tests execute on hosted Rust.
+
+## Local descriptor inspection limits
+
+The provider inspects native descriptors only while the owning syscall entry or
+return is stopped. It returns device, inode, birth time and type for directories,
+or classifies a closed or non-directory descriptor. Query failure is distinct
+from a closed number. The supervisor decides provenance; the provider returns no
+pathname. Existing fcntl interposition and syscall decoding are unchanged.
+
+Library calls remain the supported interception boundary. Raw `__vfork` child
+enrollment and `__mac_execve` new-image mediation are existing limits; validating
+a descriptor does not enroll a child or prepare an executable twin. Per-thread
+cwd calls are not handled by the process-wide cwd model. Spawn chdir/fchdir file
+actions retain their existing refusal.

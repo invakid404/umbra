@@ -8,7 +8,7 @@
 //! A LocalHost action instead retains only a transient operand plan, preserves
 //! the kernel result at exit, and never enters namespace preparation.
 //!
-//! Every failure in that chain poisons the run: nothing is resumed afterwards, the
+//! Preparation and transaction failures poison the run: nothing is resumed afterwards, the
 //! tree is terminated by the caller, and the original error is preserved. A
 //! mutation is never allowed to proceed because a step could not be completed.
 
@@ -814,31 +814,8 @@ impl Supervisor {
                 return self.resume_thread(thread);
             }
         }
-        // **`chdir`(12) has no descriptor to gate on, so it is gated on the run.**
-        //
-        // The four calls above pass a *kernel* descriptor straight through
-        // because umbra has no answer for one. `chdir` names a path and binds
-        // nothing, so that test has nothing to ask; the equivalent question is
-        // whether this run routes at all, and the same `descriptor_floor` is
-        // what answers it -- `Some` exactly for a routed run, by `RunBudget`'s
-        // own definition.
-        //
-        // A rewrite-backed run resumes it, and that is deliberate rather than an
-        // oversight. Those runs have a kernel-visible path for every object, so
-        // the tracee's own `chdir` moves the kernel working directory to a real
-        // directory and keeps working exactly as it did before this call was
-        // breakpointed -- which is the invariant the comment above spends its
-        // length on, now restated for a fifth call. Emulating it there would be
-        // strictly worse: umbra would report success while the kernel's working
-        // directory stayed put, and every relative path the tracee hands to a
-        // call umbra does *not* intercept would resolve against the old one.
-        //
-        // **The limit this leaves is real and is not claimed anywhere as fixed.**
-        // A rewrite-backed run's `ProcessContext::cwd` still does not follow the
-        // tracee's `chdir`, so a relative operand umbra *does* intercept still
-        // resolves against the launch directory there. Closing that needs a
-        // second mechanism -- the effect below is recorded only for a routed run
-        // -- and it is out of this slice rather than half-done inside it.
+        // Platforms without local cwd tracking retain native passthrough.
+        // On macOS the local branch above stages publication after success.
         if matches!(&operation, FsOp::Chdir { .. })
             && self
                 .budget
@@ -1016,11 +993,9 @@ impl Supervisor {
             // `routed_binding` -- so a `Storage` `NotFound` still reaches the arm
             // below and still stops the run.
             Err(e) if e.kind == ErrorKind::NotFound && !mutation && !routed => {
-                // The namespace says nothing exists at this logical path. The base
-                // layer is the host filesystem itself, so letting the unmodified
-                // read run produces exactly the outcome the namespace predicts.
-                // This equivalence holds only for that base; a base that differs
-                // from the host requires emulated denial instead.
+                // Preserve the local read fallback, including descriptor operands.
+                // Storage-origin NotFound is not distinguished here. A live native
+                // directory can expose a different view from the overlay.
                 return self.resume_thread(thread);
             }
             Err(e) => return Err(e),
