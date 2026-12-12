@@ -1118,11 +1118,13 @@ repeating the lookup in prepare. Resolution follows the open's
 symbolic-link policy. Provenance is gathered before journaling or changing
 storage; the supervisor does no extra lookup after successful preparation.
 
-Materializing a base directory as a store ancestor preserves its recorded
-logical identity. The base identity is read before creation; the new identity
-comes from the create result. The record binds the path and store object to the
-base directory. Removal and rollback retire the record because storage may reuse
-the object ID. Renamed or unlinked open-directory lifetime remains
+When local development materializes a base directory as a store ancestor,
+the overlay links the store object returned by creation to the base identity
+read before creation. A verified descriptor still works if another spelling
+reaches that same store directory. Matching descriptor records must still
+agree on one logical path. Successful removal retires the link before the
+store can reuse the object ID. Rollback leaves ancestors over live base
+directories in place. Renamed or unlinked open-directory lifetime remains
 a limitation of path-based resolution.
 
 `local_cwd_path` supplies a candidate without preparing a mutation.

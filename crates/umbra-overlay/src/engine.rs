@@ -710,8 +710,8 @@ pub struct Overlay {
     whiteout_hit: bool,
     resolved_local_path: Option<StoragePath>,
     local_descriptors: bool,
-    // Root-relative path -> (live store directory, base directory).
-    local_directory_origins: BTreeMap<Vec<u8>, (ObjectId, ObjectId)>,
+    // Live store directory -> base directory, independent of path spelling.
+    local_directory_origins: BTreeMap<ObjectId, ObjectId>,
     resolved_local_destination: Option<Result<BytePath>>,
 }
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -1211,11 +1211,11 @@ impl Overlay {
             )?;
             self.directory(&anchored)?;
             if let Some(object) = expected {
-                let current = self.lookup(&anchored)?.0.object_id;
+                let (current, in_store) = self.lookup(&anchored)?;
                 let materialized = self.local_descriptors
-                    && self.local_directory_origins.get(anchored.as_bytes())
-                        == Some(&(current, object));
-                if current != object && !materialized {
+                    && in_store
+                    && self.local_directory_origins.get(&current.object_id) == Some(&object);
+                if current.object_id != object && !materialized {
                     return Err(error(ErrorKind::StaleHandle, "dirfd identity changed"));
                 }
             }
@@ -1743,10 +1743,8 @@ impl Overlay {
                     },
                 )?;
                 if let Some(origin) = origin {
-                    self.local_directory_origins.insert(
-                        parent.as_bytes().to_vec(),
-                        (materialized.stat.object_id, origin),
-                    );
+                    self.local_directory_origins
+                        .insert(materialized.stat.object_id, origin);
                 }
                 // Ownership after the create, because `CreateOptions` carries a
                 // mode and nothing else, and after `SHADOW_OWNER_BITS` has
@@ -4603,11 +4601,10 @@ impl NamespaceSession for Overlay {
                     // fallible, so it cannot be a match guard, and clippy reads
                     // a bare `if` as the sole arm body as one that should have
                     // been.
-                    let materialised = self.shadow_stat(&path)?.is_some();
-                    if materialised {
+                    if let Some(directory) = self.shadow_stat(&path)? {
                         let context = self.context()?;
                         self.storage.remove_directory(&context, &path)?;
-                        self.local_directory_origins.remove(path.as_bytes());
+                        self.local_directory_origins.remove(&directory.object_id);
                     }
                 }
                 None => {}
@@ -4802,9 +4799,10 @@ impl NamespaceSession for Overlay {
                         self.storage.unlink(&context, path)?;
                     }
                     RollbackEntry::Directory(path) => {
+                        // Only new directories and ancestors over nothing are queued.
+                        // Neither has a base directory record to retire.
                         let context = self.context()?;
                         self.storage.remove_directory(&context, path)?;
-                        self.local_directory_origins.remove(path.as_bytes());
                     }
                     RollbackEntry::Symlink {
                         backing_index,
