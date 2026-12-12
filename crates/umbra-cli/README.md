@@ -501,3 +501,18 @@ the CLI; an old provider fails before Launch rather than waiting indefinitely.
 at CLI exit in SID 1. It does not promise early EOF while the tracee remains
 alive. The userspace `f201_pipe_eof_control_alive` case creates and verifies a
 non-SID-1 session, where early EOF is guaranteed.
+
+## Local directory descriptor qualification
+
+`tests/local_descriptors.rs` compiles `experiments/fixtures/umbra-dirfd.c` and
+compares native and supervised answers. It covers workspace and host reads,
+store-only create/readback with a direct host-unchanged assertion, copies and
+number reuse, non-directory errno answers, and relative opens after cwd changes.
+Aliases with conflicting provenance and a duplicate after its original closes
+expect the unverified-directory stop. Fixture result lines precede assertions.
+
+Build the release platform, local-storage and file-journal providers, then run
+`cargo test -p umbra-cli --test local_descriptors -- --nocapture --test-threads=1`
+with `UMBRA_INTEGRATION_REQUIRED=1` on macOS ARM64 with debugger permission.
+Without that variable the tests skip; hosted success is not native evidence.
+The self-hosted Qualify local directory descriptors step enforces the gate.

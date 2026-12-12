@@ -113,7 +113,8 @@ here would be a fifth mechanism racing four.
 `AgentLaunchRequest` that is refused as unimplemented), the approved workspace,
 a `RunPersistence` selection, the experimental acknowledgement, and an optional
 `RunObserver`. The observer carries run status to the caller; the synchronous
-`run` path reads and writes no stream. Managed dispatch also reports failed
+`run` path reads no stream. Local descriptor capture and cwd lookup warnings
+write diagnostics to stderr. Managed dispatch also reports failed
 cleanup and abrupt worker termination on stderr. The test-only renewal probe
 described below writes a successful-renewal marker to stderr.
 
@@ -293,7 +294,7 @@ The original open flags are classified before decoding loses the lock bits.
 Routed admission and the overlay's pending, poison and prepared-custody guards
 retain their existing behavior.
 
-Any failure in that chain poisons the run: nothing resumes afterwards — including
+Transaction and mediation failures in that chain poison the run: nothing resumes afterwards — including
 an abort the namespace refuses to reconcile, which is its verdict to give and not
 an error the supervisor may swallow. Two things can produce that refusal, and after
 [#69](https://github.com/invakid404/umbra/issues/69) only two: an abort whose

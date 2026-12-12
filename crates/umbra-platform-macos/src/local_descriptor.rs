@@ -68,14 +68,14 @@ pub fn query(
     };
     if read <= 0
         || read as usize >= bytes
-        || read as usize % std::mem::size_of::<libc::proc_fdinfo>() != 0
+        || !(read as usize).is_multiple_of(std::mem::size_of::<libc::proc_fdinfo>())
     {
         return Err(std::io::Error::other(
             "descriptor inventory unavailable or truncated",
         ));
     }
     entries.truncate(read as usize / std::mem::size_of::<libc::proc_fdinfo>());
-    match entries.iter().find(|entry| entry.proc_fd as i32 == fd.0) {
+    match entries.iter().find(|entry| entry.proc_fd == fd.0) {
         None => Ok(umbra_core::DescriptorInspection::Closed),
         Some(entry) if entry.proc_fdtype != 1 => Ok(umbra_core::DescriptorInspection::NonDirectory),
         Some(_) => Err(std::io::Error::other("descriptor identity unavailable")),

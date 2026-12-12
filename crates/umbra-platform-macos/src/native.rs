@@ -5951,7 +5951,7 @@ impl TraceControl for MacosTraceBackend {
             ));
         }
         crate::local_descriptor::query(session.id, descriptor)
-            .map_err(|cause| error("inspect descriptor", &cause.to_string()))
+            .map_err(|cause| error("inspect descriptor", cause.to_string()))
     }
 
     fn prepare_local_host(

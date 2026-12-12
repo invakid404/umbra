@@ -4988,6 +4988,13 @@ fn a_non_directory_or_absent_base_ancestor_falls_back_instead_of_inheriting() {
         ShadowAncestor {
             mode: 0o700,
             shadows_base_directory: true,
+            base_identity: Some(
+                f.overlay
+                    .base()
+                    .stat(&root(b"d").unwrap())
+                    .unwrap()
+                    .object_id
+            ),
         },
         "a live base directory is the one arm that is not a logical creation"
     );
@@ -4999,6 +5006,7 @@ fn a_non_directory_or_absent_base_ancestor_falls_back_instead_of_inheriting() {
         ShadowAncestor {
             mode: 0o755,
             shadows_base_directory: false,
+            base_identity: None,
         },
         "a file's mode must not be adopted for a directory, nor its existence \
          read as a directory this shadows"
@@ -5011,6 +5019,7 @@ fn a_non_directory_or_absent_base_ancestor_falls_back_instead_of_inheriting() {
         ShadowAncestor {
             mode: 0o755,
             shadows_base_directory: false,
+            base_identity: None,
         },
         "an absent base ancestor falls back rather than propagating NotFound"
     );
@@ -5027,6 +5036,7 @@ fn a_non_directory_or_absent_base_ancestor_falls_back_instead_of_inheriting() {
         ShadowAncestor {
             mode: 0o755,
             shadows_base_directory: false,
+            base_identity: None,
         },
         "a whiteouted base directory is not something a shadow can be said to shadow"
     );

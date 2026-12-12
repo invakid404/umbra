@@ -12,63 +12,13 @@ pub(crate) struct Record {
 
 /// The kernel identity may select only a path already recorded by Umbra.
 /// Conflicting paths are refused, including a conflict at the original number.
-pub(crate) fn select(
-    records: &BTreeMap<TracedFd, Record>,
-    _fd: TracedFd,
-    live: Identity,
-) -> Option<FdState> {
+pub(crate) fn select(records: &BTreeMap<TracedFd, Record>, live: Identity) -> Option<FdState> {
     let mut matching = records.values().filter(|record| record.identity == live);
     let first = matching.next()?;
     if matching.any(|record| record.descriptor.logical_path != first.descriptor.logical_path) {
         return None;
     }
     Some(first.descriptor.clone())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn changed_identity_never_uses_old_directory() {
-        let identity = Identity {
-            device: 1,
-            inode: 2,
-            birth_seconds: 3,
-            birth_nanoseconds: 4,
-            file_type: 0o040000,
-        };
-        let descriptor = FdState {
-            filesystem: None,
-            object: umbra_core::ObjectId(uuid::Uuid::from_u128(1)),
-            logical_path: Some(umbra_core::BytePath::new(b"/old".to_vec()).unwrap()),
-            directory: true,
-            flags: Default::default(),
-            offset: 0,
-        };
-        let records = BTreeMap::from([(
-            TracedFd(8),
-            Record {
-                identity,
-                descriptor,
-            },
-        )]);
-        let replacement = Identity {
-            inode: 9,
-            ..identity
-        };
-        assert!(select(&records, TracedFd(8), replacement).is_none());
-        assert!(select(&records, TracedFd(9), identity).is_some());
-        let mut aliases = records.clone();
-        let mut alias = aliases[&TracedFd(8)].clone();
-        alias.descriptor.logical_path =
-            Some(umbra_core::BytePath::new(b"/alias".to_vec()).unwrap());
-        aliases.insert(TracedFd(9), alias);
-        assert!(
-            select(&aliases, TracedFd(8), identity).is_none(),
-            "ambiguous identity must not use the old logical directory"
-        );
-    }
 }
 
 pub(crate) fn operands(operation: &umbra_core::FsOp) -> Vec<TracedFd> {
@@ -170,4 +120,50 @@ pub(crate) struct PendingCwd {
     pub task: umbra_core::TaskId,
     pub logical: Option<umbra_core::BytePath>,
     pub descriptor: Option<(TracedFd, Identity)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_identity_never_uses_old_directory() {
+        let identity = Identity {
+            device: 1,
+            inode: 2,
+            birth_seconds: 3,
+            birth_nanoseconds: 4,
+            file_type: 0o040000,
+        };
+        let descriptor = FdState {
+            filesystem: None,
+            object: umbra_core::ObjectId(uuid::Uuid::from_u128(1)),
+            logical_path: Some(umbra_core::BytePath::new(b"/old".to_vec()).unwrap()),
+            directory: true,
+            flags: Default::default(),
+            offset: 0,
+        };
+        let records = BTreeMap::from([(
+            TracedFd(8),
+            Record {
+                identity,
+                descriptor,
+            },
+        )]);
+        let replacement = Identity {
+            inode: 9,
+            ..identity
+        };
+        assert!(select(&records, replacement).is_none());
+        assert!(select(&records, identity).is_some());
+        let mut aliases = records.clone();
+        let mut alias = aliases[&TracedFd(8)].clone();
+        alias.descriptor.logical_path =
+            Some(umbra_core::BytePath::new(b"/alias".to_vec()).unwrap());
+        aliases.insert(TracedFd(9), alias);
+        assert!(
+            select(&aliases, identity).is_none(),
+            "ambiguous identity must not use the old logical directory"
+        );
+    }
 }

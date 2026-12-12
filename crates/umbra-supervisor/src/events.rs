@@ -706,7 +706,9 @@ impl Supervisor {
         // both branches -- which matters because only one of them is reachable
         // on a registry that can run without a live NFSv4 fixture.
         //
-        // **The set grew from one call to four and the test is unchanged.**
+        // Local cwd publication runs below before this native-answer gate.
+        // Observed local close prunes provenance without changing its answer.
+        // **The set grew from one call to four and the ownership test is unchanged.**
         // `fstat` was the first call breakpointed at a libc stub rather than
         // interposed; `getattrlistbulk`, `fchdir` and the two `close` forms
         // joined it for the same reason -- `fts` issues all of them from inside
@@ -748,7 +750,9 @@ impl Supervisor {
                         match self.namespace.local_cwd_path(&context, *dir, path) {
                             Ok(path) => path,
                             Err(cause) => {
-                                eprintln!("dirfd: cwd lookup unavailable: {cause}");
+                                if cause.kind != ErrorKind::NotFound {
+                                    eprintln!("umbra: cwd lookup unavailable: {cause}");
+                                }
                                 None
                             }
                         }
@@ -767,7 +771,7 @@ impl Supervisor {
                     let logical = identity
                         .and_then(|identity| {
                             self.local_descriptors.get(&task).and_then(|records| {
-                                crate::local_descriptors::select(records, *fd, identity)
+                                crate::local_descriptors::select(records, identity)
                             })
                         })
                         .and_then(|record| record.logical_path);
@@ -938,14 +942,12 @@ impl Supervisor {
                         let descriptor = self
                             .local_descriptors
                             .get(&task)
-                            .and_then(|records| {
-                                crate::local_descriptors::select(records, fd, identity)
-                            })
+                            .and_then(|records| crate::local_descriptors::select(records, identity))
                             .ok_or_else(|| {
                                 error(
                                     ErrorKind::StaleHandle,
                                     "local directory descriptor",
-                                    &format!("unverified directory descriptor {}", fd.0),
+                                    format!("unverified directory descriptor {}", fd.0),
                                 )
                             })?;
                         context.fds.insert(fd, descriptor);
@@ -2193,7 +2195,7 @@ impl Supervisor {
                             );
                         }
                         result => eprintln!(
-                            "dirfd: directory identity capture unavailable for {}: {result:?}",
+                            "umbra: directory identity capture unavailable for {}: {result:?}",
                             fd.0
                         ),
                     }

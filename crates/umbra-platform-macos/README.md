@@ -745,7 +745,8 @@ runs. Reads are answered from that metadata. Three ABI pieces make that work:
   `Ok(ResolvedAction::Deny(Errno(N)))` at the refusal site, per the idiom at
   `engine.rs:2615`, `:2853` and `:3049`. The overlay's 40-expansion bound is
   unchanged. There is no fallback to native symlink traversal when logical
-  resolution fails.
+  resolution fails. Local native cwd calls are separate: lookup supplies only a
+  candidate, and the kernel supplies their answer.
 
   **This crate's own harness hid that defect for the life of it.** The tree's
   only `ErrorKind::SymlinkLoop => Errno(62)` mapping is in
@@ -910,8 +911,9 @@ and resume each capture a fresh snapshot. The shared matcher selects the longest
 component-boundary mount, with only devfs enabled; ordinary nested mounts return
 to overlay handling. Native preparation rewrites each pathname operand into
 scratch memory and retains a transient completion frame, without creating an
-overlay transaction. This does not add interception coverage for bare syscall
-entries or descriptor-relative paths.
+overlay transaction. Mount capture itself adds no interception coverage. Local
+descriptor-relative paths use the supervisor provenance validation described
+above; bare syscall entries remain limited to the installed table.
 
 The `SandboxRequirement` on the spec decides enforcement, and there is no
 default. `Required(profile)` launches an explicitly addressed

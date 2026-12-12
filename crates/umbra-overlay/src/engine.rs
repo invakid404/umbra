@@ -76,6 +76,7 @@ struct ShadowAncestor {
     /// false — "record it, and remove it on a reconciled abort" — is the
     /// fail-closed side.
     shadows_base_directory: bool,
+    base_identity: Option<ObjectId>,
 }
 impl ShadowAncestor {
     /// An ancestor that shadows no base directory: default mode, and a logical
@@ -84,6 +85,7 @@ impl ShadowAncestor {
         Self {
             mode: DEFAULT_DIRECTORY_MODE,
             shadows_base_directory: false,
+            base_identity: None,
         }
     }
 }
@@ -1720,9 +1722,9 @@ impl Overlay {
                 }
             } else {
                 let ancestor = self.shadow_parent_mode(&parent, &mut whiteout)?;
-                // Resolve the original identity before creating the store ancestor.
+                // Reuse the identity already read for the ancestor mode; no extra query.
                 let origin = if ancestor.shadows_base_directory && !self.routed()? {
-                    Some(self.base().stat(&parent)?.object_id)
+                    ancestor.base_identity
                 } else {
                     None
                 };
@@ -1855,6 +1857,7 @@ impl Overlay {
             Ok(stat) if stat.kind == ObjectKind::Directory => Ok(ShadowAncestor {
                 mode: stat.mode & 0o7777 | SHADOW_OWNER_BITS,
                 shadows_base_directory: true,
+                base_identity: Some(stat.object_id),
             }),
             // Never inherit a file's or a symlink's mode onto a directory.
             Ok(_) => Ok(ShadowAncestor::unshadowed()),
