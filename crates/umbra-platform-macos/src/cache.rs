@@ -314,6 +314,16 @@ pub fn resign(
     let result = (|| {
         let candidate = staging.join(name);
         fs::copy(&source, &candidate).map_err(|e| error("twin copy", e))?;
+        // Removal checks write permission even when quarantine is absent.
+        // Only the fresh staged copy needs to be writable through signing.
+        let permissions = fs::metadata(&candidate)
+            .map_err(|e| error("twin mode", e))?
+            .permissions();
+        let mode = permissions.mode();
+        if mode & 0o200 == 0 {
+            fs::set_permissions(&candidate, fs::Permissions::from_mode(mode | 0o200))
+                .map_err(|e| error("twin writable mode", e))?;
+        }
         download_origin_policy(&candidate, true)?;
         if hash(&candidate, deadline, ledger)? != digest {
             return Err(error("twin", "source changed while copying"));
@@ -330,6 +340,10 @@ pub fn resign(
             deadline,
             ledger,
         )?;
+        if mode & 0o200 == 0 {
+            fs::set_permissions(&candidate, permissions)
+                .map_err(|e| error("twin restore mode", e))?;
+        }
         verify(&candidate, deadline, ledger)?;
         let signed_hash = hash(&candidate, deadline, ledger)?;
         fs::write(
