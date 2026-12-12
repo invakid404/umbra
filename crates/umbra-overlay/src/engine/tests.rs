@@ -1271,6 +1271,31 @@ fn review_local_directory_reuse_after_rollback() {
 #[test]
 fn local_directory_record_survives_parent_materialization() {
     let mut f = Fixture::new(&[(b"dir/file", b"data")]);
+    record_directory(&mut f);
+    f.overlay.parents(&root(b"dir/created").unwrap()).unwrap();
+    check_directory_record(&mut f);
+}
+
+#[test]
+fn review_local_directory_materialized_through_another_spelling() {
+    let mut f = Fixture::new(&[(b"dir/file", b"data")]);
+    record_directory(&mut f);
+    let alternate = f.base_root.join("DIR");
+    let child = if alternate.try_exists().unwrap() {
+        use std::os::unix::fs::MetadataExt;
+        let a = fs::metadata(f.base_root.join("dir")).unwrap();
+        let b = fs::metadata(alternate).unwrap();
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+        b"DIR/created"
+    } else {
+        // On a case-sensitive volume the two names are distinct.
+        b"dir/created"
+    };
+    f.run(&create_open(child));
+    check_directory_record(&mut f);
+}
+
+fn record_directory(f: &mut Fixture) {
     let path = root(b"dir").unwrap();
     let object = f.overlay.lookup(&path).unwrap().0.object_id;
     f.process.fds.insert(
@@ -1284,7 +1309,9 @@ fn local_directory_record_survives_parent_materialization() {
             offset: 0,
         },
     );
-    f.overlay.parents(&root(b"dir/created").unwrap()).unwrap();
+}
+
+fn check_directory_record(f: &mut Fixture) {
     assert_eq!(
         f.overlay
             .resolve_path(&f.process, DirRef::Fd(TracedFd(3)), &bytes(b"file"), false)
