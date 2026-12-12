@@ -34,8 +34,9 @@ Cross-boundary rename/link operations validate the ordinary operand first and
 then answer `EXDEV`; they do not reproduce the host's competing special-operand
 error order. Terminal `/dev/fd/N` aliases retain the program's descriptor identity,
 while any suffix falls back to existing resolution. Mount topology is assumed
-stable for the run. Relative paths after native chdir (Refs #133) and operations
-relative to special directory descriptors retain their existing handling.
+stable for the run. The supervisor publishes logical cwd after successful native chdir/fchdir
+(Refs #133). Operations relative to special directory descriptors still need
+recorded provenance; a LocalHost open alone does not provide it.
 
 The owner opens the injected Journal against `binding.control` with the same run
 and writer epoch. Binding validates matching identities, then classifies the
@@ -141,10 +142,10 @@ new resolutions are blocked while a transaction is pending.
   ownership limit remains invisible from its answer alone:
   - A **truly-absent** target resolves to `NotFound`. The supervisor turns a
     non-mutating `NotFound` into a plain resume, so the tracee's own unrewritten
-    syscall runs against the host. This is correct because the base layer *is*
-    the host filesystem, so the kernel's own `ENOENT` equals the namespace's
-    answer. `FsOp::Stat`, a read-only `FsOp::Open` and `FsOp::ReadLink` share
-    this branch.
+    syscall runs unchanged. This branch also accepts storage-origin NotFound;
+    it does not prove equivalence with the overlay view. A relative native
+    operand uses the actual directory descriptor, including a store-backed one.
+    `FsOp::Stat`, a read-only `FsOp::Open` and `FsOp::ReadLink` share this branch.
   - A **whiteout-hidden** target — a base object a `.wh` marker deletes, whether
     at the final component or at any ancestor directory — resolves to
     `Deny(Errno::ENOENT)`. The supervisor emulates that denial: the backend steps
@@ -955,7 +956,7 @@ most-argued arm and poisons (#65): the backing index is keyed by the backend
 object ID the shadow assigned the placeholder, which no intent carries, so its
 undo cannot be rebuilt from durable state at all.
 
-Directory subtree rename, hard links, unsupported metadata mutations, descriptor
+Directory subtree rename, hard links, unsupported metadata mutations, routed descriptor
 duplication, renamed or unlinked directory handles, and restart recovery fail
 explicitly or require future caller integration. Routed read/write and close
 already participate in the supervisor's descriptor lifecycle; successful close
