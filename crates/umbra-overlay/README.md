@@ -34,8 +34,9 @@ Cross-boundary rename/link operations validate the ordinary operand first and
 then answer `EXDEV`; they do not reproduce the host's competing special-operand
 error order. Terminal `/dev/fd/N` aliases retain the program's descriptor identity,
 while any suffix falls back to existing resolution. Mount topology is assumed
-stable for the run. Relative paths after native chdir (Refs #133) and operations
-relative to special directory descriptors retain their existing handling.
+stable for the run. The local development cwd rules below apply to native
+`chdir` and `fchdir` (Refs #133). Operations relative to special directory descriptors still need
+recorded provenance; a LocalHost open alone does not provide it.
 
 The owner opens the injected Journal against `binding.control` with the same run
 and writer epoch. Binding validates matching identities, then classifies the
@@ -141,10 +142,10 @@ new resolutions are blocked while a transaction is pending.
   ownership limit remains invisible from its answer alone:
   - A **truly-absent** target resolves to `NotFound`. The supervisor turns a
     non-mutating `NotFound` into a plain resume, so the tracee's own unrewritten
-    syscall runs against the host. This is correct because the base layer *is*
-    the host filesystem, so the kernel's own `ENOENT` equals the namespace's
-    answer. `FsOp::Stat`, a read-only `FsOp::Open` and `FsOp::ReadLink` share
-    this branch.
+    syscall runs unchanged. This branch also accepts storage-origin NotFound;
+    it does not prove equivalence with the overlay view. A relative native
+    operand uses the actual directory descriptor, including a store-backed one.
+    `FsOp::Stat`, a read-only `FsOp::Open` and `FsOp::ReadLink` share this branch.
   - A **whiteout-hidden** target — a base object a `.wh` marker deletes, whether
     at the final component or at any ancestor directory — resolves to
     `Deny(Errno::ENOENT)`. The supervisor emulates that denial: the backend steps
@@ -955,7 +956,7 @@ most-argued arm and poisons (#65): the backing index is keyed by the backend
 object ID the shadow assigned the placeholder, which no intent carries, so its
 undo cannot be rebuilt from durable state at all.
 
-Directory subtree rename, hard links, unsupported metadata mutations, descriptor
+Directory subtree rename, hard links, unsupported metadata mutations, routed descriptor
 duplication, renamed or unlinked directory handles, and restart recovery fail
 explicitly or require future caller integration. Routed read/write and close
 already participate in the supervisor's descriptor lifecycle; successful close
@@ -1107,3 +1108,26 @@ metadata after successful unlink and after an exact rename refusal with an
 unchanged namespace. A deterministic namespace test renames the backing
 namespace directly and verifies the retained descriptor binding, old-path
 absence and the new backing-file contents. It does not claim live routed rename support.
+
+## Local directory provenance
+
+Only local development sessions enable native descriptor records. Resolution
+carries the logical pathname and directory
+object identity through the plan into `PreparedAction::local_open` without
+repeating the lookup in prepare. Resolution follows the open's
+symbolic-link policy. Provenance is gathered before journaling or changing
+storage; the supervisor does no extra lookup after successful preparation.
+
+When local development materializes a base directory as a store ancestor,
+the overlay links the store object returned by creation to the base identity
+read before creation. A verified descriptor still works if another spelling
+reaches that same store directory. Matching descriptor records must still
+agree on one logical path. Successful removal retires the link before the
+store can reuse the object ID. Rollback leaves ancestors over live base
+directories in place. Renamed or unlinked open-directory lifetime remains
+a limitation of path-based resolution.
+
+`local_cwd_path` supplies a candidate without preparing a mutation.
+In local development mode, failed native `chdir` or `fchdir` keeps the prior cwd state. Success publishes a verified logical cwd when available. Any other success marks cwd unverified and later cwd-relative access stops. Store-only cwd changes, native
+directory listings and non-mutating NotFound fallback retain their existing
+limitations; descriptor anchoring does not make those views identical.

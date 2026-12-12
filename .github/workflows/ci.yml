@@ -626,6 +626,8 @@ jobs:
           echo "UMBRA_FIX205_EXITWIN=$fixture_dir/umbra-fix-205-exitwin" >> "$GITHUB_ENV"
       - name: Build readlink local providers
         run: cargo build --release -p umbra-platform-macos -p umbra-storage-local -p umbra-journal-file
+      - name: Qualify local directory descriptors
+        run: cargo test -p umbra-cli --test local_descriptors -- --nocapture --test-threads=1
       - name: Local preference sync
         run: cargo test -p umbra-cli --test preference_sync -- --nocapture
       - name: Local exclusive create

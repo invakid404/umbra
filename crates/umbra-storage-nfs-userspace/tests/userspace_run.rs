@@ -9856,9 +9856,13 @@ fn slate_c10_10_fork_helper_refusal() {
     // single_thread function and its Delivery::Fork and WaitPlan::Park call
     // sites are byte-identical to master e68033e5. The refusal classification,
     // writer-reopen oracle and runtime-witness limitation are unchanged.
+    // Re-characterized for #383: the complete single_thread function and its
+    // Delivery::Fork and WaitPlan::Park call sites are byte-identical to master
+    // dc02eda9. The refusal classification, writer-reopen oracle and
+    // runtime-witness limitation are unchanged.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("e89ff4d801bf81c0d9df16293cd47ed9f2a6423da176242505cdfd08c5e9d0af"),
+        Some("68b9f46bb3da52962e57adf16d7749e87ca9a4d1aba3a94f856aea2c235f5684"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

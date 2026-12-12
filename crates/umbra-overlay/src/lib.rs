@@ -27,12 +27,26 @@ pub use umbra_storage::{
 /// Resolution produces a plan; it must not copy up, change whiteouts, or perform
 /// any other unjournaled mutation. The supervisor must deny/stop on an error.
 pub trait NamespaceResolver {
+    /// Resolve a candidate for publication after a native cwd change succeeds.
+    /// Lookup failure does not determine the native call's answer.
+    fn local_cwd_path(
+        &mut self,
+        _context: &ProcessContext,
+        _dir: umbra_core::DirRef,
+        _path: &umbra_core::BytePath,
+    ) -> Result<Option<umbra_core::BytePath>> {
+        Ok(None)
+    }
+
     /// Resolve the normalized operation without performing unjournaled mutations.
     fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction>;
 }
 
 /// Transaction lifecycle; errors require retaining a stopped or recovery-required run.
 pub trait NamespaceSession: NamespaceResolver {
+    /// Enable native directory records only for local development sessions.
+    fn set_local_descriptors(&mut self, _enabled: bool) {}
+
     /// Versioned metadata contracts implemented by this namespace session.
     fn filesystem_metadata_capabilities(&self) -> &'static [&'static str] {
         &[]

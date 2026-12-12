@@ -8,7 +8,7 @@
 //! A LocalHost action instead retains only a transient operand plan, preserves
 //! the kernel result at exit, and never enters namespace preparation.
 //!
-//! Every failure in that chain poisons the run: nothing is resumed afterwards, the
+//! Preparation and transaction failures poison the run: nothing is resumed afterwards, the
 //! tree is terminated by the caller, and the original error is preserved. A
 //! mutation is never allowed to proceed because a step could not be completed.
 
@@ -155,6 +155,8 @@ impl Supervisor {
                 crate::directory::AbiDirectoryEncoder::new(self.directory.clone()),
             ))?;
         }
+        self.namespace
+            .set_local_descriptors(budget.local_descriptors);
         let process = self.platform.control.launch(spec)?;
         self.renew_at = Some(Instant::now() + budget.renew_after);
         self.budget = Some(budget);
@@ -358,6 +360,12 @@ impl Supervisor {
                 }
                 self.track_process(child.0, Some(parent));
                 self.process_mut(child.0)?.context = context;
+                if let Some(records) = self.local_descriptors.get(&parent).cloned() {
+                    self.local_descriptors.insert(child.0, records);
+                }
+                if self.unverified_cwd.contains(&parent) {
+                    self.unverified_cwd.insert(child.0);
+                }
                 self.ofds = ofds;
                 self.live += 1;
                 self.process_mut(parent)?.children.insert(child.0);
@@ -405,6 +413,12 @@ impl Supervisor {
                 if !self.state.processes.processes.contains_key(&child.0) {
                     self.track_process(child.0, Some(parent));
                     self.inherit_descriptors(parent, child.0, kind)?;
+                    if let Some(records) = self.local_descriptors.get(&parent).cloned() {
+                        self.local_descriptors.insert(child.0, records);
+                    }
+                    if self.unverified_cwd.contains(&parent) {
+                        self.unverified_cwd.insert(child.0);
+                    }
                     self.live += 1;
                 }
                 if let Some(process) = self.state.processes.processes.get_mut(&parent) {
@@ -435,6 +449,8 @@ impl Supervisor {
                 self.resume_thread(thread)
             }
             TraceEvent::Exit { task, status } => {
+                self.local_descriptors.remove(&task);
+                self.unverified_cwd.remove(&task);
                 self.retire_native_entries(task, None)?;
                 self.filesystem_queries.cancel_task(task);
                 let process = self
@@ -499,6 +515,12 @@ impl Supervisor {
     }
 
     fn retire_native_entries(&mut self, task: TaskId, thread: Option<ThreadId>) -> Result<()> {
+        self.local_cwd.retain(|owner, pending| {
+            pending.task != task || thread.is_some_and(|thread| thread != *owner)
+        });
+        self.local_open.retain(|owner, pending| {
+            pending.task != task || thread.is_some_and(|thread| thread != *owner)
+        });
         self.local_host.retain(|owner, (owner_task, _)| {
             *owner_task != task || thread.is_some_and(|thread| thread != *owner)
         });
@@ -636,7 +658,7 @@ impl Supervisor {
             umbra_overlay::dispatch(&operation),
             umbra_overlay::Dispatch::Materialise | umbra_overlay::Dispatch::Whiteout
         );
-        let context = self.process(task)?.context.clone();
+        let mut context = self.process(task)?.context.clone();
         if matches!(operation, FsOp::FstatFs { .. }) {
             return self.filesystem_query(task, thread, &mut registers, &context, &operation);
         }
@@ -678,7 +700,9 @@ impl Supervisor {
         // both branches -- which matters because only one of them is reachable
         // on a registry that can run without a live NFSv4 fixture.
         //
-        // **The set grew from one call to four and the test is unchanged.**
+        // Local cwd publication runs below before this native-answer gate.
+        // Observed local close prunes provenance without changing its answer.
+        // **The set grew from one call to four and the ownership test is unchanged.**
         // `fstat` was the first call breakpointed at a libc stub rather than
         // interposed; `getattrlistbulk`, `fchdir` and the two `close` forms
         // joined it for the same reason -- `fts` issues all of them from inside
@@ -705,6 +729,79 @@ impl Supervisor {
         // `unserved_directory_request`. Anything later that can refuse a
         // breakpointed call before this point breaks it again, and the way to
         // tell is that the four calls have no other gate: this is it.
+        let local_descriptors = self.budget.as_ref().is_some_and(|b| b.local_descriptors);
+        #[cfg(target_os = "macos")]
+        if local_descriptors {
+            let candidate = match &operation {
+                FsOp::Chdir { dir, path } => {
+                    let logical = if self.unverified_cwd.contains(&task) && !path.is_absolute() {
+                        None
+                    } else {
+                        match self.namespace.local_cwd_path(&context, *dir, path) {
+                            Ok(path) => path,
+                            Err(cause) => {
+                                if cause.kind != ErrorKind::NotFound {
+                                    eprintln!("umbra: cwd lookup unavailable: {cause}");
+                                }
+                                None
+                            }
+                        }
+                    };
+                    Some(crate::local_descriptors::PendingCwd {
+                        task,
+                        logical,
+                        descriptor: None,
+                    })
+                }
+                FsOp::Fchdir { fd } => {
+                    let identity = match self.platform.control.inspect_descriptor(thread, *fd) {
+                        Ok(umbra_core::DescriptorInspection::Directory(identity)) => Some(identity),
+                        _ => None,
+                    };
+                    let logical = identity
+                        .and_then(|identity| {
+                            self.local_descriptors.get(&task).and_then(|records| {
+                                crate::local_descriptors::select(records, identity)
+                            })
+                        })
+                        .and_then(|record| {
+                            // The native directory can outlive its logical name.
+                            // Resolve "." through the descriptor so the overlay
+                            // checks the object, including parent materialization.
+                            context.fds.insert(*fd, record);
+                            let dot = umbra_core::BytePath::new(b".".to_vec()).ok()?;
+                            self.namespace
+                                .local_cwd_path(&context, umbra_core::DirRef::Fd(*fd), &dot)
+                                .ok()
+                                .flatten()
+                        });
+                    Some(crate::local_descriptors::PendingCwd {
+                        task,
+                        logical,
+                        descriptor: identity.map(|identity| (*fd, identity)),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(candidate) = candidate {
+                if self.local_cwd.insert(thread, candidate).is_some() {
+                    return Err(error(
+                        ErrorKind::InvalidState,
+                        "local cwd",
+                        "pending cwd already exists",
+                    ));
+                }
+                return self.resume_thread(thread);
+            }
+            if self.unverified_cwd.contains(&task) && crate::local_descriptors::uses_cwd(&operation)
+            {
+                return Err(error(
+                    ErrorKind::StaleHandle,
+                    "local cwd",
+                    "unverified working directory",
+                ));
+            }
+        }
         if let FsOp::GetDescriptorFlags { fd }
         | FsOp::Fstat { fd }
         | FsOp::ReadDir { fd, .. }
@@ -713,34 +810,16 @@ impl Supervisor {
         {
             let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
             if !umbra_owns_descriptor(floor, *fd) {
+                if matches!(operation, FsOp::Close { .. }) {
+                    if let Some(records) = self.local_descriptors.get_mut(&task) {
+                        records.remove(fd);
+                    }
+                }
                 return self.resume_thread(thread);
             }
         }
-        // **`chdir`(12) has no descriptor to gate on, so it is gated on the run.**
-        //
-        // The four calls above pass a *kernel* descriptor straight through
-        // because umbra has no answer for one. `chdir` names a path and binds
-        // nothing, so that test has nothing to ask; the equivalent question is
-        // whether this run routes at all, and the same `descriptor_floor` is
-        // what answers it -- `Some` exactly for a routed run, by `RunBudget`'s
-        // own definition.
-        //
-        // A rewrite-backed run resumes it, and that is deliberate rather than an
-        // oversight. Those runs have a kernel-visible path for every object, so
-        // the tracee's own `chdir` moves the kernel working directory to a real
-        // directory and keeps working exactly as it did before this call was
-        // breakpointed -- which is the invariant the comment above spends its
-        // length on, now restated for a fifth call. Emulating it there would be
-        // strictly worse: umbra would report success while the kernel's working
-        // directory stayed put, and every relative path the tracee hands to a
-        // call umbra does *not* intercept would resolve against the old one.
-        //
-        // **The limit this leaves is real and is not claimed anywhere as fixed.**
-        // A rewrite-backed run's `ProcessContext::cwd` still does not follow the
-        // tracee's `chdir`, so a relative operand umbra *does* intercept still
-        // resolves against the launch directory there. Closing that needs a
-        // second mechanism -- the effect below is recorded only for a routed run
-        // -- and it is out of this slice rather than half-done inside it.
+        // Mounted NFS and platforms without local cwd tracking retain native passthrough.
+        // Local development on macOS stages publication after success.
         if matches!(&operation, FsOp::Chdir { .. })
             && self
                 .budget
@@ -844,14 +923,37 @@ impl Supervisor {
             },
             _ => self.directory.clear()?,
         }
-        // Routed runs only. On a rewrite-backed run `descriptor_floor` is `None`
-        // and none of this executes, so that path reaches `resolve` exactly as it
-        // did before.
+        // Routed descriptors use the virtual table. Only local development
+        // validates native directory operands before entering the resolver.
         let routed = self
             .budget
             .as_ref()
             .and_then(|b| b.descriptor_floor)
             .is_some();
+        if local_descriptors {
+            for fd in crate::local_descriptors::operands(&operation) {
+                match self.platform.control.inspect_descriptor(thread, fd)? {
+                    umbra_core::DescriptorInspection::Closed
+                    | umbra_core::DescriptorInspection::NonDirectory => {
+                        return self.resume_thread(thread);
+                    }
+                    umbra_core::DescriptorInspection::Directory(identity) => {
+                        let descriptor = self
+                            .local_descriptors
+                            .get(&task)
+                            .and_then(|records| crate::local_descriptors::select(records, identity))
+                            .ok_or_else(|| {
+                                error(
+                                    ErrorKind::StaleHandle,
+                                    "local directory descriptor",
+                                    format!("unverified directory descriptor {}", fd.0),
+                                )
+                            })?;
+                        context.fds.insert(fd, descriptor);
+                    }
+                }
+            }
+        }
         if routed {
             let routing = self.routing_for(task, thread, &operation, &registers, &context)?;
             self.service_renewal()?;
@@ -892,11 +994,9 @@ impl Supervisor {
             // `routed_binding` -- so a `Storage` `NotFound` still reaches the arm
             // below and still stops the run.
             Err(e) if e.kind == ErrorKind::NotFound && !mutation && !routed => {
-                // The namespace says nothing exists at this logical path. The base
-                // layer is the host filesystem itself, so letting the unmodified
-                // read run produces exactly the outcome the namespace predicts.
-                // This equivalence holds only for that base; a base that differs
-                // from the host requires emulated denial instead.
+                // Preserve the local read fallback, including descriptor operands.
+                // Storage-origin NotFound is not distinguished here. A live native
+                // directory can expose a different view from the overlay.
                 return self.resume_thread(thread);
             }
             Err(e) => return Err(e),
@@ -1031,6 +1131,34 @@ impl Supervisor {
         self.service_renewal()?;
         let prepared = self.namespace.prepare(id, &action)?;
         self.operations.insert(thread, id);
+        if let Some(provenance) = prepared.local_open {
+            let FsOp::Open { flags, .. } = &operation else {
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "local open",
+                    "provenance on a non-open operation",
+                ));
+            };
+            if self
+                .local_open
+                .insert(
+                    thread,
+                    crate::local_descriptors::PendingOpen {
+                        task,
+                        operation: id,
+                        provenance,
+                        flags: *flags,
+                    },
+                )
+                .is_some()
+            {
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "local open",
+                    "pending open already exists",
+                ));
+            }
+        }
         if let crate::native_admission::Slot::AwaitingUnpreparedReturn(entry) =
             &self.native_admission.slot
         {
@@ -1762,7 +1890,7 @@ impl Supervisor {
                     self.ofds.release((task, fd)).map_err(ofd_error)?;
                 }
             }
-            // **One of the two things that move `ProcessContext::cwd` after
+            // **One of two routed effects that move `ProcessContext::cwd` after
             // launch; `MovedCwd` below is the other.** This one was the first:
             // the field was populated once, from `command.cwd`, and read for
             // `DirRef::Cwd` resolution, while `FsOp::Chdir`/`Fchdir`/`GetCwd`
@@ -1950,6 +2078,32 @@ impl Supervisor {
         outcome: OperationOutcome,
     ) -> Result<()> {
         self.track_thread(task, thread, StopReason::SyscallExit)?;
+        if let Some(mut pending) = self.local_cwd.remove(&thread) {
+            if pending.task != task {
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "local cwd",
+                    "return owner mismatch",
+                ));
+            }
+            if matches!(outcome, OperationOutcome::Success { .. }) {
+                if let Some((fd, expected)) = pending.descriptor {
+                    let valid = matches!(self.platform.control.inspect_descriptor(thread, fd),
+                        Ok(umbra_core::DescriptorInspection::Directory(identity)) if identity == expected);
+                    if !valid {
+                        pending.logical = None;
+                    }
+                }
+                if let Some(path) = pending.logical {
+                    self.process_mut(task)?.context.cwd = path;
+                    self.unverified_cwd.remove(&task);
+                } else {
+                    self.unverified_cwd.insert(task);
+                }
+            }
+            return self.resume_thread(thread);
+        }
+
         if let Some((owner, _frame)) = self.local_host.remove(&thread) {
             if owner != task || self.operations.contains_key(&thread) {
                 return Err(error(
@@ -1966,6 +2120,7 @@ impl Supervisor {
             // the kernel result stands as-is.
             return self.resume_thread(thread);
         };
+        self.capture_local_open(task, thread, id, &outcome)?;
         self.service_renewal()?;
         self.namespace.observe_result(id, &outcome)?;
         self.service_renewal()?;
@@ -1994,6 +2149,59 @@ impl Supervisor {
             }
         }
         self.resume_thread(thread)
+    }
+
+    fn capture_local_open(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        id: OperationId,
+        outcome: &OperationOutcome,
+    ) -> Result<()> {
+        if let Some(pending) = self.local_open.remove(&thread) {
+            if pending.task != task || pending.operation != id {
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "local open",
+                    "return owner mismatch",
+                ));
+            }
+            if let OperationOutcome::Success { return_value } = outcome {
+                let fd = umbra_core::TracedFd(i32::try_from(*return_value).map_err(|_| {
+                    error(
+                        ErrorKind::InvalidState,
+                        "local open",
+                        "invalid returned descriptor",
+                    )
+                })?);
+                self.local_descriptors.entry(task).or_default().remove(&fd);
+                if let Some(object) = pending.provenance.directory {
+                    match self.platform.control.inspect_descriptor(thread, fd) {
+                        Ok(umbra_core::DescriptorInspection::Directory(identity)) => {
+                            self.local_descriptors.entry(task).or_default().insert(
+                                fd,
+                                crate::local_descriptors::Record {
+                                    identity,
+                                    descriptor: umbra_core::FdState {
+                                        filesystem: None,
+                                        object,
+                                        logical_path: Some(pending.provenance.logical_path),
+                                        directory: true,
+                                        flags: pending.flags,
+                                        offset: 0,
+                                    },
+                                },
+                            );
+                        }
+                        result => eprintln!(
+                            "umbra: directory identity capture unavailable for {}: {result:?}",
+                            fd.0
+                        ),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn service_renewal(&mut self) -> Result<()> {
@@ -2325,6 +2533,60 @@ mod tests {
         s.live = 1;
         s.state.lifecycle = RunLifecycle::Running;
         s
+    }
+
+    #[test]
+    fn directory_capture_failure_records_nothing() {
+        let mut s = supervisor();
+        let thread = ThreadId(task(1).0);
+        let fd = TracedFd(8);
+        let id = OperationId(Uuid::new_v4());
+        let object = ObjectId(Uuid::new_v4());
+        let path = BytePath::new(b"/directory".to_vec()).unwrap();
+        let identity = DescriptorIdentity {
+            device: 1,
+            inode: 2,
+            birth_seconds: 3,
+            birth_nanoseconds: 4,
+            file_type: 0o040000,
+        };
+        s.local_descriptors.entry(task(1)).or_default().insert(
+            fd,
+            crate::local_descriptors::Record {
+                identity,
+                descriptor: FdState {
+                    filesystem: None,
+                    object,
+                    logical_path: Some(path.clone()),
+                    directory: true,
+                    flags: OpenFlags::default(),
+                    offset: 0,
+                },
+            },
+        );
+        s.local_open.insert(
+            thread,
+            crate::local_descriptors::PendingOpen {
+                task: task(1),
+                operation: id,
+                provenance: PreparedOpen {
+                    logical_path: path,
+                    directory: Some(object),
+                },
+                flags: OpenFlags::default(),
+            },
+        );
+        // Fake control refuses inspection with UnsupportedCapability. A native
+        // successful open must still continue, and no old record may survive.
+        s.capture_local_open(
+            task(1),
+            thread,
+            id,
+            &OperationOutcome::Success { return_value: 8 },
+        )
+        .unwrap();
+        assert!(!s.local_descriptors[&task(1)].contains_key(&fd));
+        assert!(!s.local_open.contains_key(&thread));
     }
 
     #[test]
@@ -3426,6 +3688,7 @@ mod tests {
             architecture: Architecture::Aarch64,
             abi: "test-abi".to_owned(),
             descriptor_floor: Some(fence),
+            local_descriptors: false,
         }
     }
 

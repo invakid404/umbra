@@ -113,7 +113,8 @@ here would be a fifth mechanism racing four.
 `AgentLaunchRequest` that is refused as unimplemented), the approved workspace,
 a `RunPersistence` selection, the experimental acknowledgement, and an optional
 `RunObserver`. The observer carries run status to the caller; the synchronous
-`run` path reads and writes no stream. Managed dispatch also reports failed
+`run` path reads no stream. Local descriptor capture and cwd lookup warnings
+write diagnostics to stderr. Managed dispatch also reports failed
 cleanup and abrupt worker termination on stderr. The test-only renewal probe
 described below writes a successful-renewal marker to stderr.
 
@@ -293,7 +294,7 @@ The original open flags are classified before decoding loses the lock bits.
 Routed admission and the overlay's pending, poison and prepared-custody guards
 retain their existing behavior.
 
-Any failure in that chain poisons the run: nothing resumes afterwards — including
+Transaction and mediation failures in that chain poison the run: nothing resumes afterwards — including
 an abort the namespace refuses to reconcile, which is its verdict to give and not
 an error the supervisor may swallow. Two things can produce that refusal, and after
 [#69](https://github.com/invakid404/umbra/issues/69) only two: an abort whose
@@ -506,18 +507,40 @@ another on local resume. Topology and devfs contents are assumed stable during a
 root-level changes are outside this contract. A rename or link crossing the
 special-mount boundary answers `EXDEV` after ordinary-operand validation; special
 operand errors do not override those ordinary errors. Terminal descriptor aliases
-stay native; aliases with traversal suffixes use the existing resolver. Native
-chdir tracking (Refs #133) and special-directory-fd relative operations remain
-outside this support. Only the installed syscall interception surface is covered;
+stay native; aliases with traversal suffixes use the existing resolver. See the local development cwd rules below (Refs #133). Special-directory-fd relative operations remain outside
+this support when no recorded open vouches for the directory. Only the installed syscall interception surface is covered;
 bare rename/link/access/unlink entry points are not newly intercepted.
 
-One consequence of the ordinary host base is deliberate: when the namespace
-resolves a non-mutating open to `NotFound` — a *truly-absent* target — the syscall
-resumes unmodified, because with this base the kernel produces exactly the outcome
-the namespace predicted. That equivalence holds only while the base is the host. A
-whiteout-hidden target does not take this branch: the namespace resolves it to
-`Deny` instead, which the supervisor emulates, so the host object the whiteout
-hides is never revealed.
+Only local development mode tracks native directory opens and cwd changes.
+Mounted NFS retains native cwd passthrough and the unknown dirfd stop.
+Local directory opens carry logical provenance from namespace preparation. After
+successful native return, the supervisor records the directory's device, inode,
+birth time and type through a path-free provider query. At a relative use, all
+records matching the live identity must agree on one logical path, including any
+record under the same descriptor number. Copies can use that agreement without
+copy-call decoding. Observed close prunes a record; fork and spawn copy records,
+exec retains them, and process exit drops them. These records are transient and
+are not restored from the journal on resume.
+
+Closed and non-directory descriptors resume unchanged for the kernel's answer.
+An unverified directory ends the run with a diagnostic naming its descriptor.
+This includes conflicting logical aliases and a copy whose last provenance
+record was pruned. Failed directory identity capture records nothing and leaves
+the successful open's answer intact. Ordinary file opens add no identity query.
+
+Cwd calls keep the native answer. Success publishes a verified logical
+directory or marks cwd unverified; failure retains the prior state. For
+`fchdir`, the overlay checks that the descriptor still names the recorded
+directory. Materializing that directory in the store preserves its identity;
+removing and recreating it leaves cwd unverified on success. Later
+cwd-relative calls from an unverified cwd stop. Store-only chdir keeps the kernel's ENOENT;
+per-thread cwd changes are outside this process-wide model.
+
+A non-mutating local path or descriptor call resolved to NotFound retains the
+existing native fallback. Storage-origin NotFound is not distinguished from
+namespace absence. A live descriptor may name a host or store directory whose
+contents differ from the overlay view, so this fallback is not an equivalence
+claim. Whiteout-hidden targets resolve to Deny and do not enter the fallback.
 <!-- /memoria:section -->
 
 ```sh

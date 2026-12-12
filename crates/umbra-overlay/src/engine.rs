@@ -76,6 +76,7 @@ struct ShadowAncestor {
     /// false — "record it, and remove it on a reconciled abort" — is the
     /// fail-closed side.
     shadows_base_directory: bool,
+    base_identity: Option<ObjectId>,
 }
 impl ShadowAncestor {
     /// An ancestor that shadows no base directory: default mode, and a logical
@@ -84,6 +85,7 @@ impl ShadowAncestor {
         Self {
             mode: DEFAULT_DIRECTORY_MODE,
             shadows_base_directory: false,
+            base_identity: None,
         }
     }
 }
@@ -378,6 +380,7 @@ pub struct SessionConfig {
 
 #[derive(Clone)]
 struct Plan {
+    local_open: Option<umbra_core::PreparedOpen>,
     action: ResolvedAction,
     operation: FsOp,
     path: StoragePath,
@@ -706,6 +709,9 @@ pub struct Overlay {
     /// reset precedes every read.
     whiteout_hit: bool,
     resolved_local_path: Option<StoragePath>,
+    local_descriptors: bool,
+    // Live store directory -> base directory, independent of path spelling.
+    local_directory_origins: BTreeMap<ObjectId, ObjectId>,
     resolved_local_destination: Option<Result<BytePath>>,
 }
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -964,6 +970,8 @@ impl Overlay {
             routed_cwd: None,
             whiteout_hit: false,
             resolved_local_path: None,
+            local_descriptors: false,
+            local_directory_origins: BTreeMap::new(),
             resolved_local_destination: None,
         }
     }
@@ -1203,7 +1211,11 @@ impl Overlay {
             )?;
             self.directory(&anchored)?;
             if let Some(object) = expected {
-                if self.lookup(&anchored)?.0.object_id != object {
+                let (current, in_store) = self.lookup(&anchored)?;
+                let materialized = self.local_descriptors
+                    && in_store
+                    && self.local_directory_origins.get(&current.object_id) == Some(&object);
+                if current.object_id != object && !materialized {
                     return Err(error(ErrorKind::StaleHandle, "dirfd identity changed"));
                 }
             }
@@ -1715,8 +1727,14 @@ impl Overlay {
                 }
             } else {
                 let ancestor = self.shadow_parent_mode(&parent, &mut whiteout)?;
+                // Reuse the identity already read for the ancestor mode; no extra query.
+                let origin = if ancestor.shadows_base_directory && self.local_descriptors {
+                    ancestor.base_identity
+                } else {
+                    None
+                };
                 let context = self.context()?;
-                self.storage.create(
+                let materialized = self.storage.create(
                     &context,
                     &parent,
                     &CreateOptions {
@@ -1724,6 +1742,10 @@ impl Overlay {
                         mode: ancestor.mode,
                     },
                 )?;
+                if let Some(origin) = origin {
+                    self.local_directory_origins
+                        .insert(materialized.stat.object_id, origin);
+                }
                 // Ownership after the create, because `CreateOptions` carries a
                 // mode and nothing else, and after `SHADOW_OWNER_BITS` has
                 // already been folded into that mode: a successful chown by an
@@ -1840,6 +1862,7 @@ impl Overlay {
             Ok(stat) if stat.kind == ObjectKind::Directory => Ok(ShadowAncestor {
                 mode: stat.mode & 0o7777 | SHADOW_OWNER_BITS,
                 shadows_base_directory: true,
+                base_identity: Some(stat.object_id),
             }),
             // Never inherit a file's or a symlink's mode onto a directory.
             Ok(_) => Ok(ShadowAncestor::unshadowed()),
@@ -2221,6 +2244,7 @@ impl Overlay {
             memory_writes,
         });
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -2309,6 +2333,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -2367,6 +2392,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -2423,6 +2449,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -2486,6 +2513,7 @@ impl Overlay {
         });
         self.routed_cwd = Some(logical(&path)?);
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -2563,6 +2591,7 @@ impl Overlay {
                 memory_writes: vec![],
             });
             self.planned = Some(Plan {
+                local_open: None,
                 action: action.clone(),
                 operation: operation.clone(),
                 path,
@@ -2759,6 +2788,20 @@ fn success() -> ResolvedAction {
 }
 
 impl NamespaceResolver for Overlay {
+    fn local_cwd_path(
+        &mut self,
+        context: &ProcessContext,
+        dir: DirRef,
+        name: &BytePath,
+    ) -> Result<Option<BytePath>> {
+        let path = self.resolve_path_follow(context, dir, name, false, true)?;
+        let (stat, _) = self.lookup(&path)?;
+        if stat.kind != ObjectKind::Directory {
+            return Ok(None);
+        }
+        Ok(Some(logical(&path)?))
+    }
+
     fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
         // Every attempt consumes the binding, including idle failures and native routes.
         let readlink_buffer = self.readlink_buffer.take();
@@ -2807,6 +2850,7 @@ impl NamespaceResolver for Overlay {
                 // A non-mutating plan participates in the normal operation
                 // lifecycle but performs no pathname lookup or journal intent.
                 self.planned = Some(Plan {
+                    local_open: None,
                     action: action.clone(),
                     operation: operation.clone(),
                     path: StoragePath::new(StorageAnchor::Root, Vec::new())?,
@@ -3344,7 +3388,19 @@ impl NamespaceResolver for Overlay {
                 mutation || existing.as_ref().is_some_and(|(_, shadow)| *shadow),
             )?,
         };
+        let local_open = if self.local_descriptors && matches!(operation, FsOp::Open { .. }) {
+            Some(umbra_core::PreparedOpen {
+                logical_path: logical(&path)?,
+                directory: existing
+                    .as_ref()
+                    .filter(|(stat, _)| stat.kind == ObjectKind::Directory)
+                    .map(|(stat, _)| stat.object_id),
+            })
+        } else {
+            None
+        };
         self.planned = Some(Plan {
+            local_open,
             action: action.clone(),
             operation: operation.clone(),
             path,
@@ -3568,6 +3624,9 @@ fn reconcilable_on_reopen(operation: &JournalPendingOperation) -> bool {
         )
 }
 impl NamespaceSession for Overlay {
+    fn set_local_descriptors(&mut self, enabled: bool) {
+        self.local_descriptors = enabled;
+    }
     fn query_custody(&mut self, run: RunId, generation: uuid::Uuid) -> Result<CustodyState> {
         if !self.custody_durable {
             return Err(error(
@@ -3979,6 +4038,7 @@ impl NamespaceSession for Overlay {
                 "action differs from resolved plan",
             ));
         }
+        let local_open = plan.local_open.clone();
         let intent = if plan.mutation {
             Some(self.intent(&plan, operation)?)
         } else {
@@ -4383,6 +4443,7 @@ impl NamespaceSession for Overlay {
             Ok(PreparedAction {
                 operation_id: operation,
                 action: executable,
+                local_open,
             })
         })();
         if result.is_err() {
@@ -4540,10 +4601,10 @@ impl NamespaceSession for Overlay {
                     // fallible, so it cannot be a match guard, and clippy reads
                     // a bare `if` as the sole arm body as one that should have
                     // been.
-                    let materialised = self.shadow_stat(&path)?.is_some();
-                    if materialised {
+                    if let Some(directory) = self.shadow_stat(&path)? {
                         let context = self.context()?;
                         self.storage.remove_directory(&context, &path)?;
+                        self.local_directory_origins.remove(&directory.object_id);
                     }
                 }
                 None => {}
@@ -4738,6 +4799,8 @@ impl NamespaceSession for Overlay {
                         self.storage.unlink(&context, path)?;
                     }
                     RollbackEntry::Directory(path) => {
+                        // Only new directories and ancestors over nothing are queued.
+                        // Neither has a base directory record to retire.
                         let context = self.context()?;
                         self.storage.remove_directory(&context, path)?;
                     }
@@ -5208,6 +5271,7 @@ impl Overlay {
         }
         let action = ResolvedAction::Emulate(encoded.result);
         self.planned = Some(Plan {
+            local_open: None,
             action: action.clone(),
             operation: operation.clone(),
             path,

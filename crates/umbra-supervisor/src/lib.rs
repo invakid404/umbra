@@ -37,6 +37,7 @@ pub use umbra_core::special_mount;
 /// The production directory encoder and its per-syscall buffer binding.
 pub mod directory;
 mod events;
+mod local_descriptors;
 #[cfg(target_os = "macos")]
 pub mod managed_dispatch;
 #[cfg(target_os = "macos")]
@@ -343,8 +344,10 @@ pub struct RunBudget {
     /// switch that keeps a rewrite-backed run's event loop byte-identical to what
     /// it was: with `None` the supervisor binds no routing, allocates no
     /// descriptor and touches `ProcessContext::fds` exactly as often as before,
-    /// which is never.
+    /// which is never. Local development uses a separate descriptor record.
     pub descriptor_floor: Option<u32>,
+    /// Track local directory descriptors and working directory changes.
+    pub local_descriptors: bool,
 }
 
 mod filesystem;
@@ -362,6 +365,10 @@ pub struct Supervisor {
     root_status: Option<ExitStatus>,
     renew_at: Option<Instant>,
     operations: BTreeMap<ThreadId, OperationId>,
+    local_descriptors: BTreeMap<TaskId, BTreeMap<umbra_core::TracedFd, local_descriptors::Record>>,
+    local_open: BTreeMap<ThreadId, local_descriptors::PendingOpen>,
+    local_cwd: BTreeMap<ThreadId, local_descriptors::PendingCwd>,
+    unverified_cwd: std::collections::BTreeSet<TaskId>,
     // Transient operand plans only: these never acquire journal operation IDs.
     local_host: BTreeMap<ThreadId, (TaskId, umbra_core::PreparedRewrite)>,
     native_admission: native_admission::Admission,
@@ -515,6 +522,10 @@ impl Supervisor {
             root_status: None,
             renew_at: None,
             operations: BTreeMap::new(),
+            local_descriptors: BTreeMap::new(),
+            local_open: BTreeMap::new(),
+            local_cwd: BTreeMap::new(),
+            unverified_cwd: std::collections::BTreeSet::new(),
             local_host: BTreeMap::new(),
             native_admission: native_admission::Admission::default(),
             filesystem_sequence: 0,

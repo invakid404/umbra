@@ -651,6 +651,47 @@ fn nonce_path() -> Result<StoragePath> {
 /// source and the two cannot disagree.
 const DESCRIPTOR_FENCE: u32 = 4096;
 
+fn run_budget(
+    interpose: bool,
+    persistence: RunPersistence,
+    renew_after: Duration,
+    cwd: BytePath,
+    architecture: umbra_core::Architecture,
+    abi: String,
+) -> crate::RunBudget {
+    crate::RunBudget {
+        renew_after,
+        cwd,
+        architecture,
+        abi,
+        descriptor_floor: interpose.then_some(DESCRIPTOR_FENCE),
+        local_descriptors: !interpose && persistence == RunPersistence::LocalDevelopment,
+    }
+}
+
+#[test]
+fn review_local_descriptor_policy_requires_local_development() {
+    let config = |physical_path: Option<&str>, persistence| {
+        run_budget(
+            physical_path.is_none(),
+            persistence,
+            Duration::from_secs(1),
+            BytePath::new(b"/".to_vec()).unwrap(),
+            umbra_core::Architecture::Aarch64,
+            "test-abi".to_owned(),
+        )
+    };
+    let local = config(Some("/local"), RunPersistence::LocalDevelopment);
+    let mounted = config(Some("/mounted"), RunPersistence::NfsClientFsync);
+    let routed = config(None, RunPersistence::NfsClientFsync);
+    assert_eq!(local.descriptor_floor, None);
+    assert!(local.local_descriptors);
+    assert_eq!(mounted.descriptor_floor, None);
+    assert!(!mounted.local_descriptors);
+    assert_eq!(routed.descriptor_floor, Some(DESCRIPTOR_FENCE));
+    assert!(!routed.local_descriptors);
+}
+
 /// One request identity per storage call, derived from the run's own.
 ///
 /// A backend may bind an operation id to the first idempotency key it was used
@@ -1496,16 +1537,17 @@ mod unix {
             Ok(abi) => abi,
             Err(e) => return Err(fail(namespace, run_id, e, true)),
         };
-        let budget = RunBudget {
-            // Renewal is serviced at every provider boundary, including ABI
-            // memory reads. Half the lease adds headroom; the admitted floor
-            // avoids near-zero renewal intervals between those boundaries.
-            renew_after: renewal_interval(lease.renew_after_millis),
-            cwd: command.cwd.clone(),
+        // Renewal is serviced at every provider boundary, including ABI
+        // memory reads. Half the lease adds headroom; the admitted floor
+        // avoids near-zero renewal intervals between those boundaries.
+        let budget = run_budget(
+            interpose,
+            spec.persistence,
+            renewal_interval(lease.renew_after_millis),
+            command.cwd.clone(),
             architecture,
             abi,
-            descriptor_floor: interpose.then_some(DESCRIPTOR_FENCE),
-        };
+        );
 
         #[cfg(feature = "test-managed-construction-failure")]
         if std::env::var("UMBRA_TEST_CONSTRUCTION_ORDER").as_deref() == Ok("failure_first") {
