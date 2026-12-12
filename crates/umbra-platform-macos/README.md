@@ -1205,6 +1205,16 @@ and unrelated twin metadata to survive, and the old-cache case requires a
 newly signed twin. Each test uses a fresh cache. Run these cases with
 `cargo test -p umbra-platform-macos --test sandbox_launch program_returns_stopped_handle -- --nocapture --test-threads=1`.
 
+The native CI step `Local twin launch answers` runs `--test twin_launch`
+with `UMBRA_INTEGRATION_REQUIRED=1` and `UMBRA_TWIN_FIXTURE` pointing to the
+compiled `umbra-twin.c`. Without the required gate the tests return early.
+Each run uses a fresh cache. Both shells must print their marker and exit 0.
+Missing and dangling programs must return 2, a non-executable must return
+13, and the next launch must print `twin: next launch`. PATH search must
+reach the second directory. The step also checks read-only and writable
+copies with and without quarantine, a fatal cache publication error and
+the distinction between local and nonlocal source lookup.
+
 The library test `rsp::tests::scan_selects_request_deadline_beyond_admission_window`
 selects a 25-second request over a five-second managed admission window, then
 shortens the live managed cutoff and requires the scan check to stop.
