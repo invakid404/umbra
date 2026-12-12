@@ -923,9 +923,8 @@ impl Supervisor {
             },
             _ => self.directory.clear()?,
         }
-        // Routed runs only. On a rewrite-backed run `descriptor_floor` is `None`
-        // and none of this executes, so that path reaches `resolve` exactly as it
-        // did before.
+        // Routed descriptors use the virtual table. Local directory operands
+        // require live identity validation before entering the same resolver.
         let routed = self
             .budget
             .as_ref()
