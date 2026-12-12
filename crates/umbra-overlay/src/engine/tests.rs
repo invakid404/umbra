@@ -1160,6 +1160,40 @@ fn rename_updates_source_and_destination_whiteouts_in_one_transaction() {
 }
 
 #[test]
+fn local_directory_record_survives_parent_materialization() {
+    let mut f = Fixture::new(&[(b"dir/file", b"data")]);
+    let path = root(b"dir").unwrap();
+    let object = f.overlay.lookup(&path).unwrap().0.object_id;
+    f.process.fds.insert(
+        TracedFd(3),
+        FdState {
+            filesystem: None,
+            object,
+            logical_path: Some(bytes(b"/dir")),
+            directory: true,
+            flags: OpenFlags::default(),
+            offset: 0,
+        },
+    );
+    f.overlay.parents(&root(b"dir/created").unwrap()).unwrap();
+    assert_eq!(
+        f.overlay
+            .resolve_path(&f.process, DirRef::Fd(TracedFd(3)), &bytes(b"file"), false)
+            .unwrap()
+            .as_bytes(),
+        b"dir/file"
+    );
+    f.process.fds.get_mut(&TracedFd(3)).unwrap().object = ObjectId(Uuid::new_v4());
+    assert_eq!(
+        f.overlay
+            .resolve_path(&f.process, DirRef::Fd(TracedFd(3)), &bytes(b"file"), false)
+            .unwrap_err()
+            .kind,
+        ErrorKind::StaleHandle
+    );
+}
+
+#[test]
 fn resolver_anchors_cwd_dirfd_and_refuses_escape_and_stale_descriptors() {
     let mut f = Fixture::new(&[(b"jail/dir/file", b"data")]);
     f.process.root = bytes(b"/jail");
