@@ -34,6 +34,8 @@ mod trace_compile_out {
 }
 
 pub mod capabilities;
+pub mod descriptor_identity;
+pub use descriptor_identity::{DescriptorIdentity, DescriptorInspection};
 #[doc(hidden)]
 pub mod cost_witness;
 #[cfg(unix)]

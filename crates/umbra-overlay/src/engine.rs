@@ -706,6 +706,7 @@ pub struct Overlay {
     /// reset precedes every read.
     whiteout_hit: bool,
     resolved_local_path: Option<StoragePath>,
+    local_directory_origins: BTreeMap<ObjectId, ObjectId>,
     resolved_local_destination: Option<Result<BytePath>>,
 }
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -964,6 +965,7 @@ impl Overlay {
             routed_cwd: None,
             whiteout_hit: false,
             resolved_local_path: None,
+            local_directory_origins: BTreeMap::new(),
             resolved_local_destination: None,
         }
     }
@@ -1203,7 +1205,10 @@ impl Overlay {
             )?;
             self.directory(&anchored)?;
             if let Some(object) = expected {
-                if self.lookup(&anchored)?.0.object_id != object {
+                let current = self.lookup(&anchored)?.0.object_id;
+                let materialized =
+                    !self.routed()? && self.local_directory_origins.get(&current) == Some(&object);
+                if current != object && !materialized {
                     return Err(error(ErrorKind::StaleHandle, "dirfd identity changed"));
                 }
             }
@@ -1715,8 +1720,14 @@ impl Overlay {
                 }
             } else {
                 let ancestor = self.shadow_parent_mode(&parent, &mut whiteout)?;
+                // Resolve the original identity before creating the store ancestor.
+                let origin = if ancestor.shadows_base_directory && !self.routed()? {
+                    Some(self.base().stat(&parent)?.object_id)
+                } else {
+                    None
+                };
                 let context = self.context()?;
-                self.storage.create(
+                let materialized = self.storage.create(
                     &context,
                     &parent,
                     &CreateOptions {
@@ -1724,6 +1735,10 @@ impl Overlay {
                         mode: ancestor.mode,
                     },
                 )?;
+                if let Some(origin) = origin {
+                    self.local_directory_origins
+                        .insert(materialized.stat.object_id, origin);
+                }
                 // Ownership after the create, because `CreateOptions` carries a
                 // mode and nothing else, and after `SHADOW_OWNER_BITS` has
                 // already been folded into that mode: a successful chown by an
@@ -2759,6 +2774,20 @@ fn success() -> ResolvedAction {
 }
 
 impl NamespaceResolver for Overlay {
+    fn local_cwd_path(
+        &mut self,
+        context: &ProcessContext,
+        dir: DirRef,
+        name: &BytePath,
+    ) -> Result<Option<BytePath>> {
+        let path = self.resolve_path_follow(context, dir, name, false, true)?;
+        let (stat, _) = self.lookup(&path)?;
+        if stat.kind != ObjectKind::Directory {
+            return Ok(None);
+        }
+        Ok(Some(logical(&path)?))
+    }
+
     fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
         // Every attempt consumes the binding, including idle failures and native routes.
         let readlink_buffer = self.readlink_buffer.take();
@@ -3979,6 +4008,18 @@ impl NamespaceSession for Overlay {
                 "action differs from resolved plan",
             ));
         }
+        // Capture provenance before journaling or materializing any storage.
+        let local_open = if !self.routed()? && matches!(plan.operation, FsOp::Open { .. }) {
+            let directory = absent(self.lookup(&plan.path))?
+                .filter(|(stat, _)| stat.kind == ObjectKind::Directory)
+                .map(|(stat, _)| stat.object_id);
+            Some(umbra_core::PreparedOpen {
+                logical_path: logical(&plan.path)?,
+                directory,
+            })
+        } else {
+            None
+        };
         let intent = if plan.mutation {
             Some(self.intent(&plan, operation)?)
         } else {
@@ -4383,6 +4424,7 @@ impl NamespaceSession for Overlay {
             Ok(PreparedAction {
                 operation_id: operation,
                 action: executable,
+                local_open,
             })
         })();
         if result.is_err() {

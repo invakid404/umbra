@@ -162,6 +162,13 @@ pub enum Request {
     EncodeStat(umbra_core::BlobStat),
     /// Encode logical filesystem metadata.
     EncodeFilesystemMetadata(umbra_core::FilesystemMetadata),
+    /// Path-free identity inspection in the current stopped owner.
+    InspectDescriptor {
+        /// Current stopped thread.
+        thread: ThreadId,
+        /// Native descriptor number.
+        descriptor: umbra_core::TracedFd,
+    },
 }
 /// Owned method results, including buffers copied only after response validation.
 #[derive(Serialize, Deserialize)]
@@ -204,6 +211,8 @@ pub enum Response {
     EncodedFilesystemMetadata(Vec<u8>),
     /// Prepared.
     Prepared(PreparedRewrite),
+    /// Path-free descriptor observation.
+    DescriptorInspection(umbra_core::DescriptorInspection),
 }
 /// Callback bound to the stopped task by the caller's TraceMemory adapter.
 #[derive(Serialize, Deserialize)]
@@ -574,6 +583,20 @@ impl TraceBackend for Control {
     }
 }
 impl TraceControl for Control {
+    fn inspect_descriptor(
+        &mut self,
+        thread: ThreadId,
+        descriptor: umbra_core::TracedFd,
+    ) -> Result<umbra_core::DescriptorInspection> {
+        match call(
+            &self.client,
+            &Request::InspectDescriptor { thread, descriptor },
+        )? {
+            Response::DescriptorInspection(inspection) => Ok(inspection),
+            _ => Err(protocol_error("platform.inspect_descriptor response")),
+        }
+    }
+
     fn prepare_local_host(
         &mut self,
         thread: ThreadId,
@@ -912,6 +935,9 @@ fn control_request(control: &mut dyn TraceControl, request: Request) -> Result<R
         Request::PrepareLocalHost { thread, operation } => control
             .prepare_local_host(thread, operation)
             .map(Response::Prepared),
+        Request::InspectDescriptor { thread, descriptor } => control
+            .inspect_descriptor(thread, descriptor)
+            .map(Response::DescriptorInspection),
         Request::MountTable => control.mount_table().map(Response::MountTable),
         Request::Resume(command) => control.resume(command).map(|()| Response::Unit),
         Request::Quiesce(process) => control.quiesce(process).map(Response::Quiesced),

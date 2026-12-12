@@ -5,6 +5,15 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Logical provenance resolved before a local open changes storage.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PreparedOpen {
+    /// Resolved logical pathname, with the open operation's link policy.
+    pub logical_path: crate::BytePath,
+    /// A directory's overlay object identity; absent for ordinary files.
+    pub directory: Option<crate::ObjectId>,
+}
+
 /// Runtime executable action after journaled preparation; never persistent identity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PreparedAction {
@@ -12,6 +21,8 @@ pub struct PreparedAction {
     pub operation_id: OperationId,
     /// Action.
     pub action: ResolvedAction,
+    /// Local open provenance captured before preparation changes storage.
+    pub local_open: Option<PreparedOpen>,
 }
 
 /// Confirmation of committed namespace metadata, distinct from a durability receipt.

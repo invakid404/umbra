@@ -239,6 +239,20 @@ pub trait SyscallAbi {
 
 /// Process-tree lifecycle operations required for checkpointing and safe shutdown.
 pub trait TraceControl: TraceBackend {
+    /// Inspect a descriptor while its owning thread and siblings remain stopped.
+    /// The provider verifies ownership of the stop; no pathname is returned.
+    fn inspect_descriptor(
+        &mut self,
+        _thread: ThreadId,
+        _descriptor: umbra_core::TracedFd,
+    ) -> Result<umbra_core::DescriptorInspection> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "platform.inspect_descriptor",
+            "backend cannot inspect native descriptors",
+        ))
+    }
+
     /// Prepare local host operands in task-owned scratch without namespace work.
     fn prepare_local_host(
         &mut self,

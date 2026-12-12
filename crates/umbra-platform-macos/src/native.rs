@@ -717,6 +717,7 @@ struct LiveSession {
     /// `pending`: the caller names the thread it is answering for, and
     /// `Session::thread` names whoever stopped last.
     entry: crate::ownership::Owned<BTreeMap<ThreadId, u64>>,
+    returned_syscall: Option<ThreadId>,
     registers: crate::ownership::Owned<Vec<(usize, usize)>>,
     scratch: crate::ownership::Owned<Vec<(u64, usize, usize)>>,
     /// The routing interposer this run loads, and **the image this session is
@@ -794,6 +795,7 @@ impl LiveSession {
             breaks: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "breaks"),
             pending: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "pending"),
             waiting: crate::ownership::Owned::new(vec![], pid as u64, "waiting"),
+            returned_syscall: None,
             entry: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "entry"),
             registers: crate::ownership::Owned::new(registers, pid as u64, "registers"),
             scratch: crate::ownership::Owned::new(vec![], pid as u64, "scratch"),
@@ -1101,6 +1103,7 @@ impl Session {
     /// Resume every thread when no return window is open.
     fn continue_run(&mut self) -> Result<()> {
         // A failed write may still have resumed the peer; its stop is outstanding.
+        self.returned_syscall = None;
         self.stopped = false;
         self.rsp.send("c")?;
         Ok(())
@@ -1132,6 +1135,7 @@ impl Session {
     /// the known residual tracked in #242. A bare `c` is still unsafe: it would
     /// release siblings into the unmediated window described above.
     fn continue_thread(&mut self, thread: ThreadId) -> Result<()> {
+        self.returned_syscall = None;
         self.stopped = false;
         self.rsp
             .send(&format!("vCont;c:{:x}", thread.0.native_id))?;
@@ -1574,6 +1578,7 @@ impl Session {
         #[cfg(feature = "signal-witness")]
         self.signal_probe("internal")?;
         loop {
+            self.returned_syscall = None;
             self.stopped = false;
             let reply = self.rsp.request("c");
             let consumed_stop = self.rsp.take_stop_evidence();
@@ -1673,6 +1678,7 @@ impl Session {
         // breakpoint below then catches the next call to it.
         self.temporary_breakpoint(notify)?;
         loop {
+            self.returned_syscall = None;
             self.stopped = false;
             let reply = self.rsp.request("c");
             let consumed_stop = self.rsp.take_stop_evidence();
@@ -3459,6 +3465,7 @@ impl MacosTraceBackend {
                 }
             }
             ReturnKind::Syscall => {
+                s.returned_syscall = Some(pending.thread);
                 self.events.push_back(TraceEvent::SyscallExit {
                     task: s.id,
                     thread: pending.thread,
@@ -3848,6 +3855,7 @@ impl MacosTraceBackend {
             }
             s.scratch.clear();
             s.entry.clear();
+            s.returned_syscall = None;
             s.exec_generation += 1;
             s.policy_exec_generation = s.exec_generation;
             let owner = s
@@ -5927,6 +5935,25 @@ impl TraceBackend for MacosTraceBackend {
     }
 }
 impl TraceControl for MacosTraceBackend {
+    fn inspect_descriptor(
+        &mut self,
+        thread: ThreadId,
+        descriptor: umbra_core::TracedFd,
+    ) -> Result<umbra_core::DescriptorInspection> {
+        let index = self.thread_index(thread)?;
+        let session = &self.sessions[index];
+        if !session.stopped
+            || !(session.entry.contains_key(&thread) || session.returned_syscall == Some(thread))
+        {
+            return Err(error(
+                "inspect descriptor",
+                "thread does not own a stopped syscall",
+            ));
+        }
+        crate::local_descriptor::query(session.id, descriptor)
+            .map_err(|cause| error("inspect descriptor", &cause.to_string()))
+    }
+
     fn prepare_local_host(
         &mut self,
         thread: ThreadId,
@@ -6924,6 +6951,7 @@ mod tests {
                         "pending",
                     ),
                     waiting: crate::ownership::Owned::new(vec![], later_id.0.native_id, "waiting"),
+                    returned_syscall: None,
                     entry: crate::ownership::Owned::new(
                         BTreeMap::new(),
                         later_id.0.native_id,

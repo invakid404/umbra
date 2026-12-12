@@ -70,6 +70,11 @@ int main(int argc, char **argv) {
             printf("dirfd: %s mkdirat answer=%d errno=%d\n", names[i], result, error);
             assert(result == -1);
         }
+        errno = 0;
+        int absent = openat(workspace, "dirfd-child", O_RDONLY);
+        int absent_errno = errno;
+        answer("non-directory calls left child absent", absent);
+        assert(absent == -1 && absent_errno == ENOENT);
         puts("dirfd: kinds complete");
         return 0;
     }
