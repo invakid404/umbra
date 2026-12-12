@@ -277,6 +277,14 @@ check host syscall relationships; routed descriptor results are compared
 byte-for-byte with the virtual filesystem contract. Path `statfs` remains native. Fork/exec phase markers use retained
 files to check mediated persistence independently of inherited stdout.
 
+## Local twin launches
+
+`umbra-twin.c` drives the platform's `twin_launch` tests. It checks plain
+spawn, spawn with file actions, exec and PATH search. After a refused launch
+the same caller launches `echo`; a failed spawn must leave no child. The
+`Local twin launch answers` step compiles the program and sets
+`UMBRA_TWIN_FIXTURE`. Each launch uses a fresh workspace, store and twin cache.
+
 ## Packed-spawn fixtures
 
 `umbra-userspace-spawn.c` and its separate child fixture exercise the experimental

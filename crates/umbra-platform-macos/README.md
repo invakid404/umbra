@@ -279,14 +279,27 @@ The M1 mechanisms named in the tracker spec are all present:
 
 1. **Resign twin cache** at `$HOME/Library/Caches/umbra/twins/trace-v2-<sha256>/<basename>`
    via `codesign -f -s - --entitlements … --preserve-metadata=identifier --options 0`.
-   New twins omit the download-origin attribute while retaining other copy
-   metadata. The original executable is unchanged. Removal errors other than
+   New twins omit the quarantine attribute. Even when it is absent, macOS
+   checks write permission before removal. If needed, Umbra adds owner write
+   permission to the fresh staged copy through signing, then restores its
+   mode before verification and publication. The original executable is
+   unchanged. Other extended attributes survive the copy; ACLs and file
+   flags such as compression need not survive copying and signing.
+   Removal errors other than
    an absent attribute fail launch with the attribute name and twin path.
    Re-signing preserves the identifier and resets original signing options,
    including hardened runtime. Cache metadata carries the policy version;
    both ordinary lookup and a cached executable passed directly are checked
    against the current policy. Older twins are rebuilt, and their old cache
-   folders are retained.
+   folders are retained. The cache key does not distinguish files with the
+   same name and bytes but different modes or attributes.
+
+   In local development, if host lookup of an absolute `execve` or
+   `posix_spawn` source returns `ENOENT`, the kernel receives an empty path.
+   The caller gets `ENOENT` and can continue a PATH search. This includes
+   dangling links and names visible only in the run's store. Other lookup
+   errors and failures building a twin still end the run. The first program,
+   bootstrap, mounted runs and routed runs still require a successful lookup.
    Entitlements match `experiments/gate-1/ent.plist`; a copy is shipped as
    `ent.plist` alongside `src/`.
    Both the cache root and each digest folder are created with mode `0700`,
