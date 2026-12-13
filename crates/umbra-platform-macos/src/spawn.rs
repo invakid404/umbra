@@ -227,6 +227,7 @@ fn padding(offset: usize) -> bool {
 /// `read` must either fill the entire requested buffer or return an error.
 /// Structural checks precede semantic refusal, regardless of flag order.
 pub(crate) fn decode(
+    local_development: bool,
     layout: &'static Layout,
     descriptor: &[u8],
     mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
@@ -298,11 +299,11 @@ pub(crate) fn decode(
         (0x0002, "SETPGROUP"),
         (0x0001, "RESETIDS"),
     ] {
-        if flags & bit != 0 {
+        if flags & bit != 0 && !(local_development && bit == 0x0002) {
             return Err(unsupported(format!("spawn unsupported attribute {name}")));
         }
     }
-    let unknown = flags & !(0x0004 | 0x0008 | 0x4000);
+    let unknown = flags & !(0x0002 | 0x0004 | 0x0008 | 0x4000);
     if unknown != 0 {
         return Err(unsupported(format!(
             "spawn unsupported attribute {:#06x}",
@@ -358,7 +359,7 @@ mod tests {
 
     fn group_request(
         layout: &'static Layout,
-        _local: bool,
+        local: bool,
         flags: u16,
         group: i32,
         field: Option<usize>,
@@ -372,7 +373,7 @@ mod tests {
         let mut descriptor = [0; DESCRIPTOR_BYTES];
         descriptor[..8].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
         descriptor[8..16].copy_from_slice(&4096u64.to_le_bytes());
-        decode(layout, &descriptor, |address, out| {
+        decode(local, layout, &descriptor, |address, out| {
             assert_eq!(address, 4096);
             out.copy_from_slice(&bytes);
             Ok(())
@@ -452,7 +453,7 @@ mod tests {
             let mut descriptor = [0u8; 144];
             descriptor[..8].copy_from_slice(&256u64.to_le_bytes());
             descriptor[8..16].copy_from_slice(&4096u64.to_le_bytes());
-            let error = decode(&CURRENT, &descriptor, |address, output| {
+            let error = decode(false, &CURRENT, &descriptor, |address, output| {
                 assert_eq!(address, 4096);
                 output.copy_from_slice(&bytes);
                 Ok(())
@@ -472,7 +473,10 @@ mod tests {
             let mut descriptor = [0u8; 144];
             descriptor[pair * 16..pair * 16 + 8].copy_from_slice(&16u64.to_le_bytes());
             descriptor[pair * 16 + 8..pair * 16 + 16].copy_from_slice(&0x5000u64.to_le_bytes());
-            let error = decode(&CURRENT, &descriptor, |_, _| panic!("extension read")).unwrap_err();
+            let error = decode(false, &CURRENT, &descriptor, |_, _| {
+                panic!("extension read")
+            })
+            .unwrap_err();
             assert!(error.to_string().contains("spawn unsupported extension"));
         }
     }
@@ -490,7 +494,7 @@ mod tests {
         let mut descriptor = [0u8; 144];
         descriptor[..8].copy_from_slice(&248u64.to_le_bytes());
         descriptor[8..16].copy_from_slice(&4096u64.to_le_bytes());
-        let error = decode(&SYNTHETIC, &descriptor, |_, output| {
+        let error = decode(false, &SYNTHETIC, &descriptor, |_, output| {
             output.copy_from_slice(&bytes);
             Ok(())
         })
@@ -522,7 +526,8 @@ mod tests {
         for (layout, expected_prefix, expected_length) in
             [(&LEGACY, 192, 248), (&CURRENT, 200, 256)]
         {
-            let snapshot = decode(layout, &[0; 144], |_, _| panic!("null pointers")).unwrap();
+            let snapshot =
+                decode(false, layout, &[0; 144], |_, _| panic!("null pointers")).unwrap();
             let plan = snapshot.backing_plan().unwrap();
             let bytes = snapshot.backing(0x1000).unwrap();
             assert_eq!(layout.kernel_prefix, expected_prefix);
@@ -544,8 +549,8 @@ mod tests {
 
     #[test]
     fn f247_concurrent_snapshots_retain_layout() {
-        let old = decode(&LEGACY, &[0; 144], |_, _| panic!("null")).unwrap();
-        let current = decode(&CURRENT, &[0; 144], |_, _| panic!("null")).unwrap();
+        let old = decode(false, &LEGACY, &[0; 144], |_, _| panic!("null")).unwrap();
+        let current = decode(false, &CURRENT, &[0; 144], |_, _| panic!("null")).unwrap();
         for address in [0, 0x1000, 0x2000] {
             SYNTHETIC_SELECTION.set(&CURRENT);
             assert_eq!(u64_at(&old.backing(address).unwrap(), 0), 248);
@@ -562,8 +567,8 @@ mod tests {
             id: "synthetic-distinct-revision",
             ..LEGACY
         };
-        let old = decode(&LEGACY, &[0; 144], |_, _| panic!("null")).unwrap();
-        let other = decode(&ALTERNATE, &[0; 144], |_, _| panic!("null")).unwrap();
+        let old = decode(false, &LEGACY, &[0; 144], |_, _| panic!("null")).unwrap();
+        let other = decode(false, &ALTERNATE, &[0; 144], |_, _| panic!("null")).unwrap();
         assert_eq!(old.backing(0).unwrap(), other.backing(0).unwrap());
         assert_ne!(
             old.canonical_plan().unwrap(),
@@ -595,7 +600,7 @@ mod tests {
         let mut descriptor = [0u8; 144];
         descriptor[..8].copy_from_slice(&256u64.to_le_bytes());
         descriptor[8..16].copy_from_slice(&4096u64.to_le_bytes());
-        let result = decode(&CURRENT, &descriptor, |address, output| {
+        let result = decode(false, &CURRENT, &descriptor, |address, output| {
             assert_eq!(address, 4096);
             assert_eq!(output.len(), bytes.len());
             output.copy_from_slice(&bytes);
@@ -611,7 +616,7 @@ mod tests {
         let mut descriptor = [0; DESCRIPTOR_BYTES];
         descriptor[..8].copy_from_slice(&(ATTRIBUTE_BYTES as u64).to_le_bytes());
         descriptor[8..16].copy_from_slice(&4096u64.to_le_bytes());
-        decode(&LEGACY, &descriptor, |address, output| {
+        decode(false, &LEGACY, &descriptor, |address, output| {
             assert_eq!(address, 4096);
             output.copy_from_slice(bytes);
             Ok(())
@@ -653,10 +658,12 @@ mod tests {
         let mut descriptor = [0; DESCRIPTOR_BYTES];
         descriptor[..8].copy_from_slice(&247u64.to_le_bytes());
         descriptor[8..16].copy_from_slice(&4096u64.to_le_bytes());
-        assert!(decode(&LEGACY, &descriptor, |_, _| panic!("must not read"))
-            .unwrap_err()
-            .to_string()
-            .contains("malformed packed descriptor"));
+        assert!(
+            decode(false, &LEGACY, &descriptor, |_, _| panic!("must not read"))
+                .unwrap_err()
+                .to_string()
+                .contains("malformed packed descriptor")
+        );
     }
 
     #[test]
@@ -706,7 +713,7 @@ mod tests {
         let mut descriptor = [0; DESCRIPTOR_BYTES];
         descriptor[16..24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
         descriptor[24..32].copy_from_slice(&8192u64.to_le_bytes());
-        decode(&LEGACY, &descriptor, |address, output| {
+        decode(false, &LEGACY, &descriptor, |address, output| {
             assert_eq!(address, 8192);
             output.copy_from_slice(bytes);
             Ok(())
@@ -789,17 +796,17 @@ mod tests {
             let mut descriptor = [0; DESCRIPTOR_BYTES];
             descriptor[..8].copy_from_slice(&size.to_le_bytes());
             descriptor[8..16].copy_from_slice(&pointer.to_le_bytes());
-            assert!(
-                decode(&LEGACY, &descriptor, |_, _| panic!("invalid pair read"))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("malformed packed descriptor")
-            );
+            assert!(decode(false, &LEGACY, &descriptor, |_, _| panic!(
+                "invalid pair read"
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("malformed packed descriptor"));
         }
         let mut descriptor = [0; DESCRIPTOR_BYTES];
         descriptor[..8].copy_from_slice(&248u64.to_le_bytes());
         descriptor[8..16].copy_from_slice(&4096u64.to_le_bytes());
-        assert!(decode(&LEGACY, &descriptor, |_, _| Err(crate::error(
+        assert!(decode(false, &LEGACY, &descriptor, |_, _| Err(crate::error(
             "read", "short"
         )))
         .unwrap_err()
@@ -813,7 +820,7 @@ mod tests {
             let mut descriptor = [0; DESCRIPTOR_BYTES];
             descriptor[pair * 16..pair * 16 + 8].copy_from_slice(&16u64.to_le_bytes());
             descriptor[pair * 16 + 8..pair * 16 + 16].copy_from_slice(&0x5000u64.to_le_bytes());
-            assert!(decode(&LEGACY, &descriptor, |_, _| panic!(
+            assert!(decode(false, &LEGACY, &descriptor, |_, _| panic!(
                 "extension must not be read"
             ))
             .unwrap_err()

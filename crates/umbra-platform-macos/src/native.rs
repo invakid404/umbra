@@ -2304,9 +2304,12 @@ impl MacosTraceBackend {
         s.task
             .read(get(&regs, 2)?, &mut descriptor)
             .map_err(|_| unsupported("spawn malformed packed descriptor"))?;
-        let snapshot = spawn::decode(layout, &descriptor, |address, output| {
-            s.task.read(address, output)
-        })?;
+        let snapshot = spawn::decode(
+            self.local_development,
+            layout,
+            &descriptor,
+            |address, output| s.task.read(address, output),
+        )?;
         if std::env::var_os("UMBRA_SPAWN_LOG").is_some() {
             eprintln!(
                 "spawn-policy flags={:#06x} actions={}",
@@ -6317,6 +6320,7 @@ mod tests {
         };
         let (barrier, auth) = spawn_barrier_fixture();
         let snapshot = spawn::decode(
+            false,
             &spawn::CURRENT,
             &[0; spawn::DESCRIPTOR_BYTES],
             |_, _| unreachable!(),
