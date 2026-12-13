@@ -114,6 +114,7 @@ impl PendingSpawns {
                     StartLookup::NotDirectory => Some(20),
                     StartLookup::Denied => Some(13),
                     StartLookup::Loop => Some(62),
+                    StartLookup::NameTooLong => Some(63),
                 };
                 failed = path.failure.is_some();
                 if failed {

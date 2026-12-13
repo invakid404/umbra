@@ -229,6 +229,17 @@ pub struct HostEntry {
     pub link: Option<BytePath>,
 }
 
+/// A starting-directory walk can reject a special entry without opening it
+/// or representing it as a stored object.
+pub enum StartEntry {
+    /// Directory or logical link to walk.
+    Stat(BlobStat),
+    /// A known non-directory, including a device.
+    NotDirectory,
+    /// The host rejected the component itself.
+    NameTooLong,
+}
+
 /// Read-only access to a supervisor-approved immutable base; no arbitrary host paths.
 /// Implementations must reject kernel symlink traversal and keep object bytes stable.
 /// Final logical symlinks may be exposed through stat/read_link for overlay expansion.
@@ -243,6 +254,10 @@ pub trait Base: Send {
     }
     /// Inspect an anchored logical object, returning NotFound for absence.
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat>;
+    /// Inspect a base component only for a local starting directory.
+    fn start_entry(&mut self, path: &StoragePath) -> Result<StartEntry> {
+        self.stat(path).map(StartEntry::Stat)
+    }
     /// Test search access to the selected directory before consuming `..`.
     fn can_search(&self, _directory: &PhysicalPath) -> Result<bool> {
         Err(unsupported("base cannot check local search access"))
@@ -2831,8 +2846,19 @@ impl Overlay {
         let mut links = 0;
         loop {
             let path = root(&parts.join(&b'/'))?;
-            let Some((stat, shadow)) = absent(self.lookup(&path))? else {
-                return Ok(Missing);
+            let (stat, shadow) = if let Some(stat) = self.shadow_stat(&path)? {
+                let context = self.context()?;
+                (logical_stat(self.storage.as_mut(), &context, stat)?, true)
+            } else {
+                if self.whiteouted(&path)? {
+                    return Ok(Missing);
+                }
+                match absent(self.base().start_entry(&path))? {
+                    None => return Ok(Missing),
+                    Some(StartEntry::NotDirectory) => return Ok(NotDirectory),
+                    Some(StartEntry::NameTooLong) => return Ok(NameTooLong),
+                    Some(StartEntry::Stat(stat)) => (stat, false),
+                }
             };
             if stat.kind == ObjectKind::LogicalSymlink {
                 links += 1;

@@ -37,7 +37,7 @@ use umbra_core::{
     ListCursor, ObjectId, ObjectKind, PhysicalPath, Result, StorageAnchor, StoragePath, UmbraError,
     MAX_DIRECTORY_ENTRIES, MAX_IO_BYTES,
 };
-use umbra_overlay::Base;
+use umbra_overlay::{Base, StartEntry};
 use uuid::Uuid;
 
 /// Largest approved workspace inventory accepted before a run starts.
@@ -332,6 +332,24 @@ fn not_found(operation: &str, path: &Path, e: std::io::Error) -> UmbraError {
 }
 
 impl Base for HostReadOnlyBase {
+    fn start_entry(&mut self, path: &StoragePath) -> Result<StartEntry> {
+        let host = self.host_path(path)?;
+        let metadata = match fs::symlink_metadata(&host) {
+            Ok(metadata) => metadata,
+            // Darwin ENAMETOOLONG below PATH_MAX on the unprefixed host
+            // name is a component error. Never translate storage errors.
+            #[cfg(target_os = "macos")]
+            Err(e) if e.raw_os_error() == Some(63) && host.as_os_str().len() < 1024 => {
+                return Ok(StartEntry::NameTooLong);
+            }
+            Err(e) => return Err(not_found("base.start_entry", &host, e)),
+        };
+        if !metadata.is_dir() && !metadata.is_symlink() {
+            return Ok(StartEntry::NotDirectory);
+        }
+        blob_stat(&metadata).map(StartEntry::Stat)
+    }
+
     fn can_search(&self, directory: &PhysicalPath) -> Result<bool> {
         // Looking up the directory itself checks only its parent. Ask the
         // kernel to traverse it, including permission class and ACL checks.

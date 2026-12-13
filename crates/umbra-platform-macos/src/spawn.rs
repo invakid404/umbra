@@ -175,7 +175,7 @@ impl Snapshot {
                 || path.target.contains(&0)
                 || path.target.len() > MAX_ACTIONS * 1024
                 || (failed && path.failure.is_some())
-                || !matches!(path.failure, None | Some(2 | 13 | 20 | 62))
+                || !matches!(path.failure, None | Some(2 | 13 | 20 | 62 | 63))
             {
                 return Err(malformed());
             }
