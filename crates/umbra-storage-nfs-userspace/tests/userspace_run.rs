@@ -134,6 +134,7 @@
 use std::ffi::OsString;
 #[path = "deadline_capture/mod.rs"]
 mod deadline_capture;
+mod routed_startup;
 #[path = "signals284/mod.rs"]
 mod signals284;
 #[path = "stdio201/mod.rs"]

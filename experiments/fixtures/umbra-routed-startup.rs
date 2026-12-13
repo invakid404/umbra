@@ -1,0 +1,127 @@
+//! Independent caller observations for routed startup. Keep failures visible even
+//! when another operation on the same descriptor succeeds.
+use std::ffi::{c_char, c_int, c_void, CStr};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+extern "C" {
+    fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char;
+    fn free(buf: *mut c_void);
+    fn flock(fd: c_int, op: c_int) -> c_int;
+    fn fchdir(fd: c_int) -> c_int;
+    fn unlinkat(fd: c_int, name: *const c_char, flags: c_int) -> c_int;
+    fn opendir(name: *const c_char) -> *mut c_void;
+    fn readdir(dir: *mut c_void) -> *mut c_void;
+    fn closedir(dir: *mut c_void) -> c_int;
+    fn __error() -> *mut c_int;
+}
+
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap()
+}
+
+fn cwd(expected: &Path) {
+    let mut bytes = expected.as_os_str().as_bytes().to_vec();
+    bytes.push(0);
+    let n = bytes.len();
+    for size in [n, n - 1, 0, n + 1, usize::MAX] {
+        let mut buf = vec![0x55u8; n + 2];
+        let ptr = buf.as_mut_ptr().cast();
+        let result = unsafe { getcwd(ptr, size) };
+        let error = if result.is_null() { errno() } else { 0 };
+        eprintln!(
+            "routed: getcwd size={size} errno={error} same={} exact={} guard={}",
+            result == ptr,
+            buf[..n] == bytes,
+            buf[n..] == [0x55; 2]
+        );
+    }
+    for size in [0, 1, usize::MAX] {
+        let result = unsafe { getcwd(std::ptr::null_mut(), size) };
+        if result.is_null() {
+            eprintln!("routed: allocated size={size} errno={}", errno());
+        } else {
+            unsafe {
+                eprintln!(
+                    "routed: allocated size={size} exact={}",
+                    CStr::from_ptr(result).to_bytes_with_nul() == bytes
+                );
+                free(result.cast());
+            }
+        }
+    }
+}
+
+fn listing() {
+    unsafe {
+        let dir = opendir(c".".as_ptr());
+        assert!(!dir.is_null());
+        *__error() = 0;
+        let first = readdir(dir);
+        let err = *__error();
+        eprintln!("routed: readdir entry={} errno={err}", !first.is_null());
+        assert_eq!(closedir(dir), 0);
+    }
+    for pass in 0..2 {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(".").unwrap() {
+            match entry {
+                Ok(e) => entries.push((e.file_name(), e.file_type().unwrap().is_dir())),
+                Err(e) => {
+                    eprintln!("routed: read_dir pass={pass} errno={:?}", e.raw_os_error());
+                    return;
+                }
+            }
+        }
+        entries.sort();
+        eprintln!("routed: read_dir pass={pass} EOF {entries:?}");
+    }
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args_os().collect();
+    let root = Path::new(&args[2]).parent().unwrap();
+    match args[1].to_str().unwrap() {
+        "cwd" => cwd(root),
+        "rust" => match std::env::current_dir() {
+            Ok(path) => eprintln!("routed: current_dir exact={}", path == root),
+            Err(e) => eprintln!("routed: current_dir errno={:?}", e.raw_os_error()),
+        },
+        "shadow" => {
+            fs::create_dir("child")?;
+            let dir = File::open("child")?;
+            std::env::set_current_dir("child")?;
+            cwd(&root.join("child"));
+            std::env::set_current_dir(root)?;
+            assert_eq!(unsafe { fchdir(dir.as_raw_fd()) }, 0);
+            cwd(&root.join("child"));
+            fs::write("first", b"child bytes")?;
+        }
+        "list" => {
+            // Darwin AT_FDCWD; the routed platform observes the *at entry.
+            if unsafe { unlinkat(-2, c"hidden".as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            fs::create_dir("child")?;
+            fs::write("added", b"added bytes")?;
+            listing();
+        }
+        "lock" => {
+            let mut first = File::open("seed.txt")?;
+            let second = File::open("seed.txt")?;
+            let mut bytes = [0; 5];
+            first.read_exact(&mut bytes)?;
+            assert_eq!(&bytes, b"seed\n");
+            for (file, op) in [(&first, 1), (&second, 5), (&first, 8), (&second, 8)] {
+                let result = unsafe { flock(file.as_raw_fd(), op) };
+                let err = if result == -1 { errno() } else { 0 };
+                eprintln!("routed: flock op={op} result={result} errno={err}");
+            }
+        }
+        _ => unreachable!(),
+    }
+    fs::write(&args[2], b"complete")
+}

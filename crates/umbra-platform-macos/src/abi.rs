@@ -1529,6 +1529,35 @@ mod tests {
         assert_eq!(memory.reads, 0);
     }
 
+    #[test]
+    fn interpose_getcwd_opcode() {
+        let mut memory = strings();
+        let decode = |op, memory: &mut Memory| {
+            DarwinArm64Abi.decode_entry(&entry(INTERPOSE_TRAP, [op, 4096, 32, 0, 0]), memory)
+        };
+        let cwd = decode(6, &mut memory);
+        eprintln!("routed: getcwd opcode {cwd:?}");
+        assert_eq!(cwd.unwrap(), Some(FsOp::GetCwd));
+        assert_eq!(
+            decode(5, &mut memory).unwrap(),
+            Some(FsOp::GetDescriptorFlags { fd: TracedFd(4096) })
+        );
+        assert!(decode(7, &mut memory).is_err());
+        assert_eq!(memory.reads, 0);
+    }
+
+    #[test]
+    fn interpose_getcwd_buffer() {
+        for size in [0, 1025, 0x1_0000_0001, u64::MAX] {
+            let regs = entry(INTERPOSE_TRAP, [6, 0x1234, size, 0, 0]);
+            let buffer = DarwinArm64Abi.io_buffer(&regs);
+            eprintln!("routed: getcwd size={size} buffer={buffer:?}");
+            let buffer = buffer.unwrap().unwrap();
+            assert_eq!(buffer.address, 0x1234);
+            assert_eq!(buffer.length, u32::try_from(size).unwrap_or(u32::MAX));
+        }
+    }
+
     struct Memory {
         base: u64,
         data: Vec<u8>,
