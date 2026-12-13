@@ -236,8 +236,6 @@ pub enum StartEntry {
     Stat(BlobStat),
     /// A known non-directory, including a device.
     NotDirectory,
-    /// The host rejected the component itself.
-    NameTooLong,
 }
 
 /// Read-only access to a supervisor-approved immutable base; no arbitrary host paths.
@@ -261,6 +259,10 @@ pub trait Base: Send {
     /// Test search access to the selected directory before consuming `..`.
     fn can_search(&self, _directory: &PhysicalPath) -> Result<bool> {
         Err(unsupported("base cannot check local search access"))
+    }
+    /// Does the selected directory reject this component for length?
+    fn start_name_too_long(&self, _directory: &PhysicalPath, _name: &[u8]) -> bool {
+        false
     }
     /// Read a logical target without following the final component.
     fn read_link(&mut self, _path: &StoragePath) -> Result<BytePath> {
@@ -2856,7 +2858,6 @@ impl Overlay {
                 match absent(self.base().start_entry(&path))? {
                     None => return Ok(Missing),
                     Some(StartEntry::NotDirectory) => return Ok(NotDirectory),
-                    Some(StartEntry::NameTooLong) => return Ok(NameTooLong),
                     Some(StartEntry::Stat(stat)) => (stat, false),
                 }
             };
@@ -2905,6 +2906,9 @@ impl Overlay {
                         if parts.len() > boundary.len() {
                             parts.pop();
                         }
+                    }
+                    _ if self.base().start_name_too_long(&directory, &component) => {
+                        return Ok(NameTooLong);
                     }
                     _ => parts.push(component),
                 }

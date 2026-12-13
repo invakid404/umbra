@@ -334,20 +334,28 @@ fn not_found(operation: &str, path: &Path, e: std::io::Error) -> UmbraError {
 impl Base for HostReadOnlyBase {
     fn start_entry(&mut self, path: &StoragePath) -> Result<StartEntry> {
         let host = self.host_path(path)?;
-        let metadata = match fs::symlink_metadata(&host) {
-            Ok(metadata) => metadata,
-            // Darwin ENAMETOOLONG below PATH_MAX on the unprefixed host
-            // name is a component error. Never translate storage errors.
-            #[cfg(target_os = "macos")]
-            Err(e) if e.raw_os_error() == Some(63) && host.as_os_str().len() < 1024 => {
-                return Ok(StartEntry::NameTooLong);
-            }
-            Err(e) => return Err(not_found("base.start_entry", &host, e)),
-        };
+        let metadata =
+            fs::symlink_metadata(&host).map_err(|e| not_found("base.start_entry", &host, e))?;
         if !metadata.is_dir() && !metadata.is_symlink() {
             return Ok(StartEntry::NotDirectory);
         }
         blob_stat(&metadata).map(StartEntry::Stat)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_name_too_long(&self, directory: &PhysicalPath, name: &[u8]) -> bool {
+        // Check before the store lookup: a materialized parent can otherwise
+        // turn a bad caller name into a storage failure. Byte count alone
+        // cannot decide whether the filesystem accepts a multibyte name.
+        if name.len() <= 255 {
+            return false;
+        }
+        let path = Path::new(std::ffi::OsStr::from_bytes(directory.0.as_bytes()))
+            .join(std::ffi::OsStr::from_bytes(name));
+        // Below Darwin PATH_MAX, ENAMETOOLONG cannot be due to our prefix.
+        // Leave all other outcomes to the ordinary overlay lookup.
+        path.as_os_str().len() < 1024
+            && fs::symlink_metadata(path).is_err_and(|e| e.raw_os_error() == Some(63))
     }
 
     fn can_search(&self, directory: &PhysicalPath) -> Result<bool> {
