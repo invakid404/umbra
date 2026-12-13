@@ -1,0 +1,23 @@
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "support/twinsign.rs"]
+mod twinsign;
+
+#[test]
+fn twinsign_routed_exec() {
+    twinsign::check("exec", false, true);
+}
+
+#[test]
+fn twinsign_routed_spawn() {
+    twinsign::check("spawn", false, true);
+}
+
+#[test]
+fn twinsign_routed_actions() {
+    twinsign::check("action", false, true);
+}
+
+#[test]
+fn twinsign_routed_link() {
+    twinsign::check("exec", true, true);
+}

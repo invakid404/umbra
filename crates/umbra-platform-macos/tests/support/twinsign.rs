@@ -1,0 +1,151 @@
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    os::unix::{ffi::OsStrExt, fs::symlink},
+    path::Path,
+    process::Command,
+};
+
+fn bytes(path: &Path) -> &[u8] {
+    path.as_os_str().as_bytes()
+}
+
+fn provider(bin: &Path, name: &str, caps: &[&str], options: Option<Value>) -> Value {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(name)
+        .join("provider.json");
+    let mut desc: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    desc["executable"] = json!(bytes(&bin.join(name)));
+    desc["capabilities"] = json!(caps);
+    desc["options"] = json!(
+        options
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default()
+    );
+    desc
+}
+
+pub fn check(kind: &str, link: bool, routed: bool) {
+    if env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
+        eprintln!("twinsign: requires the self-hosted integration job");
+        return;
+    }
+    let bin = env::current_exe().unwrap();
+    let bin = bin.parent().unwrap().parent().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let cache = tempfile::tempdir_in(&root).unwrap();
+    let state = root.join("state");
+    fs::create_dir(&work).unwrap();
+    let launcher = bin.join("twinsign");
+    let source = bin.join("twinsign.sh");
+    let original = fs::read(&source).unwrap();
+    let script = if link {
+        let alias = root.join("script link");
+        symlink(&source, &alias).unwrap();
+        alias
+    } else {
+        source.clone()
+    };
+    let args = [&launcher, Path::new(kind), &script, &work];
+    let native = Command::new(&launcher)
+        .current_dir(&work)
+        .args(&args[1..])
+        .output()
+        .unwrap();
+    let mut run = Command::new(bin.join("umbra"));
+    let registry = root.join("registry.json");
+    run.arg("run")
+        .arg("--registry")
+        .arg(&registry)
+        .arg("--workspace")
+        .arg(&work);
+    let mut caps = vec![
+        "sandboxed-stopped-launch-v1",
+        "experimental-syscall-rewrite-v1",
+    ];
+    let storage = if routed {
+        caps.push("experimental-userspace-interpose-v1");
+        run.arg("--state-dir").arg(&state);
+        let endpoint = env::var("UMBRA_NFS_RAW_FIXTURE").unwrap();
+        let (host, port) = endpoint.rsplit_once(':').unwrap();
+        let config = json!({
+            "host": host.as_bytes(), "port": port.parse::<u16>().unwrap(),
+            "export": b"umbra", "run_parent": b"runs", "root_anchor": b"root",
+            "control_anchor": b"control", "deadline": {"millis": 10000}
+        });
+        provider(
+            bin,
+            "umbra-storage-nfs-userspace",
+            &["userspace-nfsv4-v1", "experimental-userspace-routing-v1"],
+            Some(json!(serde_json::to_vec(&config).unwrap())),
+        )
+    } else {
+        run.arg("--local-dev");
+        provider(
+            bin,
+            "umbra-storage-local",
+            &["local-development-v1", "experimental-open-rewrite-v1"],
+            Some(json!(bytes(&state))),
+        )
+    };
+    let config = json!({
+        "timeout_ms": if routed {14999} else {29999},
+        "providers": {
+            "platform": provider(bin, "umbra-platform-macos", &caps, Some(json!({"twin_cache": cache.path()}))),
+            "journal": provider(bin, "umbra-journal-file", &[], None),
+            "storage": storage
+        }
+    });
+    fs::write(&registry, config.to_string()).unwrap();
+    let actual = run
+        .args(["--experimental", "--"])
+        .args(args)
+        .output()
+        .unwrap();
+    for (layer, result) in [("native", &native), ("supervised", &actual)] {
+        println!(
+            "twinsign: {layer} {:?} stdout={:?} stderr={:?}",
+            result.status.code(),
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let exec = kind == "exec";
+    let request = format!("twinsign: request {kind} {}\n", script.display());
+    let mut expected = request.clone();
+    if kind == "action" {
+        expected.push_str("twinsign: fd7\n");
+    }
+    expected.push_str(&format!(
+        "twinsign: child {} {kind} env=twin cwd={}\n",
+        script.display(),
+        work.display()
+    ));
+    if !exec {
+        expected.push_str("twinsign: waited 37\n");
+    }
+    assert_eq!(native.stdout, expected.as_bytes());
+    assert_eq!(native.status.code(), Some(if exec { 37 } else { 0 }));
+    assert!(native.stderr.is_empty());
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(script.canonicalize().unwrap(), source);
+    let errors = String::from_utf8_lossy(&actual.stderr);
+    assert!(!errors.contains("missing twin entitlement"));
+    if routed {
+        // Qualified only up to the device refusal tracked in #368.
+        assert_eq!(actual.stdout, request.as_bytes());
+        assert_eq!(actual.status.code(), Some(1));
+        assert!(errors.contains("UnsupportedCapability during base.stat: /dev/tty: special host entry (character device) is unsupported"));
+    } else {
+        assert_eq!(actual.stdout, native.stdout);
+        assert_eq!(actual.status.code(), Some(i32::from(exec)));
+        assert!(errors.contains(if exec {
+            "finished: Some(Code(37)) after 1 process exits"
+        } else {
+            "finished: Some(Code(0)) after 2 process exits"
+        }));
+    }
+}

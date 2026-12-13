@@ -1,5 +1,7 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod support;
+#[path = "support/twinsign.rs"]
+mod twinsign;
 mod zombies;
 use std::{
     collections::BTreeMap,
@@ -2525,4 +2527,24 @@ fn fchmodat_traced_matches_native() {
     );
     let _ = std::fs::remove_dir_all(&base);
     assert_no_launchd_zombie(since, &[(process.0 .0.native_id as i32, None)]);
+}
+
+#[test]
+fn twinsign_exec() {
+    twinsign::check("exec", false, false);
+}
+
+#[test]
+fn twinsign_spawn() {
+    twinsign::check("spawn", false, false);
+}
+
+#[test]
+fn twinsign_spawn_actions() {
+    twinsign::check("action", false, false);
+}
+
+#[test]
+fn twinsign_refusal() {
+    twinsign::check("exec", true, false);
 }
