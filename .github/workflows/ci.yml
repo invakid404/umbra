@@ -301,6 +301,8 @@ jobs:
         run: cargo test -p umbra-overlay --test special_mount_resolution -- --nocapture
       - name: Special mount write invariant
         run: cargo test -p umbra-supervisor --lib sandbox -- --nocapture
+      - name: Starting directory policy and packed actions
+        run: cargo test -p umbra-overlay -p umbra-supervisor -p umbra-platform-macos --lib chdir_ -- --nocapture
       - name: Check packed spawn process group answers
         if: runner.os == 'macOS'
         run: cargo test -p umbra-platform-macos --lib spawn::tests::pgroup_ -- --nocapture
@@ -733,6 +735,18 @@ jobs:
           clang -arch arm64 -O1 -Wall -Wextra -Werror experiments/fixtures/umbra-fix-205-exitwin.c -o "$fixture_dir/umbra-fix-205-exitwin"
           codesign --force --sign - --entitlements experiments/fixtures/umbra-fix-205-exitwin.entitlements "$fixture_dir/umbra-fix-205-exitwin"
           echo "UMBRA_FIX205_EXITWIN=$fixture_dir/umbra-fix-205-exitwin" >> "$GITHUB_ENV"
+      - name: Build starting directory fixture
+        run: |
+          fixture="$RUNNER_TEMP/umbra-chdir-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          clang -arch arm64 -O0 -Wall -Werror experiments/fixtures/umbra-chdir.c -o "$fixture"
+          echo "UMBRA_CHDIR_FIXTURE=$fixture" >> "$GITHUB_ENV"
+          echo "UMBRA_CHDIR_BIN=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV"
+      - name: Qualify local starting directory
+        run: |
+          for tool in umbra umbra-platform-macos umbra-storage-local umbra-journal-file; do
+            test -x "$UMBRA_CHDIR_BIN/$tool"
+          done
+          cargo test -p umbra-platform-macos --test spawn_chdir -- --nocapture --test-threads=1
       - name: Build readlink local providers
         run: cargo build --release -p umbra-platform-macos -p umbra-storage-local -p umbra-journal-file
       - name: Local twin launch answers

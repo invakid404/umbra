@@ -22,11 +22,54 @@ pub use umbra_storage::{
     ApprovedBaseObject, RequestContext, Storage, StorageCapabilities, StoragePath,
 };
 
+/// A checked binding in a local run. A materialized directory can have
+/// different logical and kernel identities.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StartingDirectory {
+    /// Canonical name in the run's view.
+    pub logical: BytePath,
+    /// Identity of the visible directory.
+    pub object: umbra_core::ObjectId,
+    /// Absolute kernel name.
+    pub physical: umbra_core::PhysicalPath,
+    /// Identity to compare with the stopped child.
+    pub kernel_object: umbra_core::ObjectId,
+}
+
+/// Caller errors are distinct from a failed lookup service.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StartLookup {
+    /// A visible directory.
+    Found(StartingDirectory),
+    /// A missing component or whiteout.
+    Missing,
+    /// A component was not a directory.
+    NotDirectory,
+    /// Search permission was denied.
+    Denied,
+    /// Link traversal exceeded the limit.
+    Loop,
+    /// The caller supplied a component the host rejected for length.
+    NameTooLong,
+}
+
 /// Object-safe namespace contract from the handoff.
 ///
 /// Resolution produces a plan; it must not copy up, change whiteouts, or perform
 /// any other unjournaled mutation. The supervisor must deny/stop on an error.
 pub trait NamespaceResolver {
+    /// Look up a local spawn operand without staging an operation.
+    fn starting_directory(
+        &mut self,
+        _context: &ProcessContext,
+        _path: &BytePath,
+    ) -> Result<StartLookup> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "namespace.spawn",
+            "no local starting directory lookup",
+        ))
+    }
     /// Resolve a candidate for publication after a native cwd change succeeds.
     /// Lookup failure does not determine the native call's answer.
     fn local_cwd_path(
@@ -469,8 +512,8 @@ pub fn components(path: &BytePath) -> impl Iterator<Item = Component<'_>> {
 
 mod engine;
 pub use engine::{
-    Base, DirectoryEncoder, EncodedDirectory, HostEntry, Overlay, SessionConfig, StatEncoder,
-    StorageBase, MAX_SYMLINK_EXPANSIONS,
+    Base, DirectoryEncoder, EncodedDirectory, HostEntry, Overlay, SessionConfig, StartEntry,
+    StatEncoder, StorageBase, MAX_SYMLINK_EXPANSIONS,
 };
 
 #[cfg(test)]

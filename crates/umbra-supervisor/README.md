@@ -2,7 +2,9 @@
 
 Synchronous run composition and the debug-control event loop. Runtime
 dependencies include `umbra-core`, the five contracts, and, on macOS,
-`umbra-isolation` for managed process ownership.
+`umbra-isolation` for managed process ownership. On macOS the supervisor
+also uses `rustix` and `libc` only for the read-only check of long names
+in a local spawn's starting directory.
 `umbra-storage-local` and `umbra-journal-file` are dev-dependencies: the
 integration tests bind a real overlay over real storage on tempdirs, and build a
 run's durable journal state directly before reopening it. The reopen suite skips
@@ -495,7 +497,19 @@ is not implemented.
 
 `base::HostReadOnlyBase` serves the overlay's base layer as a read-only view of
 the host filesystem, mapping logical paths back to host paths. Directory pages
-skip unrepresentable special entries and advance past them. In local mode,
+skip unrepresentable special entries and advance past them. For a local
+spawn's starting directory, `start_entry` identifies special entries as
+non-directories without opening them. `can_search` asks the kernel to
+traverse the selected directory with the caller's permissions.
+
+On macOS, for a component over 255 bytes, `start_name_too_long` uses
+`rustix::fs::open` with `libc::O_SEARCH` to open the selected directory
+for search. If that open fails, the run stops. `rustix::fs::statat` then
+checks the bare name relative to the directory without following a final
+symlink. Only `ENAMETOOLONG` from that lookup gives the caller errno 63.
+A store prefix that makes the full path too long cannot supply that answer.
+
+In local mode,
 resolved devfs operations go to the program's kernel before namespace preparation:
 no operation ID, shadow mutation or journal record is created. The sandbox grants
 writes to the run root and devfs objects by filesystem name, without a `/dev`
@@ -577,6 +591,14 @@ the run, parent, thread, exec generation, request sequence and immutable plan.
 The supervisor checks actions in caller order: the first unsupported opcode or
 operand in the virtual descriptor table supplies the refusal. Structural and
 attribute validation still precede these checks in the platform.
+Only local development without interposition accepts CHDIR. The supervisor
+looks up the actions in order using a private copy of the parent's directory.
+It sends replacements before authorization and saves the final logical directory
+with the pending spawn. Before publishing the child it checks that the binding
+still matches. An absolute start can establish a verified directory even if the
+parent's is uncertain. An abort discards the candidate; a plain child inherits
+both the parent's directory and its verification state.
+
 Before Ready it applies the child's logical inheritance policy, retaining
 shared open file descriptions and pruning close-on-exec descriptors (or all
 logical descriptors for CLOEXEC_DEFAULT). A kernel error consumes the pending

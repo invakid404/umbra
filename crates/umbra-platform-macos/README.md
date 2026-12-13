@@ -148,8 +148,8 @@ It adds no default production logging. Provider-loss limitations in #198 and
 The bounded packed-descriptor path admits kernel-only CLOSE, DUP2 and INHERIT
 file actions, plus initialized default attributes, SETSIGDEF, SETSIGMASK and
 CLOEXEC_DEFAULT. The supervisor authorizes each immutable plan against the
-parent's logical descriptor table. Actions touching virtual descriptors, path
-actions, RESETIDS and other unadmitted extensions fail closed.
+parent's logical descriptor table. Actions touching virtual descriptors, OPEN,
+FCHDIR, FILEPORT_DUP2, RESETIDS and other unadmitted extensions fail closed.
 
 In local development without interposition, SETPGROUP passes the requested
 process group to the kernel at spawn. Zero starts a group led by the child;
@@ -165,6 +165,30 @@ for the caller's own group in the measured cases. The run's checks follow the
 child and debugger by PID and start time through retirement or forced teardown.
 Routed, mounted and interposed launches still refuse SETSID. The routed Codex
 E8 request hits that refusal before its CHDIR action.
+
+CHDIR is admitted only in local development without interposition, with both
+provider and supervisor agreement. Mounted NFS, routed runs and interposed
+local runs still refuse it. A child starts in the requested directory of the
+run's view. `getcwd` or `pwd` may show a physical store path for a directory
+the run created. After a write, `getcwd` can also show the store copy of an
+existing directory, even in a plain child whose kernel directory is still
+on the host. Relative file calls use the logical directory.
+
+The provider keeps the captured path through its terminator and builds a
+private action list from the supervisor's ordered replacements. A failed
+lookup occupies its original slot so an earlier bad descriptor can win.
+At the root, `..` stays there. Each directory requires search access even
+before `..` (`EACCES` on denial). Missing names return `ENOENT` and
+non-directories, including devices, return `ENOTDIR`. For a component over
+255 bytes, the host checks the name relative to the selected directory
+before the store lookup. Only `ENAMETOOLONG` from that component check
+goes back to the caller. A path made too long by a store prefix still
+stops the run.
+A long replacement splits at component boundaries. If the result exceeds
+`MAX_ACTIONS` (64) or the backing capacity, execution stops before launch.
+The run also stops on a relative start from an unverified directory, a
+binding replaced before release, or an unavailable namespace (including a
+pending local operation). There is no retry or fallback to the caller's path.
 
 After structural and attribute validation, unsupported opcodes retain their
 positions in the captured plan. The supervisor selects the first unsupported
@@ -201,7 +225,8 @@ The legacy row deliberately keeps its original single-library admission rule;
 missing C-library evidence is not a wildcard in the current row. The shared decoder
 reject nondefault conclave memory limits. Current-profile alignment gaps remain
 zero-required; only source-established legacy padding is normalized. CLOSE,
-DUP2 and INHERIT remain the only admitted actions.
+DUP2 and INHERIT are common to both modes. Local CHDIR needs a terminator
+inside the path field, before the final record padding.
 
 Requalification after an update starts with refusal. Record the full host tuple,
 both library UUIDs, named published XNU tag (or explicitly state its absence),
@@ -1235,6 +1260,16 @@ registration and read failures. It requires the observer to collect the
 simulated CLI, close the lifetime writer and collect the simulated owner
 in order, then exit 58 without reporting good samples.
 
+`tests/spawn_chdir.rs` runs on macOS ARM64 with debugger permission.
+The `Qualify local starting directory` step sets `UMBRA_INTEGRATION_REQUIRED=1`,
+points `UMBRA_CHDIR_BIN` at the directory containing the CLI and providers,
+and sets `UMBRA_CHDIR_FIXTURE` to the compiled `experiments/fixtures/umbra-chdir.c`.
+Without the integration gate the tests return early. Each run prints `chdir:`
+lines before checking the kernel directory, relative file reads and writes,
+the parent's directory and a later plain child. Error cases check the spawn
+answer and continuation. The descriptor form must still stop with
+`spawn unsupported action FCHDIR`.
+
 `tests/sandbox_launch.rs` requires macOS arm64, debugger permission and
 `UMBRA_INTEGRATION_REQUIRED=1`. Its image regressions build small programs
 with runtime signing, synthetic download-origin metadata, an executable
@@ -1910,5 +1945,5 @@ pathname. Existing fcntl interposition and syscall decoding are unchanged.
 Library calls remain the supported interception boundary. Raw `__vfork` child
 enrollment and `__mac_execve` new-image mediation are existing limits; validating
 a descriptor does not enroll a child or prepare an executable twin. Per-thread
-cwd calls are not handled by the process-wide cwd model. Spawn chdir/fchdir file
-actions retain their existing refusal.
+cwd calls are not handled by the process-wide cwd model. Spawn FCHDIR stays
+refused. Spawn CHDIR is admitted only in local development without interposition.

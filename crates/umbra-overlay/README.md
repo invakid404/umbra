@@ -967,6 +967,11 @@ executable regular-file MVP, not complete POSIX coverage.
 <!-- memoria:section id="validation" files="src/engine/tests.rs src/engine/tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Validation
 
+`cargo test -p umbra-overlay --lib chdir_origin_and_pending_operation`
+checks that a pending operation stops lookup, a materialized directory retains
+its base identity through an alias, and a replaced base or lost origin selects
+the store directory. It needs no supervised child.
+
 `cargo test -p umbra-overlay --test special_mount_resolution` exercises the
 injected mount snapshot, logical traversal, descriptor-alias boundary, ordinary
 error ordering, and absence of storage/journal effects for native outcomes.
@@ -1126,6 +1131,15 @@ agree on one logical path. Successful removal retires the link before the
 store can reuse the object ID. Rollback leaves ancestors over live base
 directories in place. Renamed or unlinked open-directory lifetime remains
 a limitation of path-based resolution.
+
+`starting_directory` walks a local spawn path through links and whiteouts
+without preparing a mutation. It asks the base to check search access to
+each selected directory before advancing, even for `..`. At the root, `..`
+stays there. The walk returns the logical directory and the kernel
+directory to use. For a materialized directory it selects the base only if
+the recorded origin still matches the base object. Without that proof it
+uses the visible store copy. A pending operation or recovery state stops the
+lookup; neither is a missing name.
 
 `local_cwd_path` supplies a candidate without preparing a mutation.
 In local development mode, failed native `chdir` or `fchdir` keeps the prior cwd state. Success publishes a verified logical cwd when available. Any other success marks cwd unverified and later cwd-relative access stops. Store-only cwd changes, native
