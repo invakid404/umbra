@@ -1211,6 +1211,17 @@ UMBRA_TEST_FIXTURE_PATH=<abs> UMBRA_TEST_REDIRECT_ROOT=<abs> \
 <!-- memoria:section id="test-coverage" files="tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Test coverage
 
+`tests/session_spawn.rs` requires macOS arm64, debugger permission and
+`UMBRA_INTEGRATION_REQUIRED=1`. Build the workspace binaries with
+`umbra-platform-macos/retirement-witness,umbra-platform-macos/shutdown-witness`
+and set `UMBRA_SESSION_CLI` to the absolute path of the built `umbra`.
+Run `cargo test -p umbra-platform-macos --features retirement-witness,shutdown-witness --test session_spawn -- --nocapture --test-threads=1`.
+The tests compare local and native answers, check private file readback
+after parent exit, and require confirmed child exit and debugger collection.
+The terminal and SID 1 cases check for HUP and CONT with stopped peers.
+The latter requires launchd's session; `UMBRA_REQUIRE_SID1=1` makes a
+different session a failure instead of skipping that case.
+
 `tests/sandbox_launch.rs` requires macOS arm64, debugger permission and
 `UMBRA_INTEGRATION_REQUIRED=1`. Its image regressions build small programs
 with runtime signing, synthetic download-origin metadata, an executable
