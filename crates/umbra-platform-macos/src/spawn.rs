@@ -382,11 +382,7 @@ pub(crate) fn decode_for_mode(
         return Err(unsupported("spawn unsupported attribute field 2"));
     }
     let flags = u16::from_le_bytes(attributes[..2].try_into().unwrap());
-    let local_flags = if local {
-        0x0400 | 0x0002
-    } else {
-        0
-    };
+    let local_flags = if local { 0x0400 | 0x0002 } else { 0 };
     for (bit, name) in [
         (0x0040, "SETEXEC"),
         (0x0080, "START_SUSPENDED"),
