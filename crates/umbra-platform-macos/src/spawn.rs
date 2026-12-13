@@ -626,6 +626,18 @@ mod tests {
     }
 
     #[test]
+    fn chdir_bytes_and_digest() {
+        let mut bytes = action_plan(&[(5, 0, 0)]);
+        bytes[16..20].copy_from_slice(b"src\0");
+        let capture = |input: &[u8]| actions(input).unwrap().canonical_plan().unwrap();
+        let original = capture(&bytes);
+        bytes[20..].fill(0xaa);
+        assert_eq!(original, capture(&bytes));
+        bytes[16] = b'S';
+        assert_ne!(original, capture(&bytes));
+    }
+
+    #[test]
     fn ordered_kernel_actions_preserve_operands_and_clear_union_slop() {
         let mut bytes = action_plan(&[(1, 3, 0), (2, 4, 3), (3, 3, 0), (2, 7, 7)]);
         for record in bytes[8..].as_chunks_mut::<ACTION_STRIDE>().0.iter_mut() {
