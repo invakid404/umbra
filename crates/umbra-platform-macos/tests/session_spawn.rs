@@ -441,6 +441,35 @@ fn session_moved_witness() {
 }
 
 #[test]
+fn session_observer_timeout() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("observer-test");
+    let compile = Command::new("clang")
+        .arg("-o")
+        .arg(&program)
+        .arg(repository().join("experiments/fixtures/umbra-session-watch-test.c"))
+        .status()
+        .unwrap();
+    println!("session: observer control compile {compile}");
+    assert!(compile.success());
+    let result = Command::new(program)
+        .arg(dir.path().join("log"))
+        .output()
+        .unwrap();
+    println!(
+        "session: observer control {}\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert_eq!(result.status.signal(), Some(libc::SIGALRM));
+    assert_eq!(
+        result.stdout,
+        b"session: observer timeout\nsession: continued then collected\n"
+    );
+}
+
+#[test]
 fn session_job_control() {
     run("terminal");
 }

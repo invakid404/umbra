@@ -1122,7 +1122,7 @@ jobs:
           UMBRA_REQUIRE_SID1: "1"
         run: |
           cargo build --workspace --bins --features umbra-platform-macos/retirement-witness,umbra-platform-macos/shutdown-witness
-          for name in session_moved_witness session_job_control session_job_control_sid1; do
+          for name in session_moved_witness session_observer_timeout session_job_control session_job_control_sid1; do
             cargo test -p umbra-platform-macos --features retirement-witness,shutdown-witness --test session_spawn "$name" -- --exact --nocapture --test-threads=1
           done
       # #193: this runner's jobs run in launchd's session (SID 1), the one place

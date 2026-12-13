@@ -12,6 +12,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef FORK_PEER
+#define FORK_PEER fork
+#endif
+
 static volatile sig_atomic_t hup, cont;
 static void record(int sig) {
     if (sig == SIGHUP) ++hup;
@@ -72,7 +76,7 @@ int main(int argc, char **argv) {
     raise(SIGCONT);
     if (hup != 1 || cont != 1) return 53;
     hup = cont = 0;
-    pid_t peer = fork();
+    pid_t peer = FORK_PEER();
     if (peer < 0) return 54;
     if (!peer) { raise(SIGSTOP); _exit(0); }
     int status;
