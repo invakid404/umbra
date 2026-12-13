@@ -1133,10 +1133,11 @@ directories in place. Renamed or unlinked open-directory lifetime remains
 a limitation of path-based resolution.
 
 `base_script` lets the supervisor check an absolute launch path without
-preparing a mutation. It follows base links and checks the final file in
-both local and routed runs. Shadow links and whiteouts count as changes.
-For a regular shadow file the provider checks the first two bytes so it can
-report a non-script separately. An incomplete walk stays unverified.
+preparing a mutation. It follows base and shadow links in both local and
+routed runs. For a shadow file or a file reached through a shadow link,
+the provider checks the first two bytes for `#!`. It reports a non-script
+or a dangling shadow link separately from a script or whiteout, without
+treating a changed link as an unchanged host path.
 A path absent from both views is unchanged, so the platform can
 preserve a missing-path answer. The lookup binds no descriptor.
 

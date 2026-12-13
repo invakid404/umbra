@@ -292,7 +292,7 @@ can compare it with virtual operands in caller order. It never authorizes that
 opcode; the platform also rejects it before kernel execution.
 `TraceEvent::ScriptLookup` asks about one absolute path for a stopped task
 and thread. `ResumeMode::ScriptBase` reports an unchanged path, a modified
-path, a shadow file without `#!`, or an unverified lookup. It carries no
+path, a run file or link known not to lead to a script, or an unverified lookup. It carries no
 file data and grants no descriptor actions.
 
 `SpawnAction::Chdir` carries the original local starting directory bytes.

@@ -9733,9 +9733,14 @@ fn twinsign_base_script() {
     fs::write(f.shadow_root.join("edited"), b"edit").unwrap();
     assert_eq!(base(&mut f, b"/edited"), ScriptView::ShadowNonScript);
     f.run(&symlink(b"link", b"base"));
-    assert_eq!(base(&mut f, b"/link"), ScriptView::Modified);
+    assert_eq!(base(&mut f, b"/link"), ScriptView::ShadowNonScript);
+    f.run(&symlink(b"nested", b"link"));
+    assert_eq!(base(&mut f, b"/nested"), ScriptView::ShadowNonScript);
+    f.run(&symlink(b"dangling", b"absent"));
+    assert_eq!(base(&mut f, b"/dangling"), ScriptView::ShadowNonScript);
     f.run(&unlink(b"base"));
     assert_eq!(base(&mut f, b"/base"), ScriptView::Modified);
+    assert_eq!(base(&mut f, b"/nested"), ScriptView::Modified);
     fs::write(f.shadow_root.join("base"), b"replacement").unwrap();
     assert_eq!(base(&mut f, b"/base"), ScriptView::ShadowNonScript);
     fs::write(f.shadow_root.join("new"), b"created").unwrap();
@@ -9743,6 +9748,8 @@ fn twinsign_base_script() {
     assert_eq!(base(&mut f, b"/absent"), ScriptView::Base);
     fs::write(f.shadow_root.join("script"), b"#!/bin/sh\n").unwrap();
     assert_eq!(base(&mut f, b"/script"), ScriptView::Modified);
+    f.run(&symlink(b"script-link", b"script"));
+    assert_eq!(base(&mut f, b"/script-link"), ScriptView::Modified);
     assert_eq!(base(&mut f, b"/edited/child"), ScriptView::Unverified);
     assert_eq!(base(&mut f, b"/"), ScriptView::Unverified);
     f.process.root = bytes(b"/other");

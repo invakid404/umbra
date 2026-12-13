@@ -2847,6 +2847,7 @@ impl Overlay {
             .map(<[u8]>::to_vec)
             .collect();
         let mut links = 0;
+        let mut shadow_link = false;
         loop {
             let path = root(&parts.join(&b'/'))?;
             let (stat, shadow) = if let Some(stat) = self.shadow_stat(&path)? {
@@ -2867,7 +2868,11 @@ impl Overlay {
                 match absent(entry)? {
                     None => {
                         if let Some(base) = &mut script {
-                            **base = ScriptView::Base;
+                            **base = if shadow_link {
+                                ScriptView::ShadowNonScript
+                            } else {
+                                ScriptView::Base
+                            };
                         }
                         return Ok(Missing);
                     }
@@ -2877,17 +2882,21 @@ impl Overlay {
             };
             if let Some(base) = &mut script {
                 if stat.kind == ObjectKind::File && todo.is_empty() {
-                    **base = if !shadow {
+                    **base = if !shadow && !shadow_link {
                         ScriptView::Base
                     } else {
-                        // Only the interpreter marker distinguishes the two missing-host
-                        // answers. Never allow a short read to authorize a fallback.
-                        let context = self.context()?;
+                        // Follow run-created aliases to classify their final file, but
+                        // never treat the changed path as an unchanged host image.
                         let mut marker = [0; 2];
-                        if stat.len < 2
-                            || (self.storage.read_at(&context, &path, 0, &mut marker)? == 2
-                                && marker != *b"#!")
-                        {
+                        let n = if stat.len < 2 {
+                            0
+                        } else if shadow {
+                            let context = self.context()?;
+                            self.storage.read_at(&context, &path, 0, &mut marker)?
+                        } else {
+                            self.base().read_at(&path, 0, &mut marker)?
+                        };
+                        if stat.len < 2 || (n == 2 && marker != *b"#!") {
                             ScriptView::ShadowNonScript
                         } else {
                             ScriptView::Modified
@@ -2896,8 +2905,8 @@ impl Overlay {
                     return Ok(NotDirectory);
                 }
                 if shadow && stat.kind == ObjectKind::LogicalSymlink {
+                    shadow_link = true;
                     **base = ScriptView::Modified;
-                    return Ok(NotDirectory);
                 }
             }
             if stat.kind == ObjectKind::LogicalSymlink {

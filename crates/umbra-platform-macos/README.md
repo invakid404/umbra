@@ -338,8 +338,8 @@ The M1 mechanisms named in the tracker spec are all present:
    interpreter, never a signed copy of the script. Umbra checks execute
    access on both script and interpreter, including on a cache hit.
    Before choosing a twin for a supervised descendant, Umbra asks whether
-   the run still sees the host file. If the lookup detects an edit, changed
-   link, whiteout, run-only script or replacement, Umbra stops the run and
+   the run still sees the host file. If the run edits, redirects, hides or
+   replaces a host executable, Umbra stops the run and
    names the requested path. This includes replacing a binary with a script
    or with another binary.
    This is a lookup at launch, not a lock
@@ -359,9 +359,11 @@ The M1 mechanisms named in the tracker spec are all present:
    In local development, if an absolute `execve` or `posix_spawn` path is
    absent from both views, the kernel receives an empty path.
    The caller gets `ENOENT` and can continue a PATH search. This includes
-   unchanged dangling links. When a regular file exists only in the run,
-   a `#!` prefix stops the run as above. Otherwise the caller gets `ENOENT`
-   and can continue. Other lookup errors and failures building a twin still
+   unchanged dangling links. If a program exists only in the run, Umbra
+   follows links to check for `#!`. A script stops the run by name in both
+   modes. For a non-script, the local caller gets `ENOENT` and can continue.
+   In routed mode the run ends with `twin source: No such file or directory`.
+   Other lookup errors and failures building a twin still
    end the run. The first program and bootstrap require a host image.
    Entitlements match `experiments/gate-1/ent.plist`; a copy is shipped as
    `ent.plist` alongside `src/`.

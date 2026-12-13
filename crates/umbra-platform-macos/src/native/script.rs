@@ -306,8 +306,8 @@ impl MacosTraceBackend {
         match view {
             ScriptView::Base => (),
             ScriptView::ShadowNonScript if matches!(file, File::Missing) => {
-                // Match the native missing-path completion, including packed spawn.
-                return self.start_twin(index, thread, regs, PathBuf::new(), None);
+                // Fall through to launch_path: only local development turns
+                // a missing host path into ENOENT for the child.
             }
             ScriptView::Unverified => return Err(refuse(&path, "cannot verify launch path")),
             ScriptView::Modified | ScriptView::ShadowNonScript => {

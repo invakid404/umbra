@@ -1297,7 +1297,7 @@ pub enum ScriptView {
     Base,
     /// Changed link, whiteout or script.
     Modified,
-    /// A regular shadow file without an interpreter line.
+    /// A run file or link known not to lead to a script.
     ShadowNonScript,
     /// The walk could not establish a file or a modification.
     Unverified,
