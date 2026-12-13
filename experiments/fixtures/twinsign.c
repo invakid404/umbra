@@ -16,6 +16,7 @@ int main(int argc, char **argv) {
     if (!strncmp(argv[1], "view-", 5)) {
         const char *path = argv[2];
         const char *mode = argv[1] + 5;
+        int overwrite = !strcmp(mode, "overwrite") || !strcmp(mode, "through-link");
         int binary = !strcmp(mode, "binary") || !strcmp(mode, "rebuild");
         int link = !strcmp(mode, "link");
         if (link || !strcmp(mode, "swap") || !strcmp(mode, "rebuild")) {
@@ -24,7 +25,7 @@ int main(int argc, char **argv) {
         if (link) {
             if (symlinkat("replacement", AT_FDCWD, path)) { perror("twinsign: link"); return 91; }
         } else if (strcmp(mode, "control")) {
-            int out = open(path, O_WRONLY | O_CREAT | O_EXCL, 0755);
+            int out = open(path, O_WRONLY | (overwrite ? O_TRUNC : O_CREAT | O_EXCL), 0755);
             if (out < 0) { perror("twinsign: create"); return 92; }
             if (binary) {
                 int in = open("/usr/bin/false", O_RDONLY);

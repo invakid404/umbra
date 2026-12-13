@@ -403,7 +403,7 @@ pub fn view(mode: &str, routed: bool) {
     fs::create_dir(&work).unwrap();
     let cache = tempfile::tempdir_in(&root).unwrap();
     // The workspace admission scan rejects pre-existing symlinks.
-    let target = if mode == "link" {
+    let target = if matches!(mode, "link" | "through-link") {
         root.join("program")
     } else {
         work.join("program")
@@ -414,6 +414,10 @@ pub fn view(mode: &str, routed: bool) {
         fs::write(&replacement, b"#!/bin/sh\nexit 37\n").unwrap();
         fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
         symlink("/usr/bin/true", &target).unwrap();
+    } else if mode == "through-link" {
+        let image = root.join("image");
+        fs::copy("/usr/bin/true", &image).unwrap();
+        symlink(&image, &target).unwrap();
     } else if !absent {
         fs::copy("/usr/bin/true", &target).unwrap();
     }

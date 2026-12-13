@@ -29,10 +29,10 @@ fn twinsign_routed_round1_control() {
 
 #[test]
 fn twinsign_routed_round1_swap() {
-    twinsign::view("swap", true);
+    twinsign::view("overwrite", true);
 }
 
 #[test]
 fn twinsign_routed_round1_link() {
-    twinsign::view("link", true);
+    twinsign::view("through-link", true);
 }
