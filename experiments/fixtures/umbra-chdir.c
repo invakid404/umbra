@@ -164,8 +164,9 @@ int main(int argc, char **argv) {
         dir = IS("review_device_child") ? "/dev/null/x" : "/dev/null";
         if (IS("review_device_dup")) dup = -1;
         want = dup ? EBADF : ENOTDIR;
-    } else if (IS("review_component") || IS("review_component_warm")) {
-        memset(deep, 'x', 800);
+    } else if (IS("review_component") || IS("review_component_warm") ||
+               IS("component_1023") || IS("component_1023_warm")) {
+        memset(deep, 'x', strstr(mode, "1023") ? 1023 : 800);
         dir = deep;
         want = ENAMETOOLONG;
     } else if (IS("denied") || IS("denied_parent") || IS("denied_store")) {
