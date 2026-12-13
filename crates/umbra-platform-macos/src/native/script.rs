@@ -12,6 +12,7 @@ pub(super) struct Lookup {
     path: BytePath,
     deadline: Instant,
     file: File,
+    interpreter: Option<BytePath>,
 }
 
 enum File {
@@ -275,6 +276,7 @@ impl MacosTraceBackend {
             path: path.clone(),
             deadline,
             file,
+            interpreter: None,
         });
         self.events.push_back(TraceEvent::ScriptLookup {
             task: s.id,
@@ -296,6 +298,7 @@ impl MacosTraceBackend {
             path,
             deadline,
             file,
+            interpreter: pending,
         } = self.sessions[index]
             .script
             .take()
@@ -303,15 +306,29 @@ impl MacosTraceBackend {
         if thread != owner {
             return Err(refuse(&path, "wrong lookup thread"));
         }
-        match view {
-            ScriptView::Base => (),
-            ScriptView::ShadowNonScript if matches!(file, File::Missing) => {
-                // Fall through to launch_path: only local development turns
-                // a missing host path into ENOENT for the child.
+        if let Some(name) = &pending {
+            let reason = match view {
+                ScriptView::Base => None,
+                ScriptView::Unverified => Some("cannot verify launch path"),
+                ScriptView::Modified | ScriptView::ShadowNonScript => Some("modified in run"),
+            };
+            if let Some(reason) = reason {
+                return Err(refuse(
+                    &path,
+                    &format!("interpreter {}: {reason}", name.as_bytes().escape_ascii()),
+                ));
             }
-            ScriptView::Unverified => return Err(refuse(&path, "cannot verify launch path")),
-            ScriptView::Modified | ScriptView::ShadowNonScript => {
-                return Err(refuse(&path, "modified in run"))
+        } else {
+            match view {
+                ScriptView::Base => (),
+                ScriptView::ShadowNonScript if matches!(file, File::Missing) => {
+                    // Fall through to launch_path: only local development turns
+                    // a missing host path into ENOENT for the child.
+                }
+                ScriptView::Unverified => return Err(refuse(&path, "cannot verify launch path")),
+                ScriptView::Modified | ScriptView::ShadowNonScript => {
+                    return Err(refuse(&path, "modified in run"))
+                }
             }
         }
         let answer = |s: &mut Session, mut regs: RegisterSet, code| {
@@ -345,6 +362,25 @@ impl MacosTraceBackend {
             return answer(&mut self.sessions[index], regs, libc::ENOEXEC);
         };
         let interpreter = Path::new(OsStr::from_bytes(line[0]));
+        if pending.is_none() && interpreter.is_absolute() {
+            // Keep the same stopped call, header and deadline for both lookups.
+            let name = BytePath::new(line[0])?;
+            let s = &mut self.sessions[index];
+            s.script = Some(Lookup {
+                thread,
+                regs,
+                path,
+                deadline,
+                file,
+                interpreter: Some(name.clone()),
+            });
+            self.events.push_back(TraceEvent::ScriptLookup {
+                task: s.id,
+                thread,
+                path: name,
+            });
+            return Ok(());
+        }
         // A verified cache hit can come from an executable copy with the
         // same basename and digest. Its mode says nothing about this path.
         if interpreter.is_absolute() {
