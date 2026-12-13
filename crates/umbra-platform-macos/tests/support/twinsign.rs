@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     env, fs,
     os::unix::{ffi::OsStrExt, fs::symlink},
@@ -138,6 +138,10 @@ fn provider(bin: &Path, name: &str, caps: &[&str], options: Option<Value>) -> Va
 }
 
 pub fn check(kind: &str, link: bool, routed: bool) {
+    compare(kind, if link { "link" } else { "bash" }, routed);
+}
+
+pub fn compare(kind: &str, case: &str, routed: bool) {
     if env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
         eprintln!("twinsign: requires the self-hosted integration job");
         return;
@@ -153,22 +157,46 @@ pub fn check(kind: &str, link: bool, routed: bool) {
     let state = root.join("state");
     fs::create_dir(&work).unwrap();
     let launcher = bin.join("twinsign");
-    let source = bin.join("twinsign.sh");
-    let script = if link {
+    let edit = matches!(kind, "edit" | "replace");
+    let source = match case {
+        "bash" | "link" => bin.join("twinsign.sh"),
+        _ => {
+            let path = work.join("script");
+            let line = match case {
+                "sh" | "denied" | "changed" => "#!/bin/sh\n",
+                "env" => "#!/usr/bin/env bash\n",
+                "text" => "",
+                "missing" => "#!/nonexistent-twinsign-interpreter\n",
+                _ => panic!("unknown case"),
+            };
+            fs::write(&path, format!("{line}echo 'twinsign: sibling'\nexit 37\n")).unwrap();
+            fs::set_permissions(
+                &path,
+                fs::Permissions::from_mode(if case == "denied" { 0o644 } else { 0o755 }),
+            )
+            .unwrap();
+            path
+        }
+    };
+    let script = if case == "link" {
         let alias = root.join("script link");
         symlink(&source, &alias).unwrap();
         alias
     } else {
         source.clone()
     };
-    let inputs = [&launcher, &source, &script];
-    let before = inputs.map(|p| snapshot(p));
     let args = [&launcher, Path::new(kind), &script, &work];
+    let original = fs::read(&source).unwrap();
     let native = Command::new(&launcher)
         .current_dir(&work)
         .args(&args[1..])
         .output()
         .unwrap();
+    if edit {
+        fs::write(&source, original).unwrap();
+    }
+    let inputs = [&launcher, &source, &script];
+    let before = inputs.map(|p| snapshot(p));
     let mut run = Command::new(bin.join("umbra"));
     let registry = root.join("registry.json");
     run.arg("run")
@@ -227,30 +255,69 @@ pub fn check(kind: &str, link: bool, routed: bool) {
             String::from_utf8_lossy(&result.stderr)
         );
     }
-    let exec = kind == "exec";
+    let exec = kind == "exec" || edit;
     let request = format!("twinsign: request {kind} {}\n", script.display());
+    assert_eq!(inputs.map(|p| snapshot(p)), before);
+    assert_eq!(
+        fs::read_dir(&work).unwrap().count(),
+        usize::from(source.starts_with(&work))
+    );
+    assert_eq!(script.canonicalize().unwrap(), source);
+    let errors = String::from_utf8_lossy(&actual.stderr);
+    let names = audit(cache.path(), routed);
+    let errno = match case {
+        "text" => Some(libc::ENOEXEC),
+        "denied" => Some(libc::EACCES),
+        "missing" => Some(libc::ENOENT),
+        _ => None,
+    };
+    if let Some(errno) = errno {
+        assert_eq!(
+            native.stdout,
+            format!("{request}twinsign: {kind} errno={errno}\n").as_bytes()
+        );
+        assert!(!errors.contains("missing twin entitlement"), "{errors}");
+        assert_eq!(names, ["sandbox-exec", "twinsign"]);
+        if case == "missing" {
+            assert_eq!(actual.stdout, request.as_bytes());
+            assert!(errors.contains(script.to_str().unwrap()));
+            assert!(errors.contains("/nonexistent-twinsign-interpreter"));
+        } else {
+            assert_eq!(actual.stdout, native.stdout);
+            assert!(errors.contains(&format!(
+                "finished: Some(Code({}))",
+                if exec { 81 } else { 83 }
+            )));
+        }
+        return;
+    }
     let mut expected = request.clone();
     if kind == "action" {
         expected.push_str("twinsign: fd7\n");
     }
-    expected.push_str(&format!(
-        "twinsign: child {} {kind} env=twin cwd={}\n",
-        script.display(),
-        work.display()
-    ));
+    if edit {
+        expected = format!("twinsign: reopened edited script\n{request}twinsign: edited\n");
+    } else if matches!(case, "sh" | "env") {
+        expected.push_str("twinsign: sibling\n");
+    } else {
+        expected.push_str(&format!(
+            "twinsign: child {} {kind} env=twin cwd={}\n",
+            script.display(),
+            work.display()
+        ));
+    }
     if !exec {
         expected.push_str("twinsign: waited 37\n");
     }
     assert_eq!(native.stdout, expected.as_bytes());
     assert_eq!(native.status.code(), Some(if exec { 37 } else { 0 }));
     assert!(native.stderr.is_empty());
-    assert_eq!(inputs.map(|p| snapshot(p)), before);
-    assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
-    assert_eq!(script.canonicalize().unwrap(), source);
-    let errors = String::from_utf8_lossy(&actual.stderr);
-    let names = audit(cache.path(), routed);
     assert!(!errors.contains("missing twin entitlement"), "{errors}");
-    assert_eq!(names, ["bash", "sandbox-exec", "twinsign"]);
+    match case {
+        "sh" => assert_eq!(names, ["sandbox-exec", "sh", "twinsign"]),
+        "env" => assert_eq!(names, ["bash", "env", "sandbox-exec", "twinsign"]),
+        _ => assert_eq!(names, ["bash", "sandbox-exec", "twinsign"]),
+    }
     if routed {
         // Qualified only up to the device refusal tracked in #368.
         assert_eq!(actual.stdout, request.as_bytes());

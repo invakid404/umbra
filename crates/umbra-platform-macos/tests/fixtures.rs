@@ -2548,3 +2548,48 @@ fn twinsign_spawn_actions() {
 fn twinsign_refusal() {
     twinsign::check("exec", true, false);
 }
+
+#[test]
+fn twinsign_sh() {
+    twinsign::compare("exec", "sh", false);
+}
+
+#[test]
+fn twinsign_env() {
+    twinsign::compare("exec", "env", false);
+}
+
+#[test]
+fn twinsign_missing_interpreter() {
+    twinsign::compare("exec", "missing", false);
+}
+
+#[test]
+fn twinsign_text_exec() {
+    twinsign::compare("exec", "text", false);
+}
+
+#[test]
+fn twinsign_text_spawn() {
+    twinsign::compare("spawn", "text", false);
+}
+
+#[test]
+fn twinsign_denied_exec() {
+    twinsign::compare("exec", "denied", false);
+}
+
+#[test]
+fn twinsign_denied_spawn() {
+    twinsign::compare("spawn", "denied", false);
+}
+
+#[test]
+fn twinsign_run_edit() {
+    twinsign::compare("edit", "changed", false);
+}
+
+#[test]
+fn twinsign_run_replace() {
+    twinsign::compare("replace", "changed", false);
+}
