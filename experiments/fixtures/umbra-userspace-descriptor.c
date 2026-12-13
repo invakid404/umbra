@@ -480,11 +480,37 @@ static int run_case(const char *path, const char *case_name) {
     return verdict;
 }
 
+/* The public open and the openat stub enter the supervisor differently. */
+static int device_case(const char *path, const char *name) {
+    int random = strcmp(name, "dev_random") == 0;
+    const char *device = random ? "/dev/urandom" : "/dev/null";
+    int access = random ? O_RDONLY : O_RDWR;
+    int flags = access | O_CLOEXEC;
+    char bytes[16];
+    if (sentinel(path, name, "live")) return 144;
+    int fd = random ? open(device, flags) : openat(AT_FDCWD, device, flags);
+    if (fd < 0 || fd >= 4096 || fcntl(fd, F_GETFD) != FD_CLOEXEC ||
+        (fcntl(fd, F_GETFL) & O_ACCMODE) != access) return 150;
+    if (read(fd, bytes, sizeof bytes) != (random ? (ssize_t)sizeof bytes : 0))
+        return 151;
+    if (!random && write(fd, "null", 4) != 4) return 152;
+    if (close(fd) || sentinel(path, name, "success")) return 153;
+
+    if (open(device, O_RDONLY | O_DIRECTORY) != -1 || errno != ENOTDIR)
+        return 154;
+    if (sentinel(path, name, "failure")) return 155;
+    if (open("/dev/umbra-absent-device", O_RDONLY) != -1 || errno != ENOENT)
+        return 156;
+    return survived(path, name);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         return 140;
     }
     const char *case_name = argv[1];
+    if (!strcmp(case_name, "dev_random") || !strcmp(case_name, "dev_null"))
+        return device_case(argv[2], case_name);
     if (strcmp(case_name, "lseek") != 0 && strcmp(case_name, "dupfd") != 0 &&
         strcmp(case_name, "ftruncate") != 0 && strcmp(case_name, "fsync") != 0 &&
         strcmp(case_name, "pread") != 0 && strcmp(case_name, "pwrite") != 0 &&

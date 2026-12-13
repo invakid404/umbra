@@ -1209,6 +1209,52 @@ fn routed_descriptor(scratch: &Path, host: &str, port: u16, case: &str) -> Run {
     launch(scratch, host, port, &fixture, &[case], &[])
 }
 
+#[test]
+fn routed_dev_random() {
+    check_device("dev_random");
+}
+
+#[test]
+fn routed_dev_null() {
+    check_device("dev_null");
+}
+
+fn check_device(case: &str) {
+    if declared_probe().is_some() {
+        return;
+    }
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    assert_no_nfs_mount(&host, port, &[root], "before the run");
+    let binary = fixture_binary(root, "umbra-userspace-descriptor", "UMBRA_DESCRIPTOR_PATH");
+    let native = Command::new(&binary)
+        .arg(case)
+        .arg(root.join("native"))
+        .status()
+        .unwrap();
+    eprintln!("routed: {case} native {native}");
+    assert!(native.success());
+    let run = launch(root, &host, port, &binary, &[case], &[]);
+    eprintln!("routed: {case} status {:?}: {}", run.status, run.stderr);
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    assert!(journal_records_completion(&run));
+    for phase in ["live", "success", "failure", "after"] {
+        let leaf = shadow_leaf(&run, format!(".{case}{phase}").as_bytes());
+        assert_eq!(
+            read_through_client(&host, port, &leaf).as_deref(),
+            Some(case.as_bytes())
+        );
+    }
+    assert_host_write_root_empty(&run);
+    assert_workspace_pristine(&run);
+    assert_no_nfs_mount(&host, port, &[root], "after the run");
+    eprintln!("routed: {case} verified");
+}
+
 /// Launch the Rust half of the descriptor pair, which takes its own five case
 /// names and derives the same targets from the same destination.
 ///
