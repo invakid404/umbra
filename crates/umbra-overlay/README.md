@@ -967,6 +967,11 @@ executable regular-file MVP, not complete POSIX coverage.
 <!-- memoria:section id="validation" files="src/engine/tests.rs src/engine/tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Validation
 
+`cargo test -p umbra-overlay --lib chdir_origin_and_pending_operation`
+checks that a pending operation stops lookup, a materialized directory retains
+its base identity through an alias, and a replaced base or lost origin selects
+the store directory. It needs no supervised child.
+
 `cargo test -p umbra-overlay --test special_mount_resolution` exercises the
 injected mount snapshot, logical traversal, descriptor-alias boundary, ordinary
 error ordering, and absence of storage/journal effects for native outcomes.

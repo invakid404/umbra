@@ -1212,6 +1212,16 @@ UMBRA_TEST_FIXTURE_PATH=<abs> UMBRA_TEST_REDIRECT_ROOT=<abs> \
 <!-- memoria:section id="test-coverage" files="tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Test coverage
 
+`tests/spawn_chdir.rs` runs on macOS ARM64 with debugger permission.
+The `Qualify local starting directory` step sets `UMBRA_INTEGRATION_REQUIRED=1`,
+points `UMBRA_CHDIR_BIN` at the directory containing the CLI and providers,
+and sets `UMBRA_CHDIR_FIXTURE` to the compiled `experiments/fixtures/umbra-chdir.c`.
+Without the integration gate the tests return early. Each run prints `chdir:`
+lines before checking the kernel directory, relative file reads and writes,
+the parent's directory and a later plain child. Error cases check the spawn
+answer and continuation. The descriptor form must still stop with
+`spawn unsupported action FCHDIR`.
+
 `tests/sandbox_launch.rs` requires macOS arm64, debugger permission and
 `UMBRA_INTEGRATION_REQUIRED=1`. Its image regressions build small programs
 with runtime signing, synthetic download-origin metadata, an executable
