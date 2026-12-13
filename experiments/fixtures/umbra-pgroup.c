@@ -89,7 +89,14 @@ static pid_t start(const char *mode, pid_t group, int *pipefd) {
             mode, rc, pid, actual, group, getpgrp(), parent_group);
     check(getpgrp() == parent_group, "parent group");
     if (!strcmp(mode, "absent")) {
-        check(rc == EPERM && waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD, "absent");
+        check(rc == EPERM && pid == -1, "absent group answer");
+        // WNOHANG can return zero before the kernel finishes disposing of a
+        // failed start. Under the fixture alarm require a definitive ECHILD.
+        int status = -1;
+        pid_t waited = waitpid(-1, &status, 0);
+        int error = errno;
+        dprintf(1, "pgroup: absent wait=%d status=%d errno=%d\n", waited, status, error);
+        check(waited == -1 && error == ECHILD, "absent child");
     } else {
         check(!rc && actual == (group ? group : pid), "placement");
     }
