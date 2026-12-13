@@ -303,6 +303,9 @@ jobs:
         run: cargo test -p umbra-supervisor --lib sandbox -- --nocapture
       - name: Starting directory policy and packed actions
         run: cargo test -p umbra-overlay -p umbra-supervisor -p umbra-platform-macos --lib chdir_ -- --nocapture
+      - name: Check packed spawn process group answers
+        if: runner.os == 'macOS'
+        run: cargo test -p umbra-platform-macos --lib spawn::tests::pgroup_ -- --nocapture
       - name: Test workspace
         run: cargo test --workspace --all-targets
       - name: ordinary-build-free-of-trace
@@ -1121,6 +1124,7 @@ jobs:
       # topology, cleanup) skip in any other session, so here a different
       # session is a failure, not a skip. The pty cases pin today's terminal
       # semantics, which the isolation must leave alone.
+      # This unfiltered suite also runs pgroup:: once with integration required.
       - name: Qualify run isolation in launchd's session
         # #205: run even when an earlier step failed, so the SID-1 cases always
         # give their reading (a failing step otherwise hides every later one).

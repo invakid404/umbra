@@ -6425,6 +6425,7 @@ mod tests {
         };
         let (barrier, auth) = spawn_barrier_fixture();
         let snapshot = spawn::decode(
+            false,
             &spawn::CURRENT,
             &[0; spawn::DESCRIPTOR_BYTES],
             |_, _| unreachable!(),

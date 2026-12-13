@@ -149,7 +149,14 @@ The bounded packed-descriptor path admits kernel-only CLOSE, DUP2 and INHERIT
 file actions, plus initialized default attributes, SETSIGDEF, SETSIGMASK and
 CLOEXEC_DEFAULT. The supervisor authorizes each immutable plan against the
 parent's logical descriptor table. Actions touching virtual descriptors, OPEN,
-FCHDIR, FILEPORT_DUP2, RESETIDS, SETSID, SETPGROUP and other unadmitted extensions fail closed.
+FCHDIR, FILEPORT_DUP2, RESETIDS, SETSID and other unadmitted extensions fail closed.
+
+In local development without interposition, SETPGROUP passes the requested
+process group to the kernel at spawn. Zero starts a group led by the child;
+an existing group in the same session can take the child. The caller gets the
+kernel's error if the request fails. Umbra follows and retires the child by
+process identity even if its parent exits first. Routed runs refuse SETPGROUP.
+This does not grant the parent permission to signal the child (see #403).
 The full Codex E8 launch remains blocked, including its SETSID request.
 
 CHDIR is admitted only in local development without interposition, with both
