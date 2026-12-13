@@ -36,13 +36,13 @@ fn host(work: &Path) -> Vec<String> {
         "src/base",
         "parent-only",
         "old",
-        "locked",
-        "host-link",
+        "../locked",
+        "../host-link",
     ] {
         let path = work.join(name);
         let m = path.symlink_metadata().unwrap();
         let mut entries = Vec::new();
-        if m.is_dir() && name != "locked" {
+        if m.is_dir() && name != "../locked" {
             entries = fs::read_dir(path)
                 .unwrap()
                 .map(|e| e.unwrap().file_name())
@@ -75,11 +75,11 @@ fn check(mode: &str) {
     let work = root.join("workspace");
     fs::create_dir_all(work.join("src")).unwrap();
     fs::create_dir(work.join("old")).unwrap();
-    fs::create_dir(work.join("locked")).unwrap();
-    fs::set_permissions(work.join("locked"), fs::Permissions::from_mode(0)).unwrap();
+    fs::create_dir(work.join("../locked")).unwrap();
+    fs::set_permissions(work.join("../locked"), fs::Permissions::from_mode(0)).unwrap();
     fs::write(work.join("src/base"), "base").unwrap();
     fs::write(work.join("parent-only"), "parent").unwrap();
-    symlink("src", work.join("host-link")).unwrap();
+    symlink("workspace/src", work.join("../host-link")).unwrap();
     let runtime = env::var_os("UMBRA_CHDIR_RUNTIME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| root.clone())
@@ -133,7 +133,7 @@ fn check(mode: &str) {
     for line in stderr.lines() {
         println!("chdir: {line}");
     }
-    fs::set_permissions(work.join("locked"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(work.join("../locked"), fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(before, after);
     if mode == "fd" {
         assert!(!output.status.success() && stderr.contains("spawn unsupported action FCHDIR"));

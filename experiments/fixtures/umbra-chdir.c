@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
         dir = "alias";
         CHECK(!symlink(IS("loop") ? "alias" : "src", dir));
         if (IS("loop")) want = ELOOP;
-    } else if (IS("host_link")) dir = "host-link";
+    } else if (IS("host_link")) dir = "../host-link";
     else if (IS("fd")) dir = "(fd)";
     else if (IS("file") || IS("intermediate")) {
         put("file");
@@ -152,7 +152,7 @@ int main(int argc, char **argv) {
         want = ENOTDIR;
     } else if (IS("denied") || IS("denied_parent") || IS("denied_store")) {
         if (IS("denied_store")) CHECK(!mkdir("locked", 0));
-        dir = IS("denied_parent") ? "locked/.." : "locked";
+        dir = IS("denied_parent") ? "../locked/.." : IS("denied_store") ? "locked" : "../locked";
         want = EACCES;
     } else if (IS("hidden")) {
         dir = "old";
