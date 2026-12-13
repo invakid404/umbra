@@ -408,7 +408,12 @@ pub fn view(mode: &str, routed: bool) {
     } else {
         work.join("program")
     };
-    let absent = matches!(mode, "binary" | "script");
+    let absent = matches!(mode, "binary" | "script" | "alias" | "script-alias");
+    if mode == "script-alias" {
+        let replacement = work.join("replacement");
+        fs::write(&replacement, b"#!/bin/sh\nexit 37\n").unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     if mode == "link" {
         let replacement = root.join("replacement");
         fs::write(&replacement, b"#!/bin/sh\nexit 37\n").unwrap();
@@ -443,17 +448,26 @@ pub fn view(mode: &str, routed: bool) {
     let names = audit(cache.path(), routed);
     assert_eq!(target.try_exists().unwrap(), !absent);
     assert_eq!(before, (!absent).then(|| snapshot(&target)));
-    let seen = if matches!(mode, "control" | "binary" | "rebuild") {
+    let seen = if matches!(mode, "control" | "binary" | "rebuild" | "alias") {
         "binary"
     } else {
         "script"
     };
     let mut expected = format!("twinsign: {mode} sees {seen}\n");
-    if mode == "binary" {
+    let missing_binary = matches!(mode, "binary" | "alias");
+    if missing_binary && !routed {
         expected.push_str("twinsign: exec errno=2; continued\n");
     }
     assert_eq!(out.stdout, expected.as_bytes());
-    if matches!(mode, "control" | "binary") {
+    if missing_binary && routed {
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            errors.lines().last(),
+            Some("Io during twin source: No such file or directory (os error 2) (errno: None)")
+        );
+        assert!(!errors.contains("finished:"));
+        assert_eq!(names, ["sandbox-exec", "twinsign"]);
+    } else if mode == "control" || missing_binary {
         assert!(out.status.success() && errors.contains("finished: Some(Code(0))"));
         assert_eq!(names.contains(&"program".to_string()), mode == "control");
     } else {

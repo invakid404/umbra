@@ -2642,3 +2642,12 @@ fn twinsign_round1_script() {
 fn twinsign_round1_rebuild() {
     twinsign::view("rebuild", false);
 }
+
+#[test]
+fn twinsign_round2_alias() {
+    twinsign::view("alias", false);
+}
+#[test]
+fn twinsign_round2_script_alias() {
+    twinsign::view("script-alias", false);
+}

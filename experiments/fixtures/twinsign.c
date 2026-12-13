@@ -22,7 +22,10 @@ int main(int argc, char **argv) {
         if (link || !strcmp(mode, "swap") || !strcmp(mode, "rebuild")) {
             if (unlinkat(AT_FDCWD, path, 0)) { perror("twinsign: unlink"); return 90; }
         }
-        if (link) {
+        if (!strcmp(mode, "alias") || !strcmp(mode, "script-alias")) {
+            const char *to = !strcmp(mode, "alias") ? "/usr/bin/true" : "replacement";
+            if (symlinkat(to, AT_FDCWD, path)) { perror("twinsign: alias"); return 99; }
+        } else if (link) {
             if (symlinkat("replacement", AT_FDCWD, path)) { perror("twinsign: link"); return 91; }
         } else if (strcmp(mode, "control")) {
             int out = open(path, O_WRONLY | (overwrite ? O_TRUNC : O_CREAT | O_EXCL), 0755);

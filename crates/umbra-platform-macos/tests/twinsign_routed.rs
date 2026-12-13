@@ -36,3 +36,8 @@ fn twinsign_routed_round1_swap() {
 fn twinsign_routed_round1_link() {
     twinsign::view("through-link", true);
 }
+
+#[test]
+fn twinsign_routed_round2_binary() {
+    twinsign::view("binary", true);
+}
