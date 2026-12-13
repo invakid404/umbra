@@ -1491,9 +1491,19 @@ fn routed_getcwd_moved_parent_deleted_recreated() {
     f.process.cwd = bytes(b"/gone");
     f.overlay.bind_routed_start(&f.process.cwd).unwrap();
     f.overlay.inherit_routed_directory(f.process.task, None);
-    f.overlay.mark_removed(&root(b"gone").unwrap()).unwrap();
-    fs::remove_dir(f.base_root.join("gone")).unwrap();
-    fs::create_dir(f.base_root.join("gone")).unwrap();
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    f.run(&rmdir(b"/gone"));
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    f.run(&FsOp::Mkdir {
+        dir: DirRef::Cwd,
+        path: bytes(b"/gone"),
+        mode: 0o755,
+    });
+    assert!(f.shadow_root.join("gone").is_dir());
     let result = f
         .overlay
         .resolve_path(&f.process, DirRef::Cwd, &bytes(b"created"), true);

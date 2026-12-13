@@ -4794,6 +4794,14 @@ impl NamespaceSession for Overlay {
         let retired_index = pending.retired_index.clone();
         let destroy = pending.destroy.clone();
         let result = (|| {
+            // Resolve the visible identity before the whiteout hides a base
+            // directory or removal discards a materialized directory's origin.
+            let removed = match &destroy {
+                Some(Destroy::Directory(path)) if self.routed_start.is_some() => {
+                    Some(self.removal_identity(path)?)
+                }
+                _ => None,
+            };
             if let Some(index) = retired_index {
                 let context = self.context()?;
                 self.storage.unlink(&context, &index)?;
@@ -4841,9 +4849,6 @@ impl NamespaceSession for Overlay {
                 // directory has nothing in the shadow to remove, and the marker
                 // alone is the whole effect.
                 Some(Destroy::Directory(path)) => {
-                    if self.routed_start.is_some() {
-                        self.mark_removed(&path)?;
-                    }
                     // Bound rather than inlined into the `if`: the probe is
                     // fallible, so it cannot be a match guard, and clippy reads
                     // a bare `if` as the sole arm body as one that should have
@@ -4873,6 +4878,9 @@ impl NamespaceSession for Overlay {
             // One Rename intent + Commit defines both whiteout changes. The engine
             // blocks readers throughout; crash recovery must replay the pair.
             let sequence = self.record(operation, JournalPayload::Commit, true)?;
+            if let Some(object) = removed {
+                self.mark_removed(object);
+            }
             self.last_committed = sequence;
             Ok(CommitReceipt {
                 operation_id: operation,

@@ -47,14 +47,16 @@ impl Overlay {
         })
     }
 
-    pub(super) fn mark_removed(&mut self, path: &StoragePath) -> Result<()> {
-        let name = logical(path)?;
+    pub(super) fn removal_identity(&mut self, path: &StoragePath) -> Result<ObjectId> {
+        self.directory_object(path)?.ok_or_else(stale)
+    }
+
+    pub(super) fn mark_removed(&mut self, removed: ObjectId) {
         for binding in self.working_directories.values_mut() {
-            if binding.name == name {
+            if binding.object == removed {
                 binding.deleted = true;
             }
         }
-        Ok(())
     }
 
     pub(super) fn verified_directory(
@@ -76,11 +78,8 @@ impl Overlay {
                 path = candidate;
                 continue;
             }
-            // A committed base-directory removal is a whiteout. A failed
-            // lookup alone cannot distinguish removal from a move.
-            if self.whiteouted(&candidate)? {
-                return Ok(None);
-            }
+            // A whiteout hides a spelling, possibly a replacement. Only a
+            // committed removal of the pinned object proves deletion.
             let entries = self.merged(&path)?;
             let mut matching = entries.iter().filter(|entry| {
                 entry.stat.kind == ObjectKind::Directory && entry.stat.object_id == *expected

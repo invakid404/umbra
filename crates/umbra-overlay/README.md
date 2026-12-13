@@ -97,6 +97,8 @@ new resolutions are blocked while a transaction is pending.
 - Routed `FsOp::GetCwd` checks the directory and ancestor identities pinned at
   launch or a successful directory change. A shadow copy of a base directory
   retains its origin. A removed directory stays deleted after recreation.
+  Removing a replacement at the old name hides that name, but does not
+  invalidate a pin on the moved directory.
   A move within a verified parent can be located by identity; an unresolved
   location stops the run. Directory rename itself still requires subtree
   materialisation and remains refused.
