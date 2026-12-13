@@ -304,6 +304,9 @@ jobs:
       - name: Check packed spawn process group answers
         if: runner.os == 'macOS'
         run: cargo test -p umbra-platform-macos --lib spawn::tests::pgroup_ -- --nocapture
+      - name: Check packed spawn session answers
+        if: runner.os == 'macOS'
+        run: cargo test -p umbra-platform-macos --lib spawn::tests::session_ -- --nocapture
       - name: Test workspace
         run: cargo test --workspace --all-targets
       - name: ordinary-build-free-of-trace
@@ -1105,6 +1108,23 @@ jobs:
               print("shutdown Final-to-exit:", row["nanos"], "ns", "acquisitions:", sum(actual.values()))
               assert row["proof"] and row["exit_ok"] and int(row["nanos"]) <= 50_000_000, row
           PY
+      - name: Local new session
+        env:
+          UMBRA_SESSION_CLI: ${{ github.workspace }}/target/debug/umbra
+        run: |
+          cargo build --workspace --bins --features umbra-platform-macos/retirement-witness,umbra-platform-macos/shutdown-witness
+          for name in session_plain session_codex session_both_zero session_both_existing session_both_unavailable session_leave_retire session_leave_force session_parent_present session_held_stop; do
+            cargo test -p umbra-platform-macos --features retirement-witness,shutdown-witness --test session_spawn "$name" -- --exact --nocapture --test-threads=1
+          done
+      - name: Session witness and job control
+        env:
+          UMBRA_SESSION_CLI: ${{ github.workspace }}/target/debug/umbra
+          UMBRA_REQUIRE_SID1: "1"
+        run: |
+          cargo build --workspace --bins --features umbra-platform-macos/retirement-witness,umbra-platform-macos/shutdown-witness
+          for name in session_moved_witness session_job_control session_job_control_sid1; do
+            cargo test -p umbra-platform-macos --features retirement-witness,shutdown-witness --test session_spawn "$name" -- --exact --nocapture --test-threads=1
+          done
       # #193: this runner's jobs run in launchd's session (SID 1), the one place
       # `umbra run` isolates itself. The isolation suite's SID-1 cases (P1-P4,
       # topology, cleanup) skip in any other session, so here a different
