@@ -549,8 +549,6 @@ struct Pending {
     kind: ReturnKind,
     hardware: bool,
 }
-/// Owned until explicit deallocation succeeds or this task dies. Never dropped
-/// as a side effect of taking the pending return out of the thread map.
 struct PreparedDirectories {
     message: umbra_core::SpawnDirectories,
     image: spawn::Snapshot,
@@ -566,6 +564,8 @@ impl PreparedDirectories {
     }
 }
 
+/// Owned until explicit deallocation succeeds or this task dies. Never dropped
+/// as a side effect of taking the pending return out of the thread map.
 struct SpawnInFlight {
     creation: Option<TraceOwnership>,
     token: SpawnToken,

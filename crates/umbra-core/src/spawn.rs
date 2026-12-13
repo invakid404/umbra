@@ -78,7 +78,7 @@ impl SpawnAction {
 pub struct SpawnPlan {
     /// SHA-256 of the normalized attribute and action snapshot.
     pub digest: [u8; 32],
-    /// Ordered kernel actions; supervisor validates both sources and destinations.
+    /// Captured actions in order, including descriptor operands and directory paths.
     pub actions: Vec<SpawnAction>,
     /// Drop all logical descriptors; virtual explicit inheritance is refused.
     pub close_on_exec_default: bool,

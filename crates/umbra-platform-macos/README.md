@@ -155,13 +155,18 @@ The full Codex E8 launch remains blocked, including its SETSID request.
 CHDIR is admitted only in local development without interposition, with both
 provider and supervisor agreement. Mounted NFS, routed runs and interposed
 local runs still refuse it. A child starts in the requested directory of the
-run's view. In a directory the run created, `getcwd` or `pwd` may show the
-physical store path. Relative file calls use the logical directory.
+run's view. `getcwd` or `pwd` may show a physical store path for a directory
+the run created. After a write, `getcwd` can also show the store copy of an
+existing directory, even in a plain child whose kernel directory is still
+on the host. Relative file calls use the logical directory.
 
 The provider keeps the captured path through its terminator and builds a
 private action list from the supervisor's ordered replacements. A failed
 lookup occupies its original slot so an earlier bad descriptor can win.
-Missing names return `ENOENT` and non-directories return `ENOTDIR`.
+At the root, `..` stays there. Each directory requires search access even
+before `..` (`EACCES` on denial). Missing names return `ENOENT` and
+non-directories, including devices, return `ENOTDIR`. A component the host
+rejects for length returns `ENAMETOOLONG`.
 A long replacement splits at component boundaries. If the result exceeds
 `MAX_ACTIONS` (64) or the backing capacity, execution stops before launch.
 The run also stops on a relative start from an unverified directory, a
@@ -1897,5 +1902,5 @@ pathname. Existing fcntl interposition and syscall decoding are unchanged.
 Library calls remain the supported interception boundary. Raw `__vfork` child
 enrollment and `__mac_execve` new-image mediation are existing limits; validating
 a descriptor does not enroll a child or prepare an executable twin. Per-thread
-cwd calls are not handled by the process-wide cwd model. Spawn chdir/fchdir file
-actions retain their existing refusal.
+cwd calls are not handled by the process-wide cwd model. Spawn FCHDIR stays
+refused. Spawn CHDIR is admitted only in local development without interposition.
