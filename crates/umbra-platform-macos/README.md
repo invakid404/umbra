@@ -342,8 +342,11 @@ The M1 mechanisms named in the tracker spec are all present:
    replaces a host executable, Umbra stops the run and
    names the requested path. This includes replacing a binary with a script
    or with another binary.
-   This is a lookup at launch, not a lock
-   against later changes. The interpreter opens the original spelling
+   For an unchanged script, Umbra also checks the named interpreter in
+   the run before choosing its twin. A changed, run-only or unverifiable
+   interpreter stops the launch with both paths. Both checks share the
+   original ten-second launch budget, including local admission waits.
+   Neither locks the path against later changes. The interpreter opens the original spelling
    through the run. The first program and sandbox bootstrap still need
    executable images.
 
@@ -363,6 +366,8 @@ The M1 mechanisms named in the tracker spec are all present:
    follows links to check for `#!`. A script stops the run by name in both
    modes. For a non-script, the local caller gets `ENOENT` and can continue.
    In routed mode the run ends with `twin source: No such file or directory`.
+   These missing-host answers also apply to a run-only directory and a
+   path that uses a run-only file as a directory.
    Other lookup errors and failures building a twin still
    end the run. The first program and bootstrap require a host image.
    Entitlements match `experiments/gate-1/ent.plist`; a copy is shipped as
@@ -1371,10 +1376,12 @@ compare direct calls with supervised launches. Both self-hosted jobs install
 The local cases check child exit 37, native errors and named refusals.
 A run-only binary or link to a binary must return `ENOENT` and let the
 local caller continue. A run-only link to a script must stop the run by name.
-The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. Interpreter launches
-reach the known `/dev/tty` refusal. The run-only binary must end the run
+The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. Shell launches
+reach the known `/dev/tty` refusal. The run-only binary or directory must end the run
 with the missing `twin source` error. Both suites check that an unchanged
-host binary runs and a replacement is refused.
+host binary runs and a replacement is refused. With the same script,
+the unchanged `true` interpreter exits zero; replacing it or creating it
+only in the run must produce a named refusal before any interpreter twin.
 With the workspace binaries built in the debug profile, run the local cases
 from the workspace root:
 
