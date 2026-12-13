@@ -1405,6 +1405,79 @@ fn routed_getcwd_moved_parent() {
 }
 
 #[test]
+fn routed_getcwd_moved_parent_remove_replacement() {
+    remove_cwd_replacement("old", "new", "/new/leaf");
+}
+
+#[test]
+fn routed_getcwd_moved_parent_whiteouted_leaf() {
+    // Here the whiteout is in the very directory searched for the moved leaf.
+    remove_cwd_replacement("old/leaf", "old/moved", "/old/moved");
+}
+
+fn remove_cwd_replacement(from: &str, to: &str, expected: &str) {
+    let mut f = Fixture::new(&[(b"old/leaf/file", b"seed")]);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.process.cwd = bytes(b"/old/leaf");
+    f.overlay.bind_routed_start(&f.process.cwd).unwrap();
+    f.overlay.inherit_routed_directory(f.process.task, None);
+    let mut child = f.process.clone();
+    child.task.0.native_id += 1;
+    f.overlay
+        .inherit_routed_directory(child.task, Some(f.process.task));
+
+    fs::rename(f.base_root.join(from), f.base_root.join(to)).unwrap();
+    fs::create_dir_all(f.base_root.join("old/leaf")).unwrap();
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    f.run(&rmdir(b"/old/leaf"));
+    assert!(f.overlay.whiteouted(&root(b"old/leaf").unwrap()).unwrap());
+
+    for process in [&f.process, &child] {
+        let answer = f.overlay.query_routed_cwd(
+            process,
+            RoutedRequest {
+                read_buffer: Some(Ok(IoBuffer {
+                    address: 4096,
+                    length: 64,
+                })),
+                ..Default::default()
+            },
+        );
+        eprintln!(
+            "routed: {expected} after replacement removal {:?}: {answer:?}",
+            process.task
+        );
+        let ResolvedAction::Emulate(answer) = answer.unwrap() else {
+            panic!("the moved directory is still live");
+        };
+        assert_eq!(
+            answer.memory_writes[0].bytes,
+            format!("{expected}\0").as_bytes()
+        );
+        let path = f
+            .overlay
+            .resolve_path(process, DirRef::Cwd, &bytes(b"file"), false)
+            .unwrap();
+        let mut data = [0; 8];
+        let count = f.overlay.read_at(&path, 0, &mut data).unwrap();
+        eprintln!("routed: relative read {path:?} {:?}", &data[..count]);
+        assert_eq!(
+            path,
+            root(format!("{}/file", &expected[1..]).as_bytes()).unwrap()
+        );
+        assert_eq!(&data[..count], b"seed");
+    }
+}
+
+#[test]
 fn routed_getcwd_moved_parent_deleted_recreated() {
     let mut f = Fixture::new(&[]);
     f.overlay
