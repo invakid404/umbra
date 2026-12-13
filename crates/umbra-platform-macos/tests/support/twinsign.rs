@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     env, fs,
@@ -51,13 +51,11 @@ fn audit(cache: &Path, routed: bool) -> Vec<String> {
             interposed = true;
             continue;
         }
-        assert!(
-            folder
-                .file_name()
-                .unwrap()
-                .as_bytes()
-                .starts_with(b"trace-v2-")
-        );
+        assert!(folder
+            .file_name()
+            .unwrap()
+            .as_bytes()
+            .starts_with(b"trace-v2-"));
         for item in fs::read_dir(folder).unwrap() {
             let item = item.unwrap();
             assert!(item.file_type().unwrap().is_file(), "stage left: {item:?}");
@@ -80,14 +78,12 @@ fn audit(cache: &Path, routed: bool) -> Vec<String> {
                     .trim(),
                 format!("trace-v2 {}", digest.split_whitespace().next().unwrap())
             );
-            assert!(
-                Command::new("/usr/bin/codesign")
-                    .args(["--verify", "--strict"])
-                    .arg(&image)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            assert!(Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict"])
+                .arg(&image)
+                .status()
+                .unwrap()
+                .success());
             let display = Command::new("/usr/bin/codesign")
                 .args(["-d", "--verbose=4", "--entitlements", ":-"])
                 .arg(&image)
@@ -129,11 +125,9 @@ fn provider(bin: &Path, name: &str, caps: &[&str], options: Option<Value>) -> Va
     let mut desc: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
     desc["executable"] = json!(bytes(&bin.join(name)));
     desc["capabilities"] = json!(caps);
-    desc["options"] = json!(
-        options
-            .map(|v| serde_json::to_vec(&v).unwrap())
-            .unwrap_or_default()
-    );
+    desc["options"] = json!(options
+        .map(|v| serde_json::to_vec(&v).unwrap())
+        .unwrap_or_default());
     desc
 }
 
@@ -326,6 +320,22 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
     assert_eq!(native.status.code(), Some(if exec { 37 } else { 0 }));
     assert!(native.stderr.is_empty());
     assert!(!errors.contains("missing twin entitlement"), "{errors}");
+    if edit {
+        assert_eq!(actual.status.code(), Some(1));
+        assert_eq!(
+            actual.stdout,
+            format!("twinsign: reopened edited script\n{request}").as_bytes()
+        );
+        assert!(
+            errors.contains(&format!(
+                "cannot supervise script {}: modified in run",
+                script.display()
+            )),
+            "{errors}"
+        );
+        assert_eq!(names, ["sandbox-exec", "twinsign"]);
+        return;
+    }
     match case {
         "sh" => assert_eq!(names, ["sandbox-exec", "sh", "twinsign"]),
         "env" => assert_eq!(names, ["bash", "env", "sandbox-exec", "twinsign"]),
