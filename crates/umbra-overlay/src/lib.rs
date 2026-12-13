@@ -87,6 +87,21 @@ pub trait NamespaceResolver {
 
 /// Transaction lifecycle; errors require retaining a stopped or recovery-required run.
 pub trait NamespaceSession: NamespaceResolver {
+    /// Resolve a getcwd sizing or copy request separately from read(2).
+    /// Neither a null sizing query nor an arbitrary caller capacity describes
+    /// a valid read buffer. The implementation verifies the actual answer.
+    fn query_routed_cwd(
+        &mut self,
+        _context: &ProcessContext,
+        _request: RoutedRequest,
+    ) -> Result<ResolvedAction> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "overlay.getcwd",
+            "provider cannot answer logical getcwd",
+        ))
+    }
+
     /// Copy the parent's pinned directory while the new child is stopped.
     fn inherit_routed_directory(
         &mut self,

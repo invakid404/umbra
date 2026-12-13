@@ -132,24 +132,12 @@ impl Overlay {
                 bytes,
             });
         }
-        let action = ResolvedAction::Emulate(EmulatedResult {
+        Ok(ResolvedAction::Emulate(EmulatedResult {
             outcome: OperationOutcome::Success {
                 return_value: length,
             },
             memory_writes,
-        });
-        self.planned = Some(Plan {
-            local_open: None,
-            action: action.clone(),
-            operation: FsOp::GetCwd,
-            path,
-            destination: None,
-            mutation: false,
-            directory_next: None,
-            routed_write: None,
-            directory_closed: None,
-        });
-        Ok(action)
+        }))
     }
 }
 

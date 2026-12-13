@@ -296,6 +296,10 @@ before entering `serve_provider`; trait objects are not serialized over IPC.
 
 ## Userspace-routed operations
 
+`query_routed_cwd` consumes a sizing or output request immediately. The
+namespace verifies the directory and checks the length of the answer rather
+than treating the caller's capacity as a read request. No mutation is prepared.
+
 A storage backend that exposes no kernel-visible path -- `RunBinding.root` with
 `physical_path: None` -- cannot be handed a rewrite target, because `physical()`
 has nothing to build one from. For such a run the engine answers the tracee's
@@ -315,7 +319,7 @@ accesses storage.
 Three things a routed operation needs that an ABI-independent `FsOp` cannot
 carry travel together in `RoutedRequest`, bound with `set_routed_request` and
 consumed by `resolve` exactly like `set_readlink_buffer`: the descriptor number
-to answer an `Open` with, the tracee buffer a `Read` or `GetCwd` fills, and the bytes a
+to answer an `Open` with, the tracee buffer a `Read` fills, and the bytes a
 `Write` persists. The caller allocates the descriptor because it owns
 `ProcessContext::fds`; it reads the resulting binding back with
 `routed_descriptor` after `prepare` and inserts it only on observed success,

@@ -1035,6 +1035,42 @@ impl Supervisor {
         if routed {
             let routing = self.routing_for(task, thread, &operation, &registers, &context)?;
             self.service_renewal()?;
+            if matches!(operation, FsOp::GetCwd) {
+                let result = match self.namespace.query_routed_cwd(&context, routing)? {
+                    ResolvedAction::Deny(errno) => {
+                        return self.deny_to_tracee(thread, &mut registers, errno);
+                    }
+                    ResolvedAction::Emulate(answer) => answer,
+                    _ => {
+                        return Err(error(
+                            ErrorKind::InvalidState,
+                            "getcwd",
+                            "unexpected cwd action",
+                        ))
+                    }
+                };
+                for write in &result.memory_writes {
+                    self.service_renewal()?;
+                    if let Err(e) =
+                        self.platform
+                            .control
+                            .copyout_memory(task, write.address, &write.bytes)
+                    {
+                        if e.errno == Some(umbra_core::Errno(14)) {
+                            return Err(error(
+                                ErrorKind::UnsupportedCapability,
+                                "getcwd",
+                                "invalid routed getcwd output mapping",
+                            ));
+                        }
+                        return Err(e);
+                    }
+                }
+                self.platform.abi.emulate_result(&mut registers, &result)?;
+                self.service_renewal()?;
+                self.platform.control.set_registers(thread, &registers)?;
+                return self.resume_thread(thread);
+            }
             self.namespace.set_routed_request(routing)?;
         }
         if matches!(operation, FsOp::ReadLink { .. }) {
@@ -1273,23 +1309,6 @@ impl Supervisor {
                     .chain(&result.memory_writes)
                 {
                     self.service_renewal()?;
-                    if matches!(operation, FsOp::GetCwd) {
-                        if let Err(e) =
-                            self.platform
-                                .control
-                                .copyout_memory(task, write.address, &write.bytes)
-                        {
-                            if e.errno == Some(umbra_core::Errno(14)) {
-                                return Err(error(
-                                    ErrorKind::UnsupportedCapability,
-                                    "getcwd",
-                                    "invalid routed getcwd output mapping",
-                                ));
-                            }
-                            return Err(e);
-                        }
-                        continue;
-                    }
                     if matches!(operation, FsOp::ReadDir { .. })
                         && darwin_word(&registers, 16) == Some(344)
                     {

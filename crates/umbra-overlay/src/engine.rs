@@ -3810,6 +3810,21 @@ fn reconcilable_on_reopen(operation: &JournalPendingOperation) -> bool {
         )
 }
 impl NamespaceSession for Overlay {
+    fn query_routed_cwd(
+        &mut self,
+        context: &ProcessContext,
+        request: RoutedRequest,
+    ) -> Result<ResolvedAction> {
+        self.idle()?;
+        self.routed_request = None;
+        if !self.routed()? || self.routed_start.is_none() {
+            return Err(unsupported("logical getcwd needs a routed launch"));
+        }
+        // Consume the null sizing query immediately so it cannot reach read(2).
+        self.routed_request = Some(request);
+        self.resolve(context, &FsOp::GetCwd)
+    }
+
     fn inherit_routed_directory(&mut self, task: TaskId, parent: Option<TaskId>) {
         let binding = match parent {
             Some(id) => self.working_directories.get(&id),
