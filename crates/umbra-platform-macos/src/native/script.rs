@@ -337,6 +337,22 @@ impl MacosTraceBackend {
             return answer(&mut self.sessions[index], regs, libc::ENOEXEC);
         };
         let interpreter = Path::new(OsStr::from_bytes(line[0]));
+        // A verified cache hit can come from an executable copy with the
+        // same basename and digest. Its mode says nothing about this path.
+        if interpreter.is_absolute() {
+            let name = cstr(line[0])?;
+            // SAFETY: name is a live NUL-terminated interpreter path.
+            if unsafe { libc::access(name.as_ptr(), libc::X_OK) } != 0 {
+                let cause = std::io::Error::last_os_error();
+                if cause.raw_os_error() == Some(libc::EACCES) {
+                    return answer(&mut self.sessions[index], regs, libc::EACCES);
+                }
+                return Err(refuse(
+                    &path,
+                    &format!("interpreter {}: {cause}", line[0].escape_ascii()),
+                ));
+            }
+        }
         let prepare = || -> Result<Option<(PathBuf, Expansion)>> {
             if !interpreter.is_absolute() {
                 return Err(unsupported("relative interpreter"));
