@@ -2787,7 +2787,113 @@ fn success() -> ResolvedAction {
     })
 }
 
+impl Overlay {
+    // Unlike ordinary planning, stop at the first failed component, including
+    // components before "..". Do not allocate a plan or bind an open request.
+    fn walk_start(
+        &mut self,
+        context: &ProcessContext,
+        name: &BytePath,
+    ) -> Result<crate::StartLookup> {
+        use crate::StartLookup::*;
+        self.idle()?;
+        if !self.local_descriptors {
+            return Err(unsupported("local starting directory required"));
+        }
+        let boundary = absolute_components(&context.root)?;
+        let mut parts = if name.is_absolute() {
+            boundary.clone()
+        } else {
+            absolute_components(&context.cwd)?
+        };
+        if !parts.starts_with(&boundary) {
+            return Err(error(
+                ErrorKind::StaleHandle,
+                "starting directory outside root",
+            ));
+        }
+        let mut todo: VecDeque<_> = name
+            .as_bytes()
+            .split(|b| *b == b'/')
+            .map(<[u8]>::to_vec)
+            .collect();
+        let mut links = 0;
+        loop {
+            let path = root(&parts.join(&b'/'))?;
+            let Some((stat, shadow)) = absent(self.lookup(&path))? else {
+                return Ok(Missing);
+            };
+            if stat.kind == ObjectKind::LogicalSymlink {
+                links += 1;
+                if links > MAX_SYMLINK_EXPANSIONS {
+                    return Ok(Loop);
+                }
+                let target = self.target(&path, &stat, shadow)?;
+                if target.is_absolute() {
+                    parts.clone_from(&boundary);
+                } else if parts.len() > boundary.len() {
+                    parts.pop();
+                } else {
+                    return Err(error(ErrorKind::StaleHandle, "starting root changed"));
+                }
+                for component in target.as_bytes().split(|b| *b == b'/').rev() {
+                    todo.push_front(component.to_vec());
+                }
+                continue;
+            }
+            if stat.kind != ObjectKind::Directory {
+                return Ok(NotDirectory);
+            }
+            if stat.mode & 0o111 == 0 {
+                return Ok(Denied);
+            }
+            if let Some(component) = todo.pop_front() {
+                match component.as_slice() {
+                    b"" | b"." => {}
+                    b".." if parts.len() > boundary.len() => {
+                        parts.pop();
+                    }
+                    b".." => {
+                        return Err(error(ErrorKind::InvalidPath, "parent escapes logical root"))
+                    }
+                    _ => parts.push(component),
+                }
+                continue;
+            }
+            let origin = if !shadow {
+                Some(stat.object_id)
+            } else if let Some(id) = self.local_directory_origins.get(&stat.object_id).copied() {
+                absent(self.base().stat(&path))?
+                    .filter(|base| base.kind == ObjectKind::Directory && base.object_id == id)
+                    .map(|base| base.object_id)
+            } else {
+                None
+            };
+            return Ok(Found(crate::StartingDirectory {
+                logical: logical(&path)?,
+                object: stat.object_id,
+                physical: if origin.is_some() {
+                    self.base().physical_path(&path)?
+                } else {
+                    physical(&self.config()?.binding.root, &path)?
+                },
+                kernel_object: origin.unwrap_or(stat.object_id),
+            }));
+        }
+    }
+}
+
 impl NamespaceResolver for Overlay {
+    fn starting_directory(
+        &mut self,
+        context: &ProcessContext,
+        name: &BytePath,
+    ) -> Result<crate::StartLookup> {
+        let hit = self.whiteout_hit;
+        let result = self.walk_start(context, name);
+        self.whiteout_hit = hit;
+        result
+    }
     fn local_cwd_path(
         &mut self,
         context: &ProcessContext,

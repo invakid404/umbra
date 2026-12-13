@@ -1,4 +1,4 @@
-//! Validation of kernel-only plans against a frozen logical descriptor table.
+//! Validate the frozen descriptor table before looking up starting directories.
 use std::collections::BTreeMap;
 use umbra_core::{
     ErrorKind, ProcessContext, Result, SpawnAction, SpawnAuthorization, SpawnPlan, SpawnToken,
@@ -7,7 +7,14 @@ use umbra_core::{
 
 #[derive(Default)]
 pub(crate) struct PendingSpawns {
-    active: BTreeMap<TaskId, (SpawnAuthorization, SpawnPlan)>,
+    active: BTreeMap<
+        TaskId,
+        (
+            SpawnAuthorization,
+            SpawnPlan,
+            Option<Box<umbra_overlay::StartingDirectory>>,
+        ),
+    >,
     last: BTreeMap<TaskId, u64>,
     epoch: u64,
 }
@@ -45,12 +52,98 @@ impl PendingSpawns {
             table_generation: self.epoch,
         };
         self.last.insert(token.parent, token.sequence);
-        self.active.insert(token.parent, (authorization, plan));
+        self.active
+            .insert(token.parent, (authorization, plan, None));
         Ok(authorization)
     }
 
+    pub(crate) fn directories(
+        &mut self,
+        authorization: SpawnAuthorization,
+        context: &ProcessContext,
+        verified: bool,
+        namespace: &mut dyn umbra_overlay::NamespaceSession,
+    ) -> Result<Option<umbra_core::SpawnDirectories>> {
+        use umbra_overlay::StartLookup;
+        let plan = self.plan(authorization)?;
+        if !plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SpawnAction::Chdir(_)))
+        {
+            return Ok(None);
+        }
+        let mut cursor = context.clone();
+        let mut known = verified;
+        let mut paths = Vec::new();
+        let mut directory = None;
+        let mut failed = false;
+        for (index, action) in plan.actions.iter().enumerate() {
+            let SpawnAction::Chdir(original) = action else {
+                continue;
+            };
+            let mut path = umbra_core::SpawnPath {
+                index: index as u8,
+                original: original.clone(),
+                target: Vec::new(),
+                failure: None,
+            };
+            if !failed {
+                let result = if original.is_empty() {
+                    StartLookup::Missing
+                } else {
+                    let name = umbra_core::BytePath::new(original.clone())?;
+                    if !known && !name.is_absolute() {
+                        return Err(UmbraError::new(
+                            ErrorKind::StaleHandle,
+                            "supervisor.spawn",
+                            "unverified relative starting directory",
+                        ));
+                    }
+                    namespace.starting_directory(&cursor, &name)?
+                };
+                path.failure = match result {
+                    StartLookup::Found(binding) => {
+                        path.target = binding.physical.0.as_bytes().to_vec();
+                        cursor.cwd = binding.logical.clone();
+                        known = true;
+                        directory = Some(Box::new(binding));
+                        None
+                    }
+                    StartLookup::Missing => Some(2),
+                    StartLookup::NotDirectory => Some(20),
+                    StartLookup::Denied => Some(13),
+                    StartLookup::Loop => Some(62),
+                };
+                failed = path.failure.is_some();
+                if failed {
+                    directory = None;
+                }
+            }
+            paths.push(path);
+        }
+        let expected = directory.as_ref().map(|d| *d.kernel_object.0.as_bytes());
+        self.active
+            .get_mut(&authorization.token.parent)
+            .ok_or_else(invalid)?
+            .2 = directory;
+        Ok(Some(umbra_core::SpawnDirectories {
+            authorization,
+            paths,
+            expected,
+        }))
+    }
+
+    pub(crate) fn directory(
+        &self,
+        authorization: SpawnAuthorization,
+    ) -> Result<Option<&umbra_overlay::StartingDirectory>> {
+        self.plan(authorization)?;
+        Ok(self.active[&authorization.token.parent].2.as_deref())
+    }
+
     pub(crate) fn plan(&self, authorization: SpawnAuthorization) -> Result<&SpawnPlan> {
-        let (stored, plan) = self
+        let (stored, plan, _) = self
             .active
             .get(&authorization.token.parent)
             .ok_or_else(invalid)?;
@@ -94,6 +187,12 @@ fn validate_references(plan: &SpawnPlan, mut virtual_fd: impl FnMut(i32) -> bool
         let collides = match *action {
             SpawnAction::Close(fd) | SpawnAction::Inherit(fd) => virtual_fd(fd),
             SpawnAction::Dup2(source, destination) => virtual_fd(source) || virtual_fd(destination),
+            SpawnAction::Chdir(ref path) => {
+                if path.len() >= 1024 || path.contains(&0) {
+                    return Err(invalid());
+                }
+                false
+            }
             SpawnAction::Unsupported(_) => unreachable!("refused above"),
         };
         if collides {

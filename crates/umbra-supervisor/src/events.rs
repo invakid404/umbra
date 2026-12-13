@@ -307,7 +307,7 @@ impl Supervisor {
         }
         self.admit_during_routed_effect(&event)?;
         match event {
-            TraceEvent::SpawnPrepare { token, plan } => {
+            TraceEvent::SpawnPrepare { token, mut plan } => {
                 if !self.state.processes.processes.contains_key(&token.parent) {
                     return Err(ofd_error("spawn parent is not registered"));
                 }
@@ -315,7 +315,22 @@ impl Supervisor {
                 // Register it with the same platform trust as SyscallEntry.
                 self.track_thread(token.parent, token.thread, StopReason::SyscallEntry)?;
                 let process = &self.state.processes.processes[&token.parent];
+                if !self.budget.as_ref().is_some_and(|b| b.local_descriptors) {
+                    for action in &mut plan.actions {
+                        if matches!(action, umbra_core::SpawnAction::Chdir(_)) {
+                            *action = umbra_core::SpawnAction::Unsupported(5);
+                        }
+                    }
+                }
                 let authorization = self.spawns.prepare(token, plan, &process.context)?;
+                if let Some(message) = self.spawns.directories(
+                    authorization,
+                    &process.context,
+                    !self.unverified_cwd.contains(&token.parent),
+                    &mut *self.namespace,
+                )? {
+                    self.platform.control.prepare_spawn_directories(message)?;
+                }
                 self.resume_checked(ResumeCommand {
                     thread: token.thread,
                     mode: ResumeMode::SpawnAuthorize(authorization),
@@ -344,6 +359,18 @@ impl Supervisor {
                     return Err(ofd_error("spawn parent image changed"));
                 }
                 crate::spawn::validate(&plan, &context)?;
+                let mut uncertain = self.unverified_cwd.contains(&parent);
+                if let Some(binding) = self.spawns.directory(authorization)? {
+                    let current = self
+                        .namespace
+                        .starting_directory(&context, &binding.logical)?;
+                    if !matches!(current, umbra_overlay::StartLookup::Found(ref d) if d == binding)
+                    {
+                        return Err(ofd_error("spawn starting directory changed"));
+                    }
+                    context.cwd = binding.logical.clone();
+                    uncertain = false;
+                }
                 context.task = child.0;
                 context.parent = Some(parent);
                 if plan.close_on_exec_default {
@@ -363,7 +390,7 @@ impl Supervisor {
                 if let Some(records) = self.local_descriptors.get(&parent).cloned() {
                     self.local_descriptors.insert(child.0, records);
                 }
-                if self.unverified_cwd.contains(&parent) {
+                if uncertain {
                     self.unverified_cwd.insert(child.0);
                 }
                 self.ofds = ofds;
@@ -2433,6 +2460,13 @@ mod tests {
 
     struct Fake;
     impl TraceBackend for Fake {
+        fn prepare_spawn_directories(
+            &mut self,
+            message: umbra_core::SpawnDirectories,
+        ) -> Result<()> {
+            assert!(!message.paths.is_empty());
+            Ok(())
+        }
         fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
             unreachable!()
         }
@@ -2484,6 +2518,32 @@ mod tests {
         }
     }
     impl NamespaceResolver for Fake {
+        fn starting_directory(
+            &mut self,
+            context: &ProcessContext,
+            name: &BytePath,
+        ) -> Result<umbra_overlay::StartLookup> {
+            let logical = if name.is_absolute() {
+                name.clone()
+            } else {
+                assert_eq!(context.cwd.as_bytes(), b"/new");
+                BytePath::new([b"/new/".as_slice(), name.as_bytes()].concat())?
+            };
+            // A second lookup of the canonical name sees the replacement.
+            let id = umbra_core::ObjectId(if logical.as_bytes() == b"/replaced" {
+                Uuid::new_v4()
+            } else {
+                Uuid::nil()
+            });
+            Ok(umbra_overlay::StartLookup::Found(
+                umbra_overlay::StartingDirectory {
+                    physical: umbra_core::PhysicalPath(logical.clone()),
+                    logical,
+                    object: id,
+                    kernel_object: id,
+                },
+            ))
+        }
         fn resolve(&mut self, _: &ProcessContext, _: &FsOp) -> Result<ResolvedAction> {
             unreachable!()
         }
@@ -2811,6 +2871,126 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.operation, "supervisor.resume");
         assert!(s.is_poisoned());
+    }
+
+    fn directory_request(
+        s: &Supervisor,
+        sequence: u64,
+        actions: Vec<umbra_core::SpawnAction>,
+    ) -> (TraceEvent, SpawnAuthorization) {
+        let parent = task(1);
+        let token = SpawnToken {
+            run_generation: 1,
+            parent,
+            exec_generation: s.process(parent).unwrap().context.exec_generation,
+            thread: ThreadId(task(2).0),
+            sequence,
+        };
+        let plan = SpawnPlan {
+            digest: [42; 32],
+            actions,
+            close_on_exec_default: false,
+        };
+        (
+            TraceEvent::SpawnPrepare { token, plan },
+            SpawnAuthorization {
+                token,
+                digest: [42; 32],
+                table_generation: sequence,
+            },
+        )
+    }
+
+    #[test]
+    fn chdir_policy_order() {
+        use umbra_core::SpawnAction::{Chdir, Unsupported};
+        for (actions, first) in [
+            (vec![Chdir(vec![]), Unsupported(6)], "CHDIR"),
+            (vec![Unsupported(6), Chdir(vec![])], "FCHDIR"),
+            (vec![Unsupported(5)], "CHDIR"),
+        ] {
+            let mut s = supervisor();
+            let (request, _) = directory_request(&s, 1, actions);
+            assert!(s
+                .dispatch(request)
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("spawn unsupported action {first}")));
+        }
+    }
+
+    #[test]
+    fn chdir_publish_or_abort() {
+        use umbra_core::SpawnAction::Chdir;
+        let mut s = supervisor();
+        let mut budget = routed_budget(4096);
+        budget.local_descriptors = true;
+        budget.descriptor_floor = None;
+        s.budget = Some(budget);
+        let parent = task(1);
+        s.unverified_cwd.insert(parent);
+        let old = s.process(parent).unwrap().context.cwd.clone();
+        for seq in 1..=4 {
+            let actions = match seq {
+                3 => vec![],
+                4 => vec![Chdir(b"sub".to_vec())],
+                _ => vec![Chdir(b"/new".to_vec()), Chdir(b"sub".to_vec())],
+            };
+            let (request, authorization) = directory_request(&s, seq, actions);
+            let result = s.dispatch(request);
+            if seq == 4 {
+                assert_eq!(result.unwrap_err().kind, ErrorKind::StaleHandle);
+                break;
+            }
+            result.unwrap();
+            if seq == 2 {
+                s.dispatch(TraceEvent::SpawnAbort { authorization })
+                    .unwrap();
+                assert!(s.spawns.directory(authorization).is_err());
+                continue;
+            }
+            let child = task(seq + 3);
+            s.dispatch(TraceEvent::SpawnChild {
+                authorization,
+                child: ProcessHandle(child),
+            })
+            .unwrap();
+            assert_eq!(
+                s.process(child).unwrap().context.cwd.as_bytes(),
+                if seq == 1 {
+                    b"/new/sub"
+                } else {
+                    old.as_bytes()
+                }
+            );
+            assert_eq!(s.unverified_cwd.contains(&child), seq == 3);
+            assert_eq!(s.process(parent).unwrap().context.cwd, old);
+            assert!(s.unverified_cwd.contains(&parent));
+        }
+    }
+
+    #[test]
+    fn chdir_replaced_before_ready() {
+        let mut s = supervisor();
+        let mut budget = routed_budget(4096);
+        budget.local_descriptors = true;
+        budget.descriptor_floor = None;
+        s.budget = Some(budget);
+        let (request, authorization) = directory_request(
+            &s,
+            1,
+            vec![umbra_core::SpawnAction::Chdir(b"/replaced".to_vec())],
+        );
+        s.dispatch(request).unwrap();
+        assert!(s
+            .dispatch(TraceEvent::SpawnChild {
+                authorization,
+                child: ProcessHandle(task(4))
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("starting directory changed"));
+        assert!(s.process(task(4)).is_err());
     }
 
     fn poisoned_spawn_event(arm: u8) {

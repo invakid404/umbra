@@ -169,6 +169,8 @@ pub enum Request {
         /// Native descriptor number.
         descriptor: umbra_core::TracedFd,
     },
+    /// Local starting directories only; does not resume the caller.
+    PrepareSpawnDirectories(umbra_core::SpawnDirectories),
 }
 /// Owned method results, including buffers copied only after response validation.
 #[derive(Serialize, Deserialize)]
@@ -581,6 +583,15 @@ impl TraceBackend for Control {
     fn resume(&mut self, command: ResumeCommand) -> Result<()> {
         unit(call(&self.client, &Request::Resume(command))?)
     }
+    fn prepare_spawn_directories(
+        &mut self,
+        directories: umbra_core::SpawnDirectories,
+    ) -> Result<()> {
+        unit(call(
+            &self.client,
+            &Request::PrepareSpawnDirectories(directories),
+        )?)
+    }
 }
 impl TraceControl for Control {
     fn inspect_descriptor(
@@ -940,6 +951,9 @@ fn control_request(control: &mut dyn TraceControl, request: Request) -> Result<R
             .map(Response::DescriptorInspection),
         Request::MountTable => control.mount_table().map(Response::MountTable),
         Request::Resume(command) => control.resume(command).map(|()| Response::Unit),
+        Request::PrepareSpawnDirectories(directories) => control
+            .prepare_spawn_directories(directories)
+            .map(|()| Response::Unit),
         Request::Quiesce(process) => control.quiesce(process).map(Response::Quiesced),
         Request::Terminate { process, policy } => {
             control.terminate(process, policy).map(|()| Response::Unit)

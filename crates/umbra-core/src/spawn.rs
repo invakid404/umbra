@@ -28,6 +28,32 @@ pub enum SpawnAction {
     Inherit(i32),
     /// Refused opcode retained until ordered supervisor validation.
     Unsupported(i32),
+    /// Local starting directory, without the packed field's terminator.
+    Chdir(Vec<u8>),
+}
+
+/// One replacement in original caller order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnPath {
+    /// Original action index.
+    pub index: u8,
+    /// Captured path, excluding NUL.
+    pub original: Vec<u8>,
+    /// Absolute kernel name, or empty for a guaranteed failure.
+    pub target: Vec<u8>,
+    /// Native answer for the first guaranteed failure.
+    pub failure: Option<i32>,
+}
+
+/// A separate, single-use message before authorization of a local spawn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnDirectories {
+    /// Binds the capture, thread, parent, generation and descriptor epoch.
+    pub authorization: SpawnAuthorization,
+    /// Exactly one entry per starting-directory action.
+    pub paths: Vec<SpawnPath>,
+    /// Device and inode of the expected final kernel directory.
+    pub expected: Option<[u8; 16]>,
 }
 
 impl SpawnAction {

@@ -146,6 +146,81 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    /// Build a separate kernel image. Never modify the capture whose digest
+    /// the supervisor authorized.
+    pub(crate) fn execution(&self, message: &umbra_core::SpawnDirectories) -> Result<Self> {
+        if message.paths.is_empty() || message.paths.len() > MAX_ACTIONS {
+            return Err(malformed());
+        }
+        let mut paths = message.paths.iter();
+        let mut image = self.clone();
+        image.action_bytes.truncate(8);
+        image.actions.clear();
+        let mut failed = false;
+        for (index, action) in self.actions.iter().enumerate() {
+            if image.actions.len() >= MAX_ACTIONS {
+                return Err(malformed());
+            }
+            let start = 8 + index * ACTION_STRIDE;
+            let record = &self.action_bytes[start..start + ACTION_STRIDE];
+            let Action::Chdir(original) = action else {
+                image.action_bytes.extend_from_slice(record);
+                image.actions.push(action.clone());
+                continue;
+            };
+            let path = paths.next().ok_or_else(malformed)?;
+            if usize::from(path.index) != index
+                || path.original != *original
+                || i32_at(record, 0) != 5
+                || path.target.contains(&0)
+                || path.target.len() > MAX_ACTIONS * 1024
+                || (failed && path.failure.is_some())
+                || !matches!(path.failure, None | Some(2 | 13 | 20 | 62))
+            {
+                return Err(malformed());
+            }
+            failed |= path.failure.is_some();
+            if (failed && !path.target.is_empty()) || (!failed && !path.target.starts_with(b"/")) {
+                return Err(malformed());
+            }
+            // An empty CHDIR fails in this exact slot. Earlier descriptor
+            // errors still win. Never execute a later caller path on failure.
+            let mut remaining = path.target.as_slice();
+            loop {
+                if image.actions.len() >= MAX_ACTIONS {
+                    return Err(malformed());
+                }
+                let (part, rest) = if remaining.len() >= 1024 {
+                    let at = remaining[..1024]
+                        .iter()
+                        .rposition(|&b| b == b'/')
+                        .filter(|&n| n > 0)
+                        .ok_or_else(malformed)?;
+                    (&remaining[..at], &remaining[at + 1..])
+                } else {
+                    (remaining, &[][..])
+                };
+                let mut next = [0; ACTION_STRIDE];
+                next[..8].copy_from_slice(&record[..8]);
+                next[8..8 + part.len()].copy_from_slice(part);
+                image.action_bytes.extend_from_slice(&next);
+                image.actions.push(Action::Chdir(part.to_vec()));
+                if rest.is_empty() {
+                    break;
+                }
+                remaining = rest;
+            }
+        }
+        if paths.next().is_some() || failed == message.expected.is_some() {
+            return Err(malformed());
+        }
+        let count = (image.actions.len() as i32).to_le_bytes();
+        image.action_bytes[..4].copy_from_slice(&count);
+        image.action_bytes[4..8].copy_from_slice(&count);
+        image.backing_plan()?;
+        Ok(image)
+    }
+
     pub(crate) fn require_supported(&self) -> Result<()> {
         for action in &self.actions {
             if let Some(diagnostic) = action.unsupported_diagnostic() {
@@ -226,7 +301,17 @@ fn padding(offset: usize) -> bool {
 
 /// `read` must either fill the entire requested buffer or return an error.
 /// Structural checks precede semantic refusal, regardless of flag order.
+#[cfg(test)]
 pub(crate) fn decode(
+    layout: &'static Layout,
+    descriptor: &[u8],
+    read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<Snapshot> {
+    decode_for_mode(false, layout, descriptor, read)
+}
+
+pub(crate) fn decode_for_mode(
+    local: bool,
     layout: &'static Layout,
     descriptor: &[u8],
     mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
@@ -272,6 +357,7 @@ pub(crate) fn decode(
             let tag = i32_at(record, 0);
             let path = match tag {
                 0 => Some(&record[14..]),
+                5 if local => Some(&record[8..1032]),
                 5 => Some(&record[8..]),
                 _ => None,
             };
@@ -332,6 +418,15 @@ pub(crate) fn decode(
         {
             let tag = i32_at(record, 0);
             let fd = i32_at(record, 4);
+            if local && tag == 5 {
+                let end = 8 + record[8..1032]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or_else(malformed)?;
+                actions.push(Action::Chdir(record[8..end].to_vec()));
+                record[end..].fill(0);
+                continue;
+            }
             actions.push(match tag {
                 1 => Action::Close(fd),
                 2 => Action::Dup2(fd, i32_at(record, 8)),
@@ -615,10 +710,14 @@ mod tests {
     }
 
     fn actions(bytes: &[u8]) -> Result<Snapshot> {
+        mode_actions(false, bytes)
+    }
+
+    fn mode_actions(local: bool, bytes: &[u8]) -> Result<Snapshot> {
         let mut descriptor = [0; DESCRIPTOR_BYTES];
         descriptor[16..24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
         descriptor[24..32].copy_from_slice(&8192u64.to_le_bytes());
-        decode(&LEGACY, &descriptor, |address, output| {
+        decode_for_mode(local, &LEGACY, &descriptor, |address, output| {
             assert_eq!(address, 8192);
             output.copy_from_slice(bytes);
             Ok(())
@@ -629,12 +728,96 @@ mod tests {
     fn chdir_bytes_and_digest() {
         let mut bytes = action_plan(&[(5, 0, 0)]);
         bytes[16..20].copy_from_slice(b"src\0");
-        let capture = |input: &[u8]| actions(input).unwrap().canonical_plan().unwrap();
+        let capture = |input: &[u8]| mode_actions(true, input).unwrap().canonical_plan().unwrap();
         let original = capture(&bytes);
         bytes[20..].fill(0xaa);
         assert_eq!(original, capture(&bytes));
         bytes[16] = b'S';
         assert_ne!(original, capture(&bytes));
+    }
+
+    #[test]
+    fn chdir_execution_boundary() {
+        use umbra_core::{
+            SpawnAuthorization, SpawnDirectories, SpawnPath, SpawnToken, TaskId, TaskIdentity,
+            ThreadId,
+        };
+        let task = TaskIdentity {
+            native_id: 1,
+            generation: 1,
+        };
+        let authorization = SpawnAuthorization {
+            token: SpawnToken {
+                parent: TaskId(task),
+                thread: ThreadId(task),
+                run_generation: 1,
+                exec_generation: 0,
+                sequence: 1,
+            },
+            digest: [1; 32],
+            table_generation: 1,
+        };
+        let mut message = SpawnDirectories {
+            authorization,
+            expected: Some([1; 16]),
+            paths: vec![SpawnPath {
+                index: 0,
+                original: b"x".to_vec(),
+                target: format!("/{}", "a/".repeat(550)).into_bytes(),
+                failure: None,
+            }],
+        };
+        message.paths[0].target.push(b'b');
+        let capture = |count| {
+            let mut records = vec![(1, 3, 0); count];
+            records[0] = (5, 0, 120);
+            mode_actions(true, &action_plan(&records)).unwrap()
+        };
+        let snapshot = capture(63);
+        let before = snapshot.canonical_plan().unwrap();
+        let image = snapshot.execution(&message).unwrap();
+        assert_eq!(image.actions.len(), 64);
+        assert_eq!(image.actions[2], Action::Close(3));
+        assert_eq!(before, snapshot.canonical_plan().unwrap());
+        assert!(capture(64).execution(&message).is_err());
+        let entry = message.paths[0].clone();
+        message.paths.push(entry.clone());
+        assert!(snapshot.execution(&message).is_err());
+        message.paths.clear();
+        assert!(snapshot.execution(&message).is_err());
+        for bad in [
+            SpawnPath {
+                index: 1,
+                ..entry.clone()
+            },
+            SpawnPath {
+                original: vec![],
+                ..entry.clone()
+            },
+            SpawnPath {
+                target: b"/a\0b".to_vec(),
+                ..entry
+            },
+        ] {
+            message.paths = vec![bad];
+            assert!(snapshot.execution(&message).is_err());
+        }
+    }
+
+    #[test]
+    fn chdir_routed_refusal() {
+        let mut bytes = action_plan(&[(5, 0, 0)]);
+        bytes[16..1040].fill(b'x');
+        assert!(mode_actions(true, &bytes).is_err());
+        assert_eq!(actions(&bytes).unwrap().actions, [Action::Unsupported(5)]);
+        bytes[1039] = 0;
+        assert_eq!(
+            mode_actions(true, &bytes).unwrap().actions,
+            [Action::Chdir(vec![b'x'; 1023])]
+        );
+        bytes[16..].fill(1);
+        assert!(actions(&bytes).is_err());
+        assert!(mode_actions(true, &bytes).is_err());
     }
 
     #[test]

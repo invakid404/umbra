@@ -84,7 +84,9 @@ pub use admission::*;
 mod platform;
 pub use platform::{PlatformCapabilities, QuiescedTree, TerminationPolicy};
 mod spawn;
-pub use spawn::{SpawnAction, SpawnAuthorization, SpawnPlan, SpawnToken};
+pub use spawn::{
+    SpawnAction, SpawnAuthorization, SpawnDirectories, SpawnPath, SpawnPlan, SpawnToken,
+};
 
 /// A contract result with a structured Umbra error.
 pub type Result<T> = std::result::Result<T, UmbraError>;
