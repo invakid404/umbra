@@ -356,6 +356,94 @@ pub(crate) fn decode(
 mod tests {
     use super::*;
 
+    fn group_request(
+        layout: &'static Layout,
+        _local: bool,
+        flags: u16,
+        group: i32,
+        field: Option<usize>,
+    ) -> Result<Snapshot> {
+        let mut bytes = layout.baseline();
+        bytes[..2].copy_from_slice(&flags.to_le_bytes());
+        bytes[12..16].copy_from_slice(&group.to_le_bytes());
+        if let Some(offset) = field {
+            bytes[offset] ^= 1;
+        }
+        let mut descriptor = [0; DESCRIPTOR_BYTES];
+        descriptor[..8].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        descriptor[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        decode(layout, &descriptor, |address, out| {
+            assert_eq!(address, 4096);
+            out.copy_from_slice(&bytes);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn pgroup_local_bytes() {
+        for layout in [&LEGACY, &CURRENT] {
+            for (flags, group) in [(0, 123), (2, 0), (2, 123), (0x400e, 123)] {
+                let snapshot = group_request(layout, true, flags, group, None).unwrap();
+                let mut expected = layout.baseline();
+                expected[..2].copy_from_slice(&(flags | 0x0080).to_le_bytes());
+                expected[12..16].copy_from_slice(&group.to_le_bytes());
+                assert_eq!(snapshot.attributes, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn pgroup_mode_matrix() {
+        for layout in [&LEGACY, &CURRENT] {
+            for local in [false, true] {
+                for (flags, field, answer) in [
+                    (0x0042, None, "attribute SETEXEC"),
+                    (0x0082, None, "attribute START_SUSPENDED"),
+                    (0x0402, None, "attribute SETSID"),
+                    (0x0002, Some(layout.kernel_prefix), "extension"),
+                    (
+                        0x0003,
+                        None,
+                        if local {
+                            "attribute RESETIDS"
+                        } else {
+                            "attribute SETPGROUP"
+                        },
+                    ),
+                    (
+                        0x0012,
+                        None,
+                        if local {
+                            "attribute 0x0010"
+                        } else {
+                            "attribute SETPGROUP"
+                        },
+                    ),
+                    (
+                        0x0002,
+                        Some(16),
+                        if local {
+                            "attribute field 16"
+                        } else {
+                            "attribute SETPGROUP"
+                        },
+                    ),
+                ] {
+                    let error = group_request(layout, local, flags, 123, field).unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        unsupported(format!("spawn unsupported {answer}")).to_string()
+                    );
+                }
+            }
+            let routed = group_request(layout, false, 2, 0, None).unwrap_err();
+            assert_eq!(
+                routed.to_string(),
+                unsupported("spawn unsupported attribute SETPGROUP").to_string()
+            );
+        }
+    }
+
     #[test]
     fn f247_current_semantic_bytes_and_extension_fences() {
         for offset in 16..256 {

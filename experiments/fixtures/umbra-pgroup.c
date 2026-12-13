@@ -1,0 +1,137 @@
+// Each invocation tests one group request. The only writer of the release
+// pipe stays in the parent until it either releases the leader or exits.
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+static pid_t parent_group;
+static char *program;
+
+static void check(int ok, const char *what) {
+    if (!ok) {
+        dprintf(1, "pgroup: failed %s errno=%d\n", what, errno);
+        _exit(2);
+    }
+}
+
+static void reap(pid_t pid) {
+    int status = -1;
+    pid_t waited = waitpid(pid, &status, 0);
+    dprintf(1, "pgroup: waited=%d status=%d parent=%d\n", waited, status, getpgrp());
+    check(waited == pid && status == 0 && getpgrp() == parent_group, "wait");
+}
+
+static void next_call(void) {
+    char *args[] = {"/usr/bin/true", NULL};
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, args[0], NULL, NULL, args, environ);
+    dprintf(1, "pgroup: next answer=%d\n", rc);
+    check(!rc, "next spawn");
+    reap(pid);
+}
+
+static void after_exit(int force) {
+    int fd = open("after-exit", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    check(fd >= 0 && write(fd, "child", 5) == 5 && close(fd) == 0, "write");
+    // A separate process must see the stored bytes in the workspace.
+    char *args[] = {program, "reader", NULL};
+    pid_t pid = -1;
+    check(!posix_spawn(&pid, program, NULL, NULL, args, environ), "reader");
+    reap(pid);
+    dprintf(1, "pgroup: stored after parent exit pid=%d\n", getpid());
+    if (force) {
+        posix_spawnattr_t attr;
+        check(!posix_spawnattr_init(&attr) && !posix_spawnattr_setflags(&attr, 0x0400), "SETSID");
+        posix_spawn(&pid, program, NULL, &attr, args, environ);
+        check(0, "SETSID returned");
+    }
+}
+
+static void child(char **argv) {
+    pid_t expected = atoi(argv[2]);
+    parent_group = getpgrp();
+    dprintf(1, "pgroup: running pid=%d group=%d expected=%d\n", getpid(), parent_group, expected);
+    check(parent_group == (expected ? expected : getpid()), "child group");
+    int fd = atoi(argv[3]);
+    if (fd < 0) return;
+    struct pollfd event = {fd, POLLIN, 0};
+    char byte;
+    check(poll(&event, 1, 10000) > 0 && read(fd, &byte, 1) == 0, "parent pipe EOF");
+    close(fd);
+    if (strcmp(argv[4], "existing")) after_exit(!strcmp(argv[4], "force"));
+}
+
+static pid_t start(const char *mode, pid_t group, int *pipefd) {
+    char requested[24], fd[24];
+    snprintf(requested, sizeof requested, "%d", group);
+    snprintf(fd, sizeof fd, "%d", pipefd ? pipefd[0] : -1);
+    char *args[] = {program, "child", requested, fd, (char *)mode, NULL};
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t actions;
+    short flags = POSIX_SPAWN_SETSIGDEF;
+    if (strcmp(mode, "control")) flags |= POSIX_SPAWN_SETPGROUP;
+    check(!posix_spawnattr_init(&attr) && !posix_spawnattr_setflags(&attr, flags) &&
+          !posix_spawnattr_setpgroup(&attr, group), "attributes");
+    check(!posix_spawn_file_actions_init(&actions), "actions");
+    if (pipefd) check(!posix_spawn_file_actions_addclose(&actions, pipefd[1]), "close writer");
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, program, &actions, &attr, args, environ);
+    pid_t actual = rc ? -1 : getpgid(pid);
+    dprintf(1, "pgroup: %s answer=%d pid=%d group=%d requested=%d parent=%d original=%d\n",
+            mode, rc, pid, actual, group, getpgrp(), parent_group);
+    check(getpgrp() == parent_group, "parent group");
+    if (!strcmp(mode, "absent")) {
+        check(rc == EPERM && waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD, "absent");
+    } else {
+        check(!rc && actual == (group ? group : pid), "placement");
+    }
+    return pid;
+}
+
+int main(int argc, char **argv) {
+    alarm(20);
+    check(argc >= 2, "mode");
+    program = argv[0];
+    const char *mode = argv[1];
+    parent_group = getpgrp();
+    if (!strcmp(mode, "reader")) {
+        char buf[6];
+        int fd = open("after-exit", O_RDONLY);
+        check(fd >= 0 && read(fd, buf, sizeof buf) == 5 && !memcmp(buf, "child", 5), "stored bytes");
+        dprintf(1, "pgroup: reader saw child\n");
+        return 0;
+    }
+    if (!strcmp(mode, "child")) {
+        child(argv);
+        return 0;
+    }
+    if (!strcmp(mode, "absent")) {
+        pid_t candidate = atoi(argv[2]);
+        int probe = killpg(candidate, 0);
+        int error = errno;
+        dprintf(1, "pgroup: candidate=%d probe=%d errno=%d\n", candidate, probe, error);
+        check(probe == -1 && error == ESRCH, "absent probe");
+        start(mode, candidate, NULL);
+    } else if (!strcmp(mode, "new") || !strcmp(mode, "own")) {
+        reap(start(mode, !strcmp(mode, "own") ? parent_group : 0, NULL));
+    } else {
+        int fds[2];
+        check(!pipe(fds), "pipe");
+        pid_t leader = start(mode, !strcmp(mode, "control") ? parent_group : 0, fds);
+        dprintf(1, "pgroup: leader=%d parent=%d\n", leader, getpid());
+        if (strcmp(mode, "existing")) _exit(0);
+        reap(start("join", leader, NULL));
+        close(fds[1]);
+        reap(leader);
+    }
+    next_call();
+    return 0;
+}

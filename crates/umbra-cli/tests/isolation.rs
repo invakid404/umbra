@@ -77,8 +77,11 @@ fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+mod pgroup;
+
 struct Built {
     fixture: PathBuf,
+    pgroup: PathBuf,
     observer: PathBuf,
 }
 
@@ -110,7 +113,13 @@ fn built() -> &'static Built {
         compile("umbra-isolation-fixture.c", &fixture, &[]);
         let observer = dir.join("umbra-slate-signals.dylib");
         compile("umbra-slate-signals.c", &observer, &["-dynamiclib"]);
-        Built { fixture, observer }
+        let pgroup = dir.join("umbra-pgroup");
+        compile("umbra-pgroup.c", &pgroup, &[]);
+        Built {
+            fixture,
+            observer,
+            pgroup,
+        }
     })
 }
 
