@@ -1,5 +1,4 @@
-// Each invocation tests one group request. The only writer of the release
-// pipe stays in the parent until it either releases the leader or exits.
+// Each child waits for its parent's group check before it can finish.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -66,7 +65,8 @@ static void child(char **argv) {
     char byte;
     check(poll(&event, 1, 10000) > 0 && read(fd, &byte, 1) == 0, "parent pipe EOF");
     close(fd);
-    if (strcmp(argv[4], "existing")) after_exit(!strcmp(argv[4], "force"));
+    if (!strcmp(argv[4], "leave") || !strcmp(argv[4], "control") || !strcmp(argv[4], "force"))
+        after_exit(!strcmp(argv[4], "force"));
 }
 
 static pid_t start(const char *mode, pid_t group, int *pipefd) {
@@ -103,6 +103,16 @@ static pid_t start(const char *mode, pid_t group, int *pipefd) {
     return pid;
 }
 
+static void check_and_reap(const char *mode, pid_t group) {
+    int fds[2];
+    check(!pipe(fds), "pipe");
+    // start checks getpgid before we release this child. A joiner needs
+    // its own pipe because the leader must stay alive until we reap it.
+    pid_t pid = start(mode, group, fds);
+    check(!close(fds[0]) && !close(fds[1]), "release child");
+    reap(pid);
+}
+
 int main(int argc, char **argv) {
     alarm(20);
     check(argc >= 2, "mode");
@@ -128,14 +138,14 @@ int main(int argc, char **argv) {
         check(probe == -1 && error == ESRCH, "absent probe");
         start(mode, candidate, NULL);
     } else if (!strcmp(mode, "new") || !strcmp(mode, "own")) {
-        reap(start(mode, !strcmp(mode, "own") ? parent_group : 0, NULL));
+        check_and_reap(mode, !strcmp(mode, "own") ? parent_group : 0);
     } else {
         int fds[2];
         check(!pipe(fds), "pipe");
         pid_t leader = start(mode, !strcmp(mode, "control") ? parent_group : 0, fds);
         dprintf(1, "pgroup: leader=%d parent=%d\n", leader, getpid());
         if (strcmp(mode, "existing")) _exit(0);
-        reap(start("join", leader, NULL));
+        check_and_reap("join", leader);
         close(fds[1]);
         reap(leader);
     }
