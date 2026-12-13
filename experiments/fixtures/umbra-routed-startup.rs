@@ -47,9 +47,9 @@ fn cwd(expected: &Path) {
             "routed: getcwd size={size} errno={error} same={} exact={} guard={}",
             result == ptr,
             !result.is_null() && buf[..n] == bytes,
-            buf[if result.is_null() { size } else { n }..]
-                .iter()
-                .all(|byte| *byte == 0x55)
+            // Darwin can use the unused byte inside an oversized buffer.
+            // Only the bytes beyond the supplied capacity are guards.
+            buf[size..].iter().all(|byte| *byte == 0x55)
         );
     }
     for size in [0, 1, usize::MAX] {

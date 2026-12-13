@@ -150,6 +150,11 @@ fn compare(case: &str) {
     assert_eq!(before, snapshot(&root));
     assert_host_write_root_empty(&run);
     assert_eq!(answers(&run.stderr), answers(&reference));
+    for line in answers(&run.stderr) {
+        if line.starts_with("routed: getcwd size=") {
+            assert!(line.ends_with("guard=true"), "{line}");
+        }
+    }
     assert_eq!(run.status, Some(0));
     assert_eq!(run.child_exit(), 0);
     check_report(&run, b"/out.txt");
