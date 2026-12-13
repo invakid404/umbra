@@ -680,7 +680,8 @@ impl Supervisor {
         self.track_thread(task, thread, StopReason::SyscallEntry)?;
         // The interposer's flock request changes only the open description,
         // never the namespace or journal. Do not send it to the path decoder.
-        if darwin_word(&registers, 16) == Some(0x554d_4252) && darwin_word(&registers, 0) == Some(8)
+        if darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP)
+            && darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_FLOCK)
         {
             let fd = umbra_core::TracedFd(darwin_word(&registers, 1).unwrap() as i32);
             let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
@@ -1324,10 +1325,21 @@ impl Supervisor {
                 if matches!(operation, FsOp::ReadDir { .. })
                     && darwin_word(&registers, 16) == Some(344)
                 {
-                    let eof = result.memory_writes.is_empty();
+                    let (start, eof) = self.namespace.directory_page(id)?;
                     let position = darwin_word(&registers, 3).unwrap();
                     if position != 0 {
-                        let offset = if eof { i32::MAX as u64 } else { 0 };
+                        // Position is an opaque continuation cookie. The end sentinel
+                        // belongs only to a zero-byte reply, not the last full page.
+                        let offset = if result.memory_writes.is_empty() {
+                            i32::MAX as u64
+                        } else if start == 0 {
+                            0
+                        } else {
+                            // Darwin's measured continuation has a stream tag in
+                            // the high word and the entry index in the low word.
+                            // Each open description has its own single snapshot.
+                            (1u64 << 32) | start
+                        };
                         self.platform.control.copyout_memory(
                             task,
                             position,

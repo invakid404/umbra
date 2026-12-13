@@ -19,7 +19,7 @@ pub const CPSR: usize = 33;
 /// number arriving from anywhere else was never breakpointed and never reaches
 /// this decoder. That containment is a property of where the breakpoints are
 /// planted, not of this constant, and `install_image` is where it lives.
-pub const INTERPOSE_TRAP: u64 = 0x554d_4252;
+pub use umbra_platform::INTERPOSE_TRAP;
 
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
 const INTERPOSE_OPEN: u64 = 1;
@@ -1523,6 +1523,7 @@ mod tests {
             ("UMBRA_OP_CLOSE", INTERPOSE_CLOSE),
             ("UMBRA_OP_GETFD", INTERPOSE_GETFD),
             ("UMBRA_OP_GETCWD", INTERPOSE_GETCWD),
+            ("UMBRA_OP_FLOCK", umbra_platform::INTERPOSE_FLOCK),
         ] {
             assert_eq!(
                 ours,

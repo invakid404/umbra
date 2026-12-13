@@ -311,6 +311,12 @@ pub trait DirectoryEncoder: Send {
 
 type DirectoryKey = (TaskId, u64, TracedFd, ObjectId);
 
+#[derive(Clone)]
+struct DirectoryCursor {
+    consumed: u64,
+    remaining: Vec<DirectoryEntry>,
+}
+
 /// Adapter for an already-open immutable base supplied through the Storage contract.
 /// The caller must freeze this run for the lifetime of the overlay.
 pub struct StorageBase {
@@ -422,7 +428,7 @@ struct Plan {
     path: StoragePath,
     destination: Option<StoragePath>,
     mutation: bool,
-    directory_next: Option<(DirectoryKey, Vec<DirectoryEntry>)>,
+    directory_next: Option<(DirectoryKey, DirectoryCursor)>,
     /// The absolute offset and bytes a routed `FsOp::Write` must persist.
     ///
     /// Carried on the plan rather than left on the engine because `prepare` is
@@ -699,7 +705,7 @@ pub struct Overlay {
     pages: BTreeMap<Vec<u8>, (StoragePath, Vec<DirectoryEntry>)>,
     session: u64,
     directory_encoder: Option<Box<dyn DirectoryEncoder>>,
-    directories: BTreeMap<DirectoryKey, Vec<DirectoryEntry>>,
+    directories: BTreeMap<DirectoryKey, DirectoryCursor>,
     used_operations: BTreeSet<OperationId>,
     readlink_buffer: Option<(u64, u32)>,
     stat_encoder: Option<Box<dyn StatEncoder>>,
@@ -1230,7 +1236,15 @@ impl Overlay {
             logical_root.clone()
         } else {
             let (anchor, expected) = match dir {
-                DirRef::Cwd => (context.cwd.clone(), None),
+                DirRef::Cwd => match self.working_directories.get(&context.task).cloned() {
+                    Some(binding) => {
+                        let verified = self.verified_directory(&binding)?.ok_or_else(|| {
+                            error(ErrorKind::StaleHandle, "relative access from deleted cwd")
+                        })?;
+                        (logical(&verified)?, Some(binding.object))
+                    }
+                    None => (context.cwd.clone(), None),
+                },
                 DirRef::Fd(fd) => {
                     let state = context
                         .fds
@@ -1265,7 +1279,7 @@ impl Overlay {
             self.directory(&anchored)?;
             if let Some(object) = expected {
                 let (current, in_store) = self.lookup(&anchored)?;
-                let materialized = self.local_descriptors
+                let materialized = (self.local_descriptors || matches!(dir, DirRef::Cwd))
                     && in_store
                     && self.local_directory_origins.get(&current.object_id) == Some(&object);
                 if current.object_id != object && !materialized {
@@ -3953,6 +3967,17 @@ impl NamespaceSession for Overlay {
         self.config()?;
         Ok(self.routed_descriptor.clone())
     }
+    fn directory_page(&self, id: OperationId) -> Result<(u64, bool)> {
+        let (key, next) = self
+            .pending_for(id)?
+            .plan
+            .directory_next
+            .as_ref()
+            .ok_or_else(|| error(ErrorKind::InvalidState, "no pending directory page"))?;
+        let start = self.directories.get(key).map_or(0, |c| c.consumed);
+        Ok((start, next.remaining.is_empty()))
+    }
+
     fn routed_stat(&self) -> Result<Option<BlobStat>> {
         self.config()?;
         Ok(self.routed_stat.clone())
@@ -5409,9 +5434,18 @@ impl Overlay {
             .as_ref()
             .ok_or_else(|| unsupported("missing native directory encoder"))?
             .dirent_refill()?;
-        let entries = if let Some(entries) = self.directories.get(&key) {
-            entries.clone()
+        let entries = if let Some(cursor) = self.directories.get(&key) {
+            cursor.remaining.clone()
         } else {
+            if self.routed()?
+                && state.object != stat.object_id
+                && self.directory_identity(&logical(&path)?)?.object != state.object
+            {
+                return Err(error(
+                    ErrorKind::StaleHandle,
+                    "directory replaced before refill",
+                ));
+            }
             let mut entries = self.merged(&path)?;
             if refill {
                 let parent = Self::parent_of(&path)?.unwrap_or_else(|| path.clone());
@@ -5504,7 +5538,14 @@ impl Overlay {
             path,
             destination: None,
             mutation: false,
-            directory_next: Some((key, entries[encoded.consumed..].to_vec())),
+            directory_next: Some((
+                key,
+                DirectoryCursor {
+                    consumed: self.directories.get(&key).map_or(0, |c| c.consumed)
+                        + encoded.consumed as u64,
+                    remaining: entries[encoded.consumed..].to_vec(),
+                },
+            )),
             routed_write: None,
             directory_closed: None,
         });

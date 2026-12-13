@@ -1269,6 +1269,57 @@ fn review_local_directory_reuse_after_rollback() {
 }
 
 #[test]
+fn routed_getcwd_moved_parent_long_prefix_controls() {
+    let failure = BaseFailure::default();
+    let stats = BaseStats::default();
+    let mut f = Fixture::build(
+        &[(b"existing/child/seed", b"base")],
+        Setup {
+            base_stats: Some(stats.clone()),
+            fail_directory_stat: Some(failure.clone()),
+            ..Default::default()
+        },
+    );
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.overlay.bind_routed_start(&bytes(b"/")).unwrap();
+    let long = root(
+        format!(
+            "existing/child/{}",
+            "missing/".repeat(130).trim_end_matches('/')
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    stats.lock().unwrap().clear();
+    let result = f.overlay.lookup(&long).unwrap_err();
+    eprintln!(
+        "routed: existing prefixes {:?} {result:?}",
+        stats.lock().unwrap()
+    );
+    assert_eq!(result.kind, ErrorKind::NotFound);
+    assert_eq!(
+        *stats.lock().unwrap(),
+        [
+            root(b"existing").unwrap(),
+            root(b"existing/child").unwrap(),
+            root(b"existing/child/missing").unwrap()
+        ]
+    );
+    stats.lock().unwrap().clear();
+    *failure.lock().unwrap() = Some(ErrorKind::Denied);
+    let denied = f.overlay.lookup(&long).unwrap_err();
+    eprintln!("routed: inaccessible prefix {denied:?}");
+    assert_eq!(denied.kind, ErrorKind::Denied);
+    assert_eq!(*stats.lock().unwrap(), [root(b"existing").unwrap()]);
+}
+
+#[test]
 fn routed_getcwd_moved_parent() {
     let mut f = Fixture::new(&[(b"old/leaf/file", b"seed")]);
     f.overlay
@@ -1322,9 +1373,12 @@ fn routed_getcwd_moved_parent() {
     }
     f.process = child;
     f.overlay
-        .set_routed_request(RoutedRequest::default())
+        .set_routed_request(RoutedRequest {
+            descriptor: Some(Ok(TracedFd(4096))),
+            ..Default::default()
+        })
         .unwrap();
-    f.run(&open(
+    let prepared = f.prepare(&open(
         b"created",
         OpenFlags {
             write: true,
@@ -1332,6 +1386,17 @@ fn routed_getcwd_moved_parent() {
             ..Default::default()
         },
     ));
+    let ResolvedAction::Emulate(answer) = prepared.action else {
+        panic!("expected routed open")
+    };
+    assert_eq!(
+        answer.outcome,
+        OperationOutcome::Success { return_value: 4096 }
+    );
+    f.overlay
+        .observe_result(prepared.operation_id, &answer.outcome)
+        .unwrap();
+    f.overlay.commit(prepared.operation_id).unwrap();
     assert!(f.shadow_root.join("new/leaf/created").is_file());
     assert!(!f.shadow_root.join("old/leaf/created").exists());
     for name in ["new", "old"] {

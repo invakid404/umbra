@@ -87,6 +87,15 @@ pub trait NamespaceResolver {
 
 /// Transaction lifecycle; errors require retaining a stopped or recovery-required run.
 pub trait NamespaceSession: NamespaceResolver {
+    /// Starting entry and whether this pending page exhausts the snapshot.
+    fn directory_page(&self, _id: OperationId) -> Result<(u64, bool)> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "overlay.directory_page",
+            "no directory cursor",
+        ))
+    }
+
     /// Resolve a getcwd sizing or copy request separately from read(2).
     /// Neither a null sizing query nor an arbitrary caller capacity describes
     /// a valid read buffer. The implementation verifies the actual answer.

@@ -57,7 +57,10 @@ impl Overlay {
         Ok(())
     }
 
-    fn verified_directory(&mut self, binding: &DirectoryIdentity) -> Result<Option<StoragePath>> {
+    pub(super) fn verified_directory(
+        &mut self,
+        binding: &DirectoryIdentity,
+    ) -> Result<Option<StoragePath>> {
         if binding.deleted {
             return Ok(None);
         }
