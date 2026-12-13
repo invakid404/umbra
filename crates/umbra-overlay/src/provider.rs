@@ -171,8 +171,8 @@ pub enum Response {
     FailRun(()),
     /// Checked directory binding or native failure.
     StartingDirectory(crate::StartLookup),
-    /// No replacement in this run.
-    BaseScript(bool),
+    /// Classification of one launch path.
+    BaseScript(umbra_core::ScriptView),
 }
 /// Synchronous proxy owning its provider process and connection.
 pub struct Proxy {
@@ -195,7 +195,11 @@ impl Proxy {
     }
 }
 impl NamespaceResolver for Proxy {
-    fn base_script(&mut self, context: &ProcessContext, path: &BytePath) -> Result<bool> {
+    fn base_script(
+        &mut self,
+        context: &ProcessContext,
+        path: &BytePath,
+    ) -> Result<umbra_core::ScriptView> {
         match self.call(&Request::BaseScript(context.clone(), path.clone()))? {
             Response::BaseScript(value) => Ok(value),
             _ => Err(protocol_error("namespace.base_script response mismatch")),

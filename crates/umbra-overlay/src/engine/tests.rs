@@ -9729,18 +9729,22 @@ fn twinsign_base_script() {
     let base =
         |f: &mut Fixture, name: &[u8]| f.overlay.base_script(&f.process, &bytes(name)).unwrap();
     println!("twinsign: base, edit, whiteout, replacement, run-only file and link");
-    assert!(base(&mut f, b"/base"));
+    assert_eq!(base(&mut f, b"/base"), ScriptView::Base);
     fs::write(f.shadow_root.join("edited"), b"edit").unwrap();
-    assert!(!base(&mut f, b"/edited"));
+    assert_eq!(base(&mut f, b"/edited"), ScriptView::ShadowNonScript);
     f.run(&symlink(b"link", b"base"));
-    assert!(!base(&mut f, b"/link"));
+    assert_eq!(base(&mut f, b"/link"), ScriptView::Modified);
     f.run(&unlink(b"base"));
-    assert!(!base(&mut f, b"/base"));
+    assert_eq!(base(&mut f, b"/base"), ScriptView::Modified);
     fs::write(f.shadow_root.join("base"), b"replacement").unwrap();
-    assert!(!base(&mut f, b"/base"));
+    assert_eq!(base(&mut f, b"/base"), ScriptView::ShadowNonScript);
     fs::write(f.shadow_root.join("new"), b"created").unwrap();
-    assert!(!base(&mut f, b"/new"));
-    assert!(base(&mut f, b"/absent"));
+    assert_eq!(base(&mut f, b"/new"), ScriptView::ShadowNonScript);
+    assert_eq!(base(&mut f, b"/absent"), ScriptView::Base);
+    fs::write(f.shadow_root.join("script"), b"#!/bin/sh\n").unwrap();
+    assert_eq!(base(&mut f, b"/script"), ScriptView::Modified);
+    assert_eq!(base(&mut f, b"/edited/child"), ScriptView::Unverified);
+    assert_eq!(base(&mut f, b"/"), ScriptView::Unverified);
     f.process.root = bytes(b"/other");
-    assert!(!base(&mut f, b"/absent"));
+    assert_eq!(base(&mut f, b"/absent"), ScriptView::Unverified);
 }

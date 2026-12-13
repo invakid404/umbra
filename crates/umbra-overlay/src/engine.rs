@@ -2820,7 +2820,7 @@ impl Overlay {
     // components before "..". Do not allocate a plan or bind an open request.
     fn walk_start(
         &mut self,
-        mut script: Option<&mut bool>,
+        mut script: Option<&mut ScriptView>,
         context: &ProcessContext,
         name: &BytePath,
     ) -> Result<crate::StartLookup> {
@@ -2854,6 +2854,9 @@ impl Overlay {
                 (logical_stat(self.storage.as_mut(), &context, stat)?, true)
             } else {
                 if self.whiteouted(&path)? {
+                    if let Some(view) = &mut script {
+                        **view = ScriptView::Modified;
+                    }
                     return Ok(Missing);
                 }
                 let entry = if script.is_some() {
@@ -2864,7 +2867,7 @@ impl Overlay {
                 match absent(entry)? {
                     None => {
                         if let Some(base) = &mut script {
-                            **base = true;
+                            **base = ScriptView::Base;
                         }
                         return Ok(Missing);
                     }
@@ -2874,10 +2877,26 @@ impl Overlay {
             };
             if let Some(base) = &mut script {
                 if stat.kind == ObjectKind::File && todo.is_empty() {
-                    **base = !shadow;
+                    **base = if !shadow {
+                        ScriptView::Base
+                    } else {
+                        // Only the interpreter marker distinguishes the two missing-host
+                        // answers. Never allow a short read to authorize a fallback.
+                        let context = self.context()?;
+                        let mut marker = [0; 2];
+                        if stat.len < 2
+                            || (self.storage.read_at(&context, &path, 0, &mut marker)? == 2
+                                && marker != *b"#!")
+                        {
+                            ScriptView::ShadowNonScript
+                        } else {
+                            ScriptView::Modified
+                        }
+                    };
                     return Ok(NotDirectory);
                 }
                 if shadow && stat.kind == ObjectKind::LogicalSymlink {
+                    **base = ScriptView::Modified;
                     return Ok(NotDirectory);
                 }
             }
@@ -2959,12 +2978,12 @@ impl Overlay {
 }
 
 impl NamespaceResolver for Overlay {
-    fn base_script(&mut self, context: &ProcessContext, name: &BytePath) -> Result<bool> {
+    fn base_script(&mut self, context: &ProcessContext, name: &BytePath) -> Result<ScriptView> {
         if !name.is_absolute() || context.root.as_bytes() != b"/" {
-            return Ok(false);
+            return Ok(ScriptView::Unverified);
         }
         let hit = self.whiteout_hit;
-        let mut base = false;
+        let mut base = ScriptView::Unverified;
         let result = self.walk_start(Some(&mut base), context, name);
         self.whiteout_hit = hit;
         // An absent base path with no whiteout is unchanged too. The platform

@@ -1290,11 +1290,24 @@ pub struct SignalToken {
     pub signal: i32,
 }
 
+/// Read-only launch lookup. No file contents leave the namespace provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptView {
+    /// Unchanged host path, including an unchanged miss.
+    Base,
+    /// Changed link, whiteout or script.
+    Modified,
+    /// A regular shadow file without an interpreter line.
+    ShadowNonScript,
+    /// The walk could not establish a file or a modification.
+    Unverified,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 /// Resume mode.
 pub enum ResumeMode {
     /// Reply to the issuing thread's pending script lookup.
-    ScriptBase(bool),
+    ScriptBase(ScriptView),
     /// Deliver only the signal authorized by this exact stop.
     Signal(SignalToken),
     /// Approve the captured spawn; only the issuing thread may reach its return gate.

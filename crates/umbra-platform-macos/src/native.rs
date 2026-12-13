@@ -2188,6 +2188,7 @@ pub struct MacosTraceBackend {
     spawn_sequence: u64,
     spawn_profile: SpawnQualification,
     local_development: bool,
+    launch_view: bool,
     options: Options,
     sessions: Vec<Session>,
     failed_retirements: Vec<Session>,
@@ -2280,6 +2281,7 @@ impl MacosTraceBackend {
             spawn_sequence: 0,
             spawn_profile: SpawnQualification::default(),
             local_development: false,
+            launch_view: false,
             options,
             sessions: vec![],
             failed_retirements: vec![],
@@ -3193,6 +3195,9 @@ impl MacosTraceBackend {
                 self.watchdog = None;
                 return Err(e);
             }
+            // The trusted installer and unsandboxed experiments have no run
+            // namespace. Only the supervised target can ask the supervisor.
+            self.launch_view = true;
         }
         #[cfg(feature = "shutdown-witness")]
         crate::performance_observation::record(

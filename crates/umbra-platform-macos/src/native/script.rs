@@ -262,7 +262,7 @@ impl MacosTraceBackend {
     ) -> Result<bool> {
         let name = Path::new(OsStr::from_bytes(path.as_bytes()));
         let file = probe(name, deadline).map_err(|e| refuse(path, &e.to_string()))?;
-        if matches!(file, File::Image) {
+        if !self.launch_view && matches!(file, File::Image) {
             return Ok(false);
         }
         let s = &mut self.sessions[index];
@@ -288,7 +288,7 @@ impl MacosTraceBackend {
         &mut self,
         index: usize,
         thread: ThreadId,
-        base: bool,
+        view: ScriptView,
     ) -> Result<()> {
         let Lookup {
             thread: owner,
@@ -303,8 +303,16 @@ impl MacosTraceBackend {
         if thread != owner {
             return Err(refuse(&path, "wrong lookup thread"));
         }
-        if !base {
-            return Err(refuse(&path, "modified in run"));
+        match view {
+            ScriptView::Base => (),
+            ScriptView::ShadowNonScript if matches!(file, File::Missing) => {
+                // Match the native missing-path completion, including packed spawn.
+                return self.start_twin(index, thread, regs, PathBuf::new(), None);
+            }
+            ScriptView::Unverified => return Err(refuse(&path, "cannot verify launch path")),
+            ScriptView::Modified | ScriptView::ShadowNonScript => {
+                return Err(refuse(&path, "modified in run"))
+            }
         }
         let answer = |s: &mut Session, mut regs: RegisterSet, code| {
             abi::DarwinArm64Abi.emulate_result(
@@ -318,7 +326,7 @@ impl MacosTraceBackend {
             s.continue_run()
         };
         let source = Path::new(OsStr::from_bytes(path.as_bytes()));
-        if matches!(file, File::Missing) {
+        if matches!(file, File::Missing | File::Image) {
             let twin = cache::launch_path(
                 source,
                 &self.options,

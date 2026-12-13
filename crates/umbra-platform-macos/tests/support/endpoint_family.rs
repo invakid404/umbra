@@ -162,6 +162,10 @@ int main(void) {
                 inspect(child.0 .0.native_id, &expected, &mut errors);
                 None
             }
+            // This standalone tracer fixture has no overlay or run edits.
+            TraceEvent::ScriptLookup { thread, .. } => {
+                Some((thread, ResumeMode::ScriptBase(umbra_core::ScriptView::Base)))
+            }
             TraceEvent::SpawnPrepare { token, plan } => Some((
                 token.thread,
                 ResumeMode::SpawnAuthorize(SpawnAuthorization {
