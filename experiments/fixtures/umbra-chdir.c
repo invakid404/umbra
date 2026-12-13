@@ -164,7 +164,7 @@ int main(int argc, char **argv) {
         dir = IS("review_device_child") ? "/dev/null/x" : "/dev/null";
         if (IS("review_device_dup")) dup = -1;
         want = dup ? EBADF : ENOTDIR;
-    } else if (IS("review_component")) {
+    } else if (IS("review_component") || IS("review_component_warm")) {
         memset(deep, 'x', 800);
         dir = deep;
         want = ENAMETOOLONG;

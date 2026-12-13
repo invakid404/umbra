@@ -217,5 +217,6 @@ cases!(
     chdir_review_device,
     chdir_review_device_child,
     chdir_review_device_dup,
-    chdir_review_component
+    chdir_review_component,
+    chdir_review_component_warm
 );
