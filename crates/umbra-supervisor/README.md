@@ -239,6 +239,11 @@ or the floored interval leaves no timeout headroom before expiry.
 <!-- memoria:section id="event-loop" files="src/events.rs src/lib.rs src/native_admission.rs src/ofd.rs" -->
 ## Event loop
 
+For `ScriptLookup`, the supervisor records the stopped thread, asks the
+namespace whether the requested path still has its base view and replies
+with `ScriptBase` on that thread. This happens before any packed spawn
+preparation. It neither prepares a write nor records a child.
+
 `Supervisor::launch_prepared` takes ownership of the stopped tree.
 `run`/`step`/`handle_event` maintain process, thread and exec-generation
 inventory, service lease renewal between provider/namespace calls (including

@@ -311,7 +311,7 @@ Probe controls are listed under [Provider binary](#provider-binary).
   a passing alternate arm; the backend never calls this public seam.
 <!-- /memoria:section -->
 
-<!-- memoria:section id="shipped-mechanisms" files="src/interpose.rs src/rsp.rs src/native.rs src/abi.rs src/cache.rs" guidance="../../docs/guides/reviewing-syscall-coverage.md" -->
+<!-- memoria:section id="shipped-mechanisms" files="src/interpose.rs src/rsp.rs src/native.rs src/native/script.rs src/abi.rs src/cache.rs" guidance="../../docs/guides/reviewing-syscall-coverage.md" -->
 ## Shipped mechanisms
 
 The M1 mechanisms named in the tracker spec are all present:
@@ -333,10 +333,29 @@ The M1 mechanisms named in the tracker spec are all present:
    folders are retained. The cache key does not distinguish files with the
    same name and bytes but different modes or attributes.
 
+   For an absolute descendant `execve` or `posix_spawn`, Umbra reads up to
+   512 bytes before signing. An executable script uses a twin of the
+   interpreter, never a signed copy of the script. Umbra checks execute
+   access and asks the supervisor whether the run still sees the host file.
+   A run-only file, edit, replacement, whiteout or changed link stops the
+   run with the requested name. This is a lookup at launch, not a lock
+   against later changes. The interpreter opens the original spelling
+   through the run. The first program and sandbox bootstrap still need
+   executable images.
+
+   The `#!` line ends at LF or `#` in that window. Spaces and tabs split
+   the interpreter and arguments. Umbra passes those words, the requested
+   path (even through a link), then the caller's arguments after `argv[0]`.
+   It returns `EACCES` on denied execute access and `ENOEXEC` for plain
+   text or a script interpreter that is itself a script. An unavailable
+   interpreter stops the run with both paths. In routed runs Umbra adds
+   its published interposer to a fresh interpreter environment if absent.
+   A conflicting insert variable stops the run.
+
    In local development, if host lookup of an absolute `execve` or
    `posix_spawn` source returns `ENOENT`, the kernel receives an empty path.
    The caller gets `ENOENT` and can continue a PATH search. This includes
-   dangling links and names visible only in the run's store. Other lookup
+   unchanged dangling links. A name created only in the run is refused. Other lookup
    errors and failures building a twin still end the run. The first program,
    bootstrap, mounted runs and routed runs still require a successful lookup.
    Entitlements match `experiments/gate-1/ent.plist`; a copy is shipped as
@@ -993,7 +1012,9 @@ else. `TraceBackend::launch` and the provider IPC dispatcher reject that selecti
 For `UnsandboxedExperiment`, initial launch normalizes `argv[0]` to the
 absolute vendor executable path, after validating the caller's value for NULs.
 The executed image remains the resigned twin. Nested `execve` and `posix_spawn`
-retain their own argument vectors and executable-path rewriting.
+keep the caller's arguments for binary images. For scripts the execution
+copy uses the interpreter arguments described above. On a returning call
+Umbra restores the argument pointers while preserving the kernel result.
 
 Under a required profile the target observes `argv[0]` as its resigned twin cache
 path: `sandbox-exec` provides no way to preserve the requested value. `argv[1..]`
@@ -1335,6 +1356,13 @@ absence of a default-close fence; it does not invoke the signing workflow.
 Debugserver discovery/launch and dyld symbol helpers run after those copies
 are dropped. The core transfer unit test separately checks received CLOEXEC
 flags. Both production fences remain enabled.
+
+The `twinsign_` cases in `tests/fixtures.rs` and `tests/twinsign_routed.rs`
+compare direct calls with supervised launches. Both self-hosted jobs install
+`twinsign` (built from `experiments/fixtures/twinsign.c`) and executable
+`twinsign.sh` next to the provider binaries and set `UMBRA_INTEGRATION_REQUIRED=1`.
+The routed cases also require `UMBRA_NFS_RAW_FIXTURE` and check for the
+known `/dev/tty` refusal, not successful script completion.
 
 `tests/fixtures.rs` drives Track D's C fixtures through the Rust tracer.
 It reads `UMBRA_TEST_FIXTURE_PATH` (path to `umbra-test-child`) and
