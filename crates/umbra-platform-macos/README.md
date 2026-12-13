@@ -1368,9 +1368,13 @@ The `twinsign_` cases in `tests/fixtures.rs` and `tests/twinsign_routed.rs`
 compare direct calls with supervised launches. Both self-hosted jobs install
 `twinsign` (built from `experiments/fixtures/twinsign.c`) and executable
 `twinsign.sh` next to the provider binaries and set `UMBRA_INTEGRATION_REQUIRED=1`.
-The local cases require child exit 37 or the specific native error or
-named refusal. The routed cases also require `UMBRA_NFS_RAW_FIXTURE` and
-check for the known `/dev/tty` refusal, not successful script completion.
+The local cases check child exit 37, native errors and named refusals.
+A run-only binary or link to a binary must return `ENOENT` and let the
+local caller continue. A link to a script must stop the run by name.
+The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. Interpreter launches
+reach the known `/dev/tty` refusal. The run-only binary must end the run
+with the missing `twin source` error. Both suites check that an unchanged
+host binary runs and a replacement is refused.
 With the workspace binaries built in the debug profile, run the local cases
 from the workspace root:
 
