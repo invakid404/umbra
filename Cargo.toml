@@ -30,7 +30,7 @@ license = "Unlicense"
 edition = "2021"
 
 [workspace.dependencies]
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 thiserror = "=2.0.21"
 tracing = "=0.1.44"
 clap = { version = "=4.6.10", features = ["derive"] }
