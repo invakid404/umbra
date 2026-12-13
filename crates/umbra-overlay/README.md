@@ -1127,6 +1127,13 @@ store can reuse the object ID. Rollback leaves ancestors over live base
 directories in place. Renamed or unlinked open-directory lifetime remains
 a limitation of path-based resolution.
 
+`starting_directory` walks a local spawn path through links and whiteouts
+without preparing a mutation. It returns the logical directory and the kernel
+directory to use. For a materialized directory it selects the base only if
+the recorded origin still matches the base object. Without that proof it
+uses the visible store copy. A pending operation or recovery state stops the
+lookup; neither is a missing name.
+
 `local_cwd_path` supplies a candidate without preparing a mutation.
 In local development mode, failed native `chdir` or `fchdir` keeps the prior cwd state. Success publishes a verified logical cwd when available. Any other success marks cwd unverified and later cwd-relative access stops. Store-only cwd changes, native
 directory listings and non-mutating NotFound fallback retain their existing

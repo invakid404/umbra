@@ -281,7 +281,7 @@ is the load-bearing half; with only the soft limit lowered the tracee raises it
 back.
 <!-- /memoria:section -->
 
-`spawn` defines the kernel-action plan and authorization records used by the
+`spawn` defines the action plan and authorization records used by the
 experimental packed-spawn protocol. `SpawnToken` identifies the parent, issuing
 thread, run and exec generations, and request sequence. `SpawnAuthorization`
 binds that token to the plan digest and descriptor-table generation. Platform
@@ -290,6 +290,9 @@ make no ABI portability or cleanup guarantee.
 `SpawnAction::Unsupported` retains an opcode's position until the supervisor
 can compare it with virtual operands in caller order. It never authorizes that
 opcode; the platform also rejects it before kernel execution.
+`SpawnAction::Chdir` carries the original local starting directory bytes.
+`SpawnDirectories` binds ordered `SpawnPath` replacements and the expected
+kernel directory identity to the same authorization in a separate message.
 
 ## Logical filesystem metadata
 

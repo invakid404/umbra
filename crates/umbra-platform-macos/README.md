@@ -148,9 +148,25 @@ It adds no default production logging. Provider-loss limitations in #198 and
 The bounded packed-descriptor path admits kernel-only CLOSE, DUP2 and INHERIT
 file actions, plus initialized default attributes, SETSIGDEF, SETSIGMASK and
 CLOEXEC_DEFAULT. The supervisor authorizes each immutable plan against the
-parent's logical descriptor table. Actions touching virtual descriptors, path
-actions, RESETIDS, SETSID, SETPGROUP and other unadmitted extensions fail closed.
+parent's logical descriptor table. Actions touching virtual descriptors, OPEN,
+FCHDIR, FILEPORT_DUP2, RESETIDS, SETSID, SETPGROUP and other unadmitted extensions fail closed.
 The full Codex E8 launch remains blocked, including its SETSID request.
+
+CHDIR is admitted only in local development without interposition, with both
+provider and supervisor agreement. Mounted NFS, routed runs and interposed
+local runs still refuse it. A child starts in the requested directory of the
+run's view. In a directory the run created, `getcwd` or `pwd` may show the
+physical store path. Relative file calls use the logical directory.
+
+The provider keeps the captured path through its terminator and builds a
+private action list from the supervisor's ordered replacements. A failed
+lookup occupies its original slot so an earlier bad descriptor can win.
+Missing names return `ENOENT` and non-directories return `ENOTDIR`.
+A long replacement splits at component boundaries. If the result exceeds
+`MAX_ACTIONS` (64) or the backing capacity, execution stops before launch.
+The run also stops on a relative start from an unverified directory, a
+binding replaced before release, or an unavailable namespace (including a
+pending local operation). There is no retry or fallback to the caller's path.
 
 After structural and attribute validation, unsupported opcodes retain their
 positions in the captured plan. The supervisor selects the first unsupported
@@ -187,7 +203,8 @@ The legacy row deliberately keeps its original single-library admission rule;
 missing C-library evidence is not a wildcard in the current row. The shared decoder
 reject nondefault conclave memory limits. Current-profile alignment gaps remain
 zero-required; only source-established legacy padding is normalized. CLOSE,
-DUP2 and INHERIT remain the only admitted actions.
+DUP2 and INHERIT are common to both modes. Local CHDIR needs a terminator
+inside the path field, before the final record padding.
 
 Requalification after an update starts with refusal. Record the full host tuple,
 both library UUIDs, named published XNU tag (or explicitly state its absence),

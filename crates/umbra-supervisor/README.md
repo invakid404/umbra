@@ -577,6 +577,14 @@ the run, parent, thread, exec generation, request sequence and immutable plan.
 The supervisor checks actions in caller order: the first unsupported opcode or
 operand in the virtual descriptor table supplies the refusal. Structural and
 attribute validation still precede these checks in the platform.
+Only local development without interposition accepts CHDIR. The supervisor
+looks up the actions in order using a private copy of the parent's directory.
+It sends replacements before authorization and saves the final logical directory
+with the pending spawn. Before publishing the child it checks that the binding
+still matches. An absolute start can establish a verified directory even if the
+parent's is uncertain. An abort discards the candidate; a plain child inherits
+both the parent's directory and its verification state.
+
 Before Ready it applies the child's logical inheritance policy, retaining
 shared open file descriptions and pruning close-on-exec descriptors (or all
 logical descriptors for CLOEXEC_DEFAULT). A kernel error consumes the pending

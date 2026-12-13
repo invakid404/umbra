@@ -25,6 +25,7 @@ pub trait TraceBackend {
     fn registers(&mut self, thread: ThreadId) -> Result<RegisterSet>;
     fn set_registers(&mut self, thread: ThreadId, regs: &RegisterSet) -> Result<()>;
     fn resume(&mut self, command: ResumeCommand) -> Result<()>;
+    fn prepare_spawn_directories(&mut self, directories: SpawnDirectories) -> Result<()>;
 }
 
 pub trait TraceMemory {
