@@ -5728,12 +5728,18 @@ fn a_creating_open_under_an_illegible_base_ancestor_is_rolled_back_rather_than_g
 // false since #64 gave `LocalStorage` its `RemoveDirectory` arm --
 // `Overlay::abort` has been calling `storage.remove_directory` on the reconcile
 // path throughout, pinned by
-// `a_refused_mkdir_rolls_back_the_directory_it_created`. A directory unlink is
-// `Dispatch::Whiteout` like a file one and inherits #66's contract verbatim:
-// `prepare` records a `Pending::destroy` plan, `commit` performs it beside the
-// marker, an abort destroys nothing because nothing was created. The only
-// directory-specific addition is the emptiness gate, and it is taken against the
-// *merged* view. Three tests own that between them, and which one owns which
+// `a_refused_mkdir_rolls_back_the_directory_it_created`. Like file unlink,
+// directory unlink uses `Dispatch::Whiteout` (#66). At `prepare`, the engine
+// records `Pending.destroy`. `commit` uses the `Destroy` variant to choose
+// `unlink` or `remove_directory` without a second `stat` for that choice.
+// An abort destroys nothing because nothing was created.
+//
+// At `resolve`, a directory must be empty in the merged view. At `commit`, the
+// routed overlay also checks the directory’s identity before hiding the name.
+// If it cannot verify the target, commit fails. Only after recording `Commit`
+// does it mark matching working-directory pins deleted.
+//
+// Three tests cover the emptiness check, and which one owns which
 // direction matters: `a_base_directory_whose_children_were_all_unlinked_rmdirs_as_empty`
 // and `an_opaque_base_directory_rmdirs_on_its_shadow_contents_alone` are the two
 // cases that point opposite ways, and both falsify a predicate that consults the

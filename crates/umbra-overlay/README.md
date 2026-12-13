@@ -772,10 +772,11 @@ had been false since [#64](https://github.com/invakid404/umbra/issues/64) gave
 `LocalStorage` its `RemoveDirectory` arm — `abort` had been calling
 `storage.remove_directory` on the reconcile path throughout. A directory `Unlink`
 is `Dispatch::Whiteout` like a file one and inherits the plan shape verbatim;
-`Pending.destroy` carries a `Destroy::File`/`Destroy::Directory` discriminant so
-`commit` dispatches `unlink` or `remove_directory` without re-statting, and the
-`Directory` arm skips `remove_symlink_index` because a directory's object ID never
-keys a `symlinks/objects/` entry. One `Option<Destroy>` rather than a second
+`Pending.destroy` tells `commit` which storage operation to use: `Destroy::File`
+selects `unlink` and `Destroy::Directory` selects `remove_directory`. That
+choice alone needs no second `stat`. The `Directory` arm skips
+`remove_symlink_index` because a directory's object ID never keys a
+`symlinks/objects/` entry. One `Option<Destroy>` rather than a second
 field, so "both set" — a silent double-destroy of two paths in one transaction —
 is unrepresentable rather than merely documented. The commit-side order is the
 same, but its *residue* argument is not, and the comment there says so: a failed
@@ -784,9 +785,14 @@ makes `merged` skip the base half, so recovery finds "still there, but its base
 children hidden" rather than the pre-transaction view. The order stays anyway,
 because reversing it would let a successful destroy followed by a failed
 `set_whiteout` expose the entire base directory at a path the tracee was told it
-had removed. The only directory-specific addition is an emptiness gate, and it is
-taken at `resolve` against the **merged** view, not the shadow half and not the
-base half. Two cases point opposite ways and rule out consulting the base listing
+had removed.
+
+At `resolve`, a directory must be empty in the merged view. At `commit`, the
+routed overlay also checks the directory’s identity before hiding the name.
+If it cannot verify the target, commit fails. Only after recording `Commit`
+does it mark matching working-directory pins deleted.
+
+Two cases point opposite ways and rule out consulting the base listing
 separately: a base directory whose children were all unlinked in-run is empty
 although `Base::list` still reports them, and an opaque recreated directory is
 empty although the base is full. A third rules out the other cheap predicate in
