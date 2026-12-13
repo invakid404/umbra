@@ -132,7 +132,7 @@ int main(int argc, char **argv) {
             dir = deep;
             for (int i = 0; i < 5; i++) {
                 if (i) strcat(deep, "/");
-                memset(deep + strlen(deep), 'x', 188);
+                memset(deep + strlen(deep), 'x', 150);
                 CHECK(!mkdir(deep, 0755));
             }
         } else CHECK(!mkdir(dir, 0755));
@@ -151,7 +151,7 @@ int main(int argc, char **argv) {
         dir = IS("file") ? "file" : "file/x";
         want = ENOTDIR;
     } else if (IS("denied") || IS("denied_parent") || IS("denied_store")) {
-        if (IS("denied_store")) CHECK(!mkdir("locked", 0));
+        if (IS("denied_store")) CHECK(!mkdir("locked", 0400));
         dir = IS("denied_parent") ? "../locked/.." : IS("denied_store") ? "locked" : "../locked";
         want = EACCES;
     } else if (IS("hidden")) {

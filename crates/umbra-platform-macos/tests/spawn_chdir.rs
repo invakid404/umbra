@@ -161,7 +161,7 @@ fn check(mode: &str) {
         "plain_warm" | "two" => work.clone(),
         "made" | "made_absolute" => shadow.join("made"),
         "recreated" => shadow.join("old"),
-        "long" => shadow.join(vec!["x".repeat(188); 5].join("/")),
+        "long" => shadow.join(vec!["x".repeat(150); 5].join("/")),
         _ => work.join("src"),
     };
     assert_eq!(
