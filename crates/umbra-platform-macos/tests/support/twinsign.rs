@@ -265,6 +265,19 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
     assert_eq!(script.canonicalize().unwrap(), source);
     let errors = String::from_utf8_lossy(&actual.stderr);
     let names = audit(cache.path(), routed);
+    if edit {
+        let hash = Command::new("/usr/bin/shasum")
+            .args(["-a", "256"])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(hash.status.success());
+        let text = String::from_utf8(hash.stdout).unwrap();
+        let digest = text.split_whitespace().next().unwrap();
+        let host_selected = cache.path().join(format!("trace-v2-{digest}")).exists();
+        println!("twinsign: host script digest selected={host_selected}");
+        assert!(!host_selected, "launch selected the unedited host script");
+    }
     let errno = match case {
         "text" => Some(libc::ENOEXEC),
         "denied" => Some(libc::EACCES),

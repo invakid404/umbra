@@ -18,12 +18,14 @@ int main(int argc, char **argv) {
     if (edit) {
         const char body[] = "#!/bin/bash -pu\n[[ $- = *p* ]] || exit 92\n"
                             "echo 'twinsign: edited'\nexit 37\n";
-        const char *path = replace ? "replacement" : argv[2];
-        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        if (replace && unlinkat(AT_FDCWD, argv[2], 0)) {
+            printf("twinsign: unlink errno=%d\n", errno);
+            return 87;
+        }
+        int flags = O_WRONLY | O_CREAT | (replace ? O_EXCL : O_TRUNC);
+        int fd = open(argv[2], flags, 0755);
         if (fd < 0 || write(fd, body, sizeof(body)-1) != sizeof(body)-1 || close(fd))
             return 86;
-        if (replace && rename(path, argv[2]))
-            return 87;
         char check[sizeof(body)] = {0};
         fd = open(argv[2], O_RDONLY);
         if (fd < 0 || read(fd, check, sizeof(check)) != sizeof(body)-1 ||
