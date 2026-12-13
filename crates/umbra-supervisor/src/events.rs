@@ -307,6 +307,27 @@ impl Supervisor {
         }
         self.admit_during_routed_effect(&event)?;
         match event {
+            TraceEvent::ScriptLookup { task, thread, path } => {
+                self.track_thread(task, thread, StopReason::SyscallEntry)?;
+                let process = self
+                    .state
+                    .processes
+                    .processes
+                    .get(&task)
+                    .ok_or_else(|| ofd_error("script parent is not registered"))?;
+                let base = self
+                    .namespace
+                    .base_script(&process.context, &path)
+                    .map_err(|mut e| {
+                        e.context = format!("script lookup {path:?}: {}", e.context);
+                        e
+                    })?;
+                self.resume_checked(ResumeCommand {
+                    thread,
+                    mode: ResumeMode::ScriptBase(base),
+                    signal: None,
+                })
+            }
             TraceEvent::SpawnPrepare { token, mut plan } => {
                 if !self.state.processes.processes.contains_key(&token.parent) {
                     return Err(ofd_error("spawn parent is not registered"));

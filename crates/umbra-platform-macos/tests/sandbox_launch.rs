@@ -188,7 +188,8 @@ fn drive(case: &str, fixture: &Path, root: &Path, rewrite: bool) -> Outcome {
                 None
             }
             TraceEvent::ThreadExited { .. } | TraceEvent::Signal { .. } => None,
-            TraceEvent::SpawnPrepare { .. }
+            TraceEvent::ScriptLookup { .. }
+            | TraceEvent::SpawnPrepare { .. }
             | TraceEvent::SpawnChild { .. }
             | TraceEvent::SpawnAbort { .. } => {
                 panic!("sandbox launch fixture unexpectedly requested packed spawn")

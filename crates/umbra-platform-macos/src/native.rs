@@ -3235,6 +3235,7 @@ impl MacosTraceBackend {
                     ))
                 }
                 TraceEvent::Child { .. }
+                | TraceEvent::ScriptLookup { .. }
                 | TraceEvent::SpawnPrepare { .. }
                 | TraceEvent::SpawnChild { .. }
                 | TraceEvent::SpawnAbort { .. } => {

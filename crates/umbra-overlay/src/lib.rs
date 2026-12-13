@@ -58,6 +58,11 @@ pub enum StartLookup {
 /// Resolution produces a plan; it must not copy up, change whiteouts, or perform
 /// any other unjournaled mutation. The supervisor must deny/stop on an error.
 pub trait NamespaceResolver {
+    /// Whether this absolute launch path still names the base file through base links.
+    fn base_script(&mut self, _context: &ProcessContext, _path: &BytePath) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Look up a local spawn operand without staging an operation.
     fn starting_directory(
         &mut self,

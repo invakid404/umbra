@@ -2820,12 +2820,13 @@ impl Overlay {
     // components before "..". Do not allocate a plan or bind an open request.
     fn walk_start(
         &mut self,
+        mut script: Option<&mut bool>,
         context: &ProcessContext,
         name: &BytePath,
     ) -> Result<crate::StartLookup> {
         use crate::StartLookup::*;
         self.idle()?;
-        if !self.local_descriptors {
+        if script.is_none() && !self.local_descriptors {
             return Err(unsupported("local starting directory required"));
         }
         let boundary = absolute_components(&context.root)?;
@@ -2855,12 +2856,26 @@ impl Overlay {
                 if self.whiteouted(&path)? {
                     return Ok(Missing);
                 }
-                match absent(self.base().start_entry(&path))? {
+                let entry = if script.is_some() {
+                    self.base().stat(&path).map(StartEntry::Stat)
+                } else {
+                    self.base().start_entry(&path)
+                };
+                match absent(entry)? {
                     None => return Ok(Missing),
                     Some(StartEntry::NotDirectory) => return Ok(NotDirectory),
                     Some(StartEntry::Stat(stat)) => (stat, false),
                 }
             };
+            if let Some(base) = &mut script {
+                if stat.kind == ObjectKind::File && todo.is_empty() {
+                    **base = !shadow;
+                    return Ok(NotDirectory);
+                }
+                if shadow && stat.kind == ObjectKind::LogicalSymlink {
+                    return Ok(NotDirectory);
+                }
+            }
             if stat.kind == ObjectKind::LogicalSymlink {
                 links += 1;
                 if links > MAX_SYMLINK_EXPANSIONS {
@@ -2881,6 +2896,20 @@ impl Overlay {
             }
             if stat.kind != ObjectKind::Directory {
                 return Ok(NotDirectory);
+            }
+            if script.is_some() {
+                // No physical directory binding for scripts (including routed runs).
+                match todo.pop_front().as_deref() {
+                    None => return Ok(NotDirectory),
+                    Some(b"" | b".") => (),
+                    Some(b"..") => {
+                        if parts.len() > boundary.len() {
+                            parts.pop();
+                        }
+                    }
+                    Some(part) => parts.push(part.to_vec()),
+                }
+                continue;
             }
             let origin = if !shadow {
                 Some(stat.object_id)
@@ -2925,13 +2954,24 @@ impl Overlay {
 }
 
 impl NamespaceResolver for Overlay {
+    fn base_script(&mut self, context: &ProcessContext, name: &BytePath) -> Result<bool> {
+        if !name.is_absolute() || context.root.as_bytes() != b"/" {
+            return Ok(false);
+        }
+        let hit = self.whiteout_hit;
+        let mut base = false;
+        let result = self.walk_start(Some(&mut base), context, name);
+        self.whiteout_hit = hit;
+        result.map(|_| base)
+    }
+
     fn starting_directory(
         &mut self,
         context: &ProcessContext,
         name: &BytePath,
     ) -> Result<crate::StartLookup> {
         let hit = self.whiteout_hit;
-        let result = self.walk_start(context, name);
+        let result = self.walk_start(None, context, name);
         self.whiteout_hit = hit;
         result
     }
