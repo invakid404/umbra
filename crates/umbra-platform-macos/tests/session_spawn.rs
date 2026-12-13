@@ -441,6 +441,41 @@ fn session_moved_witness() {
 }
 
 #[test]
+fn session_observer_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("observer-error");
+    let log = dir.path().join("log");
+    let compile = Command::new("clang")
+        .arg("-o")
+        .arg(&program)
+        .arg(repository().join("experiments/fixtures/umbra-session-watch-error.c"))
+        .status()
+        .unwrap();
+    println!("session: observer error compile {compile}");
+    assert!(compile.success());
+    for read in [false, true] {
+        let mut cmd = Command::new(&program);
+        cmd.env_remove("FAIL_READ");
+        if read {
+            cmd.env("FAIL_READ", "1");
+        }
+        let result = cmd.arg(&log).arg("sid1").output().unwrap();
+        let report = std::fs::read_to_string(&log).unwrap();
+        println!(
+            "session: read={read} {}\n{}{report}",
+            result.status,
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert_eq!(result.status.code(), Some(58));
+        assert_eq!(
+            result.stdout,
+            b"session: collected CLI, closed writer, collected owner\n"
+        );
+        assert!(!report.contains("bad=0 hup=0 cont=0"));
+    }
+}
+
+#[test]
 fn session_observer_timeout() {
     use std::os::unix::process::ExitStatusExt;
     let dir = tempfile::tempdir().unwrap();
