@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use std::os::unix::fs::MetadataExt;
 use std::{
     env, fs,
     os::unix::{ffi::OsStrExt, fs::symlink},
@@ -8,6 +9,116 @@ use std::{
 
 fn bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
+}
+
+fn snapshot(path: &Path) -> (u64, u32, Vec<u8>, Vec<u8>, std::process::Output) {
+    let m = path.symlink_metadata().unwrap();
+    let attrs = Command::new("/usr/bin/xattr")
+        .arg("-lsx")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(attrs.status.success());
+    let signature = Command::new("/usr/bin/codesign")
+        .arg("-dv")
+        .arg(path)
+        .output()
+        .unwrap();
+    (
+        m.ino(),
+        m.mode(),
+        fs::read(path).unwrap(),
+        attrs.stdout,
+        signature,
+    )
+}
+
+fn audit(cache: &Path, routed: bool) {
+    let mut names = Vec::new();
+    let mut interposed = false;
+    for folder in fs::read_dir(cache).unwrap() {
+        let folder = folder.unwrap().path();
+        assert!(folder.symlink_metadata().unwrap().is_dir());
+        if folder.ends_with("interpose") {
+            let dirs = fs::read_dir(folder)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(dirs.len(), 1);
+            assert!(dirs[0].file_type().unwrap().is_dir());
+            let lib = dirs[0].path().join("libumbra_interpose.dylib");
+            assert!(lib.symlink_metadata().unwrap().is_file());
+            interposed = true;
+            continue;
+        }
+        assert!(
+            folder
+                .file_name()
+                .unwrap()
+                .as_bytes()
+                .starts_with(b"trace-v2-")
+        );
+        for item in fs::read_dir(folder).unwrap() {
+            let item = item.unwrap();
+            assert!(item.file_type().unwrap().is_file(), "stage left: {item:?}");
+            let image = item.path();
+            if image.extension().is_some_and(|s| s == "sha256") {
+                assert!(image.with_extension("").is_file());
+                continue;
+            }
+            names.push(item.file_name().into_string().unwrap());
+            let hash = Command::new("/usr/bin/shasum")
+                .args(["-a", "256"])
+                .arg(&image)
+                .output()
+                .unwrap();
+            assert!(hash.status.success());
+            let digest = String::from_utf8(hash.stdout).unwrap();
+            assert_eq!(
+                fs::read_to_string(image.with_extension("sha256"))
+                    .unwrap()
+                    .trim(),
+                format!("trace-v2 {}", digest.split_whitespace().next().unwrap())
+            );
+            assert!(
+                Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--strict"])
+                    .arg(&image)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let display = Command::new("/usr/bin/codesign")
+                .args(["-d", "--verbose=4", "--entitlements", ":-"])
+                .arg(&image)
+                .output()
+                .unwrap();
+            assert!(display.status.success());
+            let fields = String::from_utf8_lossy(&display.stderr);
+            let flags = fields
+                .split_whitespace()
+                .find_map(|s| s.strip_prefix("flags=0x"))
+                .unwrap();
+            assert_eq!(
+                u32::from_str_radix(flags.split('(').next().unwrap(), 16).unwrap() & !2,
+                0
+            );
+            let plist = String::from_utf8_lossy(&display.stdout)
+                .split_whitespace()
+                .collect::<String>();
+            for key in [
+                "get-task-allow",
+                "cs.allow-jit",
+                "cs.allow-unsigned-executable-memory",
+            ] {
+                assert!(plist.contains(&format!("<key>com.apple.security.{key}</key><true/>")));
+            }
+        }
+    }
+    names.sort();
+    println!("twinsign: verified {names:?} interposer={interposed}");
+    assert_eq!(interposed, routed);
+    assert_eq!(names, ["bash", "sandbox-exec", "twinsign"]);
 }
 
 fn provider(bin: &Path, name: &str, caps: &[&str], options: Option<Value>) -> Value {
@@ -41,7 +152,6 @@ pub fn check(kind: &str, link: bool, routed: bool) {
     fs::create_dir(&work).unwrap();
     let launcher = bin.join("twinsign");
     let source = bin.join("twinsign.sh");
-    let original = fs::read(&source).unwrap();
     let script = if link {
         let alias = root.join("script link");
         symlink(&source, &alias).unwrap();
@@ -49,6 +159,8 @@ pub fn check(kind: &str, link: bool, routed: bool) {
     } else {
         source.clone()
     };
+    let inputs = [&launcher, &source, &script];
+    let before = inputs.map(|p| snapshot(p));
     let args = [&launcher, Path::new(kind), &script, &work];
     let native = Command::new(&launcher)
         .current_dir(&work)
@@ -130,9 +242,11 @@ pub fn check(kind: &str, link: bool, routed: bool) {
     assert_eq!(native.stdout, expected.as_bytes());
     assert_eq!(native.status.code(), Some(if exec { 37 } else { 0 }));
     assert!(native.stderr.is_empty());
-    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(inputs.map(|p| snapshot(p)), before);
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
     assert_eq!(script.canonicalize().unwrap(), source);
     let errors = String::from_utf8_lossy(&actual.stderr);
+    audit(cache.path(), routed);
     assert!(!errors.contains("missing twin entitlement"));
     if routed {
         // Qualified only up to the device refusal tracked in #368.
