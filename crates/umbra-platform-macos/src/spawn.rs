@@ -296,6 +296,11 @@ pub(crate) fn decode(
         return Err(unsupported("spawn unsupported attribute field 2"));
     }
     let flags = u16::from_le_bytes(attributes[..2].try_into().unwrap());
+    let local_flags = if local_development {
+        0x0400 | 0x0002
+    } else {
+        0
+    };
     for (bit, name) in [
         (0x0040, "SETEXEC"),
         (0x0080, "START_SUSPENDED"),
@@ -303,11 +308,11 @@ pub(crate) fn decode(
         (0x0002, "SETPGROUP"),
         (0x0001, "RESETIDS"),
     ] {
-        if flags & bit != 0 && !(local_development && bit == 0x0002) {
+        if flags & bit & !local_flags != 0 {
             return Err(unsupported(format!("spawn unsupported attribute {name}")));
         }
     }
-    let unknown = flags & !(0x0002 | 0x0004 | 0x0008 | 0x4000);
+    let unknown = flags & !(local_flags | 0x0004 | 0x0008 | 0x4000);
     if unknown != 0 {
         return Err(unsupported(format!(
             "spawn unsupported attribute {:#06x}",
