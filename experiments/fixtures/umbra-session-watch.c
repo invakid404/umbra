@@ -3,6 +3,8 @@
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
+#include <sys/event.h>
+#include <time.h>
 #include <util.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -33,7 +35,7 @@ static pid_t collect(pid_t pid, int *status, int flags) {
 
 // Only the observer holds the write end of the lifetime pipe. This owner
 // has no alarm and survives observer exit, including SIGALRM and SIGPIPE.
-static int own_peer(int ready, int lifetime) {
+static int own_peer(int ready, int lifetime, uint64_t deadline) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
     pid_t peer = FORK_PEER();
@@ -50,12 +52,12 @@ static int own_peer(int ready, int lifetime) {
     int ok = write(ready, &peer, sizeof peer) == sizeof peer;
     close(ready);
     if (ok) {
-        char unused;
-        ssize_t n;
-        do {
-            n = read(lifetime, &unused, 1);
-        } while (n < 0 && errno == EINTR);
-        ok = n == 0;
+        // Even a descriptor retained by a stalled fork cannot extend the
+        // original observer deadline. EOF normally arrives well before it.
+        struct pollfd end = {lifetime, POLLIN, 0};
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        ok = now < deadline && poll(&end, 1, (int)((deadline - now) / 1000000)) > 0
+             && (end.revents & POLLHUP);
     }
     if (kill(peer, SIGCONT) && errno != ESRCH) {
         kill(peer, SIGKILL);
@@ -81,6 +83,7 @@ static int jobs(int group, int peer) {
 }
 
 int main(int argc, char **argv) {
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 30000000000ULL;
     alarm(30);
     int inside = argc == 2;
     if (!inside) {
@@ -125,7 +128,7 @@ int main(int argc, char **argv) {
     if (!owner) {
         close(ready[0]);
         close(lifetime[1]);
-        _exit(own_peer(ready[1], lifetime[0]));
+        _exit(own_peer(ready[1], lifetime[0], deadline));
     }
     close(ready[1]);
     close(lifetime[0]);
@@ -144,12 +147,24 @@ int main(int argc, char **argv) {
     int group = getpgrp(), before = jobs(group, peer);
     fprintf(log, "session: group=%d sid=%d jobs=%d positive=1\n", group, getsid(0), before);
     pid_t cli = -1;
+    int queue = -1;
     if (inside) {
         puts("ready");
         fflush(stdout);
     } else {
         cli = fork();
         if (!cli) { close(lifetime[1]); execv(argv[3], argv + 3); _exit(56); }
+        if (cli > 0) {
+            queue = kqueue();
+            struct kevent change;
+            EV_SET(&change, cli, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+            if (queue < 0 || kevent(queue, &change, 1, NULL, 0, NULL) < 0) {
+                if (queue < 0 || errno != ESRCH) return 58;
+                // The CLI exited before registration. Collect it below.
+                close(queue);
+                queue = -1;
+            }
+        }
     }
     int samples = 0, bad = before < 0 || (!inside && !before), code = 57;
     for (;;) {
@@ -162,10 +177,15 @@ int main(int argc, char **argv) {
             if (poll(&p, 1, 2) > 0) { code = 0; break; }
         } else {
             if (cli < 0) break;
-            pid_t done = waitpid(cli, &status, WNOHANG);
-            if (done == cli) { if (WIFEXITED(status)) code = WEXITSTATUS(status); break; }
-            if (done < 0 && errno != EINTR) break;
-            poll(NULL, 0, 2);
+            if (queue >= 0) {
+                struct kevent event;
+                const struct timespec interval = {.tv_nsec = 2000000};
+                int n = kevent(queue, NULL, 0, &event, 1, &interval);
+                if (!n || (n < 0 && errno == EINTR)) continue;
+                if (n < 0 || (event.flags & EV_ERROR) || !(event.fflags & NOTE_EXIT)) break;
+            }
+            if (collect(cli, &status, 0) == cli && WIFEXITED(status)) code = WEXITSTATUS(status);
+            break;
         }
     }
     close(lifetime[1]);
