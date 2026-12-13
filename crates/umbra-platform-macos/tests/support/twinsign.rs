@@ -492,11 +492,18 @@ pub fn view(mode: &str, routed: bool) {
     } else {
         assert_eq!(out.status.code(), Some(1));
         let subject = if interpreter {
-            format!("script {}: interpreter {}", script.display(), target.display())
+            format!(
+                "script {}: interpreter {}",
+                script.display(),
+                target.display()
+            )
         } else {
             format!("program {}", target.display())
         };
-        assert!(errors.contains(&format!("cannot supervise {subject}: modified in run")), "{errors}");
+        assert!(
+            errors.contains(&format!("cannot supervise {subject}: modified in run")),
+            "{errors}"
+        );
         assert_eq!(names, ["sandbox-exec", "twinsign"]);
     }
 }

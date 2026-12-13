@@ -1370,7 +1370,7 @@ compare direct calls with supervised launches. Both self-hosted jobs install
 `twinsign.sh` next to the provider binaries and set `UMBRA_INTEGRATION_REQUIRED=1`.
 The local cases check child exit 37, native errors and named refusals.
 A run-only binary or link to a binary must return `ENOENT` and let the
-local caller continue. A link to a script must stop the run by name.
+local caller continue. A run-only link to a script must stop the run by name.
 The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. Interpreter launches
 reach the known `/dev/tty` refusal. The run-only binary must end the run
 with the missing `twin source` error. Both suites check that an unchanged

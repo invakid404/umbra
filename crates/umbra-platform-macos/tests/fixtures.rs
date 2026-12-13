@@ -2545,7 +2545,7 @@ fn twinsign_spawn_actions() {
 }
 
 #[test]
-fn twinsign_refusal() {
+fn twinsign_link() {
     twinsign::check("exec", true, false);
 }
 

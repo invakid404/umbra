@@ -245,9 +245,9 @@ fn expand(
     })
 }
 
-fn refuse(path: &BytePath, reason: &str) -> UmbraError {
+fn refuse(path: &BytePath, kind: &str, reason: &str) -> UmbraError {
     unsupported(format!(
-        "cannot supervise script {}: {reason}",
+        "cannot supervise {kind} {}: {reason}",
         path.as_bytes().escape_ascii()
     ))
 }
@@ -262,13 +262,13 @@ impl MacosTraceBackend {
         deadline: Instant,
     ) -> Result<bool> {
         let name = Path::new(OsStr::from_bytes(path.as_bytes()));
-        let file = probe(name, deadline).map_err(|e| refuse(path, &e.to_string()))?;
+        let file = probe(name, deadline).map_err(|e| refuse(path, "program", &e.to_string()))?;
         if !self.launch_view && matches!(file, File::Image) {
             return Ok(false);
         }
         let s = &mut self.sessions[index];
         if s.script.is_some() {
-            return Err(refuse(path, "lookup already pending"));
+            return Err(refuse(path, "program", "lookup already pending"));
         }
         s.script = Some(Lookup {
             thread,
@@ -303,8 +303,14 @@ impl MacosTraceBackend {
             .script
             .take()
             .ok_or_else(|| unsupported("unsolicited script reply"))?;
+        let kind = if matches!(&file, File::Text(bytes) if bytes.starts_with(b"#!")) {
+            "script"
+        } else {
+            "program"
+        };
+        let refusal = |reason: &str| refuse(&path, kind, reason);
         if thread != owner {
-            return Err(refuse(&path, "wrong lookup thread"));
+            return Err(refusal("wrong lookup thread"));
         }
         if let Some(name) = &pending {
             let reason = match view {
@@ -313,10 +319,10 @@ impl MacosTraceBackend {
                 ScriptView::Modified | ScriptView::ShadowNonScript => Some("modified in run"),
             };
             if let Some(reason) = reason {
-                return Err(refuse(
-                    &path,
-                    &format!("interpreter {}: {reason}", name.as_bytes().escape_ascii()),
-                ));
+                return Err(refusal(&format!(
+                    "interpreter {}: {reason}",
+                    name.as_bytes().escape_ascii()
+                )));
             }
         } else {
             match view {
@@ -325,9 +331,9 @@ impl MacosTraceBackend {
                     // Fall through to launch_path: only local development turns
                     // a missing host path into ENOENT for the child.
                 }
-                ScriptView::Unverified => return Err(refuse(&path, "cannot verify launch path")),
+                ScriptView::Unverified => return Err(refusal("cannot verify launch path")),
                 ScriptView::Modified | ScriptView::ShadowNonScript => {
-                    return Err(refuse(&path, "modified in run"))
+                    return Err(refusal("modified in run"))
                 }
             }
         }
@@ -356,7 +362,7 @@ impl MacosTraceBackend {
         let line = match &file {
             File::Denied => return answer(&mut self.sessions[index], regs, libc::EACCES),
             File::Text(bytes) => words(bytes),
-            _ => return Err(refuse(&path, "cannot verify executable file")),
+            _ => return Err(refusal("cannot verify executable file")),
         };
         let Some(line) = line else {
             return answer(&mut self.sessions[index], regs, libc::ENOEXEC);
@@ -391,10 +397,10 @@ impl MacosTraceBackend {
                 if cause.raw_os_error() == Some(libc::EACCES) {
                     return answer(&mut self.sessions[index], regs, libc::EACCES);
                 }
-                return Err(refuse(
-                    &path,
-                    &format!("interpreter {}: {cause}", line[0].escape_ascii()),
-                ));
+                return Err(refusal(&format!(
+                    "interpreter {}: {cause}",
+                    line[0].escape_ascii()
+                )));
             }
         }
         let prepare = || -> Result<Option<(PathBuf, Expansion)>> {
