@@ -87,6 +87,24 @@ pub trait NamespaceResolver {
 
 /// Transaction lifecycle; errors require retaining a stopped or recovery-required run.
 pub trait NamespaceSession: NamespaceResolver {
+    /// Copy the parent's pinned directory while the new child is stopped.
+    fn inherit_routed_directory(
+        &mut self,
+        _task: umbra_core::TaskId,
+        _parent: Option<umbra_core::TaskId>,
+    ) {
+    }
+    /// Drop the directory pin on process exit.
+    fn release_routed_directory(&mut self, _task: umbra_core::TaskId) {}
+    /// Pin the routed launch directory before the program can change it.
+    fn bind_routed_start(&mut self, _cwd: &BytePath) -> Result<()> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "overlay.routed_cwd",
+            "provider cannot verify a routed launch directory",
+        ))
+    }
+
     /// Enable native directory records only for local development sessions.
     fn set_local_descriptors(&mut self, _enabled: bool) {}
 

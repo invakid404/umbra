@@ -73,6 +73,21 @@ fn ofd_error(context: &str) -> UmbraError {
     error(ErrorKind::InvalidState, "supervisor.ofd", context)
 }
 
+fn darwin_word(registers: &umbra_core::RegisterSet, slot: usize) -> Option<u64> {
+    if registers.architecture() != &umbra_core::Architecture::Aarch64
+        || registers.as_bytes().len() != 272
+    {
+        return None;
+    }
+    Some(u64::from_le_bytes(
+        registers
+            .as_bytes()
+            .get(slot * 8..slot * 8 + 8)?
+            .try_into()
+            .ok()?,
+    ))
+}
+
 /// Whether a descriptor is one umbra issued, rather than one the kernel did.
 ///
 /// **This is the Rust twin of `umbra_owns` in `umbra_interpose.c`, and it is
@@ -507,6 +522,7 @@ impl Supervisor {
                 // exit that arrives while a routed effect is pending.
                 process.context.fds.clear();
                 self.ofds.release_task(task);
+                self.namespace.release_routed_directory(task);
                 if Some(ProcessHandle(task)) == self.state.processes.root {
                     self.root_status = Some(status);
                 }
@@ -662,6 +678,38 @@ impl Supervisor {
             ));
         }
         self.track_thread(task, thread, StopReason::SyscallEntry)?;
+        // The interposer's flock request changes only the open description,
+        // never the namespace or journal. Do not send it to the path decoder.
+        if darwin_word(&registers, 16) == Some(0x554d_4252) && darwin_word(&registers, 0) == Some(8)
+        {
+            let fd = umbra_core::TracedFd(darwin_word(&registers, 1).unwrap() as i32);
+            let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
+            let op = darwin_word(&registers, 2).unwrap();
+            if !umbra_owns_descriptor(floor, fd) || !matches!(op, 1 | 5 | 8 | 12) {
+                return Err(error(
+                    ErrorKind::UnsupportedCapability,
+                    "flock",
+                    "invalid routed shared lock request",
+                ));
+            }
+            let Some(state) = self.process(task)?.context.fds.get(&fd) else {
+                return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+            };
+            let object = state.object;
+            self.ofds
+                .shared_lock((task, fd), object, matches!(op, 1 | 5))
+                .map_err(ofd_error)?;
+            self.platform.abi.emulate_result(
+                &mut registers,
+                &EmulatedResult {
+                    outcome: OperationOutcome::Success { return_value: 0 },
+                    memory_writes: vec![],
+                },
+            )?;
+            self.service_renewal()?;
+            self.platform.control.set_registers(thread, &registers)?;
+            return self.resume_thread(thread);
+        }
         let operation = {
             let mut memory = TaskMemory {
                 control: &mut *self.platform.control,
@@ -931,10 +979,13 @@ impl Supervisor {
                     // answer is to get out of the way, which the fence now does.
                     // On one umbra *does* own, `ENOTSUP` is umbra's own answer
                     // and is bound to the tracee rather than ending the run.
-                    if let Some(errno) = self.unserved_directory_request(task, &registers)? {
-                        return self.deny_to_tracee(thread, &mut registers, errno);
+                    let refill = darwin_word(&registers, 16) == Some(344);
+                    if !refill {
+                        if let Some(errno) = self.unserved_directory_request(task, &registers)? {
+                            return self.deny_to_tracee(thread, &mut registers, errno);
+                        }
                     }
-                    self.directory.set(buffer)?
+                    self.directory.bind(buffer, refill)?
                 }
                 // The tracee's own null, overflowing or empty buffer. Answered
                 // to it as an errno rather than raised, exactly as
@@ -1222,9 +1273,66 @@ impl Supervisor {
                     .chain(&result.memory_writes)
                 {
                     self.service_renewal()?;
+                    if matches!(operation, FsOp::GetCwd) {
+                        if let Err(e) =
+                            self.platform
+                                .control
+                                .copyout_memory(task, write.address, &write.bytes)
+                        {
+                            if e.errno == Some(umbra_core::Errno(14)) {
+                                return Err(error(
+                                    ErrorKind::UnsupportedCapability,
+                                    "getcwd",
+                                    "invalid routed getcwd output mapping",
+                                ));
+                            }
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                    if matches!(operation, FsOp::ReadDir { .. })
+                        && darwin_word(&registers, 16) == Some(344)
+                    {
+                        self.platform
+                            .control
+                            .copyout_memory(task, write.address, &write.bytes)?;
+                        continue;
+                    }
                     self.platform
                         .control
                         .write_memory(task, write.address, &write.bytes)?;
+                }
+                if matches!(operation, FsOp::ReadDir { .. })
+                    && darwin_word(&registers, 16) == Some(344)
+                {
+                    let eof = result.memory_writes.is_empty();
+                    let position = darwin_word(&registers, 3).unwrap();
+                    if position != 0 {
+                        let offset = if eof { i32::MAX as u64 } else { 0 };
+                        self.platform.control.copyout_memory(
+                            task,
+                            position,
+                            &offset.to_le_bytes(),
+                        )?;
+                    }
+                    let size = darwin_word(&registers, 2).unwrap();
+                    if size >= 1024 {
+                        let flags = darwin_word(&registers, 1)
+                            .unwrap()
+                            .checked_add(size - 4)
+                            .ok_or_else(|| {
+                                error(
+                                    ErrorKind::InvalidInput,
+                                    "getdirentries64",
+                                    "flags address overflow",
+                                )
+                            })?;
+                        self.platform.control.copyout_memory(
+                            task,
+                            flags,
+                            &u32::from(eof).to_le_bytes(),
+                        )?;
+                    }
                 }
                 self.platform.abi.emulate_result(&mut registers, result)?;
                 self.service_renewal()?;
@@ -1268,7 +1376,7 @@ impl Supervisor {
             FsOp::Open { .. } => routing.descriptor = Some(self.allocate_descriptor(context)?),
             // `None` is a zero-length read, which the namespace answers without a
             // buffer; `Some(Err(..))` is the tracee's own bad pointer.
-            FsOp::Read { .. } => {
+            FsOp::Read { .. } | FsOp::GetCwd => {
                 routing.read_buffer = Self::io_binding(&*self.platform.abi, registers)?
             }
             FsOp::Write { length, .. } => {
@@ -2309,6 +2417,7 @@ impl Supervisor {
     }
 
     fn track_process(&mut self, task: TaskId, parent: Option<TaskId>) {
+        self.namespace.inherit_routed_directory(task, parent);
         let budget = self.budget.clone();
         let inherited = parent
             .and_then(|p| self.state.processes.processes.get(&p))

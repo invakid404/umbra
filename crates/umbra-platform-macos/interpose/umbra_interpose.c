@@ -300,6 +300,8 @@
 #define UMBRA_OP_WRITE 3
 #define UMBRA_OP_CLOSE 4
 #define UMBRA_OP_GETFD 5
+#define UMBRA_OP_GETCWD 6
+#define UMBRA_OP_FLOCK 8
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -515,6 +517,54 @@ __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), in
         "1: b _fcntl\n\t");
 }
 
+extern int flock(int, int);
+static int umbra_flock(int fd, int operation) {
+    /* Darwin LOCK_SH, LOCK_SH|LOCK_NB, LOCK_UN and LOCK_UN|LOCK_NB. */
+    if (!umbra_owns(fd) || (operation != 1 && operation != 5 &&
+                            operation != 8 && operation != 12))
+        return flock(fd, operation);
+    int failed = 0;
+    long result = umbra_trap(UMBRA_OP_FLOCK, fd, operation, 0, &failed);
+    if (failed) {
+        errno = (int)result;
+        return -1;
+    }
+    return 0;
+}
+
+extern char *getcwd(char *, size_t);
+extern void *malloc(size_t);
+extern void free(void *);
+
+static char *umbra_getcwd(char *buf, size_t size) {
+    if (!umbra_active()) return getcwd(buf, size);
+    if (buf && !size) {
+        errno = EINVAL;
+        return NULL;
+    }
+    int failed = 0;
+    char *out = buf;
+    if (!out) {
+        /* Darwin ignores size for NULL. Ask for the required allocation,
+         * including NUL, before the one copy. Never guess a PATH_MAX. */
+        long length = umbra_trap(UMBRA_OP_GETCWD, 0, 0, 0, &failed);
+        if (failed || length <= 0) {
+            errno = failed ? (int)length : EIO;
+            return NULL;
+        }
+        size = (size_t)length;
+        out = malloc(size);
+        if (!out) return NULL;
+    }
+    long result = umbra_trap(UMBRA_OP_GETCWD, (long)out, (long)size, 0, &failed);
+    if (failed) {
+        if (!buf) free(out);
+        errno = (int)result;
+        return NULL;
+    }
+    return out;
+}
+
 struct umbra_interpose_entry {
     const void *replacement;
     const void *original;
@@ -525,6 +575,8 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_open, (const void *)open},
         {(const void *)umbra_read, (const void *)read},
         {(const void *)umbra_write, (const void *)write},
+        {(const void *)umbra_getcwd, (const void *)getcwd},
+        {(const void *)umbra_flock, (const void *)flock},
         {(const void *)umbra_close, (const void *)close},
         {(const void *)umbra_fcntl, (const void *)fcntl},
 };

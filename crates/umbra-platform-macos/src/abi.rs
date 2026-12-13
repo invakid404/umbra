@@ -30,6 +30,7 @@ const INTERPOSE_WRITE: u64 = 3;
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
 const INTERPOSE_CLOSE: u64 = 4;
 const INTERPOSE_GETFD: u64 = 5;
+const INTERPOSE_GETCWD: u64 = 6;
 
 /// Decode Darwin `O_*` bits into the contract's flag set.
 ///
@@ -97,6 +98,7 @@ fn decode_interpose(regs: &RegisterSet, memory: &mut dyn TraceMemory) -> Result<
             length: transfer_length(get(regs, 3)?),
             offset: None,
         },
+        INTERPOSE_GETCWD => FsOp::GetCwd,
         INTERPOSE_GETFD => FsOp::GetDescriptorFlags {
             fd: TracedFd(get(regs, 1)? as i32),
         },
@@ -335,6 +337,7 @@ pub const TRACED_STUBS: &[(&str, u64, Delivery)] = &[
     ("fstatfs", 346, Delivery::Namespace),
     ("setattrlistat", 524, Delivery::Namespace),
     ("getattrlistbulk", 461, Delivery::Namespace),
+    ("__getdirentries64", 344, Delivery::Namespace),
     ("chdir", 12, Delivery::Namespace),
     ("fchdir", 13, Delivery::Namespace),
     ("__close_nocancel", 399, Delivery::Namespace),
@@ -1177,6 +1180,10 @@ impl SyscallAbi for DarwinArm64Abi {
             // never where they go. The attribute request is not carried either,
             // for the same reason and one more: it decides whether the reply can
             // be encoded at all, and that question belongs after the fence.
+            344 => FsOp::ReadDir {
+                fd: TracedFd(get(regs, 0)? as i32),
+                max_bytes: get(regs, 2)?.min(MAX_IO_BYTES as u64) as u32,
+            },
             461 => FsOp::ReadDir {
                 fd: TracedFd(get(regs, 0)? as i32),
                 max_bytes: directory_bytes(regs)?,
@@ -1265,6 +1272,14 @@ impl SyscallAbi for DarwinArm64Abi {
         encode_filesystem_metadata(metadata)
     }
     fn io_buffer(&self, regs: &RegisterSet) -> Result<Option<IoBuffer>> {
+        if get(regs, 16)? == INTERPOSE_TRAP && get(regs, 0)? == INTERPOSE_GETCWD {
+            // Only the actual answer is copied. An oversized size_t has room
+            // for every representable output; never wrap it to a smaller size.
+            return Ok(Some(IoBuffer {
+                address: get(regs, 1)?,
+                length: u32::try_from(get(regs, 2)?).unwrap_or(u32::MAX),
+            }));
+        }
         if matches!(get(regs, 16)?, 58 | 473) {
             let (address, length) = readlink_buffer(regs)?;
             return Ok(Some(IoBuffer { address, length }));
@@ -1317,9 +1332,12 @@ impl SyscallAbi for DarwinArm64Abi {
         // an end-of-directory answer, Darwin answers it `EINVAL`, and umbra must
         // not let it reach `resolve_directory`, whose bound check is an `Err`
         // that would end the run over a tracee's bad argument.
-        if get(regs, 16)? == 461 {
-            let address = get(regs, 2)?;
-            let length = directory_bytes(regs)?;
+        if matches!(get(regs, 16)?, 344 | 461) {
+            let (address, length) = if get(regs, 16)? == 344 {
+                (get(regs, 1)?, get(regs, 2)?.min(MAX_IO_BYTES as u64) as u32)
+            } else {
+                (get(regs, 2)?, directory_bytes(regs)?)
+            };
             if length == 0 {
                 return Err(error("io_buffer", "empty directory buffer").with_errno(Errno(22)));
             }
@@ -1504,6 +1522,7 @@ mod tests {
             ("UMBRA_OP_WRITE", INTERPOSE_WRITE),
             ("UMBRA_OP_CLOSE", INTERPOSE_CLOSE),
             ("UMBRA_OP_GETFD", INTERPOSE_GETFD),
+            ("UMBRA_OP_GETCWD", INTERPOSE_GETCWD),
         ] {
             assert_eq!(
                 ours,

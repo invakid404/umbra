@@ -15009,7 +15009,72 @@ fn r17_phase<'a>(records: &'a [serde_json::Value], phase: &str) -> &'a serde_jso
 }
 fn r17_assert(records: &[serde_json::Value], case: usize, native: bool, nonce: &str) {
     use serde_json::json;
+    let phases: Vec<_> = records
+        .iter()
+        .map(|r| r["phase"].as_str().unwrap())
+        .collect();
+    if case == 2 {
+        assert_eq!(
+            &phases[..10],
+            [
+                "BEGIN",
+                "channel",
+                "constructor",
+                "registration",
+                "READY",
+                "mutation",
+                "observation-start",
+                "observation-end",
+                "read",
+                "list"
+            ]
+        );
+        assert!(phases[10..phases.len() - 2]
+            .iter()
+            .all(|phase| *phase == "callback"));
+        assert_eq!(&phases[phases.len() - 2..], ["teardown", "COMPLETE"]);
+        assert_eq!(
+            r17_phase(records, "constructor"),
+            &json!({"ok":true,"error":null})
+        );
+        assert_eq!(
+            r17_phase(records, "registration"),
+            &json!({"ok":true,"error":null})
+        );
+        assert_eq!(r17_phase(records, "READY"), &json!(true));
+        assert_eq!(r17_phase(records, "mutation")["bytes"], nonce);
+        assert_eq!(
+            r17_phase(records, "mutation")["ack_us"],
+            *r17_phase(records, "observation-start")
+        );
+        assert_eq!(r17_phase(records, "teardown")["dropped"], true);
+    }
     if case == 3 {
+        assert_eq!(r17_phase(records, "initial-read"), &json!("SEED"));
+        assert_eq!(r17_phase(records, "queue"), &json!(true));
+        if !native {
+            assert_eq!(
+                r17_phase(records, "registration"),
+                &json!({"return":1,"errno":0,"flags":16481,"data":9})
+            );
+            assert_eq!(
+                phases,
+                [
+                    "BEGIN",
+                    "channel",
+                    "initial-read",
+                    "queue",
+                    "registration",
+                    "mutation",
+                    "observation",
+                    "read",
+                    "list",
+                    "teardown",
+                    "COMPLETE"
+                ]
+            );
+            assert_eq!(r17_phase(records, "observation"), &json!("NOT_APPLICABLE"));
+        }
         let receipt = r17_phase(records, "registration");
         assert_eq!(receipt["return"], 1);
         assert_eq!(
@@ -15213,7 +15278,7 @@ fn r17_case(case: usize) {
         if case == 3 {
             std::fs::write(root.join("work/seed"), b"SEED").unwrap();
         }
-        let before = r14_snapshot(&root);
+        let before = routed_startup::snapshot(&root);
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         std::fs::write(scratch.join("nonce"), &nonce).unwrap();
         let state = scratch.join("state");
@@ -15300,7 +15365,11 @@ fn r17_case(case: usize) {
             };
             let observed = read_whole_object_through_client(&host, port, &shadow_path(&run));
             std::fs::write(scratch.join("report-observation"), format!("{observed:?}")).unwrap();
-            assert_eq!(before, r14_snapshot(&root), "host roots changed");
+            assert_eq!(
+                before,
+                routed_startup::snapshot(&root),
+                "host roots changed"
+            );
             assert_host_write_root_empty(&run);
             bytes = observed.expect("required result channel");
             std::fs::write(scratch.join("result.frames"), &bytes).unwrap();
@@ -15311,26 +15380,22 @@ fn r17_case(case: usize) {
                     nonce.as_bytes()
                 );
             }
-            if case == 1 {
-                assert_eq!(run.child_exit(), 0, "{}", run.stderr);
-                assert!(journal_records_completion(&run));
-            } else if case == 2 {
-                assert_eq!(run.child_exit(), 101, "{}", run.stderr);
-                assert!(journal_records_completion(&run));
-            }
+            eprintln!(
+                "routed: C17-{case:02} wrapper {:?} {}",
+                run.status, run.stderr
+            );
+            assert_eq!(run.child_exit(), 0, "{}", run.stderr);
+            routed_startup::check_report(&run, b"/evidence/result");
             assert_no_nfs_mount(&host, port, &[&root], "C17 after");
         }
         std::fs::write(scratch.join("result.frames"), &bytes).unwrap();
         assert!(!timed, "deadline");
-        let complete = native || case == 1;
-        if complete {
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let records = r17_records(&bytes, &nonce, complete);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let records = r17_records(&bytes, &nonce, true);
         std::fs::write(
             scratch.join("records.json"),
             serde_json::to_vec_pretty(&records).unwrap(),
@@ -15339,25 +15404,8 @@ fn r17_case(case: usize) {
         slate_finish_cleanup();
         let cleanup = std::fs::read_to_string(scratch.join("launch.cleanup")).unwrap();
         assert!(r14_cleanup_clean(&cleanup), "{cleanup}");
-        if complete {
-            r17_assert(&records, case, native, &nonce);
-        } else {
-            r17_defect(
-                &records,
-                case,
-                &nonce,
-                output.status.code(),
-                &String::from_utf8_lossy(&output.stderr),
-            );
-        }
-        eprintln!(
-            "C17-{case:02} {side}: {}",
-            if complete {
-                "supported control/constructor"
-            } else {
-                "known directory enumeration defect; event completion unqualified"
-            }
-        );
+        r17_assert(&records, case, native, &nonce);
+        eprintln!("routed: C17-{case:02} {side}: complete");
     }
 }
 #[test]

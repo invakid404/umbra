@@ -4,13 +4,13 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 
 #[derive(Debug, PartialEq)]
-enum Entry {
+pub(super) enum Entry {
     Directory,
     Link(PathBuf),
     File(Vec<u8>),
 }
 
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, u64, Entry)> {
+pub(super) fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, u64, Entry)> {
     fn walk(path: &Path, entries: &mut BTreeMap<PathBuf, (u32, u64, Entry)>) {
         let meta = fs::symlink_metadata(path).unwrap();
         let kind = if meta.is_symlink() {
@@ -69,7 +69,37 @@ fn answers(stderr: &str) -> Vec<&str> {
         .collect()
 }
 
+pub(super) fn check_report(run: &Run, suffix: &[u8]) {
+    let (state, records) = journal_records(run);
+    assert!(state.clean);
+    assert!(journal_records_completion(run));
+    let mut created = 0;
+    let mut pending = std::collections::HashSet::new();
+    for record in records {
+        match record.payload {
+            JournalPayload::Prepare { intent } => {
+                assert!(pending.insert(record.operation_id));
+                if let umbra_core::JournalIntent::Create { path, .. } = intent {
+                    if path.as_bytes().ends_with(suffix) {
+                        created += 1;
+                    }
+                }
+            }
+            JournalPayload::Commit => assert!(pending.remove(&record.operation_id)),
+            JournalPayload::Abort { .. } => panic!("unexpected aborted mutation"),
+            _ => {}
+        }
+    }
+    assert_eq!(created, 1);
+    assert!(pending.is_empty());
+}
+
 fn compare(case: &str) {
+    // Proof 1 uses the production binaries. The later mutation steps run
+    // this same test target with deliberately broken reads or writes.
+    if declared_probe().is_some() {
+        return;
+    }
     let Some((host, port)) = fixture() else {
         return;
     };
@@ -122,7 +152,7 @@ fn compare(case: &str) {
     assert_eq!(answers(&run.stderr), answers(&reference));
     assert_eq!(run.status, Some(0));
     assert_eq!(run.child_exit(), 0);
-    assert!(journal_records_completion(&run));
+    check_report(&run, b"/out.txt");
     let mut expected = vec![("out.txt", b"complete".as_slice())];
     if case == "shadow" {
         expected.push(("child/first", b"child bytes"));

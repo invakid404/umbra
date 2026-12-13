@@ -2,6 +2,8 @@ use super::{Journal, NamespaceResolver, NamespaceSession, Storage};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use umbra_core::*;
+mod cwd;
+use cwd::DirectoryIdentity;
 mod special;
 
 fn error(kind: ErrorKind, message: &str) -> UmbraError {
@@ -292,6 +294,12 @@ pub struct EncodedDirectory {
 /// Injected ABI boundary for ReadDir, whose core FsOp does not carry an output address.
 /// The adapter must bind the stopped syscall's buffer and encode native dirent records.
 pub trait DirectoryEncoder: Send {
+    /// True for a Darwin dirent refill. Bulk attribute calls omit the dot
+    /// entries and return a record count instead of a byte count.
+    fn dirent_refill(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Encode a prefix of entries within the operation's max_bytes bound.
     fn encode(
         &mut self,
@@ -672,6 +680,8 @@ struct Pending {
 /// Standard storage-independent namespace engine. Construction performs no I/O.
 /// Call NamespaceSession::bind before use and serialize resolve/prepare/observe/commit.
 pub struct Overlay {
+    routed_start: Option<DirectoryIdentity>,
+    working_directories: BTreeMap<TaskId, DirectoryIdentity>,
     storage: Box<dyn Storage>,
     journal: Box<dyn Journal>,
     config: Option<SessionConfig>,
@@ -996,6 +1006,8 @@ impl Overlay {
             routed_descriptor: None,
             routed_stat: None,
             routed_cwd: None,
+            routed_start: None,
+            working_directories: BTreeMap::new(),
             whiteout_hit: false,
             resolved_local_path: None,
             local_descriptors: false,
@@ -1158,6 +1170,19 @@ impl Overlay {
         } else {
             if self.whiteouted(path)? {
                 return Err(error(ErrorKind::NotFound, "logical path is whiteouted"));
+            }
+            // A relative walk can create a shadow-only subtree deeper than a
+            // single host pathname. Prove a missing base parent before asking
+            // the host to stat an unrepresentable full name.
+            if self.routed_start.is_some() && path.as_bytes().len() >= 1023 {
+                let mut prefix = root(b"")?;
+                for component in path.as_bytes().split(|b| *b == b'/') {
+                    prefix = join(&prefix, component)?;
+                    if prefix.as_bytes().len() >= 1023 {
+                        break;
+                    }
+                    self.base().stat(&prefix)?;
+                }
             }
             (self.base().stat(path)?, false)
         };
@@ -1756,7 +1781,9 @@ impl Overlay {
             } else {
                 let ancestor = self.shadow_parent_mode(&parent, &mut whiteout)?;
                 // Reuse the identity already read for the ancestor mode; no extra query.
-                let origin = if ancestor.shadows_base_directory && self.local_descriptors {
+                let origin = if ancestor.shadows_base_directory
+                    && (self.local_descriptors || self.routed_start.is_some())
+                {
                     ancestor.base_identity
                 } else {
                     None
@@ -2472,6 +2499,13 @@ impl Overlay {
             // assumed. `routed_binding`'s `EBADF` (9) is the same case.
             return Ok(ResolvedAction::Deny(Errno(20)));
         }
+        if self.routed()? {
+            let identity = self.directory_identity(&logical(&path)?)?;
+            if state.object != stat.object_id && identity.object != state.object {
+                return Err(error(ErrorKind::StaleHandle, "fchdir directory replaced"));
+            }
+            self.working_directories.insert(context.task, identity);
+        }
         let action = ResolvedAction::Emulate(EmulatedResult {
             outcome: OperationOutcome::Success { return_value: 0 },
             memory_writes: vec![],
@@ -2539,7 +2573,12 @@ impl Overlay {
             outcome: OperationOutcome::Success { return_value: 0 },
             memory_writes: vec![],
         });
-        self.routed_cwd = Some(logical(&path)?);
+        let cwd = logical(&path)?;
+        if self.routed()? {
+            let identity = self.directory_identity(&cwd)?;
+            self.working_directories.insert(context.task, identity);
+        }
+        self.routed_cwd = Some(cwd);
         self.planned = Some(Plan {
             local_open: None,
             action: action.clone(),
@@ -2984,6 +3023,7 @@ impl NamespaceResolver for Overlay {
             FsOp::Write { fd, length, offset } => {
                 return self.resolve_routed_write(context, operation, *fd, *length, *offset, routed)
             }
+            FsOp::GetCwd if routed.is_some() => return self.resolve_getcwd(context, routed),
             FsOp::GetDescriptorFlags { fd } => {
                 let Some(state) = context.fds.get(fd) else {
                     return Ok(ResolvedAction::Deny(Errno(9)));
@@ -3771,6 +3811,24 @@ fn reconcilable_on_reopen(operation: &JournalPendingOperation) -> bool {
         )
 }
 impl NamespaceSession for Overlay {
+    fn inherit_routed_directory(&mut self, task: TaskId, parent: Option<TaskId>) {
+        let binding = match parent {
+            Some(id) => self.working_directories.get(&id),
+            None => self.routed_start.as_ref(),
+        };
+        if let Some(binding) = binding.cloned() {
+            self.working_directories.insert(task, binding);
+        }
+    }
+
+    fn release_routed_directory(&mut self, task: TaskId) {
+        self.working_directories.remove(&task);
+    }
+
+    fn bind_routed_start(&mut self, cwd: &BytePath) -> Result<()> {
+        self.routed_start = Some(self.directory_identity(cwd)?);
+        Ok(())
+    }
     fn set_local_descriptors(&mut self, enabled: bool) {
         self.local_descriptors = enabled;
     }
@@ -4744,6 +4802,9 @@ impl NamespaceSession for Overlay {
                 // directory has nothing in the shadow to remove, and the marker
                 // alone is the whole effect.
                 Some(Destroy::Directory(path)) => {
+                    if self.routed_start.is_some() {
+                        self.mark_removed(&path)?;
+                    }
                     // Bound rather than inlined into the `if`: the probe is
                     // fallible, so it cannot be a match guard, and clippy reads
                     // a bare `if` as the sole arm body as one that should have
@@ -5329,10 +5390,34 @@ impl Overlay {
             return Ok(ResolvedAction::Deny(Errno(22)));
         }
         let key = (context.task, context.exec_generation, fd, state.object);
+        let refill = self
+            .directory_encoder
+            .as_ref()
+            .ok_or_else(|| unsupported("missing native directory encoder"))?
+            .dirent_refill()?;
         let entries = if let Some(entries) = self.directories.get(&key) {
             entries.clone()
         } else {
-            self.merged(&path)?
+            let mut entries = self.merged(&path)?;
+            if refill {
+                let parent = Self::parent_of(&path)?.unwrap_or_else(|| path.clone());
+                let parent_stat = self.lookup(&parent)?.0;
+                entries.insert(
+                    0,
+                    DirectoryEntry {
+                        name: BytePath::new(b"..".to_vec())?,
+                        stat: parent_stat,
+                    },
+                );
+                entries.insert(
+                    0,
+                    DirectoryEntry {
+                        name: BytePath::new(b".".to_vec())?,
+                        stat,
+                    },
+                );
+            }
+            entries
         };
         let encoded = match self
             .directory_encoder
@@ -5386,29 +5471,10 @@ impl Overlay {
             || (encoded.consumed == 0 && !entries.is_empty())
             || (encoded.consumed > 0 && total == 0)
             || total > max_bytes as usize
-            // **The native return value is the count of entries, not the count
-            // of bytes, and that is measured rather than chosen.**
-            //
-            // This read `return_value: total` while nothing implemented
-            // `DirectoryEncoder` and no directory read had ever run, and it was
-            // written for a `getdirentries`-shaped call, which answers in bytes.
-            // The call the only ABI umbra has actually issues is Darwin's
-            // `getattrlistbulk`(461), which answers in *records*: measured
-            // against the kernel, four entries packed into 248 bytes return 4.
-            // Telling `fts` it had read 248 entries would be worse than any
-            // refusal.
-            //
-            // Nothing is given up by tying it to `consumed` instead. The byte
-            // accounting is still checked, immediately above -- the writes must
-            // fit `max_bytes` and must be non-empty whenever an entry was
-            // consumed -- and binding the declared result to `consumed`
-            // additionally ties it to the *paging*: `directory_next` continues
-            // from `entries[consumed..]`, so an encoder that reported one count
-            // to the tracee and paged past another would now be refused where
-            // before only its byte total was examined.
+            // Both page by whole records, but only getdirentries64 returns bytes.
             || encoded.result.outcome
                 != (OperationOutcome::Success {
-                    return_value: encoded.consumed as u64,
+                    return_value: if refill { total } else { encoded.consumed } as u64,
                 })
         {
             return Err(error(
