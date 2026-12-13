@@ -78,8 +78,8 @@ the reopen suites spawn them for real. The additional native qualification job
 runs the sandbox, IPC, tracer fixture, local-storage CLI matrix and reopen suites
 on an `umbra-integration` macOS ARM64 runner, with
 `UMBRA_INTEGRATION_REQUIRED=1` so a missing prerequisite fails there instead of
-skipping. It requires debugger permission and also checks packed-spawn layout
-admission and the kernel-readable
+skipping. It requires debugger permission and also checks local child starting
+directories, packed-spawn layout admission and the kernel-readable
 attribute boundary. The [macOS provider documentation](crates/umbra-platform-macos/README.md)
 records the exact supported profiles, the weaker legacy admission contract,
 and the requalification procedure; unknown profiles fail closed.

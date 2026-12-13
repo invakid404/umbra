@@ -102,6 +102,15 @@ pub trait TraceBackend {
 
     /// Resume according to the requested disposition and signal policy.
     fn resume(&mut self, command: ResumeCommand) -> Result<()>;
+
+    /// Stage local starting directories while the issuing thread stays stopped.
+    fn prepare_spawn_directories(&mut self, _: umbra_core::SpawnDirectories) -> Result<()> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "platform.spawn",
+            "spawn unsupported action CHDIR",
+        ))
+    }
 }
 
 /// Read-only memory access bound by an adapter to the stopped task being decoded.

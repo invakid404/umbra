@@ -549,12 +549,28 @@ struct Pending {
     kind: ReturnKind,
     hardware: bool,
 }
+struct PreparedDirectories {
+    message: umbra_core::SpawnDirectories,
+    image: spawn::Snapshot,
+    digest: [u8; 32],
+}
+
+impl PreparedDirectories {
+    fn digest(message: &umbra_core::SpawnDirectories, image: &spawn::Snapshot) -> Result<[u8; 32]> {
+        let mut bytes =
+            serde_json::to_vec(message).map_err(|_| error("spawn", "invalid directory message"))?;
+        bytes.extend(image.canonical_plan()?);
+        spawn_host::digest(&bytes)
+    }
+}
+
 /// Owned until explicit deallocation succeeds or this task dies. Never dropped
 /// as a side effect of taking the pending return out of the thread map.
 struct SpawnInFlight {
     creation: Option<TraceOwnership>,
     token: SpawnToken,
     snapshot: spawn::Snapshot,
+    directories: Option<Box<PreparedDirectories>>,
     plan: SpawnPlan,
     authorization: Option<SpawnAuthorization>,
     original: RegisterSet,
@@ -583,6 +599,12 @@ struct SpawnBarrier {
     child: bool,
 }
 impl SpawnInFlight {
+    fn execution(&self) -> &spawn::Snapshot {
+        self.directories
+            .as_ref()
+            .map_or(&self.snapshot, |d| &d.image)
+    }
+
     fn barrier(&self) -> SpawnBarrier {
         SpawnBarrier {
             token: self.token,
@@ -2304,7 +2326,7 @@ impl MacosTraceBackend {
         s.task
             .read(get(&regs, 2)?, &mut descriptor)
             .map_err(|_| unsupported("spawn malformed packed descriptor"))?;
-        let snapshot = spawn::decode(
+        let snapshot = spawn::decode_for_mode(
             self.local_development,
             layout,
             &descriptor,
@@ -2368,6 +2390,7 @@ impl MacosTraceBackend {
             creation: Some(creation),
             token,
             snapshot,
+            directories: None,
             plan: plan.clone(),
             authorization: None,
             original: regs,
@@ -2396,6 +2419,21 @@ impl MacosTraceBackend {
             .barrier()
             .authorize(parent, exec_generation, authorization)?;
         pending.snapshot.require_supported()?;
+        if let Some(prepared) = &pending.directories {
+            if prepared.message.authorization != authorization
+                || prepared.digest
+                    != PreparedDirectories::digest(&prepared.message, &prepared.image)?
+            {
+                return Err(error("spawn", "stale starting directory"));
+            }
+        } else if pending
+            .plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, umbra_core::SpawnAction::Chdir(_)))
+        {
+            return Err(error("spawn", "missing starting directory"));
+        }
         pending.authorization = Some(authorization);
         let mut address = 0;
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -2411,7 +2449,7 @@ impl MacosTraceBackend {
                 mach2::vm::mach_vm_allocate(
                     allocation_task,
                     &mut address,
-                    pending.snapshot.backing_plan()?.allocation_bytes as u64,
+                    pending.execution().backing_plan()?.allocation_bytes as u64,
                     mach2::vm_statistics::VM_FLAGS_ANYWHERE,
                 ),
                 "spawn snapshot allocation",
@@ -2421,7 +2459,8 @@ impl MacosTraceBackend {
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         crate::spawn_probe::region("allocated", pending.token, address, 0);
         // Store ownership before any write can fail.
-        let backing = pending.snapshot.backing(address)?;
+        let backing = pending.execution().backing(address)?;
+        let check_directory = pending.directories.is_some();
         let pid_offset = pending.snapshot.layout().pid_offset;
         let mut regs = pending.original.clone();
         let mut path = pending.twin.as_os_str().as_bytes().to_vec();
@@ -2440,6 +2479,13 @@ impl MacosTraceBackend {
             return result;
         }
         s.write(address, &backing)?;
+        if check_directory {
+            let mut actual = vec![0; backing.len()];
+            s.task.read(address, &mut actual)?;
+            if actual != backing {
+                return Err(error("spawn", "starting directory backing changed"));
+            }
+        }
         set(&mut regs, 1, s.allocate(&path)?)?;
         set(&mut regs, 0, address + pid_offset as u64)?;
         set(&mut regs, 2, address)?;
@@ -2470,7 +2516,7 @@ impl MacosTraceBackend {
             for (i, thread) in held {
                 let p = self.sessions[i].spawn.as_ref().unwrap();
                 let address = p.region.unwrap();
-                let expected = p.snapshot.backing(address)?;
+                let expected = p.execution().backing(address)?;
                 let mut actual = vec![0; expected.len()];
                 self.sessions[i].task.read(address, &mut actual)?;
                 if actual != expected {
@@ -2597,8 +2643,18 @@ impl MacosTraceBackend {
         let pending = s.spawn.as_mut().unwrap();
         pending.region = None;
         let mut regs = pending.returned.take().unwrap();
-        // Preserve return x0, CPSR and post-syscall PC. Only rewritten input
-        // operands that are not return slots are restored.
+        // Only the empty CHDIR can return ENOENT among admitted file actions.
+        // Preserve earlier errors (in particular EBADF) and the carry flag.
+        if let Some(prepared) = &pending.directories {
+            if matches!(
+                abi::outcome(&regs)?,
+                OperationOutcome::Failure(umbra_core::Errno(2))
+            ) {
+                if let Some(answer) = prepared.message.paths.iter().find_map(|p| p.failure) {
+                    set(&mut regs, 0, answer as u64)?;
+                }
+            }
+        }
         set(&mut regs, 1, get(&pending.original, 1)?)?;
         set(&mut regs, 2, get(&pending.original, 2)?)?;
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -3394,6 +3450,26 @@ impl MacosTraceBackend {
             if let Some(spawn) = self.sessions[parent].spawn.as_ref() {
                 let authorization = spawn.authorization.expect("armed spawn");
                 let child_index = self.sessions.len() - 1;
+                if let Some(prepared) = &spawn.directories {
+                    // SAFETY: proc_pidinfo fills at most the supplied size of this plain C record.
+                    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+                    let size = std::mem::size_of_val(&info) as i32;
+                    // SAFETY: `info` is writable for exactly `size` bytes.
+                    let count = unsafe {
+                        libc::proc_pidinfo(
+                            pid,
+                            libc::PROC_PIDVNODEPATHINFO,
+                            0,
+                            std::ptr::addr_of_mut!(info).cast(),
+                            size,
+                        )
+                    };
+                    let stat = info.pvi_cdir.vip_vi.vi_stat;
+                    let identity = (u128::from(stat.vst_dev) << 64) | u128::from(stat.vst_ino);
+                    if count != size || prepared.message.expected != Some(identity.to_be_bytes()) {
+                        return Err(error("spawn", "child starting directory changed"));
+                    }
+                }
                 self.sessions[parent].spawn.as_mut().unwrap().child = Some(child_index);
                 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
                 if self.probe_spawn_completion(parent, "inserted")? {
@@ -5833,6 +5909,35 @@ impl TraceBackend for MacosTraceBackend {
         let i = self.thread_index(thread)?;
         self.sessions[i].set_regs(thread, regs)
     }
+    fn prepare_spawn_directories(&mut self, message: umbra_core::SpawnDirectories) -> Result<()> {
+        self.ledger.admit()?;
+        self.check_deadline()?;
+        let auth = message.authorization;
+        let i = self.thread_index(auth.token.thread)?;
+        let session = &mut self.sessions[i];
+        if !self.local_development || !session.stopped {
+            return Err(unsupported("spawn unsupported action CHDIR"));
+        }
+        let parent = session.id;
+        let generation = session.policy_exec_generation;
+        let pending = session
+            .spawn
+            .as_mut()
+            .ok_or_else(|| error("spawn", "no captured plan"))?;
+        pending.barrier().authorize(parent, generation, auth)?;
+        if pending.directories.is_some() {
+            return Err(error("spawn", "duplicate starting directory message"));
+        }
+        let image = pending.snapshot.execution(&message)?;
+        let digest = PreparedDirectories::digest(&message, &image)?;
+        pending.directories = Some(Box::new(PreparedDirectories {
+            message,
+            image,
+            digest,
+        }));
+        Ok(())
+    }
+
     fn resume(&mut self, command: ResumeCommand) -> Result<()> {
         self.ledger.admit()?;
         self.service_retirements();
@@ -6331,6 +6436,7 @@ mod tests {
             creation: None,
             token: barrier.token,
             snapshot,
+            directories: None,
             plan: SpawnPlan {
                 digest: auth.digest,
                 actions: vec![],

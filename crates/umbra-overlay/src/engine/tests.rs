@@ -1269,6 +1269,71 @@ fn review_local_directory_reuse_after_rollback() {
 }
 
 #[test]
+fn chdir_origin_and_pending_operation() {
+    let mut f = Fixture::new(&[(b"dir/file", b"data")]);
+    let name = bytes(b"/dir");
+    let binding = |f: &mut Fixture| {
+        let crate::StartLookup::Found(d) = f.overlay.starting_directory(&f.process, &name).unwrap()
+        else {
+            panic!("directory unavailable")
+        };
+        d
+    };
+    let base = binding(&mut f);
+    let prepared = f.prepare(&create_open(b"dir/created"));
+    let failure = f.overlay.starting_directory(&f.process, &name).unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::InvalidState);
+    f.overlay
+        .observe_result(prepared.operation_id, &OperationOutcome::Failure(ENOSPC))
+        .unwrap();
+    f.overlay
+        .abort(prepared.operation_id, &AbortReason::KernelRefused(ENOSPC))
+        .unwrap();
+    // Aborting the file leaves the materialized ancestor in place.
+    let shadow = f
+        .overlay
+        .shadow_stat(&root(b"dir").unwrap())
+        .unwrap()
+        .unwrap()
+        .object_id;
+    assert_eq!(
+        binding(&mut f),
+        crate::StartingDirectory {
+            object: shadow,
+            ..base.clone()
+        }
+    );
+    assert_eq!(
+        f.overlay
+            .starting_directory(&f.process, &bytes(b"/dir/created"))
+            .unwrap(),
+        crate::StartLookup::Missing
+    );
+    f.run(&symlink(b"alias", b"dir"));
+    let warm = binding(&mut f);
+    assert_eq!(
+        f.overlay
+            .starting_directory(&f.process, &bytes(b"/alias"))
+            .unwrap(),
+        crate::StartLookup::Found(warm.clone())
+    );
+    assert_eq!(warm.kernel_object, base.object);
+    assert_eq!(warm.physical, base.physical);
+    assert_ne!(warm.object, base.object);
+    fs::rename(f.base_root.join("dir"), f.base_root.join("moved")).unwrap();
+    fs::create_dir(f.base_root.join("dir")).unwrap();
+    let replaced = binding(&mut f);
+    assert_eq!(replaced.kernel_object, shadow);
+    fs::remove_dir(f.base_root.join("dir")).unwrap();
+    fs::rename(f.base_root.join("moved"), f.base_root.join("dir")).unwrap();
+    assert_eq!(binding(&mut f), warm);
+    f.overlay.local_directory_origins.clear();
+    let lost = binding(&mut f);
+    assert_eq!(lost.kernel_object, warm.object);
+    assert_ne!(lost.physical, base.physical);
+}
+
+#[test]
 fn local_directory_record_survives_parent_materialization() {
     let mut f = Fixture::new(&[(b"dir/file", b"data")]);
     record_directory(&mut f);

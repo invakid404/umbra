@@ -122,6 +122,8 @@ pub enum Request {
         /// Request.
         request: FailedRunRequest,
     },
+    /// Read-only lookup for a local starting directory.
+    StartingDirectory(ProcessContext, BytePath),
 }
 /// Method-tagged successful responses; errors travel in the transport envelope.
 #[derive(Serialize, Deserialize)]
@@ -165,6 +167,8 @@ pub enum Response {
     FinishRun(FinishRunReceipt),
     /// Fail run.
     FailRun(()),
+    /// Checked directory binding or native failure.
+    StartingDirectory(crate::StartLookup),
 }
 /// Synchronous proxy owning its provider process and connection.
 pub struct Proxy {
@@ -187,6 +191,19 @@ impl Proxy {
     }
 }
 impl NamespaceResolver for Proxy {
+    fn starting_directory(
+        &mut self,
+        context: &ProcessContext,
+        path: &BytePath,
+    ) -> Result<crate::StartLookup> {
+        match self.call(&Request::StartingDirectory(context.clone(), path.clone()))? {
+            Response::StartingDirectory(value) => Ok(value),
+            _ => Err(protocol_error(
+                "namespace.starting_directory response mismatch",
+            )),
+        }
+    }
+
     fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
         match self.call(&Request::Resolve {
             context: context.clone(),
@@ -443,6 +460,9 @@ fn serve_session<B: NamespaceSession>(connection: Connection, mut backend: B) ->
         } => backend
             .list(&path, cursor.as_ref(), limit)
             .map(Response::List),
+        Request::StartingDirectory(context, path) => backend
+            .starting_directory(&context, &path)
+            .map(Response::StartingDirectory),
         Request::Resolve { context, operation } => {
             backend.resolve(&context, &operation).map(Response::Resolve)
         }

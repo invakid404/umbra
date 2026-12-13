@@ -37,7 +37,7 @@ use umbra_core::{
     ListCursor, ObjectId, ObjectKind, PhysicalPath, Result, StorageAnchor, StoragePath, UmbraError,
     MAX_DIRECTORY_ENTRIES, MAX_IO_BYTES,
 };
-use umbra_overlay::Base;
+use umbra_overlay::{Base, StartEntry};
 use uuid::Uuid;
 
 /// Largest approved workspace inventory accepted before a run starts.
@@ -332,6 +332,49 @@ fn not_found(operation: &str, path: &Path, e: std::io::Error) -> UmbraError {
 }
 
 impl Base for HostReadOnlyBase {
+    fn start_entry(&mut self, path: &StoragePath) -> Result<StartEntry> {
+        let host = self.host_path(path)?;
+        let metadata =
+            fs::symlink_metadata(&host).map_err(|e| not_found("base.start_entry", &host, e))?;
+        if !metadata.is_dir() && !metadata.is_symlink() {
+            return Ok(StartEntry::NotDirectory);
+        }
+        blob_stat(&metadata).map(StartEntry::Stat)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_name_too_long(&self, directory: &PhysicalPath, name: &[u8]) -> Result<bool> {
+        use rustix::fs::{open, statat, AtFlags, Mode, OFlags};
+
+        // Check before the store lookup: a materialized parent can otherwise
+        // turn a bad caller name into a storage failure. Byte count alone
+        // cannot decide whether the filesystem accepts a multibyte name.
+        if name.len() <= 255 {
+            return Ok(false);
+        }
+        // O_SEARCH needs no read permission. Only the relative lookup can
+        // answer for the caller: a long physical prefix is our own error.
+        let path = Path::new(std::ffi::OsStr::from_bytes(directory.0.as_bytes()));
+        let flags = OFlags::from_bits_retain(libc::O_SEARCH as _) | OFlags::CLOEXEC;
+        let parent = open(path, flags, Mode::empty())
+            .map_err(|e| io_error("base.start_parent", path, e.into()))?;
+        Ok(matches!(
+            statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW),
+            Err(rustix::io::Errno::NAMETOOLONG)
+        ))
+    }
+
+    fn can_search(&self, directory: &PhysicalPath) -> Result<bool> {
+        // Looking up the directory itself checks only its parent. Ask the
+        // kernel to traverse it, including permission class and ACL checks.
+        let path = Path::new(std::ffi::OsStr::from_bytes(directory.0.as_bytes())).join(".");
+        match fs::metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+            Err(e) => Err(io_error("base.search", &path, e)),
+        }
+    }
+
     fn mounts(&self) -> &[umbra_core::special_mount::Mount] {
         &self.mounts
     }

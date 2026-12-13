@@ -229,6 +229,15 @@ pub struct HostEntry {
     pub link: Option<BytePath>,
 }
 
+/// A starting-directory walk can reject a special entry without opening it
+/// or representing it as a stored object.
+pub enum StartEntry {
+    /// Directory or logical link to walk.
+    Stat(BlobStat),
+    /// A known non-directory, including a device.
+    NotDirectory,
+}
+
 /// Read-only access to a supervisor-approved immutable base; no arbitrary host paths.
 /// Implementations must reject kernel symlink traversal and keep object bytes stable.
 /// Final logical symlinks may be exposed through stat/read_link for overlay expansion.
@@ -243,6 +252,18 @@ pub trait Base: Send {
     }
     /// Inspect an anchored logical object, returning NotFound for absence.
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat>;
+    /// Inspect a base component only for a local starting directory.
+    fn start_entry(&mut self, path: &StoragePath) -> Result<StartEntry> {
+        self.stat(path).map(StartEntry::Stat)
+    }
+    /// Test search access to the selected directory before consuming `..`.
+    fn can_search(&self, _directory: &PhysicalPath) -> Result<bool> {
+        Err(unsupported("base cannot check local search access"))
+    }
+    /// Does the selected directory reject this component for length?
+    fn start_name_too_long(&self, _directory: &PhysicalPath, _name: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
     /// Read a logical target without following the final component.
     fn read_link(&mut self, _path: &StoragePath) -> Result<BytePath> {
         Err(unsupported("base does not expose logical symlink targets"))
@@ -307,6 +328,13 @@ impl StorageBase {
     }
 }
 impl Base for StorageBase {
+    #[cfg(all(test, unix))]
+    fn can_search(&self, directory: &PhysicalPath) -> Result<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::OsStr::from_bytes(directory.0.as_bytes());
+        Ok(std::path::Path::new(path).join(".").is_dir())
+    }
+
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat> {
         let stat = self.storage.stat(&self.context, path)?;
         logical_stat(self.storage.as_mut(), &self.context, stat)
@@ -2787,7 +2815,126 @@ fn success() -> ResolvedAction {
     })
 }
 
+impl Overlay {
+    // Unlike ordinary planning, stop at the first failed component, including
+    // components before "..". Do not allocate a plan or bind an open request.
+    fn walk_start(
+        &mut self,
+        context: &ProcessContext,
+        name: &BytePath,
+    ) -> Result<crate::StartLookup> {
+        use crate::StartLookup::*;
+        self.idle()?;
+        if !self.local_descriptors {
+            return Err(unsupported("local starting directory required"));
+        }
+        let boundary = absolute_components(&context.root)?;
+        let mut parts = if name.is_absolute() {
+            boundary.clone()
+        } else {
+            absolute_components(&context.cwd)?
+        };
+        if !parts.starts_with(&boundary) {
+            return Err(error(
+                ErrorKind::StaleHandle,
+                "starting directory outside root",
+            ));
+        }
+        let mut todo: VecDeque<_> = name
+            .as_bytes()
+            .split(|b| *b == b'/')
+            .map(<[u8]>::to_vec)
+            .collect();
+        let mut links = 0;
+        loop {
+            let path = root(&parts.join(&b'/'))?;
+            let (stat, shadow) = if let Some(stat) = self.shadow_stat(&path)? {
+                let context = self.context()?;
+                (logical_stat(self.storage.as_mut(), &context, stat)?, true)
+            } else {
+                if self.whiteouted(&path)? {
+                    return Ok(Missing);
+                }
+                match absent(self.base().start_entry(&path))? {
+                    None => return Ok(Missing),
+                    Some(StartEntry::NotDirectory) => return Ok(NotDirectory),
+                    Some(StartEntry::Stat(stat)) => (stat, false),
+                }
+            };
+            if stat.kind == ObjectKind::LogicalSymlink {
+                links += 1;
+                if links > MAX_SYMLINK_EXPANSIONS {
+                    return Ok(Loop);
+                }
+                let target = self.target(&path, &stat, shadow)?;
+                if target.is_absolute() {
+                    parts.clone_from(&boundary);
+                } else if parts.len() > boundary.len() {
+                    parts.pop();
+                } else {
+                    return Err(error(ErrorKind::StaleHandle, "starting root changed"));
+                }
+                for component in target.as_bytes().split(|b| *b == b'/').rev() {
+                    todo.push_front(component.to_vec());
+                }
+                continue;
+            }
+            if stat.kind != ObjectKind::Directory {
+                return Ok(NotDirectory);
+            }
+            let origin = if !shadow {
+                Some(stat.object_id)
+            } else if let Some(id) = self.local_directory_origins.get(&stat.object_id).copied() {
+                absent(self.base().stat(&path))?
+                    .filter(|base| base.kind == ObjectKind::Directory && base.object_id == id)
+                    .map(|base| base.object_id)
+            } else {
+                None
+            };
+            let directory = if origin.is_some() {
+                self.base().physical_path(&path)?
+            } else {
+                physical(&self.config()?.binding.root, &path)?
+            };
+            if !self.base().can_search(&directory)? {
+                return Ok(Denied);
+            }
+            if let Some(component) = todo.pop_front() {
+                match component.as_slice() {
+                    b"" | b"." => {}
+                    b".." => {
+                        if parts.len() > boundary.len() {
+                            parts.pop();
+                        }
+                    }
+                    _ if self.base().start_name_too_long(&directory, &component)? => {
+                        return Ok(NameTooLong);
+                    }
+                    _ => parts.push(component),
+                }
+                continue;
+            }
+            return Ok(Found(crate::StartingDirectory {
+                logical: logical(&path)?,
+                object: stat.object_id,
+                physical: directory,
+                kernel_object: origin.unwrap_or(stat.object_id),
+            }));
+        }
+    }
+}
+
 impl NamespaceResolver for Overlay {
+    fn starting_directory(
+        &mut self,
+        context: &ProcessContext,
+        name: &BytePath,
+    ) -> Result<crate::StartLookup> {
+        let hit = self.whiteout_hit;
+        let result = self.walk_start(context, name);
+        self.whiteout_hit = hit;
+        result
+    }
     fn local_cwd_path(
         &mut self,
         context: &ProcessContext,
