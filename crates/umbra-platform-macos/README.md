@@ -1361,8 +1361,20 @@ The `twinsign_` cases in `tests/fixtures.rs` and `tests/twinsign_routed.rs`
 compare direct calls with supervised launches. Both self-hosted jobs install
 `twinsign` (built from `experiments/fixtures/twinsign.c`) and executable
 `twinsign.sh` next to the provider binaries and set `UMBRA_INTEGRATION_REQUIRED=1`.
-The routed cases also require `UMBRA_NFS_RAW_FIXTURE` and check for the
-known `/dev/tty` refusal, not successful script completion.
+The local cases require child exit 37 or the specific native error or
+named refusal. The routed cases also require `UMBRA_NFS_RAW_FIXTURE` and
+check for the known `/dev/tty` refusal, not successful script completion.
+With the workspace binaries built in the debug profile, run the local cases
+from the workspace root:
+
+```sh
+clang -arch arm64 experiments/fixtures/twinsign.c -o target/debug/twinsign
+install -m 755 experiments/fixtures/twinsign.sh target/debug/twinsign.sh
+UMBRA_INTEGRATION_REQUIRED=1 cargo test -p umbra-platform-macos --test fixtures twinsign_ -- --nocapture --test-threads=1
+```
+
+For routed cases, build the userspace provider with `transport-raw`, set
+the fixture endpoint, and use `--test twinsign_routed` in the same command.
 
 `tests/fixtures.rs` drives Track D's C fixtures through the Rust tracer.
 It reads `UMBRA_TEST_FIXTURE_PATH` (path to `umbra-test-child`) and
@@ -1595,7 +1607,7 @@ that they do was wrong and stood in this README for one revision:
 | ungated arm | `Session::entry` | `Session::pending` |
 |---|---|---|
 | `Delivery::Namespace` | set at the entry | one hop later, when the caller resumes the thread |
-| `Delivery::Exec` | — | `return_stop` |
+| `Delivery::Exec` | — | `return_stop` for kernel calls; script lookup can also refuse or return a native error before the call |
 | `WaitPlan::Native` | — | `return_stop` |
 | `WaitPlan::Poll` | — | — (**neither**: it rewrites `x0`/`CPSR`/`PC` and continues) |
 
