@@ -21,7 +21,9 @@ the merged entries and this side turns them into the native records the tracee's
 `getattrlistbulk` reply expects, using the wire format in `umbra_platform::dirents`
 so the encoder and the macOS backend read one source rather than two copies of
 the layout. For `getdirentries64`, the encoder instead emits Darwin dirents
-and reports the byte count. It is injected in `launch_prepared`, which is the single path every
+and reports the byte count. The last nonempty page sets the EOF flag;
+only a zero-byte reply uses the end position. Other positions are opaque
+cursors in the merged listing. The encoder is injected in `launch_prepared`, which is the single path every
 launched run takes, and gated on the run being routed and on the negotiated ABI —
 a rewrite-backed run never reaches the encoder and never gets one.
 It links no backend and selects none: storage,

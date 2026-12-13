@@ -8,8 +8,8 @@
 //! the parent's next write landed where its own last write ended (#172, #190).
 //!
 //! This table is what the processes share. It is runtime-only, like
-//! `ProcessTree`, and it holds the one per-OFD field that ever changes after an
-//! open: the position. Every other per-OFD field (`object`, `logical_path`,
+//! `ProcessTree`, and holds the position and shared lock state, both of
+//! which can change after open. Every other per-OFD field (`object`, `logical_path`,
 //! `directory`, `flags`) is fixed at the open, because no routed operation
 //! rewrites it and `F_SETFL` is not routed. Those fields can therefore stay
 //! copied in each process's [`umbra_core::FdState`] view without any observable

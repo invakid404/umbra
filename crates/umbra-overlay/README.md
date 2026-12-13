@@ -981,7 +981,11 @@ executable regular-file MVP, not complete POSIX coverage.
 
 `cargo test -p umbra-overlay --lib routed_getcwd_moved_parent` moves a
 directory's parent and puts a replacement at the old name. The answer must be
-the new path with its terminating NUL. No live NFS fixture is needed.
+the new path with its terminating NUL. Parent and child relative reads must
+reach that directory, and the child's create must land there alone. The same
+selector covers deleted cwd bindings, a held directory across replacement,
+and existing and inaccessible prefixes during long lookups. No live NFS
+fixture is needed.
 
 `cargo test -p umbra-overlay --lib chdir_origin_and_pending_operation`
 checks that a pending operation stops lookup, a materialized directory retains

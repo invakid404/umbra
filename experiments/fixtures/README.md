@@ -166,7 +166,9 @@ and COMPLETE, including after the vnode registration refusal. Refs #225.
 
 `umbra-routed-startup.rs` compares public `getcwd`, Rust `current_dir`,
 directory iteration and shared `flock` with native callers. The harness checks
-workspace entries and reads intended writes through a separate NFS connection.
+the workspace while the caller waits at a handoff and again after teardown.
+It checks raw page positions and EOF flags, reads intended writes through a
+separate NFS connection and matches journal writes to the observed objects.
 
 C17-01/02 now use a clean rebuilt notify binary identified against the committed
 source. Their earlier local binary predated source formatting; those earlier
