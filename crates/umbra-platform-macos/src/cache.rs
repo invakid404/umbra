@@ -14,8 +14,8 @@ pub const ENTITLEMENTS: &str = include_str!("../ent.plist");
 // A policy version is part of both lookup identity and self-exec metadata.
 const TWIN_POLICY: &str = "trace-v2";
 
-/// Private tracing twins omit only `com.apple.quarantine`; all other copy
-/// metadata is retained and the original executable is never modified.
+/// Private tracing twins omit `com.apple.quarantine`. Copying and signing
+/// may drop ACLs or file flags. The original executable is never modified.
 fn download_origin_policy(twin: &Path, creating: bool) -> Result<()> {
     let path = CString::new(twin.as_os_str().as_bytes()).map_err(|e| {
         error(
@@ -250,7 +250,25 @@ pub fn resign(
     deadline: Instant,
     ledger: Option<&umbra_platform::shutdown::Ledger>,
 ) -> Result<PathBuf> {
-    let source = fs::canonicalize(source).map_err(|e| error("twin source", e))?;
+    launch_path(source, options, deadline, ledger, false)
+}
+
+pub(crate) fn launch_path(
+    source: &Path,
+    options: &Options,
+    deadline: Instant,
+    ledger: Option<&umbra_platform::shutdown::Ledger>,
+    local_caller: bool,
+) -> Result<PathBuf> {
+    let source = match fs::canonicalize(source) {
+        Ok(source) => source,
+        // Let the kernel return ENOENT through normal spawn/exec completion.
+        // Never retry the original name or translate a later cache error.
+        Err(e) if local_caller && e.raw_os_error() == Some(libc::ENOENT) => {
+            return Ok(PathBuf::new());
+        }
+        Err(e) => return Err(error("twin source", e)),
+    };
     let root = match &options.twin_cache {
         Some(p) => p.clone(),
         None => PathBuf::from(
@@ -314,6 +332,16 @@ pub fn resign(
     let result = (|| {
         let candidate = staging.join(name);
         fs::copy(&source, &candidate).map_err(|e| error("twin copy", e))?;
+        // Removal checks write permission even when quarantine is absent.
+        // Only the fresh staged copy needs to be writable through signing.
+        let permissions = fs::metadata(&candidate)
+            .map_err(|e| error("twin mode", e))?
+            .permissions();
+        let mode = permissions.mode();
+        if mode & 0o200 == 0 {
+            fs::set_permissions(&candidate, fs::Permissions::from_mode(mode | 0o200))
+                .map_err(|e| error("twin writable mode", e))?;
+        }
         download_origin_policy(&candidate, true)?;
         if hash(&candidate, deadline, ledger)? != digest {
             return Err(error("twin", "source changed while copying"));
@@ -330,6 +358,10 @@ pub fn resign(
             deadline,
             ledger,
         )?;
+        if mode & 0o200 == 0 {
+            fs::set_permissions(&candidate, permissions)
+                .map_err(|e| error("twin restore mode", e))?;
+        }
         verify(&candidate, deadline, ledger)?;
         let signed_hash = hash(&candidate, deadline, ledger)?;
         fs::write(
@@ -477,6 +509,88 @@ mod admission_tests {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    #[test]
+    fn twin_readonly_attribute_matrix() {
+        let mut failures = Vec::new();
+        for mode in [0o555, 0o755] {
+            for quarantine in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let source = root.path().join("program");
+                fs::copy("/usr/bin/true", &source).unwrap();
+                fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+                let attr = |path: &Path, args: &[&str]| {
+                    Command::new("/usr/bin/xattr")
+                        .args(args)
+                        .arg(path)
+                        .output()
+                        .unwrap()
+                };
+                let extra = "com.umbra.test-metadata";
+                let origin = "com.apple.quarantine";
+                assert!(attr(&source, &["-w", extra, "keep"]).status.success());
+                if quarantine {
+                    assert!(attr(&source, &["-w", origin, "0181;67500000;UmbraTest;"])
+                        .status
+                        .success());
+                }
+                fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
+                let before = fs::read(&source).unwrap();
+                let options = Options {
+                    twin_cache: Some(root.path().join("cache")),
+                    ..Options::default()
+                };
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let result = resign(&source, &options, deadline, None);
+                println!(
+                    "twin: mode {mode:o} quarantine {quarantine}: {:?}",
+                    result.as_ref().map(|_| ())
+                );
+                assert_eq!(fs::read(&source).unwrap(), before);
+                assert_eq!(
+                    fs::metadata(&source).unwrap().permissions().mode() & 0o7777,
+                    mode
+                );
+                assert_eq!(attr(&source, &["-p", origin]).status.success(), quarantine);
+                assert_eq!(attr(&source, &["-p", extra]).stdout, b"keep\n");
+                let twin = match result {
+                    Ok(twin) => twin,
+                    Err(err) => {
+                        failures.push(err);
+                        continue;
+                    }
+                };
+                assert_eq!(
+                    fs::metadata(&twin).unwrap().permissions().mode() & 0o7777,
+                    mode
+                );
+                assert_eq!(attr(&twin, &["-p", extra]).stdout, b"keep\n");
+                verify(&twin, deadline, None).unwrap();
+                assert_eq!(resign(&source, &options, deadline, None).unwrap(), twin);
+                assert_eq!(resign(&twin, &options, deadline, None).unwrap(), twin);
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn twin_cache_error_is_fatal() {
+        let root = tempfile::tempdir().unwrap();
+        // The second rename has no source when the staged program itself
+        // consumed the metadata name. This is a cache miss at publication.
+        let source = root.path().join("metadata");
+        fs::copy("/usr/bin/true", &source).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        let options = Options {
+            twin_cache: Some(root.path().join("cache")),
+            ..Options::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let result = launch_path(&source, &options, deadline, None, true);
+        println!("twin: cache publication {result:?}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("twin metadata") && error.contains("os error 2"));
+    }
 
     #[test]
     fn download_origin_policy_preserves_other_metadata() {

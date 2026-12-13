@@ -198,7 +198,7 @@ The direct-host-image exec coverage below does not establish executable lookup
 through a logical shadow alias. The macOS exec handler passes the requested
 absolute pathname to the host-side signed-twin cache; that cache canonicalizes
 it in the host filesystem (`umbra-platform-macos/src/native.rs`, Exec delivery;
-`src/cache.rs`, `resign`). Logical symlink visibility in the overlay alone does
+`src/cache.rs`, `launch_path`). Logical symlink visibility in the overlay alone does
 not make that pathname available to the cache.
 
 `slate_c15_01_shadow_alias_exec` isolates this boundary. The launcher creates the

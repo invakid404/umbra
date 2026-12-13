@@ -2159,6 +2159,7 @@ pub struct MacosTraceBackend {
     poll_cursor: usize,
     spawn_sequence: u64,
     spawn_profile: SpawnQualification,
+    local_development: bool,
     options: Options,
     sessions: Vec<Session>,
     failed_retirements: Vec<Session>,
@@ -2250,6 +2251,7 @@ impl MacosTraceBackend {
             poll_cursor: 0,
             spawn_sequence: 0,
             spawn_profile: SpawnQualification::default(),
+            local_development: false,
             options,
             sessions: vec![],
             failed_retirements: vec![],
@@ -2842,6 +2844,10 @@ impl MacosTraceBackend {
             })
             .transpose()?;
         self.launched = true;
+        // Same policy as the supervisor's local_descriptors flag. All
+        // descendants of this launch share this backend.
+        self.local_development = !spec.policy.interpose
+            && spec.policy.persistence == PersistencePolicy::LocalDevelopment;
         self.deadline = deadline;
         self.check_deadline()?;
         let tasks = self
@@ -3671,11 +3677,12 @@ impl MacosTraceBackend {
                 if !old.is_absolute() {
                     return Err(unsupported("relative exec/spawn path"));
                 }
-                let twin = cache::resign(
+                let twin = cache::launch_path(
                     Path::new(OsStr::from_bytes(old.as_bytes())),
                     &self.options,
                     operation_deadline(self.deadline, Duration::from_secs(10)),
                     Some(&self.ledger),
+                    self.local_development,
                 )?;
                 if number == 244 && get(&regs, 2)? != 0 {
                     return self.capture_spawn(index, thread, regs, twin);
@@ -6201,6 +6208,29 @@ fn termination_result(sessions: Vec<String>, unenrolled: Vec<String>) -> Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn twin_routed_missing_source_is_fatal() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let options = Options {
+            twin_cache: Some(root.path().join("cache")),
+            ..Options::default()
+        };
+        let deadline = operation_deadline(None, Duration::from_secs(10));
+        let result = cache::launch_path(&missing, &options, deadline, None, false);
+        println!("twin: routed source {result:?}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("twin source") && error.contains("os error 2"));
+        let local = cache::launch_path(&missing, &options, deadline, None, true).unwrap();
+        println!(
+            "twin: local missing replacement length {}",
+            local.as_os_str().len()
+        );
+        assert!(local.as_os_str().is_empty());
+        assert!(!options.twin_cache.unwrap().exists());
+    }
+
     #[test]
     fn f247_qualification_cache_is_provider_scoped() {
         use super::*;
