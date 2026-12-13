@@ -818,6 +818,12 @@ exposed that; the raw-`svc` leg with high bits set in `x2` guards it.
 <!-- memoria:section id="provider-binary" files="src/main.rs" guidance="../../docs/guides/reviewing-provider-binary.md" -->
 ## Provider binary
 
+In `shutdown-witness` builds only, setting `UMBRA_SESSION_WATCH` adds held
+child and root exit records to `UMBRA_FIX_271_EVIDENCE_FILE`. Setting
+`UMBRA_SESSION_OBSERVER` starts the test group observer before the provider
+serves requests, with `UMBRA_SESSION_GROUP_LOG` as its required output path.
+Both probes are off by default.
+
 `src/main.rs` is the shipped `umbra-platform-macos` provider binary. It first
 validates any managed re-entry as a Provider parented by CleanupOwner. It calls
 `keep_lifetime_with_owner()` (below, "Signals"), captures its parent identity,
