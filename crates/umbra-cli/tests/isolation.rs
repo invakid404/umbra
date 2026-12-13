@@ -3,10 +3,10 @@
 //!
 //! **Where these run.** The two `jobc_` cases check the sampler's selection and
 //! its log's line kinds without a run. The `isolation_reader_` cases use ordinary
-//! pipes and children without provider tracing. The provider cases
-//! starts real runs, so it needs the qualified host (debugger permission). It
-//! runs when `UMBRA_INTEGRATION_REQUIRED` or `UMBRA_TEST_ISOLATION` is set and
-//! is skipped otherwise. The `sid1_` cases
+//! pipes and children without provider tracing. The provider cases start real
+//! runs and need a qualified host (debugger permission). The supervised `pgroup::` cases
+//! require `UMBRA_INTEGRATION_REQUIRED`. Other provider cases also accept
+//! `UMBRA_TEST_ISOLATION`. The `sid1_` cases
 //! also need launchd's session: CI's self-hosted runner, or locally a
 //! `launchctl submit` of this test binary. Elsewhere they skip, unless
 //! `UMBRA_REQUIRE_SID1` is set, which makes a session other than 1 a failure.
@@ -77,12 +77,15 @@ fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+mod pgroup;
+
 struct Built {
     fixture: PathBuf,
+    pgroup: PathBuf,
     observer: PathBuf,
 }
 
-/// The C fixture and the signal observer, compiled once per test process.
+/// The C fixtures and signal observer, compiled once per test process.
 fn built() -> &'static Built {
     static BUILT: OnceLock<Built> = OnceLock::new();
     BUILT.get_or_init(|| {
@@ -110,7 +113,13 @@ fn built() -> &'static Built {
         compile("umbra-isolation-fixture.c", &fixture, &[]);
         let observer = dir.join("umbra-slate-signals.dylib");
         compile("umbra-slate-signals.c", &observer, &["-dynamiclib"]);
-        Built { fixture, observer }
+        let pgroup = dir.join("umbra-pgroup");
+        compile("umbra-pgroup.c", &pgroup, &[]);
+        Built {
+            fixture,
+            observer,
+            pgroup,
+        }
     })
 }
 

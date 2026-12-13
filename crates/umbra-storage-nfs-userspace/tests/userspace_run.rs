@@ -9863,9 +9863,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // Re-characterized for #387: single_thread and the complete Delivery::Fork
     // and WaitPlan::Park arms are byte-identical to 56026737. The same refusal,
     // writer-reopen oracle and runtime-witness limitation apply.
+    // For #399 the complete single_thread function, Delivery::Fork and
+    // WaitPlan::Park arms match 6e7d12f3 byte for byte. The runtime refusal
+    // and writer reopen checks below retain the same witness limitation.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("59e5407271bb3f8160892bc90c1223c0833a92ea2ce409a1e8708822df01b6f9"),
+        Some("14089701d6066313e9a79da0317d1f642307fe466027667ea8562b5bf157a9ac"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -10001,6 +10004,7 @@ fn slate_c10_10_fork_helper_refusal() {
         b"ABCDEF"
     );
     assert_no_nfs_mount(&host, port, &[&run.workspace], "fork after");
+    // Routed SETPGROUP is refused, so this flag cannot move a child outside the sample.
     slate_assert_tracee_not_orphaned(&evidence.join("routed"));
     // Observe reopen separately; refusal runs need not be journalled complete.
     let reopened = slate_bounded(
@@ -10458,7 +10462,8 @@ fn slate_spawn_finish_reopen(spawn: &SlateSpawn, routed: &SlateRouted, unconfirm
 /// snapshots) is observed reparented to launchd (PPID 1), and the run's cleanup
 /// ends CLEAN: the harness reaped its direct child, and the run's group had no
 /// live member and no zombie at the final census. CLEAN does not prove the
-/// routed tracee itself was waited for.
+/// routed tracee itself was waited for. Routed SETPGROUP is refused, so a
+/// rank-11 spawn cannot leave the sampled group through this flag.
 ///
 /// Before the ordered teardown, refusals in the #186 arc left the tracee as a
 /// PPID-1 zombie in both sessions (E1/E2: 21/21 runs), and this assertion failed
