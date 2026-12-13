@@ -9740,7 +9740,15 @@ fn twinsign_base_script() {
     assert_eq!(base(&mut f, b"/dangling"), ScriptView::ShadowNonScript);
     f.run(&unlink(b"base"));
     assert_eq!(base(&mut f, b"/base"), ScriptView::Modified);
-    assert_eq!(base(&mut f, b"/nested"), ScriptView::Modified);
+    assert_eq!(base(&mut f, b"/nested"), ScriptView::ShadowNonScript);
+    f.run(&symlink(b"loop", b"loop"));
+    assert_eq!(base(&mut f, b"/loop"), ScriptView::ShadowNonScript);
+    f.run(&symlink(b"dir", b"/"));
+    assert_eq!(base(&mut f, b"/dir"), ScriptView::ShadowNonScript);
+    assert_eq!(
+        base(&mut f, b"/dir/edited/child"),
+        ScriptView::ShadowNonScript
+    );
     fs::write(f.shadow_root.join("base"), b"replacement").unwrap();
     assert_eq!(base(&mut f, b"/base"), ScriptView::ShadowNonScript);
     fs::write(f.shadow_root.join("new"), b"created").unwrap();
