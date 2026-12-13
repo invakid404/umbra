@@ -77,10 +77,14 @@ fn listing() {
         let n =
             unsafe { __getdirentries64(file.as_raw_fd(), buf.as_mut_ptr(), buf.len(), &mut pos) };
         let flags = u32::from_ne_bytes(buf[8188..].try_into().unwrap());
-        eprintln!(
-            "routed: raw nonempty={} position={pos} flags={flags}",
-            n > 0
-        );
+        let position = match pos {
+            0 => "start",
+            2147483647 => "end",
+            1.. => "continuation",
+            _ => panic!("invalid position {pos}"),
+        };
+        eprintln!("routed: raw nonempty={} position={position} flags={flags}", n > 0);
+        eprintln!("routed: raw cookie={pos}");
         assert!(n >= 0);
         if n == 0 {
             break;
@@ -122,7 +126,20 @@ fn listing() {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
-    let root = Path::new(&args[2]).parent().unwrap();
+    let handoff = args[2] == "handoff";
+    let report = args.last().unwrap();
+    let root = Path::new(report).parent().unwrap();
+    let observe = || -> io::Result<()> {
+        if handoff {
+            use std::io::Write;
+            io::stdout().write_all(b"H")?;
+            io::stdout().flush()?;
+            let mut ack = [0];
+            io::stdin().read_exact(&mut ack)?;
+            assert_eq!(ack, *b"K");
+        }
+        Ok(())
+    };
     match args[1].to_str().unwrap() {
         "cwd" => cwd(root),
         "long" => {
@@ -165,6 +182,7 @@ fn main() -> io::Result<()> {
                     p.add(page - 2)
                 }
             };
+            observe()?;
             eprintln!("routed: fault {fault}");
             let result = getcwd(out.cast(), 1024);
             eprintln!("routed: unexpected return {result:p} errno={}", errno());
@@ -206,5 +224,6 @@ fn main() -> io::Result<()> {
         }
         _ => unreachable!(),
     }
-    fs::write(&args[2], b"complete")
+    fs::write(report, b"complete")?;
+    observe()
 }

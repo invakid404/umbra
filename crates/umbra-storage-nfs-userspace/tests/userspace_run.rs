@@ -1268,14 +1268,16 @@ fn launch_seeded(
     for entry in env {
         command.arg("--env").arg(entry);
     }
-    let output = command
+    command
         .arg("--")
         .arg(program)
         .args(leading)
-        .arg(&destination)
-        .stdin(Stdio::null())
-        .output()
-        .expect("umbra run");
+        .arg(&destination);
+    let output = if leading.ends_with(&["handoff"]) {
+        routed_startup::observe_handoff(command, &workspace)
+    } else {
+        command.stdin(Stdio::null()).output().expect("umbra run")
+    };
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let run_id = stderr
         .lines()
@@ -15400,7 +15402,7 @@ fn r17_case(case: usize) {
                 run.destination = root.join("work/seed");
                 assert!(f302_shadow_is_absent(&host, port, &shadow_path(&run)));
             }
-            routed_startup::check_report(&run, &files, "rank-17");
+            routed_startup::check_report(&run, &files, "rank-17", &host, port);
             assert_no_nfs_mount(&host, port, &[&root], "C17 after");
         }
         std::fs::write(scratch.join("result.frames"), &bytes).unwrap();

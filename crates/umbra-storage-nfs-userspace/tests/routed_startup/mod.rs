@@ -86,13 +86,47 @@ fn answers(stderr: &str) -> Vec<&str> {
         .collect()
 }
 
-pub(super) fn check_report(run: &Run, files: &[&Path], case: &str) {
+pub(super) fn check_report(run: &Run, files: &[&Path], case: &str, host: &str, port: u16) {
     use umbra_core::JournalIntent;
     let (state, records) = journal_records(run);
     assert!(state.clean);
     assert!(journal_records_completion(run));
     let mut created = Vec::new();
     let mut removed = Vec::new();
+    // A create intent carries a provisional id. Writes name the actual NFS
+    // object, so derive their expected identities independently from LOOKUP.
+    use umbra_storage_nfs_userspace::identity::{identity_of, object_id};
+    let mut remaining = std::collections::HashMap::new();
+    for file in files {
+        let attrs = attributes_through_client(host, port, &utility_shadow(run, file))
+            .expect("expected file");
+        assert_eq!(attrs.file_type, Some(Nfs4Type::Regular));
+        assert!(remaining
+            .insert(
+                object_id(identity_of(&attrs).unwrap()),
+                (0u64, attrs.size.unwrap())
+            )
+            .is_none());
+    }
+    let mut directories = Vec::new();
+    let mut expected_dirs = Vec::new();
+    match case {
+        "long" => {
+            let mut path = run.workspace.clone();
+            while path.as_os_str().as_bytes().len() < 1025 {
+                path.push("a".repeat(190));
+                expected_dirs.push(path.clone());
+            }
+        }
+        "list" | "shadow" => expected_dirs.push(run.workspace.join("child")),
+        "recreated" => expected_dirs.push(run.workspace.join("empty")),
+        _ => {}
+    }
+    for dir in &expected_dirs {
+        let attrs = attributes_through_client(host, port, &utility_shadow(run, dir))
+            .expect("expected directory");
+        assert_eq!(attrs.file_type, Some(Nfs4Type::Directory));
+    }
     let mut writes = 0;
     let mut pending = std::collections::HashSet::new();
     for record in records {
@@ -108,10 +142,23 @@ pub(super) fn check_report(run: &Run, files: &[&Path], case: &str) {
                         created.push(path.as_bytes().to_vec());
                     }
                     JournalIntent::Create {
-                        directory: true, ..
-                    } if matches!(case, "long" | "list" | "shadow" | "recreated") => {}
+                        directory: true,
+                        path,
+                        ..
+                    } => directories.push(path.as_bytes().to_vec()),
                     JournalIntent::Unlink { path, .. } => removed.push(path.as_bytes().to_vec()),
-                    JournalIntent::Write { length, .. } if length > 0 => writes += 1,
+                    JournalIntent::Write {
+                        object,
+                        offset: Some(offset),
+                        length,
+                    } if length > 0 => {
+                        let (written, size) =
+                            remaining.get_mut(&object).expect("unexpected write object");
+                        assert_eq!(offset, *written);
+                        *written = written.checked_add(length).unwrap();
+                        assert!(*written <= *size);
+                        writes += 1;
+                    }
                     other => panic!("unexpected startup mutation {other:?}"),
                 }
             }
@@ -132,7 +179,16 @@ pub(super) fn check_report(run: &Run, files: &[&Path], case: &str) {
         removed.len()
     );
     assert_eq!(created, expected);
-    assert!(writes >= files.len());
+    assert_eq!(
+        directories,
+        expected_dirs
+            .iter()
+            .map(|p| p.as_os_str().as_bytes().to_vec())
+            .collect::<Vec<_>>()
+    );
+    assert!(remaining
+        .values()
+        .all(|&(written, size)| written > 0 && written == size));
     let removed_name = match case {
         "deleted" | "recreated" => Some("empty"),
         "list" => Some("hidden"),
@@ -144,6 +200,42 @@ pub(super) fn check_report(run: &Run, files: &[&Path], case: &str) {
         .collect::<Vec<_>>();
     assert_eq!(removed, expected_removed);
     assert!(pending.is_empty());
+}
+
+// Stop the caller after its writes, before it can exit or clean up. The
+// other snapshot (after teardown) covers a different point in time.
+pub(super) fn observe_handoff(mut command: Command, root: &Path) -> std::process::Output {
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let before = snapshot(root);
+    let (mut host, caller) = UnixStream::pair().unwrap();
+    host.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    // A long listing can fill a pipe before the caller reaches the barrier.
+    let mut diagnostics = tempfile::tempfile().unwrap();
+    let child = command
+        .stdin(OwnedFd::from(caller.try_clone().unwrap()))
+        .stdout(OwnedFd::from(caller))
+        .stderr(diagnostics.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    drop(command);
+    let mut marker = [0; 1];
+    let ready = host.read_exact(&mut marker);
+    let during = snapshot(root);
+    if ready.is_ok() {
+        host.write_all(b"K").unwrap();
+    }
+    drop(host);
+    let mut output = child.wait_with_output().unwrap();
+    std::io::Seek::rewind(&mut diagnostics).unwrap();
+    diagnostics.read_to_end(&mut output.stderr).unwrap();
+    eprintln!("routed: handoff {ready:?} {marker:?}");
+    ready.unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(marker, *b"H");
+    assert_eq!(before, during);
+    output
 }
 
 fn compare(case: &str) {
@@ -183,7 +275,7 @@ fn compare(case: &str) {
             })
         );
         let before = snapshot(&root);
-        let run = launch_seeded(&scratch, &host, port, &binary, &[case], &[]);
+        let run = launch_seeded(&scratch, &host, port, &binary, &[case, "handoff"], &[]);
         eprintln!("routed: {case} wrapper {:?} {}", run.status, run.stderr);
         assert_eq!(before, snapshot(&root));
         assert_host_write_root_empty(&run);
@@ -225,10 +317,24 @@ fn compare(case: &str) {
     fs::rename(&root, scratch.join("native")).unwrap();
     seed(&root, case);
     let before = snapshot(&root);
-    let mut run = launch_seeded(&scratch, &host, port, &binary, &[case], &[]);
+    let mut run = launch_seeded(&scratch, &host, port, &binary, &[case, "handoff"], &[]);
     eprintln!("routed: {case} wrapper {:?} {}", run.status, run.stderr);
     assert_eq!(before, snapshot(&root));
     assert_host_write_root_empty(&run);
+    if case == "list" {
+        let pages: Vec<_> = answers(&reference)
+            .into_iter()
+            .filter(|l| l.starts_with("routed: raw nonempty="))
+            .collect();
+        assert_eq!(
+            pages,
+            [
+                "routed: raw nonempty=true position=start flags=0",
+                "routed: raw nonempty=true position=continuation flags=1",
+                "routed: raw nonempty=false position=end flags=1"
+            ]
+        );
+    }
     assert_eq!(answers(&run.stderr), answers(&reference));
     for line in answers(&run.stderr) {
         if line.starts_with("routed: getcwd size=") {
@@ -249,6 +355,8 @@ fn compare(case: &str) {
         &run,
         &files.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
         case,
+        &host,
+        port,
     );
     for (name, bytes) in expected {
         run.destination = root.join(name);
