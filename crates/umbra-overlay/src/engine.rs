@@ -2862,7 +2862,12 @@ impl Overlay {
                     self.base().start_entry(&path)
                 };
                 match absent(entry)? {
-                    None => return Ok(Missing),
+                    None => {
+                        if let Some(base) = &mut script {
+                            **base = true;
+                        }
+                        return Ok(Missing);
+                    }
                     Some(StartEntry::NotDirectory) => return Ok(NotDirectory),
                     Some(StartEntry::Stat(stat)) => (stat, false),
                 }
@@ -2962,6 +2967,8 @@ impl NamespaceResolver for Overlay {
         let mut base = false;
         let result = self.walk_start(Some(&mut base), context, name);
         self.whiteout_hit = hit;
+        // An absent base path with no whiteout is unchanged too. The platform
+        // preserves its original missing-path result in that case.
         result.map(|_| base)
     }
 
