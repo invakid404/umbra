@@ -343,8 +343,10 @@ The M1 mechanisms named in the tracker spec are all present:
    names the requested path. This includes replacing a binary with a script
    or with another binary.
    For an unchanged script, Umbra also checks the named interpreter in
-   the run before choosing its twin. A changed, run-only or unverifiable
-   interpreter stops the launch with both paths. Both checks share the
+   the run before choosing its twin. If the lookup reports a changed,
+   run-only or unverified interpreter, the refusal names both paths.
+   If the lookup itself fails, the error names only the path it checked.
+   Both checks share the
    original ten-second launch budget, including local admission waits.
    Neither locks the path against later changes. The interpreter opens the original spelling
    through the run. The first program and sandbox bootstrap still need

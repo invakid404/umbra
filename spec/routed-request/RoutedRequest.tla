@@ -26,7 +26,8 @@ Init == \E workload \in Workloads: s = [
   callbacksRemaining |-> CallbackCount]
 
 \* Native trace stop and queue insertion are separated so loss is observable.
-\* crates/umbra-platform-macos/src/native.rs:3558-3576; native session.entry retains stopped thread.
+\* crates/umbra-platform-macos/src/native.rs MacosTraceBackend::intercept:
+\* the Delivery::Namespace arm records the stopped thread in Session.entry and queues SyscallEntry.
 ProgramTrap ==
   /\ ~s.failed /\ s.program = "running"
   /\ s' = [s EXCEPT !.program = "trapped", !.trap = TRUE]
@@ -35,8 +36,9 @@ ObserveTrap ==
   /\ s' = [s EXCEPT !.trap = FALSE, !.event = EventRetention]
 
 \* Supervisor calls serialized platform/storage/journal clients:
-\* crates/umbra-supervisor/src/events.rs:207-235,850-856; transport.rs Client::start (Send/Transmitted).
-\* Native admission Slot (crates/umbra-supervisor/src/native_admission.rs:16-23) is owned by this Worker:
+\* crates/umbra-supervisor/src/events.rs Supervisor::step and Supervisor::dispatch_syscall_entry;
+\* transport.rs Client::start (Send/Transmitted).
+\* Native admission Slot (crates/umbra-supervisor/src/native_admission.rs) is owned by this Worker:
 \* no second routed dispatch enters while it owns the in-flight request.
 Send ==
   /\ ~s.failed /\ s.phase < 8 /\ s.req = 0
@@ -56,7 +58,8 @@ ServerTake ==
        s' = [s EXCEPT !.server = outcome]
 
 \* Platform poll drives event acquisition and returns queued event or bounded Idle:
-\* crates/umbra-platform-macos/src/native.rs:5654-5692; storage dispatch response: transport.rs serve / Connection::send.
+\* crates/umbra-platform-macos/src/native.rs MacosTraceBackend::poll_event;
+\* storage dispatch response: transport.rs serve / Connection::send.
 ServerReplyValue(outcome) ==
   /\ outcome \in ReplyOutcomes /\ (s.phase # 1 => outcome = "ok")
   /\ ~s.failed /\ s.server = "working"
@@ -69,8 +72,10 @@ ServerReplyValue(outcome) ==
 ServerReply == \E outcome \in ReplyOutcomes: ServerReplyValue(outcome)
 
 \* Matching response id: transport.rs Client::call (ReceiveFrame/ValidateResponse).
-\* Resume after routed result: crates/umbra-supervisor/src/events.rs:1006-1020.
-\* Terminal receipt dependencies: crates/umbra-overlay/src/engine.rs:814-825,878-880.
+\* Resume after routed result: crates/umbra-supervisor/src/events.rs
+\* Supervisor::dispatch_syscall_entry, ResolvedAction::Emulate arm.
+\* Terminal receipt dependencies: crates/umbra-overlay/src/engine.rs
+\* Overlay::prepare_finish, Overlay::persist_custody and Overlay::commit_custody.
 WorkerReceive ==
   /\ ~s.failed /\ s.server = "replied" /\ s.receipt = "none"
   /\ s' = [s EXCEPT !.receipt = "frame"]
@@ -122,7 +127,7 @@ QueueNextCallback ==
                     !.callbacksRemaining = @ - 1]
 \* Borrow release before user TraceMemory: provider.rs Abi::decode_entry, ReleaseBorrow site.
 \* TaskMemory may renew the separate storage connection before ReadMemory:
-\* crates/umbra-supervisor/src/events.rs:58-61. Explore both due and not-due renewal.
+\* crates/umbra-supervisor/src/events.rs TaskMemory::read calls renew_due. Explore both due and not-due renewal.
 ReceiveCallback ==
   /\ ~s.failed /\ s.decode = "callback"
   /\ s' = [s EXCEPT !.decode = "callback-received"]
