@@ -302,6 +302,9 @@ fn run(mode: &str) {
             .lines()
             .any(|l| l.contains("root=") && l.contains(&format!(" sid={pid} "))));
         assert!(!path.try_exists().unwrap());
+        // Darwin inherits O_NONBLOCK from the listener. A receive timeout
+        // alone does not make the acknowledgement wait for the child's write.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(end.duration_since(Instant::now())))
             .unwrap();
@@ -389,7 +392,10 @@ fn run(mode: &str) {
     if force {
         assert!(err.contains("spawn unsupported attribute RESETIDS"));
     } else {
-        assert!(proof.contains("W00"));
+        assert!(rows.iter().any(|r| r["event"] == "session-child-exit"
+            && r["writer_instance"] == held["writer_instance"]
+            && r["pid"] == pid
+            && r["report"] == "W00"));
     }
     for key in ["child", "debugger"] {
         let id = &held[key];

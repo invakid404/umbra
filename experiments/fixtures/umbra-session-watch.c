@@ -39,10 +39,25 @@ int main(int argc, char **argv) {
     int inside = argc == 2;
     if (!inside) {
         if (!strcmp(argv[2], "terminal")) {
-            int master, slave;
+            int master, slave, gate[2];
             if (openpty(&master, &slave, NULL, NULL, NULL) || setsid() < 0 ||
-                ioctl(slave, TIOCSCTTY, 0) || tcsetpgrp(slave, getpgrp())) return 50;
-            // Keep the terminal open here; the CLI inherits the controlling terminal.
+                ioctl(slave, TIOCSCTTY, 0) || pipe(gate)) return 50;
+            // Stay alive in the leader's group. This parent supplies a positive
+            // job count for the separate foreground group under observation.
+            pid_t foreground = fork();
+            if (foreground < 0) return 50;
+            if (foreground) {
+                close(gate[0]);
+                if (setpgid(foreground, foreground) || tcsetpgrp(slave, foreground) ||
+                    write(gate[1], "G", 1) != 1) return 50;
+                int result;
+                if (waitpid(foreground, &result, 0) != foreground || !WIFEXITED(result)) return 50;
+                return WEXITSTATUS(result);
+            }
+            close(gate[1]);
+            char go;
+            if (read(gate[0], &go, 1) != 1 || tcgetpgrp(slave) != getpgrp()) return 50;
+            alarm(30);
         } else if (getsid(0) != 1 || setpgid(0, 0)) return 51;
     }
     FILE *log = fopen(argv[1], "w");
@@ -72,7 +87,7 @@ int main(int argc, char **argv) {
         cli = fork();
         if (!cli) { execv(argv[3], argv + 3); _exit(56); }
     }
-    int samples = 0, bad = before < 0, code = 57;
+    int samples = 0, bad = before < 0 || (!inside && !before), code = 57;
     for (;;) {
         int count = jobs(group, peer);
         if (count < 0 || (before > 0 && !count)) ++bad;

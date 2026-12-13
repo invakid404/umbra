@@ -3769,6 +3769,12 @@ impl MacosTraceBackend {
             s.stopped = false;
             s.exit_report = Some(reply.clone());
             #[cfg(feature = "shutdown-witness")]
+            if s.parent.is_some() && std::env::var_os("UMBRA_SESSION_WATCH").is_some() {
+                umbra_platform::shutdown::witness(serde_json::json!({
+                    "event":"session-child-exit", "pid":s.id.0.native_id, "report":reply
+                }));
+            }
+            #[cfg(feature = "shutdown-witness")]
             if s.parent.is_none() {
                 if std::env::var_os("UMBRA_SESSION_WATCH").is_some() {
                     umbra_platform::shutdown::witness(serde_json::json!({
