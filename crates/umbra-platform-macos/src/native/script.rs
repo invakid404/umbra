@@ -312,3 +312,83 @@ impl MacosTraceBackend {
             .map_err(context)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twinsign_plan() {
+        let mut line = b"#!  /usr/bin/printf\t <%s> a b  \t".to_vec();
+        line.resize(511, b' ');
+        line.push(b'\n');
+        println!("twinsign: LF at byte 512, separate arguments, comment and CR");
+        assert_eq!(
+            words(&line).unwrap(),
+            [b"/usr/bin/printf".as_slice(), b"<%s>", b"a", b"b"]
+        );
+        line.insert(511, b' ');
+        assert!(words(&line).is_none());
+        assert_eq!(
+            words(b"#!/bin/echo x\r#tail\n").unwrap(),
+            [b"/bin/echo".as_slice(), b"x\r"]
+        );
+        for bad in [
+            b"text\n".as_slice(),
+            b"#!\n",
+            b"#!/bin/sh",
+            b"#! /bin/\0sh\n",
+        ] {
+            assert!(words(bad).is_none());
+        }
+    }
+
+    struct Memory(Vec<u8>);
+    impl TraceMemory for Memory {
+        fn read(&mut self, address: u64, out: &mut [u8]) -> Result<()> {
+            let start = address as usize;
+            let slice = self
+                .0
+                .get(start..start + out.len())
+                .ok_or_else(|| unsupported("invalid address"))?;
+            out.copy_from_slice(slice);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn twinsign_registers() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut mem = Memory(vec![0; 8192]);
+        let line = [b"/bin/bash".as_slice(), b"-pu"];
+        let expand_at =
+            |m: &mut Memory, argv, env| expand(m, argv, env, &line, b"/my link", deadline);
+        println!("twinsign: invalid, empty, >256 and oversized vectors");
+        for argv in [0, 8, 8192, u64::MAX] {
+            assert!(expand_at(&mut mem, argv, 0).is_err());
+        }
+        for slot in 1..=300 {
+            mem.0[slot * 8..slot * 8 + 8].copy_from_slice(&4096u64.to_le_bytes());
+        }
+        mem.0[4096] = b'x';
+        let saved = mem.0.clone();
+        let data = expand_at(&mut mem, 8, 0).unwrap();
+        assert_eq!(
+            data,
+            [
+                b"/bin/bash\0-pu\0/my link\0".as_slice(),
+                &b"x\0".repeat(299)
+            ]
+            .concat()
+        );
+        assert_eq!(mem.0, saved);
+        assert!(expand_at(&mut mem, 8, u64::MAX).is_err());
+        mem.0[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(expand_at(&mut mem, 8, 0).is_err());
+        mem.0[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        mem.0[4096..].fill(1);
+        assert!(expand_at(&mut mem, 8, 0).is_err());
+        mem.0[8191] = 0;
+        assert!(expand_at(&mut mem, 8, 0).is_err());
+    }
+}
