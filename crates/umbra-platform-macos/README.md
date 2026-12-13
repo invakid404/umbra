@@ -149,7 +149,7 @@ The bounded packed-descriptor path admits kernel-only CLOSE, DUP2 and INHERIT
 file actions, plus initialized default attributes, SETSIGDEF, SETSIGMASK and
 CLOEXEC_DEFAULT. The supervisor authorizes each immutable plan against the
 parent's logical descriptor table. Actions touching virtual descriptors, path
-actions, RESETIDS, SETSID and other unadmitted extensions fail closed.
+actions, RESETIDS and other unadmitted extensions fail closed.
 
 In local development without interposition, SETPGROUP passes the requested
 process group to the kernel at spawn. Zero starts a group led by the child;
@@ -157,7 +157,14 @@ an existing group in the same session can take the child. The caller gets the
 kernel's error if the request fails. Umbra follows and retires the child by
 process identity even if its parent exits first. Routed runs refuse SETPGROUP.
 This does not grant the parent permission to signal the child (see #403).
-The full Codex E8 launch remains blocked, including its SETSID request.
+
+The same local path passes the new-session flag (0x0400, SETSID) to the
+kernel. The child leads its own session and group. With SETPGROUP too, the
+kernel returned EPERM for group zero and an unavailable group, and succeeded
+for the caller's own group in the measured cases. The run's checks follow the
+child and debugger by PID and start time through retirement or forced teardown.
+Routed, mounted and interposed launches still refuse SETSID. The routed Codex
+E8 request hits that refusal before its CHDIR action.
 
 After structural and attribute validation, unsupported opcodes retain their
 positions in the captured plan. The supervisor selects the first unsupported
@@ -480,12 +487,14 @@ The M1 mechanisms named in the tracker spec are all present:
     (`debugserver.cpp:589-606`; swift-6.3.2 source, and the shipped
     `lldb-2100.0.17.108` carries the same handler). umbra has sent the packet
     since M1; #193 added the check of its reply. This is what kills a tracee
-    that left an isolated run's session with its own `setsid()`, which the
+    that left an isolated run's session with its own `setsid()` or started in
+    a new session with SETSID, which the
     guardian's session sweep cannot reach
     ([umbra-isolation](../umbra-isolation/README.md)); if instead its tracer
     dies, the kernel kills it. debugserver's own `--kill-on-error` flag would
     only set the same value at startup, before any inferior exists, so umbra
-    does not pass it. No test injects a rejected handshake reply;
+    does not pass it. Losing the provider connection while a spawned child is
+    alive in its new session remains untested. No test injects a rejected handshake reply;
     every real connection exercises the `OK` path. Other detach
     routes inside debugserver are unaudited (#200).
 <!-- /memoria:section -->

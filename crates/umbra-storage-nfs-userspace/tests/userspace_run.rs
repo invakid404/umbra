@@ -11057,7 +11057,7 @@ fn fix_243_region_fault(fault: &str) {
 
 /// #205: a packed spawn refused while a sibling fork is still in its window.
 /// The root forks a first child, which spawns with `POSIX_SPAWN_SETSID` (refused
-/// on every profile), and at once a second child. The probe
+/// in routed runs), and at once a second child. The probe
 /// `UMBRA_FIX_205_FORK_WINDOW_HOLD` keeps the second fork in its window, its
 /// child unenrolled and spinning at the return gate, until the refusal tears
 /// the run down. The refusal must be exact, and nothing may outlive umbra:
