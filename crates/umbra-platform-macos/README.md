@@ -173,9 +173,10 @@ lookup occupies its original slot so an earlier bad descriptor can win.
 At the root, `..` stays there. Each directory requires search access even
 before `..` (`EACCES` on denial). Missing names return `ENOENT` and
 non-directories, including devices, return `ENOTDIR`. For a component over
-255 bytes, the host checks the name before the store lookup. Its
-`ENAMETOOLONG` is a caller answer only when the checked path is shorter
-than `PATH_MAX`. A store error still stops the run.
+255 bytes, the host checks the name relative to the selected directory
+before the store lookup. Only `ENAMETOOLONG` from that component check
+goes back to the caller. A path made too long by a store prefix still
+stops the run.
 A long replacement splits at component boundaries. If the result exceeds
 `MAX_ACTIONS` (64) or the backing capacity, execution stops before launch.
 The run also stops on a relative start from an unverified directory, a

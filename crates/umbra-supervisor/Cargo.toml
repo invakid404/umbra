@@ -54,6 +54,8 @@ umbra-journal = { path = "../umbra-journal" }
 umbra-agent = { path = "../umbra-agent" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "=0.2.191"
+rustix = { version = "=1.1.6", features = ["fs"] }
 umbra-isolation = { path = "../umbra-isolation" }
 
 [dev-dependencies]

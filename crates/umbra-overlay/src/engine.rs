@@ -261,8 +261,8 @@ pub trait Base: Send {
         Err(unsupported("base cannot check local search access"))
     }
     /// Does the selected directory reject this component for length?
-    fn start_name_too_long(&self, _directory: &PhysicalPath, _name: &[u8]) -> bool {
-        false
+    fn start_name_too_long(&self, _directory: &PhysicalPath, _name: &[u8]) -> Result<bool> {
+        Ok(false)
     }
     /// Read a logical target without following the final component.
     fn read_link(&mut self, _path: &StoragePath) -> Result<BytePath> {
@@ -2907,7 +2907,7 @@ impl Overlay {
                             parts.pop();
                         }
                     }
-                    _ if self.base().start_name_too_long(&directory, &component) => {
+                    _ if self.base().start_name_too_long(&directory, &component)? => {
                         return Ok(NameTooLong);
                     }
                     _ => parts.push(component),

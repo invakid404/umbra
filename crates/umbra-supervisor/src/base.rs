@@ -343,19 +343,25 @@ impl Base for HostReadOnlyBase {
     }
 
     #[cfg(target_os = "macos")]
-    fn start_name_too_long(&self, directory: &PhysicalPath, name: &[u8]) -> bool {
+    fn start_name_too_long(&self, directory: &PhysicalPath, name: &[u8]) -> Result<bool> {
+        use rustix::fs::{open, statat, AtFlags, Mode, OFlags};
+
         // Check before the store lookup: a materialized parent can otherwise
         // turn a bad caller name into a storage failure. Byte count alone
         // cannot decide whether the filesystem accepts a multibyte name.
         if name.len() <= 255 {
-            return false;
+            return Ok(false);
         }
-        let path = Path::new(std::ffi::OsStr::from_bytes(directory.0.as_bytes()))
-            .join(std::ffi::OsStr::from_bytes(name));
-        // Below Darwin PATH_MAX, ENAMETOOLONG cannot be due to our prefix.
-        // Leave all other outcomes to the ordinary overlay lookup.
-        path.as_os_str().len() < 1024
-            && fs::symlink_metadata(path).is_err_and(|e| e.raw_os_error() == Some(63))
+        // O_SEARCH needs no read permission. Only the relative lookup can
+        // answer for the caller: a long physical prefix is our own error.
+        let path = Path::new(std::ffi::OsStr::from_bytes(directory.0.as_bytes()));
+        let flags = OFlags::from_bits_retain(libc::O_SEARCH as _) | OFlags::CLOEXEC;
+        let parent = open(path, flags, Mode::empty())
+            .map_err(|e| io_error("base.start_parent", path, e.into()))?;
+        Ok(matches!(
+            statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW),
+            Err(rustix::io::Errno::NAMETOOLONG)
+        ))
     }
 
     fn can_search(&self, directory: &PhysicalPath) -> Result<bool> {
