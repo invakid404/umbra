@@ -18,6 +18,15 @@ pub(super) enum Request {
     Script(umbra_core::BytePath),
 }
 
+impl Request {
+    pub fn launch_path(&self) -> Option<&umbra_core::BytePath> {
+        match self {
+            Self::Script(path) => Some(path),
+            Self::Syscall(_) => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) enum Slot {
     #[default]

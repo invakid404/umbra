@@ -67,6 +67,14 @@ fn error(kind: ErrorKind, operation: &str, context: impl Into<String>) -> UmbraE
     UmbraError::new(kind, operation, context)
 }
 
+fn admission_collision(reason: &str, launch: Option<&umbra_core::BytePath>) -> UmbraError {
+    let context = match launch {
+        Some(path) => format!("{reason}: cannot launch {}", path.as_bytes().escape_ascii()),
+        None => reason.to_owned(),
+    };
+    error(ErrorKind::InvalidState, "supervisor.admission", context)
+}
+
 /// An open-file-description bookkeeping fault is umbra's own inconsistency,
 /// never something the tracee asked for.
 fn ofd_error(context: &str) -> UmbraError {
@@ -649,10 +657,9 @@ impl Supervisor {
                 .iter()
                 .any(|e| e.thread == thread)
         {
-            return Err(error(
-                ErrorKind::InvalidState,
-                "supervisor.admission",
+            return Err(admission_collision(
                 "native entry collision",
+                request.launch_path(),
             ));
         }
         self.track_thread(task, thread, StopReason::SyscallEntry)?;
@@ -675,11 +682,12 @@ impl Supervisor {
             };
             if entry.lock_at_open && !self.native_admission.held.is_empty() {
                 self.native_admission.slot = Slot::Closing;
-                return Err(error(
-                    ErrorKind::InvalidState,
-                    "supervisor.admission",
-                    "lock-at-open collision",
-                ));
+                let launch = self
+                    .native_admission
+                    .held
+                    .iter()
+                    .find_map(|e| e.request.launch_path());
+                return Err(admission_collision("lock-at-open collision", launch));
             }
             if self.process(entry.task)?.context.exec_generation != entry.image {
                 self.native_admission.slot = Slot::Closing;
