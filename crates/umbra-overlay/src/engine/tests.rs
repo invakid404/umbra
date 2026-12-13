@@ -1305,6 +1305,106 @@ fn routed_getcwd_moved_parent() {
     };
     assert_eq!(answer.memory_writes.len(), 1);
     assert_eq!(answer.memory_writes[0].bytes, b"/new/leaf\0");
+    fs::write(f.base_root.join("old/leaf/file"), b"replacement").unwrap();
+    let mut child = f.process.clone();
+    child.task.0.native_id += 1;
+    f.overlay
+        .inherit_routed_directory(child.task, Some(f.process.task));
+    for process in [&f.process, &child] {
+        let path = f
+            .overlay
+            .resolve_path(process, DirRef::Cwd, &bytes(b"file"), false)
+            .unwrap();
+        let mut data = [0; 16];
+        let count = f.overlay.read_at(&path, 0, &mut data).unwrap();
+        eprintln!("routed: relative read {path:?} {:?}", &data[..count]);
+        assert_eq!(&data[..count], b"seed");
+    }
+    f.process = child;
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    f.run(&open(
+        b"created",
+        OpenFlags {
+            write: true,
+            create: true,
+            ..Default::default()
+        },
+    ));
+    assert!(f.shadow_root.join("new/leaf/created").is_file());
+    assert!(!f.shadow_root.join("old/leaf/created").exists());
+    for name in ["new", "old"] {
+        assert!(!f.base_root.join(name).join("leaf/created").exists());
+    }
+}
+
+#[test]
+fn routed_getcwd_moved_parent_deleted_recreated() {
+    let mut f = Fixture::new(&[]);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    fs::create_dir(f.base_root.join("gone")).unwrap();
+    f.process.cwd = bytes(b"/gone");
+    f.overlay.bind_routed_start(&f.process.cwd).unwrap();
+    f.overlay.inherit_routed_directory(f.process.task, None);
+    f.overlay.mark_removed(&root(b"gone").unwrap()).unwrap();
+    fs::remove_dir(f.base_root.join("gone")).unwrap();
+    fs::create_dir(f.base_root.join("gone")).unwrap();
+    let result = f
+        .overlay
+        .resolve_path(&f.process, DirRef::Cwd, &bytes(b"created"), true);
+    eprintln!("routed: deleted cwd relative target {result:?}");
+    assert!(result.is_err());
+}
+
+#[test]
+fn routed_getcwd_moved_parent_held_directory() {
+    let mut f = Fixture::new(&[(b"dir/old", b"old")]);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    let object = f
+        .overlay
+        .lookup(&root(b"dir").unwrap())
+        .unwrap()
+        .0
+        .object_id;
+    f.process.fds.insert(
+        TracedFd(3),
+        FdState {
+            filesystem: None,
+            object,
+            logical_path: Some(bytes(b"/dir")),
+            directory: true,
+            flags: OpenFlags::default(),
+            offset: 0,
+        },
+    );
+    fs::rename(f.base_root.join("dir"), f.base_root.join("held")).unwrap();
+    fs::create_dir(f.base_root.join("dir")).unwrap();
+    fs::write(f.base_root.join("dir/x"), b"replacement").unwrap();
+    f.overlay
+        .set_directory_encoder(Box::new(TestDirectoryEncoder))
+        .unwrap();
+    let result = f.overlay.resolve(
+        &f.process,
+        &FsOp::ReadDir {
+            fd: TracedFd(3),
+            max_bytes: 32,
+        },
+    );
+    eprintln!("routed: held directory first refill {result:?}");
+    assert_eq!(result.unwrap_err().kind, ErrorKind::StaleHandle);
 }
 
 #[test]

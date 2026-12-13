@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 extern "C" {
+    fn __getdirentries64(fd: c_int, buf: *mut u8, size: usize, position: *mut i64) -> isize;
     fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char;
     fn free(buf: *mut c_void);
     fn flock(fd: c_int, op: c_int) -> c_int;
@@ -69,6 +70,23 @@ fn cwd(expected: &Path) {
 }
 
 fn listing() {
+    let file = File::open(".").unwrap();
+    for _ in 0..8 {
+        let mut buf = [0x55; 8192];
+        let mut pos = -1;
+        let n =
+            unsafe { __getdirentries64(file.as_raw_fd(), buf.as_mut_ptr(), buf.len(), &mut pos) };
+        let flags = u32::from_ne_bytes(buf[8188..].try_into().unwrap());
+        eprintln!(
+            "routed: raw nonempty={} position={pos} flags={flags}",
+            n > 0
+        );
+        assert!(n >= 0);
+        if n == 0 {
+            break;
+        }
+    }
+    drop(file);
     unsafe {
         let dir = opendir(c".".as_ptr());
         assert!(!dir.is_null());
