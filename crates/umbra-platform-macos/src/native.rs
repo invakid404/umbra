@@ -2666,11 +2666,11 @@ impl MacosTraceBackend {
                 }
             }
         }
-        set(&mut regs, 1, get(&pending.original, 1)?)?;
-        set(&mut regs, 2, get(&pending.original, 2)?)?;
         if pending.argv.is_some() {
-            set(&mut regs, 3, get(&pending.original, 3)?)?;
-            set(&mut regs, 4, get(&pending.original, 4)?)?;
+            script::Vectors::restore(&mut regs, script::Vectors::save(&pending.original)?)?;
+        } else {
+            set(&mut regs, 1, get(&pending.original, 1)?)?;
+            set(&mut regs, 2, get(&pending.original, 2)?)?;
         }
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         if self.probe_spawn_completion(index, "register-commit")? {
@@ -3553,9 +3553,7 @@ impl MacosTraceBackend {
         } = &pending.kind
         {
             let mut returned = regs.clone();
-            for (slot, value) in values.iter().enumerate() {
-                set(&mut returned, slot + 1, *value)?;
-            }
+            script::Vectors::restore(&mut returned, *values)?;
             s.set_regs(thread, &returned)?;
         }
         match pending.kind {
@@ -3851,12 +3849,7 @@ impl MacosTraceBackend {
             return self.capture_spawn(index, thread, regs, twin, argv);
         }
         let restore = if let Some(argv) = argv {
-            let saved = [
-                get(&regs, 1)?,
-                get(&regs, 2)?,
-                get(&regs, 3)?,
-                get(&regs, 4)?,
-            ];
+            let saved = script::Vectors::save(&regs)?;
             argv.apply(&mut regs, if number == 244 { 3 } else { 1 })?;
             Some(saved)
         } else {

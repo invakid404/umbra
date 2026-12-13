@@ -9722,3 +9722,25 @@ fn readlink_answers_do_not_enter_journal() {
     f.overlay.commit(prepared.operation_id).unwrap();
     assert_eq!(f.log.lock().unwrap().records.len(), before);
 }
+
+#[test]
+fn twinsign_base_script() {
+    let mut f = Fixture::new(&[(b"base", b"original"), (b"edited", b"original")]);
+    let base =
+        |f: &mut Fixture, name: &[u8]| f.overlay.base_script(&f.process, &bytes(name)).unwrap();
+    println!("twinsign: base, edit, whiteout, replacement, run-only file and link");
+    assert!(base(&mut f, b"/base"));
+    fs::write(f.shadow_root.join("edited"), b"edit").unwrap();
+    assert!(!base(&mut f, b"/edited"));
+    f.run(&symlink(b"link", b"base"));
+    assert!(!base(&mut f, b"/link"));
+    f.run(&unlink(b"base"));
+    assert!(!base(&mut f, b"/base"));
+    fs::write(f.shadow_root.join("base"), b"replacement").unwrap();
+    assert!(!base(&mut f, b"/base"));
+    fs::write(f.shadow_root.join("new"), b"created").unwrap();
+    assert!(!base(&mut f, b"/new"));
+    assert!(base(&mut f, b"/absent"));
+    f.process.root = bytes(b"/other");
+    assert!(!base(&mut f, b"/absent"));
+}

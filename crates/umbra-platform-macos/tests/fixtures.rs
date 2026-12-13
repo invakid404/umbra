@@ -2593,3 +2593,12 @@ fn twinsign_run_edit() {
 fn twinsign_run_replace() {
     twinsign::compare("replace", "changed", false);
 }
+
+#[test]
+fn twinsign_nested_exec() {
+    twinsign::compare("exec", "nested", false);
+}
+#[test]
+fn twinsign_nested_spawn() {
+    twinsign::compare("spawn", "nested", false);
+}

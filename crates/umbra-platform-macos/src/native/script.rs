@@ -70,6 +70,15 @@ pub(super) struct Vectors {
     env: Option<u64>,
 }
 impl Vectors {
+    pub(super) fn save(regs: &RegisterSet) -> Result<[u64; 4]> {
+        Ok([get(regs, 1)?, get(regs, 2)?, get(regs, 3)?, get(regs, 4)?])
+    }
+    pub(super) fn restore(regs: &mut RegisterSet, saved: [u64; 4]) -> Result<()> {
+        for (i, value) in saved.into_iter().enumerate() {
+            set(regs, i + 1, value)?;
+        }
+        Ok(())
+    }
     pub(super) fn apply(self, regs: &mut RegisterSet, slot: usize) -> Result<()> {
         set(regs, slot, self.args)?;
         if let Some(env) = self.env {
@@ -429,6 +438,35 @@ mod tests {
 
     #[test]
     fn twinsign_registers() {
+        println!("twinsign: exec and spawn pointer restoration preserves result and carry");
+        for slot in [1, 3] {
+            for (result, flags) in [(0, 0), (13, 1 << 29)] {
+                let mut regs = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
+                for i in 1..=4 {
+                    set(&mut regs, i, 100 + i as u64).unwrap();
+                }
+                let saved = Vectors::save(&regs).unwrap();
+                let mut expected = regs.clone();
+                Vectors {
+                    args: 999,
+                    env: Some(1000),
+                }
+                .apply(&mut regs, slot)
+                .unwrap();
+                assert_eq!(get(&regs, slot).unwrap(), 999);
+                assert_eq!(get(&regs, slot + 1).unwrap(), 1000);
+                for r in [&mut regs, &mut expected] {
+                    set(r, 0, result).unwrap();
+                    set(r, CPSR, flags).unwrap();
+                }
+                Vectors::restore(&mut regs, saved).unwrap();
+                assert_eq!(regs, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn twinsign_vectors() {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut mem = Memory(vec![0; 8192]);
         let line = [b"/bin/bash".as_slice(), b"-pu"];

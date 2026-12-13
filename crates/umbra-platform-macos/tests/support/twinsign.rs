@@ -156,7 +156,9 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
         "bash" | "link" => bin.join("twinsign.sh"),
         _ => {
             let path = work.join("script");
+            let nested = format!("#!{}\n", bin.join("twinsign.sh").display());
             let line = match case {
+                "nested" => nested.as_str(),
                 "sh" | "denied" | "changed" => "#!/bin/sh\n",
                 "env" => "#!/usr/bin/env bash\n",
                 "text" => "",
@@ -166,7 +168,7 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
             fs::write(&path, format!("{line}echo 'twinsign: sibling'\nexit 37\n")).unwrap();
             fs::set_permissions(
                 &path,
-                fs::Permissions::from_mode(if case == "denied" { 0o644 } else { 0o755 }),
+                fs::Permissions::from_mode(if case == "denied" { 0o645 } else { 0o755 }),
             )
             .unwrap();
             path
@@ -273,7 +275,7 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
         assert!(!host_selected, "launch selected the unedited host script");
     }
     let errno = match case {
-        "text" => Some(libc::ENOEXEC),
+        "text" | "nested" => Some(libc::ENOEXEC),
         "denied" => Some(libc::EACCES),
         "missing" => Some(libc::ENOENT),
         _ => None,
