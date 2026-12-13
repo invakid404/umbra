@@ -10,8 +10,10 @@ pub(super) enum Entry {
     File(Vec<u8>),
 }
 
-pub(super) fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, u64, Entry)> {
-    fn walk(path: &Path, entries: &mut BTreeMap<PathBuf, (u32, u64, Entry)>) {
+pub(super) type Snapshot = BTreeMap<PathBuf, (u32, u64, i64, i64, Entry)>;
+
+pub(super) fn snapshot(root: &Path) -> Snapshot {
+    fn walk(path: &Path, entries: &mut Snapshot) {
         let meta = fs::symlink_metadata(path).unwrap();
         let kind = if meta.is_symlink() {
             Entry::Link(fs::read_link(path).unwrap())
@@ -24,7 +26,17 @@ pub(super) fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, u64, Entry)> {
             assert!(meta.is_file());
             Entry::File(fs::read(path).unwrap())
         };
-        entries.insert(path.into(), (meta.mode(), meta.ino(), kind));
+        // A temporary addition changes the parent ctime even if removed.
+        entries.insert(
+            path.into(),
+            (
+                meta.mode(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                kind,
+            ),
+        );
     }
     let mut entries = BTreeMap::new();
     walk(root, &mut entries);
@@ -39,6 +51,11 @@ fn routed_storage_controls() {
     let before = snapshot(tmp.path());
     fs::write(file, b"edit").unwrap();
     eprintln!("routed: checking same-length overwrite and failed LOOKUP controls");
+    assert_ne!(before, snapshot(tmp.path()));
+    let before = snapshot(tmp.path());
+    let transient = tmp.path().join("transient");
+    fs::write(&transient, b"temporary").unwrap();
+    fs::remove_file(transient).unwrap();
     assert_ne!(before, snapshot(tmp.path()));
     slate_c15_absence_oracle_rejects_observation_failures();
 }
@@ -69,20 +86,33 @@ fn answers(stderr: &str) -> Vec<&str> {
         .collect()
 }
 
-pub(super) fn check_report(run: &Run, suffix: &[u8]) {
+pub(super) fn check_report(run: &Run, files: &[&Path], case: &str) {
+    use umbra_core::JournalIntent;
     let (state, records) = journal_records(run);
     assert!(state.clean);
     assert!(journal_records_completion(run));
-    let mut created = 0;
+    let mut created = Vec::new();
+    let mut removed = Vec::new();
+    let mut writes = 0;
     let mut pending = std::collections::HashSet::new();
     for record in records {
         match record.payload {
             JournalPayload::Prepare { intent } => {
                 assert!(pending.insert(record.operation_id));
-                if let umbra_core::JournalIntent::Create { path, .. } = intent {
-                    if path.as_bytes().ends_with(suffix) {
-                        created += 1;
+                match intent {
+                    JournalIntent::Create {
+                        path,
+                        directory: false,
+                        ..
+                    } => {
+                        created.push(path.as_bytes().to_vec());
                     }
+                    JournalIntent::Create {
+                        directory: true, ..
+                    } if matches!(case, "long" | "list" | "shadow" | "recreated") => {}
+                    JournalIntent::Unlink { path, .. } => removed.push(path.as_bytes().to_vec()),
+                    JournalIntent::Write { length, .. } if length > 0 => writes += 1,
+                    other => panic!("unexpected startup mutation {other:?}"),
                 }
             }
             JournalPayload::Commit => assert!(pending.remove(&record.operation_id)),
@@ -90,7 +120,29 @@ pub(super) fn check_report(run: &Run, suffix: &[u8]) {
             _ => {}
         }
     }
-    assert_eq!(created, 1);
+    let mut expected = files
+        .iter()
+        .map(|p| p.as_os_str().as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    created.sort();
+    expected.sort();
+    eprintln!(
+        "routed: {case} journal creates={} writes={writes} removals={}",
+        created.len(),
+        removed.len()
+    );
+    assert_eq!(created, expected);
+    assert!(writes >= files.len());
+    let removed_name = match case {
+        "deleted" | "recreated" => Some("empty"),
+        "list" => Some("hidden"),
+        _ => None,
+    };
+    let expected_removed = removed_name
+        .into_iter()
+        .map(|name| run.workspace.join(name).as_os_str().as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(removed, expected_removed);
     assert!(pending.is_empty());
 }
 
@@ -131,7 +183,7 @@ fn compare(case: &str) {
             })
         );
         let before = snapshot(&root);
-        let run = launch(&scratch, &host, port, &binary, &[case], &[]);
+        let run = launch_seeded(&scratch, &host, port, &binary, &[case], &[]);
         eprintln!("routed: {case} wrapper {:?} {}", run.status, run.stderr);
         assert_eq!(before, snapshot(&root));
         assert_host_write_root_empty(&run);
@@ -139,13 +191,41 @@ fn compare(case: &str) {
         assert!(run.stderr.contains("routed: fault"));
         assert!(!run.stderr.contains("unexpected return"));
         assert!(run.stderr.contains("invalid routed getcwd output"));
+        assert!(!run.stderr.contains("cleanup also failed"));
+        assert!(f302_shadow_is_absent(&host, port, &shadow_path(&run)));
+        let (_, records) = journal_records(&run);
+        assert!(!records
+            .iter()
+            .any(|r| matches!(r.payload, JournalPayload::Prepare { .. })));
         return;
     }
     assert!(native.status.success() && !answers(&reference).is_empty());
+    if case == "cwd" {
+        let inactive = Command::new(&binary)
+            .current_dir(&root)
+            .arg(case)
+            .arg(root.join("out.txt"))
+            .env(
+                "DYLD_INSERT_LIBRARIES",
+                input("UMBRA_FIX_227_INTERPOSER_PATH").expect("unarmed interposer"),
+            )
+            .env("DYLD_PRINT_LIBRARIES", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(inactive.stderr).unwrap();
+        eprintln!(
+            "routed: inactive cwd {} {:?}",
+            inactive.status,
+            answers(&stderr)
+        );
+        assert!(stderr.contains("libumbra_interpose.dylib"));
+        assert!(inactive.status.success());
+        assert_eq!(answers(&stderr), answers(&reference));
+    }
     fs::rename(&root, scratch.join("native")).unwrap();
     seed(&root, case);
     let before = snapshot(&root);
-    let mut run = launch(&scratch, &host, port, &binary, &[case], &[]);
+    let mut run = launch_seeded(&scratch, &host, port, &binary, &[case], &[]);
     eprintln!("routed: {case} wrapper {:?} {}", run.status, run.stderr);
     assert_eq!(before, snapshot(&root));
     assert_host_write_root_empty(&run);
@@ -157,7 +237,6 @@ fn compare(case: &str) {
     }
     assert_eq!(run.status, Some(0));
     assert_eq!(run.child_exit(), 0);
-    check_report(&run, b"/out.txt");
     let mut expected = vec![("out.txt", b"complete".as_slice())];
     if case == "shadow" {
         expected.push(("child/first", b"child bytes"));
@@ -165,6 +244,12 @@ fn compare(case: &str) {
     if case == "list" {
         expected.push(("added", b"added bytes"));
     }
+    let files: Vec<_> = expected.iter().map(|(name, _)| root.join(name)).collect();
+    check_report(
+        &run,
+        &files.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+        case,
+    );
     for (name, bytes) in expected {
         run.destination = root.join(name);
         assert_eq!(

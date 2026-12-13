@@ -1235,10 +1235,23 @@ fn launch(
     env: &[&str],
 ) -> Run {
     let workspace = scratch.join("workspace");
-    let state = scratch.join("state");
     std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::create_dir_all(&state).unwrap();
     std::fs::write(workspace.join("seed.txt"), b"seed\n").unwrap();
+    launch_seeded(scratch, host, port, program, leading, env)
+}
+
+// For callers that snapshot the seeded tree, including ctime, before launch.
+fn launch_seeded(
+    scratch: &Path,
+    host: &str,
+    port: u16,
+    program: &Path,
+    leading: &[&str],
+    env: &[&str],
+) -> Run {
+    let workspace = scratch.join("workspace");
+    let state = scratch.join("state");
+    std::fs::create_dir_all(&state).unwrap();
     let workspace = workspace.canonicalize().unwrap();
     let destination = workspace.join("out.txt");
     let registry = registry(scratch, host, port);
@@ -7410,7 +7423,7 @@ fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
     }
 }
 
-/// **`stat`, `lstat` and the `getdirentries` fallback are in neither the
+/// **`stat`, `lstat` and legacy `getdirentries` are in neither the
 /// interposed set nor `TRACED_STUBS`, so they reach the kernel bare** -- which
 /// is why no path-metadata case exists anywhere in this suite.
 ///
@@ -7437,7 +7450,7 @@ fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
 /// completion through the bound output buffer; adding path metadata routing
 /// does not change those expectations.
 ///
-/// **WHAT TO WRITE HERE WHEN THAT LANDS**: the four `assert!(!...)` row
+/// **WHAT TO WRITE HERE WHEN THAT LANDS**: the remaining negative row
 /// assertions invert into positive ones naming the numbers the new rows carry,
 /// and this case's name changes with them. The interpose count assertion stays:
 /// routing metadata through the tracer must not quietly grow the interposer.
@@ -7448,12 +7461,9 @@ fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
 /// asserted twice, by symbol row and by syscall number, because the two failure
 /// modes differ: a row added under a different symbol spelling would slip past
 /// the first, and a renumbering would slip past the second. The number
-/// assertions are scoped to the TABLE rather than to the whole file on purpose
-/// -- `344` appears twice elsewhere in `abi.rs`, in doc comments recording that
-/// it is never called on the normal path, and a file-wide assertion would fail
-/// on prose.
+/// assertions are scoped to the table so references in comments don't count.
 #[test]
-fn stat_and_lstat_and_the_getdirentries_fallback_are_kernel_bare() {
+fn stat_lstat_and_legacy_getdirentries_are_bare_but_refill_is_traced() {
     let abi = include_str!("../../umbra-platform-macos/src/abi.rs");
     let interpose = include_str!("../../umbra-platform-macos/interpose/umbra_interpose.c");
 
@@ -7465,14 +7475,9 @@ fn stat_and_lstat_and_the_getdirentries_fallback_are_kernel_bare() {
         .expect("the traced-stub table is terminated")
         .0;
     // By symbol row. `("stat",` is not a substring of `("fstat",` and `("lstat",`
-    // is not a substring of either, so these four do not alias the rows that DO
+    // is not a substring of either, so these three do not alias the rows that DO
     // exist -- which is the reason the open paren is part of every needle.
-    for (call, number) in [
-        ("stat", "338"),
-        ("lstat", "340"),
-        ("getdirentries", "196"),
-        ("__getdirentries64", "344"),
-    ] {
+    for (call, number) in [("stat", "338"), ("lstat", "340"), ("getdirentries", "196")] {
         assert!(
             !stubs.contains(&format!("(\"{call}\",")),
             "{call} has a TRACED_STUBS row now, so it is breakpointed rather \
@@ -7488,6 +7493,7 @@ fn stat_and_lstat_and_the_getdirentries_fallback_are_kernel_bare() {
              kernel-bare"
         );
     }
+    assert!(stubs.contains("(\"__getdirentries64\", 344, Delivery::Namespace)"));
     // The positive half, and it is what the two `readlink` cases in this group
     // rest on: both numbers must still be breakpointed, or those cases are
     // measuring a kernel-bare call instead of the routed target answer.
@@ -9871,9 +9877,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #405 the complete single_thread function and the Delivery::Fork
     // and WaitPlan::Park arms are byte-identical to 6cc4e17e. CI checks the
     // runtime refusal and writer reopen with the same witness limitation.
+    // Routed refill only adds the installation guard for 344. single_thread,
+    // Delivery::Fork and WaitPlan::Park are byte-identical to bce8351c.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("c41bd4d70b3c08a0ce8054f72590a89de44bd81a84fcf4774328b5e0b67ca2ea"),
+        Some("fc825df70a833d93f59fc55356a7d175eea38a0544deddb517423dab0713e816"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -15383,7 +15391,16 @@ fn r17_case(case: usize) {
                 run.status, run.stderr
             );
             assert_eq!(run.child_exit(), 0, "{}", run.stderr);
-            routed_startup::check_report(&run, b"/evidence/result");
+            let report = root.join("evidence/result");
+            let nonce_file = root.join("work").join(format!("{nonce}.txt"));
+            let mut files = vec![report.as_path()];
+            if case == 2 {
+                files.push(&nonce_file);
+            } else {
+                run.destination = root.join("work/seed");
+                assert!(f302_shadow_is_absent(&host, port, &shadow_path(&run)));
+            }
+            routed_startup::check_report(&run, &files, "rank-17");
             assert_no_nfs_mount(&host, port, &[&root], "C17 after");
         }
         std::fs::write(scratch.join("result.frames"), &bytes).unwrap();

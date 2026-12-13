@@ -1224,7 +1224,7 @@ impl SyscallAbi for DarwinArm64Abi {
             // for an absolute operand, three for a relative one -- names the
             // directory the process is **already in**; `fts` opens the
             // directory it is about to read as a separate descriptor and never
-            // chdirs into it, and `chdir`(12) and `getcwd`(326) are never
+            // chdirs into it, and `chdir` and public `getcwd` are never
             // called at all. So the working directory does not move during an
             // `ls`, and the engine's update is an identity.
             //

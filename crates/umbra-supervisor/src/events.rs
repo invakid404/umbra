@@ -2051,7 +2051,7 @@ impl Supervisor {
             // were classified by `dispatch` and had no handler anywhere, so the
             // logical working directory could not move at all. Routing
             // `fchdir` made this arm the only mover; routing `chdir`(12) added
-            // the second. `GetCwd` is still inert and moves nothing.
+            // the second. The public `getcwd` query reads this state.
             //
             // **The two differ only in where the path comes from**, and the
             // difference is forced by what each call is handed -- a descriptor
@@ -2067,13 +2067,13 @@ impl Supervisor {
             // **Measured, and worth stating because it bounds what this buys:**
             // `/bin/ls` never moves anywhere. `fts` `fchdir`s only back to
             // descriptors it opened on the directory it was already in, and
-            // calls neither `chdir`(12) nor `getcwd`(326) -- so for `ls` this
+            // calls neither `chdir` nor `getcwd` -- so for `ls` this
             // arm is an identity. It is here because `fchdir` had to be *routed*
             // for its virtual descriptor's sake, and a routed call that reported
             // success while silently declining to do the thing it names would be
             // a worse answer than the refusal it replaced.
             //
-            // **`Chdir` is no longer inert; `GetCwd` still is.** 12 is decoded
+            // `Chdir` (12) is decoded
             // and routed now -- see the arm below -- because it is the call the
             // measurements found actually moving a real program's working
             // directory: `git status --short` issues one and forks nothing at
@@ -2082,14 +2082,9 @@ impl Supervisor {
             // this field stayed at the launch directory, and every later
             // relative path resolved against the wrong anchor.
             //
-            // `GetCwd`(326) stays declared and inert, deliberately and by
-            // ratified decision: nothing decodes 326, no measured caller on this
-            // path issues it, and a handler for a call that cannot arrive is
-            // prose describing a path nothing walks. What a tracee that called
-            // it *would* get is the kernel's answer, which on a routed run names
-            // no directory the run's namespace knows -- so the honest reading of
-            // this line is that `getcwd` is unserved rather than that it agrees
-            // with the field below.
+            // Public `getcwd` arrives through the armed interposer. The
+            // overlay verifies this field against the pinned directory before
+            // the supervisor copies the answer to the caller.
             RoutedEffect::ChangedCwd(fd) => {
                 let state = context.fds.get(&fd).ok_or_else(|| {
                     error(
