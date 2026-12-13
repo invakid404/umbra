@@ -56,9 +56,23 @@ jobs:
               if os.environ["GITHUB_EVENT_NAME"] != "push":
                   return
               sha = os.environ["GITHUB_SHA"]
-              pr, = [p for p in api(f"commits/{sha}/pulls")
-                     if p["merged_at"] and p["merge_commit_sha"] == sha and p["base"]["ref"] == "master"]
               pushed = api(f"commits/{sha}")
+
+              def merged_here(p):
+                  return p["merged_at"] and p["merge_commit_sha"] == sha and p["base"]["ref"] == "master"
+
+              matches = [p for p in api(f"commits/{sha}/pulls") if merged_here(p)]
+              if matches:
+                  pr, = matches
+              else:
+                  # GitHub may not have linked the squash commit to its PR yet.
+                  match = re.search(r" \(#([0-9]+)\)$", pushed["commit"]["message"].splitlines()[0])
+                  if not match:
+                      return
+                  pr = api(f"pulls/{match[1]}")
+                  if not merged_here(pr):
+                      return
+
               parent = pushed["parents"][0]["sha"]
               tree = pushed["commit"]["tree"]["sha"]
               # Check the latest completed run before comparing its head or job results.
