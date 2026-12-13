@@ -2903,9 +2903,15 @@ impl Overlay {
                     };
                     return Ok(NotDirectory);
                 }
-                if shadow && stat.kind == ObjectKind::LogicalSymlink {
-                    // A changed link with no final image keeps missing-host
-                    // handling. A final script or short read overrides this.
+                if shadow
+                    && (stat.kind != ObjectKind::Directory
+                        || (todo.is_empty()
+                            && **base == ScriptView::Unverified
+                            && absent(self.base().stat(&path))?.is_none()))
+                {
+                    // A terminal directory or a non-directory before the end
+                    // cannot be a script. For a link, carry the change until
+                    // the target's marker can override this answer.
                     **base = ScriptView::ShadowNonScript;
                 }
             }
