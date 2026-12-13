@@ -338,9 +338,10 @@ The M1 mechanisms named in the tracker spec are all present:
    interpreter, never a signed copy of the script. Umbra checks execute
    access on both script and interpreter, including on a cache hit.
    Before choosing a twin for a supervised descendant, Umbra asks whether
-   the run still sees the host file. A changed link, whiteout, run-only
-   script or replacement stops the run and names the requested path. This
-   includes replacing a binary with a script or with another binary.
+   the run still sees the host file. If the lookup detects an edit, changed
+   link, whiteout, run-only script or replacement, Umbra stops the run and
+   names the requested path. This includes replacing a binary with a script
+   or with another binary.
    This is a lookup at launch, not a lock
    against later changes. The interpreter opens the original spelling
    through the run. The first program and sandbox bootstrap still need
@@ -349,14 +350,14 @@ The M1 mechanisms named in the tracker spec are all present:
    The `#!` line ends at LF or `#` in that window. Spaces and tabs split
    the interpreter and arguments. Umbra passes those words, the requested
    path (even through a link), then the caller's arguments after `argv[0]`.
-   It returns `EACCES` on denied execute access and `ENOEXEC` for plain
-   text or a script interpreter that is itself a script. An unavailable
+   It returns `EACCES` on denied execute access and `ENOEXEC` for executable
+   plain text or a script naming another executable script. An unavailable
    interpreter stops the run with both paths. In routed runs Umbra adds
    its published interposer to a fresh interpreter environment if absent.
    A conflicting insert variable stops the run.
 
-   In local development, if host lookup of an absolute `execve` or
-   `posix_spawn` source returns `ENOENT`, the kernel receives an empty path.
+   In local development, if an absolute `execve` or `posix_spawn` path is
+   absent from both views, the kernel receives an empty path.
    The caller gets `ENOENT` and can continue a PATH search. This includes
    unchanged dangling links. When a regular file exists only in the run,
    a `#!` prefix stops the run as above. Otherwise the caller gets `ENOENT`
