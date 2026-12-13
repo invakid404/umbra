@@ -1,5 +1,159 @@
 use super::{built, procs, set, umbra_command};
-use std::process::{Command, Output};
+use std::io::{self, PipeReader, Read};
+use std::os::fd::AsRawFd;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
+
+// Keep both readers here: a surviving writer must not strand a reader thread.
+// Read at most one chunk per ready pipe before checking the deadline again.
+fn collect(
+    child: &mut Child,
+    mut pipes: [PipeReader; 2],
+    bytes: &mut [Vec<u8>; 2],
+    end: Instant,
+) -> io::Result<ExitStatus> {
+    let mut fds = pipes.each_ref().map(|pipe| libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        let status = child.try_wait()?;
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "deadline expired: status={status:?}, open pipes={:?}",
+                    fds.map(|p| p.fd >= 0)
+                ),
+            ));
+        }
+        if let Some(status) = status {
+            if fds.iter().all(|p| p.fd < 0) {
+                return Ok(status);
+            }
+        }
+        // Check for process exit even if it closed both pipes before exiting.
+        let ms = remaining.as_millis().clamp(1, 20) as i32;
+        // SAFETY: both entries refer to live, exclusively read pipes or -1 (EOF).
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        for (i, fd) in fds.iter_mut().enumerate() {
+            if fd.revents == 0 {
+                continue;
+            }
+            let mut chunk = [0; 8192];
+            let n = pipes[i].read(&mut chunk)?;
+            if n == 0 {
+                fd.fd = -1;
+            } else {
+                bytes[i].extend_from_slice(&chunk[..n]);
+            }
+        }
+    }
+}
+
+fn reap_until(child: &mut Child, end: Instant) -> io::Result<Option<ExitStatus>> {
+    loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < end => std::thread::yield_now(),
+            result => return result,
+        }
+    }
+}
+
+fn finish(child: &mut Child, pipes: [PipeReader; 2], end: Instant) -> Result<Output, String> {
+    let mut bytes = [Vec::new(), Vec::new()];
+    let status = collect(child, pipes, &mut bytes, end).map_err(|error| {
+        // Only the directly spawned process belongs to the test. Never signal
+        // the run's shared group. Umbra owns its descendants and their teardown.
+        let kill = child.kill();
+        let reaped = reap_until(child, Instant::now() + Duration::from_secs(1));
+        format!(
+            "pgroup: {error}; kill={kill:?}, reap={reaped:?}; stdout={:?}, stderr={:?}",
+            String::from_utf8_lossy(&bytes[0]),
+            String::from_utf8_lossy(&bytes[1])
+        )
+    })?;
+    let [stdout, stderr] = bytes;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn output(mut command: Command, end: Instant) -> Output {
+    let (stdout, out) = io::pipe().unwrap();
+    let (stderr, err) = io::pipe().unwrap();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .spawn()
+        .unwrap();
+    drop(command);
+    finish(&mut child, [stdout, stderr], end).unwrap_or_else(|error| panic!("{error}"))
+}
+
+#[test]
+fn writer_held_after_exit() {
+    let (stdout, out) = io::pipe().unwrap();
+    let (stderr, err) = io::pipe().unwrap();
+    let held = err.try_clone().unwrap();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "printf done; printf partial >&2"])
+        .stdout(out)
+        .stderr(err)
+        .spawn()
+        .unwrap();
+    // Force launcher exit first. The short EOF budget starts only once the
+    // bytes are already buffered. Even a stalled setup goes through finish.
+    let end = Instant::now() + Duration::from_secs(5);
+    let exited = reap_until(&mut child, end);
+    let result = finish(
+        &mut child,
+        [stdout, stderr],
+        end.min(Instant::now() + Duration::from_secs(1)),
+    );
+    drop(held);
+    let error = result.unwrap_err();
+    println!("{error}");
+    assert!(exited.unwrap().unwrap().success());
+    assert!(error.contains("deadline expired"));
+    assert!(error.contains("open pipes=[false, true]"));
+    assert!(error.contains(r#"stdout="done", stderr="partial""#));
+    assert!(error.contains("reap=Ok(Some("));
+}
+
+#[test]
+fn stalled_launcher_is_reaped() {
+    use std::os::unix::process::ExitStatusExt;
+    let (input, held) = io::pipe().unwrap();
+    let (stdout, out) = io::pipe().unwrap();
+    let (stderr, err) = io::pipe().unwrap();
+    let mut child = Command::new("/bin/cat")
+        .stdin(input)
+        .stdout(out)
+        .stderr(err)
+        .spawn()
+        .unwrap();
+    let error = finish(&mut child, [stdout, stderr], Instant::now()).unwrap_err();
+    drop(held);
+    println!("{error}");
+    assert!(error.contains("deadline expired"));
+    assert!(error.contains("reap=Ok(Some("));
+    assert_eq!(
+        child.try_wait().unwrap().unwrap().signal(),
+        Some(libc::SIGKILL)
+    );
+}
 
 fn print_answers(output: &Output) {
     for stream in [&output.stdout, &output.stderr] {
@@ -18,6 +172,8 @@ fn run(mode: &str) {
     let ws = dir.path().join("ws");
     let mut argv = umbra_command(dir.path(), 25_000, &[]);
     *argv.last_mut().unwrap() = built().pgroup.clone().into();
+    // One harness deadline, including the native control and both EOFs.
+    let end = Instant::now() + Duration::from_secs(30);
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -27,15 +183,14 @@ fn run(mode: &str) {
     if mode == "absent" {
         // Probe the same candidate in each process; neither may assume it is free.
         let candidate = "99999";
-        let native = Command::new(&built().pgroup)
-            .args([mode, candidate])
-            .output()
-            .unwrap();
+        let mut control = Command::new(&built().pgroup);
+        control.args([mode, candidate]);
+        let native = output(control, end);
         print_answers(&native);
         assert!(native.status.success());
         command.arg(candidate);
     }
-    let output = command.output().unwrap();
+    let output = output(command, end);
     print_answers(&output);
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();

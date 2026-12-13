@@ -360,7 +360,7 @@ match observed process birth identities and actual parent waits. Enable
 `--features shutdown-witness` on the test command to collect those records.
 It compiles `experiments/fixtures/umbra-isolation-fixture.c`, `umbra-pgroup.c`
 and the signal observer at test time. Provider cases need
-`UMBRA_INTEGRATION_REQUIRED` or, except for `pgroup::`, `UMBRA_TEST_ISOLATION`.
+`UMBRA_INTEGRATION_REQUIRED` or, except for supervised `pgroup::` cases, `UMBRA_TEST_ISOLATION`.
 On macOS arm64, the two `jobc_` cases need no debugger permission or SID-1 session:
 they check how the sampler selects readings and how the harness judges its log.
 The selection case requires a C compiler. Five `isolation_reader_`
@@ -374,7 +374,11 @@ outcome. The provider cases include:
   the parent's group, another child's group and a group that does not exist.
   When the parent exits first, a second reader checks the child's workspace
   write. The tests check ordinary retirement and forced teardown against the
-  child's PID and start time, including a final check for zombies.
+  child's PID and start time, including a final check for zombies. A single
+  30-second test deadline covers the native control, the supervised command
+  and both output pipes. `writer_held_after_exit` and `stalled_launcher_is_reaped`
+  run without supervision: they check partial output on missing EOF and
+  collection of a stalled launcher after the deadline.
 
 - **`sid1_` cases.** They need launchd's session and are qualified by name on
   CI's self-hosted runner. Worker terminal sessions cannot qualify them and

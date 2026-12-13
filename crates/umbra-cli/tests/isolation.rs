@@ -4,7 +4,7 @@
 //! **Where these run.** The two `jobc_` cases check the sampler's selection and
 //! its log's line kinds without a run. The `isolation_reader_` cases use ordinary
 //! pipes and children without provider tracing. The provider cases start real
-//! runs and need a qualified host (debugger permission). The `pgroup::` cases
+//! runs and need a qualified host (debugger permission). The supervised `pgroup::` cases
 //! require `UMBRA_INTEGRATION_REQUIRED`. Other provider cases also accept
 //! `UMBRA_TEST_ISOLATION`. The `sid1_` cases
 //! also need launchd's session: CI's self-hosted runner, or locally a
