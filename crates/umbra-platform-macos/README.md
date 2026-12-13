@@ -1217,7 +1217,7 @@ UMBRA_TEST_FIXTURE_PATH=<abs> UMBRA_TEST_REDIRECT_ROOT=<abs> \
 <!-- memoria:section id="test-coverage" files="tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Test coverage
 
-`tests/session_spawn.rs` requires macOS arm64, debugger permission and
+The live cases in `tests/session_spawn.rs` require macOS arm64, debugger permission and
 `UMBRA_INTEGRATION_REQUIRED=1`. Build the workspace binaries with
 `umbra-platform-macos/retirement-witness,umbra-platform-macos/shutdown-witness`
 and set `UMBRA_SESSION_CLI` to the absolute path of the built `umbra`.
@@ -1227,6 +1227,9 @@ after parent exit, and require confirmed child exit and debugger collection.
 The terminal and SID 1 cases check for HUP and CONT with stopped peers.
 The latter requires launchd's session; `UMBRA_REQUIRE_SID1=1` makes a
 different session a failure instead of skipping that case.
+The isolated `session_observer_timeout` control needs only macOS arm64 and
+Clang. It substitutes a simulated peer and requires the owner to continue
+and collect it after the observer's alarm.
 
 `tests/sandbox_launch.rs` requires macOS arm64, debugger permission and
 `UMBRA_INTEGRATION_REQUIRED=1`. Its image regressions build small programs
