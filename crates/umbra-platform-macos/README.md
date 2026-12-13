@@ -1230,6 +1230,10 @@ different session a failure instead of skipping that case.
 The isolated `session_observer_timeout` control needs only macOS arm64 and
 Clang. It substitutes a simulated peer and requires the owner to continue
 and collect it after the observer's alarm.
+With the same prerequisites, `session_observer_error` simulates queue
+registration and read failures. It requires the observer to collect the
+simulated CLI, close the lifetime writer and collect the simulated owner
+in order, then exit 58 without reporting good samples.
 
 `tests/sandbox_launch.rs` requires macOS arm64, debugger permission and
 `UMBRA_INTEGRATION_REQUIRED=1`. Its image regressions build small programs
