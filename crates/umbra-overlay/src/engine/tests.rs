@@ -1269,6 +1269,45 @@ fn review_local_directory_reuse_after_rollback() {
 }
 
 #[test]
+fn routed_getcwd_moved_parent() {
+    let mut f = Fixture::new(&[(b"old/leaf/file", b"seed")]);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    let change = f.prepare(&FsOp::Chdir {
+        dir: DirRef::Cwd,
+        path: bytes(b"/old/leaf"),
+    });
+    f.complete(change);
+    f.process.cwd = bytes(b"/old/leaf");
+    fs::rename(f.base_root.join("old"), f.base_root.join("new")).unwrap();
+    fs::create_dir_all(f.base_root.join("old/leaf")).unwrap();
+    f.overlay
+        .set_routed_request(RoutedRequest {
+            read_buffer: Some(Ok(IoBuffer {
+                address: 4096,
+                length: 64,
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+    let answer = f.overlay.resolve(&f.process, &FsOp::GetCwd);
+    eprintln!("routed: moved parent with replacement {answer:?}");
+    let ResolvedAction::Emulate(answer) = answer.unwrap() else {
+        panic!("no verified cwd");
+    };
+    assert_eq!(answer.memory_writes.len(), 1);
+    assert_eq!(answer.memory_writes[0].bytes, b"/new/leaf\0");
+}
+
+#[test]
 fn chdir_origin_and_pending_operation() {
     let mut f = Fixture::new(&[(b"dir/file", b"data")]);
     let name = bytes(b"/dir");

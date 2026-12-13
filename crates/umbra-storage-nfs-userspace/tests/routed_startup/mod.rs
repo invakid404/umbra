@@ -47,6 +47,9 @@ fn seed(root: &Path, case: &str) {
     fs::create_dir(root).unwrap();
     fs::write(root.join("seed.txt"), b"seed\n").unwrap();
     fs::write(root.join(".ignored"), b"sentinel").unwrap();
+    if matches!(case, "deleted" | "recreated") {
+        fs::create_dir(root.join("empty")).unwrap();
+    }
     if case == "list" {
         fs::write(root.join("hidden"), b"hidden").unwrap();
         for i in 0..96 {
@@ -87,6 +90,27 @@ fn compare(case: &str) {
         .unwrap();
     let reference = String::from_utf8(native.stderr).unwrap();
     eprintln!("routed: {case} native {} {reference}", native.status);
+    if matches!(case, "overflow" | "unmapped" | "readonly" | "straddle") {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            native.status.signal(),
+            Some(if matches!(case, "overflow" | "unmapped") {
+                11
+            } else {
+                10
+            })
+        );
+        let before = snapshot(&root);
+        let run = launch(&scratch, &host, port, &binary, &[case], &[]);
+        eprintln!("routed: {case} wrapper {:?} {}", run.status, run.stderr);
+        assert_eq!(before, snapshot(&root));
+        assert_host_write_root_empty(&run);
+        assert_eq!(run.status, Some(1));
+        assert!(run.stderr.contains("routed: fault"));
+        assert!(!run.stderr.contains("unexpected return"));
+        assert!(run.stderr.contains("invalid routed getcwd output"));
+        return;
+    }
     assert!(native.status.success() && !answers(&reference).is_empty());
     fs::rename(&root, scratch.join("native")).unwrap();
     seed(&root, case);
@@ -120,6 +144,35 @@ fn compare(case: &str) {
 #[test]
 fn routed_getcwd_logical() {
     compare("cwd");
+}
+
+#[test]
+fn routed_getcwd_long() {
+    compare("long");
+}
+#[test]
+fn routed_getcwd_deleted() {
+    compare("deleted");
+}
+#[test]
+fn routed_getcwd_recreated() {
+    compare("recreated");
+}
+#[test]
+fn routed_getcwd_overflow() {
+    compare("overflow");
+}
+#[test]
+fn routed_getcwd_unmapped() {
+    compare("unmapped");
+}
+#[test]
+fn routed_getcwd_readonly() {
+    compare("readonly");
+}
+#[test]
+fn routed_getcwd_straddle() {
+    compare("straddle");
 }
 #[test]
 fn routed_rust_current_dir() {

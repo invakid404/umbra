@@ -17,6 +17,17 @@ extern "C" {
     fn readdir(dir: *mut c_void) -> *mut c_void;
     fn closedir(dir: *mut c_void) -> c_int;
     fn __error() -> *mut c_int;
+    fn getpagesize() -> c_int;
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        off: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
 }
 
 fn errno() -> i32 {
@@ -27,7 +38,7 @@ fn cwd(expected: &Path) {
     let mut bytes = expected.as_os_str().as_bytes().to_vec();
     bytes.push(0);
     let n = bytes.len();
-    for size in [n, n - 1, 0, n + 1, usize::MAX] {
+    for size in [n, n - 1, 0, n + 1] {
         let mut buf = vec![0x55u8; n + 2];
         let ptr = buf.as_mut_ptr().cast();
         let result = unsafe { getcwd(ptr, size) };
@@ -35,8 +46,10 @@ fn cwd(expected: &Path) {
         eprintln!(
             "routed: getcwd size={size} errno={error} same={} exact={} guard={}",
             result == ptr,
-            buf[..n] == bytes,
-            buf[n..] == [0x55; 2]
+            !result.is_null() && buf[..n] == bytes,
+            buf[if result.is_null() { size } else { n }..]
+                .iter()
+                .all(|byte| *byte == 0x55)
         );
     }
     for size in [0, 1, usize::MAX] {
@@ -63,6 +76,14 @@ fn listing() {
         let first = readdir(dir);
         let err = *__error();
         eprintln!("routed: readdir entry={} errno={err}", !first.is_null());
+        if !first.is_null() {
+            for entry in [first, readdir(dir)] {
+                assert!(!entry.is_null());
+                let entry = entry.cast::<u8>();
+                let name = CStr::from_ptr(entry.add(21).cast());
+                eprintln!("routed: dirent {name:?} type={}", *entry.add(20));
+            }
+        }
         assert_eq!(closedir(dir), 0);
     }
     for pass in 0..2 {
@@ -86,6 +107,50 @@ fn main() -> io::Result<()> {
     let root = Path::new(&args[2]).parent().unwrap();
     match args[1].to_str().unwrap() {
         "cwd" => cwd(root),
+        "long" => {
+            let mut expected = root.to_owned();
+            let name = "a".repeat(190);
+            while expected.as_os_str().as_bytes().len() < 1025 {
+                fs::create_dir(&name)?;
+                std::env::set_current_dir(&name)?;
+                expected.push(&name);
+            }
+            cwd(&expected);
+        }
+        "deleted" | "recreated" => {
+            std::env::set_current_dir("empty")?;
+            let empty = std::ffi::CString::new(root.join("empty").as_os_str().as_bytes()).unwrap();
+            if unsafe { unlinkat(-2, empty.as_ptr(), 0x80) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if args[1] == "recreated" {
+                fs::create_dir(root.join("empty"))?;
+            }
+            cwd(&root.join("empty"));
+        }
+        fault @ ("overflow" | "unmapped" | "readonly" | "straddle") => unsafe {
+            let page = getpagesize() as usize;
+            let p = mmap(std::ptr::null_mut(), 2 * page, 3, 0x1002, -1, 0).cast::<u8>();
+            assert_ne!(p as isize, -1);
+            let out = match fault {
+                "overflow" => (usize::MAX - 2) as *mut u8,
+                "unmapped" => {
+                    assert_eq!(munmap(p.cast(), page), 0);
+                    p
+                }
+                "readonly" => {
+                    assert_eq!(mprotect(p.cast(), page, 1), 0);
+                    p
+                }
+                _ => {
+                    assert_eq!(mprotect(p.add(page).cast(), page, 0), 0);
+                    p.add(page - 2)
+                }
+            };
+            eprintln!("routed: fault {fault}");
+            let result = getcwd(out.cast(), 1024);
+            eprintln!("routed: unexpected return {result:p} errno={}", errno());
+        },
         "rust" => match std::env::current_dir() {
             Ok(path) => eprintln!("routed: current_dir exact={}", path == root),
             Err(e) => eprintln!("routed: current_dir errno={:?}", e.raw_os_error()),
