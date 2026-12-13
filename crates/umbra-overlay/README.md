@@ -315,7 +315,7 @@ accesses storage.
 Three things a routed operation needs that an ABI-independent `FsOp` cannot
 carry travel together in `RoutedRequest`, bound with `set_routed_request` and
 consumed by `resolve` exactly like `set_readlink_buffer`: the descriptor number
-to answer an `Open` with, the tracee buffer a `Read` fills, and the bytes a
+to answer an `Open` with, the tracee buffer a `Read` or `GetCwd` fills, and the bytes a
 `Write` persists. The caller allocates the descriptor because it owns
 `ProcessContext::fds`; it reads the resulting binding back with
 `routed_descriptor` after `prepare` and inserts it only on observed success,
@@ -338,7 +338,7 @@ Refusals rather than wrong answers, in every case the engine cannot represent:
   cases; see #161.
 - A routed `Open` of a *writable* directory is refused: the descriptor could not
   keep the contract it would be handing out. A **read-only** directory open is
-  served -- `getattrlistbulk` is routed and answered from the merged view, with
+  served -- `getattrlistbulk` and `getdirentries64` use the merged view, with
   `fchdir` and both `close` forms beside it -- and a directory read on a
   descriptor that is not bound, or that is not a directory, answers
   `Deny(EBADF)`/`Deny(ENOTDIR)` rather than stopping the run.
@@ -878,7 +878,7 @@ containment failures stay `InvalidPath`.
 
 **The overflow is answered to the tracee as `ELOOP`, and the errno is what
 carries it — not the kind.** The refusal attaches `Errno(62)` to the error it
-raises (`engine.rs:1022`) and `Overlay::hidden_or` turns an errno-carrying
+raises in `resolve_path_follow` and `Overlay::hidden_or` turns an errno-carrying
 `SymlinkLoop` into `Ok(ResolvedAction::Deny(errno))`, which the supervisor
 answers through `deny_to_tracee`. That is
 [#177](https://github.com/invakid404/umbra/issues/177) item (a), giving the
@@ -922,7 +922,7 @@ alone and so still ends the run on a link loop.
 Tracee-visible errnos are produced at the refusal site instead, as
 `Ok(ResolvedAction::Deny(Errno(N)))` — the dominant idiom inside
 `Overlay::resolve`: `Errno(62)` for the `O_NOFOLLOW` symlink leaf at
-`engine.rs:2615`, and `Errno(45)` at `:2853` and `:3049`. Of `resolve`'s two
+the open check, and `Errno(45)` for unsupported timestamps and routed rewrites. Of `resolve`'s two
 outcomes only a `Deny` reaches `deny_to_tracee` and resumes the tracee; an `Err`
 does not.
 
@@ -974,6 +974,10 @@ executable regular-file MVP, not complete POSIX coverage.
 
 <!-- memoria:section id="validation" files="src/engine/tests.rs src/engine/tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Validation
+
+`cargo test -p umbra-overlay --lib routed_getcwd_moved_parent` moves a
+directory's parent and puts a replacement at the old name. The answer must be
+the new path with its terminating NUL. No live NFS fixture is needed.
 
 `cargo test -p umbra-overlay --lib chdir_origin_and_pending_operation`
 checks that a pending operation stops lookup, a materialized directory retains
