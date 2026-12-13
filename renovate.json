@@ -4,6 +4,9 @@
     "local>invakid404/renovate-config",
     "helpers:pinGitHubActionDigests"
   ],
+  "rebaseWhen": "conflicted",
+  "timezone": "UTC",
+  "schedule": ["* 20-23 * * *", "* 0-3 * * *", "* * * * 0,6"],
   "gitIgnoredAuthors": [
     "41898282+github-actions[bot]@users.noreply.github.com"
   ],
