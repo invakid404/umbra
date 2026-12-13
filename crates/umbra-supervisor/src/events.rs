@@ -1335,9 +1335,10 @@ impl Supervisor {
                         } else if start == 0 {
                             0
                         } else {
-                            // Darwin's measured continuation has a stream tag in
-                            // the high word and the entry index in the low word.
-                            // Each open description has its own single snapshot.
+                            // For the measured continuation, set the high word to 1
+                            // and use the consumed entry count in the low word.
+                            // The overlay keeps this cursor per task, exec
+                            // generation, descriptor and object.
                             (1u64 << 32) | start
                         };
                         self.platform.control.copyout_memory(
