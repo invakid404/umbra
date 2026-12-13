@@ -3,6 +3,10 @@
 use crate::unsupported;
 use umbra_core::Result;
 
+pub(crate) fn local_development(policy: umbra_core::PersistencePolicy, interpose: bool) -> bool {
+    !interpose && policy == umbra_core::PersistencePolicy::LocalDevelopment
+}
+
 pub(crate) const DESCRIPTOR_BYTES: usize = 144;
 pub(crate) const ATTRIBUTE_BYTES: usize = 248;
 pub(crate) const ACTION_STRIDE: usize = 1040;
@@ -378,6 +382,7 @@ pub(crate) fn decode_for_mode(
         return Err(unsupported("spawn unsupported attribute field 2"));
     }
     let flags = u16::from_le_bytes(attributes[..2].try_into().unwrap());
+    let local_flags = if local { 0x0400 | 0x0002 } else { 0 };
     for (bit, name) in [
         (0x0040, "SETEXEC"),
         (0x0080, "START_SUSPENDED"),
@@ -385,11 +390,11 @@ pub(crate) fn decode_for_mode(
         (0x0002, "SETPGROUP"),
         (0x0001, "RESETIDS"),
     ] {
-        if flags & bit != 0 && !(local && bit == 0x0002) {
+        if flags & bit & !local_flags != 0 {
             return Err(unsupported(format!("spawn unsupported attribute {name}")));
         }
     }
-    let unknown = flags & !(0x0002 | 0x0004 | 0x0008 | 0x4000);
+    let unknown = flags & !(local_flags | 0x0004 | 0x0008 | 0x4000);
     if unknown != 0 {
         return Err(unsupported(format!(
             "spawn unsupported attribute {:#06x}",
@@ -489,13 +494,97 @@ mod tests {
     }
 
     #[test]
+    fn session_local_flags() {
+        use umbra_core::PersistencePolicy::{LocalDevelopment, NfsClientFsync};
+        for layout in [&LEGACY, &CURRENT] {
+            for (policy, interpose, admitted) in [
+                (NfsClientFsync, true, false),
+                (NfsClientFsync, false, false),
+                (LocalDevelopment, true, false),
+                (LocalDevelopment, false, true),
+            ] {
+                for flags in [0x0400, 0x0404, 0x0402, 0x440e] {
+                    let result = group_request(
+                        layout,
+                        local_development(policy, interpose),
+                        flags,
+                        123,
+                        None,
+                    );
+                    println!(
+                        "session: {policy:?} interpose={interpose} flags={flags:#06x} {:?}",
+                        result.as_ref().map(|_| ())
+                    );
+                    if admitted {
+                        let mut expected = layout.baseline();
+                        expected[..2].copy_from_slice(&(flags | 0x0080).to_le_bytes());
+                        expected[12..16].copy_from_slice(&123i32.to_le_bytes());
+                        assert_eq!(result.unwrap().attributes, expected);
+                    } else {
+                        assert!(result.unwrap_err().to_string().contains("attribute SETSID"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_refusal_order() {
+        for layout in [&LEGACY, &CURRENT] {
+            for local in [false, true] {
+                for (flags, field, answer) in [
+                    (0x0402, Some(layout.kernel_prefix), "extension"),
+                    (0x0440, None, "attribute SETEXEC"),
+                    (0x0480, None, "attribute START_SUSPENDED"),
+                    (
+                        0x0403,
+                        None,
+                        if local {
+                            "attribute RESETIDS"
+                        } else {
+                            "attribute SETSID"
+                        },
+                    ),
+                    (
+                        0x2400,
+                        None,
+                        if local {
+                            "attribute 0x2000"
+                        } else {
+                            "attribute SETSID"
+                        },
+                    ),
+                    (
+                        0x0400,
+                        Some(16),
+                        if local {
+                            "attribute field 16"
+                        } else {
+                            "attribute SETSID"
+                        },
+                    ),
+                ] {
+                    let result = group_request(layout, local, flags, 123, field);
+                    println!(
+                        "session: local={local} flags={flags:#06x} {:?}",
+                        result.as_ref().map(|_| ())
+                    );
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        unsupported(format!("spawn unsupported {answer}")).to_string()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pgroup_mode_matrix() {
         for layout in [&LEGACY, &CURRENT] {
             for local in [false, true] {
                 for (flags, field, answer) in [
                     (0x0042, None, "attribute SETEXEC"),
                     (0x0082, None, "attribute START_SUSPENDED"),
-                    (0x0402, None, "attribute SETSID"),
                     (0x0002, Some(layout.kernel_prefix), "extension"),
                     (
                         0x0003,

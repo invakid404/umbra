@@ -149,7 +149,7 @@ The bounded packed-descriptor path admits kernel-only CLOSE, DUP2 and INHERIT
 file actions, plus initialized default attributes, SETSIGDEF, SETSIGMASK and
 CLOEXEC_DEFAULT. The supervisor authorizes each immutable plan against the
 parent's logical descriptor table. Actions touching virtual descriptors, OPEN,
-FCHDIR, FILEPORT_DUP2, RESETIDS, SETSID and other unadmitted extensions fail closed.
+FCHDIR, FILEPORT_DUP2, RESETIDS and other unadmitted extensions fail closed.
 
 In local development without interposition, SETPGROUP passes the requested
 process group to the kernel at spawn. Zero starts a group led by the child;
@@ -157,7 +157,14 @@ an existing group in the same session can take the child. The caller gets the
 kernel's error if the request fails. Umbra follows and retires the child by
 process identity even if its parent exits first. Routed runs refuse SETPGROUP.
 This does not grant the parent permission to signal the child (see #403).
-The full Codex E8 launch remains blocked, including its SETSID request.
+
+The same local path passes the new-session flag (0x0400, SETSID) to the
+kernel. The child leads its own session and group. With SETPGROUP too, the
+kernel returned EPERM for group zero and an unavailable group, and succeeded
+for the caller's own group in the measured cases. The run's checks follow the
+child and debugger by PID and start time through retirement or forced teardown.
+Routed, mounted and interposed launches still refuse SETSID. The routed Codex
+E8 request hits that refusal before its CHDIR action.
 
 CHDIR is admitted only in local development without interposition, with both
 provider and supervisor agreement. Mounted NFS, routed runs and interposed
@@ -505,12 +512,14 @@ The M1 mechanisms named in the tracker spec are all present:
     (`debugserver.cpp:589-606`; swift-6.3.2 source, and the shipped
     `lldb-2100.0.17.108` carries the same handler). umbra has sent the packet
     since M1; #193 added the check of its reply. This is what kills a tracee
-    that left an isolated run's session with its own `setsid()`, which the
+    that left an isolated run's session with its own `setsid()` or started in
+    a new session with SETSID, which the
     guardian's session sweep cannot reach
     ([umbra-isolation](../umbra-isolation/README.md)); if instead its tracer
     dies, the kernel kills it. debugserver's own `--kill-on-error` flag would
     only set the same value at startup, before any inferior exists, so umbra
-    does not pass it. No test injects a rejected handshake reply;
+    does not pass it. Losing the provider connection while a spawned child is
+    alive in its new session remains untested. No test injects a rejected handshake reply;
     every real connection exercises the `OK` path. Other detach
     routes inside debugserver are unaudited (#200).
 <!-- /memoria:section -->
@@ -833,6 +842,12 @@ exposed that; the raw-`svc` leg with high bits set in `x2` guards it.
 
 <!-- memoria:section id="provider-binary" files="src/main.rs" guidance="../../docs/guides/reviewing-provider-binary.md" -->
 ## Provider binary
+
+In `shutdown-witness` builds only, setting `UMBRA_SESSION_WATCH` adds held
+child and root exit records to `UMBRA_FIX_271_EVIDENCE_FILE`. Setting
+`UMBRA_SESSION_OBSERVER` starts the test group observer before the provider
+serves requests, with `UMBRA_SESSION_GROUP_LOG` as its required output path.
+Both probes are off by default.
 
 `src/main.rs` is the shipped `umbra-platform-macos` provider binary. It first
 validates any managed re-entry as a Provider parented by CleanupOwner. It calls
@@ -1226,6 +1241,24 @@ UMBRA_TEST_FIXTURE_PATH=<abs> UMBRA_TEST_REDIRECT_ROOT=<abs> \
 
 <!-- memoria:section id="test-coverage" files="tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Test coverage
+
+The live cases in `tests/session_spawn.rs` require macOS arm64, debugger permission and
+`UMBRA_INTEGRATION_REQUIRED=1`. Build the workspace binaries with
+`umbra-platform-macos/retirement-witness,umbra-platform-macos/shutdown-witness`
+and set `UMBRA_SESSION_CLI` to the absolute path of the built `umbra`.
+Run `cargo test -p umbra-platform-macos --features retirement-witness,shutdown-witness --test session_spawn -- --nocapture --test-threads=1`.
+The tests compare local and native answers, check private file readback
+after parent exit, and require confirmed child exit and debugger collection.
+The terminal and SID 1 cases check for HUP and CONT with stopped peers.
+The latter requires launchd's session; `UMBRA_REQUIRE_SID1=1` makes a
+different session a failure instead of skipping that case.
+The isolated `session_observer_timeout` control needs only macOS arm64 and
+Clang. It substitutes a simulated peer and requires the owner to continue
+and collect it after the observer's alarm.
+With the same prerequisites, `session_observer_error` simulates queue
+registration and read failures. It requires the observer to collect the
+simulated CLI, close the lifetime writer and collect the simulated owner
+in order, then exit 58 without reporting good samples.
 
 `tests/spawn_chdir.rs` runs on macOS ARM64 with debugger permission.
 The `Qualify local starting directory` step sets `UMBRA_INTEGRATION_REQUIRED=1`,

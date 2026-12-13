@@ -86,7 +86,32 @@ fn run() -> umbra_core::Result<()> {
     ))
 }
 fn main() {
-    if let Err(error) = run() {
+    // A SID 1 run has two groups. Start the inside observer here so its
+    // parent is already in the group and contributes no job-control edge.
+    #[cfg(feature = "shutdown-witness")]
+    let observer = std::env::var_os("UMBRA_SESSION_OBSERVER").map(|program| {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(program)
+            .arg(std::env::var_os("UMBRA_SESSION_GROUP_LOG").unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        child
+    });
+    let result = run();
+    #[cfg(feature = "shutdown-witness")]
+    if let Some(mut child) = observer {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+    if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
     }

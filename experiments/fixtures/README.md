@@ -396,9 +396,15 @@ does.
 first child, which waits on a pipe, sleeps 1 s and then spawns the helper with
 `POSIX_SPAWN_SETSID`, and the root writes the pipe and forks a second child at
 once, which only exits. Natively it completes and records
-`fork-window spawn result=0 completed=2`. Under umbra the SETSID spawn is
-refused on every profile, and a test probe keeps the second fork unenrolled
+`fork-window spawn result=0 completed=2`. In a routed run the SETSID spawn is
+refused, and a test probe keeps the second fork unenrolled
 across that refusal.
+
+`umbra-session-spawn` checks the local new-session flag (0x0400) against
+native answers. The child waits for the test to request a private file write
+and readback, then exits or triggers a RESETIDS refusal for forced teardown.
+`umbra-session-watch` checks for HUP and CONT with a stopped peer in the
+caller and provider groups.
 
 `umbra-test-child` gains two modes:
 

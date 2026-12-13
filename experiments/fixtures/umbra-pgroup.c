@@ -48,9 +48,9 @@ static void after_exit(int force) {
     dprintf(1, "pgroup: stored after parent exit pid=%d\n", getpid());
     if (force) {
         posix_spawnattr_t attr;
-        check(!posix_spawnattr_init(&attr) && !posix_spawnattr_setflags(&attr, 0x0400), "SETSID");
+        check(!posix_spawnattr_init(&attr) && !posix_spawnattr_setflags(&attr, POSIX_SPAWN_RESETIDS), "RESETIDS");
         posix_spawn(&pid, program, NULL, &attr, args, environ);
-        check(0, "SETSID returned");
+        check(0, "RESETIDS returned");
     }
 }
 

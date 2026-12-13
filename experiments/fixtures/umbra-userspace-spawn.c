@@ -827,7 +827,7 @@ static int overlap_parents(const char *root, const char *helper, int count) {
 
 /* #205: a refused spawn while a sibling fork is still unenrolled. The root
  * forks a first child, which waits on a pipe, sleeps 1 s, then spawns with
- * POSIX_SPAWN_SETSID (refused by umbra on every profile; natively it runs).
+ * POSIX_SPAWN_SETSID (refused in routed runs; natively it runs).
  * The root writes the pipe and forks a second child at once, which only
  * exits. Under umbra, the probe UMBRA_FIX_205_FORK_WINDOW_HOLD keeps the
  * second fork in its window until the first child's refusal tears the run

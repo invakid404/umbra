@@ -2905,8 +2905,8 @@ impl MacosTraceBackend {
         self.launched = true;
         // Same policy as the supervisor's local_descriptors flag. All
         // descendants of this launch share this backend.
-        self.local_development = !spec.policy.interpose
-            && spec.policy.persistence == PersistencePolicy::LocalDevelopment;
+        self.local_development =
+            crate::spawn::local_development(spec.policy.persistence, spec.policy.interpose);
         self.deadline = deadline;
         self.check_deadline()?;
         let tasks = self
@@ -3435,6 +3435,28 @@ impl MacosTraceBackend {
             }
         }
         child.install()?;
+        #[cfg(feature = "shutdown-witness")]
+        if kind == ChildKind::Spawn && std::env::var_os("UMBRA_SESSION_WATCH").is_some() {
+            let tracer = child.rsp.tracer_pid();
+            let identity = |pid| {
+                let before = umbra_isolation::census::verified_token(pid);
+                let info = bsd_info(pid)?;
+                let (token, sid) = umbra_isolation::census::verified_token(pid)?;
+                if before != Some((token, sid)) {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "pid":pid, "birth":[info.pbi_start_tvsec, info.pbi_start_tvusec],
+                    "version":umbra_isolation::sweep::token_version(&token),
+                    "sid":sid, "group":info.pbi_pgid, "parent":info.pbi_ppid
+                }))
+            };
+            umbra_platform::shutdown::witness(serde_json::json!({
+                "event":"session-held", "root":self.sessions[parent].id.0.native_id,
+                "spawn":self.sessions[parent].spawn.as_ref().map(|s| format!("{:?}", s.token)),
+                "birth":child.birth, "child":identity(pid), "debugger":identity(tracer)
+            }));
+        }
         child.policy_exec_generation = self.sessions[parent].policy_exec_generation;
         let event = TraceEvent::Child {
             parent: self.sessions[parent].id,
@@ -3823,7 +3845,18 @@ impl MacosTraceBackend {
             s.stopped = false;
             s.exit_report = Some(reply.clone());
             #[cfg(feature = "shutdown-witness")]
+            if s.parent.is_some() && std::env::var_os("UMBRA_SESSION_WATCH").is_some() {
+                umbra_platform::shutdown::witness(serde_json::json!({
+                    "event":"session-child-exit", "pid":s.id.0.native_id, "report":reply
+                }));
+            }
+            #[cfg(feature = "shutdown-witness")]
             if s.parent.is_none() {
+                if std::env::var_os("UMBRA_SESSION_WATCH").is_some() {
+                    umbra_platform::shutdown::witness(serde_json::json!({
+                        "event":"session-root-exit", "pid":s.id.0.native_id, "report":reply
+                    }));
+                }
                 crate::performance_observation::record(
                     "first_root_exit_observed",
                     Some(s.id.0.native_id),
@@ -4948,6 +4981,7 @@ fn log_teardown(report: &TeardownReport) {
     #[cfg(feature = "shutdown-witness")]
     umbra_platform::shutdown::witness(serde_json::json!({
         "event": "teardown-report",
+        "birth": report.identity,
         "pid": report.pid,
         "tracer": report.tracer,
         "unconfirmed": report.unconfirmed,

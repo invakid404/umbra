@@ -213,7 +213,7 @@ fn run(mode: &str) {
     }
     if mode == "force" {
         assert_eq!(output.status.code(), Some(1));
-        assert!(stderr.contains("spawn unsupported attribute SETSID"));
+        assert!(stderr.contains("spawn unsupported attribute RESETIDS"));
     } else {
         assert!(output.status.success());
     }

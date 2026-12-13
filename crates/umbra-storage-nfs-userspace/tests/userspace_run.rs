@@ -9869,9 +9869,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // Re-characterized for #404: the complete single_thread function and
     // Delivery::Fork and WaitPlan::Park arms are byte-identical to 6cc4e17e.
     // The refusal, writer-reopen check and runtime-witness limitation still apply.
+    // For #405 the complete single_thread function and the Delivery::Fork
+    // and WaitPlan::Park arms are byte-identical to 6cc4e17e. CI checks the
+    // runtime refusal and writer reopen with the same witness limitation.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("1efa8a660d4b6a94bf7ea363fc0509de237517b81f21d593d78dfc7dd9887809"),
+        Some("c41bd4d70b3c08a0ce8054f72590a89de44bd81a84fcf4774328b5e0b67ca2ea"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -11060,7 +11063,7 @@ fn fix_243_region_fault(fault: &str) {
 
 /// #205: a packed spawn refused while a sibling fork is still in its window.
 /// The root forks a first child, which spawns with `POSIX_SPAWN_SETSID` (refused
-/// on every profile), and at once a second child. The probe
+/// in routed runs), and at once a second child. The probe
 /// `UMBRA_FIX_205_FORK_WINDOW_HOLD` keeps the second fork in its window, its
 /// child unenrolled and spinning at the return gate, until the refusal tears
 /// the run down. The refusal must be exact, and nothing may outlive umbra:
