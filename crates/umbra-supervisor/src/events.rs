@@ -4074,6 +4074,63 @@ mod tests {
     }
 
     #[test]
+    fn twinsign_round3_lookup_admission() {
+        let mut h = crate::native_test_support::Harness::new(&[(b"file", b"contents")]);
+        let a = h.child(2);
+        let b = h.child(3);
+        let retired = h.child(4);
+        let c = h.child(5);
+        let path = BytePath::new(b"/file".to_vec()).unwrap();
+        let open = || FsOp::Open {
+            dir: DirRef::Cwd,
+            path: path.clone(),
+            flags: OpenFlags {
+                read: true,
+                ..OpenFlags::default()
+            },
+            mode: 0,
+        };
+        let lookup = |task: TaskId| TraceEvent::ScriptLookup {
+            task,
+            thread: ThreadId(task.0),
+            path: path.clone(),
+        };
+        h.entry_for(a, open()).unwrap();
+        assert!(matches!(
+            h.supervisor.native_admission.slot,
+            crate::native_admission::Slot::PreparedOwner(..)
+        ));
+        let mark = h.mark();
+        h.supervisor.handle_event(lookup(b)).unwrap();
+        h.supervisor.handle_event(lookup(retired)).unwrap();
+        h.entry_for(c, open()).unwrap();
+        h.supervisor
+            .handle_event(TraceEvent::ThreadExited {
+                task: retired,
+                thread: ThreadId(retired.0),
+            })
+            .unwrap();
+        assert!(h.resumes_since(mark).is_empty());
+        h.outcome_for(a, OperationOutcome::Success { return_value: 7 })
+            .unwrap();
+        let resumes = h.resumes_since(mark);
+        let peers: Vec<_> = resumes
+            .iter()
+            .filter(|r| r.thread != ThreadId(a.0))
+            .collect();
+        assert_eq!(
+            peers.iter().map(|r| r.thread).collect::<Vec<_>>(),
+            [ThreadId(b.0), ThreadId(c.0)]
+        );
+        assert!(matches!(
+            peers[0].mode,
+            ResumeMode::ScriptBase(umbra_core::ScriptView::Base)
+        ));
+        h.outcome_for(c, OperationOutcome::Success { return_value: 8 })
+            .unwrap();
+    }
+
+    #[test]
     fn f311_inheritance_preserves_context_with_held_entry() {
         use crate::native_admission::{Entry, Slot};
         for kind in [ChildKind::Spawn, ChildKind::Fork] {

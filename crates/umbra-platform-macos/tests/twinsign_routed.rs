@@ -41,3 +41,23 @@ fn twinsign_routed_round1_link() {
 fn twinsign_routed_round2_binary() {
     twinsign::view("binary", true);
 }
+
+#[test]
+fn twinsign_routed_round3_interp_control() {
+    twinsign::view("interp-control", true);
+}
+
+#[test]
+fn twinsign_routed_round3_interp_edit() {
+    twinsign::view("interp-edit", true);
+}
+
+#[test]
+fn twinsign_routed_round3_interp_only() {
+    twinsign::view("interp-only", true);
+}
+
+#[test]
+fn twinsign_routed_round3_directory() {
+    twinsign::view("directory", true);
+}

@@ -2651,3 +2651,23 @@ fn twinsign_round2_alias() {
 fn twinsign_round2_script_alias() {
     twinsign::view("script-alias", false);
 }
+
+#[test]
+fn twinsign_round3_interp_control() {
+    twinsign::view("interp-control", false);
+}
+
+#[test]
+fn twinsign_round3_interp_edit() {
+    twinsign::view("interp-edit", false);
+}
+
+#[test]
+fn twinsign_round3_interp_only() {
+    twinsign::view("interp-only", false);
+}
+
+#[test]
+fn twinsign_round3_directory() {
+    twinsign::view("directory", false);
+}

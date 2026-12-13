@@ -3,6 +3,7 @@
 #include <spawn.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -16,18 +17,22 @@ int main(int argc, char **argv) {
     if (!strncmp(argv[1], "view-", 5)) {
         const char *path = argv[2];
         const char *mode = argv[1] + 5;
-        int overwrite = !strcmp(mode, "overwrite") || !strcmp(mode, "through-link");
+        int interpreter = !strncmp(mode, "interp-", 7);
+        int directory = !strcmp(mode, "directory");
+        int overwrite = !strcmp(mode, "interp-edit") || !strcmp(mode, "overwrite") || !strcmp(mode, "through-link");
         int binary = !strcmp(mode, "binary") || !strcmp(mode, "rebuild");
         int link = !strcmp(mode, "link");
         if (link || !strcmp(mode, "swap") || !strcmp(mode, "rebuild")) {
             if (unlinkat(AT_FDCWD, path, 0)) { perror("twinsign: unlink"); return 90; }
         }
-        if (!strcmp(mode, "alias") || !strcmp(mode, "script-alias")) {
+        if (directory) {
+            if (mkdir(path, 0755)) { perror("twinsign: mkdir"); return 99; }
+        } else if (!strcmp(mode, "alias") || !strcmp(mode, "script-alias")) {
             const char *to = !strcmp(mode, "alias") ? "/usr/bin/true" : "replacement";
             if (symlinkat(to, AT_FDCWD, path)) { perror("twinsign: alias"); return 99; }
         } else if (link) {
             if (symlinkat("replacement", AT_FDCWD, path)) { perror("twinsign: link"); return 91; }
-        } else if (strcmp(mode, "control")) {
+        } else if (strcmp(mode, "control") && strcmp(mode, "interp-control")) {
             int out = open(path, O_WRONLY | (overwrite ? O_TRUNC : O_CREAT | O_EXCL), 0755);
             if (out < 0) { perror("twinsign: create"); return 92; }
             if (binary) {
@@ -43,11 +48,20 @@ int main(int argc, char **argv) {
             }
             if (close(out)) return 96;
         }
-        int fd = open(path, O_RDONLY);
-        char magic[2];
-        if (fd < 0 || read(fd, magic, 2) != 2 || close(fd)) { perror("twinsign: reopen"); return 97; }
-        printf("twinsign: %s sees %s\n", mode, !memcmp(magic, "#!", 2) ? "script" : "binary");
+        if (directory) {
+            printf("twinsign: directory created\n");
+        } else {
+            int fd = open(path, O_RDONLY);
+            char magic[2];
+            if (fd < 0 || read(fd, magic, 2) != 2 || close(fd)) { perror("twinsign: reopen"); return 97; }
+            printf("twinsign: %s sees %s\n", mode, !memcmp(magic, "#!", 2) ? "script" : "binary");
+        }
         fflush(stdout);
+        char script[4096];
+        if (interpreter) {
+            if (snprintf(script, sizeof(script), "%s/script", argv[3]) >= (int)sizeof(script)) return 99;
+            path = script;
+        }
         execv(path, args);
         int e = errno;
         printf("twinsign: exec errno=%d; continued\n", e);

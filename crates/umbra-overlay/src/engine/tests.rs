@@ -9758,8 +9758,23 @@ fn twinsign_base_script() {
     assert_eq!(base(&mut f, b"/script"), ScriptView::Modified);
     f.run(&symlink(b"script-link", b"script"));
     assert_eq!(base(&mut f, b"/script-link"), ScriptView::Modified);
-    assert_eq!(base(&mut f, b"/edited/child"), ScriptView::Unverified);
+
     assert_eq!(base(&mut f, b"/"), ScriptView::Unverified);
     f.process.root = bytes(b"/other");
     assert_eq!(base(&mut f, b"/absent"), ScriptView::Unverified);
+}
+
+#[test]
+fn twinsign_round3_non_files() {
+    let mut f = Fixture::new(&[]);
+    fs::create_dir(f.shadow_root.join("build")).unwrap();
+    fs::write(f.shadow_root.join("item"), b"#!").unwrap();
+    f.run(&symlink(b"dir", b"build"));
+    f.run(&symlink(b"link", b"item"));
+    let views = ["/build", "/item/child", "/dir", "/link/child"].map(|name| {
+        f.overlay
+            .base_script(&f.process, &bytes(name.as_bytes()))
+            .unwrap()
+    });
+    assert_eq!(views, [ScriptView::ShadowNonScript; 4]);
 }

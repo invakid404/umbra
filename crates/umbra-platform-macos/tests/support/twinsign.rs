@@ -408,7 +408,17 @@ pub fn view(mode: &str, routed: bool) {
     } else {
         work.join("program")
     };
-    let absent = matches!(mode, "binary" | "script" | "alias" | "script-alias");
+    let absent = matches!(
+        mode,
+        "binary" | "script" | "alias" | "script-alias" | "interp-only" | "directory"
+    );
+    let script = work.join("script");
+    let interpreter = mode.starts_with("interp-");
+    if interpreter {
+        fs::write(&script, format!("#!{}\nexit 37\n", target.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let original = interpreter.then(|| snapshot(&script));
     if mode == "script-alias" {
         let replacement = work.join("replacement");
         fs::write(&replacement, b"#!/bin/sh\nexit 37\n").unwrap();
@@ -448,13 +458,22 @@ pub fn view(mode: &str, routed: bool) {
     let names = audit(cache.path(), routed);
     assert_eq!(target.try_exists().unwrap(), !absent);
     assert_eq!(before, (!absent).then(|| snapshot(&target)));
-    let seen = if matches!(mode, "control" | "binary" | "rebuild" | "alias") {
+    let seen = if matches!(
+        mode,
+        "control" | "interp-control" | "binary" | "rebuild" | "alias"
+    ) {
         "binary"
     } else {
         "script"
     };
     let mut expected = format!("twinsign: {mode} sees {seen}\n");
-    let missing_binary = matches!(mode, "binary" | "alias");
+    if interpreter {
+        assert_eq!(original, Some(snapshot(&script)));
+    }
+    if mode == "directory" {
+        expected = "twinsign: directory created\n".into();
+    }
+    let missing_binary = matches!(mode, "binary" | "alias" | "directory");
     if missing_binary && !routed {
         expected.push_str("twinsign: exec errno=2; continued\n");
     }
@@ -467,15 +486,23 @@ pub fn view(mode: &str, routed: bool) {
         );
         assert!(!errors.contains("finished:"));
         assert_eq!(names, ["sandbox-exec", "twinsign"]);
-    } else if mode == "control" || missing_binary {
+    } else if matches!(mode, "control" | "interp-control") || missing_binary {
         assert!(out.status.success() && errors.contains("finished: Some(Code(0))"));
-        assert_eq!(names.contains(&"program".to_string()), mode == "control");
+        assert_eq!(names.contains(&"program".to_string()), !missing_binary);
     } else {
         assert_eq!(out.status.code(), Some(1));
-        assert!(errors.contains(&format!(
-            "cannot supervise script {}: modified in run",
-            target.display()
-        )));
+        assert!(
+            errors.contains(&format!("{}: modified in run", target.display())),
+            "{errors}"
+        );
+        if interpreter {
+            assert!(errors.contains(script.to_str().unwrap()));
+        } else {
+            assert!(errors.contains(&format!(
+                "cannot supervise script {}: modified in run",
+                target.display()
+            )));
+        }
         assert_eq!(names, ["sandbox-exec", "twinsign"]);
     }
 }
