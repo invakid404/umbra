@@ -76,7 +76,13 @@ fn check(mode: &str) {
     fs::create_dir_all(work.join("src")).unwrap();
     fs::create_dir(work.join("old")).unwrap();
     fs::create_dir(work.join("../locked")).unwrap();
-    fs::set_permissions(work.join("../locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let mode_bits = if mode.starts_with("review_owner_") {
+        fs::create_dir(work.join("../locked/child")).unwrap();
+        0o401
+    } else {
+        0o000
+    };
+    fs::set_permissions(work.join("../locked"), fs::Permissions::from_mode(mode_bits)).unwrap();
     fs::write(work.join("src/base"), "base").unwrap();
     fs::write(work.join("parent-only"), "parent").unwrap();
     symlink("workspace/src", work.join("../host-link")).unwrap();
@@ -199,5 +205,13 @@ cases!(
     chdir_first_failure,
     chdir_second_failure,
     chdir_bad_dup_first,
-    chdir_bad_dup_last
+    chdir_bad_dup_last,
+    chdir_review_root,
+    chdir_review_missing_parent,
+    chdir_review_owner_parent,
+    chdir_review_owner_child,
+    chdir_review_device,
+    chdir_review_device_child,
+    chdir_review_device_dup,
+    chdir_review_component
 );

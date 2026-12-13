@@ -150,6 +150,24 @@ int main(int argc, char **argv) {
         put("file");
         dir = IS("file") ? "file" : "file/x";
         want = ENOTDIR;
+    } else if (IS("review_root")) {
+        CHECK(snprintf(deep, sizeof deep, "/..%s/src", parent) < (int)sizeof deep);
+        dir = deep;
+    } else if (IS("review_missing_parent")) {
+        dir = "missing/../src";
+        want = ENOENT;
+    } else if (IS("review_owner_parent") || IS("review_owner_child")) {
+        CHECK(geteuid() != 0);
+        dir = IS("review_owner_parent") ? "../locked/.." : "../locked/child";
+        want = EACCES;
+    } else if (IS("review_device") || IS("review_device_child") || IS("review_device_dup")) {
+        dir = IS("review_device_child") ? "/dev/null/x" : "/dev/null";
+        if (IS("review_device_dup")) dup = -1;
+        want = dup ? EBADF : ENOTDIR;
+    } else if (IS("review_component")) {
+        memset(deep, 'x', 800);
+        dir = deep;
+        want = ENAMETOOLONG;
     } else if (IS("denied") || IS("denied_parent") || IS("denied_store")) {
         if (IS("denied_store")) CHECK(!mkdir("locked", 0400));
         dir = IS("denied_parent") ? "../locked/.." : IS("denied_store") ? "locked" : "../locked";
