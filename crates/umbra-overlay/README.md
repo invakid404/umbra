@@ -1133,7 +1133,9 @@ directories in place. Renamed or unlinked open-directory lifetime remains
 a limitation of path-based resolution.
 
 `starting_directory` walks a local spawn path through links and whiteouts
-without preparing a mutation. It returns the logical directory and the kernel
+without preparing a mutation. It asks the base to check search access to
+each selected directory before advancing, even for `..`. At the root, `..`
+stays there. The walk returns the logical directory and the kernel
 directory to use. For a materialized directory it selects the base only if
 the recorded origin still matches the base object. Without that proof it
 uses the visible store copy. A pending operation or recovery state stops the
