@@ -14,8 +14,8 @@ pub const ENTITLEMENTS: &str = include_str!("../ent.plist");
 // A policy version is part of both lookup identity and self-exec metadata.
 const TWIN_POLICY: &str = "trace-v2";
 
-/// Private tracing twins omit only `com.apple.quarantine`; all other copy
-/// metadata is retained and the original executable is never modified.
+/// Private tracing twins omit `com.apple.quarantine`. Copying and signing
+/// may drop ACLs or file flags. The original executable is never modified.
 fn download_origin_policy(twin: &Path, creating: bool) -> Result<()> {
     let path = CString::new(twin.as_os_str().as_bytes()).map_err(|e| {
         error(

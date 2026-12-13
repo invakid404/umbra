@@ -30,7 +30,7 @@ xcode-select --install   # if not already installed
 
 ### Ad-hoc re-signing of traced binaries
 
-The vendor `codex` 0.153.4 and `claude` 2.1.263 binaries tested in M0 had hardened runtime enabled and lacked the `com.apple.security.get-task-allow` entitlement, so Apple's AMFI denies debugger attach as-shipped. Umbra re-signs each binary it traces with an ad-hoc identity + `get-task-allow`, preserving the identifier and resetting signing options with `--options 0`, including hardened runtime. The private copy omits `com.apple.quarantine` while retaining other copy metadata. The signed twin is cached under:
+The vendor `codex` 0.153.4 and `claude` 2.1.263 binaries tested in M0 had hardened runtime enabled and lacked the `com.apple.security.get-task-allow` entitlement, so Apple's AMFI denies debugger attach as-shipped. Umbra re-signs each binary it traces with an ad-hoc identity + `get-task-allow`, preserving the identifier and resetting signing options with `--options 0`, including hardened runtime. The private copy omits `com.apple.quarantine`. Copying and signing may drop ACLs or file flags. The signed twin is cached under:
 
 ```
 ~/Library/Caches/umbra/twins/trace-v2-<sha256>/<basename>
