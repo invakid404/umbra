@@ -336,9 +336,12 @@ The M1 mechanisms named in the tracker spec are all present:
    For an absolute descendant `execve` or `posix_spawn`, Umbra reads up to
    512 bytes before signing. An executable script uses a twin of the
    interpreter, never a signed copy of the script. Umbra checks execute
-   access and asks the supervisor whether the run still sees the host file.
-   A run-only file, edit, replacement, whiteout or changed link stops the
-   run with the requested name. This is a lookup at launch, not a lock
+   access on both script and interpreter, including on a cache hit.
+   Before choosing a twin for a supervised descendant, Umbra asks whether
+   the run still sees the host file. A changed link, whiteout, run-only
+   script or replacement stops the run and names the requested path. This
+   includes replacing a binary with a script or with another binary.
+   This is a lookup at launch, not a lock
    against later changes. The interpreter opens the original spelling
    through the run. The first program and sandbox bootstrap still need
    executable images.
@@ -355,9 +358,10 @@ The M1 mechanisms named in the tracker spec are all present:
    In local development, if host lookup of an absolute `execve` or
    `posix_spawn` source returns `ENOENT`, the kernel receives an empty path.
    The caller gets `ENOENT` and can continue a PATH search. This includes
-   unchanged dangling links. A name created only in the run is refused. Other lookup
-   errors and failures building a twin still end the run. The first program,
-   bootstrap, mounted runs and routed runs still require a successful lookup.
+   unchanged dangling links. When a regular file exists only in the run,
+   a `#!` prefix stops the run as above. Otherwise the caller gets `ENOENT`
+   and can continue. Other lookup errors and failures building a twin still
+   end the run. The first program and bootstrap require a host image.
    Entitlements match `experiments/gate-1/ent.plist`; a copy is shipped as
    `ent.plist` alongside `src/`.
    Both the cache root and each digest folder are created with mode `0700`,

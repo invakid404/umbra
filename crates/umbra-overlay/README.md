@@ -1134,8 +1134,10 @@ a limitation of path-based resolution.
 
 `base_script` lets the supervisor check an absolute launch path without
 preparing a mutation. It follows base links and checks the final file in
-both local and routed runs. A shadow file, shadow link or whiteout returns
-false. A path absent from both views is unchanged, so the platform can
+both local and routed runs. Shadow links and whiteouts count as changes.
+For a regular shadow file the provider checks the first two bytes so it can
+report a non-script separately. An incomplete walk stays unverified.
+A path absent from both views is unchanged, so the platform can
 preserve a missing-path answer. The lookup binds no descriptor.
 
 `starting_directory` walks a local spawn path through links and whiteouts

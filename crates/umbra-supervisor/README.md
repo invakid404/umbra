@@ -240,7 +240,7 @@ or the floored interval leaves no timeout headroom before expiry.
 ## Event loop
 
 For `ScriptLookup`, the supervisor records the stopped thread, asks the
-namespace whether the requested path still has its base view and replies
+namespace to classify the requested path in the run and replies
 with `ScriptBase` on that thread. This happens before any packed spawn
 preparation. It neither prepares a write nor records a child.
 
