@@ -9872,9 +9872,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #405 the complete single_thread function and the Delivery::Fork
     // and WaitPlan::Park arms are byte-identical to 6cc4e17e. CI checks the
     // runtime refusal and writer reopen with the same witness limitation.
+    // For #409 the complete single_thread function and the Delivery::Fork
+    // and WaitPlan::Park arms match 8870699b byte for byte. The refusal
+    // and writer reopen checks retain the same runtime witness limitation.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("c41bd4d70b3c08a0ce8054f72590a89de44bd81a84fcf4774328b5e0b67ca2ea"),
+        Some("6ba8e5806e43bb61cc9b74a441521345698800dc7606d74473da1f8afe9521b1"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
