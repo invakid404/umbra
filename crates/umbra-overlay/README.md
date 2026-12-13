@@ -1135,9 +1135,9 @@ a limitation of path-based resolution.
 `base_script` lets the supervisor check an absolute launch path without
 preparing a mutation. It follows base and shadow links in both local and
 routed runs. For a shadow file or a file reached through a shadow link,
-the provider checks the first two bytes for `#!`. It reports a non-script
-or a dangling shadow link separately from a script or whiteout, without
-treating a changed link as an unchanged host path.
+the provider checks the first two bytes for `#!`. A shadow link that
+reaches no file, including a link to a whiteout, gets the non-script
+answer. A whiteout on the original path still counts as a change.
 A path absent from both views is unchanged, so the platform can
 preserve a missing-path answer. The lookup binds no descriptor.
 

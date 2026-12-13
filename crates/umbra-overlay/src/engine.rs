@@ -2847,7 +2847,6 @@ impl Overlay {
             .map(<[u8]>::to_vec)
             .collect();
         let mut links = 0;
-        let mut shadow_link = false;
         loop {
             let path = root(&parts.join(&b'/'))?;
             let (stat, shadow) = if let Some(stat) = self.shadow_stat(&path)? {
@@ -2856,7 +2855,9 @@ impl Overlay {
             } else {
                 if self.whiteouted(&path)? {
                     if let Some(view) = &mut script {
-                        **view = ScriptView::Modified;
+                        if **view != ScriptView::ShadowNonScript {
+                            **view = ScriptView::Modified;
+                        }
                     }
                     return Ok(Missing);
                 }
@@ -2868,11 +2869,9 @@ impl Overlay {
                 match absent(entry)? {
                     None => {
                         if let Some(base) = &mut script {
-                            **base = if shadow_link {
-                                ScriptView::ShadowNonScript
-                            } else {
-                                ScriptView::Base
-                            };
+                            if **base != ScriptView::ShadowNonScript {
+                                **base = ScriptView::Base;
+                            }
                         }
                         return Ok(Missing);
                     }
@@ -2882,7 +2881,7 @@ impl Overlay {
             };
             if let Some(base) = &mut script {
                 if stat.kind == ObjectKind::File && todo.is_empty() {
-                    **base = if !shadow && !shadow_link {
+                    **base = if !shadow && **base != ScriptView::ShadowNonScript {
                         ScriptView::Base
                     } else {
                         // Follow run-created aliases to classify their final file, but
@@ -2905,8 +2904,9 @@ impl Overlay {
                     return Ok(NotDirectory);
                 }
                 if shadow && stat.kind == ObjectKind::LogicalSymlink {
-                    shadow_link = true;
-                    **base = ScriptView::Modified;
+                    // A changed link with no final image keeps missing-host
+                    // handling. A final script or short read overrides this.
+                    **base = ScriptView::ShadowNonScript;
                 }
             }
             if stat.kind == ObjectKind::LogicalSymlink {
