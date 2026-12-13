@@ -3,10 +3,10 @@
 //!
 //! **Where these run.** The two `jobc_` cases check the sampler's selection and
 //! its log's line kinds without a run. The `isolation_reader_` cases use ordinary
-//! pipes and children without provider tracing. The provider cases
-//! starts real runs, so it needs the qualified host (debugger permission). It
-//! runs when `UMBRA_INTEGRATION_REQUIRED` or `UMBRA_TEST_ISOLATION` is set and
-//! is skipped otherwise. The `sid1_` cases
+//! pipes and children without provider tracing. The provider cases start real
+//! runs and need a qualified host (debugger permission). The `pgroup::` cases
+//! require `UMBRA_INTEGRATION_REQUIRED`. Other provider cases also accept
+//! `UMBRA_TEST_ISOLATION`. The `sid1_` cases
 //! also need launchd's session: CI's self-hosted runner, or locally a
 //! `launchctl submit` of this test binary. Elsewhere they skip, unless
 //! `UMBRA_REQUIRE_SID1` is set, which makes a session other than 1 a failure.
@@ -85,7 +85,7 @@ struct Built {
     observer: PathBuf,
 }
 
-/// The C fixture and the signal observer, compiled once per test process.
+/// The C fixtures and signal observer, compiled once per test process.
 fn built() -> &'static Built {
     static BUILT: OnceLock<Built> = OnceLock::new();
     BUILT.get_or_init(|| {

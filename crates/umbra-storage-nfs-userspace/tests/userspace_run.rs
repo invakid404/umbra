@@ -10004,6 +10004,7 @@ fn slate_c10_10_fork_helper_refusal() {
         b"ABCDEF"
     );
     assert_no_nfs_mount(&host, port, &[&run.workspace], "fork after");
+    // Routed SETPGROUP is refused, so this flag cannot move a child outside the sample.
     slate_assert_tracee_not_orphaned(&evidence.join("routed"));
     // Observe reopen separately; refusal runs need not be journalled complete.
     let reopened = slate_bounded(
@@ -10461,7 +10462,8 @@ fn slate_spawn_finish_reopen(spawn: &SlateSpawn, routed: &SlateRouted, unconfirm
 /// snapshots) is observed reparented to launchd (PPID 1), and the run's cleanup
 /// ends CLEAN: the harness reaped its direct child, and the run's group had no
 /// live member and no zombie at the final census. CLEAN does not prove the
-/// routed tracee itself was waited for.
+/// routed tracee itself was waited for. Routed SETPGROUP is refused, so a
+/// rank-11 spawn cannot leave the sampled group through this flag.
 ///
 /// Before the ordered teardown, refusals in the #186 arc left the tracee as a
 /// PPID-1 zombie in both sessions (E1/E2: 21/21 runs), and this assertion failed
