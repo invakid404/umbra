@@ -2850,11 +2850,10 @@ impl Overlay {
             if let Some(component) = todo.pop_front() {
                 match component.as_slice() {
                     b"" | b"." => {}
-                    b".." if parts.len() > boundary.len() => {
-                        parts.pop();
-                    }
                     b".." => {
-                        return Err(error(ErrorKind::InvalidPath, "parent escapes logical root"))
+                        if parts.len() > boundary.len() {
+                            parts.pop();
+                        }
                     }
                     _ => parts.push(component),
                 }
