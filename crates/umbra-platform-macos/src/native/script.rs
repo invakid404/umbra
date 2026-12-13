@@ -1,6 +1,9 @@
 //! Darwin descendant script dispatch. The caller stays stopped across the run lookup.
 use super::*;
-use std::process::Command;
+use std::{
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+};
 use umbra_platform::SyscallAbi;
 
 pub(super) struct Lookup {
@@ -19,47 +22,81 @@ enum File {
     Text(Vec<u8>),
 }
 
-// Keep the read and access checks inside the existing preparation watchdog. Use
-// access(2), not any-execute-bit: e.g. other-execute does not grant the owner
-// execution. Never open devices or wait on a FIFO. Output fits the helper pipe.
-const PROBE: &str = r#"
-use Fcntl qw(O_NONBLOCK);
-use filetest 'access';
-my $p = shift;
-unless (stat $p) { print $!{ENOENT} ? 'M' : 'U'; exit }
-unless (-f _) { print 'U'; exit }
-sysopen(my $f, $p, O_NONBLOCK) or do { print 'U'; exit };
-my @a = stat $f;
-my @b = stat $p;
-die unless @a && @b && $a[0]==$b[0] && $a[1]==$b[1] && -f $f;
-defined(sysread($f, my $h, 512)) or die;
-if ($h =~ /^(?:\xcf\xfa\xed\xfe|\xce\xfa\xed\xfe|\xfe\xed\xfa[\xce\xcf]|\xca\xfe\xba[\xbe\xbf]|[\xbe\xbf]\xba\xfe\xca)/) {print 'I'}
-elsif (!-x $p) {print 'D'}
-elsif ($a[2] & 06000) {print 'U'}
-else {print 'T',$h}
-"#;
-
-fn probe(
-    path: &Path,
-    deadline: Instant,
-    ledger: &umbra_platform::shutdown::Ledger,
-) -> Result<File> {
+// A single bounded read; never launch another helper or reserve another ledger
+// slot for ordinary binaries. Reject devices before opening and check the fd too.
+fn probe(path: &Path, deadline: Instant) -> Result<File> {
     check_time(deadline)?;
-    let out = cache::command_with_ledger(
-        Command::new("/usr/bin/perl")
-            .args(["-T", "-e", PROBE, "--"])
-            .arg(path),
-        deadline,
-        Some(ledger),
-    )?;
-    match out.stdout.as_slice() {
-        b"I" => Ok(File::Image),
-        b"M" => Ok(File::Missing),
-        b"D" => Ok(File::Denied),
-        b"U" => Ok(File::Unsupported),
-        [b'T', data @ ..] if data.len() <= 512 => Ok(File::Text(data.to_vec())),
-        _ => Err(error("script", "invalid header result")),
+    let meta = match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => m,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(File::Missing),
+        _ => return Ok(File::Unsupported),
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| error("script open", e))?;
+    let opened = file.metadata().map_err(|e| error("script metadata", e))?;
+    if !opened.is_file() || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+        return Ok(File::Unsupported);
     }
+    let mut data = [0; 512];
+    let len = file.read(&mut data).map_err(|e| error("script read", e))?;
+    check_time(deadline)?;
+    if matches!(
+        data[..len],
+        [0xcf | 0xce, 0xfa, 0xed, 0xfe, ..]
+            | [0xfe, 0xed, 0xfa, 0xce | 0xcf, ..]
+            | [0xca, 0xfe, 0xba, 0xbe | 0xbf, ..]
+            | [0xbe | 0xbf, 0xba, 0xfe, 0xca, ..]
+    ) {
+        return Ok(File::Image);
+    }
+    let name = cstr(path.as_os_str().as_bytes())?;
+    // SAFETY: name is a live NUL-terminated path. Check owner/ACL access, not
+    // whether some other user has an execute bit.
+    if unsafe { libc::access(name.as_ptr(), libc::X_OK) } != 0 {
+        return Ok(File::Denied);
+    }
+    if opened.mode() & 0o6000 != 0 {
+        return Ok(File::Unsupported);
+    }
+    Ok(File::Text(data[..len].to_vec()))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Vectors {
+    args: u64,
+    env: Option<u64>,
+}
+impl Vectors {
+    pub(super) fn apply(self, regs: &mut RegisterSet, slot: usize) -> Result<()> {
+        set(regs, slot, self.args)?;
+        if let Some(env) = self.env {
+            set(regs, slot + 1, env)?;
+        }
+        Ok(())
+    }
+}
+struct Expansion {
+    args: Vec<u8>,
+    env: Option<Vec<u8>>,
+}
+fn install(s: &mut Session, data: &[u8]) -> Result<u64> {
+    let address = s.allocate(data)?;
+    let mut pointers = Vec::new();
+    let mut offset = 0;
+    for arg in data.split_inclusive(|b| *b == 0) {
+        pointers.extend_from_slice(
+            &address
+                .checked_add(offset)
+                .ok_or_else(|| unsupported("vector address overflow"))?
+                .to_le_bytes(),
+        );
+        offset += arg.len() as u64;
+    }
+    pointers.extend_from_slice(&[0; 8]);
+    s.allocate(&pointers)
 }
 
 fn check_time(deadline: Instant) -> Result<()> {
@@ -134,16 +171,22 @@ fn expand(
     env: u64,
     line: &[&[u8]],
     path: &[u8],
+    insert: Option<&Path>,
     deadline: Instant,
-) -> Result<Vec<u8>> {
+) -> Result<Expansion> {
     // SAFETY: sysconf reads a scalar system limit without pointer arguments.
     let mut budget = usize::try_from(unsafe { libc::sysconf(libc::_SC_ARG_MAX) })
         .map_err(|_| unsupported("ARG_MAX unavailable"))?;
     let args = vector(memory, argv, &mut budget, deadline)?;
     let first = args.first().ok_or_else(|| unsupported("empty argv"))?;
-    if env != 0 {
-        vector(memory, env, &mut budget, deadline)?;
-    }
+    let mut vars = if env != 0 {
+        vector(memory, env, &mut budget, deadline)?
+    } else {
+        budget = budget
+            .checked_sub(8)
+            .ok_or_else(|| unsupported("environment exceeds ARG_MAX"))?;
+        Vec::new()
+    };
     budget += first.len() + 9;
     let mut data = Vec::new();
     for arg in line.iter().copied().chain([path]) {
@@ -157,7 +200,39 @@ fn expand(
         data.extend_from_slice(arg);
         data.push(0);
     }
-    Ok(data)
+    // A caller can supply a fresh environment. Only the run's published
+    // interposer may be inserted into a routed interpreter.
+    let mut env_data = None;
+    if let Some(lib) = insert {
+        let prefix = format!("{}=", interpose::INSERT_VARIABLE);
+        let mut entry = prefix.as_bytes().to_vec();
+        entry.extend_from_slice(lib.as_os_str().as_bytes());
+        let mut found = false;
+        for var in &vars {
+            if var.starts_with(prefix.as_bytes()) {
+                if found || *var != entry {
+                    return Err(unsupported("conflicting interpreter interposer"));
+                }
+                found = true;
+            }
+        }
+        if !found {
+            if budget < entry.len() + 9 {
+                return Err(unsupported("interpreter environment exceeds ARG_MAX"));
+            }
+            vars.push(entry);
+            let mut bytes = Vec::new();
+            for var in vars {
+                bytes.extend(var);
+                bytes.push(0);
+            }
+            env_data = Some(bytes);
+        }
+    }
+    Ok(Expansion {
+        args: data,
+        env: env_data,
+    })
 }
 
 fn refuse(path: &BytePath, reason: &str) -> UmbraError {
@@ -177,7 +252,7 @@ impl MacosTraceBackend {
         deadline: Instant,
     ) -> Result<bool> {
         let name = Path::new(OsStr::from_bytes(path.as_bytes()));
-        let file = probe(name, deadline, &self.ledger)?;
+        let file = probe(name, deadline).map_err(|e| refuse(path, &e.to_string()))?;
         if matches!(file, File::Image) {
             return Ok(false);
         }
@@ -253,11 +328,11 @@ impl MacosTraceBackend {
             return answer(&mut self.sessions[index], regs, libc::ENOEXEC);
         };
         let interpreter = Path::new(OsStr::from_bytes(line[0]));
-        let prepare = || -> Result<Option<(PathBuf, Vec<u8>)>> {
+        let prepare = || -> Result<Option<(PathBuf, Expansion)>> {
             if !interpreter.is_absolute() {
                 return Err(unsupported("relative interpreter"));
             }
-            match probe(interpreter, deadline, &self.ledger)? {
+            match probe(interpreter, deadline)? {
                 File::Text(_) => return Ok(None),
                 File::Image => (),
                 _ => return Err(unsupported("interpreter unavailable")),
@@ -269,6 +344,7 @@ impl MacosTraceBackend {
                 get(&regs, slot + 1)?,
                 &line,
                 path.as_bytes(),
+                self.interposer.as_ref().map(|(lib, _, _)| lib.as_path()),
                 deadline,
             )?;
             let twin = cache::launch_path(
@@ -294,20 +370,15 @@ impl MacosTraceBackend {
             return answer(&mut self.sessions[index], regs, libc::ENOEXEC);
         };
         let s = &mut self.sessions[index];
-        let address = s.allocate(&data).map_err(context)?;
-        let mut pointers = Vec::new();
-        let mut offset = 0;
-        for arg in data.split_inclusive(|b| *b == 0) {
-            pointers.extend_from_slice(
-                &address
-                    .checked_add(offset)
-                    .ok_or_else(|| refuse(&path, "argv overflow"))?
-                    .to_le_bytes(),
-            );
-            offset += arg.len() as u64;
-        }
-        pointers.extend_from_slice(&[0; 8]);
-        let argv = s.allocate(&pointers).map_err(context)?;
+        let argv = Vectors {
+            args: install(s, &data.args).map_err(context)?,
+            env: data
+                .env
+                .as_deref()
+                .map(|e| install(s, e))
+                .transpose()
+                .map_err(context)?,
+        };
         self.start_twin(index, thread, regs, twin, Some(argv))
             .map_err(context)
     }
@@ -362,7 +433,7 @@ mod tests {
         let mut mem = Memory(vec![0; 8192]);
         let line = [b"/bin/bash".as_slice(), b"-pu"];
         let expand_at =
-            |m: &mut Memory, argv, env| expand(m, argv, env, &line, b"/my link", deadline);
+            |m: &mut Memory, argv, env| expand(m, argv, env, &line, b"/my link", None, deadline);
         println!("twinsign: invalid, empty, >256 and oversized vectors");
         for argv in [0, 8, 8192, u64::MAX] {
             assert!(expand_at(&mut mem, argv, 0).is_err());
@@ -372,7 +443,7 @@ mod tests {
         }
         mem.0[4096] = b'x';
         let saved = mem.0.clone();
-        let data = expand_at(&mut mem, 8, 0).unwrap();
+        let data = expand_at(&mut mem, 8, 0).unwrap().args;
         assert_eq!(
             data,
             [

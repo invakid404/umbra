@@ -451,7 +451,7 @@ enum ReturnKind {
     },
     Spawn {
         pid_pointer: u64,
-        restore: Option<[u64; 3]>,
+        restore: Option<[u64; 4]>,
         twin: PathBuf,
     },
     PackedSpawn,
@@ -475,7 +475,7 @@ enum ReturnKind {
     /// `x16 = UMBRA_TRAP_NUMBER` that nothing covered, and the run died on an
     /// undecoded `SIGSYS`. That is the #116 shape, reached from a new direction.
     Exec {
-        restore: Option<[u64; 3]>,
+        restore: Option<[u64; 4]>,
         twin: PathBuf,
     },
 }
@@ -576,7 +576,7 @@ struct SpawnInFlight {
     directories: Option<Box<PreparedDirectories>>,
     plan: SpawnPlan,
     authorization: Option<SpawnAuthorization>,
-    argv: Option<u64>,
+    argv: Option<script::Vectors>,
     original: RegisterSet,
     returned: Option<RegisterSet>,
     caller_pid: u64,
@@ -2311,7 +2311,7 @@ impl MacosTraceBackend {
         thread: ThreadId,
         regs: RegisterSet,
         twin: PathBuf,
-        argv: Option<u64>,
+        argv: Option<script::Vectors>,
     ) -> Result<()> {
         let layout = self.spawn_profile.get(|| spawn_host::qualify().ok());
         let layout = layout.ok_or_else(|| unsupported("spawn ABI profile mismatch"))?;
@@ -2472,7 +2472,7 @@ impl MacosTraceBackend {
         let pid_offset = pending.snapshot.layout().pid_offset;
         let mut regs = pending.original.clone();
         if let Some(argv) = pending.argv {
-            set(&mut regs, 3, argv)?;
+            argv.apply(&mut regs, 3)?;
         }
         let mut path = pending.twin.as_os_str().as_bytes().to_vec();
         path.push(0);
@@ -2670,6 +2670,7 @@ impl MacosTraceBackend {
         set(&mut regs, 2, get(&pending.original, 2)?)?;
         if pending.argv.is_some() {
             set(&mut regs, 3, get(&pending.original, 3)?)?;
+            set(&mut regs, 4, get(&pending.original, 4)?)?;
         }
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         if self.probe_spawn_completion(index, "register-commit")? {
@@ -3842,7 +3843,7 @@ impl MacosTraceBackend {
         thread: ThreadId,
         mut regs: RegisterSet,
         twin: PathBuf,
-        argv: Option<u64>,
+        argv: Option<script::Vectors>,
     ) -> Result<()> {
         let number = get(&regs, 16)?;
         let slot = abi::path_slot(number)?;
@@ -3850,8 +3851,13 @@ impl MacosTraceBackend {
             return self.capture_spawn(index, thread, regs, twin, argv);
         }
         let restore = if let Some(argv) = argv {
-            let saved = [get(&regs, 1)?, get(&regs, 2)?, get(&regs, 3)?];
-            set(&mut regs, if number == 244 { 3 } else { 1 }, argv)?;
+            let saved = [
+                get(&regs, 1)?,
+                get(&regs, 2)?,
+                get(&regs, 3)?,
+                get(&regs, 4)?,
+            ];
+            argv.apply(&mut regs, if number == 244 { 3 } else { 1 })?;
             Some(saved)
         } else {
             None

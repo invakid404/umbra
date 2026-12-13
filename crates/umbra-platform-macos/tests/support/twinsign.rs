@@ -337,7 +337,17 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
         return;
     }
     match case {
-        "sh" => assert_eq!(names, ["sandbox-exec", "sh", "twinsign"]),
+        "sh" => {
+            let shell = fs::read_link("/private/var/select/sh").unwrap();
+            let mut expected = [
+                shell.file_name().unwrap().to_str().unwrap(),
+                "sandbox-exec",
+                "sh",
+                "twinsign",
+            ];
+            expected.sort();
+            assert_eq!(names, expected);
+        }
         "env" => assert_eq!(names, ["bash", "env", "sandbox-exec", "twinsign"]),
         _ => assert_eq!(names, ["bash", "sandbox-exec", "twinsign"]),
     }
