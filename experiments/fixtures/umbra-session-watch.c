@@ -5,6 +5,7 @@
 #include <sys/ioctl.h>
 #include <util.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -20,6 +21,47 @@ static volatile sig_atomic_t hup, cont;
 static void record(int sig) {
     if (sig == SIGHUP) ++hup;
     if (sig == SIGCONT) ++cont;
+}
+
+static pid_t collect(pid_t pid, int *status, int flags) {
+    pid_t got;
+    do {
+        got = waitpid(pid, status, flags);
+    } while (got < 0 && errno == EINTR);
+    return got;
+}
+
+// Only the observer holds the write end of the lifetime pipe. This owner
+// has no alarm and survives observer exit, including SIGALRM and SIGPIPE.
+static int own_peer(int ready, int lifetime) {
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    pid_t peer = FORK_PEER();
+    if (peer < 0) return 54;
+    if (!peer) {
+        close(ready);
+        close(lifetime);
+        raise(SIGSTOP);
+        _exit(0);
+    }
+    int status;
+    pid_t got = collect(peer, &status, WUNTRACED);
+    if (got != peer || !WIFSTOPPED(status)) return 55;
+    int ok = write(ready, &peer, sizeof peer) == sizeof peer;
+    close(ready);
+    if (ok) {
+        char unused;
+        ssize_t n;
+        do {
+            n = read(lifetime, &unused, 1);
+        } while (n < 0 && errno == EINTR);
+        ok = n == 0;
+    }
+    if (kill(peer, SIGCONT) && errno != ESRCH) {
+        kill(peer, SIGKILL);
+        ok = 0;
+    }
+    return collect(peer, &status, 0) == peer && status == 0 && ok ? 0 : 55;
 }
 
 static int jobs(int group, int peer) {
@@ -76,11 +118,29 @@ int main(int argc, char **argv) {
     raise(SIGCONT);
     if (hup != 1 || cont != 1) return 53;
     hup = cont = 0;
-    pid_t peer = FORK_PEER();
-    if (peer < 0) return 54;
-    if (!peer) { raise(SIGSTOP); _exit(0); }
+    int ready[2], lifetime[2];
+    if (pipe(ready) || pipe(lifetime) || fcntl(lifetime[1], F_SETFD, FD_CLOEXEC)) return 54;
+    pid_t owner = fork();
+    if (owner < 0) return 54;
+    if (!owner) {
+        close(ready[0]);
+        close(lifetime[1]);
+        _exit(own_peer(ready[1], lifetime[0]));
+    }
+    close(ready[1]);
+    close(lifetime[0]);
+    pid_t peer;
     int status;
-    if (waitpid(peer, &status, WUNTRACED) != peer || !WIFSTOPPED(status)) return 55;
+    ssize_t n;
+    do {
+        n = read(ready[0], &peer, sizeof peer);
+    } while (n < 0 && errno == EINTR);
+    close(ready[0]);
+    if (n != sizeof peer) {
+        close(lifetime[1]);
+        collect(owner, &status, 0);
+        return 55;
+    }
     int group = getpgrp(), before = jobs(group, peer);
     fprintf(log, "session: group=%d sid=%d jobs=%d positive=1\n", group, getsid(0), before);
     pid_t cli = -1;
@@ -89,7 +149,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
     } else {
         cli = fork();
-        if (!cli) { execv(argv[3], argv + 3); _exit(56); }
+        if (!cli) { close(lifetime[1]); execv(argv[3], argv + 3); _exit(56); }
     }
     int samples = 0, bad = before < 0 || (!inside && !before), code = 57;
     for (;;) {
@@ -108,8 +168,8 @@ int main(int argc, char **argv) {
             poll(NULL, 0, 2);
         }
     }
-    kill(peer, SIGCONT);
-    if (waitpid(peer, &status, 0) != peer || status) ++bad;
+    close(lifetime[1]);
+    if (collect(owner, &status, 0) != owner || status) ++bad;
     fprintf(log, "session: samples=%d bad=%d hup=%d cont=%d\n", samples, bad, hup, cont);
     return code;
 }
