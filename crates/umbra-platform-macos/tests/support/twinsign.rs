@@ -142,8 +142,10 @@ pub fn check(kind: &str, link: bool, routed: bool) {
         eprintln!("twinsign: requires the self-hosted integration job");
         return;
     }
-    let bin = env::current_exe().unwrap();
-    let bin = bin.parent().unwrap().parent().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_umbra-platform-macos"))
+        .parent()
+        .unwrap();
+    println!("twinsign: fixture directory {}", bin.display());
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let work = root.join("work");
