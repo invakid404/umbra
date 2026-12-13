@@ -89,12 +89,17 @@ Ordinary dependency graphs exclude this recorder; it is not a backend.
   closed backend enums are forbidden. Open provider IDs are configuration data;
   operation/event/error enums remain useful.
 - Native OS bindings and target-specific build settings stay in platform and
-  storage backends, with two exceptions. Core uses safe Unix descriptor APIs
+  storage backends, with three exceptions. Core uses safe Unix descriptor APIs
   for owned launch stdio and its private platform transfer. `umbra-isolation`
   holds managed process custody and the process-session bindings. Its guardian
   moves launchd runs into a fresh session before starting the worker and cleanup
   owner. That crate permits `unsafe`, and
   `umbra-cli` keeps `#![forbid(unsafe_code)]`.
+  On macOS only, `umbra-supervisor` may use `libc::O_SEARCH` and the safe
+  `rustix` APIs `open` and `statat` solely to check a long component of a
+  local spawn's starting directory. This check is read-only: it opens the
+  selected directory for search and looks up the bare name relative to it
+  without opening the entry or following a final symlink.
   Shared DTOs belong in core, and per-trait protocols/factories in the trait crate.
 - Conformance helpers belong with contracts and use fakes or injected trait objects.
   Tests obey the same dependency boundaries as production code except for the
