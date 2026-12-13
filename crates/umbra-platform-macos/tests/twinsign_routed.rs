@@ -21,3 +21,18 @@ fn twinsign_routed_actions() {
 fn twinsign_routed_link() {
     twinsign::check("exec", true, true);
 }
+
+#[test]
+fn twinsign_routed_round1_control() {
+    twinsign::view("control", true);
+}
+
+#[test]
+fn twinsign_routed_round1_swap() {
+    twinsign::view("swap", true);
+}
+
+#[test]
+fn twinsign_routed_round1_link() {
+    twinsign::view("link", true);
+}

@@ -152,12 +152,20 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
     fs::create_dir(&work).unwrap();
     let launcher = bin.join("twinsign");
     let edit = matches!(kind, "edit" | "replace");
+    let denied = root.join("twinsign");
+    if case == "warm" {
+        fs::copy(&launcher, &denied).unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::read(&denied).unwrap(), fs::read(&launcher).unwrap());
+    }
     let source = match case {
         "bash" | "link" => bin.join("twinsign.sh"),
         _ => {
             let path = work.join("script");
+            let warm = format!("#!{}\n", denied.display());
             let nested = format!("#!{}\n", bin.join("twinsign.sh").display());
             let line = match case {
+                "warm" => warm.as_str(),
                 "nested" => nested.as_str(),
                 "sh" | "denied" | "changed" => "#!/bin/sh\n",
                 "env" => "#!/usr/bin/env bash\n",
@@ -193,56 +201,9 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
     }
     let inputs = [&launcher, &source, &script];
     let before = inputs.map(|p| snapshot(p));
-    let mut run = Command::new(bin.join("umbra"));
-    let registry = root.join("registry.json");
-    run.arg("run")
-        .arg("--registry")
-        .arg(&registry)
-        .arg("--workspace")
-        .arg(&work);
-    let mut caps = vec![
-        "sandboxed-stopped-launch-v1",
-        "experimental-syscall-rewrite-v1",
-    ];
-    let storage = if routed {
-        caps.push("experimental-userspace-interpose-v1");
-        run.arg("--state-dir").arg(&state);
-        let endpoint = env::var("UMBRA_NFS_RAW_FIXTURE").unwrap();
-        let (host, port) = endpoint.rsplit_once(':').unwrap();
-        let config = json!({
-            "host": host.as_bytes(), "port": port.parse::<u16>().unwrap(),
-            "export": b"umbra", "run_parent": b"runs", "root_anchor": b"root",
-            "control_anchor": b"control", "deadline": {"millis": 10000}
-        });
-        provider(
-            bin,
-            "umbra-storage-nfs-userspace",
-            &["userspace-nfsv4-v1", "experimental-userspace-routing-v1"],
-            Some(config),
-        )
-    } else {
-        run.arg("--local-dev");
-        provider(
-            bin,
-            "umbra-storage-local",
-            &["local-development-v1", "experimental-open-rewrite-v1"],
-            Some(json!(bytes(&state))),
-        )
-    };
-    let config = json!({
-        "timeout_ms": if routed {14999} else {29999},
-        "providers": {
-            "platform": provider(bin, "umbra-platform-macos", &caps, Some(json!({"twin_cache": cache.path()}))),
-            "journal": provider(bin, "umbra-journal-file", &[], None),
-            "storage": storage
-        }
-    });
-    fs::write(&registry, config.to_string()).unwrap();
-    let actual = run
-        .args(["--experimental", "--"])
-        .args(args)
-        .output()
-        .unwrap();
+    let started = std::time::Instant::now();
+    let actual = supervised(bin, &root, &work, &state, cache.path(), routed, args);
+    println!("twinsign: elapsed {:?}", started.elapsed());
     for (layer, result) in [("native", &native), ("supervised", &actual)] {
         println!(
             "twinsign: {layer} {:?} stdout={:?} stderr={:?}",
@@ -276,7 +237,7 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
     }
     let errno = match case {
         "text" | "nested" => Some(libc::ENOEXEC),
-        "denied" => Some(libc::EACCES),
+        "denied" | "warm" => Some(libc::EACCES),
         "missing" => Some(libc::ENOENT),
         _ => None,
     };
@@ -366,5 +327,137 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
         } else {
             "finished: Some(Code(0)) after 2 process exits"
         }));
+    }
+}
+
+fn supervised(
+    bin: &Path,
+    root: &Path,
+    work: &Path,
+    state: &Path,
+    cache: &Path,
+    routed: bool,
+    args: [&Path; 4],
+) -> std::process::Output {
+    let mut run = Command::new(bin.join("umbra"));
+    let registry = root.join("registry.json");
+    run.arg("run")
+        .arg("--registry")
+        .arg(&registry)
+        .arg("--workspace")
+        .arg(work);
+    let mut caps = vec![
+        "sandboxed-stopped-launch-v1",
+        "experimental-syscall-rewrite-v1",
+    ];
+    let storage = if routed {
+        caps.push("experimental-userspace-interpose-v1");
+        run.arg("--state-dir").arg(&state);
+        let endpoint = env::var("UMBRA_NFS_RAW_FIXTURE").unwrap();
+        let (host, port) = endpoint.rsplit_once(':').unwrap();
+        let config = json!({
+            "host": host.as_bytes(), "port": port.parse::<u16>().unwrap(),
+            "export": b"umbra", "run_parent": b"runs", "root_anchor": b"root",
+            "control_anchor": b"control", "deadline": {"millis": 10000}
+        });
+        provider(
+            bin,
+            "umbra-storage-nfs-userspace",
+            &["userspace-nfsv4-v1", "experimental-userspace-routing-v1"],
+            Some(config),
+        )
+    } else {
+        run.arg("--local-dev");
+        provider(
+            bin,
+            "umbra-storage-local",
+            &["local-development-v1", "experimental-open-rewrite-v1"],
+            Some(json!(bytes(state))),
+        )
+    };
+    let config = json!({
+        "timeout_ms": if routed {14999} else {29999},
+        "providers": {
+            "platform": provider(bin, "umbra-platform-macos", &caps, Some(json!({"twin_cache": cache}))),
+            "journal": provider(bin, "umbra-journal-file", &[], None),
+            "storage": storage
+        }
+    });
+    fs::write(&registry, config.to_string()).unwrap();
+    run.args(["--experimental", "--"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+pub fn view(mode: &str, routed: bool) {
+    if env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
+        return;
+    }
+    let bin = Path::new(env!("CARGO_BIN_EXE_umbra-platform-macos"))
+        .parent()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let cache = tempfile::tempdir_in(&root).unwrap();
+    // The workspace admission scan rejects pre-existing symlinks.
+    let target = if mode == "link" {
+        root.join("program")
+    } else {
+        work.join("program")
+    };
+    let absent = matches!(mode, "binary" | "script");
+    if mode == "link" {
+        let replacement = root.join("replacement");
+        fs::write(&replacement, b"#!/bin/sh\nexit 37\n").unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("/usr/bin/true", &target).unwrap();
+    } else if !absent {
+        fs::copy("/usr/bin/true", &target).unwrap();
+    }
+    let before = (!absent).then(|| snapshot(&target));
+    let kind = format!("view-{mode}");
+    let start = std::time::Instant::now();
+    let out = supervised(
+        bin,
+        &root,
+        &work,
+        &root.join("state"),
+        cache.path(),
+        routed,
+        [&bin.join("twinsign"), Path::new(&kind), &target, &work],
+    );
+    let errors = String::from_utf8_lossy(&out.stderr);
+    println!(
+        "twinsign: {mode} elapsed {:?} exit {:?} stdout={} stderr={errors}",
+        start.elapsed(),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let names = audit(cache.path(), routed);
+    assert_eq!(target.try_exists().unwrap(), !absent);
+    assert_eq!(before, (!absent).then(|| snapshot(&target)));
+    let seen = if matches!(mode, "control" | "binary" | "rebuild") {
+        "binary"
+    } else {
+        "script"
+    };
+    let mut expected = format!("twinsign: {mode} sees {seen}\n");
+    if mode == "binary" {
+        expected.push_str("twinsign: exec errno=2; continued\n");
+    }
+    assert_eq!(out.stdout, expected.as_bytes());
+    if matches!(mode, "control" | "binary") {
+        assert!(out.status.success() && errors.contains("finished: Some(Code(0))"));
+        assert_eq!(names.contains(&"program".to_string()), mode == "control");
+    } else {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(errors.contains(&format!(
+            "cannot supervise script {}: modified in run",
+            target.display()
+        )));
+        assert_eq!(names, ["sandbox-exec", "twinsign"]);
     }
 }

@@ -2602,3 +2602,43 @@ fn twinsign_nested_exec() {
 fn twinsign_nested_spawn() {
     twinsign::compare("spawn", "nested", false);
 }
+
+#[test]
+fn twinsign_round1_warm_exec() {
+    twinsign::compare("exec", "warm", false);
+}
+
+#[test]
+fn twinsign_round1_warm_spawn() {
+    twinsign::compare("spawn", "warm", false);
+}
+
+#[test]
+fn twinsign_round1_control() {
+    twinsign::view("control", false);
+}
+
+#[test]
+fn twinsign_round1_swap() {
+    twinsign::view("swap", false);
+}
+
+#[test]
+fn twinsign_round1_link() {
+    twinsign::view("link", false);
+}
+
+#[test]
+fn twinsign_round1_binary() {
+    twinsign::view("binary", false);
+}
+
+#[test]
+fn twinsign_round1_script() {
+    twinsign::view("script", false);
+}
+
+#[test]
+fn twinsign_round1_rebuild() {
+    twinsign::view("rebuild", false);
+}

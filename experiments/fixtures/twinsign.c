@@ -13,6 +13,42 @@ int main(int argc, char **argv) {
     strcpy(cwd + 7, argv[3]);
     char *args[] = {"discard", argv[1], "two words", "end", NULL};
     char *env[] = {cwd, "TOKEN=twin", "PATH=/bin", NULL};
+    if (!strncmp(argv[1], "view-", 5)) {
+        const char *path = argv[2];
+        const char *mode = argv[1] + 5;
+        int binary = !strcmp(mode, "binary") || !strcmp(mode, "rebuild");
+        int link = !strcmp(mode, "link");
+        if (link || !strcmp(mode, "swap") || !strcmp(mode, "rebuild")) {
+            if (unlinkat(AT_FDCWD, path, 0)) { perror("twinsign: unlink"); return 90; }
+        }
+        if (link) {
+            if (symlinkat("replacement", AT_FDCWD, path)) { perror("twinsign: link"); return 91; }
+        } else if (strcmp(mode, "control")) {
+            int out = open(path, O_WRONLY | O_CREAT | O_EXCL, 0755);
+            if (out < 0) { perror("twinsign: create"); return 92; }
+            if (binary) {
+                int in = open("/usr/bin/false", O_RDONLY);
+                char buf[8192];
+                ssize_t n;
+                while ((n = read(in, buf, sizeof(buf))) > 0)
+                    if (write(out, buf, n) != n) return 93;
+                if (n < 0 || close(in)) return 94;
+            } else {
+                const char text[] = "#!/bin/sh\nexit 37\n";
+                if (write(out, text, sizeof(text)-1) != sizeof(text)-1) return 95;
+            }
+            if (close(out)) return 96;
+        }
+        int fd = open(path, O_RDONLY);
+        char magic[2];
+        if (fd < 0 || read(fd, magic, 2) != 2 || close(fd)) { perror("twinsign: reopen"); return 97; }
+        printf("twinsign: %s sees %s\n", mode, !memcmp(magic, "#!", 2) ? "script" : "binary");
+        fflush(stdout);
+        execv(path, args);
+        int e = errno;
+        printf("twinsign: exec errno=%d; continued\n", e);
+        return e == ENOENT ? 0 : 98;
+    }
     int replace = !strcmp(argv[1], "replace");
     int edit = replace || !strcmp(argv[1], "edit");
     if (edit) {
