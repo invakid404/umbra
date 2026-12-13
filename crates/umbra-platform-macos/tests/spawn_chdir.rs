@@ -76,7 +76,7 @@ fn check(mode: &str) {
     fs::create_dir_all(work.join("src")).unwrap();
     fs::create_dir(work.join("old")).unwrap();
     fs::create_dir(work.join("../locked")).unwrap();
-    fs::set_permissions(work.join("../locked"), fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(work.join("../locked"), fs::Permissions::from_mode(0o000)).unwrap();
     fs::write(work.join("src/base"), "base").unwrap();
     fs::write(work.join("parent-only"), "parent").unwrap();
     symlink("workspace/src", work.join("../host-link")).unwrap();
