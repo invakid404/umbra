@@ -491,18 +491,12 @@ pub fn view(mode: &str, routed: bool) {
         assert_eq!(names.contains(&"program".to_string()), !missing_binary);
     } else {
         assert_eq!(out.status.code(), Some(1));
-        assert!(
-            errors.contains(&format!("{}: modified in run", target.display())),
-            "{errors}"
-        );
-        if interpreter {
-            assert!(errors.contains(script.to_str().unwrap()));
+        let subject = if interpreter {
+            format!("script {}: interpreter {}", script.display(), target.display())
         } else {
-            assert!(errors.contains(&format!(
-                "cannot supervise script {}: modified in run",
-                target.display()
-            )));
-        }
+            format!("program {}", target.display())
+        };
+        assert!(errors.contains(&format!("cannot supervise {subject}: modified in run")), "{errors}");
         assert_eq!(names, ["sandbox-exec", "twinsign"]);
     }
 }
