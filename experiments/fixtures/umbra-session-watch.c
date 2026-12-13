@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,10 +98,12 @@ int main(int argc, char **argv) {
             if (foreground < 0) return 50;
             if (foreground) {
                 close(gate[0]);
-                if (setpgid(foreground, foreground) || tcsetpgrp(slave, foreground) ||
-                    write(gate[1], "G", 1) != 1) return 50;
+                signal(SIGPIPE, SIG_IGN);
+                int ok = !setpgid(foreground, foreground) && !tcsetpgrp(slave, foreground)
+                         && write(gate[1], "G", 1) == 1;
+                close(gate[1]); // EOF releases the child on setup failure.
                 int result;
-                if (waitpid(foreground, &result, 0) != foreground || !WIFEXITED(result)) return 50;
+                if (collect(foreground, &result, 0) != foreground || !ok || !WIFEXITED(result)) return 50;
                 return WEXITSTATUS(result);
             }
             close(gate[1]);
@@ -148,26 +151,28 @@ int main(int argc, char **argv) {
     fprintf(log, "session: group=%d sid=%d jobs=%d positive=1\n", group, getsid(0), before);
     pid_t cli = -1;
     int queue = -1;
+    int failed = 0;
     if (inside) {
         puts("ready");
         fflush(stdout);
     } else {
-        cli = fork();
-        if (!cli) { close(lifetime[1]); execv(argv[3], argv + 3); _exit(56); }
+        queue = kqueue();
+        if (queue >= 0) cli = fork();
+        if (!cli) { close(queue); close(lifetime[1]); execv(argv[3], argv + 3); _exit(56); }
+        failed = cli < 0;
         if (cli > 0) {
-            queue = kqueue();
             struct kevent change;
             EV_SET(&change, cli, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-            if (queue < 0 || kevent(queue, &change, 1, NULL, 0, NULL) < 0) {
-                if (queue < 0 || errno != ESRCH) return 58;
-                // The CLI exited before registration. Collect it below.
+            if (kevent(queue, &change, 1, NULL, 0, NULL) < 0) {
+                failed = errno != ESRCH;
+                // ESRCH: the CLI exited before registration.
                 close(queue);
                 queue = -1;
             }
         }
     }
     int samples = 0, bad = before < 0 || (!inside && !before), code = 57;
-    for (;;) {
+    while (!failed) {
         int count = jobs(group, peer);
         if (count < 0 || (before > 0 && !count)) ++bad;
         before = count;
@@ -176,20 +181,41 @@ int main(int argc, char **argv) {
         if (inside) {
             if (poll(&p, 1, 2) > 0) { code = 0; break; }
         } else {
-            if (cli < 0) break;
             if (queue >= 0) {
+                // Reserve the last second of the original alarm for cleanup.
+                if (clock_gettime_nsec_np(CLOCK_MONOTONIC) + 1000000000ULL >= deadline) {
+                    failed = 1;
+                    break;
+                }
                 struct kevent event;
                 const struct timespec interval = {.tv_nsec = 2000000};
                 int n = kevent(queue, NULL, 0, &event, 1, &interval);
                 if (!n || (n < 0 && errno == EINTR)) continue;
-                if (n < 0 || (event.flags & EV_ERROR) || !(event.fflags & NOTE_EXIT)) break;
+                failed = n < 0 || (event.flags & EV_ERROR) || !(event.fflags & NOTE_EXIT)
+                         || event.ident != (uintptr_t)cli || event.filter != EVFILT_PROC;
             }
-            if (collect(cli, &status, 0) == cli && WIFEXITED(status)) code = WEXITSTATUS(status);
             break;
         }
     }
+    if (queue >= 0) close(queue);
+    if (cli > 0) {
+        // Even without exit notifications let the CLI finish its own teardown.
+        pid_t got;
+        while ((got = collect(cli, &status, WNOHANG)) == 0) {
+            if (clock_gettime_nsec_np(CLOCK_MONOTONIC) + 1000000000ULL >= deadline) {
+                failed = 1;
+                kill(cli, SIGKILL);
+                got = collect(cli, &status, 0);
+                break;
+            }
+            sched_yield();
+        }
+        if (got != cli || !WIFEXITED(status)) failed = 1;
+        else code = WEXITSTATUS(status);
+    }
     close(lifetime[1]);
-    if (collect(owner, &status, 0) != owner || status) ++bad;
+    if (collect(owner, &status, 0) != owner || status) failed = 1;
+    if (failed) return 58; // No usable samples, even if a nonzero CLI exit was expected.
     fprintf(log, "session: samples=%d bad=%d hup=%d cont=%d\n", samples, bad, hup, cont);
     return code;
 }
