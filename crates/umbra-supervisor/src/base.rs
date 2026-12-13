@@ -332,6 +332,17 @@ fn not_found(operation: &str, path: &Path, e: std::io::Error) -> UmbraError {
 }
 
 impl Base for HostReadOnlyBase {
+    fn can_search(&self, directory: &PhysicalPath) -> Result<bool> {
+        // Looking up the directory itself checks only its parent. Ask the
+        // kernel to traverse it, including permission class and ACL checks.
+        let path = Path::new(std::ffi::OsStr::from_bytes(directory.0.as_bytes())).join(".");
+        match fs::metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+            Err(e) => Err(io_error("base.search", &path, e)),
+        }
+    }
+
     fn mounts(&self) -> &[umbra_core::special_mount::Mount] {
         &self.mounts
     }

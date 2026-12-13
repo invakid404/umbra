@@ -243,6 +243,10 @@ pub trait Base: Send {
     }
     /// Inspect an anchored logical object, returning NotFound for absence.
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat>;
+    /// Test search access to the selected directory before consuming `..`.
+    fn can_search(&self, _directory: &PhysicalPath) -> Result<bool> {
+        Err(unsupported("base cannot check local search access"))
+    }
     /// Read a logical target without following the final component.
     fn read_link(&mut self, _path: &StoragePath) -> Result<BytePath> {
         Err(unsupported("base does not expose logical symlink targets"))
@@ -307,6 +311,13 @@ impl StorageBase {
     }
 }
 impl Base for StorageBase {
+    #[cfg(all(test, unix))]
+    fn can_search(&self, directory: &PhysicalPath) -> Result<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::OsStr::from_bytes(directory.0.as_bytes());
+        Ok(std::path::Path::new(path).join(".").is_dir())
+    }
+
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat> {
         let stat = self.storage.stat(&self.context, path)?;
         logical_stat(self.storage.as_mut(), &self.context, stat)
@@ -2844,7 +2855,21 @@ impl Overlay {
             if stat.kind != ObjectKind::Directory {
                 return Ok(NotDirectory);
             }
-            if stat.mode & 0o111 == 0 {
+            let origin = if !shadow {
+                Some(stat.object_id)
+            } else if let Some(id) = self.local_directory_origins.get(&stat.object_id).copied() {
+                absent(self.base().stat(&path))?
+                    .filter(|base| base.kind == ObjectKind::Directory && base.object_id == id)
+                    .map(|base| base.object_id)
+            } else {
+                None
+            };
+            let directory = if origin.is_some() {
+                self.base().physical_path(&path)?
+            } else {
+                physical(&self.config()?.binding.root, &path)?
+            };
+            if !self.base().can_search(&directory)? {
                 return Ok(Denied);
             }
             if let Some(component) = todo.pop_front() {
@@ -2859,23 +2884,10 @@ impl Overlay {
                 }
                 continue;
             }
-            let origin = if !shadow {
-                Some(stat.object_id)
-            } else if let Some(id) = self.local_directory_origins.get(&stat.object_id).copied() {
-                absent(self.base().stat(&path))?
-                    .filter(|base| base.kind == ObjectKind::Directory && base.object_id == id)
-                    .map(|base| base.object_id)
-            } else {
-                None
-            };
             return Ok(Found(crate::StartingDirectory {
                 logical: logical(&path)?,
                 object: stat.object_id,
-                physical: if origin.is_some() {
-                    self.base().physical_path(&path)?
-                } else {
-                    physical(&self.config()?.binding.root, &path)?
-                },
+                physical: directory,
                 kernel_object: origin.unwrap_or(stat.object_id),
             }));
         }
