@@ -26,7 +26,7 @@ static int track_close(int fd) {
     return close(fd);
 }
 static pid_t fake_wait(pid_t pid, int *status, int flags) {
-    if (flags || !((pid == CLI && stage == 0) || (pid == OWNER && stage == 2))) _exit(81);
+    if ((flags & ~WNOHANG) || !((pid == CLI && stage == 0) || (pid == OWNER && stage == 2))) _exit(81);
     ++stage;
     *status = pid == CLI ? 1 << 8 : 0;
     if (stage == 3) puts("session: collected CLI, closed writer, collected owner");
@@ -54,7 +54,7 @@ static int fake_event(int registering) {
 #define read(fd, buf, size) (*(buf) = PEER, (ssize_t)(size))
 #define sysctl(mib, count, rows, size, in, len) ((void)(mib), fake_jobs(rows, size))
 #define waitpid fake_wait
-#define kill(pid, sig) abort()
+#define kill(pid, sig) (abort(), -1)
 #define kqueue() 1000
-#define kevent(q, change, count, event, n, timeout) fake_event(count)
+#define kevent(q, change, count, event, n, timeout) ((void)(timeout), fake_event(count))
 #include "umbra-session-watch.c"
