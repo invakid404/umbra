@@ -82,7 +82,11 @@ fn check(mode: &str) {
     } else {
         0o000
     };
-    fs::set_permissions(work.join("../locked"), fs::Permissions::from_mode(mode_bits)).unwrap();
+    fs::set_permissions(
+        work.join("../locked"),
+        fs::Permissions::from_mode(mode_bits),
+    )
+    .unwrap();
     fs::write(work.join("src/base"), "base").unwrap();
     fs::write(work.join("parent-only"), "parent").unwrap();
     symlink("workspace/src", work.join("../host-link")).unwrap();
