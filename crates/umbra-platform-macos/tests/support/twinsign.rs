@@ -352,7 +352,7 @@ fn supervised(
     ];
     let storage = if routed {
         caps.push("experimental-userspace-interpose-v1");
-        run.arg("--state-dir").arg(&state);
+        run.arg("--state-dir").arg(state);
         let endpoint = env::var("UMBRA_NFS_RAW_FIXTURE").unwrap();
         let (host, port) = endpoint.rsplit_once(':').unwrap();
         let config = json!({
