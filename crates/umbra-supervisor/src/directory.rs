@@ -19,7 +19,7 @@
 //! `resolve`, in the supervisor's process. The production `SyscallAbi` is an IPC
 //! proxy holding an `Rc<RefCell<Client>>` to a provider *executable*, so it is
 //! neither `Send` nor in this address space, and no encoder that reached for it
-//! could satisfy the bound. The wire format therefore lives in
+//! could satisfy the bound. The bulk attribute wire format therefore lives in
 //! `umbra_platform::dirents`, which both this crate and the macOS backend
 //! depend on -- one format, two readers, rather than the two-implementations
 //! hazard that `StatEncoder` and `SyscallAbi::encode_stat` are still an example
@@ -110,6 +110,11 @@ pub struct DirectoryBuffer(Arc<Mutex<Option<(IoBuffer, bool)>>>);
 
 impl DirectoryBuffer {
     /// Bind the buffer this `ReadDir` must be answered into.
+    pub fn set(&self, buffer: IoBuffer) -> Result<()> {
+        self.bind(buffer, false)
+    }
+
+    /// Bind a bulk attribute or dirent output buffer for this call.
     pub(crate) fn bind(&self, buffer: IoBuffer, refill: bool) -> Result<()> {
         *self
             .0

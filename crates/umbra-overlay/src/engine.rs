@@ -3157,9 +3157,8 @@ impl NamespaceResolver for Overlay {
                 // served is the read-only open `fts` issues -- measured
                 // `O_RDONLY|O_DIRECTORY|O_NONBLOCK|O_CLOEXEC`.
                 //
-                // Everything *else* on a virtual dirfd is still refused by the
-                // kernel, unchanged: `getdirentries`(196)/(344),
-                // `opendir`/`readdir`/`closedir`, `getdirentriesattr`(222) and
+                // `readdir` refills with getdirentries64 (344). The legacy
+                // `getdirentries`(196), `getdirentriesattr`(222) and
                 // `listxattr`(240) reach a number the kernel does not know.
                 // `TRACED_STUBS`'s own doc comment records why that matters:
                 // routing one member of a refused set makes the *next* member

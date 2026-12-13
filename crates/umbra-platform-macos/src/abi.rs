@@ -286,8 +286,8 @@ pub enum Delivery {
 /// * The four directory-read rows were added together because `ls` needs all
 ///   four and no fewer, and each was measured on this host rather than assumed
 ///   reachable. `getattrlistbulk`(461) is the directory read `fts` actually
-///   issues -- `__getdirentries64`(344) is **never called** on the normal path,
-///   only inside the fallback a failed 461 triggers. `fchdir`(13) is needed not
+///   issues. Separately, `readdir` uses `__getdirentries64`(344), installed
+///   for routed runs only. `fchdir`(13) is needed not
 ///   because `ls` moves the working directory (measured: it does not -- see
 ///   `13` in `decode_entry`) but because once the opens are routed its operand
 ///   is a *virtual* descriptor, which the kernel would answer `EBADF`.

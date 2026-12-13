@@ -122,7 +122,9 @@ Strict remote persistence remains refused, and no fencing is qualified.
 a run, a supervised command over it cannot have its file operations serviced by
 rewriting a syscall's path operand, so umbra loads an interposer into the tracee
 and services `open`, `read`, `write` and `close` itself, through the overlay and
-that client. `touch`, `cat`, `mkdir` and `ls` work over it too, routed through
+that client. Routed programs can query their logical working directory, iterate
+merged directory entries and hold shared locks within the run. `touch`, `cat`,
+`mkdir` and `ls` work over it too, routed through
 the tracer rather than the interposer. The userspace-routing CI job proves all of it against
 the same Ganesha container on the macOS runner: an end-to-end
 create/write/close/reopen/read/compare for the toy, the four standard utilities

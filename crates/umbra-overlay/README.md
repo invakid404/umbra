@@ -94,11 +94,19 @@ new resolutions are blocked while a transaction is pending.
   duplicate base names, and returns repeatable session/directory-bound cursors.
   Existing pages retain their snapshot across later mutations. Snapshot storage is
   in memory and retained for the session; bounded snapshot eviction is future work.
+- Routed `FsOp::GetCwd` checks the directory and ancestor identities pinned at
+  launch or a successful directory change. A shadow copy of a base directory
+  retains its origin. A removed directory stays deleted after recreation.
+  A move within a verified parent can be located by identity; an unresolved
+  location stops the run. Directory rename itself still requires subtree
+  materialisation and remains refused.
 - `FsOp::ReadDir` validates its tracked directory descriptor and uses an injected
   `DirectoryEncoder` to translate merged entries into native records and writes to
   the stopped syscall's buffer. Install it with `set_directory_encoder`. The core
   `FsOp` has no buffer address or native directory layout, so this boundary must be
-  supplied by the caller's ABI adapter. The overlay checks output bounds and whole
+  supplied by the caller's ABI adapter. Darwin refills include `.` and `..`
+  and return bytes; bulk attribute reads return a record count.
+  The overlay checks output bounds and whole
   entry progress, retains a snapshot per task/exec-generation/fd/object, and
   advances only after observed success and commit. **The snapshot is evicted when
   that descriptor is closed**, in `commit` rather than at resolve, because a

@@ -3045,7 +3045,7 @@ fn a_mkdir_on_an_existing_directory_answers_eexist() {
 ///
 /// **The fixture uses `unlinkat(AT_FDCWD, dir, AT_REMOVEDIR)` and the choice is
 /// load-bearing.** Bare `rmdir`(2) has no `TRACED_STUBS` row and is not one of
-/// the interposer's four entries, so it is intercepted by neither mechanism: it
+/// the interposer's entries, so it is intercepted by neither mechanism: it
 /// reaches the kernel against a path whose shadow object has no host existence
 /// and answers `ENOENT`. A case written that way would look like an ordinary
 /// error and would measure nothing at all about this refusal. The fixture's own
@@ -6078,7 +6078,7 @@ fn a_routed_fsync_on_a_routed_descriptor_is_answered_ebadf() {
 /// is not. So what the refusal isolates is *positional*, not reading. The
 /// descriptor is umbra's and the data is reachable through it, and the two
 /// spellings are served by **different mechanisms, not by one table**: `read`
-/// is one of the four functions the interposer replaces, `fstat`(339) below is
+/// is one of the functions the interposer replaces, `fstat`(339) below is
 /// reached through a `TRACED_STUBS` breakpoint, and `pread` has **neither** --
 /// no interposer entry and no row. "Not interposed" is not the same as "not
 /// routed", which is the distinction `umbra_interpose.c`'s own LIMITS block
@@ -6729,7 +6729,7 @@ fn assert_nofollow_symlink_leaf_was_answered_eloop(run: &Run, host: &str, port: 
 /// `a_rust_file_set_len_on_a_routed_descriptor_is_answered_ebadf` under umbrella
 /// #165, and this case asserts the stage it reached rather than that errno --
 /// see `assert_walk_composed_through_to_set_len`. The mechanism is the kernel's,
-/// not a refusal: `ftruncate` is in neither the interposer's four replaced
+/// not a refusal: `ftruncate` is in neither the interposer's replaced
 /// symbols nor `abi::TRACED_STUBS`, so it reaches the kernel bare and the kernel
 /// has never heard of a descriptor above the fence.
 ///
@@ -7020,9 +7020,7 @@ fn the_routed_open_flag_decoder_admits_every_o_search_combination_including_bare
 /// This is the classification half of a measurement whose behavioural half
 /// cannot be shipped. Enumerated here by reading the two tables as text, because
 /// both are literal arrays and a keyword grep over either is exactly the kind of
-/// evidence that has been wrong in this file before: the interposer's array is
-/// four entries long and the only `open`/`read`/`write`/`close` in it are the
-/// replacements themselves.
+/// evidence that has been wrong in this file before.
 ///
 /// MEASURED CONSEQUENCE, EXECUTED at this pin with an audit probe that is
 /// deliberately not shipped: an in-run `mkfifo` answers `ENOENT`(2) and the host
@@ -7072,14 +7070,14 @@ fn mkfifo_is_in_neither_the_interposed_set_nor_the_traced_stubs() {
         .split_once("};")
         .expect("the interpose array is terminated")
         .0;
-    // Exactly five symbols are replaced, including public GETFD-only fcntl.
+    // The public cwd and shared-lock shims do not handle special-file creation.
     // Count them rather than trusting the number: the sibling fixture's doc comment claimed an
     // "interposer's refused descriptor-relative set" that has never existed,
     // and this is the assertion that would have caught it.
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
-        5,
-        "the interposer no longer replaces exactly five symbols, so every claim \
+        7,
+        "the interposer no longer replaces exactly seven symbols, so every claim \
          in this group about what is kernel-bare needs re-measuring"
     );
     for call in ["mkfifo", "mknod"] {
@@ -7509,14 +7507,14 @@ fn stat_and_lstat_and_the_getdirentries_fallback_are_kernel_bare() {
         .split_once("};")
         .expect("the interpose array is terminated")
         .0;
-    // Exactly five symbols are replaced, including public GETFD-only fcntl.
+    // The public cwd and shared-lock shims do not handle path metadata.
     // Count them rather than trusting the number: no path metadata operation
     // is interposed, and
     // this is the assertion that catches the first one that is.
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
-        5,
-        "the interposer no longer replaces exactly five symbols, so every claim \
+        7,
+        "the interposer no longer replaces exactly seven symbols, so every claim \
          in this group about what is kernel-bare needs re-measuring"
     );
     for call in ["stat", "lstat", "getdirentries", "readlink"] {

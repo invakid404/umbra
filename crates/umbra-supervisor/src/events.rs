@@ -777,7 +777,7 @@ impl Supervisor {
         //
         // Local cwd publication runs below before this native-answer gate.
         // Observed local close prunes provenance without changing its answer.
-        // **The set grew from one call to four and the ownership test is unchanged.**
+        // The same ownership test covers the routed getdirentries64 refill.
         // `fstat` was the first call breakpointed at a libc stub rather than
         // interposed; `getattrlistbulk`, `fchdir` and the two `close` forms
         // joined it for the same reason -- `fts` issues all of them from inside
@@ -789,7 +789,7 @@ impl Supervisor {
         // This is also what keeps `/bin/ls` working on the rewrite-backed
         // registries, where it already worked before this slice: those runs have
         // no `descriptor_floor`, so `umbra_owns_descriptor` is false for every
-        // descriptor and all four calls resume into the kernel exactly as they
+        // descriptor and these calls resume into the kernel exactly as they
         // did when they were not breakpointed at all.
         //
         // **That sentence was false when it was first written, and what made it
@@ -799,11 +799,11 @@ impl Supervisor {
         // which runs before this test. So the refusal fired for every descriptor
         // in the process, on runs with no floor at all, and `ls -l`/`-t`/`-i`/
         // `-p`/`-S`/`-F`/`-s`/`-n` went from exit 0 on `--local-dev` to a
-        // stopped run. The invariant now holds for all four because the
+        // stopped run. The invariant now holds because the
         // attribute refusal moved *below* this test, to
         // `unserved_directory_request`. Anything later that can refuse a
         // breakpointed call before this point breaks it again, and the way to
-        // tell is that the four calls have no other gate: this is it.
+        // tell is that these calls have no other ownership gate: this is it.
         let local_descriptors = self.budget.as_ref().is_some_and(|b| b.local_descriptors);
         #[cfg(target_os = "macos")]
         if local_descriptors {
