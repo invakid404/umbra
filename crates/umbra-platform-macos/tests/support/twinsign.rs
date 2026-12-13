@@ -33,7 +33,7 @@ fn snapshot(path: &Path) -> (u64, u32, Vec<u8>, Vec<u8>, std::process::Output) {
     )
 }
 
-fn audit(cache: &Path, routed: bool) {
+fn audit(cache: &Path, routed: bool) -> Vec<String> {
     let mut names = Vec::new();
     let mut interposed = false;
     for folder in fs::read_dir(cache).unwrap() {
@@ -118,7 +118,7 @@ fn audit(cache: &Path, routed: bool) {
     names.sort();
     println!("twinsign: verified {names:?} interposer={interposed}");
     assert_eq!(interposed, routed);
-    assert_eq!(names, ["bash", "sandbox-exec", "twinsign"]);
+    names
 }
 
 fn provider(bin: &Path, name: &str, caps: &[&str], options: Option<Value>) -> Value {
@@ -194,7 +194,7 @@ pub fn check(kind: &str, link: bool, routed: bool) {
             bin,
             "umbra-storage-nfs-userspace",
             &["userspace-nfsv4-v1", "experimental-userspace-routing-v1"],
-            Some(json!(serde_json::to_vec(&config).unwrap())),
+            Some(config),
         )
     } else {
         run.arg("--local-dev");
@@ -248,8 +248,9 @@ pub fn check(kind: &str, link: bool, routed: bool) {
     assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
     assert_eq!(script.canonicalize().unwrap(), source);
     let errors = String::from_utf8_lossy(&actual.stderr);
-    audit(cache.path(), routed);
-    assert!(!errors.contains("missing twin entitlement"));
+    let names = audit(cache.path(), routed);
+    assert!(!errors.contains("missing twin entitlement"), "{errors}");
+    assert_eq!(names, ["bash", "sandbox-exec", "twinsign"]);
     if routed {
         // Qualified only up to the device refusal tracked in #368.
         assert_eq!(actual.stdout, request.as_bytes());
