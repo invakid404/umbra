@@ -1717,6 +1717,15 @@ jobs:
           } 2>&1 | tee "$proof"
           # A fixture guard can return without exercising a caller. Require
           # the markers printed only after the child and store checks.
+          for case in routed_getlk_reports_unlocked routed_getpath_returns_logical_name \
+              routed_private_readonly_mapping routed_shared_mapping_ends_run \
+              routed_writable_mapping_ends_run routed_dup_shares_position \
+              routed_dup2_replaces_descriptor routed_dup2_redirects_stdout; do
+            grep -Fq "test $case ... " "$proof"
+          done
+          for case in getlk getpath map mapshared mapwrite dup dup2 redirect; do
+            grep -Fxq "routed: $case verified" "$proof"
+          done
           for case in routed_dev_null routed_dev_random routed_seek_offsets \
               routed_pread_preserves_position routed_rust_seek routed_seek_shared_position \
               routed_seek_pread_copy_up routed_seek_whiteout_ends_run \
@@ -1727,8 +1736,8 @@ jobs:
           for case in dev_null dev_random lseek pread seek shared copy whiteout chunks badbuf; do
             grep -Fxq "routed: $case verified" "$proof"
           done
-          grep -Fxq 'routed: C14-01 connect error 1802, database, sidecars, empty lock and clean resume verified' "$proof"
-          grep -Fxq 'routed: C14-02 connect error 14, database, sidecars, empty lock and clean resume verified' "$proof"
+          grep -Fxq 'routed: C14-01 connect error 3850, database, sidecars, absent lock and clean resume verified' "$proof"
+          grep -Fxq 'routed: C14-02 connect error 3850, database, sidecars, absent lock and clean resume verified' "$proof"
 
       - name: K2 enforced fchmodat refusal
         run: |
