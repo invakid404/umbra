@@ -150,8 +150,8 @@ its invocation's current endpoints.
 Foreground terminal reads from fd 2 are supported. Background terminal reads
 from fd 2, and now stdin, encounter the existing fatal `T15` stop and CLI exit 1;
 stdin previously returned EOF. Job-control stop/continue parity is deferred.
-Routed opening of `/dev/tty` remains unsupported; local devfs pathname operations
-now receive native handling. `pty_t1_local_terminal_read_uses_devfs` opens the
+Routed scripts can now pass the `/dev/tty` open through to the kernel.
+Local devfs pathname operations receive native handling. `pty_t1_local_terminal_read_uses_devfs` opens the
 local `/dev/tty`, polls successfully and reads the harness's six input bytes;
 it requires the same qualified macOS host as the other `isolation` pty cases.
 Terminal-mode changes are not newly qualified. Existing

@@ -967,8 +967,9 @@ flags. A target below 4096 reserves a kernel slot with a pipe read end. Public
 close drops the binding, clears alias routing and frees the slot for reuse. A
 traced internal close of that alias stops the run before partial cleanup.
 The public stdout write and restore control passes, but
-shell `echo` can still report a write error. Exec and packed spawn with a
-live low alias stop the run. The public wrappers cannot intercept every
+shell `echo` can still report a write error. Exec and spawn with a
+live low alias stop the run, even without spawn attributes or file actions.
+Fork keeps the aliases and their shared file position. The public wrappers cannot intercept every
 libc-internal operation. No concurrent replacement guarantee is qualified.
 
 Opening `/dev` or `/dev/fd` as a directory follows the ordinary routed path.

@@ -1786,10 +1786,10 @@ jobs:
           # the markers printed only after the child and store checks.
           grep -Fq 'test routed_dev_missing_parent ... ' "$proof"
           grep -Fxq 'routed: dev_missing_parent verified' "$proof"
-          for case in routed_directory_dup_bulk routed_directory_dup_exec; do
+          for case in routed_directory_dup_bulk routed_directory_dup_exec routed_low_alias_plain_spawn; do
             grep -Fq "test $case ... " "$proof"
           done
-          for case in dirbulk direxec; do
+          for case in dirbulk direxec lowspawn; do
             grep -Fxq "routed: $case verified" "$proof"
           done
           for case in routed_directory_dup_position routed_directory_dup2_position \

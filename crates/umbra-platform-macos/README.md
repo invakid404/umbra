@@ -1397,8 +1397,10 @@ compare direct calls with supervised launches. Both self-hosted jobs install
 The local cases check child exit 37, native errors and named refusals.
 A run-only binary or link to a binary must return `ENOENT` and let the
 local caller continue. A run-only link to a script must stop the run by name.
-The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. Shell launches
-reach the known `/dev/tty` refusal. The run-only binary or directory must end the run
+The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. The four script
+cases check native output and exit status: direct and linked exec exit 37;
+spawn with or without file actions waits for 37 and exits zero.
+The run-only binary or directory must end the run
 with the missing `twin source` error. Both suites check that an unchanged
 host binary runs and a replacement is refused. With the same script,
 the unchanged `true` interpreter exits zero; replacing it or creating it

@@ -450,6 +450,11 @@ impl Supervisor {
                 // The child is stopped before its first instruction; count it
                 // exactly once even if ThreadStarted arrives for it separately.
                 if !self.state.processes.processes.contains_key(&child.0) {
+                    // Plain posix_spawn has no preparation event. Its new image
+                    // loses the interposer's low aliases just as exec does.
+                    if kind == umbra_core::ChildKind::Spawn {
+                        self.check_image_aliases(parent)?;
+                    }
                     self.track_process(child.0, Some(parent));
                     self.inherit_descriptors(parent, child.0, kind)?;
                     if let Some(records) = self.local_descriptors.get(&parent).cloned() {

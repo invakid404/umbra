@@ -430,8 +430,8 @@ onto itself leaves its flags intact. For a routed source and a target below
 4096, the interposer reserves the kernel slot with a pipe read end. The
 supervisor tracks the alias in the process descriptor table. Public close
 releases the binding and reservation and clears the routing bit. Either traced
-internal close stub stops the run on this alias before partial release. Exec and packed
-spawn with an active low alias are refused because a new image loses the
+internal close stub stops the run on this alias before partial release. Exec and
+spawn (plain or packed) with an active low alias are refused because a new image loses the
 interposer's alias set. The public write and restore sequence is tested;
 libc-internal writes and concurrent replacement are outside that result.
 
