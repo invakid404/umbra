@@ -483,6 +483,30 @@ fn native_resume_replay_has_nothing_to_restore() {
     ));
 }
 #[test]
+fn routed_device_freezes_relative_link_target_before_handoff() {
+    use umbra_core::{RoutedRequest, TracedFd};
+    use umbra_overlay::NamespaceSession;
+
+    let mut f = Fixture::with_routing(mounts(), true);
+    let link = f.base_root.join("dev/input");
+    std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+    let before = f.record_count();
+    f.overlay
+        .set_routed_request(RoutedRequest {
+            descriptor: Some(Ok(TracedFd(10000))),
+            read_buffer: None,
+            write_bytes: None,
+        })
+        .unwrap();
+    let action = f.resolve(&open(b"dev/input", read_flags())).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("/ordinary/file", &link).unwrap();
+    assert_eq!(host_path(action), b"/dev/null");
+    assert_eq!(f.record_count(), before);
+    assert_eq!(f.mutation_count(), 0);
+}
+
+#[test]
 fn local_only_gate_preserves_routed_behavior() {
     use umbra_core::{RoutedRequest, TracedFd};
     use umbra_overlay::NamespaceSession;

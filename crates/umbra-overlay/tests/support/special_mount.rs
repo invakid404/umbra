@@ -286,6 +286,10 @@ pub struct Fixture {
 }
 impl Fixture {
     pub fn new(mounts: Vec<Mount>) -> Self {
+        Self::with_routing(mounts, false)
+    }
+
+    pub fn with_routing(mounts: Vec<Mount>, routed: bool) -> Self {
         let base_dir = tempfile::tempdir().unwrap();
         let shadow_dir = tempfile::tempdir().unwrap();
         let (mut base, binding, lease) = open_storage(&base_dir);
@@ -309,8 +313,11 @@ impl Fixture {
             context(binding.run_id, None),
         )
         .unwrap();
-        let (shadow, binding, lease) = open_storage(&shadow_dir);
+        let (shadow, mut binding, lease) = open_storage(&shadow_dir);
         let shadow_root = native(binding.root.physical_path.as_ref().unwrap());
+        if routed {
+            binding.root.physical_path = None;
+        }
         let log = Arc::new(Mutex::new(Log::default()));
         let journal = MemoryJournal {
             log: log.clone(),

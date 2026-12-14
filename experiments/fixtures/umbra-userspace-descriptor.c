@@ -488,9 +488,12 @@ static int device_case(const char *path, const char *name) {
     int flags = access | O_CLOEXEC;
     char bytes[16];
     if (sentinel(path, name, "live")) return 144;
+    int lowest = dup(2);
+    if (lowest < 0 || close(lowest)) return 149;
     int fd = random ? open(device, flags) : openat(AT_FDCWD, device, flags);
     if (fd < 0 || fd >= 4096 || fcntl(fd, F_GETFD) != FD_CLOEXEC ||
         (fcntl(fd, F_GETFL) & O_ACCMODE) != access) return 150;
+    if (fd != lowest) return 157;
     if (read(fd, bytes, sizeof bytes) != (random ? (ssize_t)sizeof bytes : 0))
         return 151;
     if (!random && write(fd, "null", 4) != 4) return 152;
@@ -501,6 +504,11 @@ static int device_case(const char *path, const char *name) {
     if (sentinel(path, name, "failure")) return 155;
     if (open("/dev/umbra-absent-device", O_RDONLY) != -1 || errno != ENOENT)
         return 156;
+    if (!random) {
+        fd = open(device, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        if (fd != lowest || fcntl(fd, F_GETFD) != 0 || write(fd, "x", 1) != 1 ||
+            close(fd)) return 158;
+    }
     return survived(path, name);
 }
 

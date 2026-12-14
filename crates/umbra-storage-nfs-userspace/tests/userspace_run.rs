@@ -1242,13 +1242,33 @@ fn check_device(case: &str) {
     assert_eq!(run.status, Some(0));
     assert_eq!(run.child_exit(), 0);
     assert!(journal_records_completion(&run));
-    for phase in ["live", "success", "failure", "after"] {
+    let phases = ["live", "success", "failure", "after"];
+    for phase in phases {
         let leaf = shadow_leaf(&run, format!(".{case}{phase}").as_bytes());
         assert_eq!(
             read_through_client(&host, port, &leaf).as_deref(),
             Some(case.as_bytes())
         );
     }
+    let mut created = std::collections::HashSet::new();
+    for record in journal_records(&run).1 {
+        if let JournalPayload::Prepare { intent } = record.payload {
+            use umbra_core::JournalIntent;
+            match intent {
+                JournalIntent::Create { object, path, .. } => {
+                    assert!(phases.iter().any(|phase| path
+                        .as_bytes()
+                        .ends_with(format!(".{case}{phase}").as_bytes())));
+                    assert!(created.insert(object));
+                }
+                JournalIntent::Write { object, .. } | JournalIntent::Truncate { object, .. } => {
+                    assert!(created.contains(&object));
+                }
+                other => panic!("unexpected device run intent: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(created.len(), phases.len());
     assert_host_write_root_empty(&run);
     assert_workspace_pristine(&run);
     assert_no_nfs_mount(&host, port, &[root], "after the run");
