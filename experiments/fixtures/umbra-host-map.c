@@ -19,6 +19,13 @@ static void barrier(void) {
 int main(int argc, char **argv) {
     assert(argc == 4 || argc == 5);
     const char *name = argv[1], *path = argv[2], *other = argv[3];
+    if (CASE("no_mapping")) {
+        int copy = open(path, O_WRONLY);
+        assert(copy >= 0);
+        assert(!close(copy));
+        dprintf(2, "routed: write-open without mapping succeeded\n");
+        return 0;
+    }
     size_t page = getpagesize();
     int fd = open(path, CASE("writable") ? O_RDWR : O_RDONLY);
     assert(fd >= 0);

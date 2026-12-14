@@ -1358,7 +1358,7 @@ fn launch_seeded(
         .arg(program)
         .args(leading)
         .arg(&destination);
-    if let ["copy_swap", _, source] = leading {
+    if let ["copy_swap", _, source] | ["no_mapping", source] = leading {
         command.env("UMBRA_COPY_INPUT", source);
     }
     let output =
@@ -6206,6 +6206,47 @@ fn check_map_resume(run: &Run) {
         reopened.status.success() && log.contains("requires no reconciliation"),
         "{log}"
     );
+}
+
+#[test]
+fn routed_host_map_no_mapping() {
+    if declared_probe().is_some() {
+        return;
+    }
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    let scratch = tempfile::tempdir_in("/tmp").unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let binary = fixture_binary(&root, "umbra-host-map", "UMBRA_HOST_MAP_PATH");
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let source = workspace.join("seed.txt");
+    let seed = b"ordinary host copy";
+    std::fs::write(&source, seed).unwrap();
+    // Arm the same probe as copy_swap, but leave the socket absent. Staging
+    // even the first chunk would fail the open. The ordinary copy must finish.
+    let run = launch_seeded(
+        &root,
+        &host,
+        port,
+        &binary,
+        &["no_mapping", source.to_str().unwrap()],
+        &[],
+    );
+    eprintln!("routed: no_mapping: {}", run.stderr);
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    assert!(run
+        .stderr
+        .contains("routed: write-open without mapping succeeded"));
+    assert_eq!(
+        read_through_client(&host, port, &shadow_seed(&run)).as_deref(),
+        Some(&seed[..])
+    );
+    assert_eq!(std::fs::read(source).unwrap(), seed);
+    assert!(journal_records_completion(&run));
+    eprintln!("routed: host_map_no_mapping verified");
 }
 
 #[test]
