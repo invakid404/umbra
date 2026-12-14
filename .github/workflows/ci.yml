@@ -1269,7 +1269,9 @@ jobs:
     # Linux transport-raw job has the server but no tracer, and the macOS
     # qualification job has the tracer but no server.
     runs-on: [self-hosted, macOS, ARM64, umbra-integration]
-    timeout-minutes: 40
+    # A red Proof 1 test run no longer stops the test steps after it, so a red
+    # job can run every step; 40 minutes ended one in Proof 7 (#439).
+    timeout-minutes: 60
     env:
       # A missing fixture is a failure here, not a skip. These are the slice's
       # mandatory proofs: an end-to-end run, and two mutations that must break
@@ -1688,15 +1690,26 @@ jobs:
         if: always()
         run: env -u UMBRA_BUILD_DEADLINE_CAPTURE python3 experiments/fixtures/umbra-slate-r12-build.py
 
+      # A failing Proof 1 test run does not stop the later test steps, so one red
+      # reading (for example slate_r17_02 during a host file-event stall, #432)
+      # does not hide their results. Only the test run continues: a failed build
+      # here, or any later step's failure, still stops the job as before. The step
+      # 'Fail the job if Proof 1 tests failed' then fails the job.
       - name: Proof 1 -- end to end, the toy and the Rust I/O fixture must exit 0
+        id: proof1
         run: |
           cargo build --workspace --bins
           cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness
           cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness,shutdown-witness
           cargo build -p umbra-cli --features probe-idle-renewal
           cargo build -p umbra-storage-nfs-userspace --features transport-raw --bins
+          status=0
           cargo test -p umbra-storage-nfs-userspace --features transport-raw \
-            --test userspace_run -- --nocapture --test-threads=1
+            --test userspace_run -- --nocapture --test-threads=1 || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Proof 1 tests failed (exit $status). The later test steps still run; 'Fail the job if Proof 1 tests failed' fails the job."
+          fi
 
       - name: K2 enforced fchmodat refusal
         run: |
@@ -1957,6 +1970,12 @@ jobs:
             stdio201::f201_cloexec_sentinel \
             stdio201::f201_spawn_failure_rollback \
             --exact --nocapture --test-threads=1
+
+      - name: Fail the job if Proof 1 tests failed
+        if: ${{ !cancelled() && steps.proof1.outputs.status != '' && steps.proof1.outputs.status != '0' }}
+        run: |
+          echo "Proof 1 tests exited ${{ steps.proof1.outputs.status }}; see that step's log." >&2
+          exit 1
 
       - name: Capture diagnostics on failure
         if: failure()
