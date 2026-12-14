@@ -121,8 +121,10 @@ Strict remote persistence remains refused, and no fencing is qualified.
 `umbra run` can now use it. Because that backend has no kernel-visible path for
 a run, a supervised command over it cannot have its file operations serviced by
 rewriting a syscall's path operand, so umbra loads an interposer into the tracee
-and services `open`, `read`, `write` and `close` itself, through the overlay and
-that client. Routed programs can query their logical working directory, iterate
+and serves `open`, `read`, `write`, `close`, `lseek` and `pread` on routed
+regular files. Public seeks change the shared position. Positional reads leave it
+alone. Selected devfs character devices open in the kernel; ordinary files still
+use the overlay and the NFS client. Routed programs can query their logical working directory, iterate
 merged directory entries and hold shared locks within the run. `touch`, `cat`,
 `mkdir` and `ls` work over it too, routed through
 the tracer rather than the interposer. The userspace-routing CI job proves all of it against
@@ -143,8 +145,9 @@ path does **not** claim, and why, is enumerated in that crate's README. The
 `storage-nfs` adapter, which the routed path does not replace.
 
 The rank-14 SQLx fixture characterizes a persistence blocker: with Codex's
-WAL options, both fresh and seeded databases return SQLite `266`
-(`SQLITE_IOERR_READ`) at connection setup under routing. Native controls
+WAL options, routed connection setup fails with SQLite `1802` on a fresh
+database and `14` on a seeded one. Both leave an empty lock directory in the
+store after teardown. Native controls
 complete their transactions and integrity checks. The userspace job builds the
 pinned fixture and retains its phase, sidecar and cleanup evidence; a passing
 refusal test does not qualify SQLite compatibility.

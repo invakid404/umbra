@@ -5,7 +5,7 @@
  * ------------
  * A dylib umbra loads into the tracee before its first instruction, via
  * DYLD_INSERT_LIBRARIES on the supervised launch. It replaces libc's `open`,
- * `read`, `write`, `close`, public `fcntl(F_GETFD)`, `getcwd` and shared
+ * `read`, `write`, `close`, `lseek`, `pread`, public `fcntl(F_GETFD)`, `getcwd` and shared
  * `flock` with functions that hand routed operations to umbra. It
  * exists so a run can be backed by storage with no kernel-visible path at all --
  * a userspace NFS client -- where rewriting a syscall's path operand has nothing
@@ -120,7 +120,7 @@
  * tracee before exec, and written into this library beside the arming magic. The kernel never allocates a number at or above its
  * own RLIMIT_NOFILE, so the two ranges cannot collide for the lifetime of the
  * process or any descendant, and the tracee cannot move the boundary because the
- * hard limit was lowered too. `read`, `write` and `close` route on exactly that
+ * hard limit was lowered too. `read`, `write`, `close`, `lseek` and `pread` route on exactly that
  * test: below the floor is a kernel descriptor and goes to libc unchanged --
  * which is what keeps writes to inherited stdout and stderr working -- and at or
  * above it is umbra's.
@@ -155,7 +155,7 @@
  *    and `cat` `fstat`s fd 1.
  *
  *    What is genuinely refused is the rest of the **descriptor-relative** set:
- *    `lseek`, `dup`, `dup2`, unsupported `fcntl` commands, `ftruncate`, `fsync`, `pread`, `pwrite`,
+ *    `dup`, `dup2`, unsupported `fcntl` commands, `ftruncate`, `fsync`, `pwrite`,
  *    `readv`, `writev`, `mmap`, the directory-reading calls entry 6 below does
  *    not claim. `openat` with a tracked virtual dirfd is routed through the
  *    tracer's path resolver. A virtual descriptor is not

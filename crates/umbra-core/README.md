@@ -17,10 +17,15 @@ only `FsType(b"devfs")`. Matching uses the longest mount point on a component
 boundary across all mounts, so an ordinary nested mount overrides a selected
 ancestor. Platform code captures the data; core performs no mount-table I/O.
 
-`ResolvedAction::LocalHost(PhysicalOperation)` is a runtime local-mode decision.
+`ResolvedAction::LocalHost(PhysicalOperation)` delegates selected host operations.
+This includes devfs character device opens during routed runs.
 It preserves the original operation and resolved operands for native execution,
 without allocating a journal operation or entering namespace preparation.
 Neither mount snapshots nor native completion state is persisted for replay.
+
+`FsOp::Seek` carries a signed displacement and origin. `FsOp::Read` with a
+position reads without advancing the open description. The supervisor publishes
+an absolute seek result only after success, including to inherited views.
 
 ## Managed cleanup contracts
 

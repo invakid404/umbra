@@ -21,14 +21,21 @@ Construction does no I/O. The owner must call `NamespaceSession::bind` with:
   session and validates its fingerprint; the overlay never opens arbitrary host
   paths or chooses a base/storage implementation.
 
-For local runs, the base also supplies a platform mount snapshot and no-follow
+For supervised runs, the base also supplies a platform mount snapshot and no-follow
 host entry facts. Resolution walks the whole operand, following logical links
 between ordinary and special mounts. The longest mount point on a component
 boundary wins; the only production selection rule is filesystem type `devfs`.
 `LocalHost` carries the original operation and resolved operands to the supervisor
 without preparation, storage mutation or journaling. Resume captures new mount
-facts and has no delegated device work to replay. Routed runs retain their
-existing resolution path (Refs #244).
+facts and has no delegated device work to replay. Routed runs select only opens of a single
+resolved devfs character device. The native operation uses the resolved name,
+so changing the original link cannot redirect it.
+
+On routed regular files, seek and positional read check the open file against
+the current object. Copy-up records both IDs for that name so a reader opened
+before a write can see the copied bytes. Removal or replacement ends the run
+if a later seek or positional read can no longer identify the open file. These
+checks do not provide general access to unlinked files.
 
 Cross-boundary rename/link operations validate the ordinary operand first and
 then answer `EXDEV`; they do not reproduce the host's competing special-operand

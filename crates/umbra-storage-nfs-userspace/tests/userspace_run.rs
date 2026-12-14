@@ -4514,10 +4514,7 @@ fn rustio_sibling(run: &Run, suffix: &[u8], leaf: Option<&[u8]>) -> Vec<Vec<u8>>
 ///   the old tail.
 /// * **`std::fs::read` and `File::read_to_end` agree.** They take different
 ///   routed paths -- only the second asks `stream_position()`, which is
-///   `lseek`(199), which a virtual descriptor refuses with EBADF and std then
-///   degrades to reading by probing. Requiring them to agree is the only thing
-///   here that would catch a future `lseek` answering a *wrong* offset rather
-///   than refusing.
+///   served by public `lseek`. Compare the bytes to check both paths.
 #[test]
 fn a_rust_library_write_reopen_and_compare_crosses_the_std_fs_wrappers() {
     if declared_probe().is_some() {
@@ -5805,14 +5802,14 @@ fn assert_control_answered_enoent(run: &Run, host: &str, port: u16, case: &str) 
     assert_workspace_pristine(run);
 }
 
-/// The shared assertions for the ten descriptor-primitive refusals.
+/// The shared assertions for the seven descriptor-primitive refusals.
 ///
 /// `assert_control_answered_enoent`'s shape rather than
 /// `assert_append_refusal_stopped_the_run`'s, and the choice is a measurement
 /// rather than a preference. The append refusal is *propagated*: the run stops
 /// inside the open, the tracee is never resumed, and there is no `finished:`
 /// line and no `RunCompleted` to read. This refusal is **answered**: every one
-/// of the ten produces `finished: Some(Code(9))`, a recorded `RunCompleted`,
+/// of the seven produces `finished: Some(Code(9))`, a recorded `RunCompleted`,
 /// and `umbra` exiting non-zero only because `ProcessFailed` wraps a nonzero
 /// child. Transcribing the stop-shaped helper here would have asserted the
 /// opposite of what happens.
@@ -5849,7 +5846,7 @@ fn assert_control_answered_enoent(run: &Run, host: &str, port: u16, case: &str) 
 ///    the reason is measured. That helper asserts the shadow object is `None`,
 ///    on the correct ground that an append refusal returns from `resolve`
 ///    before any copy-up. Here the open must *succeed* to produce a descriptor
-///    at all, and MEASURED: it copies the base file up, in all ten cases. So
+///    at all, and MEASURED: it copies the base file up, in all seven cases. So
 ///    the assertion is the stronger one -- the object exists and its bytes are
 ///    unchanged -- and transcribing the `None` would have failed every case for
 ///    the wrong reason.
@@ -5921,7 +5918,7 @@ fn assert_descriptor_refusal_answered_ebadf(run: &Run, host: &str, port: u16, ca
 /// The shared assertions for the two served-member controls.
 ///
 /// The mirror image of the helper above, and worth reading against it: the
-/// primitive **succeeds** on the very descriptor the ten are refused on, so the
+/// primitive **succeeds** on the very descriptor the seven are refused on, so the
 /// fixture exits `141` rather than an errno, and the post-sentinel it would
 /// have written on a refusal is **absent**.
 ///
@@ -5937,7 +5934,7 @@ fn assert_descriptor_refusal_answered_ebadf(run: &Run, host: &str, port: u16, ca
 /// descriptor-relative calls simply do not work on a routed descriptor, or that
 /// the open never routed. `fstat` and `File::metadata` are descriptor-relative,
 /// are issued on the same descriptor at the same point in the same run, and are
-/// answered. That makes the ten refusals a statement about `TRACED_STUBS`
+/// answered. That makes the seven refusals a statement about `TRACED_STUBS`
 /// *membership* -- these calls have no row -- rather than about descriptors.
 /// It is stronger than a mutation probe would be here, because it runs in the
 /// **unmutated** job.
@@ -5946,7 +5943,7 @@ fn assert_descriptor_control_was_served(run: &Run, host: &str, port: u16, case: 
         run.child_exit(),
         141,
         "a served member was not served on the routed descriptor -- the \
-         membership claim the ten refusals rest on has changed:\n{}",
+         membership claim the seven refusals rest on has changed:\n{}",
         run.stderr
     );
     assert!(
@@ -6237,8 +6234,7 @@ fn routed_pread_preserves_position() {
 /// `pwrite(fd, "X", 1, 0)` on a routed descriptor is answered `EBADF`.
 ///
 /// MEASURED. `pwrite`(154) has no `TRACED_STUBS` row, while plain `write` on
-/// the same descriptor is served -- the `pread` case's isolation, in the
-/// writing direction.
+/// the same descriptor is served. Unlike `pread`, `pwrite` has no public wrapper.
 ///
 /// It is also the second destructive case, and the byte assertions carry the
 /// same weight they do for `ftruncate`: a `pwrite` that landed its byte and
@@ -6398,30 +6394,19 @@ fn a_rust_file_sync_all_on_a_routed_descriptor_is_answered_ebadf() {
 }
 
 /// **Served-member control**, the C half: `fstat(fd, &info)` **succeeds** on the
-/// very descriptor the six C primitives are refused on.
+/// very descriptor the four C primitives are refused on.
 ///
 /// MEASURED: `child_exit()` `141` -- the fixture's "the primitive succeeded"
 /// status -- a recorded `RunCompleted`, and no post-refusal sentinel, because
 /// the fixture never reached the path that writes one.
 ///
-/// This is the most important case in the slice and the reason the other ten
-/// mean what they claim. Six `EBADF`s on their own are consistent with a much
-/// duller reading: that descriptor-relative calls do not work on a routed
-/// descriptor, or that the `open` never routed at all and the fence guard is
-/// the only thing standing between this suite and a green test asserting
-/// nothing. `fstat`(339) is descriptor-relative, is issued on the same
-/// descriptor at the same point in the same run, and is **answered**. So the
-/// refusals are a statement about `TRACED_STUBS` **membership** -- one row per
-/// admitted call, and the six have no row -- rather than about descriptors.
-///
-/// It is also this slice's non-vacuity mechanism in place of a mutation probe,
-/// and a stronger one, because it runs in the **unmutated** job rather than
-/// only under a deliberately broken binary.
+/// Compare with the four C refusals. A served metadata request shows
+/// that descriptor calls can succeed on the same kind of routed file.
 ///
 /// WHAT CHANGES WHEN THE OTHERS ARE ADMITTED: nothing here, and that is the
 /// point -- this case is the invariant the others are measured against. It
 /// **inverts**, though: anything but `141` is a regression rather than
-/// progress, and if `fstat` ever starts answering `EBADF` the ten refusal cases
+/// progress, and if `fstat` ever starts answering `EBADF` the seven refusal cases
 /// stop being evidence of anything and should be read as broken rather than as
 /// newly correct.
 #[test]
@@ -6442,7 +6427,7 @@ fn a_routed_fstat_is_served_on_the_descriptor_the_others_are_refused_on() {
 }
 
 /// **Served-member control**, the Rust half: `File::metadata()` **succeeds** on
-/// the very descriptor the four Rust primitives are refused on.
+/// the very descriptor the three Rust primitives are refused on.
 ///
 /// MEASURED, and identical to the C control -- `child_exit()` `141`, a recorded
 /// `RunCompleted`, no post-refusal sentinel. `std`'s `metadata` on an open
@@ -6454,12 +6439,12 @@ fn a_routed_fstat_is_served_on_the_descriptor_the_others_are_refused_on() {
 /// reliably reach the same syscall as the obvious C spelling. It does not for
 /// `try_clone` and it does not for `sync_all`. So "the Rust side's served
 /// member is served" is a separate measurement from the C side's, not a
-/// corollary of it, and without it the four Rust refusals would rest on the C
+/// corollary of it, and without it the three Rust refusals would rest on the C
 /// control alone.
 ///
 /// WHAT CHANGES WHEN THE OTHERS ARE ADMITTED: nothing, and it inverts the same
 /// way the C control does -- anything but `141` here is a regression, and it
-/// would invalidate the four Rust refusal cases rather than improve them.
+/// would invalidate the three Rust refusal cases rather than improve them.
 #[test]
 fn a_rust_file_metadata_is_served_on_the_descriptor_the_others_are_refused_on() {
     if declared_probe().is_some() {
@@ -6481,7 +6466,7 @@ fn a_rust_file_metadata_is_served_on_the_descriptor_the_others_are_refused_on() 
 // The no-follow path walk: `O_SEARCH` directory open, `openat` leaf, and what
 // `O_NOFOLLOW` means when the final component is a symlink.
 //
-// Nine cases, and what separates them from the twelve descriptor cases above is
+// Nine cases, and what separates them from the descriptor cases above is
 // the question they ask. Those ask "is this call on a routed descriptor served
 // or refused". These ask "does the WALK compose, and which COMPONENT does a flag
 // govern" -- a path-resolution question, not a descriptor-operation one. The
@@ -7629,11 +7614,9 @@ fn stat_lstat_and_legacy_getdirentries_are_bare_but_refill_is_traced() {
 /// at 4. Only a write issued by the PARENT after the child has advanced the
 /// position discriminates.
 ///
-/// **Why the verdict is bytes and never `lseek`.** `lseek`(199) is in neither
-/// `abi::TRACED_STUBS` nor the interposer's replaced set, so it is kernel-bare
-/// and answers `EBADF`(9) on a virtual descriptor -- #165's shape. The object is
-/// read back out of the export **through the client**, which shares no
-/// resolution code with the run. The host control below runs the identical
+/// **Why the verdict is bytes.** A reported position alone cannot prove
+/// where the writes landed. Read back through the independent NFS client.
+/// The host control below runs the identical
 /// binary unrouted and gets the same 15 bytes.
 #[test]
 fn a_forked_child_s_write_and_its_parent_s_next_write_share_one_offset() {

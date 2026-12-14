@@ -1,46 +1,15 @@
 /*
- * The descriptor fixture: six ways to ask a routed namespace to operate on a
- * descriptor it already handed out, plus one that it answers.
+ * Routed descriptor cases, paired with umbra-userspace-descriptorstd.rs.
+ * Public seek and positional read operate on regular files above the fence.
+ * positions() checks offsets, shared and independent opens, copy-up, errors
+ * and bounded transfers. It reports the first failed condition on stderr.
+ * After a whiteout, the run must stop before END returns to the caller.
+ * device_case() instead requires a kernel descriptor below the fence.
  *
- * Half of a pair. `umbra-userspace-descriptorstd.rs` issues four of the same
- * shapes through `std::fs::File`, and the comparison *is* the point -- see "WHY
- * A PAIR" below. Neither file is worth reading without the other.
- *
- * WHAT THESE CASES MEASURE
- * ------------------------
- * A routed `open` succeeds and returns a descriptor above the 4096 fence -- it
- * is umbra's, not the kernel's. `read` and `write` on that descriptor are
- * served. Six other descriptor-relative calls are **not**: each has no row in
- * `abi::TRACED_STUBS`, so no breakpoint covers it, the call goes to the kernel
- * bare, and the kernel has never heard of the number. The tracee gets
- * `EBADF`(9) -- a plain POSIX answer, delivered to the tracee, with the run
- * surviving and recording its terminal completion.
- *
- *   lseek      `lseek(fd, 0, SEEK_END)` -- 199. The one a reader expects to
- *              work, because a descriptor without a position is not a file
- *              descriptor in any sense a program recognises.
- *   dupfd      `fcntl(fd, F_DUPFD, 0)` -- 92, command 0. The aliasing shape.
- *   ftruncate  `ftruncate(fd, 2)` -- 201. The destructive one, and the only
- *              case here that would change the target's bytes if it worked.
- *   fsync      `fsync(fd)` -- 95. The durability shape, and the one whose
- *              refusal a program is least able to compensate for.
- *   pread      `pread(fd, buf, 4, 0)` -- 153. Positional read; `read` on the
- *              same descriptor is served, so the pair isolates *positional*.
- *   pwrite     `pwrite(fd, "X", 1, 0)` -- 154. Positional write, same logic.
- *   fstat      `fstat(fd, &info)` -- 339. **The served-member control.** It
- *              SUCCEEDS on the very descriptor the six are refused on.
- *
- * WHY THE CONTROL IS THE MOST IMPORTANT CASE IN THE FILE
- * ------------------------------------------------------
- * Without it, six `EBADF`s are consistent with a much duller and much less
- * actionable claim: that descriptor-relative calls simply do not work on a
- * routed descriptor, perhaps because the open did not really route. `fstat` is
- * descriptor-relative, is issued on the same descriptor at the same point in
- * the same run, and is **answered**. That makes the six refusals a statement
- * about `TRACED_STUBS` *membership* -- one call site per row, and these six
- * have no row -- rather than about descriptors. It is also the non-vacuity
- * proof for the whole slice, and a stronger one than a mutation probe because
- * it runs in the **unmutated** job.
+ * Four calls still reach a kernel that cannot use a routed descriptor:
+ * F_DUPFD, ftruncate, fsync and pwrite. Their shared reporting path checks
+ * EBADF and continued routing. The fstat control on the same kind of file
+ * succeeds. The harness also reads the stored bytes independently.
  *
  * WHY A PAIR, AND WHY NOT AN ARGV MODE IN AN EXISTING FIXTURE
  * -----------------------------------------------------------
@@ -66,11 +35,7 @@
  * shipped fixtures are the suite's controls and are not edited to carry new
  * claims.
  *
- * ONE BINARY WITH ARGV MODES, NOT SEVEN BINARIES. Seven would need seven
- * `fixture_binary` names, seven `UMBRA_*_PATH` variables and seven launchers to
- * express one disposition that measured identically six times out of six.
- * `umbra-userspace-edges.c` is the tree's own demonstration that one
- * argv-dispatched binary scales to nineteen call sites.
+ * All cases share one binary and select their operation by name.
  *
  * THE FENCE GUARD, AND WHY EVERY CASE HAS ONE
  * --------------------------------------------
@@ -106,12 +71,8 @@
  * through two different paths, and a disagreement between them would be a
  * finding in its own right.
  *
- * NO DIAGNOSTIC OUTPUT, DELIBERATELY. `umbra-userspace-toy.c:21-27`'s reason: a
- * traced tracee inherits the platform provider's standard output and providers
- * are spawned with it closed, so nothing printed here is readable by any
- * harness. The verdict travels in the exit status, and unlike the append pair's
- * two refused cases the verdict here is this program's own -- the tracee is
- * resumed and does report one.
+ * The following status codes describe the refusal and metadata cases.
+ * Device checks use 149-158; returning from whiteout END gives 159.
  *
  * EXIT CODES
  * ----------
@@ -124,9 +85,7 @@
  * in: the blocks ascend 70s, 90s-100s, 110s, 120s, 130s, and now 140s. The
  * qualifier is load-bearing twice over. 10-69 is entirely unused, so 140 is
  * emphatically not the first free decade; and 135-139 *is* free, but a block
- * starting mid-decade would be the first here to do so, which
- * `umbra-userspace-append.c`'s header explicitly declines as a precedent. 149
- * is left free: the block is allocated to the codes the cases can actually
+ * starting mid-decade would split the group.
  * produce and no spare is pre-spent.
  *
  * Shared code-for-code with `umbra-userspace-descriptorstd.rs`, which is the
@@ -352,9 +311,9 @@ static int survived(const char *path, const char *case_name) {
  * Report what a primitive that was expected to be refused actually did, and
  * check the two halves of the boundedness invariant when it was refused.
  *
- * Shared by all seven cases, because the reporting is the delicate part and
+ * Shared by all five refusal and control cases, because the reporting is the delicate part and
  * must not drift between them: a *successful* primitive is 141 -- the alarm for
- * six of the cases and the expected status for the control -- a failure with an
+ * four of the cases and the expected status for the control -- a failure with an
  * errno other than `EBADF` is a disposition change worth its own code, and a
  * failure without an errno must never read as success.
  *
@@ -385,10 +344,10 @@ static int report(const char *path, const char *case_name, long result, int answ
 }
 
 /*
- * Everything the seven cases share: the unrelated kernel descriptor's state,
+ * Everything the refusal and metadata cases share: the unrelated kernel descriptor's state,
  * the pre-refusal sentinel, the target, and the routed open behind the fence.
  *
- * Kept in one function rather than repeated seven times because a case that
+ * Kept in one function rather than repeated for each case because a case that
  * differed here by accident would be measuring something other than its
  * primitive, and the whole slice turns on all seven reaching the identical
  * state before the one call that distinguishes them.

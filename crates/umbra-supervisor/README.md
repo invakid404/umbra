@@ -523,8 +523,18 @@ In local mode,
 resolved devfs operations go to the program's kernel before namespace preparation:
 no operation ID, shadow mutation or journal record is created. The sandbox grants
 writes to the run root and devfs objects by filesystem name, without a `/dev`
-path grant. Ordinary mounts nested under devfs remain ordinary. Routed devfs
-operations retain the existing base refusals (Refs #244).
+path grant. Ordinary mounts nested under devfs remain ordinary. Routed opens of a single
+resolved devfs character device use a kernel descriptor below the fence.
+A public open delegates once to the matching native stub on the same thread.
+The supervisor compares the path and flags and uses the resolved operand.
+The device needs no virtual descriptor or journal operation. This does not
+provide general access to other special files or guarantee shell support.
+
+For routed regular files, successful seeks publish the absolute position to
+all views of the same open description, including those inherited by fork.
+Independent opens keep their own positions. A positional read never advances
+the cursor. If copying the bytes fails, the supervisor observes the error and
+aborts the prepared read before the next request.
 
 The platform captures one mount table before binding a fresh run and captures
 another on local resume. Topology and devfs contents are assumed stable during a run;

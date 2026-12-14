@@ -1,5 +1,5 @@
-// The descriptor fixture's Rust half: four `std::fs::File` methods issued on a
-// routed descriptor, plus the one `std` call that is answered on it.
+// Rust descriptor controls: seek and metadata succeed. Clone, set_len and
+// sync_all still get EBADF on a routed file.
 //
 // WHY A PAIR
 // ----------
@@ -24,8 +24,8 @@
 // For this slice it comes out **false again, and in a new way**: two of the
 // four shared shapes do not present the same syscall at all.
 //
-//   seek       `File::seek(SeekFrom::End(0))` -> `lseek`(199). Same syscall as
-//              the C half's `lseek` case. The pair agrees here.
+//   seek       File::seek and stream_position use public lseek. Verify END,
+//              EOF, rewind and CUR, then check continued routing.
 //   try_clone  `File::try_clone()` -> `fcntl`(92) with command **67**,
 //              `F_DUPFD_CLOEXEC` -- **not** the `F_DUPFD` command 0 the C
 //              half's `dupfd` case issues. std sets the close-on-exec variant
@@ -45,7 +45,7 @@
 //              different name.
 //   metadata   `File::metadata()` -> `fstat`(339). **The served-member
 //              control**, same as the C half's `fstat`, and it SUCCEEDS on the
-//              very descriptor the four are refused on.
+//              very descriptor the three are refused on.
 //
 // Both halves are controlled, not just one, for the reason the append pair
 // controls both: whether `std` reaches the same decision point is the
@@ -76,33 +76,10 @@
 // truncation arm of its 132 is reachable from the C half alone, because
 // `OsString` grows. 148, the other half of the boundedness invariant, is
 // reachable here and is checked.
-//
-// NO DIAGNOSTIC OUTPUT, DELIBERATELY, and no `unwrap`/`expect`/`assert`
-// anywhere below. `umbra-userspace-toy.c:21-27`'s reason: a traced tracee
-// inherits the platform provider's closed standard output, so nothing printed
-// here is readable by any harness, and a panic's message is the one thing this
-// program must not produce. The verdict is the exit status -- and unlike the
-// append pair's refused cases, it is this program's own, because the refusal is
-// answered to the tracee and the run survives it.
-//
-// EXIT CODES
-// ----------
-// Code-for-code identical with `umbra-userspace-descriptor.c`'s, which is the
-// point: a status means the same thing whichever half of the pair produced it.
-// Kept clear of `umbra-userspace-edges.c`'s 70-87, this file's sibling
-// `umbra-userspace-rustio.rs`'s 90-107, `umbra-userspace-buffered.rs`'s
-// 110-114, `umbra-userspace-stdio.c`'s 120-126 and 129 and the append pair's
-// 130-134. 140 is the first free decade above the allocated range and 149 is
-// left free; the C half's header gives the full argument and the per-code
-// meanings, and this file adds nothing to them.
-//
-// WHEN THIS GOES RED. Deliberately, and one case at a time -- see the C half's
-// header. On the day a primitive is admitted its case exits 141 and its harness
-// assertion fails on `child_exit() == 9`. Each test's doc comment in
-// `userspace_run.rs` says what positive invariant replaces the
-// characterization: shared offsets for `try_clone`'s alias, exact truncation
-// for `set_len`, an honest result for `sync_all`. `metadata` is the exception
-// and inverts -- anything but 141 there is a regression.
+// Seek prints its result to stderr and exits zero after checking the bytes.
+// The other cases share the C control codes: 9 for the expected EBADF and
+// 141 on metadata success. A newly served call needs a positive test for its
+// own result, such as a shared position for try_clone or length for set_len.
 //
 // This file is not a workspace member -- `Cargo.toml` lists its members under
 // `crates/*` -- so `cargo fmt --check` and `cargo clippy` never see it and it
@@ -195,7 +172,7 @@ fn survived(path: &Path, case: &str) -> i32 {
 ///
 /// Shared by all five cases, because the reporting is the delicate part and
 /// must not drift between them: a *successful* primitive is 141 -- the alarm
-/// for four of the cases and the expected status for the control -- an errno
+/// for three of the cases and the expected status for the control -- an errno
 /// other than `EBADF` is a disposition change worth its own code, and a failure
 /// without an errno must never read as success.
 fn report(path: &Path, case: &str, outcome: Option<std::io::Error>) -> i32 {

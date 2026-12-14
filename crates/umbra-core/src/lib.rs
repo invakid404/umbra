@@ -1224,10 +1224,12 @@ pub struct LaunchPolicy {
     /// many descriptors, `getrlimit` and `sysconf(_SC_OPEN_MAX)` report it, and a
     /// program wanting more is refused `EMFILE` -- an honest POSIX answer. It
     /// also fails *closed* for everything umbra does not implement: a virtual
-    /// descriptor is not a kernel object, so `lseek`, `dup`, unsupported `fcntl` commands, `mmap`,
+    /// descriptor is not a kernel object, so `pwrite`, `dup`, unsupported `fcntl` commands, `mmap`,
     /// `fsync` and `ftruncate` on one receive `EBADF` from the kernel rather
     /// than a plausible wrong answer.
     ///
+    /// Public `lseek` and `pread` on routed regular files use the armed interposer.
+    /// A successful seek sets the shared offset. A positional read leaves it alone.
     /// Public dyld-bound `fcntl(F_GETFD)` is served by the armed interposer:
     /// it queries descriptor-local `close_on_exec` without a pathname lookup.
     /// Other fcntl commands and libc-internal fcntl calls retain their native

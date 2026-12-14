@@ -301,6 +301,9 @@ rewrite a stopped call. The default refuses with `UnsupportedCapability`;
 backends serving filesystem metadata must explicitly supply protection-respecting
 copyout. The Darwin backend uses Mach
 writes so read-only pages are not made writable by debugger behavior.
+Routed positional reads use the same checked copy. The reserved seek and
+pread requests use opcodes 9 and 10. Only pread has an output buffer; its
+fourth argument is the explicit signed file offset.
 
 Bounded event polling uses the `bounded-event-poll-v1` platform capability.
 `EventPoll::Idle` is a quiet interval, not a trace event or a process exit. The
