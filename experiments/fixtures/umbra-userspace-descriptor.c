@@ -414,9 +414,21 @@ static int positions(const char *path, const char *case_name) {
     CHECK(!sentinel(path, case_name, "live"));
     int base = !strcmp(case_name, "copy") || !strcmp(case_name, "whiteout") ||
                !strcmp(case_name, "chunks");
-    int fd = open(seed, base ? O_RDONLY : O_RDWR);
+    int extra = !strcmp(case_name, "dup") ? O_CLOEXEC : 0;
+    int fd = open(seed, (base ? O_RDONLY : O_RDWR) | extra);
     CHECK(fd >= 4096);
-    if (!strcmp(case_name, "map")) {
+    if (!strcmp(case_name, "dup")) {
+        CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+        CHECK(lseek(fd, 1, SEEK_SET) == 1);
+        int alias;
+        CHECK((alias = dup(fd)) >= 4096 && alias != fd);
+        CHECK(fcntl(alias, F_GETFD) == 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+        CHECK(read(alias, b, 1) == 1 && *b == 'e');
+        CHECK(lseek(fd, 0, SEEK_CUR) == 2);
+        CHECK(lseek(fd, 3, SEEK_SET) == 3 && read(alias, b, 1) == 1 && *b == 'd');
+        CHECK(!close(alias) && dup(alias) == -1 && errno == EBADF);
+        CHECK(read(fd, b, 1) == 1 && *b == '\n');
+    } else if (!strcmp(case_name, "map")) {
         CHECK(lseek(fd, 2, SEEK_SET) == 2);
         const char *map;
         CHECK((map = mmap(NULL, 5, PROT_READ, MAP_PRIVATE, fd, 0)) != MAP_FAILED);
@@ -641,7 +653,7 @@ int main(int argc, char **argv) {
         !strcmp(case_name, "chunks") || !strcmp(case_name, "copy") ||
         !strcmp(case_name, "getlk") || !strcmp(case_name, "getpath") ||
         !strcmp(case_name, "map") || !strcmp(case_name, "mapshared") ||
-        !strcmp(case_name, "mapwrite") ||
+        !strcmp(case_name, "mapwrite") || !strcmp(case_name, "dup") ||
         !strcmp(case_name, "whiteout"))
         return positions(argv[2], case_name);
     if (strcmp(case_name, "dupfd") != 0 &&

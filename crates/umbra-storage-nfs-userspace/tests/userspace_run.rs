@@ -6104,6 +6104,11 @@ fn routed_writable_mapping_ends_run() {
 }
 
 #[test]
+fn routed_dup_shares_position() {
+    check_position("dup");
+}
+
+#[test]
 fn routed_seek_shared_position() {
     check_position("shared");
 }
