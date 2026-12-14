@@ -563,8 +563,10 @@ static int positions(const char *path, const char *case_name) {
         return 159;
     } else if (!strcmp(case_name, "copy")) {
         int writer = open(seed, O_RDWR);
-        CHECK(writer >= 4096 && write(writer, "X", 1) == 1 && !close(writer));
-        CHECK(lseek(fd, 0, SEEK_END) == 5);
+        CHECK(writer >= 4096 && write(writer, "Xeed\n!", 6) == 6 && !close(writer));
+        off_t end = lseek(fd, 0, SEEK_END);
+        dprintf(2, "routed: copy END=%lld\n", (long long)end);
+        CHECK(end == 6);
         CHECK(pread(fd, b, 1, 0) == 1 && *b == 'X');
     } else if (!strcmp(case_name, "chunks")) {
         static unsigned char data[2097152];
@@ -741,6 +743,35 @@ static int device_case(const char *path, const char *name) {
     return survived(path, name);
 }
 
+static int bulk_remainder(int a, int b, int consumed_a) {
+    const char *case_name = "dirbulk";
+    struct attrlist attrs = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_FILEID | ATTR_CMN_OBJTYPE |
+                      ATTR_CMN_DEVID | ATTR_CMN_NAME, .fileattr = ATTR_FILE_LINKCOUNT};
+    char buf[4096] = {0};
+    int count = getattrlistbulk(b, &attrs, buf, sizeof buf, FSOPT_PACK_INVAL_ATTRS);
+    dprintf(2, "routed: dirbulk count=%d\n", count);
+    CHECK(count == 2 - consumed_a);
+    size_t pos = 0;
+    for (int i = 0; i < count; ++i) {
+        uint32_t len;
+        attrreference_t name;
+        size_t ref = sizeof len + sizeof(attribute_set_t);
+        CHECK(sizeof buf - pos >= ref + sizeof name);
+        memcpy(&len, buf + pos, sizeof len);
+        memcpy(&name, buf + pos + ref, sizeof name);
+        CHECK(len <= sizeof buf - pos && name.attr_dataoffset > 0 &&
+              ref + name.attr_dataoffset + 2 <= len && name.attr_length == 2);
+        const char *text = buf + pos + ref + name.attr_dataoffset;
+        dprintf(2, "routed: dirbulk name=%.2s\n", text);
+        CHECK(!memcmp(text, (i || consumed_a) ? "b" : "a", 2));
+        pos += len;
+    }
+    CHECK(next_name(a, ""));
+    CHECK(getattrlistbulk(b, &attrs, buf, sizeof buf, FSOPT_PACK_INVAL_ATTRS) == 0);
+    return 0;
+}
+
 static int listing_alias(const char *case_name, const char *path, const char *program) {
     CHECK(!sentinel(path, case_name, "live"));
     int seed = open("seed.txt", O_RDWR);
@@ -756,36 +787,19 @@ static int listing_alias(const char *case_name, const char *path, const char *pr
     dprintf(2, "routed: %s source=%d alias=%d\n", case_name, a, b);
     CHECK(b >= 4096);
     if (!bulk) {
+        CHECK(next_name(a, "."));
         char left[16], right[16];
         snprintf(left, sizeof left, "%d", a);
         snprintf(right, sizeof right, "%d", b);
         execl(program, program, "afterexec", path, left, right, (char *)NULL);
         CHECK(0);
     }
-    struct attrlist attrs = {.bitmapcount = ATTR_BIT_MAP_COUNT,
-        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_FILEID | ATTR_CMN_OBJTYPE |
-                      ATTR_CMN_DEVID | ATTR_CMN_NAME, .fileattr = ATTR_FILE_LINKCOUNT};
-    char buf[4096] = {0};
-    int count = getattrlistbulk(b, &attrs, buf, sizeof buf, FSOPT_PACK_INVAL_ATTRS);
-    dprintf(2, "routed: dirbulk count=%d\n", count);
-    CHECK(count == 2);
-    size_t pos = 0;
-    for (int i = 0; i < count; ++i) {
-        uint32_t len;
-        attrreference_t name;
-        size_t ref = sizeof len + sizeof(attribute_set_t);
-        CHECK(sizeof buf - pos >= ref + sizeof name);
-        memcpy(&len, buf + pos, sizeof len);
-        memcpy(&name, buf + pos + ref, sizeof name);
-        CHECK(len <= sizeof buf - pos && name.attr_dataoffset > 0 &&
-              ref + name.attr_dataoffset + 2 <= len && name.attr_length == 2);
-        const char *text = buf + pos + ref + name.attr_dataoffset;
-        dprintf(2, "routed: dirbulk name=%.2s\n", text);
-        CHECK(!memcmp(text, i ? "b" : "a", 2));
-        pos += len;
-    }
-    CHECK(next_name(a, ""));
-    CHECK(getattrlistbulk(b, &attrs, buf, sizeof buf, FSOPT_PACK_INVAL_ATTRS) == 0);
+    CHECK(!bulk_remainder(a, b, 0));
+    CHECK(!close(a) && !close(b));
+    a = open("list", O_RDONLY | O_DIRECTORY);
+    CHECK(a >= 4096 && next_name(a, ".") && next_name(a, "..") && next_name(a, "a"));
+    b = dup(a);
+    CHECK(b >= 4096 && !bulk_remainder(a, b, 1));
     CHECK(!close(a) && !close(b) && !survived(path, case_name));
     dprintf(2, "routed: dirbulk position checked\n");
     return 0;
@@ -797,7 +811,7 @@ int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "afterexec")) {
         const char *case_name = "direxec";
         int a = atoi(argv[3]), b = atoi(argv[4]);
-        CHECK(next_name(a, ".") && next_name(b, ".."));
+        CHECK(next_name(b, ".."));
         CHECK(next_name(a, "a") && next_name(b, "b") && next_name(a, ""));
         CHECK(!close(a) && !close(b) && !survived(argv[2], case_name));
         dprintf(2, "routed: direxec position checked\n");

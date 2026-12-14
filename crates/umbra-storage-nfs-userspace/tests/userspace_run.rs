@@ -6070,7 +6070,11 @@ fn check_position(case: &str) {
         assert!(run.stderr.contains("internal close of routed low alias"));
         assert!(!run.stderr.contains("routed: aliasclose kernel reuse"));
         assert!(!journal_records_completion(&run));
-        assert!(sentinel("after").is_none());
+        assert!(f302_shadow_is_absent(
+            &host,
+            port,
+            &shadow_leaf(&run, format!(".{case}after").as_bytes())
+        ));
     } else if matches!(case, "mapshared" | "mapwrite") {
         let refusal = if case == "mapshared" {
             "shared mapping of routed file"
@@ -6082,7 +6086,11 @@ fn check_position(case: &str) {
         assert!(run.stderr.contains(refusal));
         assert!(!run.stderr.contains(&format!("routed: {case} returned")));
         assert!(!journal_records_completion(&run));
-        assert!(sentinel("after").is_none());
+        assert!(f302_shadow_is_absent(
+            &host,
+            port,
+            &shadow_leaf(&run, format!(".{case}after").as_bytes())
+        ));
         assert_eq!(
             read_through_client(&host, port, &shadow_seed(&run)).as_deref(),
             Some(&seed[..])
@@ -6093,7 +6101,11 @@ fn check_position(case: &str) {
         assert!(run.stderr.contains("removed while open"));
         assert!(!run.stderr.contains("routed: whiteout returned"));
         assert!(!journal_records_completion(&run));
-        assert!(sentinel("after").is_none());
+        assert!(f302_shadow_is_absent(
+            &host,
+            port,
+            &shadow_leaf(&run, format!(".{case}after").as_bytes())
+        ));
     } else {
         assert_eq!(run.child_exit(), 0);
         assert_eq!(run.status, Some(0));
@@ -6105,14 +6117,14 @@ fn check_position(case: &str) {
         assert!(journal_records_completion(&run));
         assert_eq!(sentinel("after").as_deref(), Some(case.as_bytes()));
         if case != "chunks" {
-            let expected = if matches!(case, "copy" | "redirect") {
-                b"Xeed\n"
-            } else {
-                b"seed\n"
+            let expected: &[u8] = match case {
+                "copy" => b"Xeed\n!",
+                "redirect" => b"Xeed\n",
+                _ => b"seed\n",
             };
             assert_eq!(
                 read_through_client(&host, port, &shadow_seed(&run)).as_deref(),
-                Some(&expected[..])
+                Some(expected)
             );
         }
         if case == "lseek" {
