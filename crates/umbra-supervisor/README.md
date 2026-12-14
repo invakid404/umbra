@@ -249,6 +249,12 @@ or the floored interval leaves no timeout headroom before expiry.
 <!-- memoria:section id="event-loop" files="src/events.rs src/lib.rs src/native_admission.rs src/ofd.rs" -->
 ## Event loop
 
+For a routed `mmap` trap the supervisor checks the descriptor and the full
+flag and protection masks. A plain shared read requires the overlay to
+register the binding before the platform can place a shared view in the
+stopped task. A missing descriptor returns `EBADF`; a refused mapping stops
+the run. Closing or reusing the number does not release the object guard.
+
 For `ScriptLookup`, the supervisor records the stopped thread, asks the
 namespace to classify the requested path in the run and replies
 with `ScriptBase` on that thread. An unchanged script can prompt a second

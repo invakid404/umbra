@@ -73,6 +73,14 @@ The transaction behavior below applies to ordinary-volume namespace operations.
 Local selected-mount operations return `LocalHost` before these handlers;
 `prepare` explicitly refuses that outcome.
 
+For a routed shared read the supervisor asks `register_host_mapping` to
+check the open descriptor against the current regular host file. The range
+must fit, the descriptor must be read-only and the file must have no shadow.
+The session remembers that object across all tasks until run end, even after
+close or unmap. A conflicting mutation, including a write through another
+hard link or a rename involving either endpoint, stops before preparation.
+The copy path checks identity again in case the host name changed.
+
 Existing-target exclusive creates, mkdirs and symlink creates answer `EEXIST`
 through `ResolvedAction::Deny`, including when the target is the namespace root.
 Symlink target-length validation still precedes collision handling. Other root
