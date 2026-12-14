@@ -17,7 +17,7 @@ static void barrier(void) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 4);
+    assert(argc == 4 || argc == 5);
     const char *name = argv[1], *path = argv[2], *other = argv[3];
     size_t page = getpagesize();
     int fd = open(path, CASE("writable") ? O_RDWR : O_RDONLY);
@@ -68,7 +68,15 @@ int main(int argc, char **argv) {
         }
         dprintf(2, "routed: child opening\n");
     }
-    if (CASE("alias")) open(other, O_WRONLY);
+    if (CASE("unlinkat")) {
+        assert(!munmap((void *)view, len));
+        assert(!unlinkat(AT_FDCWD, path, 0));
+        assert(open(path, O_RDONLY) == -1 && errno == ENOENT);
+        dprintf(2, "routed: unlinkat succeeded then ENOENT\n");
+        return 0;
+    }
+    if (CASE("copy_swap")) open(argv[3], O_WRONLY);
+    else if (CASE("alias")) open(other, O_WRONLY);
     else if (CASE("truncate")) open(path, O_WRONLY | O_TRUNC);
     else if (CASE("child") || CASE("write") || CASE("unmap")) open(path, O_WRONLY);
     else if (CASE("metadata")) utimensat(AT_FDCWD, path, (struct timespec[2]){{1,0},{2,0}}, 0);

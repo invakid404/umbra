@@ -7,6 +7,8 @@ edition.workspace = true
 publish = false
 
 [features]
+# Proof 1: pause a host copy after the first chunk.
+probe-copy-swap = []
 test-slow-namespace-preparation = []
 test-failed-namespace-preparation = []
 test-managed-construction-failure = ["umbra-isolation/test-managed-construction-failure"]

@@ -11,6 +11,7 @@ name = "umbra"
 path = "src/main.rs"
 
 [features]
+probe-copy-swap = ["umbra-supervisor/probe-copy-swap"]
 # Test hook: exercise the dedicated guardian session without running in SID 1.
 test-managed-session = ["umbra-isolation/test-managed-session"]
 # Force the guardian notification before worker parent-wait readiness.

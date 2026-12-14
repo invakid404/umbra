@@ -906,6 +906,84 @@ fn positioned_fixture() -> Fixture {
     f
 }
 
+// Replace the selected name only after resolution has accepted an unrelated file.
+fn mapped_prepare_swap(op: FsOp, replaced: &str) {
+    let mut f = positioned_fixture();
+    let state = &f.process.fds[&TracedFd(4096)];
+    f.overlay.register_host_mapping(state, true, 0, 1).unwrap();
+    for name in ["src", "dst"] {
+        fs::write(f.base_root.join(name), b"unmapped").unwrap();
+    }
+    if matches!(op, FsOp::Rename { .. }) {
+        // Routed rename of unrelated files normally returns ENOTSUP at
+        // resolve. Exercise the common prepare path with a rewrite-capable
+        // binding and the same mapped identity already registered.
+        f.overlay
+            .config
+            .as_mut()
+            .unwrap()
+            .binding
+            .root
+            .physical_path = Some(bytes(f.shadow_root.as_os_str().as_bytes()));
+    } else {
+        f.overlay
+            .set_routed_request(RoutedRequest {
+                descriptor: Some(Ok(TracedFd(4097))),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let action = f.overlay.resolve(&f.process, &op).unwrap();
+    fs::hard_link(f.base_root.join("seed"), f.base_root.join("new")).unwrap();
+    fs::rename(f.base_root.join("new"), f.base_root.join(replaced)).unwrap();
+    let refusal = f
+        .overlay
+        .prepare(OperationId(Uuid::new_v4()), &action)
+        .unwrap_err();
+    assert_eq!(refusal.kind, ErrorKind::UnsupportedCapability);
+    assert!(refusal.context.contains("shadow of shared mapped file"));
+    assert!(f.overlay.pending.is_none() && !f.overlay.poisoned);
+    assert!(f.log.lock().unwrap().records.is_empty());
+    assert_eq!(fs::read_dir(&f.shadow_root).unwrap().count(), 0);
+    // Rebind the same backends with the still-empty recovery inventory.
+    let config = f.overlay.config.take().unwrap();
+    let base = f.overlay.base.take().unwrap();
+    let (storage, journal) = f.overlay.into_backends();
+    let mut reopened = Overlay::new(storage, journal);
+    reopened.bind(config, base).unwrap();
+    assert!(!reopened.poisoned);
+    assert_eq!(
+        reopened
+            .lookup(&root(replaced.as_bytes()).unwrap())
+            .unwrap()
+            .0
+            .object_id,
+        state.object
+    );
+}
+
+#[test]
+fn mapped_prepare_open_source() {
+    mapped_prepare_swap(
+        open(
+            b"/src",
+            OpenFlags {
+                write: true,
+                ..Default::default()
+            },
+        ),
+        "src",
+    );
+}
+#[test]
+fn mapped_prepare_rename_source() {
+    mapped_prepare_swap(rename(b"/src", b"/dst"), "src");
+}
+#[test]
+fn mapped_prepare_rename_destination() {
+    mapped_prepare_swap(rename(b"/src", b"/dst"), "dst");
+}
+
 #[test]
 fn revision_stale_binding() {
     let fd = TracedFd(4096);

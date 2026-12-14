@@ -1358,6 +1358,9 @@ fn launch_seeded(
         .arg(program)
         .args(leading)
         .arg(&destination);
+    if let ["copy_swap", _, source] = leading {
+        command.env("UMBRA_COPY_INPUT", source);
+    }
     let output =
         if matches!(leading, ["writer" | "before", _]) && program.ends_with("umbra-host-map") {
             mapping_barrier(command, Path::new(leading[1]))
@@ -6184,6 +6187,118 @@ fn mapping_barrier(mut command: Command, path: &Path) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+fn check_map_resume(run: &Run) {
+    let reopened = Command::new(binaries().join("umbra"))
+        .args(["resume", "--registry"])
+        .arg(&run.registry)
+        .arg("--workspace")
+        .arg(&run.workspace)
+        .arg("--state-dir")
+        .arg(&run.state)
+        .arg(run.run_id.0.to_string())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&reopened.stderr);
+    assert!(
+        reopened.status.success() && log.contains("requires no reconciliation"),
+        "{log}"
+    );
+}
+
+#[test]
+fn routed_host_map_copy_swap() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+    if declared_probe().is_some() {
+        return;
+    }
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    // Outside resume inventory, with a short Unix socket name.
+    let scratch = tempfile::tempdir_in("/tmp").unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let binary = fixture_binary(&root, "umbra-host-map", "UMBRA_HOST_MAP_PATH");
+    std::fs::create_dir(root.join("workspace")).unwrap();
+    let mapped = root.join("mapped");
+    let source = root.join("source");
+    let size = umbra_core::MAX_IO_BYTES + 1;
+    std::fs::write(&mapped, vec![b'A'; size]).unwrap();
+    std::fs::write(&source, vec![b'B'; size]).unwrap();
+    let listener = UnixListener::bind(source.with_extension("sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let run = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            launch_seeded(
+                &root,
+                &host,
+                port,
+                &binary,
+                &[
+                    "copy_swap",
+                    mapped.to_str().unwrap(),
+                    source.to_str().unwrap(),
+                ],
+                &[],
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut swapped = false;
+        while !worker.is_finished() && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    assert_eq!(byte, *b"R");
+                    std::fs::hard_link(&mapped, root.join("replacement")).unwrap();
+                    std::fs::rename(root.join("replacement"), &source).unwrap();
+                    stream.write_all(b"K").unwrap();
+                    swapped = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("copy barrier: {e}"),
+            }
+        }
+        let run = worker.join().unwrap();
+        eprintln!(
+            "routed: swapped after first chunk={swapped}: {}",
+            run.stderr
+        );
+        assert!(swapped);
+        run
+    });
+    assert!(run.stderr.contains("routed: copy_swap loaded A"));
+    assert_eq!(run.status, Some(1));
+    assert!(run.stderr.contains("shadow of shared mapped file"));
+    assert!(!run.stderr.contains("mutation returned"));
+    assert!(!journal_records(&run)
+        .1
+        .iter()
+        .any(|r| matches!(r.payload, JournalPayload::Prepare { .. })));
+    let mut parent = shadow_path(&run);
+    parent.truncate(parent.len() - 2);
+    for leaf in [b"mapped", b"source"] {
+        parent.push(leaf.to_vec());
+        assert!(f302_shadow_is_absent(&host, port, &parent));
+        parent.pop();
+    }
+    check_map_resume(&run);
+    eprintln!("routed: host_map_copy_swap verified");
+}
+
+#[test]
+fn routed_host_map_unlinkat() {
+    check_host_map("unlinkat");
+}
+
 fn check_host_map(case: &str) {
     if declared_probe().is_some() {
         return;
@@ -6219,7 +6334,7 @@ fn check_host_map(case: &str) {
     }
     let barrier = matches!(case, "writer" | "before");
     let refusal = match case {
-        "read" | "writer" | "offset" | "partial" | "reuse" | "closed" => None,
+        "read" | "writer" | "offset" | "partial" | "reuse" | "closed" | "unlinkat" => None,
         "before" => Some("shared mapping binding changed"),
         "writable" => Some("UnsupportedCapability during mmap: shared mapping of routed file"),
         "flags" | "past" => Some("unsupported shared mapping request"),
@@ -6265,22 +6380,7 @@ fn check_host_map(case: &str) {
                 .iter()
                 .any(|r| matches!(r.payload, JournalPayload::Prepare { .. })));
         }
-        let reopened = Command::new(binaries().join("umbra"))
-            .args(["resume", "--registry"])
-            .arg(&run.registry)
-            .arg("--workspace")
-            .arg(&run.workspace)
-            .arg("--state-dir")
-            .arg(&run.state)
-            .arg(run.run_id.0.to_string())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let log = String::from_utf8_lossy(&reopened.stderr);
-        assert!(
-            reopened.status.success() && log.contains("requires no reconciliation"),
-            "{log}"
-        );
+        check_map_resume(&run);
     } else {
         assert_eq!(run.status, Some(0));
         assert_eq!(run.child_exit(), 0);
@@ -6289,6 +6389,12 @@ fn check_host_map(case: &str) {
         } else {
             "loaded "
         }));
+    }
+    if case == "unlinkat" {
+        assert!(run
+            .stderr
+            .contains("routed: unlinkat succeeded then ENOENT"));
+        check_map_resume(&run);
     }
     if case != "writable" {
         let mut seed = shadow_seed(&run);

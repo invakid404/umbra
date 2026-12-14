@@ -450,6 +450,10 @@ impl Base for HostReadOnlyBase {
                 Err(e) => return Err(io_error("base.read_at", &host, e)),
             }
         }
+        #[cfg(feature = "probe-copy-swap")]
+        if offset == 0 {
+            copy_barrier(&host)?;
+        }
         Ok(read)
     }
 
@@ -655,4 +659,20 @@ mod tests {
             ErrorKind::InvalidPath
         );
     }
+}
+
+// Enabled only for the routed proof. No file data crosses this barrier.
+#[cfg(feature = "probe-copy-swap")]
+fn copy_barrier(host: &Path) -> Result<()> {
+    use std::io::Write;
+    if std::env::var_os("UMBRA_COPY_INPUT").as_deref() != Some(host.as_os_str()) {
+        return Ok(());
+    }
+    let sync = || -> std::io::Result<()> {
+        let mut socket = std::os::unix::net::UnixStream::connect(host.with_extension("sock"))?;
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+        socket.write_all(b"R")?;
+        socket.read_exact(&mut [0])
+    };
+    sync().map_err(|e| io_error("copy barrier", host, e))
 }
