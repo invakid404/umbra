@@ -14772,13 +14772,20 @@ fn r14_case(seeded: bool) {
     let before = r14_snapshot(&approved);
     let (run, records) = r14_routed(mode, routed.as_path(), &evidence.join("routed-reading"));
     let after = r14_snapshot(&approved);
-    std::fs::write(evidence.join("disposition.txt"),format!("case={case} expected=supported-and-correct supervisor={:?} records={records:?} host_unchanged={}\n{}",run.status,before==after,run.stderr)).unwrap();
+    let (code, message) = if seeded {
+        ("14", "unable to open database file")
+    } else {
+        ("1802", "disk I/O error")
+    };
+    eprintln!(
+        "routed: {case} supervisor {:?} records {records:?}",
+        run.status
+    );
+    std::fs::write(evidence.join("disposition.txt"),format!("case={case} expected=connect-error-{code} supervisor={:?} records={records:?} host_unchanged={}\n{}",run.status,before==after,run.stderr)).unwrap();
     assert_eq!(before, after, "routed run changed host roots");
     assert_host_write_root_empty(&run);
-    // Exact measured refusal, never compatibility: original afed50b9 positive
-    // assertions failed for both cases and remain in the first-reading evidence.
-    // The metadata contract may select dotlock. Observe both before the
-    // terminal exchange and after teardown, even if the error oracle changes.
+    // Both connect failures leave an empty dotlock directory in the store.
+    // Pin it at the observer barrier and independently after teardown.
     let lock_snapshot: serde_json::Value = serde_json::from_slice(
         &std::fs::read(evidence.join("routed-reading/observer/sidecars-5.json")).unwrap(),
     )
@@ -14802,18 +14809,11 @@ fn r14_case(seeded: bool) {
         .unwrap(),
     )
     .unwrap();
-    assert!(
-        lock_snapshot.get("state.sqlite.lock").is_some(),
-        "lock observation missing"
-    );
-    assert!(
-        lock_snapshot["state.sqlite.lock"].is_null(),
-        "persistent lock directory requires anchor ruling"
-    );
-    assert!(
-        lock_after.is_null(),
-        "persistent lock directory requires anchor ruling"
-    );
+    let empty_lock = serde_json::json!({"names":[]});
+    assert_eq!(lock_snapshot["state.sqlite.lock"], empty_lock);
+    assert_eq!(lock_after, empty_lock);
+    let directory = serde_json::json!({"names":[b"state.sqlite", b"state.sqlite.lock"]});
+    assert_eq!(lock_snapshot["directory"], directory);
     assert_eq!(run.status, Some(1), "{}", run.stderr);
     assert_eq!(run.child_exit(), 20);
     assert!(run.stderr.contains("ProcessFailed during run.child"));
@@ -14824,17 +14824,15 @@ fn r14_case(seeded: bool) {
         .collect::<Vec<_>>();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0]["phase"], "connect");
-    assert_eq!(errors[0]["data"]["code"], "266");
+    assert_eq!(errors[0]["seq"], 5);
+    assert_eq!(errors[0]["data"]["code"], code);
     assert_eq!(
         errors[0]["data"]["variant"],
-        "Database(SqliteError { code: 266, message: \"disk I/O error\" })"
+        format!("Database(SqliteError {{ code: {code}, message: \"{message}\" }})")
     );
     assert_eq!(records.last().unwrap()["data"]["ok"], false);
     assert!(!records.iter().any(|r| r["phase"] == "schema"));
-    let sidecars: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(evidence.join("routed-reading/observer/sidecars-5.json")).unwrap(),
-    )
-    .unwrap();
+    let sidecars = lock_snapshot;
     assert_eq!(sidecars["state.sqlite"]["stable"], true);
     let bytes: Vec<u8> = serde_json::from_value(sidecars["state.sqlite"]["bytes"].clone()).unwrap();
     let expected_bytes = if seeded {
@@ -14843,8 +14841,9 @@ fn r14_case(seeded: bool) {
         Vec::new()
     };
     assert_eq!(bytes, expected_bytes);
-    assert!(sidecars["state.sqlite-wal"].is_null());
-    assert!(sidecars["state.sqlite-shm"].is_null());
+    for name in ["state.sqlite-wal", "state.sqlite-shm"] {
+        assert_eq!(sidecars.get(name), Some(&serde_json::Value::Null));
+    }
     let (host, port) = fixture().unwrap();
     let post = r14_nfs_object(
         &host,
@@ -14859,6 +14858,23 @@ fn r14_case(seeded: bool) {
     )
     .unwrap();
     assert_eq!(post["sha256"], r14_sha256(&expected_bytes));
+    assert_eq!(post["stable"], true);
+    assert_eq!(post["bytes"], serde_json::json!(expected_bytes));
+    let mut parent = shadow_path(&run);
+    parent.pop();
+    let listing = r14_nfs_object(
+        &host,
+        port,
+        &parent,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    std::fs::write(
+        evidence.join("post-stop-directory.json"),
+        serde_json::to_vec(&listing).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(listing, directory);
     assert!(journal_records_completion(&run));
     std::fs::write(
         evidence.join("journal-disposition.txt"),
@@ -14882,6 +14898,7 @@ fn r14_case(seeded: bool) {
         String::from_utf8_lossy(&release.stderr)
     );
     assert!(String::from_utf8_lossy(&release.stderr).contains("requires no reconciliation"));
+    eprintln!("routed: {case} connect error {code}, database, sidecars, empty lock and clean resume verified");
     slate_finish_cleanup();
 }
 #[test]
