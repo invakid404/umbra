@@ -282,7 +282,7 @@ impl Overlay {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) if selected && device => {
-                    if queue.is_empty() && e.kind == ErrorKind::NotFound {
+                    if e.kind == ErrorKind::NotFound {
                         return Ok(Probe::MissingDevice);
                     }
                     return Err(e);
