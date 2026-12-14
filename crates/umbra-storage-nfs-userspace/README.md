@@ -1101,6 +1101,11 @@ The tests compile `umbra-host-map.c` unless `UMBRA_HOST_MAP_PATH` names
 the compiled `umbra-host-map`. They check native and routed loads, including
 an outside writer, and require a named refusal before a conflicting mutation
 can record intent or create a shadow. Reopening must need no reconciliation.
+The `copy_swap` case uses `probe-copy-swap` to replace the host name after
+one chunk. A routed host copy reads one checked handle into an anonymous
+temporary file, then checks the names again before recording intent. Allow
+temporary space for the file being copied. The `unlinkat` case removes the
+name from the run without copying the file or changing the host.
 Each case prints `routed: host_map_<case> verified` only after its checks.
 
 The rank-13 `slate_c13_` cases independently probe Rust `File::try_lock`,
@@ -1272,7 +1277,7 @@ distinguishably from the other six:
 ```sh
 # end to end: the toy, the Rust I/O fixture and the utility matrix must pass
 cargo build --workspace --bins
-cargo build -p umbra-cli --features probe-idle-renewal
+cargo build -p umbra-cli --features probe-idle-renewal,probe-copy-swap
 cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run
 
 # probe A -- read routing corrupted; the toy's compare must reject (exit 8),
@@ -1335,8 +1340,8 @@ UMBRA_MUTATION_PROBE=dircache cargo test -p umbra-storage-nfs-userspace \
 `cargo build -p umbra-cli --features ...` overwrites `target/<profile>/umbra` and
 `cargo build -p umbra-platform-macos --features ...` overwrites the provider
 executable beside it, so rebuild **both** without mutation features before
-running the baseline again, then build the CLI with `probe-idle-renewal` for
-the quiet-run renewal assertion.
+running the baseline again, then build the CLI with `probe-idle-renewal` and
+`probe-copy-swap` for the quiet-run renewal and copy replacement checks.
 
 ## Golden fixtures
 

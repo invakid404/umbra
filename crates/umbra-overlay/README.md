@@ -79,7 +79,11 @@ must fit, the descriptor must be read-only and the file must have no shadow.
 The session remembers that object across all tasks until run end, even after
 close or unmap. A conflicting mutation, including a write through another
 hard link or a rename involving either endpoint, stops before preparation.
-The copy path checks identity again in case the host name changed.
+Removing the name with `unlinkat` only records a whiteout. For a routed
+host copy the supervisor stages the bytes from one handle checked against
+the resolved file's device, inode, size and type. The overlay checks the
+source and any rename destination again before setting pending state or
+recording intent. The store receives only the staged bytes.
 
 Existing-target exclusive creates, mkdirs and symlink creates answer `EEXIST`
 through `ResolvedAction::Deny`, including when the target is the namespace root.

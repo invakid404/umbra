@@ -138,7 +138,9 @@ regular files. Public `dup` and `dup2` share the position changed by seek;
 positional reads leave it alone. Plain `MAP_PRIVATE` with `PROT_READ` copies a
 snapshot without modeling later changes or truncation.
 Plain shared reads of unshadowed host files see outside writes. Once mapped,
-a file cannot be copied into the run's store, even after unmap. A conflicting
+a file cannot be copied into the run's store, even after unmap. Removing
+its name with `unlinkat` needs no copy. Routed host copies read one checked
+handle and recheck the name before recording a change. A conflicting
 copy, a shared mapping of a store file or a writable mapping stops the run. `F_GETPATH` returns the logical
 name and `F_GETLK` reports no record locks because none can be acquired. Selected devfs character devices open in the kernel; ordinary files still
 use the overlay and the NFS client. Routed programs can query their logical working directory, iterate
