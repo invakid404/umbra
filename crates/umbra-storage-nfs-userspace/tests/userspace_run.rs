@@ -6004,9 +6004,12 @@ fn check_position(case: &str) {
     };
     let run = match case {
         "seek" => routed_descriptor_std(root, &host, port, case),
-        "chunks" => {
+        "chunks" | "dirseek" | "dirpread" => {
             let workspace = root.join("workspace");
             std::fs::create_dir(&workspace).unwrap();
+            if case != "chunks" {
+                std::fs::create_dir(workspace.join("base")).unwrap();
+            }
             std::fs::write(workspace.join("seed.txt"), &seed).unwrap();
             let binary =
                 fixture_binary(root, "umbra-userspace-descriptor", "UMBRA_DESCRIPTOR_PATH");
@@ -6017,7 +6020,18 @@ fn check_position(case: &str) {
     eprintln!("routed: {case} status {:?}: {}", run.status, run.stderr);
     assert_no_nfs_mount(&host, port, &[root], "after descriptor run");
     assert_host_write_root_empty(&run);
-    assert_workspace_pristine(&run);
+    if matches!(case, "dirseek" | "dirpread") {
+        assert_eq!(std::fs::read_dir(&run.workspace).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read_dir(run.workspace.join("base")).unwrap().count(),
+            0
+        );
+        let mut child = shadow_leaf(&run, b"base");
+        child.push(b"child".to_vec());
+        assert_eq!(read_through_client(&host, port, &child), Some(vec![b'x']));
+    } else {
+        assert_workspace_pristine(&run);
+    }
     assert!(std::fs::read(run.workspace.join("seed.txt")).unwrap() == seed);
     let sentinel = |phase: &str| {
         read_through_client(
@@ -6109,6 +6123,16 @@ fn routed_writable_mapping_ends_run() {
 #[test]
 fn routed_dup_shares_position() {
     check_position("dup");
+}
+
+#[test]
+fn routed_materialized_directory_seek() {
+    check_position("dirseek");
+}
+
+#[test]
+fn routed_materialized_directory_pread() {
+    check_position("dirpread");
 }
 
 #[test]

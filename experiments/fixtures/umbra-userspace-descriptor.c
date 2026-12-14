@@ -431,7 +431,19 @@ static int positions(const char *path, const char *case_name) {
     int extra = !strncmp(case_name, "dup", 3) ? O_CLOEXEC : 0;
     int fd = open(seed, (base ? O_RDONLY : O_RDWR) | extra);
     CHECK(fd >= 4096);
-    if (!strcmp(case_name, "devdir") || !strcmp(case_name, "devfddir")) {
+    if (!strcmp(case_name, "dirseek") || !strcmp(case_name, "dirpread")) {
+        int dir = open("base", O_RDONLY | O_DIRECTORY);
+        CHECK(dir >= 4096);
+        int child = open("base/child", O_CREAT | O_WRONLY, 0600);
+        CHECK(child >= 4096 && write(child, "x", 1) == 1 && !close(child));
+        dprintf(2, "routed: %s after materialization\n", case_name);
+        if (!strcmp(case_name, "dirseek")) {
+            CHECK(lseek(dir, 0, SEEK_CUR) == -1 && errno == EBADF);
+        } else {
+            CHECK(pread(dir, b, 1, 0) == -1 && errno == EISDIR);
+        }
+        CHECK(!close(dir) && pread(fd, b, 1, 0) == 1 && *b == 's');
+    } else if (!strcmp(case_name, "devdir") || !strcmp(case_name, "devfddir")) {
         const char *path = !strcmp(case_name, "devdir") ? "/dev" : "/dev/fd";
         dprintf(2, "routed: %s before directory open\n", case_name);
         int dir = open(path, O_RDONLY | O_DIRECTORY);
@@ -731,6 +743,7 @@ int main(int argc, char **argv) {
         !strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2") ||
         !strcmp(case_name, "aliasclose") ||
         !strcmp(case_name, "devdir") || !strcmp(case_name, "devfddir") ||
+        !strcmp(case_name, "dirseek") || !strcmp(case_name, "dirpread") ||
         !strcmp(case_name, "whiteout"))
         return positions(argv[2], case_name);
     if (strcmp(case_name, "dupfd") != 0 &&
