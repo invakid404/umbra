@@ -285,8 +285,9 @@ returns EEXIST and keeps the first file.
 The launch profile permits the directory lookup service
 `com.apple.system.opendirectoryd.libinfo`, so preference sync can find the current
 user. It adds no preferences-service access or file-write allowance. Preference
-writes now reach the known two-path rename limit (#381) and end with a
-pending-transaction overlay error; resume of that store is unmeasured.
+writes reached the known two-path rename limit (#381) and ended with a
+pending-transaction overlay error before interrupted local calls were settled
+at finish. Resume of that store is unmeasured.
 
 `LocalHost` is handled before operation-ID allocation and namespace preparation.
 The platform plans resolved operands in task-owned scratch; the supervisor applies
@@ -304,17 +305,24 @@ resolves; an entry answered without prepare retains admission until its real or
 emulated return. Reads also wait, so a slow operation delays other file entries
 for that operation's existing lifecycle. No additional timeout is introduced.
 Saved entries carry task, thread and image identity; Exec and thread/task exit
-discard affected held entries, while loss of an owner without its outcome
-requires recovery. The queue is volatile and creates no journal record for held
-work. Cancellation closes native admission before tree termination, retaining
-prepared operations for the existing reconciliation path.
+discard affected held entries. Losing the owner without its outcome stops
+admission. Cancellation discards the volatile queue before tree termination;
+held entries have no journal records.
+
+Only after confirmed collection and cleanup can managed finish settle a
+prepared local call. The overlay cancels an unanswered read with no effects,
+commits a recorded success or undoes a recorded refusal with the same errno.
+For an unknown change it records recovery before Abort and keeps the file and
+journal history. Unconfirmed closure still refuses completion. Settling the
+call preserves the original run error, including a spawn directory lookup
+refused while the call was pending.
 
 Lock-at-open entries preserve uncontended behavior. A lock owner with a
 competitor, or a queued lock entry reaching the front with peers behind it,
 refuses with `InvalidState` before those peers can depend on its completion.
 The original open flags are classified before decoding loses the lock bits.
-Routed admission and the overlay's pending, poison and prepared-custody guards
-retain their existing behavior.
+Routed admission and finish still refuse conflicting work while a call is
+pending. An unusable session cannot settle a call at finish.
 
 Transaction and mediation failures in that chain poison the run: nothing resumes afterwards — including
 an abort the namespace refuses to reconcile, which is its verdict to give and not
