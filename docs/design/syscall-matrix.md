@@ -44,7 +44,7 @@ Statuses are intended M2 behavior for run-backed files: **emulated** through the
 | `getcwd`, `chdir`, `fchdir` | emulated | V/P/H; logical cwd and pinned directory identity. Revalidate renamed/unlinked cwd; report failure when no valid logical path exists. |
 | `dup`, `dup2`, `dup3` | emulated | V/H; shared open-file description, atomic dup2 replacement, CLOEXEC, valid platform flags. Kernel-resource aliases remain kernel-backed and tracked. |
 | `fcntl` | emulated | V/H; GET/SETFD, GET/SETFL, duplication and supported record locks. Unknown commands rejected. Lock design must match per-process/OFD distinctions and NFS lock-owner mapping; no local-only locks advertised as cross-client locks. |
-| `flock` | TODO | M2 locking gate: qualify flock/fcntl interaction and NFS mapping with git/agent runtimes. Until settled, reject; never report success from a private mutex against external lock users. |
+| `flock` | Partial | Routed shared ownership follows the open description within one run. Exclusive requests remain refused. M2 still requires external lock coordination, including fcntl interaction and NFS mapping with git/agent runtimes. |
 | `fsync`, `fdatasync` | emulated | H; explicit data/metadata barrier, original write errors and verifier recovery; receipts limited by qualification. No host fdatasync surrogate. |
 | `pipe` (and `pipe2`) | passthrough | Kernel pipe only; track descriptors, inheritance, poll and read/write dispatch. No persistent file content. |
 | `mmap`, `munmap`, `msync` | TODO | File-backed mappings require the design below. Anonymous mappings may pass through after flag/address validation and descriptor classification. |
@@ -90,13 +90,12 @@ M2 design artifact must select a mechanism feasible on supported macOS with the 
 
 ### Native notification characterization boundary
 
-Rank-17's userspace-registry measurements qualify notify construction only.
-Registration returned Ok, but its probe later failed in Rust directory iteration;
-callback serialization did not complete, so no remote-event result is qualified.
-The vnode probe received the expected EBADF receipt and could still read its file,
-then aborted during libc directory iteration. Explicit vnode refusal therefore
-does not establish continued listing usability. These two terminal outcomes are
-tracked by #225; the cases and exact assertions
-are documented in `crates/umbra-storage-nfs-userspace/README.md` and implemented in
-its `tests/userspace_run.rs`. Native controls succeeded. These observations do not
-change the design requirement for explicit degraded or preflight behavior.
+The two #225 directory iteration failures are archived results. In the routed
+rank-17 cases, construction and registration succeed. The nonce is written,
+read back and listed. Only the native control sees a matching callback in the
+observation window. The routed vnode probe receives EV_ERROR with EBADF,
+reads SEED, lists just `seed` and completes. Both routed reports now reach
+teardown and completion. These results do not qualify watch delivery or
+change the requirement for explicit degraded or preflight behavior. See
+`crates/umbra-storage-nfs-userspace/README.md` and `tests/userspace_run.rs`
+in that crate.

@@ -5,9 +5,8 @@
  * ------------
  * A dylib umbra loads into the tracee before its first instruction, via
  * DYLD_INSERT_LIBRARIES on the supervised launch. It replaces libc's `open`,
- * `read`, `write`, `close` and public `fcntl(F_GETFD)` with functions that hand
- * routed operations to umbra,
- * which services it through the overlay and the run's storage provider. It
+ * `read`, `write`, `close`, public `fcntl(F_GETFD)`, `getcwd` and shared
+ * `flock` with functions that hand routed operations to umbra. It
  * exists so a run can be backed by storage with no kernel-visible path at all --
  * a userspace NFS client -- where rewriting a syscall's path operand has nothing
  * to rewrite the operand to.
@@ -128,7 +127,7 @@
  *
  * LIMITS -- read these before assuming an operation is covered
  * ------------------------------------------------------------
- * 1. `open`, `read`, `write`, `close` and public `fcntl` are interposed here.
+ * 1. Public `getcwd` and shared `flock` join the file calls listed above.
  *    Only F_GETFD on an armed virtual descriptor takes fcntl's routed path;
  *    all other fcntl calls tail-branch to libc. Calls internal to libc are
  *    outside that shim's reach; no fcntl kernel stub is breakpointed. "Not
@@ -200,7 +199,7 @@
  * 5. Calls made before umbra arms this library are not routed -- dyld's image
  *    loading and every library initializer. See ARMING above and the note over
  *    `umbra_open`.
- * 6. Directory reads on a virtual descriptor are **routed**, and it takes four
+ * 6. Plain `ls` on a virtual descriptor is **routed**, and it takes four
  *    calls: `getattrlistbulk`(461), which is what `ls` actually uses,
  *    `fchdir`(13), and both `close`(6) and `__close_nocancel`(399). All four
  *    are in `TRACED_STUBS`; three of them are *only* there, and `close`(6) is
@@ -229,11 +228,9 @@
  *    refused, when in fact the run *stopped* at the routed directory `open`
  *    long before `getattrlistbulk` was reached.
  *
- *    What stays unclaimed is the rest of the directory surface:
- *    `__getdirentries64`(344) and `getdirentries`(196) are reachable only
- *    through the fallback a *failed* `getattrlistbulk` triggers, which serving
- *    461 means never entering; `opendir`/`readdir`/`closedir` are that
- *    fallback's entry points; and `ls -l` needs `listxattr`(240) plus a wider
+ *    Independently, `readdir` refills through the traced `__getdirentries64`
+ *    (344). Legacy `getdirentries`(196) remains unserved.
+ *    `ls -l` needs `listxattr`(240) plus a wider
  *    `getattrlistbulk` attribute set, which is refused by name because the
  *    bitmap is the reply layout. That refusal is `ENOTSUP` answered **to the
  *    tracee**, and it is evaluated *after* the supervisor's descriptor floor
@@ -300,6 +297,8 @@
 #define UMBRA_OP_WRITE 3
 #define UMBRA_OP_CLOSE 4
 #define UMBRA_OP_GETFD 5
+#define UMBRA_OP_GETCWD 6
+#define UMBRA_OP_FLOCK 8
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -515,6 +514,54 @@ __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), in
         "1: b _fcntl\n\t");
 }
 
+extern int flock(int, int);
+static int umbra_flock(int fd, int operation) {
+    /* Darwin LOCK_SH, LOCK_SH|LOCK_NB, LOCK_UN and LOCK_UN|LOCK_NB. */
+    if (!umbra_owns(fd) || (operation != 1 && operation != 5 &&
+                            operation != 8 && operation != 12))
+        return flock(fd, operation);
+    int failed = 0;
+    long result = umbra_trap(UMBRA_OP_FLOCK, fd, operation, 0, &failed);
+    if (failed) {
+        errno = (int)result;
+        return -1;
+    }
+    return 0;
+}
+
+extern char *getcwd(char *, size_t);
+extern void *malloc(size_t);
+extern void free(void *);
+
+static char *umbra_getcwd(char *buf, size_t size) {
+    if (!umbra_active()) return getcwd(buf, size);
+    if (buf && !size) {
+        errno = EINVAL;
+        return NULL;
+    }
+    int failed = 0;
+    char *out = buf;
+    if (!out) {
+        /* Darwin ignores size for NULL. Ask for the required allocation,
+         * including NUL, before the one copy. Never guess a PATH_MAX. */
+        long length = umbra_trap(UMBRA_OP_GETCWD, 0, 0, 0, &failed);
+        if (failed || length <= 0) {
+            errno = failed ? (int)length : EIO;
+            return NULL;
+        }
+        size = (size_t)length;
+        out = malloc(size);
+        if (!out) return NULL;
+    }
+    long result = umbra_trap(UMBRA_OP_GETCWD, (long)out, (long)size, 0, &failed);
+    if (failed) {
+        if (!buf) free(out);
+        errno = (int)result;
+        return NULL;
+    }
+    return out;
+}
+
 struct umbra_interpose_entry {
     const void *replacement;
     const void *original;
@@ -525,6 +572,8 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_open, (const void *)open},
         {(const void *)umbra_read, (const void *)read},
         {(const void *)umbra_write, (const void *)write},
+        {(const void *)umbra_getcwd, (const void *)getcwd},
+        {(const void *)umbra_flock, (const void *)flock},
         {(const void *)umbra_close, (const void *)close},
         {(const void *)umbra_fcntl, (const void *)fcntl},
 };

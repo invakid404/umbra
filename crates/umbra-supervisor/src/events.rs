@@ -73,6 +73,21 @@ fn ofd_error(context: &str) -> UmbraError {
     error(ErrorKind::InvalidState, "supervisor.ofd", context)
 }
 
+fn darwin_word(registers: &umbra_core::RegisterSet, slot: usize) -> Option<u64> {
+    if registers.architecture() != &umbra_core::Architecture::Aarch64
+        || registers.as_bytes().len() != 272
+    {
+        return None;
+    }
+    Some(u64::from_le_bytes(
+        registers
+            .as_bytes()
+            .get(slot * 8..slot * 8 + 8)?
+            .try_into()
+            .ok()?,
+    ))
+}
+
 /// Whether a descriptor is one umbra issued, rather than one the kernel did.
 ///
 /// **This is the Rust twin of `umbra_owns` in `umbra_interpose.c`, and it is
@@ -507,6 +522,7 @@ impl Supervisor {
                 // exit that arrives while a routed effect is pending.
                 process.context.fds.clear();
                 self.ofds.release_task(task);
+                self.namespace.release_routed_directory(task);
                 if Some(ProcessHandle(task)) == self.state.processes.root {
                     self.root_status = Some(status);
                 }
@@ -662,6 +678,39 @@ impl Supervisor {
             ));
         }
         self.track_thread(task, thread, StopReason::SyscallEntry)?;
+        // The interposer's flock request changes only the open description,
+        // never the namespace or journal. Do not send it to the path decoder.
+        if darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP)
+            && darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_FLOCK)
+        {
+            let fd = umbra_core::TracedFd(darwin_word(&registers, 1).unwrap() as i32);
+            let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
+            let op = darwin_word(&registers, 2).unwrap();
+            if !umbra_owns_descriptor(floor, fd) || !matches!(op, 1 | 5 | 8 | 12) {
+                return Err(error(
+                    ErrorKind::UnsupportedCapability,
+                    "flock",
+                    "invalid routed shared lock request",
+                ));
+            }
+            let Some(state) = self.process(task)?.context.fds.get(&fd) else {
+                return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+            };
+            let object = state.object;
+            self.ofds
+                .shared_lock((task, fd), object, matches!(op, 1 | 5))
+                .map_err(ofd_error)?;
+            self.platform.abi.emulate_result(
+                &mut registers,
+                &EmulatedResult {
+                    outcome: OperationOutcome::Success { return_value: 0 },
+                    memory_writes: vec![],
+                },
+            )?;
+            self.service_renewal()?;
+            self.platform.control.set_registers(thread, &registers)?;
+            return self.resume_thread(thread);
+        }
         let operation = {
             let mut memory = TaskMemory {
                 control: &mut *self.platform.control,
@@ -729,7 +778,7 @@ impl Supervisor {
         //
         // Local cwd publication runs below before this native-answer gate.
         // Observed local close prunes provenance without changing its answer.
-        // **The set grew from one call to four and the ownership test is unchanged.**
+        // The same ownership test covers the routed getdirentries64 refill.
         // `fstat` was the first call breakpointed at a libc stub rather than
         // interposed; `getattrlistbulk`, `fchdir` and the two `close` forms
         // joined it for the same reason -- `fts` issues all of them from inside
@@ -741,7 +790,7 @@ impl Supervisor {
         // This is also what keeps `/bin/ls` working on the rewrite-backed
         // registries, where it already worked before this slice: those runs have
         // no `descriptor_floor`, so `umbra_owns_descriptor` is false for every
-        // descriptor and all four calls resume into the kernel exactly as they
+        // descriptor and these calls resume into the kernel exactly as they
         // did when they were not breakpointed at all.
         //
         // **That sentence was false when it was first written, and what made it
@@ -751,11 +800,11 @@ impl Supervisor {
         // which runs before this test. So the refusal fired for every descriptor
         // in the process, on runs with no floor at all, and `ls -l`/`-t`/`-i`/
         // `-p`/`-S`/`-F`/`-s`/`-n` went from exit 0 on `--local-dev` to a
-        // stopped run. The invariant now holds for all four because the
+        // stopped run. The invariant now holds because the
         // attribute refusal moved *below* this test, to
         // `unserved_directory_request`. Anything later that can refuse a
         // breakpointed call before this point breaks it again, and the way to
-        // tell is that the four calls have no other gate: this is it.
+        // tell is that these calls have no other ownership gate: this is it.
         let local_descriptors = self.budget.as_ref().is_some_and(|b| b.local_descriptors);
         #[cfg(target_os = "macos")]
         if local_descriptors {
@@ -931,10 +980,13 @@ impl Supervisor {
                     // answer is to get out of the way, which the fence now does.
                     // On one umbra *does* own, `ENOTSUP` is umbra's own answer
                     // and is bound to the tracee rather than ending the run.
-                    if let Some(errno) = self.unserved_directory_request(task, &registers)? {
-                        return self.deny_to_tracee(thread, &mut registers, errno);
+                    let refill = darwin_word(&registers, 16) == Some(344);
+                    if !refill {
+                        if let Some(errno) = self.unserved_directory_request(task, &registers)? {
+                            return self.deny_to_tracee(thread, &mut registers, errno);
+                        }
                     }
-                    self.directory.set(buffer)?
+                    self.directory.bind(buffer, refill)?
                 }
                 // The tracee's own null, overflowing or empty buffer. Answered
                 // to it as an errno rather than raised, exactly as
@@ -984,6 +1036,42 @@ impl Supervisor {
         if routed {
             let routing = self.routing_for(task, thread, &operation, &registers, &context)?;
             self.service_renewal()?;
+            if matches!(operation, FsOp::GetCwd) {
+                let result = match self.namespace.query_routed_cwd(&context, routing)? {
+                    ResolvedAction::Deny(errno) => {
+                        return self.deny_to_tracee(thread, &mut registers, errno);
+                    }
+                    ResolvedAction::Emulate(answer) => answer,
+                    _ => {
+                        return Err(error(
+                            ErrorKind::InvalidState,
+                            "getcwd",
+                            "unexpected cwd action",
+                        ))
+                    }
+                };
+                for write in &result.memory_writes {
+                    self.service_renewal()?;
+                    if let Err(e) =
+                        self.platform
+                            .control
+                            .copyout_memory(task, write.address, &write.bytes)
+                    {
+                        if e.errno == Some(umbra_core::Errno(14)) {
+                            return Err(error(
+                                ErrorKind::UnsupportedCapability,
+                                "getcwd",
+                                "invalid routed getcwd output mapping",
+                            ));
+                        }
+                        return Err(e);
+                    }
+                }
+                self.platform.abi.emulate_result(&mut registers, &result)?;
+                self.service_renewal()?;
+                self.platform.control.set_registers(thread, &registers)?;
+                return self.resume_thread(thread);
+            }
             self.namespace.set_routed_request(routing)?;
         }
         if matches!(operation, FsOp::ReadLink { .. }) {
@@ -1222,9 +1310,61 @@ impl Supervisor {
                     .chain(&result.memory_writes)
                 {
                     self.service_renewal()?;
+                    if matches!(operation, FsOp::ReadDir { .. })
+                        && darwin_word(&registers, 16) == Some(344)
+                    {
+                        self.platform
+                            .control
+                            .copyout_memory(task, write.address, &write.bytes)?;
+                        continue;
+                    }
                     self.platform
                         .control
                         .write_memory(task, write.address, &write.bytes)?;
+                }
+                if matches!(operation, FsOp::ReadDir { .. })
+                    && darwin_word(&registers, 16) == Some(344)
+                {
+                    let (start, eof) = self.namespace.directory_page(id)?;
+                    let position = darwin_word(&registers, 3).unwrap();
+                    if position != 0 {
+                        // Position is an opaque continuation cookie. The end sentinel
+                        // belongs only to a zero-byte reply, not the last full page.
+                        let offset = if result.memory_writes.is_empty() {
+                            i32::MAX as u64
+                        } else if start == 0 {
+                            0
+                        } else {
+                            // For the measured continuation, set the high word to 1
+                            // and use the consumed entry count in the low word.
+                            // The overlay keeps this cursor per task, exec
+                            // generation, descriptor and object.
+                            (1u64 << 32) | start
+                        };
+                        self.platform.control.copyout_memory(
+                            task,
+                            position,
+                            &offset.to_le_bytes(),
+                        )?;
+                    }
+                    let size = darwin_word(&registers, 2).unwrap();
+                    if size >= 1024 {
+                        let flags = darwin_word(&registers, 1)
+                            .unwrap()
+                            .checked_add(size - 4)
+                            .ok_or_else(|| {
+                                error(
+                                    ErrorKind::InvalidInput,
+                                    "getdirentries64",
+                                    "flags address overflow",
+                                )
+                            })?;
+                        self.platform.control.copyout_memory(
+                            task,
+                            flags,
+                            &u32::from(eof).to_le_bytes(),
+                        )?;
+                    }
                 }
                 self.platform.abi.emulate_result(&mut registers, result)?;
                 self.service_renewal()?;
@@ -1268,7 +1408,7 @@ impl Supervisor {
             FsOp::Open { .. } => routing.descriptor = Some(self.allocate_descriptor(context)?),
             // `None` is a zero-length read, which the namespace answers without a
             // buffer; `Some(Err(..))` is the tracee's own bad pointer.
-            FsOp::Read { .. } => {
+            FsOp::Read { .. } | FsOp::GetCwd => {
                 routing.read_buffer = Self::io_binding(&*self.platform.abi, registers)?
             }
             FsOp::Write { length, .. } => {
@@ -1924,7 +2064,7 @@ impl Supervisor {
             // were classified by `dispatch` and had no handler anywhere, so the
             // logical working directory could not move at all. Routing
             // `fchdir` made this arm the only mover; routing `chdir`(12) added
-            // the second. `GetCwd` is still inert and moves nothing.
+            // the second. The public `getcwd` query reads this state.
             //
             // **The two differ only in where the path comes from**, and the
             // difference is forced by what each call is handed -- a descriptor
@@ -1940,13 +2080,13 @@ impl Supervisor {
             // **Measured, and worth stating because it bounds what this buys:**
             // `/bin/ls` never moves anywhere. `fts` `fchdir`s only back to
             // descriptors it opened on the directory it was already in, and
-            // calls neither `chdir`(12) nor `getcwd`(326) -- so for `ls` this
+            // calls neither `chdir` nor `getcwd` -- so for `ls` this
             // arm is an identity. It is here because `fchdir` had to be *routed*
             // for its virtual descriptor's sake, and a routed call that reported
             // success while silently declining to do the thing it names would be
             // a worse answer than the refusal it replaced.
             //
-            // **`Chdir` is no longer inert; `GetCwd` still is.** 12 is decoded
+            // `Chdir` (12) is decoded
             // and routed now -- see the arm below -- because it is the call the
             // measurements found actually moving a real program's working
             // directory: `git status --short` issues one and forks nothing at
@@ -1955,14 +2095,9 @@ impl Supervisor {
             // this field stayed at the launch directory, and every later
             // relative path resolved against the wrong anchor.
             //
-            // `GetCwd`(326) stays declared and inert, deliberately and by
-            // ratified decision: nothing decodes 326, no measured caller on this
-            // path issues it, and a handler for a call that cannot arrive is
-            // prose describing a path nothing walks. What a tracee that called
-            // it *would* get is the kernel's answer, which on a routed run names
-            // no directory the run's namespace knows -- so the honest reading of
-            // this line is that `getcwd` is unserved rather than that it agrees
-            // with the field below.
+            // Public `getcwd` arrives through the armed interposer. The
+            // overlay verifies this field against the pinned directory before
+            // the supervisor copies the answer to the caller.
             RoutedEffect::ChangedCwd(fd) => {
                 let state = context.fds.get(&fd).ok_or_else(|| {
                     error(
@@ -2309,6 +2444,7 @@ impl Supervisor {
     }
 
     fn track_process(&mut self, task: TaskId, parent: Option<TaskId>) {
+        self.namespace.inherit_routed_directory(task, parent);
         let budget = self.budget.clone();
         let inherited = parent
             .and_then(|p| self.state.processes.processes.get(&p))

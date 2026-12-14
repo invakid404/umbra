@@ -19,7 +19,7 @@ pub const CPSR: usize = 33;
 /// number arriving from anywhere else was never breakpointed and never reaches
 /// this decoder. That containment is a property of where the breakpoints are
 /// planted, not of this constant, and `install_image` is where it lives.
-pub const INTERPOSE_TRAP: u64 = 0x554d_4252;
+pub use umbra_platform::INTERPOSE_TRAP;
 
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
 const INTERPOSE_OPEN: u64 = 1;
@@ -30,6 +30,7 @@ const INTERPOSE_WRITE: u64 = 3;
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
 const INTERPOSE_CLOSE: u64 = 4;
 const INTERPOSE_GETFD: u64 = 5;
+const INTERPOSE_GETCWD: u64 = 6;
 
 /// Decode Darwin `O_*` bits into the contract's flag set.
 ///
@@ -97,6 +98,7 @@ fn decode_interpose(regs: &RegisterSet, memory: &mut dyn TraceMemory) -> Result<
             length: transfer_length(get(regs, 3)?),
             offset: None,
         },
+        INTERPOSE_GETCWD => FsOp::GetCwd,
         INTERPOSE_GETFD => FsOp::GetDescriptorFlags {
             fd: TracedFd(get(regs, 1)? as i32),
         },
@@ -284,8 +286,8 @@ pub enum Delivery {
 /// * The four directory-read rows were added together because `ls` needs all
 ///   four and no fewer, and each was measured on this host rather than assumed
 ///   reachable. `getattrlistbulk`(461) is the directory read `fts` actually
-///   issues -- `__getdirentries64`(344) is **never called** on the normal path,
-///   only inside the fallback a failed 461 triggers. `fchdir`(13) is needed not
+///   issues. Separately, `readdir` uses `__getdirentries64`(344), installed
+///   for routed runs only. `fchdir`(13) is needed not
 ///   because `ls` moves the working directory (measured: it does not -- see
 ///   `13` in `decode_entry`) but because once the opens are routed its operand
 ///   is a *virtual* descriptor, which the kernel would answer `EBADF`.
@@ -335,6 +337,7 @@ pub const TRACED_STUBS: &[(&str, u64, Delivery)] = &[
     ("fstatfs", 346, Delivery::Namespace),
     ("setattrlistat", 524, Delivery::Namespace),
     ("getattrlistbulk", 461, Delivery::Namespace),
+    ("__getdirentries64", 344, Delivery::Namespace),
     ("chdir", 12, Delivery::Namespace),
     ("fchdir", 13, Delivery::Namespace),
     ("__close_nocancel", 399, Delivery::Namespace),
@@ -1177,6 +1180,10 @@ impl SyscallAbi for DarwinArm64Abi {
             // never where they go. The attribute request is not carried either,
             // for the same reason and one more: it decides whether the reply can
             // be encoded at all, and that question belongs after the fence.
+            344 => FsOp::ReadDir {
+                fd: TracedFd(get(regs, 0)? as i32),
+                max_bytes: get(regs, 2)?.min(MAX_IO_BYTES as u64) as u32,
+            },
             461 => FsOp::ReadDir {
                 fd: TracedFd(get(regs, 0)? as i32),
                 max_bytes: directory_bytes(regs)?,
@@ -1217,7 +1224,7 @@ impl SyscallAbi for DarwinArm64Abi {
             // for an absolute operand, three for a relative one -- names the
             // directory the process is **already in**; `fts` opens the
             // directory it is about to read as a separate descriptor and never
-            // chdirs into it, and `chdir`(12) and `getcwd`(326) are never
+            // chdirs into it, and `chdir` and public `getcwd` are never
             // called at all. So the working directory does not move during an
             // `ls`, and the engine's update is an identity.
             //
@@ -1265,6 +1272,14 @@ impl SyscallAbi for DarwinArm64Abi {
         encode_filesystem_metadata(metadata)
     }
     fn io_buffer(&self, regs: &RegisterSet) -> Result<Option<IoBuffer>> {
+        if get(regs, 16)? == INTERPOSE_TRAP && get(regs, 0)? == INTERPOSE_GETCWD {
+            // Only the actual answer is copied. An oversized size_t has room
+            // for every representable output; never wrap it to a smaller size.
+            return Ok(Some(IoBuffer {
+                address: get(regs, 1)?,
+                length: u32::try_from(get(regs, 2)?).unwrap_or(u32::MAX),
+            }));
+        }
         if matches!(get(regs, 16)?, 58 | 473) {
             let (address, length) = readlink_buffer(regs)?;
             return Ok(Some(IoBuffer { address, length }));
@@ -1317,9 +1332,12 @@ impl SyscallAbi for DarwinArm64Abi {
         // an end-of-directory answer, Darwin answers it `EINVAL`, and umbra must
         // not let it reach `resolve_directory`, whose bound check is an `Err`
         // that would end the run over a tracee's bad argument.
-        if get(regs, 16)? == 461 {
-            let address = get(regs, 2)?;
-            let length = directory_bytes(regs)?;
+        if matches!(get(regs, 16)?, 344 | 461) {
+            let (address, length) = if get(regs, 16)? == 344 {
+                (get(regs, 1)?, get(regs, 2)?.min(MAX_IO_BYTES as u64) as u32)
+            } else {
+                (get(regs, 2)?, directory_bytes(regs)?)
+            };
             if length == 0 {
                 return Err(error("io_buffer", "empty directory buffer").with_errno(Errno(22)));
             }
@@ -1504,6 +1522,8 @@ mod tests {
             ("UMBRA_OP_WRITE", INTERPOSE_WRITE),
             ("UMBRA_OP_CLOSE", INTERPOSE_CLOSE),
             ("UMBRA_OP_GETFD", INTERPOSE_GETFD),
+            ("UMBRA_OP_GETCWD", INTERPOSE_GETCWD),
+            ("UMBRA_OP_FLOCK", umbra_platform::INTERPOSE_FLOCK),
         ] {
             assert_eq!(
                 ours,
@@ -1527,6 +1547,35 @@ mod tests {
             );
         }
         assert_eq!(memory.reads, 0);
+    }
+
+    #[test]
+    fn interpose_getcwd_opcode() {
+        let mut memory = strings();
+        let decode = |op, memory: &mut Memory| {
+            DarwinArm64Abi.decode_entry(&entry(INTERPOSE_TRAP, [op, 4096, 32, 0, 0]), memory)
+        };
+        let cwd = decode(6, &mut memory);
+        eprintln!("routed: getcwd opcode {cwd:?}");
+        assert_eq!(cwd.unwrap(), Some(FsOp::GetCwd));
+        assert_eq!(
+            decode(5, &mut memory).unwrap(),
+            Some(FsOp::GetDescriptorFlags { fd: TracedFd(4096) })
+        );
+        assert!(decode(7, &mut memory).is_err());
+        assert_eq!(memory.reads, 0);
+    }
+
+    #[test]
+    fn interpose_getcwd_buffer() {
+        for size in [0, 1025, 0x1_0000_0001, u64::MAX] {
+            let regs = entry(INTERPOSE_TRAP, [6, 0x1234, size, 0, 0]);
+            let buffer = DarwinArm64Abi.io_buffer(&regs);
+            eprintln!("routed: getcwd size={size} buffer={buffer:?}");
+            let buffer = buffer.unwrap().unwrap();
+            assert_eq!(buffer.address, 0x1234);
+            assert_eq!(buffer.length, u32::try_from(size).unwrap_or(u32::MAX));
+        }
     }
 
     struct Memory {

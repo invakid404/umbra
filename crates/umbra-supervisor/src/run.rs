@@ -1377,6 +1377,9 @@ mod unix {
         }
 
         let prepared = (|| -> Result<LaunchSpec> {
+            if interpose {
+                namespace.bind_routed_start(&command.cwd)?;
+            }
             let write_root = root_path.ok_or_else(|| {
                 error(
                     ErrorKind::UnsupportedCapability,
