@@ -100,12 +100,21 @@ Its jobs run in launchd's session,
 where `umbra run` moves the run into a session of its own
 ([umbra-isolation](crates/umbra-isolation/README.md), #193), so the same job also
 runs the isolation suites with `UMBRA_REQUIRE_SID1=1`: a session other than
-launchd's fails them instead of skipping. Both self-hosted jobs also count the
-runner user's zombies whose parent is launchd, at their first and last step,
-and fail on any zombie or live process a run leaves behind (#205): such a
-zombie is never collected and stays until a reboot. The count is per user, so
-a local run on that host during a job is counted too. The
-NFS-backed CLI matrices (`nfs_fixture_matrix` and `nfs_utility_matrix`) are
+launchd's fails them instead of skipping.
+
+Both self-hosted jobs fail on new zombies whose parent is launchd (#205).
+These persist until reboot. The before and after counts cover the runner
+user, including concurrent local runs.
+
+For live processes started during the job, the final check identifies `umbra*`
+executables by their paths in the checkout and job temporary directories.
+Other builds outside those paths and mentions in command arguments do not
+count. For fixtures in shared temporary directories, cached twins, debugserver
+and unreadable paths, the check follows parent links to rule out local runs.
+It fails if it cannot rule out a leftover, including a twin
+or reverse-connect debugserver adopted by launchd.
+
+The NFS-backed CLI matrices (`nfs_fixture_matrix` and `nfs_utility_matrix`) are
 opted out of CI via `UMBRA_TEST_SKIP_NFS_MATRIX` because the current storage-nfs
 adapter needs a real NFSv4 kernel mount and macOS Sequoia/Tahoe blocks that path
 from a launchd context without user-approved MDM; those tests still run in local

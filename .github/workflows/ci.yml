@@ -1160,13 +1160,12 @@ jobs:
       # during it, listed by pid, start time and name, and on any live process
       # of the run left behind (the runner's own post-job cleanup would end such
       # a process after this step, and the next job would take the zombie as its
-      # baseline). A live process of the run is an `umbra*` image, a traced
-      # program's resigned twin (its command line, or its executable path read
-      # with proc_pidpath, is under ~/Library/Caches/umbra/twins, so a twin that
-      # keeps a vendor argv[0] is found too), or umbra's debugserver (its argv
-      # carries `--reverse-connect 127.0.0.1:`). A process whose executable path
-      # cannot be read is listed as a leftover; only one proven gone or a zombie (ESRCH) is
-      # skipped. Zombies are counted above, not again as leftovers. Both checks
+      # baseline). Local development shares this account. Skip Umbra images
+      # outside the checkout and job temp paths: they belong to other builds,
+      # regardless of argv. Test builds in shared temp directories, twins and
+      # debugserver need ancestry checks. A lost parent (including adoption by
+      # launchd) proves nothing: report ambiguous candidates, even unreadable
+      # paths. ESRCH means gone or zombie; zombies count above. Both checks
       # read ONE process table, so a process cannot be live in the zombie check
       # and a zombie in the leftover check; a failed `ps` fails the step. The
       # baseline is the first file by name, so an empty baseline still reports
@@ -1192,45 +1191,90 @@ jobs:
                      !(($2 " " $5 " " $6 " " $7 " " $8 " " $9) in seen)' "$start" "$end")
           job_start=$(cat "$RUNNER_TEMP/umbra-job-start.txt" 2>/dev/null || echo 0)
           window=$(( $(date +%s) - job_start ))
+          if [ "$window" -lt 0 ]; then
+            echo "::error::job start is in the future (#205)"
+            exit 1
+          fi
           me=$$
           status=0
-          # awk marks the name and argv matches (1) and passes every other
-          # candidate (0) to proc_pidpath. The helper never spells the twin
-          # path in one literal, so its own command line cannot match it.
-          leftovers=$(set -o pipefail
-            awk -v u="$(id -un)" -v window="$window" -v me="$me" '
-            function seconds(t,  n, a, d, h, m, s) {
-              d = 0; h = 0
-              if (index(t, "-") > 0) { split(t, a, "-"); d = a[1]; t = a[2] }
-              n = split(t, a, ":")
-              if (n == 3) { h = a[1]; m = a[2]; s = a[3] } else { m = a[1]; s = a[2] }
-              return ((d * 24 + h) * 60 + m) * 60 + s
-            }
-            $4 == u && $2 != me && $3 != me && $1 !~ /^Z/ && seconds($10) <= window {
-              name = $11
-              hit = (name ~ /^umbra/ || $0 ~ /\/Library\/Caches\/umbra\/twins\// ||
-                     (name == "debugserver" && $0 ~ /--reverse-connect 127\.0\.0\.1:/))
-              print (hit ? 1 : 0), $0
-            }' "$snapshot" | python3 -I -c '
-          import ctypes, sys
+          leftovers=$(python3 -I -c '
+          import ctypes, errno, os, sys, tempfile
+          from pathlib import Path
+
+          snapshot, user, me, window = sys.argv[1:]
+          roots = [Path(os.environ[key]).resolve() for key in ("GITHUB_WORKSPACE", "RUNNER_TEMP")]
+          for key in ("UMBRA_TEST_FIXTURE_PATH", "UMBRA_EEXIST_LOCAL_PATH"):
+              if key in os.environ:
+                  roots.append(Path(os.environ[key]).resolve().parent)
+          shared = (Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve())
+          twins = (Path.home() / "Library/Caches/umbra/twins").resolve()
           libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
           libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-          twins = "/Library/Caches/umbra/" "twins/"
-          for line in sys.stdin:
-              hit, _, row = line.rstrip("\n").partition(" ")
-              if hit == "1":
-                  print(row)
+
+          def seconds(elapsed):
+              days, _, clock = elapsed.rpartition("-")
+              h, m, s = map(int, ("0:" + clock).split(":")[-3:])
+              return ((int(days or 0) * 24 + h) * 60 + m) * 60 + s
+
+          parents, older, images, candidates = {}, set(), {}, {}
+          for line in open(snapshot, errors="replace"):
+              fields = line.split(None, 11)
+              stat, pid, parent, owner = fields[:4]
+              parents[pid] = parent
+              if owner != user or stat.startswith("Z"):
                   continue
+              if seconds(fields[9]) > int(window):
+                  older.add(pid)
+                  continue
+              if pid == me or parent == me:
+                  continue
+              row = line.rstrip()
               buf = ctypes.create_string_buffer(4096)
               ctypes.set_errno(0)
-              n = libc.proc_pidpath(int(row.split()[1]), buf, 4096)
-              if n > 0:
-                  path = buf.raw[:n].decode("utf-8", "replace")
-                  if twins in path:
-                      print(row + "  [executable " + path + "]")
-              elif ctypes.get_errno() != 3:
-                  print(row + "  [executable path unreadable: errno %d]" % ctypes.get_errno())
-          ') || {
+              if libc.proc_pidpath(int(pid), buf, len(buf)) <= 0:
+                  error = ctypes.get_errno()
+                  if error != errno.ESRCH:
+                      candidates[pid] = f"{row}  [executable path unreadable: errno {error}]"
+                  continue
+              path = Path(os.fsdecode(buf.value))
+              if not path.is_absolute():
+                  raise ValueError("invalid executable path")
+              debug = path.name == "debugserver" or fields[10] == "debugserver"
+              if twins in path.parents or (debug and "--reverse-connect 127.0.0.1:" in row):
+                  candidates[pid] = f"{row}  [executable {path}]"
+              elif path.name.startswith("umbra") or fields[10].startswith("umbra"):
+                  if any(root in path.parents for root in roots):
+                      images[pid] = True
+                      print(row)
+                  elif any(root in path.parents for root in shared):
+                      candidates[pid] = row
+                  else:
+                      images[pid] = False
+
+          def ancestors(pid):
+              seen = set()
+              while pid in parents:
+                  pid = parents[pid]
+                  if pid in ("0", "1") or pid in seen:
+                      break
+                  seen.add(pid)
+                  yield pid
+
+          # A pre-job local launcher (e.g. a terminal) cannot descend from
+          # this job. Exclude the persistent runner itself from that proof.
+          local = older.difference(ancestors(me)) if me in parents else set()
+          def outside_job(pid):
+              for parent in ancestors(pid):
+                  if parent in images:
+                      return not images[parent]
+                  if parent in local:
+                      return True
+              return False
+
+          for pid, row in candidates.items():
+              if not outside_job(pid):
+                  print(row)
+          ' "$snapshot" "$(id -un)" "$me" "$window") || {
             echo "::error::the leftover census produced no reading (#205)"
             status=1
           }
@@ -2113,13 +2157,12 @@ jobs:
       # during it, listed by pid, start time and name, and on any live process
       # of the run left behind (the runner's own post-job cleanup would end such
       # a process after this step, and the next job would take the zombie as its
-      # baseline). A live process of the run is an `umbra*` image, a traced
-      # program's resigned twin (its command line, or its executable path read
-      # with proc_pidpath, is under ~/Library/Caches/umbra/twins, so a twin that
-      # keeps a vendor argv[0] is found too), or umbra's debugserver (its argv
-      # carries `--reverse-connect 127.0.0.1:`). A process whose executable path
-      # cannot be read is listed as a leftover; only one proven gone or a zombie (ESRCH) is
-      # skipped. Zombies are counted above, not again as leftovers. Both checks
+      # baseline). Local development shares this account. Skip Umbra images
+      # outside the checkout and job temp paths: they belong to other builds,
+      # regardless of argv. Test builds in shared temp directories, twins and
+      # debugserver need ancestry checks. A lost parent (including adoption by
+      # launchd) proves nothing: report ambiguous candidates, even unreadable
+      # paths. ESRCH means gone or zombie; zombies count above. Both checks
       # read ONE process table, so a process cannot be live in the zombie check
       # and a zombie in the leftover check; a failed `ps` fails the step. The
       # baseline is the first file by name, so an empty baseline still reports
@@ -2145,45 +2188,90 @@ jobs:
                      !(($2 " " $5 " " $6 " " $7 " " $8 " " $9) in seen)' "$start" "$end")
           job_start=$(cat "$RUNNER_TEMP/umbra-job-start.txt" 2>/dev/null || echo 0)
           window=$(( $(date +%s) - job_start ))
+          if [ "$window" -lt 0 ]; then
+            echo "::error::job start is in the future (#205)"
+            exit 1
+          fi
           me=$$
           status=0
-          # awk marks the name and argv matches (1) and passes every other
-          # candidate (0) to proc_pidpath. The helper never spells the twin
-          # path in one literal, so its own command line cannot match it.
-          leftovers=$(set -o pipefail
-            awk -v u="$(id -un)" -v window="$window" -v me="$me" '
-            function seconds(t,  n, a, d, h, m, s) {
-              d = 0; h = 0
-              if (index(t, "-") > 0) { split(t, a, "-"); d = a[1]; t = a[2] }
-              n = split(t, a, ":")
-              if (n == 3) { h = a[1]; m = a[2]; s = a[3] } else { m = a[1]; s = a[2] }
-              return ((d * 24 + h) * 60 + m) * 60 + s
-            }
-            $4 == u && $2 != me && $3 != me && $1 !~ /^Z/ && seconds($10) <= window {
-              name = $11
-              hit = (name ~ /^umbra/ || $0 ~ /\/Library\/Caches\/umbra\/twins\// ||
-                     (name == "debugserver" && $0 ~ /--reverse-connect 127\.0\.0\.1:/))
-              print (hit ? 1 : 0), $0
-            }' "$snapshot" | python3 -I -c '
-          import ctypes, sys
+          leftovers=$(python3 -I -c '
+          import ctypes, errno, os, sys, tempfile
+          from pathlib import Path
+
+          snapshot, user, me, window = sys.argv[1:]
+          roots = [Path(os.environ[key]).resolve() for key in ("GITHUB_WORKSPACE", "RUNNER_TEMP")]
+          for key in ("UMBRA_TEST_FIXTURE_PATH", "UMBRA_EEXIST_LOCAL_PATH"):
+              if key in os.environ:
+                  roots.append(Path(os.environ[key]).resolve().parent)
+          shared = (Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve())
+          twins = (Path.home() / "Library/Caches/umbra/twins").resolve()
           libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
           libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-          twins = "/Library/Caches/umbra/" "twins/"
-          for line in sys.stdin:
-              hit, _, row = line.rstrip("\n").partition(" ")
-              if hit == "1":
-                  print(row)
+
+          def seconds(elapsed):
+              days, _, clock = elapsed.rpartition("-")
+              h, m, s = map(int, ("0:" + clock).split(":")[-3:])
+              return ((int(days or 0) * 24 + h) * 60 + m) * 60 + s
+
+          parents, older, images, candidates = {}, set(), {}, {}
+          for line in open(snapshot, errors="replace"):
+              fields = line.split(None, 11)
+              stat, pid, parent, owner = fields[:4]
+              parents[pid] = parent
+              if owner != user or stat.startswith("Z"):
                   continue
+              if seconds(fields[9]) > int(window):
+                  older.add(pid)
+                  continue
+              if pid == me or parent == me:
+                  continue
+              row = line.rstrip()
               buf = ctypes.create_string_buffer(4096)
               ctypes.set_errno(0)
-              n = libc.proc_pidpath(int(row.split()[1]), buf, 4096)
-              if n > 0:
-                  path = buf.raw[:n].decode("utf-8", "replace")
-                  if twins in path:
-                      print(row + "  [executable " + path + "]")
-              elif ctypes.get_errno() != 3:
-                  print(row + "  [executable path unreadable: errno %d]" % ctypes.get_errno())
-          ') || {
+              if libc.proc_pidpath(int(pid), buf, len(buf)) <= 0:
+                  error = ctypes.get_errno()
+                  if error != errno.ESRCH:
+                      candidates[pid] = f"{row}  [executable path unreadable: errno {error}]"
+                  continue
+              path = Path(os.fsdecode(buf.value))
+              if not path.is_absolute():
+                  raise ValueError("invalid executable path")
+              debug = path.name == "debugserver" or fields[10] == "debugserver"
+              if twins in path.parents or (debug and "--reverse-connect 127.0.0.1:" in row):
+                  candidates[pid] = f"{row}  [executable {path}]"
+              elif path.name.startswith("umbra") or fields[10].startswith("umbra"):
+                  if any(root in path.parents for root in roots):
+                      images[pid] = True
+                      print(row)
+                  elif any(root in path.parents for root in shared):
+                      candidates[pid] = row
+                  else:
+                      images[pid] = False
+
+          def ancestors(pid):
+              seen = set()
+              while pid in parents:
+                  pid = parents[pid]
+                  if pid in ("0", "1") or pid in seen:
+                      break
+                  seen.add(pid)
+                  yield pid
+
+          # A pre-job local launcher (e.g. a terminal) cannot descend from
+          # this job. Exclude the persistent runner itself from that proof.
+          local = older.difference(ancestors(me)) if me in parents else set()
+          def outside_job(pid):
+              for parent in ancestors(pid):
+                  if parent in images:
+                      return not images[parent]
+                  if parent in local:
+                      return True
+              return False
+
+          for pid, row in candidates.items():
+              if not outside_job(pid):
+                  print(row)
+          ' "$snapshot" "$(id -un)" "$me" "$window") || {
             echo "::error::the leftover census produced no reading (#205)"
             status=1
           }
