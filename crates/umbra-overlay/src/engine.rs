@@ -270,14 +270,14 @@ pub trait Base: Send {
     fn read_link(&mut self, _path: &StoragePath) -> Result<BytePath> {
         Err(unsupported("base does not expose logical symlink targets"))
     }
-    /// Host bases stage routed copies from one checked handle. Storage
-    /// bases without a host path can keep their normal bounded reads.
+    /// Once the run has a shared host mapping, stage every host copy
+    /// from one checked handle, even when the name is unrelated.
     fn stage_copy(
         &mut self,
         _path: &StoragePath,
         _expected: &BlobStat,
-    ) -> Result<Option<Box<dyn std::io::Read>>> {
-        Ok(None)
+    ) -> Result<Box<dyn std::io::Read>> {
+        Err(unsupported("base cannot pin a shared mapping copy source"))
     }
     /// Read bounded file bytes at an explicit offset.
     fn read_at(&mut self, path: &StoragePath, offset: u64, out: &mut [u8]) -> Result<usize>;
@@ -2588,7 +2588,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
-            bindings: Some(CopyBindings {
+            bindings: (!self.protected_maps.is_empty()).then_some(CopyBindings {
                 source: Some((stat, shadow)),
                 destination: None,
             }),
@@ -3402,8 +3402,8 @@ impl NamespaceResolver for Overlay {
             || matches!(operation, FsOp::Open { flags, .. } if flags.create && flags.exclusive);
         // Before validation can return an errno and before a Prepare record.
         // Match object identity so another process or hard link cannot copy it.
-        let guard = super::dispatch(operation) == super::Dispatch::Materialise
-            && (self.routed()? || !self.protected_maps.is_empty());
+        let guard = !self.protected_maps.is_empty()
+            && super::dispatch(operation) == super::Dispatch::Materialise;
         if let (true, Some((stat, _))) = (guard && !collision_operation, &existing) {
             self.check_mapped(stat)?;
         }
@@ -4697,12 +4697,7 @@ impl NamespaceSession for Overlay {
                         // Prefer the mapped-object refusal even if a swap also
                         // made the checked open or read fail.
                         self.verify_copy_names(&plan, bindings)?;
-                        staged = copy?;
-                        if staged.is_none() && !self.protected_maps.is_empty() {
-                            return Err(unsupported(
-                                "base cannot pin a shared mapping copy source",
-                            ));
-                        }
+                        staged = Some(copy?);
                     }
                 }
                 bindings.source.clone()

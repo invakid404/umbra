@@ -453,11 +453,7 @@ impl Base for HostReadOnlyBase {
         Ok(read)
     }
 
-    fn stage_copy(
-        &mut self,
-        path: &StoragePath,
-        expected: &BlobStat,
-    ) -> Result<Option<Box<dyn Read>>> {
+    fn stage_copy(&mut self, path: &StoragePath, expected: &BlobStat) -> Result<Box<dyn Read>> {
         use std::io::Write;
         let host = self.host_path(path)?;
         let mut options = fs::File::options();
@@ -500,7 +496,7 @@ impl Base for HostReadOnlyBase {
             remaining -= count as u64;
         }
         staged.rewind().map_err(io)?;
-        Ok(Some(Box::new(staged)))
+        Ok(Box::new(staged))
     }
 
     fn list(
