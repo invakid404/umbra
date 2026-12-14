@@ -158,10 +158,17 @@ claims; these fixtures do not implement remote notifications or polling.
 
 The rank-17 `readings/` directory retains six qualified framed reports and
 nonces, plus the two failing routed stderr logs, for an offline assertion test.
-C17-02 stops on Rust directory iteration with EBADF; C17-03 aborts on the libc
+In those archived runs C17-02 stops on Rust directory iteration with EBADF; C17-03 aborts on the libc
 readdir error after the expected vnode refusal. Neither failing report has a
 COMPLETE frame. The offline test preserves that fact and rejects missing frames
-as successful event observations. Refs #225.
+as successful event observations. The live tests now require both lists, teardown
+and COMPLETE, including after the vnode registration refusal. Refs #225.
+
+`umbra-routed-startup.rs` compares public `getcwd`, Rust `current_dir`,
+directory iteration and shared `flock` with native callers. The harness checks
+the workspace while the caller waits at a handoff and again after teardown.
+It checks raw page positions and EOF flags, reads intended writes through a
+separate NFS connection and matches journal writes to the observed objects.
 
 C17-01/02 now use a clean rebuilt notify binary identified against the committed
 source. Their earlier local binary predated source formatting; those earlier

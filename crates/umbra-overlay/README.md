@@ -94,11 +94,21 @@ new resolutions are blocked while a transaction is pending.
   duplicate base names, and returns repeatable session/directory-bound cursors.
   Existing pages retain their snapshot across later mutations. Snapshot storage is
   in memory and retained for the session; bounded snapshot eviction is future work.
+- Routed `FsOp::GetCwd` checks the directory and ancestor identities pinned at
+  launch or a successful directory change. A shadow copy of a base directory
+  retains its origin. A removed directory stays deleted after recreation.
+  Removing a replacement at the old name hides that name, but does not
+  invalidate a pin on the moved directory.
+  A move within a verified parent can be located by identity; an unresolved
+  location stops the run. Directory rename itself still requires subtree
+  materialisation and remains refused.
 - `FsOp::ReadDir` validates its tracked directory descriptor and uses an injected
   `DirectoryEncoder` to translate merged entries into native records and writes to
   the stopped syscall's buffer. Install it with `set_directory_encoder`. The core
   `FsOp` has no buffer address or native directory layout, so this boundary must be
-  supplied by the caller's ABI adapter. The overlay checks output bounds and whole
+  supplied by the caller's ABI adapter. Darwin refills include `.` and `..`
+  and return bytes; bulk attribute reads return a record count.
+  The overlay checks output bounds and whole
   entry progress, retains a snapshot per task/exec-generation/fd/object, and
   advances only after observed success and commit. **The snapshot is evicted when
   that descriptor is closed**, in `commit` rather than at resolve, because a
@@ -288,6 +298,10 @@ before entering `serve_provider`; trait objects are not serialized over IPC.
 
 ## Userspace-routed operations
 
+`query_routed_cwd` consumes a sizing or output request immediately. The
+namespace verifies the directory and checks the length of the answer rather
+than treating the caller's capacity as a read request. No mutation is prepared.
+
 A storage backend that exposes no kernel-visible path -- `RunBinding.root` with
 `physical_path: None` -- cannot be handed a rewrite target, because `physical()`
 has nothing to build one from. For such a run the engine answers the tracee's
@@ -330,7 +344,7 @@ Refusals rather than wrong answers, in every case the engine cannot represent:
   cases; see #161.
 - A routed `Open` of a *writable* directory is refused: the descriptor could not
   keep the contract it would be handing out. A **read-only** directory open is
-  served -- `getattrlistbulk` is routed and answered from the merged view, with
+  served -- `getattrlistbulk` and `getdirentries64` use the merged view, with
   `fchdir` and both `close` forms beside it -- and a directory read on a
   descriptor that is not bound, or that is not a directory, answers
   `Deny(EBADF)`/`Deny(ENOTDIR)` rather than stopping the run.
@@ -758,10 +772,11 @@ had been false since [#64](https://github.com/invakid404/umbra/issues/64) gave
 `LocalStorage` its `RemoveDirectory` arm — `abort` had been calling
 `storage.remove_directory` on the reconcile path throughout. A directory `Unlink`
 is `Dispatch::Whiteout` like a file one and inherits the plan shape verbatim;
-`Pending.destroy` carries a `Destroy::File`/`Destroy::Directory` discriminant so
-`commit` dispatches `unlink` or `remove_directory` without re-statting, and the
-`Directory` arm skips `remove_symlink_index` because a directory's object ID never
-keys a `symlinks/objects/` entry. One `Option<Destroy>` rather than a second
+`Pending.destroy` tells `commit` which storage operation to use: `Destroy::File`
+selects `unlink` and `Destroy::Directory` selects `remove_directory`. That
+choice alone needs no second `stat`. The `Directory` arm skips
+`remove_symlink_index` because a directory's object ID never keys a
+`symlinks/objects/` entry. One `Option<Destroy>` rather than a second
 field, so "both set" — a silent double-destroy of two paths in one transaction —
 is unrepresentable rather than merely documented. The commit-side order is the
 same, but its *residue* argument is not, and the comment there says so: a failed
@@ -770,9 +785,14 @@ makes `merged` skip the base half, so recovery finds "still there, but its base
 children hidden" rather than the pre-transaction view. The order stays anyway,
 because reversing it would let a successful destroy followed by a failed
 `set_whiteout` expose the entire base directory at a path the tracee was told it
-had removed. The only directory-specific addition is an emptiness gate, and it is
-taken at `resolve` against the **merged** view, not the shadow half and not the
-base half. Two cases point opposite ways and rule out consulting the base listing
+had removed.
+
+At `resolve`, a directory must be empty in the merged view. At `commit`, the
+routed overlay also checks the directory’s identity before hiding the name.
+If it cannot verify the target, commit fails. Only after recording `Commit`
+does it mark matching working-directory pins deleted.
+
+Two cases point opposite ways and rule out consulting the base listing
 separately: a base directory whose children were all unlinked in-run is empty
 although `Base::list` still reports them, and an opaque recreated directory is
 empty although the base is full. A third rules out the other cheap predicate in
@@ -870,7 +890,7 @@ containment failures stay `InvalidPath`.
 
 **The overflow is answered to the tracee as `ELOOP`, and the errno is what
 carries it — not the kind.** The refusal attaches `Errno(62)` to the error it
-raises (`engine.rs:1022`) and `Overlay::hidden_or` turns an errno-carrying
+raises in `resolve_path_follow` and `Overlay::hidden_or` turns an errno-carrying
 `SymlinkLoop` into `Ok(ResolvedAction::Deny(errno))`, which the supervisor
 answers through `deny_to_tracee`. That is
 [#177](https://github.com/invakid404/umbra/issues/177) item (a), giving the
@@ -914,7 +934,7 @@ alone and so still ends the run on a link loop.
 Tracee-visible errnos are produced at the refusal site instead, as
 `Ok(ResolvedAction::Deny(Errno(N)))` — the dominant idiom inside
 `Overlay::resolve`: `Errno(62)` for the `O_NOFOLLOW` symlink leaf at
-`engine.rs:2615`, and `Errno(45)` at `:2853` and `:3049`. Of `resolve`'s two
+the open check, and `Errno(45)` for unsupported timestamps and routed rewrites. Of `resolve`'s two
 outcomes only a `Deny` reaches `deny_to_tracee` and resumes the tracee; an `Err`
 does not.
 
@@ -966,6 +986,14 @@ executable regular-file MVP, not complete POSIX coverage.
 
 <!-- memoria:section id="validation" files="src/engine/tests.rs src/engine/tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Validation
+
+`cargo test -p umbra-overlay --lib routed_getcwd_moved_parent` moves a
+directory's parent and puts a replacement at the old name. The answer must be
+the new path with its terminating NUL. Parent and child relative reads must
+reach that directory, and the child's create must land there alone. The same
+selector covers deleted cwd bindings, a held directory across replacement,
+and existing and inaccessible prefixes during long lookups. No live NFS
+fixture is needed.
 
 `cargo test -p umbra-overlay --lib chdir_origin_and_pending_operation`
 checks that a pending operation stops lookup, a materialized directory retains

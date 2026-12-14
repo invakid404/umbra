@@ -28,6 +28,11 @@
 
 pub mod admission;
 pub mod dirents;
+
+/// Darwin interposer trap number shared by the ABI and the supervisor.
+pub const INTERPOSE_TRAP: u64 = 0x554d_4252;
+/// Shared-lock operation handled on the supervisor open description.
+pub const INTERPOSE_FLOCK: u64 = 8;
 pub mod shutdown;
 
 pub use umbra_core::{

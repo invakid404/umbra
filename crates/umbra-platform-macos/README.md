@@ -427,6 +427,9 @@ The M1 mechanisms named in the tracker spec are all present:
    to libc with the caller's argument registers and variadic stack untouched.
    Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The shim does not
    catch libc-internal calls. See **What interception does not cover** below.
+   The armed library also routes public `getcwd` and virtual shared `flock`
+   and unlock requests. A null cwd buffer asks for the verified allocation
+   size first. Inactive calls delegate to libc.
 10. **Inherited arming across `fork`**: a forked child of a routed tracee starts
     with the interposer already mapped *and* already armed, because `fork` copies
     `__DATA,__umbra_arm` with the rest of the address space. So `install` finds
@@ -664,6 +667,7 @@ continuing with an inert one.
 | `fstatfs` | 346 | `fstatfs` | x0 descriptor, x1 buffer | `FsOp::FstatFs`, using the captured filesystem binding |
 | `setattrlistat` | 524 | `setattrlistat` | x0 dirfd, x1 path, x2 attrlist, x3 buffer, x4 size, x5 options | `FsOp::SetTimes` |
 | `getattrlistbulk` | 461 | `getattrlistbulk` | x0 descriptor, x1 attrlist, x2 buffer, x3 size, x4 options | `FsOp::ReadDir` |
+| `getdirentries64` | 344 | `__getdirentries64` | x0 descriptor, x1 buffer, x2 size, x3 position | `FsOp::ReadDir` (routed only) |
 | `fchdir` | 13 | `fchdir` | x0 descriptor | `FsOp::Fchdir` |
 | `close` | 6 | `close` | x0 descriptor | `FsOp::Close` |
 | `close_nocancel` | 399 | `__close_nocancel` | same layout | `FsOp::Close` |
@@ -677,9 +681,9 @@ so it is absent from `abi::path_operands` by design, and the supervisor applies
 the descriptor fence to it before resolving so libSystem's own `fstat` on a
 kernel descriptor passes through.
 
-The last four rows are the directory read, and they are descriptor-relative for
-the same reason — all four are absent from `path_operands` and all four take the
-fence. They are a set rather than a list: `/bin/ls` imports **no** directory
+The last five rows are descriptor-relative and use the descriptor fence.
+`readdir` refills through `__getdirentries64`. The other four form a set for
+`/bin/ls`, which imports **no** directory
 symbol at all, so every one of them comes from `fts` inside `libsystem_c`, where
 `DYLD_INTERPOSE` cannot reach and the interposer's `close` never sees them. `fts`
 saves its working directory with a bare `open(".")`, `fchdir`s to it, reads with

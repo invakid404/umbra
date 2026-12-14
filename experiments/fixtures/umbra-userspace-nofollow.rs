@@ -78,8 +78,7 @@
 //
 // THE MECHANISM BEHIND THAT `EBADF`, stated correctly because the sibling
 // fixture states it wrongly. `ftruncate` is in NEITHER the interposer's
-// replaced set NOR `abi::TRACED_STUBS`: the interposer replaces exactly four
-// symbols (`open`, `read`, `write`, `close`) and refuses nothing at all. So the
+// replaced set NOR `abi::TRACED_STUBS`. So the
 // call is kernel-bare -- it reaches the kernel untouched, and the kernel has
 // never heard of a descriptor above the `RLIMIT_NOFILE` fence umbra allocates
 // above. The `EBADF` is the KERNEL's, not a refusal by anything in umbra. Same

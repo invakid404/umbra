@@ -134,6 +134,7 @@
 use std::ffi::OsString;
 #[path = "deadline_capture/mod.rs"]
 mod deadline_capture;
+mod routed_startup;
 #[path = "signals284/mod.rs"]
 mod signals284;
 #[path = "stdio201/mod.rs"]
@@ -1234,10 +1235,23 @@ fn launch(
     env: &[&str],
 ) -> Run {
     let workspace = scratch.join("workspace");
-    let state = scratch.join("state");
     std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::create_dir_all(&state).unwrap();
     std::fs::write(workspace.join("seed.txt"), b"seed\n").unwrap();
+    launch_seeded(scratch, host, port, program, leading, env)
+}
+
+// For callers that snapshot the seeded tree, including ctime, before launch.
+fn launch_seeded(
+    scratch: &Path,
+    host: &str,
+    port: u16,
+    program: &Path,
+    leading: &[&str],
+    env: &[&str],
+) -> Run {
+    let workspace = scratch.join("workspace");
+    let state = scratch.join("state");
+    std::fs::create_dir_all(&state).unwrap();
     let workspace = workspace.canonicalize().unwrap();
     let destination = workspace.join("out.txt");
     let registry = registry(scratch, host, port);
@@ -1254,14 +1268,16 @@ fn launch(
     for entry in env {
         command.arg("--env").arg(entry);
     }
-    let output = command
+    command
         .arg("--")
         .arg(program)
         .args(leading)
-        .arg(&destination)
-        .stdin(Stdio::null())
-        .output()
-        .expect("umbra run");
+        .arg(&destination);
+    let output = if leading.ends_with(&["handoff"]) {
+        routed_startup::observe_handoff(command, &workspace)
+    } else {
+        command.stdin(Stdio::null()).output().expect("umbra run")
+    };
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let run_id = stderr
         .lines()
@@ -3044,7 +3060,7 @@ fn a_mkdir_on_an_existing_directory_answers_eexist() {
 ///
 /// **The fixture uses `unlinkat(AT_FDCWD, dir, AT_REMOVEDIR)` and the choice is
 /// load-bearing.** Bare `rmdir`(2) has no `TRACED_STUBS` row and is not one of
-/// the interposer's four entries, so it is intercepted by neither mechanism: it
+/// the interposer's entries, so it is intercepted by neither mechanism: it
 /// reaches the kernel against a path whose shadow object has no host existence
 /// and answers `ENOENT`. A case written that way would look like an ordinary
 /// error and would measure nothing at all about this refusal. The fixture's own
@@ -6077,7 +6093,7 @@ fn a_routed_fsync_on_a_routed_descriptor_is_answered_ebadf() {
 /// is not. So what the refusal isolates is *positional*, not reading. The
 /// descriptor is umbra's and the data is reachable through it, and the two
 /// spellings are served by **different mechanisms, not by one table**: `read`
-/// is one of the four functions the interposer replaces, `fstat`(339) below is
+/// is one of the functions the interposer replaces, `fstat`(339) below is
 /// reached through a `TRACED_STUBS` breakpoint, and `pread` has **neither** --
 /// no interposer entry and no row. "Not interposed" is not the same as "not
 /// routed", which is the distinction `umbra_interpose.c`'s own LIMITS block
@@ -6728,7 +6744,7 @@ fn assert_nofollow_symlink_leaf_was_answered_eloop(run: &Run, host: &str, port: 
 /// `a_rust_file_set_len_on_a_routed_descriptor_is_answered_ebadf` under umbrella
 /// #165, and this case asserts the stage it reached rather than that errno --
 /// see `assert_walk_composed_through_to_set_len`. The mechanism is the kernel's,
-/// not a refusal: `ftruncate` is in neither the interposer's four replaced
+/// not a refusal: `ftruncate` is in neither the interposer's replaced
 /// symbols nor `abi::TRACED_STUBS`, so it reaches the kernel bare and the kernel
 /// has never heard of a descriptor above the fence.
 ///
@@ -7019,9 +7035,7 @@ fn the_routed_open_flag_decoder_admits_every_o_search_combination_including_bare
 /// This is the classification half of a measurement whose behavioural half
 /// cannot be shipped. Enumerated here by reading the two tables as text, because
 /// both are literal arrays and a keyword grep over either is exactly the kind of
-/// evidence that has been wrong in this file before: the interposer's array is
-/// four entries long and the only `open`/`read`/`write`/`close` in it are the
-/// replacements themselves.
+/// evidence that has been wrong in this file before.
 ///
 /// MEASURED CONSEQUENCE, EXECUTED at this pin with an audit probe that is
 /// deliberately not shipped: an in-run `mkfifo` answers `ENOENT`(2) and the host
@@ -7071,14 +7085,14 @@ fn mkfifo_is_in_neither_the_interposed_set_nor_the_traced_stubs() {
         .split_once("};")
         .expect("the interpose array is terminated")
         .0;
-    // Exactly five symbols are replaced, including public GETFD-only fcntl.
+    // The public cwd and shared-lock shims do not handle special-file creation.
     // Count them rather than trusting the number: the sibling fixture's doc comment claimed an
     // "interposer's refused descriptor-relative set" that has never existed,
     // and this is the assertion that would have caught it.
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
-        5,
-        "the interposer no longer replaces exactly five symbols, so every claim \
+        7,
+        "the interposer no longer replaces exactly seven symbols, so every claim \
          in this group about what is kernel-bare needs re-measuring"
     );
     for call in ["mkfifo", "mknod"] {
@@ -7411,7 +7425,7 @@ fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
     }
 }
 
-/// **`stat`, `lstat` and the `getdirentries` fallback are in neither the
+/// **`stat`, `lstat` and legacy `getdirentries` are in neither the
 /// interposed set nor `TRACED_STUBS`, so they reach the kernel bare** -- which
 /// is why no path-metadata case exists anywhere in this suite.
 ///
@@ -7438,7 +7452,7 @@ fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
 /// completion through the bound output buffer; adding path metadata routing
 /// does not change those expectations.
 ///
-/// **WHAT TO WRITE HERE WHEN THAT LANDS**: the four `assert!(!...)` row
+/// **WHAT TO WRITE HERE WHEN THAT LANDS**: the remaining negative row
 /// assertions invert into positive ones naming the numbers the new rows carry,
 /// and this case's name changes with them. The interpose count assertion stays:
 /// routing metadata through the tracer must not quietly grow the interposer.
@@ -7449,12 +7463,9 @@ fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
 /// asserted twice, by symbol row and by syscall number, because the two failure
 /// modes differ: a row added under a different symbol spelling would slip past
 /// the first, and a renumbering would slip past the second. The number
-/// assertions are scoped to the TABLE rather than to the whole file on purpose
-/// -- `344` appears twice elsewhere in `abi.rs`, in doc comments recording that
-/// it is never called on the normal path, and a file-wide assertion would fail
-/// on prose.
+/// assertions are scoped to the table so references in comments don't count.
 #[test]
-fn stat_and_lstat_and_the_getdirentries_fallback_are_kernel_bare() {
+fn stat_lstat_and_legacy_getdirentries_are_bare_but_refill_is_traced() {
     let abi = include_str!("../../umbra-platform-macos/src/abi.rs");
     let interpose = include_str!("../../umbra-platform-macos/interpose/umbra_interpose.c");
 
@@ -7466,14 +7477,9 @@ fn stat_and_lstat_and_the_getdirentries_fallback_are_kernel_bare() {
         .expect("the traced-stub table is terminated")
         .0;
     // By symbol row. `("stat",` is not a substring of `("fstat",` and `("lstat",`
-    // is not a substring of either, so these four do not alias the rows that DO
+    // is not a substring of either, so these three do not alias the rows that DO
     // exist -- which is the reason the open paren is part of every needle.
-    for (call, number) in [
-        ("stat", "338"),
-        ("lstat", "340"),
-        ("getdirentries", "196"),
-        ("__getdirentries64", "344"),
-    ] {
+    for (call, number) in [("stat", "338"), ("lstat", "340"), ("getdirentries", "196")] {
         assert!(
             !stubs.contains(&format!("(\"{call}\",")),
             "{call} has a TRACED_STUBS row now, so it is breakpointed rather \
@@ -7489,6 +7495,7 @@ fn stat_and_lstat_and_the_getdirentries_fallback_are_kernel_bare() {
              kernel-bare"
         );
     }
+    assert!(stubs.contains("(\"__getdirentries64\", 344, Delivery::Namespace)"));
     // The positive half, and it is what the two `readlink` cases in this group
     // rest on: both numbers must still be breakpointed, or those cases are
     // measuring a kernel-bare call instead of the routed target answer.
@@ -7508,14 +7515,14 @@ fn stat_and_lstat_and_the_getdirentries_fallback_are_kernel_bare() {
         .split_once("};")
         .expect("the interpose array is terminated")
         .0;
-    // Exactly five symbols are replaced, including public GETFD-only fcntl.
+    // The public cwd and shared-lock shims do not handle path metadata.
     // Count them rather than trusting the number: no path metadata operation
     // is interposed, and
     // this is the assertion that catches the first one that is.
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
-        5,
-        "the interposer no longer replaces exactly five symbols, so every claim \
+        7,
+        "the interposer no longer replaces exactly seven symbols, so every claim \
          in this group about what is kernel-bare needs re-measuring"
     );
     for call in ["stat", "lstat", "getdirentries", "readlink"] {
@@ -9875,9 +9882,13 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #409 the complete single_thread function and the Delivery::Fork
     // and WaitPlan::Park arms match 8870699b byte for byte. The refusal
     // and writer reopen checks retain the same runtime witness limitation.
+    // Routed refill only adds the installation guard for 344. single_thread,
+    // Delivery::Fork and WaitPlan::Park are byte-identical to bce8351c.
+    // Merging #425 into #409 combines both native.rs changes; single_thread
+    // and both arms are byte-identical to 81f31a76, 477b7ba9 and 59d8cd8a.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("6ba8e5806e43bb61cc9b74a441521345698800dc7606d74473da1f8afe9521b1"),
+        Some("ab4805cd4effca02f9879a0c76c55c61bdd81a94704669306f57a49c6d51483b"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -15011,7 +15022,72 @@ fn r17_phase<'a>(records: &'a [serde_json::Value], phase: &str) -> &'a serde_jso
 }
 fn r17_assert(records: &[serde_json::Value], case: usize, native: bool, nonce: &str) {
     use serde_json::json;
+    let phases: Vec<_> = records
+        .iter()
+        .map(|r| r["phase"].as_str().unwrap())
+        .collect();
+    if case == 2 {
+        assert_eq!(
+            &phases[..10],
+            [
+                "BEGIN",
+                "channel",
+                "constructor",
+                "registration",
+                "READY",
+                "mutation",
+                "observation-start",
+                "observation-end",
+                "read",
+                "list"
+            ]
+        );
+        assert!(phases[10..phases.len() - 2]
+            .iter()
+            .all(|phase| *phase == "callback"));
+        assert_eq!(&phases[phases.len() - 2..], ["teardown", "COMPLETE"]);
+        assert_eq!(
+            r17_phase(records, "constructor"),
+            &json!({"ok":true,"error":null})
+        );
+        assert_eq!(
+            r17_phase(records, "registration"),
+            &json!({"ok":true,"error":null})
+        );
+        assert_eq!(r17_phase(records, "READY"), &json!(true));
+        assert_eq!(r17_phase(records, "mutation")["bytes"], nonce);
+        assert_eq!(
+            r17_phase(records, "mutation")["ack_us"],
+            *r17_phase(records, "observation-start")
+        );
+        assert_eq!(r17_phase(records, "teardown")["dropped"], true);
+    }
     if case == 3 {
+        assert_eq!(r17_phase(records, "initial-read"), &json!("SEED"));
+        assert_eq!(r17_phase(records, "queue"), &json!(true));
+        if !native {
+            assert_eq!(
+                r17_phase(records, "registration"),
+                &json!({"return":1,"errno":0,"flags":16481,"data":9})
+            );
+            assert_eq!(
+                phases,
+                [
+                    "BEGIN",
+                    "channel",
+                    "initial-read",
+                    "queue",
+                    "registration",
+                    "mutation",
+                    "observation",
+                    "read",
+                    "list",
+                    "teardown",
+                    "COMPLETE"
+                ]
+            );
+            assert_eq!(r17_phase(records, "observation"), &json!("NOT_APPLICABLE"));
+        }
         let receipt = r17_phase(records, "registration");
         assert_eq!(receipt["return"], 1);
         assert_eq!(
@@ -15215,7 +15291,7 @@ fn r17_case(case: usize) {
         if case == 3 {
             std::fs::write(root.join("work/seed"), b"SEED").unwrap();
         }
-        let before = r14_snapshot(&root);
+        let before = routed_startup::snapshot(&root);
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         std::fs::write(scratch.join("nonce"), &nonce).unwrap();
         let state = scratch.join("state");
@@ -15302,7 +15378,11 @@ fn r17_case(case: usize) {
             };
             let observed = read_whole_object_through_client(&host, port, &shadow_path(&run));
             std::fs::write(scratch.join("report-observation"), format!("{observed:?}")).unwrap();
-            assert_eq!(before, r14_snapshot(&root), "host roots changed");
+            assert_eq!(
+                before,
+                routed_startup::snapshot(&root),
+                "host roots changed"
+            );
             assert_host_write_root_empty(&run);
             bytes = observed.expect("required result channel");
             std::fs::write(scratch.join("result.frames"), &bytes).unwrap();
@@ -15313,26 +15393,31 @@ fn r17_case(case: usize) {
                     nonce.as_bytes()
                 );
             }
-            if case == 1 {
-                assert_eq!(run.child_exit(), 0, "{}", run.stderr);
-                assert!(journal_records_completion(&run));
-            } else if case == 2 {
-                assert_eq!(run.child_exit(), 101, "{}", run.stderr);
-                assert!(journal_records_completion(&run));
+            eprintln!(
+                "routed: C17-{case:02} wrapper {:?} {}",
+                run.status, run.stderr
+            );
+            assert_eq!(run.child_exit(), 0, "{}", run.stderr);
+            let report = root.join("evidence/result");
+            let nonce_file = root.join("work").join(format!("{nonce}.txt"));
+            let mut files = vec![report.as_path()];
+            if case == 2 {
+                files.push(&nonce_file);
+            } else {
+                run.destination = root.join("work/seed");
+                assert!(f302_shadow_is_absent(&host, port, &shadow_path(&run)));
             }
+            routed_startup::check_report(&run, &files, "rank-17", &host, port);
             assert_no_nfs_mount(&host, port, &[&root], "C17 after");
         }
         std::fs::write(scratch.join("result.frames"), &bytes).unwrap();
         assert!(!timed, "deadline");
-        let complete = native || case == 1;
-        if complete {
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let records = r17_records(&bytes, &nonce, complete);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let records = r17_records(&bytes, &nonce, true);
         std::fs::write(
             scratch.join("records.json"),
             serde_json::to_vec_pretty(&records).unwrap(),
@@ -15341,25 +15426,8 @@ fn r17_case(case: usize) {
         slate_finish_cleanup();
         let cleanup = std::fs::read_to_string(scratch.join("launch.cleanup")).unwrap();
         assert!(r14_cleanup_clean(&cleanup), "{cleanup}");
-        if complete {
-            r17_assert(&records, case, native, &nonce);
-        } else {
-            r17_defect(
-                &records,
-                case,
-                &nonce,
-                output.status.code(),
-                &String::from_utf8_lossy(&output.stderr),
-            );
-        }
-        eprintln!(
-            "C17-{case:02} {side}: {}",
-            if complete {
-                "supported control/constructor"
-            } else {
-                "known directory enumeration defect; event completion unqualified"
-            }
-        );
+        r17_assert(&records, case, native, &nonce);
+        eprintln!("routed: C17-{case:02} {side}: complete");
     }
 }
 #[test]

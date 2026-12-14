@@ -1269,6 +1269,293 @@ fn review_local_directory_reuse_after_rollback() {
 }
 
 #[test]
+fn routed_getcwd_moved_parent_long_prefix_controls() {
+    let failure = BaseFailure::default();
+    let stats = BaseStats::default();
+    let mut f = Fixture::build(
+        &[(b"existing/child/seed", b"base")],
+        Setup {
+            base_stats: Some(stats.clone()),
+            fail_directory_stat: Some(failure.clone()),
+            ..Default::default()
+        },
+    );
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.overlay.bind_routed_start(&bytes(b"/")).unwrap();
+    let long = root(
+        format!(
+            "existing/child/{}",
+            "missing/".repeat(130).trim_end_matches('/')
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    stats.lock().unwrap().clear();
+    let result = f.overlay.lookup(&long).unwrap_err();
+    eprintln!(
+        "routed: existing prefixes {:?} {result:?}",
+        stats.lock().unwrap()
+    );
+    assert_eq!(result.kind, ErrorKind::NotFound);
+    assert_eq!(
+        *stats.lock().unwrap(),
+        [
+            root(b"existing").unwrap(),
+            root(b"existing/child").unwrap(),
+            root(b"existing/child/missing").unwrap()
+        ]
+    );
+    stats.lock().unwrap().clear();
+    *failure.lock().unwrap() = Some(ErrorKind::Denied);
+    let denied = f.overlay.lookup(&long).unwrap_err();
+    eprintln!("routed: inaccessible prefix {denied:?}");
+    assert_eq!(denied.kind, ErrorKind::Denied);
+    assert_eq!(*stats.lock().unwrap(), [root(b"existing").unwrap()]);
+}
+
+#[test]
+fn routed_getcwd_moved_parent() {
+    let mut f = Fixture::new(&[(b"old/leaf/file", b"seed")]);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    let change = f.prepare(&FsOp::Chdir {
+        dir: DirRef::Cwd,
+        path: bytes(b"/old/leaf"),
+    });
+    f.complete(change);
+    f.process.cwd = bytes(b"/old/leaf");
+    fs::rename(f.base_root.join("old"), f.base_root.join("new")).unwrap();
+    fs::create_dir_all(f.base_root.join("old/leaf")).unwrap();
+    f.overlay
+        .set_routed_request(RoutedRequest {
+            read_buffer: Some(Ok(IoBuffer {
+                address: 4096,
+                length: 64,
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+    let answer = f.overlay.resolve(&f.process, &FsOp::GetCwd);
+    eprintln!("routed: moved parent with replacement {answer:?}");
+    let ResolvedAction::Emulate(answer) = answer.unwrap() else {
+        panic!("no verified cwd");
+    };
+    assert_eq!(answer.memory_writes.len(), 1);
+    assert_eq!(answer.memory_writes[0].bytes, b"/new/leaf\0");
+    fs::write(f.base_root.join("old/leaf/file"), b"replacement").unwrap();
+    let mut child = f.process.clone();
+    child.task.0.native_id += 1;
+    f.overlay
+        .inherit_routed_directory(child.task, Some(f.process.task));
+    for process in [&f.process, &child] {
+        let path = f
+            .overlay
+            .resolve_path(process, DirRef::Cwd, &bytes(b"file"), false)
+            .unwrap();
+        let mut data = [0; 16];
+        let count = f.overlay.read_at(&path, 0, &mut data).unwrap();
+        eprintln!("routed: relative read {path:?} {:?}", &data[..count]);
+        assert_eq!(&data[..count], b"seed");
+    }
+    f.process = child;
+    f.overlay
+        .set_routed_request(RoutedRequest {
+            descriptor: Some(Ok(TracedFd(4096))),
+            ..Default::default()
+        })
+        .unwrap();
+    let prepared = f.prepare(&open(
+        b"created",
+        OpenFlags {
+            write: true,
+            create: true,
+            ..Default::default()
+        },
+    ));
+    let ResolvedAction::Emulate(answer) = prepared.action else {
+        panic!("expected routed open")
+    };
+    assert_eq!(
+        answer.outcome,
+        OperationOutcome::Success { return_value: 4096 }
+    );
+    f.overlay
+        .observe_result(prepared.operation_id, &answer.outcome)
+        .unwrap();
+    f.overlay.commit(prepared.operation_id).unwrap();
+    assert!(f.shadow_root.join("new/leaf/created").is_file());
+    assert!(!f.shadow_root.join("old/leaf/created").exists());
+    for name in ["new", "old"] {
+        assert!(!f.base_root.join(name).join("leaf/created").exists());
+    }
+}
+
+#[test]
+fn routed_getcwd_moved_parent_remove_replacement() {
+    remove_cwd_replacement("old", "new", "/new/leaf");
+}
+
+#[test]
+fn routed_getcwd_moved_parent_whiteouted_leaf() {
+    // Here the whiteout is in the very directory searched for the moved leaf.
+    remove_cwd_replacement("old/leaf", "old/moved", "/old/moved");
+}
+
+fn remove_cwd_replacement(from: &str, to: &str, expected: &str) {
+    let mut f = Fixture::new(&[(b"old/leaf/file", b"seed")]);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.process.cwd = bytes(b"/old/leaf");
+    f.overlay.bind_routed_start(&f.process.cwd).unwrap();
+    f.overlay.inherit_routed_directory(f.process.task, None);
+    let mut child = f.process.clone();
+    child.task.0.native_id += 1;
+    f.overlay
+        .inherit_routed_directory(child.task, Some(f.process.task));
+
+    fs::rename(f.base_root.join(from), f.base_root.join(to)).unwrap();
+    fs::create_dir_all(f.base_root.join("old/leaf")).unwrap();
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    f.run(&rmdir(b"/old/leaf"));
+    assert!(f.overlay.whiteouted(&root(b"old/leaf").unwrap()).unwrap());
+
+    for process in [&f.process, &child] {
+        let answer = f.overlay.query_routed_cwd(
+            process,
+            RoutedRequest {
+                read_buffer: Some(Ok(IoBuffer {
+                    address: 4096,
+                    length: 64,
+                })),
+                ..Default::default()
+            },
+        );
+        eprintln!(
+            "routed: {expected} after replacement removal {:?}: {answer:?}",
+            process.task
+        );
+        let ResolvedAction::Emulate(answer) = answer.unwrap() else {
+            panic!("the moved directory is still live");
+        };
+        assert_eq!(
+            answer.memory_writes[0].bytes,
+            format!("{expected}\0").as_bytes()
+        );
+        let path = f
+            .overlay
+            .resolve_path(process, DirRef::Cwd, &bytes(b"file"), false)
+            .unwrap();
+        let mut data = [0; 8];
+        let count = f.overlay.read_at(&path, 0, &mut data).unwrap();
+        eprintln!("routed: relative read {path:?} {:?}", &data[..count]);
+        assert_eq!(
+            path,
+            root(format!("{}/file", &expected[1..]).as_bytes()).unwrap()
+        );
+        assert_eq!(&data[..count], b"seed");
+    }
+}
+
+#[test]
+fn routed_getcwd_moved_parent_deleted_recreated() {
+    let mut f = Fixture::new(&[]);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    fs::create_dir(f.base_root.join("gone")).unwrap();
+    f.process.cwd = bytes(b"/gone");
+    f.overlay.bind_routed_start(&f.process.cwd).unwrap();
+    f.overlay.inherit_routed_directory(f.process.task, None);
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    f.run(&rmdir(b"/gone"));
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    f.run(&FsOp::Mkdir {
+        dir: DirRef::Cwd,
+        path: bytes(b"/gone"),
+        mode: 0o755,
+    });
+    assert!(f.shadow_root.join("gone").is_dir());
+    let result = f
+        .overlay
+        .resolve_path(&f.process, DirRef::Cwd, &bytes(b"created"), true);
+    eprintln!("routed: deleted cwd relative target {result:?}");
+    assert!(result.is_err());
+}
+
+#[test]
+fn routed_getcwd_moved_parent_held_directory() {
+    let mut f = Fixture::new(&[(b"dir/old", b"old")]);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    let object = f
+        .overlay
+        .lookup(&root(b"dir").unwrap())
+        .unwrap()
+        .0
+        .object_id;
+    f.process.fds.insert(
+        TracedFd(3),
+        FdState {
+            filesystem: None,
+            object,
+            logical_path: Some(bytes(b"/dir")),
+            directory: true,
+            flags: OpenFlags::default(),
+            offset: 0,
+        },
+    );
+    fs::rename(f.base_root.join("dir"), f.base_root.join("held")).unwrap();
+    fs::create_dir(f.base_root.join("dir")).unwrap();
+    fs::write(f.base_root.join("dir/x"), b"replacement").unwrap();
+    f.overlay
+        .set_directory_encoder(Box::new(TestDirectoryEncoder))
+        .unwrap();
+    let result = f.overlay.resolve(
+        &f.process,
+        &FsOp::ReadDir {
+            fd: TracedFd(3),
+            max_bytes: 32,
+        },
+    );
+    eprintln!("routed: held directory first refill {result:?}");
+    assert_eq!(result.unwrap_err().kind, ErrorKind::StaleHandle);
+}
+
+#[test]
 fn chdir_origin_and_pending_operation() {
     let mut f = Fixture::new(&[(b"dir/file", b"data")]);
     let name = bytes(b"/dir");
@@ -5441,12 +5728,18 @@ fn a_creating_open_under_an_illegible_base_ancestor_is_rolled_back_rather_than_g
 // false since #64 gave `LocalStorage` its `RemoveDirectory` arm --
 // `Overlay::abort` has been calling `storage.remove_directory` on the reconcile
 // path throughout, pinned by
-// `a_refused_mkdir_rolls_back_the_directory_it_created`. A directory unlink is
-// `Dispatch::Whiteout` like a file one and inherits #66's contract verbatim:
-// `prepare` records a `Pending::destroy` plan, `commit` performs it beside the
-// marker, an abort destroys nothing because nothing was created. The only
-// directory-specific addition is the emptiness gate, and it is taken against the
-// *merged* view. Three tests own that between them, and which one owns which
+// `a_refused_mkdir_rolls_back_the_directory_it_created`. Like file unlink,
+// directory unlink uses `Dispatch::Whiteout` (#66). At `prepare`, the engine
+// records `Pending.destroy`. `commit` uses the `Destroy` variant to choose
+// `unlink` or `remove_directory` without a second `stat` for that choice.
+// An abort destroys nothing because nothing was created.
+//
+// At `resolve`, a directory must be empty in the merged view. At `commit`, the
+// routed overlay also checks the directory’s identity before hiding the name.
+// If it cannot verify the target, commit fails. Only after recording `Commit`
+// does it mark matching working-directory pins deleted.
+//
+// Three tests cover the emptiness check, and which one owns which
 // direction matters: `a_base_directory_whose_children_were_all_unlinked_rmdirs_as_empty`
 // and `an_opaque_base_directory_rmdirs_on_its_shadow_contents_alone` are the two
 // cases that point opposite ways, and both falsify a predicate that consults the

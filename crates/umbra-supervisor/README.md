@@ -20,12 +20,22 @@ dispatch, observer forwarding, namespace custody and finish arbitration.
 the merged entries and this side turns them into the native records the tracee's
 `getattrlistbulk` reply expects, using the wire format in `umbra_platform::dirents`
 so the encoder and the macOS backend read one source rather than two copies of
-the layout. It is injected in `launch_prepared`, which is the single path every
+the layout. For `getdirentries64`, the encoder instead emits Darwin dirents
+and reports the byte count. The last nonempty page sets the EOF flag;
+only a zero-byte reply uses the end position. Other positions are opaque
+cursors in the merged listing. The encoder is injected in `launch_prepared`, which is the single path every
 launched run takes, and gated on the run being routed and on the negotiated ABI —
 a rewrite-backed run never reaches the encoder and never gets one.
 It links no backend and selects none: storage,
 journal, platform and agent arrive as contracts, and backend choice stays in
 registry descriptors.
+
+Routed children inherit the directory identity captured at launch or a
+successful directory change. The supervisor uses checked copyout for `getcwd`
+before any transaction, so an invalid address leaves no pending operation.
+Shared `flock` owners are open descriptions in `ofd.rs`; inheritance shares
+the lock and the last close or an explicit unlock releases it. This state is
+local to the run and is not journaled.
 
 `umbra_supervisor::run(spec)` retains the unarmed synchronous composition path.
 On macOS, managed library callers register helper entry and use

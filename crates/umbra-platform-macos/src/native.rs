@@ -1463,6 +1463,9 @@ impl Session {
         // reads to decide what to do when one of these breakpoints fires. One
         // table, two gates -- see that table for why it exists.
         for (name, number, _) in abi::TRACED_STUBS {
+            if *number == 344 && self.interposer.is_none() {
+                continue;
+            }
             for site in traced_stub_sites(name, *number)? {
                 self.breakpoint(site, false)?;
             }
