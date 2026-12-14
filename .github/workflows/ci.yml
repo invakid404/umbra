@@ -1717,6 +1717,15 @@ jobs:
           } 2>&1 | tee "$proof"
           # A fixture guard can return without exercising a caller. Require
           # the markers printed only after the child and store checks.
+          for case in routed_directory_dup_position routed_directory_dup2_position \
+              routed_dev_directory routed_dev_fd_directory \
+              routed_materialized_directory_seek routed_materialized_directory_pread \
+              routed_alias_close_nocancel routed_alias_close_public; do
+            grep -Fq "test $case ... " "$proof"
+          done
+          for case in dirdup dirdup2 devdir devfddir dirseek dirpread aliasclose aliaspublic; do
+            grep -Fxq "routed: $case verified" "$proof"
+          done
           for case in routed_getlk_reports_unlocked routed_getpath_returns_logical_name \
               routed_private_readonly_mapping routed_shared_mapping_ends_run \
               routed_writable_mapping_ends_run routed_dup_shares_position \
