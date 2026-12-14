@@ -6023,7 +6023,9 @@ fn check_position(case: &str) {
     if matches!(case, "dirseek" | "dirpread") {
         assert_eq!(std::fs::read_dir(&run.workspace).unwrap().count(), 2);
         assert_eq!(
-            std::fs::read_dir(run.workspace.join("base")).unwrap().count(),
+            std::fs::read_dir(run.workspace.join("base"))
+                .unwrap()
+                .count(),
             0
         );
         let mut child = shadow_path(&run);
@@ -6045,7 +6047,9 @@ fn check_position(case: &str) {
     assert_eq!(sentinel("live").as_deref(), Some(case.as_bytes()));
     if case == "aliasclose" {
         assert_eq!(run.status, Some(1));
-        assert!(run.stderr.contains("routed: aliasclose before internal close"));
+        assert!(run
+            .stderr
+            .contains("routed: aliasclose before internal close"));
         assert!(run.stderr.contains("internal close of routed low alias"));
         assert!(!run.stderr.contains("routed: aliasclose kernel reuse"));
         assert!(!journal_records_completion(&run));

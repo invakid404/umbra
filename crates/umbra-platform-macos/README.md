@@ -391,7 +391,10 @@ The M1 mechanisms named in the tracker spec are all present:
    only reads the stack argument for commands taking a pointer. Other commands
    and ordinary kernel descriptors tail-branch to libc. Public `dup2` can bind
    a routed alias below the floor; a pipe read end reserves that kernel number.
-   Public private read-only `mmap` uses positional reads and `mprotect`.
+   Public close releases the alias and its slot. Either traced internal close
+   stub stops the run on that alias because it cannot clear the routing bit.
+   Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies a snapshot
+   using positional reads and `mprotect`, without modeling later changes or truncation.
    Shared and writable routed mappings stop the run before returning a pointer.
    Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The shim does not
    catch libc-internal calls. See **What interception does not cover** below.

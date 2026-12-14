@@ -273,17 +273,18 @@ to mean.
 
 `FsOp::GetDescriptorFlags { fd }` queries the live descriptor table. It carries
 no pathname or memory buffer and changes neither the shared file offset nor the
-journal. The public macOS `fcntl(F_GETFD)` shim supplies it only for the virtual
-descriptor range; native descriptors remain on the kernel path.
+journal. The public macOS `fcntl(F_GETFD)` shim supplies it for high routed numbers and tracked low aliases. Ordinary native descriptors
+remain on the kernel path. Public `F_GETPATH` returns the recorded logical name;
+`F_GETLK` reports unlocked because routed record locks cannot be acquired.
 
 `LaunchPolicy::interpose` and `LaunchPolicy::descriptor_limit` are set together
-or not at all. The second is what makes the first safe for the tracee's whole
-lifetime rather than only at the instant a descriptor is allocated: POSIX
-requires `open` to return the lowest free number, so "this number is free now" is
-not an invariant, and fencing `RLIMIT_NOFILE` -- soft *and* hard -- instead makes
-the kernel's range and umbra's disjoint by construction. Lowering the hard limit
-is the load-bearing half; with only the soft limit lowered the tracee raises it
-back.
+or not at all. Lowering both soft and hard `RLIMIT_NOFILE` keeps the kernel
+below the ordinary routed allocation range (4096 and above). Public `dup` and
+`dup2` share the position but clear close-on-exec on the new descriptor. A live
+self-duplication changes nothing. A routed `dup2` below the fence reserves a
+kernel pipe read end, so calls outside the wrappers and traced stubs can see a
+pipe instead of `EBADF`. Public close releases the slot; a traced internal close
+of that alias stops the run before partial release.
 <!-- /memoria:section -->
 
 `spawn` defines the action plan and authorization records used by the

@@ -23,7 +23,7 @@
 //! **What this shares, and what it does not.** It shares the regular-file
 //! position. It is not the whole of a POSIX open file description:
 //! - a routed directory's enumeration cursor is still kept per process by the
-//!   overlay, keyed by task and exec generation (#194);
+//!   overlay. Within a process duplicates share it, including EOF (#194);
 //! - `O_CLOFORK` is not decoded, so a close-on-fork routed descriptor is still
 //!   inherited (#195);
 //! - public `dup` and `dup2` share the description, with a separate

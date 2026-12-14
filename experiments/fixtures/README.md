@@ -256,8 +256,12 @@ root. Final CI must exercise the corrected instrument independently.
 
 The routed descriptor caller checks the logical path, an unlocked record
 query before and after refused lock acquisition, shared positions and separate
-flags across `dup` and `dup2`, and a stdout redirect with restore. The private
-mapping case checks bytes and cursor. Shared and writable cases require a
+flags across `dup` and `dup2`, and a stdout redirect with restore. Directory
+controls check actual entries and EOF through duplicates and replacement,
+opens of `/dev` and `/dev/fd`, and seek and pread after creating a child.
+A low alias permits kernel slot reuse after public close; traced internal close
+must stop before reuse. Plain `MAP_PRIVATE` with `PROT_READ` checks snapshot
+bytes and cursor. Shared and writable cases require a
 named run end before the after-call sentinel.
 
 The `umbra-fix-227-fdflags.c` fixture checks public F_GETFD, unchanged refusal

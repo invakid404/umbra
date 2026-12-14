@@ -2242,8 +2242,8 @@ impl Supervisor {
                         "a routed transfer succeeded on a descriptor that is no longer bound",
                     ));
                 }
-                // The observed count, not the requested one. A short transfer
-                // moves the position by what actually moved.
+                // A transfer advances by the observed byte count, even on a
+                // short return. A seek sets the absolute position it returned.
                 //
                 // The position belongs to the open file description, so it moves
                 // for every descriptor that refers to it -- a forked or spawned
