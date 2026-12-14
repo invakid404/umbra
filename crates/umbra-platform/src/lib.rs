@@ -37,6 +37,8 @@ pub const INTERPOSE_FLOCK: u64 = 8;
 pub const INTERPOSE_SEEK: u64 = 9;
 /// Routed positional read: descriptor, buffer, length, signed offset.
 pub const INTERPOSE_PREAD: u64 = 10;
+/// Darwin F_GETPATH: descriptor and caller's MAXPATHLEN buffer.
+pub const INTERPOSE_GETPATH: u64 = 11;
 pub mod shutdown;
 
 pub use umbra_core::{

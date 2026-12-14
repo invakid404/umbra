@@ -701,7 +701,11 @@ impl Supervisor {
         if darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP)
             && matches!(
                 darwin_word(&registers, 0),
-                Some(umbra_platform::INTERPOSE_SEEK | umbra_platform::INTERPOSE_PREAD)
+                Some(
+                    umbra_platform::INTERPOSE_SEEK
+                        | umbra_platform::INTERPOSE_PREAD
+                        | umbra_platform::INTERPOSE_GETPATH
+                )
             )
         {
             let raw = darwin_word(&registers, 1).unwrap();
@@ -714,6 +718,33 @@ impl Supervisor {
                     "supervisor.routing",
                     "invalid reserved descriptor",
                 ));
+            }
+            if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_GETPATH) {
+                let fd = umbra_core::TracedFd(raw as i32);
+                let Some(state) = self.process(task)?.context.fds.get(&fd) else {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+                };
+                // The binding already holds the run's absolute logical name.
+                // Never derive this from the provider's physical location.
+                let Some(path) = &state.logical_path else {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(2));
+                };
+                if path.as_bytes().len() >= 1024 {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(63));
+                }
+                let mut name = path.as_bytes().to_vec();
+                name.push(0);
+                let address = darwin_word(&registers, 2).unwrap();
+                if address == 0 || address.checked_add(name.len() as u64).is_none() {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(14));
+                }
+                if let Err(e) = self.platform.control.copyout_memory(task, address, &name) {
+                    if e.errno == Some(umbra_core::Errno(14)) {
+                        return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(14));
+                    }
+                    return Err(e);
+                }
+                return self.descriptor_success(thread, &mut registers, 0);
             }
         }
         // The interposer's flock request changes only the open description,
@@ -738,16 +769,7 @@ impl Supervisor {
             self.ofds
                 .shared_lock((task, fd), object, matches!(op, 1 | 5))
                 .map_err(ofd_error)?;
-            self.platform.abi.emulate_result(
-                &mut registers,
-                &EmulatedResult {
-                    outcome: OperationOutcome::Success { return_value: 0 },
-                    memory_writes: vec![],
-                },
-            )?;
-            self.service_renewal()?;
-            self.platform.control.set_registers(thread, &registers)?;
-            return self.resume_thread(thread);
+            return self.descriptor_success(thread, &mut registers, 0);
         }
         let operation = {
             let mut memory = TaskMemory {
@@ -1917,6 +1939,24 @@ impl Supervisor {
                 memory_writes: vec![],
             },
         )?;
+        self.platform.control.set_registers(thread, registers)?;
+        self.resume_thread(thread)
+    }
+
+    fn descriptor_success(
+        &mut self,
+        thread: ThreadId,
+        registers: &mut umbra_core::RegisterSet,
+        return_value: u64,
+    ) -> Result<()> {
+        self.platform.abi.emulate_result(
+            registers,
+            &EmulatedResult {
+                outcome: OperationOutcome::Success { return_value },
+                memory_writes: vec![],
+            },
+        )?;
+        self.service_renewal()?;
         self.platform.control.set_registers(thread, registers)?;
         self.resume_thread(thread)
     }

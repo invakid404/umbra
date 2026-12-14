@@ -305,6 +305,7 @@
 #define UMBRA_OP_FLOCK 8
 #define UMBRA_OP_SEEK 9
 #define UMBRA_OP_PREAD 10
+#define UMBRA_OP_GETPATH 11
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -541,7 +542,13 @@ __attribute__((used, noinline)) static int umbra_getlk(int fd, struct flock *arg
     return umbra_copy(arg, &query, sizeof query);
 }
 
-_Static_assert(F_GETLK == 7 && F_GETFD == 1, "fcntl shim command numbers");
+__attribute__((used, noinline)) static int umbra_getpath(int fd, char *path) {
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_GETPATH, fd, (long)path, 0, &failed);
+    return (int)umbra_finish(value, failed);
+}
+
+_Static_assert(F_GETLK == 7 && F_GETFD == 1 && F_GETPATH == 50, "fcntl shim command numbers");
 _Static_assert(UMBRA_ARM_MAGIC == 0x554d425241524d31ULL,
                "fcntl shim immediates must match UMBRA_ARM_MAGIC");
 _Static_assert(offsetof(struct umbra_control, floor) == 8,
@@ -557,6 +564,8 @@ __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), in
         "cmp w1, #1\n\t" /* F_GETFD */
         "b.eq 2f\n\t"
         "cmp w1, #7\n\t" /* F_GETLK */
+        "b.eq 2f\n\t"
+        "cmp w1, #50\n\t" /* F_GETPATH */
         "b.ne 1f\n\t"
         "2: tbnz w0, #31, 1f\n\t"
         "adrp x9, _umbra_control@PAGE\n\t"
@@ -575,7 +584,11 @@ __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), in
         "cmp w1, #1\n\t"
         "b.ne 3f\n\t"
         "b _umbra_getfd\n\t"
-        "3: ldr x1, [sp]\n\t"
+        "3: cmp w1, #50\n\t"
+        "ldr x1, [sp]\n\t"
+        "b.ne 4f\n\t"
+        "b _umbra_getpath\n\t"
+        "4: "
         "b _umbra_getlk\n\t"
         "1: b _fcntl\n\t");
 }
