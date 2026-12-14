@@ -6112,6 +6112,16 @@ fn routed_dup_shares_position() {
 }
 
 #[test]
+fn routed_directory_dup_position() {
+    check_position("dirdup");
+}
+
+#[test]
+fn routed_directory_dup2_position() {
+    check_position("dirdup2");
+}
+
+#[test]
 fn routed_dup2_replaces_descriptor() {
     check_position("dup2");
 }

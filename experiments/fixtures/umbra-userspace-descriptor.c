@@ -406,6 +406,19 @@ static int prepare(const char *path, const char *case_name, int *fence_before, i
     }                                                                          \
 } while (0)
 
+extern ssize_t __getdirentries64(int, void *, size_t, off_t *);
+
+/* The Darwin refill packs each of these short names into one 32-byte record. */
+static int next_name(int fd, const char *expected) {
+    char record[32] = {0};
+    off_t pos = 0;
+    ssize_t n = __getdirentries64(fd, record, sizeof record, &pos);
+    dprintf(2, "routed: dir fd=%d bytes=%zd name=%.10s expected=%s\n",
+            fd, n, record + 21, expected);
+    return *expected ? n == sizeof record && !memcmp(record + 21, expected, strlen(expected) + 1)
+                     : n == 0;
+}
+
 static int positions(const char *path, const char *case_name) {
     char seed[1024], b[16];
     CHECK(!sibling(seed, sizeof seed, path, "seed.txt"));
@@ -417,7 +430,30 @@ static int positions(const char *path, const char *case_name) {
     int extra = !strncmp(case_name, "dup", 3) ? O_CLOEXEC : 0;
     int fd = open(seed, (base ? O_RDONLY : O_RDWR) | extra);
     CHECK(fd >= 4096);
-    if (!strcmp(case_name, "dup2")) {
+    if (!strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2")) {
+        CHECK(!mkdir("list", 0700));
+        CHECK(!close(open("list/a", O_CREAT | O_WRONLY, 0600)));
+        CHECK(!close(open("list/b", O_CREAT | O_WRONLY, 0600)));
+        int replace = !strcmp(case_name, "dirdup2");
+        for (int drained = 0; drained <= 1; ++drained) {
+            int a = open("list", O_RDONLY | O_DIRECTORY);
+            int bfd = replace ? open("list", O_RDONLY | O_DIRECTORY) : -1;
+            CHECK(a >= 4096);
+            if (replace) {
+                CHECK(bfd >= 4096 && next_name(bfd, "."));
+                if (!drained)
+                    CHECK(next_name(bfd, "..") && next_name(bfd, "a") &&
+                          next_name(bfd, "b") && next_name(bfd, ""));
+            }
+            CHECK(next_name(a, ".") && next_name(a, "..") && next_name(a, "a"));
+            if (drained) CHECK(next_name(a, "b") && next_name(a, ""));
+            int alias = replace ? dup2(a, bfd) : dup(a);
+            CHECK(alias >= 4096 && (!replace || alias == bfd));
+            if (!drained) CHECK(next_name(alias, "b"));
+            CHECK(next_name(a, "") && !close(a));
+            CHECK(next_name(alias, "") && !close(alias));
+        }
+    } else if (!strcmp(case_name, "dup2")) {
         int target = open(seed, O_RDONLY | O_CLOEXEC);
         CHECK(target >= 4096 && target != fd);
         CHECK(lseek(fd, 3, SEEK_SET) == 3);
@@ -675,6 +711,7 @@ int main(int argc, char **argv) {
         !strcmp(case_name, "map") || !strcmp(case_name, "mapshared") ||
         !strcmp(case_name, "mapwrite") || !strcmp(case_name, "dup") ||
         !strcmp(case_name, "dup2") || !strcmp(case_name, "redirect") ||
+        !strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2") ||
         !strcmp(case_name, "whiteout"))
         return positions(argv[2], case_name);
     if (strcmp(case_name, "dupfd") != 0 &&
