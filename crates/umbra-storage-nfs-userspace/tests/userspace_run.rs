@@ -58,7 +58,7 @@
 //! # end to end: the toy and the Rust I/O fixture must exit 0, and the utility
 //! # matrix must pass
 //! cargo build --workspace --bins
-//! cargo build -p umbra-cli --features probe-idle-renewal
+//! cargo build -p umbra-cli --features probe-idle-renewal,probe-copy-swap
 //! cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run
 //!
 //! # probe A -- read routing broken; the toy must exit 8
@@ -6176,7 +6176,9 @@ fn mapping_barrier(mut command: Command, path: &Path) -> std::process::Output {
         .unwrap();
     drop(command);
     let mut marker = [0];
-    if host.read_exact(&mut marker).is_ok() {
+    if let Err(e) = host.read_exact(&mut marker) {
+        eprintln!("routed: mapping barrier marker read failed: {e}");
+    } else {
         assert_eq!(marker, *b"A");
         std::fs::rename(path, path.with_extension("old")).unwrap();
         std::fs::write(path, b"X").unwrap();
@@ -6209,8 +6211,9 @@ fn check_map_resume(run: &Run) {
 #[test]
 fn routed_host_map_copy_swap() {
     use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixListener;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     if declared_probe().is_some() {
         return;
     }
@@ -6244,28 +6247,25 @@ fn routed_host_map_copy_swap() {
                 &[],
             )
         });
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut swapped = false;
-        while !worker.is_finished() && Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    let mut byte = [0];
-                    stream.read_exact(&mut byte).unwrap();
-                    assert_eq!(byte, *b"R");
-                    std::fs::hard_link(&mapped, root.join("replacement")).unwrap();
-                    std::fs::rename(root.join("replacement"), &source).unwrap();
-                    stream.write_all(b"K").unwrap();
-                    swapped = true;
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Err(e) => panic!("copy barrier: {e}"),
-            }
+        let mut ready = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live pollfd for the listener held through accept.
+        let swapped = unsafe { libc::poll(&mut ready, 1, 60_000) } == 1;
+        if swapped {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, *b"R");
+            std::fs::hard_link(&mapped, root.join("replacement")).unwrap();
+            std::fs::rename(root.join("replacement"), &source).unwrap();
+            stream.write_all(b"K").unwrap();
         }
         let run = worker.join().unwrap();
         eprintln!(
