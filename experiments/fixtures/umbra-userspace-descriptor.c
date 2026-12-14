@@ -416,7 +416,21 @@ static int positions(const char *path, const char *case_name) {
                !strcmp(case_name, "chunks");
     int fd = open(seed, base ? O_RDONLY : O_RDWR);
     CHECK(fd >= 4096);
-    if (!strcmp(case_name, "getpath")) {
+    if (!strcmp(case_name, "map")) {
+        CHECK(lseek(fd, 2, SEEK_SET) == 2);
+        const char *map = mmap(NULL, 5, PROT_READ, MAP_PRIVATE, fd, 0);
+        CHECK(map != MAP_FAILED);
+        CHECK(!memcmp(map, "seed\n", 5));
+        CHECK(lseek(fd, 0, SEEK_CUR) == 2);
+        CHECK(!munmap((void *)map, 5));
+    } else if (!strcmp(case_name, "mapshared") || !strcmp(case_name, "mapwrite")) {
+        int shared = !strcmp(case_name, "mapshared");
+        dprintf(2, "routed: %s before mmap\n", case_name);
+        void *map = mmap(NULL, 5, shared ? PROT_READ : PROT_READ | PROT_WRITE,
+                         shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+        dprintf(2, "routed: %s returned failed=%d errno=%d\n", case_name, map == MAP_FAILED, errno);
+        return 160;
+    } else if (!strcmp(case_name, "getpath")) {
         char name[1024];
         memset(name, 0xff, sizeof name);
         CHECK(!fcntl(fd, F_GETPATH, name));
@@ -626,6 +640,8 @@ int main(int argc, char **argv) {
         !strcmp(case_name, "shared") || !strcmp(case_name, "badbuf") ||
         !strcmp(case_name, "chunks") || !strcmp(case_name, "copy") ||
         !strcmp(case_name, "getlk") || !strcmp(case_name, "getpath") ||
+        !strcmp(case_name, "map") || !strcmp(case_name, "mapshared") ||
+        !strcmp(case_name, "mapwrite") ||
         !strcmp(case_name, "whiteout"))
         return positions(argv[2], case_name);
     if (strcmp(case_name, "dupfd") != 0 &&

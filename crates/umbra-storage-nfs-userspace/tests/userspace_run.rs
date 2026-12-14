@@ -6028,7 +6028,23 @@ fn check_position(case: &str) {
         )
     };
     assert_eq!(sentinel("live").as_deref(), Some(case.as_bytes()));
-    if case == "whiteout" {
+    if matches!(case, "mapshared" | "mapwrite") {
+        let refusal = if case == "mapshared" {
+            "shared mapping of routed file"
+        } else {
+            "writable mapping of routed file"
+        };
+        assert_eq!(run.status, Some(1));
+        assert!(run.stderr.contains(&format!("routed: {case} before mmap")));
+        assert!(run.stderr.contains(refusal));
+        assert!(!run.stderr.contains(&format!("routed: {case} returned")));
+        assert!(!journal_records_completion(&run));
+        assert!(sentinel("after").is_none());
+        assert_eq!(
+            read_through_client(&host, port, &shadow_seed(&run)).as_deref(),
+            Some(&seed[..])
+        );
+    } else if case == "whiteout" {
         assert_eq!(run.status, Some(1));
         assert!(run.stderr.contains("routed: whiteout before END"));
         assert!(run.stderr.contains("removed while open"));
@@ -6070,6 +6086,21 @@ fn routed_getlk_reports_unlocked() {
 #[test]
 fn routed_getpath_returns_logical_name() {
     check_position("getpath");
+}
+
+#[test]
+fn routed_private_readonly_mapping() {
+    check_position("map");
+}
+
+#[test]
+fn routed_shared_mapping_ends_run() {
+    check_position("mapshared");
+}
+
+#[test]
+fn routed_writable_mapping_ends_run() {
+    check_position("mapwrite");
 }
 
 #[test]
