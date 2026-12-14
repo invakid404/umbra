@@ -274,6 +274,9 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -509,6 +512,36 @@ __attribute__((used, noinline)) static int umbra_getfd(int fd) {
     return (int)umbra_finish(value, failed);
 }
 
+/* Use a checked copy even in our own task: a bad fcntl argument must not
+ * turn into a fault in the caller. */
+static int umbra_copy(void *to, const void *from, size_t length) {
+    mach_vm_size_t copied = 0;
+    if (mach_vm_read_overwrite(mach_task_self(), (uintptr_t)from, length,
+                               (uintptr_t)to, &copied) != KERN_SUCCESS ||
+        copied != length) {
+        errno = EFAULT;
+        return -1;
+    }
+    return 0;
+}
+
+__attribute__((used, noinline)) static int umbra_getlk(int fd, struct flock *arg) {
+    if (umbra_getfd(fd) < 0) return -1;
+    struct flock query;
+    if (umbra_copy(&query, arg, sizeof query)) return -1;
+    if ((query.l_type != F_RDLCK && query.l_type != F_WRLCK) ||
+        (query.l_whence != SEEK_SET && query.l_whence != SEEK_CUR &&
+         query.l_whence != SEEK_END)) {
+        errno = EINVAL;
+        return -1;
+    }
+    /* No routed descriptor can acquire a record lock. If SETLK is served
+     * later, query that lock table here. Whole-file flock is independent. */
+    query.l_type = F_UNLCK;
+    return umbra_copy(arg, &query, sizeof query);
+}
+
+_Static_assert(F_GETLK == 7 && F_GETFD == 1, "fcntl shim command numbers");
 _Static_assert(UMBRA_ARM_MAGIC == 0x554d425241524d31ULL,
                "fcntl shim immediates must match UMBRA_ARM_MAGIC");
 _Static_assert(offsetof(struct umbra_control, floor) == 8,
@@ -522,8 +555,10 @@ _Static_assert(offsetof(struct umbra_control, floor) == 8,
 __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), int command __attribute__((unused)), ...) {
     __asm__ __volatile__(
         "cmp w1, #1\n\t" /* F_GETFD */
+        "b.eq 2f\n\t"
+        "cmp w1, #7\n\t" /* F_GETLK */
         "b.ne 1f\n\t"
-        "tbnz w0, #31, 1f\n\t"
+        "2: tbnz w0, #31, 1f\n\t"
         "adrp x9, _umbra_control@PAGE\n\t"
         "add x9, x9, _umbra_control@PAGEOFF\n\t"
         "ldr x10, [x9]\n\t"
@@ -537,7 +572,11 @@ __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), in
         "uxtw x11, w0\n\t"
         "cmp x11, x10\n\t"
         "b.lo 1f\n\t"
+        "cmp w1, #1\n\t"
+        "b.ne 3f\n\t"
         "b _umbra_getfd\n\t"
+        "3: ldr x1, [sp]\n\t"
+        "b _umbra_getlk\n\t"
         "1: b _fcntl\n\t");
 }
 
