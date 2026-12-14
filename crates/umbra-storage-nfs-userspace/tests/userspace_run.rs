@@ -10523,9 +10523,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // Merging #426 into #424's routed descriptor work combines both native.rs
     // changes; single_thread and both arms are byte-identical to 59d8cd8a,
     // e53de86c and 7553ed41.
+    // Shared host mappings add mod mapping and map_host for #437. single_thread,
+    // Delivery::Fork and WaitPlan::Park are byte-identical to 5ce26fad.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("0923133deb5100d9bdae295fd821f199125b66df1e90363242329dd69729eb6a"),
+        Some("9672e3550bdfcbdde3aa81b260d91c3ac31431e1cd1e644427e6383cb89f7092"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
