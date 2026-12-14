@@ -70,13 +70,15 @@ fn transfer_length(requested: u64) -> u64 {
 /// everything but the `open` path, which is read through the same
 /// [`read_path`] the `open` syscall arm uses.
 ///
-/// `offset: None` on both transfers means "at the descriptor's current
-/// position", which is the whole of what the interposer promises: it interposes
-/// `read` and `write` and not `pread`/`pwrite`/`lseek`, so a routed transfer is
-/// always positional-by-descriptor. The position itself lives in
-/// [`FdState::offset`] and is umbra's, never the interposer's.
+/// Only pread supplies an explicit position (x4). Preserve the signed
+/// offset's bits until resolution so a negative offset gets EINVAL.
 fn decode_interpose(regs: &RegisterSet, memory: &mut dyn TraceMemory) -> Result<FsOp> {
+    use umbra_platform::{INTERPOSE_PREAD, INTERPOSE_SEEK};
     let operation = get(regs, 0)?;
+    let signed = |slot| {
+        i32::try_from(get(regs, slot)? as i64)
+            .map_err(|_| unsupported("noncanonical descriptor or seek origin"))
+    };
     Ok(match operation {
         INTERPOSE_OPEN => FsOp::Open {
             // Always `Cwd`: the interposer replaces `open`, which has no dirfd
@@ -88,10 +90,21 @@ fn decode_interpose(regs: &RegisterSet, memory: &mut dyn TraceMemory) -> Result<
             flags: open_flags(get(regs, 2)?),
             mode: get(regs, 3)? as u32,
         },
-        INTERPOSE_READ => FsOp::Read {
-            fd: TracedFd(get(regs, 1)? as i32),
+        INTERPOSE_SEEK => FsOp::Seek {
+            fd: TracedFd(signed(1)?),
+            delta: get(regs, 2)? as i64,
+            whence: signed(3)?,
+        },
+        INTERPOSE_READ | INTERPOSE_PREAD => FsOp::Read {
+            fd: TracedFd(if operation == INTERPOSE_PREAD {
+                signed(1)?
+            } else {
+                get(regs, 1)? as i32
+            }),
             length: transfer_length(get(regs, 3)?),
-            offset: None,
+            offset: (operation == INTERPOSE_PREAD)
+                .then(|| get(regs, 4))
+                .transpose()?,
         },
         INTERPOSE_WRITE => FsOp::Write {
             fd: TracedFd(get(regs, 1)? as i32),
@@ -295,9 +308,10 @@ pub enum Delivery {
 ///   interposed nor previously breakpointed; `close`(6) joins it so the same
 ///   descriptor cannot be released through one path and leak through the other.
 ///   `close` is *also* interposed, which is not a conflict: `umbra_close`
-///   traps for a descriptor above the fence and calls the real `close` below
-///   it, and that call lands on this breakpoint and is passed through by the
-///   supervisor's floor test, exactly as every libsystem `fstat` already is.
+///   traps for high descriptors and tracked low aliases. After successful
+///   logical release of a low alias it clears routing and closes the reserved
+///   slot like an ordinary kernel descriptor. A traced internal close of a
+///   live low alias stops before partial release.
 /// * `utimensat` and `futimens` carry **no `svc` at all** -- both scan clean --
 ///   because they are wrappers that build an `attrlist` and tail-call
 ///   `setattrlistat`(524). Neither is a stub candidate; that one is.
@@ -1354,7 +1368,10 @@ impl SyscallAbi for DarwinArm64Abi {
             // interposer's.
             return Ok(None);
         }
-        if !matches!(get(regs, 0)?, INTERPOSE_READ | INTERPOSE_WRITE) {
+        if !matches!(
+            get(regs, 0)?,
+            INTERPOSE_READ | INTERPOSE_WRITE | umbra_platform::INTERPOSE_PREAD
+        ) {
             return Ok(None);
         }
         let address = get(regs, 2)?;
@@ -1524,6 +1541,12 @@ mod tests {
             ("UMBRA_OP_GETFD", INTERPOSE_GETFD),
             ("UMBRA_OP_GETCWD", INTERPOSE_GETCWD),
             ("UMBRA_OP_FLOCK", umbra_platform::INTERPOSE_FLOCK),
+            ("UMBRA_OP_SEEK", umbra_platform::INTERPOSE_SEEK),
+            ("UMBRA_OP_PREAD", umbra_platform::INTERPOSE_PREAD),
+            ("UMBRA_OP_GETPATH", umbra_platform::INTERPOSE_GETPATH),
+            ("UMBRA_OP_REFUSE_MAP", umbra_platform::INTERPOSE_REFUSE_MAP),
+            ("UMBRA_OP_DUP", umbra_platform::INTERPOSE_DUP),
+            ("UMBRA_OP_DUP2", umbra_platform::INTERPOSE_DUP2),
         ] {
             assert_eq!(
                 ours,
@@ -1531,6 +1554,53 @@ mod tests {
                 "{name} disagrees with the interposer's"
             );
         }
+    }
+
+    #[test]
+    fn seek_abi_parity() {
+        let mut memory = strings();
+        let seek = defined("UMBRA_OP_SEEK");
+        let pread = defined("UMBRA_OP_PREAD");
+        let mut decode =
+            |args| DarwinArm64Abi.decode_entry(&entry(INTERPOSE_TRAP, args), &mut memory);
+        assert_eq!(
+            decode([seek, 4096, u64::MAX, 2, 0]).unwrap(),
+            Some(FsOp::Seek {
+                fd: TracedFd(4096),
+                delta: -1,
+                whence: 2
+            })
+        );
+        let args = [pread, 4096, 1024, 5, 3];
+        assert_eq!(
+            decode(args).unwrap(),
+            Some(FsOp::Read {
+                fd: TracedFd(4096),
+                length: 5,
+                offset: Some(3)
+            })
+        );
+        assert_eq!(
+            DarwinArm64Abi
+                .io_buffer(&entry(INTERPOSE_TRAP, args))
+                .unwrap(),
+            Some(IoBuffer {
+                address: 1024,
+                length: 5
+            })
+        );
+        for opcode in [seek, pread] {
+            assert!(decode([opcode, (1 << 32) + 4096, 0, 0, 0]).is_err());
+        }
+        assert!(decode([seek, 4096, 0, 1 << 32, 0]).is_err());
+        assert!(decode([99, 0, 0, 0, 0]).is_err());
+        assert_eq!(
+            DarwinArm64Abi
+                .io_buffer(&entry(INTERPOSE_TRAP, [pread, 4096, u64::MAX, 4, 0]))
+                .unwrap_err()
+                .errno,
+            Some(Errno(14))
+        );
     }
 
     #[test]
@@ -2705,8 +2775,9 @@ mod tests {
     ///    `the_descriptor_fence_owns_exactly_the_fenced_range` in
     ///    `umbra-supervisor`, covering the unfenced branch, both fenced
     ///    branches and negative descriptors.
-    /// 3. *A human-judged equivalence between them*, recorded as the term-for-
-    ///    term table in `umbra_owns_descriptor`'s doc comment.
+    /// 3. The routed stdout redirect control also exercises an explicit dup2
+    ///    alias below the fence. C consults the alias set and the supervisor
+    ///    consults the process descriptor table for these numbers.
     ///
     /// **It is not a proof that the two implementations agree.** Edit both
     /// consistently wrong -- change the C's `>=` to `>` and update this literal
@@ -2738,7 +2809,7 @@ mod tests {
             .0;
         let normalised = body.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(
-            normalised, "return umbra_active() && fd >= 0 && (uint64_t)fd >= umbra_control.floor;",
+            normalised, "return umbra_active() && fd >= 0 && ((uint64_t)fd >= umbra_control.floor || umbra_aliases[fd]);",
             "`umbra_owns` changed. Its twin is `umbra_owns_descriptor` in \
              umbra-supervisor/src/events.rs, which gates the `FsOp::Fstat | \
              ReadDir | Fchdir | Close` descriptor fence and must express the \

@@ -129,8 +129,10 @@ SQLite workload. Build with its checked-in lockfile and use the
 `slate_r14_*` integration tests in `umbra-storage-nfs-userspace/tests/userspace_run.rs`
 to drive it; it requires a bounded host observer that acknowledges phase frames.
 The harness owns native controls, seed verification and enforced routed readings.
-Fresh and existing databases both return SQLite `266` at routed connection setup,
-while native controls commit and read exact sentinel rows. This characterizes a
+Routed connection setup fails with SQLite `3850` (disk I/O error) on fresh and
+seeded databases. Neither store has a lock directory at the observation point
+or after teardown. Native
+controls commit and read exact sentinel rows. This characterizes a
 refusal, not WAL support. The two `repair-*` inputs preserve original instrument
 failure data for the checked-in L46 replay test. See the
 [userspace-storage README](../../crates/umbra-storage-nfs-userspace/README.md#codex-configured-sqlite-characterization)
@@ -251,6 +253,16 @@ the missing checks. Future readings preserve scratch state under the evidence
 root. Final CI must exercise the corrected instrument independently.
 
 ## Descriptor flags and prepared-observer regressions
+
+The routed descriptor caller checks the logical path, an unlocked record
+query before and after refused lock acquisition, shared positions and separate
+flags across `dup` and `dup2`, and a stdout redirect with restore. Directory
+controls check actual entries and EOF through duplicates and replacement,
+opens of `/dev` and `/dev/fd`, and seek and pread after creating a child.
+A low alias permits kernel slot reuse after public close; traced internal close
+must stop before reuse. Plain `MAP_PRIVATE` with `PROT_READ` checks snapshot
+bytes and cursor. Shared and writable cases require a
+named run end before the after-call sentinel.
 
 The `umbra-fix-227-fdflags.c` fixture checks public F_GETFD, unchanged refusal
 commands, close/reuse, fork/exec I/O, and ordered cross-thread close. Build it

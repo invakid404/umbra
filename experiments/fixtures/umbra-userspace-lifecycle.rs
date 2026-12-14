@@ -45,14 +45,8 @@
 //       PARENT after the child has advanced the position tells them apart, and
 //       nothing before this fixture issued one.
 //
-//       WHY THE DISCRIMINATOR IS BYTES AND NEVER `lseek`. The obvious probe --
-//       ask the descriptor where it is -- is unavailable here, and that is a
-//       measurement rather than a preference. `lseek`(199) is in NEITHER
-//       `abi::TRACED_STUBS` NOR the interposer's replaced set, so it is
-//       kernel-bare: it reaches a kernel that has never heard of a descriptor
-//       above the `RLIMIT_NOFILE` fence umbra allocates above, and answers
-//       `EBADF` -- #165's shape, the kernel's refusal rather than umbra's. A
-//       fixture that measured its own offsets would therefore measure nothing.
+//       Public lseek reports the shared position. Reading back the bytes
+//       independently also checks where the writes actually landed.
 //       The verdict is the bytes the harness reads back out of the export
 //       THROUGH THE NFSv4 CLIENT, which shares no resolution code with the run.
 //

@@ -98,29 +98,12 @@ fn darwin_word(registers: &umbra_core::RegisterSet, slot: usize) -> Option<u64> 
 
 /// Whether a descriptor is one umbra issued, rather than one the kernel did.
 ///
-/// **This is the Rust twin of `umbra_owns` in `umbra_interpose.c`, and it is
-/// named after it deliberately** so the correspondence is nominal rather than
-/// only semantic. The C applies the test before interposing `read`, `write` and
-/// `close`; this applies it before resolving an `fstat`, which reaches umbra
-/// through the tracer instead because libsystem calls its own entry point and
-/// there is nothing to interpose. Term for term:
-///
-/// ```text
-/// C:     umbra_active()   &&  fd >= 0   &&  (uint64_t)fd >= umbra_control.floor
-/// Rust:  floor.is_some()  &&  fd.0 >= 0 &&  (fd.0 as u32)  >= floor
-/// ```
-///
-/// The *value* cannot drift: `descriptor_floor` is `DESCRIPTOR_FENCE`, which is
-/// also the `RLIMIT_NOFILE` written into `umbra_control.floor`, and there is one
-/// constant and one assignment in the tree. The *comparison* is written twice,
-/// in two languages, and what links them is
-/// `umbra_platform_macos::abi::tests::the_interposers_descriptor_test_is_the_one_the_supervisor_applies`,
-/// which pins the C's text and names this function.
-///
-/// **That pairing is a change-detector, not a proof of agreement**, and the
-/// table above is the only thing asserting the two predicates mean the same:
-/// edit the C and this function consistently wrong and both tests pass. The
-/// cited test's own doc comment sets out the three parts and their limits.
+/// The range half of the interposer's `umbra_owns` test. Both compare a
+/// nonnegative number against the configured descriptor fence. Below that
+/// fence, dispatch also checks the process descriptor table for explicit
+/// dup2 aliases. The C wrappers use a fork-inherited set for those numbers.
+/// The ABI source pin checks the C expression, while the redirect caller
+/// exercises both halves with an actual write and a kernel restore.
 ///
 /// `floor` is `None` on a rewrite-backed run, which has no virtual descriptors
 /// at all: every descriptor is the kernel's, so nothing is owned and every
@@ -334,6 +317,7 @@ impl Supervisor {
                 self.admit_entry(task, thread, crate::native_admission::Request::Script(path))
             }
             TraceEvent::SpawnPrepare { token, mut plan } => {
+                self.check_image_aliases(token.parent)?;
                 if !self.state.processes.processes.contains_key(&token.parent) {
                     return Err(ofd_error("spawn parent is not registered"));
                 }
@@ -412,6 +396,8 @@ impl Supervisor {
                         .map_err(ofd_error)?;
                 }
                 self.track_process(child.0, Some(parent));
+                self.namespace
+                    .inherit_listings(parent, context.exec_generation, &context);
                 self.process_mut(child.0)?.context = context;
                 if let Some(records) = self.local_descriptors.get(&parent).cloned() {
                     self.local_descriptors.insert(child.0, records);
@@ -464,6 +450,11 @@ impl Supervisor {
                 // The child is stopped before its first instruction; count it
                 // exactly once even if ThreadStarted arrives for it separately.
                 if !self.state.processes.processes.contains_key(&child.0) {
+                    // Plain posix_spawn has no preparation event. Its new image
+                    // loses the interposer's low aliases just as exec does.
+                    if kind == umbra_core::ChildKind::Spawn {
+                        self.check_image_aliases(parent)?;
+                    }
                     self.track_process(child.0, Some(parent));
                     self.inherit_descriptors(parent, child.0, kind)?;
                     if let Some(records) = self.local_descriptors.get(&parent).cloned() {
@@ -486,7 +477,9 @@ impl Supervisor {
             } => {
                 self.retire_native_entries(task, None)?;
                 self.filesystem_queries.cancel_task(task);
+                self.check_image_aliases(task)?;
                 let process = self.process_mut(task)?;
+                let previous = process.context.exec_generation;
                 process.context.exec_generation = exec_generation;
                 // Close-on-exec descriptors are gone and mappings are replaced;
                 // the backend re-arms interception before exposing this stop.
@@ -498,6 +491,11 @@ impl Supervisor {
                 for fd in swept {
                     self.ofds.release((task, fd)).map_err(ofd_error)?;
                 }
+                self.namespace.inherit_listings(
+                    task,
+                    previous,
+                    &self.state.processes.processes[&task].context,
+                );
                 self.track_thread(task, thread, StopReason::Exec)?;
                 self.resume_thread(thread)
             }
@@ -548,6 +546,13 @@ impl Supervisor {
                 signal,
                 token,
             } => {
+                if self.device_open.remove(&thread).is_some() {
+                    return Err(error(
+                        ErrorKind::UnsupportedCapability,
+                        "device",
+                        "signal during device handoff",
+                    ));
+                }
                 self.track_thread(task, thread, StopReason::Signal(signal))?;
                 self.resume_checked(ResumeCommand {
                     thread,
@@ -569,6 +574,9 @@ impl Supervisor {
     }
 
     fn retire_native_entries(&mut self, task: TaskId, thread: Option<ThreadId>) -> Result<()> {
+        self.device_open.retain(|owner, (owner_task, _, _)| {
+            *owner_task != task || thread.is_some_and(|thread| thread != *owner)
+        });
         self.local_cwd.retain(|owner, pending| {
             pending.task != task || thread.is_some_and(|thread| thread != *owner)
         });
@@ -590,6 +598,26 @@ impl Supervisor {
             ));
         }
         self.native_admission.held.retain(|entry| !matches(entry));
+        Ok(())
+    }
+
+    fn check_image_aliases(&self, task: TaskId) -> Result<()> {
+        let Some(floor) = self.budget.as_ref().and_then(|b| b.descriptor_floor) else {
+            return Ok(());
+        };
+        if self
+            .process(task)?
+            .context
+            .fds
+            .keys()
+            .any(|fd| fd.0 < floor as i32)
+        {
+            return Err(error(
+                ErrorKind::UnsupportedCapability,
+                "dup2",
+                "exec or spawn with a routed alias below the descriptor fence",
+            ));
+        }
         Ok(())
     }
 
@@ -740,6 +768,126 @@ impl Supervisor {
             ));
         }
         self.track_thread(task, thread, StopReason::SyscallEntry)?;
+        let delegated = self.device_open.remove(&thread);
+        if delegated.is_some() && !matches!(darwin_word(&registers, 16), Some(5 | 398)) {
+            return Err(error(
+                ErrorKind::InvalidState,
+                "device",
+                "expected matching open stub",
+            ));
+        }
+        // A reserved instruction must never fall through to native resume.
+        // Validate the full register before narrowing it to a descriptor.
+        if darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP)
+            && matches!(
+                darwin_word(&registers, 0),
+                Some(
+                    umbra_platform::INTERPOSE_SEEK
+                        | umbra_platform::INTERPOSE_PREAD
+                        | umbra_platform::INTERPOSE_GETPATH
+                        | umbra_platform::INTERPOSE_REFUSE_MAP
+                        | umbra_platform::INTERPOSE_DUP
+                        | umbra_platform::INTERPOSE_DUP2
+                )
+            )
+        {
+            let raw = darwin_word(&registers, 1).unwrap();
+            let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
+            let context = &self.process(task)?.context;
+            if !i32::try_from(raw).is_ok_and(|number| {
+                let fd = umbra_core::TracedFd(number);
+                umbra_owns_descriptor(floor, fd)
+                    || (floor.is_some() && number >= 0 && context.fds.contains_key(&fd))
+            }) {
+                return Err(error(
+                    ErrorKind::UnsupportedCapability,
+                    "supervisor.routing",
+                    "invalid reserved descriptor",
+                ));
+            }
+            if matches!(
+                darwin_word(&registers, 0),
+                Some(umbra_platform::INTERPOSE_DUP | umbra_platform::INTERPOSE_DUP2)
+            ) {
+                let source = umbra_core::TracedFd(raw as i32);
+                let Some(mut view) = context.fds.get(&source).cloned() else {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+                };
+                let target = if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_DUP2) {
+                    let number = darwin_word(&registers, 2).unwrap();
+                    if number >= u64::from(floor.unwrap()) * 2 {
+                        return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+                    }
+                    let target = umbra_core::TracedFd(number as i32);
+                    if source == target {
+                        return self.descriptor_success(thread, &mut registers, number);
+                    }
+                    target
+                } else {
+                    match self.allocate_descriptor(context)? {
+                        Ok(fd) => fd,
+                        Err(errno) => return self.deny_to_tracee(thread, &mut registers, errno),
+                    }
+                };
+                let old = context.fds.get(&target).map(|state| state.directory);
+                if view.directory || old == Some(true) {
+                    self.namespace.duplicate_listing(
+                        &self.state.processes.processes[&task].context,
+                        source,
+                        target,
+                    )?;
+                }
+                if old.is_some() {
+                    self.ofds.release((task, target)).map_err(ofd_error)?;
+                }
+                view.flags.close_on_exec = false;
+                self.ofds
+                    .share((task, source), (task, target))
+                    .map_err(ofd_error)?;
+                self.process_mut(task)?.context.fds.insert(target, view);
+                return self.descriptor_success(thread, &mut registers, target.0 as u64);
+            }
+            if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_REFUSE_MAP) {
+                let fd = umbra_core::TracedFd(raw as i32);
+                if !self.process(task)?.context.fds.contains_key(&fd) {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+                }
+                let reason = match (darwin_word(&registers, 2), darwin_word(&registers, 3)) {
+                    (Some(1), Some(2)) => "shared writable mapping of routed file",
+                    (Some(1), Some(0)) => "shared mapping of routed file",
+                    (Some(0), Some(2)) => "writable mapping of routed file",
+                    _ => "invalid routed mapping request",
+                };
+                return Err(error(ErrorKind::UnsupportedCapability, "mmap", reason));
+            }
+            if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_GETPATH) {
+                let fd = umbra_core::TracedFd(raw as i32);
+                let Some(state) = self.process(task)?.context.fds.get(&fd) else {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+                };
+                // The binding already holds the run's absolute logical name.
+                // Never derive this from the provider's physical location.
+                let Some(path) = &state.logical_path else {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(2));
+                };
+                if path.as_bytes().len() >= 1024 {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(63));
+                }
+                let mut name = path.as_bytes().to_vec();
+                name.push(0);
+                let address = darwin_word(&registers, 2).unwrap();
+                if address == 0 || address.checked_add(name.len() as u64).is_none() {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(14));
+                }
+                if let Err(e) = self.platform.control.copyout_memory(task, address, &name) {
+                    if e.errno == Some(umbra_core::Errno(14)) {
+                        return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(14));
+                    }
+                    return Err(e);
+                }
+                return self.descriptor_success(thread, &mut registers, 0);
+            }
+        }
         // The interposer's flock request changes only the open description,
         // never the namespace or journal. Do not send it to the path decoder.
         if darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP)
@@ -748,7 +896,10 @@ impl Supervisor {
             let fd = umbra_core::TracedFd(darwin_word(&registers, 1).unwrap() as i32);
             let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
             let op = darwin_word(&registers, 2).unwrap();
-            if !umbra_owns_descriptor(floor, fd) || !matches!(op, 1 | 5 | 8 | 12) {
+            if (!umbra_owns_descriptor(floor, fd)
+                && !self.process(task)?.context.fds.contains_key(&fd))
+                || !matches!(op, 1 | 5 | 8 | 12)
+            {
                 return Err(error(
                     ErrorKind::UnsupportedCapability,
                     "flock",
@@ -762,16 +913,7 @@ impl Supervisor {
             self.ofds
                 .shared_lock((task, fd), object, matches!(op, 1 | 5))
                 .map_err(ofd_error)?;
-            self.platform.abi.emulate_result(
-                &mut registers,
-                &EmulatedResult {
-                    outcome: OperationOutcome::Success { return_value: 0 },
-                    memory_writes: vec![],
-                },
-            )?;
-            self.service_renewal()?;
-            self.platform.control.set_registers(thread, &registers)?;
-            return self.resume_thread(thread);
+            return self.descriptor_success(thread, &mut registers, 0);
         }
         let operation = {
             let mut memory = TaskMemory {
@@ -783,6 +925,21 @@ impl Supervisor {
             };
             self.platform.abi.decode_entry(&registers, &mut memory)?
         };
+        if let Some((owner, raw, physical)) = delegated {
+            if owner != task
+                || darwin_word(&registers, 1).map(|v| v as u32) != Some(raw)
+                || !matches!((&physical.operation, &operation),
+                    (FsOp::Open { path, mode, .. }, Some(FsOp::Open {path: actual, mode: supplied, ..}))
+                    if path == actual && (raw & 0x200 == 0 || mode == supplied))
+            {
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "device",
+                    "device handoff mismatch",
+                ));
+            }
+            return self.native_operand(task, thread, registers, physical);
+        }
         // `None` is a positively classified non-filesystem call, never an unknown
         // syscall: the decoder errors on anything it cannot classify.
         let Some(operation) = operation else {
@@ -797,6 +954,17 @@ impl Supervisor {
             umbra_overlay::Dispatch::Materialise | umbra_overlay::Dispatch::Whiteout
         );
         let mut context = self.process(task)?.context.clone();
+        if let FsOp::Seek { fd, .. }
+        | FsOp::Read {
+            fd,
+            offset: Some(_),
+            ..
+        } = &operation
+        {
+            if !context.fds.contains_key(fd) {
+                return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+            }
+        }
         if matches!(operation, FsOp::FstatFs { .. }) {
             return self.filesystem_query(task, thread, &mut registers, &context, &operation);
         }
@@ -804,9 +972,8 @@ impl Supervisor {
         // the tracer carries rather than the interposer.**
         //
         // `read`, `write` and `close` reach umbra through the interposer, which
-        // applies this test in C before it ever traps: below the floor is a
-        // kernel descriptor and goes to libc unchanged, at or above it is
-        // umbra's (`umbra_interpose.c`, VIRTUAL DESCRIPTORS). `fstat` has no
+        // passes through numbers below the floor unless dup2 bound an alias.
+        // At or above the floor the descriptor is umbra's (`umbra_interpose.c`, VIRTUAL DESCRIPTORS). `fstat` has no
         // interposed entry point -- libsystem calls its own -- so it is
         // breakpointed at the libc stub instead, and *every* `fstat` in the
         // process traps here, including libsystem's own on kernel descriptors.
@@ -947,7 +1114,24 @@ impl Supervisor {
         | FsOp::Close { fd } = &operation
         {
             let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
-            if !umbra_owns_descriptor(floor, *fd) {
+            // Only the public wrapper can both clear its alias bit and close
+            // the reserved pipe. Never complete just the logical close when
+            // libc calls a traced close stub directly.
+            if matches!(operation, FsOp::Close { .. })
+                && floor.is_some()
+                && !umbra_owns_descriptor(floor, *fd)
+                && context.fds.contains_key(fd)
+                && darwin_word(&registers, 16) != Some(umbra_platform::INTERPOSE_TRAP)
+            {
+                return Err(error(
+                    ErrorKind::UnsupportedCapability,
+                    "close",
+                    "internal close of routed low alias",
+                ));
+            }
+            if floor.is_none()
+                || (!umbra_owns_descriptor(floor, *fd) && !context.fds.contains_key(fd))
+            {
                 if matches!(operation, FsOp::Close { .. }) {
                     if let Some(records) = self.local_descriptors.get_mut(&task) {
                         records.remove(fd);
@@ -1281,28 +1465,23 @@ impl Supervisor {
         if let ResolvedAction::Deny(errno) = action {
             return self.deny_to_tracee(thread, &mut registers, errno);
         }
-        if let ResolvedAction::LocalHost(physical) = &action {
-            self.service_renewal()?;
-            let plan = self
-                .platform
-                .control
-                .prepare_local_host(thread, physical.clone())?;
-            for write in &plan.memory_writes {
-                self.service_renewal()?;
-                self.platform
-                    .control
-                    .write_memory(task, write.address, &write.bytes)?;
+        if let ResolvedAction::LocalHost(physical) = action {
+            if routed && darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP) {
+                let raw = darwin_word(&registers, 2).unwrap() as u32;
+                self.platform.abi.emulate_result(
+                    &mut registers,
+                    &EmulatedResult {
+                        outcome: OperationOutcome::Success {
+                            return_value: 0x1_0000_0000,
+                        },
+                        memory_writes: vec![],
+                    },
+                )?;
+                self.platform.control.set_registers(thread, &registers)?;
+                self.device_open.insert(thread, (task, raw, physical));
+                return self.resume_thread(thread);
             }
-            self.platform.abi.apply_rewrite(&mut registers, &plan)?;
-            self.platform.control.set_registers(thread, &registers)?;
-            if self.local_host.insert(thread, (task, plan)).is_some() {
-                return Err(error(
-                    ErrorKind::InvalidState,
-                    "supervisor.local_host",
-                    "thread already owns a native completion frame",
-                ));
-            }
-            return self.resume_thread(thread);
+            return self.native_operand(task, thread, registers, physical);
         }
         let id = OperationId(Uuid::new_v4());
         self.service_renewal()?;
@@ -1372,6 +1551,31 @@ impl Supervisor {
                     .chain(&result.memory_writes)
                 {
                     self.service_renewal()?;
+                    if matches!(
+                        operation,
+                        FsOp::Read {
+                            offset: Some(_),
+                            ..
+                        }
+                    ) {
+                        if let Err(e) =
+                            self.platform
+                                .control
+                                .copyout_memory(task, write.address, &write.bytes)
+                        {
+                            if e.errno == Some(umbra_core::Errno(14)) {
+                                // Keep the prepared ID until SyscallExit observes
+                                // this failure and aborts the read normally.
+                                return self.deny_to_tracee(
+                                    thread,
+                                    &mut registers,
+                                    umbra_core::Errno(14),
+                                );
+                            }
+                            return Err(e);
+                        }
+                        continue;
+                    }
                     if matches!(operation, FsOp::ReadDir { .. })
                         && darwin_word(&registers, 16) == Some(344)
                     {
@@ -1399,8 +1603,8 @@ impl Supervisor {
                         } else {
                             // For the measured continuation, set the high word to 1
                             // and use the consumed entry count in the low word.
-                            // The overlay keeps this cursor per task, exec
-                            // generation, descriptor and object.
+                            // Surviving aliases share the cursor across exec
+                            // within this process.
                             (1u64 << 32) | start
                         };
                         self.platform.control.copyout_memory(
@@ -1718,22 +1922,9 @@ impl Supervisor {
                     "a routed open needs this run's descriptor fence",
                 )
             })?;
-        // **Bounded, and the bound is the one the tracee was told about.**
-        //
-        // `DESCRIPTOR_FENCE` is a single constant used twice: as the tracee's
-        // `RLIMIT_NOFILE` and as this floor. So `[floor, floor + floor)` makes
-        // umbra's range exactly as large as the kernel's, which is what lets the
-        // advertised limit mean something: the tracee can hold at most
-        // `descriptor_limit` kernel descriptors *and* at most `descriptor_limit`
-        // routed ones, and `ProcessContext::fds` is bounded by the second.
-        //
-        // It used to scan to `i32::MAX`, which made two claims false at once.
-        // The tracee was told `getrlimit = 4096` while umbra would hand out far
-        // more -- an advertised limit that was not the enforced one -- and the
-        // `EMFILE` refusal was unreachable: measured, a tracee held **400**
-        // routed descriptors with no refusal and the practical ceiling was the
-        // run deadline, not the fence. Capping here makes the refusal reachable
-        // and the map bounded.
+        // Ordinary allocations search [4096, 8192) independently of low
+        // dup2 targets. Those bindings also live in ProcessContext::fds,
+        // but each reserves a kernel slot below the fence instead.
         let ceiling = i64::from(floor) * 2;
         let mut candidate = i64::from(floor);
         // A descriptor is an `i32`; the fence keeps this range far below that
@@ -1769,7 +1960,7 @@ impl Supervisor {
         }
         let binding = match operation {
             FsOp::FstatFs { fd } => {
-                if !umbra_owns_descriptor(floor, *fd) {
+                if !umbra_owns_descriptor(floor, *fd) && !context.fds.contains_key(fd) {
                     return self.resume_thread(thread);
                 }
                 let Some(state) = context.fds.get(fd) else {
@@ -1899,6 +2090,24 @@ impl Supervisor {
         self.resume_thread(thread)
     }
 
+    fn descriptor_success(
+        &mut self,
+        thread: ThreadId,
+        registers: &mut umbra_core::RegisterSet,
+        return_value: u64,
+    ) -> Result<()> {
+        self.platform.abi.emulate_result(
+            registers,
+            &EmulatedResult {
+                outcome: OperationOutcome::Success { return_value },
+                memory_writes: vec![],
+            },
+        )?;
+        self.service_renewal()?;
+        self.platform.control.set_registers(thread, registers)?;
+        self.resume_thread(thread)
+    }
+
     /// Answer an errno without executing the trapped syscall. The ABI must skip
     /// the trap before the thread resumes; replacing registers alone is insufficient.
     fn deny_to_tracee(
@@ -2013,7 +2222,13 @@ impl Supervisor {
                 // also routes. Nothing to record.
                 None => return Ok(()),
             },
-            FsOp::Read { fd, .. } | FsOp::Write { fd, .. } => RoutedEffect::Advanced(*fd),
+            FsOp::Read {
+                fd, offset: None, ..
+            }
+            | FsOp::Write {
+                fd, offset: None, ..
+            } => RoutedEffect::Advanced(*fd),
+            FsOp::Seek { fd, .. } => RoutedEffect::Sought(*fd),
             FsOp::Close { fd } => RoutedEffect::Closed(*fd),
             FsOp::Fchdir { fd } => RoutedEffect::ChangedCwd(*fd),
             FsOp::Chdir { .. } => match self.namespace.routed_cwd()? {
@@ -2081,7 +2296,7 @@ impl Supervisor {
                 // one object never share a position.
                 self.ofds.open((task, fd), position).map_err(ofd_error)?;
             }
-            RoutedEffect::Advanced(fd) => {
+            RoutedEffect::Advanced(fd) | RoutedEffect::Sought(fd) => {
                 if !context.fds.contains_key(&fd) {
                     return Err(error(
                         ErrorKind::InvalidState,
@@ -2089,16 +2304,18 @@ impl Supervisor {
                         "a routed transfer succeeded on a descriptor that is no longer bound",
                     ));
                 }
-                // The observed count, not the requested one. A short transfer
-                // moves the position by what actually moved.
+                // A transfer advances by the observed byte count, even on a
+                // short return. A seek sets the absolute position it returned.
                 //
                 // The position belongs to the open file description, so it moves
                 // for every descriptor that refers to it -- a forked or spawned
                 // relative's view included (#172, #190).
-                let (position, views) = self
-                    .ofds
-                    .advance((task, fd), *return_value)
-                    .map_err(ofd_error)?;
+                let (position, views) = if matches!(effect, RoutedEffect::Sought(_)) {
+                    self.ofds.seek((task, fd), *return_value)
+                } else {
+                    self.ofds.advance((task, fd), *return_value)
+                }
+                .map_err(ofd_error)?;
                 for (holder, number) in views {
                     let view = self
                         .state
@@ -2238,6 +2455,33 @@ impl Supervisor {
         self.platform.abi.apply_rewrite(registers, &plan)?;
         self.service_renewal()?;
         self.platform.control.set_registers(thread, registers)
+    }
+
+    fn native_operand(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        mut registers: umbra_core::RegisterSet,
+        physical: umbra_core::PhysicalOperation,
+    ) -> Result<()> {
+        self.service_renewal()?;
+        let plan = self.platform.control.prepare_local_host(thread, physical)?;
+        for write in &plan.memory_writes {
+            self.service_renewal()?;
+            self.platform
+                .control
+                .write_memory(task, write.address, &write.bytes)?;
+        }
+        self.platform.abi.apply_rewrite(&mut registers, &plan)?;
+        self.platform.control.set_registers(thread, &registers)?;
+        if self.local_host.insert(thread, (task, plan)).is_some() {
+            return Err(error(
+                ErrorKind::InvalidState,
+                "supervisor.local_host",
+                "thread already owns a native completion frame",
+            ));
+        }
+        self.resume_thread(thread)
     }
 
     fn syscall_exit(
@@ -2483,7 +2727,13 @@ impl Supervisor {
         if kind == umbra_core::ChildKind::Spawn {
             Self::sweep_close_on_exec(context);
         }
+        let generation = context.exec_generation;
         let inherited = context.fds.keys().copied().collect::<Vec<_>>();
+        self.namespace.inherit_listings(
+            parent,
+            generation,
+            &self.state.processes.processes[&child].context,
+        );
         for fd in inherited {
             self.ofds
                 .share((parent, fd), (child, fd))
@@ -2636,6 +2886,7 @@ impl Supervisor {
             self.native_admission.held.clear();
         }
         self.filesystem_queries.clear();
+        self.device_open.clear();
         let Some(process) = self.state.processes.root else {
             return Ok(());
         };
@@ -4206,6 +4457,106 @@ mod tests {
                 ..OpenFlags::default()
             },
             ..bound_fd(b"/out.txt")
+        }
+    }
+
+    #[test]
+    fn seek_shared_views() {
+        let mut s = supervisor();
+        open_routed(&mut s, task(1), TracedFd(8), routed_file(false));
+        transferred(&mut s, task(1), 8, 5);
+        child_of(&mut s, task(1), task(2), ChildKind::Fork);
+        for (outcome, position) in [
+            (OperationOutcome::Failure(Errno(22)), 5),
+            (OperationOutcome::Success { return_value: 2 }, 2),
+        ] {
+            routed_outcome(&mut s, task(2), RoutedEffect::Sought(TracedFd(8)), outcome);
+            assert_eq!(
+                (view(&s, task(1), 8), view(&s, task(2), 8)),
+                (position, position)
+            );
+        }
+    }
+
+    #[test]
+    fn positional_no_advance() {
+        let mut s = supervisor();
+        s.budget = Some(routed_budget(8));
+        let thread = ThreadId(task(1).0);
+        open_routed(&mut s, task(1), TracedFd(8), routed_file(false));
+        for (offset, expected) in [(None, 2), (Some(3), 2), (None, 4)] {
+            s.record_routed_effect(
+                thread,
+                &FsOp::Read {
+                    fd: TracedFd(8),
+                    length: 4,
+                    offset,
+                },
+            )
+            .unwrap();
+            s.apply_routed_effect(
+                task(1),
+                thread,
+                &OperationOutcome::Success { return_value: 2 },
+            )
+            .unwrap();
+            assert_eq!(view(&s, task(1), 8), expected);
+        }
+    }
+
+    #[test]
+    fn reserved_range() {
+        for opcode in [
+            umbra_platform::INTERPOSE_SEEK,
+            umbra_platform::INTERPOSE_PREAD,
+        ] {
+            for (floor, raw) in [
+                (None, 8),
+                (Some(8), u64::MAX),
+                (Some(8), 7),
+                (Some(8), (1 << 32) + 8),
+                (Some(8), 8),
+            ] {
+                let fd = TracedFd(raw as i32);
+                let operation = if opcode == umbra_platform::INTERPOSE_SEEK {
+                    FsOp::Seek {
+                        fd,
+                        delta: 0,
+                        whence: 0,
+                    }
+                } else {
+                    FsOp::Read {
+                        fd,
+                        length: 0,
+                        offset: Some(0),
+                    }
+                };
+                let (mut s, log) =
+                    scripted_supervisor(operation, Ok(ResolvedAction::AllowBaseRead));
+                s.budget = floor.map(routed_budget);
+                let mut bytes = vec![0; 272];
+                for (slot, value) in [(16, umbra_platform::INTERPOSE_TRAP), (0, opcode), (1, raw)] {
+                    bytes[slot * 8..slot * 8 + 8].copy_from_slice(&value.to_le_bytes());
+                }
+                let result = s.handle_event(TraceEvent::SyscallEntry {
+                    task: task(1),
+                    thread: ThreadId(task(1).0),
+                    registers: RegisterSet::new(Architecture::Aarch64, bytes).unwrap(),
+                });
+                let log = log.lock().unwrap();
+                if floor.is_some() && raw == 8 {
+                    result.unwrap();
+                    assert_eq!(log.order(), ["emulate", "set_registers", "resume"]);
+                    assert_eq!(
+                        log.emulated()[0].outcome,
+                        OperationOutcome::Failure(Errno(9))
+                    );
+                } else {
+                    assert_eq!(result.unwrap_err().kind, ErrorKind::UnsupportedCapability);
+                    assert!(log.order().is_empty());
+                }
+                assert!(s.operations.is_empty() && s.routed.is_empty());
+            }
         }
     }
 

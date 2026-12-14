@@ -20,8 +20,8 @@ Statuses are intended M2 behavior for run-backed files: **emulated** through the
 | `open`, `openat` | emulated | P→H; resolve cwd/dirfd, access and create/exclusive/truncate flags before effects. Truncation is a mutation. Allocate a virtual open-file description, not an NFS socket FD. |
 | `close` | emulated | H/V reference release and explicit close-error reporting; last alias closes server state. Closing does not silently certify durability. |
 | `read`, `write` | emulated | H; share offset across dup/fork aliases; correct short I/O, EINTR and partial effects. Append serialized among Umbra writers; no atomic-append promise against outside writers. |
-| `pread`, `pwrite` | emulated | H; explicit offset, bounded data, no shared seek change; distinguish Linux/Darwin append interactions. |
-| `lseek` | emulated | V; SEEK_SET/CUR/END, server-fresh size for END; reject unsupported SEEK_DATA/HOLE rather than invent extents. |
+| `pread`, `pwrite` | emulated | Target: H; explicit offset, bounded data, no shared seek change. Routed macOS serves public `pread` on regular files. `pwrite` still gets `EBADF`. |
+| `lseek` | emulated | Target: V; server-fresh size for END. Routed macOS serves public SET/CUR/END on regular files using the current overlay size, with no external freshness guarantee. DATA/HOLE return `ENOTSUP`. |
 | `stat`, `fstatat`, `lstat` | emulated | P; translated logical identity/mode/owner/size/times. Respect nofollow flags; lstat reports logical symlink itself. |
 | `fstat` | emulated | H; reflect in-place size/metadata changes without switching to a replacement. |
 | `mkdir`, `mkdirat` | emulated | P; exclusive creation, logical umask/mode and parent checks. |
@@ -42,12 +42,12 @@ Statuses are intended M2 behavior for run-backed files: **emulated** through the
 | `fstatfs` | emulated | Routed descriptors report synthetic per-run identity and undefined aggregate statistics; native descriptors pass through. |
 | `statfs` | native | Host pathname mount view is preserved and may disagree with routed descriptor metadata. Host mounts remain visible. |
 | `getcwd`, `chdir`, `fchdir` | emulated | V/P/H; logical cwd and pinned directory identity. Revalidate renamed/unlinked cwd; report failure when no valid logical path exists. |
-| `dup`, `dup2`, `dup3` | emulated | V/H; shared open-file description, atomic dup2 replacement, CLOEXEC, valid platform flags. Kernel-resource aliases remain kernel-backed and tracked. |
-| `fcntl` | emulated | V/H; GET/SETFD, GET/SETFL, duplication and supported record locks. Unknown commands rejected. Lock design must match per-process/OFD distinctions and NFS lock-owner mapping; no local-only locks advertised as cross-client locks. |
+| `dup`, `dup2`, `dup3` | emulated | Target: V/H; shared open-file description, atomic dup2 replacement, CLOEXEC, valid platform flags. Routed macOS serves public dup and dup2. Low routed aliases survive fork but cannot cross exec or spawn, even with no attributes or file actions. Kernel-resource aliases remain kernel-backed and tracked. |
+| `fcntl` | emulated | Target: V/H; GET/SETFD, GET/SETFL, duplication and supported record locks. Routed macOS serves GETFD, GETPATH and GETLK (unlocked; no record lock acquisition). Unknown commands rejected. Lock design must match per-process/OFD distinctions and NFS lock-owner mapping; no local-only locks advertised as cross-client locks. |
 | `flock` | Partial | Routed shared ownership follows the open description within one run. Exclusive requests remain refused. M2 still requires external lock coordination, including fcntl interaction and NFS mapping with git/agent runtimes. |
 | `fsync`, `fdatasync` | emulated | H; explicit data/metadata barrier, original write errors and verifier recovery; receipts limited by qualification. No host fdatasync surrogate. |
 | `pipe` (and `pipe2`) | passthrough | Kernel pipe only; track descriptors, inheritance, poll and read/write dispatch. No persistent file content. |
-| `mmap`, `munmap`, `msync` | TODO | File-backed mappings require the design below. Anonymous mappings may pass through after flag/address validation and descriptor classification. |
+| `mmap`, `munmap`, `msync` | TODO | Routed macOS copies private read-only snapshots. Shared and writable mappings stop the run. Full file-backed semantics require the design below. Anonymous mappings may pass through after flag/address validation and descriptor classification. |
 
 ## Darwin-facing surface
 

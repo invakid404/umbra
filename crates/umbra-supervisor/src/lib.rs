@@ -371,6 +371,7 @@ pub struct Supervisor {
     unverified_cwd: std::collections::BTreeSet<TaskId>,
     // Transient operand plans only: these never acquire journal operation IDs.
     local_host: BTreeMap<ThreadId, (TaskId, umbra_core::PreparedRewrite)>,
+    device_open: BTreeMap<ThreadId, (TaskId, u32, umbra_core::PhysicalOperation)>,
     native_admission: native_admission::Admission,
     filesystem_sequence: u64,
     filesystem_queries: crate::filesystem::FilesystemQueries,
@@ -413,6 +414,7 @@ enum RoutedEffect {
     /// A routed `read` or `write` succeeded: advance the position by the byte
     /// count the *outcome* reported, never by the count the call requested.
     Advanced(umbra_core::TracedFd),
+    Sought(umbra_core::TracedFd),
     /// A routed `close` succeeded: release the binding.
     Closed(umbra_core::TracedFd),
     /// A routed `fchdir` succeeded: move the logical working directory to the
@@ -527,6 +529,7 @@ impl Supervisor {
             local_cwd: BTreeMap::new(),
             unverified_cwd: std::collections::BTreeSet::new(),
             local_host: BTreeMap::new(),
+            device_open: BTreeMap::new(),
             native_admission: native_admission::Admission::default(),
             filesystem_sequence: 0,
             filesystem_queries: Default::default(),

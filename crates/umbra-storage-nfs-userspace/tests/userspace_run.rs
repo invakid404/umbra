@@ -1209,6 +1209,91 @@ fn routed_descriptor(scratch: &Path, host: &str, port: u16, case: &str) -> Run {
     launch(scratch, host, port, &fixture, &[case], &[])
 }
 
+#[test]
+fn routed_dev_random() {
+    check_device("dev_random");
+}
+
+#[test]
+fn routed_dev_null() {
+    check_device("dev_null");
+}
+
+#[test]
+fn routed_dev_missing_parent() {
+    check_device("dev_missing_parent");
+}
+
+fn check_device(case: &str) {
+    if declared_probe().is_some() {
+        return;
+    }
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    assert_no_nfs_mount(&host, port, &[root], "before the run");
+    let binary = fixture_binary(root, "umbra-userspace-descriptor", "UMBRA_DESCRIPTOR_PATH");
+    let native = Command::new(&binary)
+        .arg(case)
+        .arg(root.join("native"))
+        .status()
+        .unwrap();
+    eprintln!("routed: {case} native {native}");
+    assert!(native.success());
+    let run = launch(root, &host, port, &binary, &[case], &[]);
+    eprintln!("routed: {case} status {:?}: {}", run.status, run.stderr);
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    assert!(journal_records_completion(&run));
+    let phases = ["live", "success", "failure", "after"];
+    let mut writes = std::collections::HashSet::new();
+    for phase in phases {
+        let leaf = shadow_leaf(&run, format!(".{case}{phase}").as_bytes());
+        let attr = attributes_through_client(&host, port, &leaf).unwrap();
+        let identity = umbra_storage_nfs_userspace::handle::ObjectIdentity {
+            fsid: attr.fsid.unwrap(),
+            fileid: attr.fileid.unwrap(),
+        };
+        assert!(writes.insert(umbra_storage_nfs_userspace::identity::object_id(identity)));
+        assert_eq!(
+            read_through_client(&host, port, &leaf).as_deref(),
+            Some(case.as_bytes())
+        );
+    }
+    let mut created = std::collections::HashSet::new();
+    for record in journal_records(&run).1 {
+        if let JournalPayload::Prepare { intent } = record.payload {
+            use umbra_core::JournalIntent;
+            match intent {
+                JournalIntent::Create { object, path, .. } => {
+                    assert!(phases.iter().any(|phase| path
+                        .as_bytes()
+                        .ends_with(format!(".{case}{phase}").as_bytes())));
+                    assert_eq!(object, ObjectId(record.operation_id.0));
+                    assert!(created.insert(path));
+                }
+                JournalIntent::Write {
+                    object,
+                    offset: Some(0),
+                    length,
+                } => {
+                    assert_eq!(length, case.len() as u64);
+                    assert!(writes.remove(&object));
+                }
+                other => panic!("unexpected device run intent: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(created.len(), phases.len());
+    assert!(writes.is_empty());
+    assert_host_write_root_empty(&run);
+    assert_workspace_pristine(&run);
+    assert_no_nfs_mount(&host, port, &[root], "after the run");
+    eprintln!("routed: {case} verified");
+}
+
 /// Launch the Rust half of the descriptor pair, which takes its own five case
 /// names and derives the same targets from the same destination.
 ///
@@ -3774,8 +3859,7 @@ fn mutation_probe_readdir_makes_the_listed_names_wrong() {
 ///   the cache-hit path rather than the first `merged` call.
 /// - **Descriptor reuse, and why it is not assumed.** umbra allocates the
 ///   lowest free number at or above the run's floor, so close-then-reopen
-///   reuses it; `dup2` would not work here at all, since `FsOp::Dup` is decoded
-///   nowhere and reaches the kernel as `EBADF`. The fixture records the number
+///   reuses it without `dup2`. The fixture records the number
 ///   it is handed immediately before each `fts_open`, and the two must match --
 ///   which is what makes the cache key collide, and therefore what makes pass 2
 ///   a test of eviction rather than of a fresh key.
@@ -4434,10 +4518,7 @@ fn rustio_sibling(run: &Run, suffix: &[u8], leaf: Option<&[u8]>) -> Vec<Vec<u8>>
 ///   the old tail.
 /// * **`std::fs::read` and `File::read_to_end` agree.** They take different
 ///   routed paths -- only the second asks `stream_position()`, which is
-///   `lseek`(199), which a virtual descriptor refuses with EBADF and std then
-///   degrades to reading by probing. Requiring them to agree is the only thing
-///   here that would catch a future `lseek` answering a *wrong* offset rather
-///   than refusing.
+///   served by public `lseek`. Compare the bytes to check both paths.
 #[test]
 fn a_rust_library_write_reopen_and_compare_crosses_the_std_fs_wrappers() {
     if declared_probe().is_some() {
@@ -5725,14 +5806,14 @@ fn assert_control_answered_enoent(run: &Run, host: &str, port: u16, case: &str) 
     assert_workspace_pristine(run);
 }
 
-/// The shared assertions for the ten descriptor-primitive refusals.
+/// The shared assertions for the seven descriptor-primitive refusals.
 ///
 /// `assert_control_answered_enoent`'s shape rather than
 /// `assert_append_refusal_stopped_the_run`'s, and the choice is a measurement
 /// rather than a preference. The append refusal is *propagated*: the run stops
 /// inside the open, the tracee is never resumed, and there is no `finished:`
 /// line and no `RunCompleted` to read. This refusal is **answered**: every one
-/// of the ten produces `finished: Some(Code(9))`, a recorded `RunCompleted`,
+/// of the seven produces `finished: Some(Code(9))`, a recorded `RunCompleted`,
 /// and `umbra` exiting non-zero only because `ProcessFailed` wraps a nonzero
 /// child. Transcribing the stop-shaped helper here would have asserted the
 /// opposite of what happens.
@@ -5769,7 +5850,7 @@ fn assert_control_answered_enoent(run: &Run, host: &str, port: u16, case: &str) 
 ///    the reason is measured. That helper asserts the shadow object is `None`,
 ///    on the correct ground that an append refusal returns from `resolve`
 ///    before any copy-up. Here the open must *succeed* to produce a descriptor
-///    at all, and MEASURED: it copies the base file up, in all ten cases. So
+///    at all, and MEASURED: it copies the base file up, in all seven cases. So
 ///    the assertion is the stronger one -- the object exists and its bytes are
 ///    unchanged -- and transcribing the `None` would have failed every case for
 ///    the wrong reason.
@@ -5841,7 +5922,7 @@ fn assert_descriptor_refusal_answered_ebadf(run: &Run, host: &str, port: u16, ca
 /// The shared assertions for the two served-member controls.
 ///
 /// The mirror image of the helper above, and worth reading against it: the
-/// primitive **succeeds** on the very descriptor the ten are refused on, so the
+/// primitive **succeeds** on the very descriptor the seven are refused on, so the
 /// fixture exits `141` rather than an errno, and the post-sentinel it would
 /// have written on a refusal is **absent**.
 ///
@@ -5857,7 +5938,7 @@ fn assert_descriptor_refusal_answered_ebadf(run: &Run, host: &str, port: u16, ca
 /// descriptor-relative calls simply do not work on a routed descriptor, or that
 /// the open never routed. `fstat` and `File::metadata` are descriptor-relative,
 /// are issued on the same descriptor at the same point in the same run, and are
-/// answered. That makes the ten refusals a statement about `TRACED_STUBS`
+/// answered. That makes the seven refusals a statement about `TRACED_STUBS`
 /// *membership* -- these calls have no row -- rather than about descriptors.
 /// It is stronger than a mutation probe would be here, because it runs in the
 /// **unmutated** job.
@@ -5866,7 +5947,7 @@ fn assert_descriptor_control_was_served(run: &Run, host: &str, port: u16, case: 
         run.child_exit(),
         141,
         "a served member was not served on the routed descriptor -- the \
-         membership claim the ten refusals rest on has changed:\n{}",
+         membership claim the seven refusals rest on has changed:\n{}",
         run.stderr
     );
     assert!(
@@ -5910,33 +5991,7 @@ fn assert_descriptor_control_was_served(run: &Run, host: &str, port: u16, case: 
     assert_workspace_pristine(run);
 }
 
-/// `lseek(fd, 0, SEEK_END)` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED, not predicted. The routed `open` of `seed.txt` succeeds and
-/// returns a descriptor above the 4096 fence -- it is umbra's -- and `read` on
-/// that same descriptor is served. `lseek`(199) has no row in
-/// `abi::TRACED_STUBS`, so no breakpoint covers it, the call reaches the kernel
-/// bare, and the kernel has never heard of the number: `errno` is `EBADF`(9),
-/// the tracee is resumed to report it, and the run records `RunCompleted`.
-///
-/// This is the one a reader expects to work, and that is why it leads: a
-/// descriptor with no file position is not a file descriptor in any sense a
-/// program recognises. Every `std`-style read-then-seek-then-read loop, every
-/// "how big is this" probe written as seek-to-end, and every format reader that
-/// rewinds breaks on it, and breaks with an errno that says the descriptor is
-/// invalid rather than that the operation is unsupported -- which sends the
-/// caller looking for its own bug.
-///
-/// WHAT REPLACES THIS WHEN `lseek` IS ADMITTED. The fixture exits `141` and
-/// this case fails on `child_exit() == 9`, deliberately, rather than passing
-/// vacuously. What to write in its place is the **positive invariant**: a seek
-/// to `SEEK_END` returns the object's size -- `5` for `seed\n` -- a seek to
-/// `SEEK_SET` returns `0`, and a `read` after each one starts at the offset the
-/// seek named. Keep the two sentinels and the shadow `seed.txt` read exactly as
-/// they are; it is only the exit code and the new offset claim that change.
-/// Nothing recorded here is acceptable permanent behaviour.
-#[test]
-fn a_routed_lseek_on_a_routed_descriptor_is_answered_ebadf() {
+fn check_position(case: &str) {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -5945,11 +6000,294 @@ fn a_routed_lseek_on_a_routed_descriptor_is_answered_ebadf() {
         return;
     };
     let scratch = tempfile::tempdir().unwrap();
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
-    let run = routed_descriptor(scratch.path(), &host, port, "lseek");
+    let root = scratch.path();
+    assert_no_nfs_mount(&host, port, &[root], "before descriptor run");
+    let seed = if case == "chunks" {
+        (0..2_097_154).map(|i| (i % 251) as u8).collect::<Vec<_>>()
+    } else {
+        b"seed\n".to_vec()
+    };
+    let run = match case {
+        "dirbulk" | "direxec" => {
+            let binary =
+                fixture_binary(root, "umbra-userspace-descriptor", "UMBRA_DESCRIPTOR_PATH");
+            launch(
+                root,
+                &host,
+                port,
+                &binary,
+                &[case, binary.to_str().unwrap()],
+                &[],
+            )
+        }
+        "seek" => routed_descriptor_std(root, &host, port, case),
+        "chunks" | "dirseek" | "dirpread" => {
+            let workspace = root.join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            if case != "chunks" {
+                std::fs::create_dir(workspace.join("base")).unwrap();
+            }
+            std::fs::write(workspace.join("seed.txt"), &seed).unwrap();
+            let binary =
+                fixture_binary(root, "umbra-userspace-descriptor", "UMBRA_DESCRIPTOR_PATH");
+            launch_seeded(root, &host, port, &binary, &[case], &[])
+        }
+        _ => routed_descriptor(root, &host, port, case),
+    };
+    eprintln!("routed: {case} status {:?}: {}", run.status, run.stderr);
+    assert_no_nfs_mount(&host, port, &[root], "after descriptor run");
+    assert_host_write_root_empty(&run);
+    if matches!(case, "dirseek" | "dirpread") {
+        assert_eq!(std::fs::read_dir(&run.workspace).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read_dir(run.workspace.join("base"))
+                .unwrap()
+                .count(),
+            0
+        );
+        let mut child = shadow_path(&run);
+        child.pop();
+        child.push(b"base".to_vec());
+        child.push(b"child".to_vec());
+        assert_eq!(read_through_client(&host, port, &child), Some(vec![b'x']));
+    } else {
+        assert_workspace_pristine(&run);
+    }
+    assert!(std::fs::read(run.workspace.join("seed.txt")).unwrap() == seed);
+    let sentinel = |phase: &str| {
+        read_through_client(
+            &host,
+            port,
+            &shadow_leaf(&run, format!(".{case}{phase}").as_bytes()),
+        )
+    };
+    assert_eq!(sentinel("live").as_deref(), Some(case.as_bytes()));
+    if case == "aliasclose" {
+        assert_eq!(run.status, Some(1));
+        assert!(run
+            .stderr
+            .contains("routed: aliasclose before internal close"));
+        assert!(run.stderr.contains("internal close of routed low alias"));
+        assert!(!run.stderr.contains("routed: aliasclose kernel reuse"));
+        assert!(!journal_records_completion(&run));
+        assert!(f302_shadow_is_absent(
+            &host,
+            port,
+            &shadow_leaf(&run, format!(".{case}after").as_bytes())
+        ));
+    } else if matches!(case, "mapshared" | "mapwrite") {
+        let refusal = if case == "mapshared" {
+            "shared mapping of routed file"
+        } else {
+            "writable mapping of routed file"
+        };
+        assert_eq!(run.status, Some(1));
+        assert!(run.stderr.contains(&format!("routed: {case} before mmap")));
+        assert!(run.stderr.contains(refusal));
+        assert!(!run.stderr.contains(&format!("routed: {case} returned")));
+        assert!(!journal_records_completion(&run));
+        assert!(f302_shadow_is_absent(
+            &host,
+            port,
+            &shadow_leaf(&run, format!(".{case}after").as_bytes())
+        ));
+        assert_eq!(
+            read_through_client(&host, port, &shadow_seed(&run)).as_deref(),
+            Some(&seed[..])
+        );
+    } else if case == "whiteout" {
+        assert_eq!(run.status, Some(1));
+        assert!(run.stderr.contains("routed: whiteout before END"));
+        assert!(run.stderr.contains("removed while open"));
+        assert!(!run.stderr.contains("routed: whiteout returned"));
+        assert!(!journal_records_completion(&run));
+        assert!(f302_shadow_is_absent(
+            &host,
+            port,
+            &shadow_leaf(&run, format!(".{case}after").as_bytes())
+        ));
+    } else {
+        assert_eq!(run.child_exit(), 0);
+        assert_eq!(run.status, Some(0));
+        assert!(run
+            .stderr
+            .lines()
+            .any(|line| line == format!("routed: {case} position checked")));
+        assert!(!run.stderr.contains("UnsupportedCapability"));
+        assert!(journal_records_completion(&run));
+        assert_eq!(sentinel("after").as_deref(), Some(case.as_bytes()));
+        if case != "chunks" {
+            let expected: &[u8] = match case {
+                "copy" => b"Xeed\n!",
+                "redirect" => b"Xeed\n",
+                _ => b"seed\n",
+            };
+            assert_eq!(
+                read_through_client(&host, port, &shadow_seed(&run)).as_deref(),
+                Some(expected)
+            );
+        }
+        if case == "lseek" {
+            assert_eq!(
+                read_through_client(&host, port, &shadow_leaf(&run, b".grow")).unwrap(),
+                b"abXYZ\0\0\0!"
+            );
+        }
+    }
+    eprintln!("routed: {case} verified");
+}
 
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "lseek");
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
+#[test]
+fn routed_getlk_reports_unlocked() {
+    check_position("getlk");
+}
+
+#[test]
+fn routed_getpath_returns_logical_name() {
+    check_position("getpath");
+}
+
+#[test]
+fn routed_private_readonly_mapping() {
+    check_position("map");
+}
+
+#[test]
+fn routed_shared_mapping_ends_run() {
+    check_position("mapshared");
+}
+
+#[test]
+fn routed_writable_mapping_ends_run() {
+    check_position("mapwrite");
+}
+
+#[test]
+fn routed_dup_shares_position() {
+    check_position("dup");
+}
+
+#[test]
+fn routed_materialized_directory_seek() {
+    check_position("dirseek");
+}
+
+#[test]
+fn routed_materialized_directory_pread() {
+    check_position("dirpread");
+}
+
+#[test]
+fn routed_dev_directory() {
+    check_position("devdir");
+}
+
+#[test]
+fn routed_dev_fd_directory() {
+    check_position("devfddir");
+}
+
+#[test]
+fn routed_alias_close_public() {
+    check_position("aliaspublic");
+}
+
+#[test]
+fn routed_alias_close_nocancel() {
+    check_position("aliasclose");
+}
+
+#[test]
+fn routed_directory_dup_bulk() {
+    check_position("dirbulk");
+}
+
+#[test]
+fn routed_directory_dup_exec() {
+    check_position("direxec");
+}
+
+#[test]
+fn routed_low_alias_plain_spawn() {
+    if declared_probe().is_some() {
+        eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
+        return;
+    }
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("seed.txt"), b"abcd").unwrap();
+    let binary = fixture_binary(root, "umbra-userspace-descriptor", "UMBRA_DESCRIPTOR_PATH");
+    let args = ["lowspawn", binary.to_str().unwrap()];
+    assert!(Command::new(&binary)
+        .current_dir(&workspace)
+        .args(args)
+        .arg("unused")
+        .status()
+        .unwrap()
+        .success());
+    let run = launch_seeded(root, &host, port, &binary, &args, &[]);
+    eprintln!("routed: lowspawn status {:?}: {}", run.status, run.stderr);
+    assert!(run.stderr.contains("routed: lowspawn fork b c parent d"));
+    assert_eq!(run.status, Some(1));
+    assert!(run.stderr.contains(
+        "UnsupportedCapability during dup2: exec or spawn with a routed alias below the descriptor fence"
+    ));
+    eprintln!("routed: lowspawn verified");
+}
+
+#[test]
+fn routed_directory_dup_position() {
+    check_position("dirdup");
+}
+
+#[test]
+fn routed_directory_dup2_position() {
+    check_position("dirdup2");
+}
+
+#[test]
+fn routed_dup2_replaces_descriptor() {
+    check_position("dup2");
+}
+
+#[test]
+fn routed_dup2_redirects_stdout() {
+    check_position("redirect");
+}
+
+#[test]
+fn routed_seek_shared_position() {
+    check_position("shared");
+}
+
+#[test]
+fn routed_pread_continues_short_read() {
+    check_position("chunks");
+}
+
+#[test]
+fn routed_pread_fault_cleanup() {
+    check_position("badbuf");
+}
+
+#[test]
+fn routed_seek_pread_copy_up() {
+    check_position("copy");
+}
+
+#[test]
+fn routed_seek_whiteout_ends_run() {
+    check_position("whiteout");
+}
+
+#[test]
+fn routed_seek_offsets() {
+    check_position("lseek");
 }
 
 /// `fcntl(fd, F_DUPFD, 0)` on a routed descriptor is answered `EBADF`.
@@ -5962,12 +6300,8 @@ fn a_routed_lseek_on_a_routed_descriptor_is_answered_ebadf() {
 /// `F_DUPFD_CLOEXEC`(67) instead -- a different command on the same syscall,
 /// which is why
 /// `a_rust_file_try_clone_on_a_routed_descriptor_is_answered_ebadf` is a
-/// separate case and not a duplicate of this one. A read-only command on the
-/// same syscall (`F_GETFL`) was measured to be refused identically, so the
-/// refusal is the **syscall's** and not the command's; that is recorded here
-/// rather than given a case of its own, because it adds no disposition. Bare
-/// `dup`(41) is a third syscall again and is deliberately out of scope: it is
-/// in neither language's `std` path.
+/// separate case. Public `dup` and `dup2` are served independently;
+/// neither `fcntl` duplication command goes through those wrappers.
 ///
 /// WHAT REPLACES THIS WHEN `fcntl` IS ADMITTED. The positive invariant for an
 /// alias is **shared offsets**: the two descriptors name one open file
@@ -6086,55 +6420,15 @@ fn a_routed_fsync_on_a_routed_descriptor_is_answered_ebadf() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// `pread(fd, buf, 4, 0)` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED, and the sharpest pair in the file: `read` on this very descriptor
-/// is **served**, and `pread`(153) -- the same transfer at an explicit offset --
-/// is not. So what the refusal isolates is *positional*, not reading. The
-/// descriptor is umbra's and the data is reachable through it, and the two
-/// spellings are served by **different mechanisms, not by one table**: `read`
-/// is one of the functions the interposer replaces, `fstat`(339) below is
-/// reached through a `TRACED_STUBS` breakpoint, and `pread` has **neither** --
-/// no interposer entry and no row. "Not interposed" is not the same as "not
-/// routed", which is the distinction `umbra_interpose.c`'s own LIMITS block
-/// warns against collapsing and which this file's header states for
-/// `__write_nocancel`(397).
-///
-/// This is the shape a reader of a random-access format issues -- an index, a
-/// page cache, a database file -- and such a reader rarely has a fallback,
-/// because "seek then read" is also refused (see
-/// `a_routed_lseek_on_a_routed_descriptor_is_answered_ebadf`). The two
-/// refusals together leave no way to read anything but a stream.
-///
-/// WHAT REPLACES THIS WHEN `pread` IS ADMITTED. The positive invariant is an
-/// **unchanged file offset**: `pread` returns the bytes at the offset it names
-/// -- `seed` for offset 0, length 4 -- and the descriptor's own position is
-/// exactly what it was before the call. Assert the second half by reading
-/// through the same descriptor afterwards and requiring that it continues from
-/// where it was, not from where the `pread` ended; a `pread` implemented as
-/// seek-read-seek would pass the first half and fail this.
 #[test]
-fn a_routed_pread_on_a_routed_descriptor_is_answered_ebadf() {
-    if declared_probe().is_some() {
-        eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
-        return;
-    }
-    let Some((host, port)) = fixture() else {
-        return;
-    };
-    let scratch = tempfile::tempdir().unwrap();
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
-    let run = routed_descriptor(scratch.path(), &host, port, "pread");
-
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "pread");
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
+fn routed_pread_preserves_position() {
+    check_position("pread");
 }
 
 /// `pwrite(fd, "X", 1, 0)` on a routed descriptor is answered `EBADF`.
 ///
 /// MEASURED. `pwrite`(154) has no `TRACED_STUBS` row, while plain `write` on
-/// the same descriptor is served -- the `pread` case's isolation, in the
-/// writing direction.
+/// the same descriptor is served. Unlike `pread`, `pwrite` has no public wrapper.
 ///
 /// It is also the second destructive case, and the byte assertions carry the
 /// same weight they do for `ftruncate`: a `pwrite` that landed its byte and
@@ -6166,43 +6460,9 @@ fn a_routed_pwrite_on_a_routed_descriptor_is_answered_ebadf() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// `File::seek(SeekFrom::End(0))` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED, and the Rust half of the pair agrees with the C half here:
-/// `std` compiles this straight to `lseek`(199), the same syscall
-/// `a_routed_lseek_on_a_routed_descriptor_is_answered_ebadf` issues, and the
-/// disposition is identical -- `child_exit()` `9`, a `finished:` line, a
-/// recorded `RunCompleted`.
-///
-/// That agreement is the measurement rather than an assumption, and it is not
-/// the default outcome in this file: `umbra-userspace-buffered.rs` exists
-/// because C stdio and Rust `std` were measured to reach *different* syscalls
-/// for an identical-looking write, and two of this pair's four shared shapes do
-/// the same. Both halves are tested for that reason -- `std` could have
-/// pre-`stat`ed, or cached the length, and then this would not be the same
-/// measurement as its C twin. It is.
-///
-/// WHAT REPLACES THIS WHEN `lseek` IS ADMITTED. The C case's positive
-/// invariant, expressed through `std`: `seek(End(0))` returns `5` for `seed\n`,
-/// `rewind()` returns the position to `0`, and `Read` after each starts at the
-/// offset the seek named. `stream_position()` is worth asserting in the same
-/// breath, since it is the method callers actually use and it is a `seek` of
-/// its own.
 #[test]
-fn a_rust_file_seek_on_a_routed_descriptor_is_answered_ebadf() {
-    if declared_probe().is_some() {
-        eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
-        return;
-    }
-    let Some((host, port)) = fixture() else {
-        return;
-    };
-    let scratch = tempfile::tempdir().unwrap();
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
-    let run = routed_descriptor_std(scratch.path(), &host, port, "seek");
-
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "seek");
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
+fn routed_rust_seek() {
+    check_position("seek");
 }
 
 /// `File::try_clone()` on a routed descriptor is answered `EBADF`.
@@ -6212,12 +6472,8 @@ fn a_rust_file_seek_on_a_routed_descriptor_is_answered_ebadf() {
 /// command **67**, `F_DUPFD_CLOEXEC`, because `std` sets the close-on-exec
 /// variant unconditionally. Same syscall number, different command, and a
 /// C-only fixture would have reported the wrong call for Rust's aliasing path.
-/// The disposition is the same -- `EBADF`(9), run surviving -- because
-/// `fcntl` has no `TRACED_STUBS` row at all, so no command of it is reachable.
-///
-/// Bare `dup`(41) is a third syscall again. It was measured to be refused
-/// identically and is deliberately **not** a case here: it is in neither
-/// language's `std` path, so a case for it would be scope rather than coverage.
+/// The fcntl shim passes this command through, so the kernel returns
+/// `EBADF`. The separate public `dup` wrapper shares the open description.
 ///
 /// WHAT REPLACES THIS WHEN `fcntl` IS ADMITTED. The alias invariant --
 /// **shared offsets** -- stated through `std`: the clone and the original name
@@ -6328,30 +6584,19 @@ fn a_rust_file_sync_all_on_a_routed_descriptor_is_answered_ebadf() {
 }
 
 /// **Served-member control**, the C half: `fstat(fd, &info)` **succeeds** on the
-/// very descriptor the six C primitives are refused on.
+/// very descriptor the four C primitives are refused on.
 ///
 /// MEASURED: `child_exit()` `141` -- the fixture's "the primitive succeeded"
 /// status -- a recorded `RunCompleted`, and no post-refusal sentinel, because
 /// the fixture never reached the path that writes one.
 ///
-/// This is the most important case in the slice and the reason the other ten
-/// mean what they claim. Six `EBADF`s on their own are consistent with a much
-/// duller reading: that descriptor-relative calls do not work on a routed
-/// descriptor, or that the `open` never routed at all and the fence guard is
-/// the only thing standing between this suite and a green test asserting
-/// nothing. `fstat`(339) is descriptor-relative, is issued on the same
-/// descriptor at the same point in the same run, and is **answered**. So the
-/// refusals are a statement about `TRACED_STUBS` **membership** -- one row per
-/// admitted call, and the six have no row -- rather than about descriptors.
-///
-/// It is also this slice's non-vacuity mechanism in place of a mutation probe,
-/// and a stronger one, because it runs in the **unmutated** job rather than
-/// only under a deliberately broken binary.
+/// Compare with the four C refusals. A served metadata request shows
+/// that descriptor calls can succeed on the same kind of routed file.
 ///
 /// WHAT CHANGES WHEN THE OTHERS ARE ADMITTED: nothing here, and that is the
 /// point -- this case is the invariant the others are measured against. It
 /// **inverts**, though: anything but `141` is a regression rather than
-/// progress, and if `fstat` ever starts answering `EBADF` the ten refusal cases
+/// progress, and if `fstat` ever starts answering `EBADF` the seven refusal cases
 /// stop being evidence of anything and should be read as broken rather than as
 /// newly correct.
 #[test]
@@ -6372,7 +6617,7 @@ fn a_routed_fstat_is_served_on_the_descriptor_the_others_are_refused_on() {
 }
 
 /// **Served-member control**, the Rust half: `File::metadata()` **succeeds** on
-/// the very descriptor the four Rust primitives are refused on.
+/// the very descriptor the three Rust primitives are refused on.
 ///
 /// MEASURED, and identical to the C control -- `child_exit()` `141`, a recorded
 /// `RunCompleted`, no post-refusal sentinel. `std`'s `metadata` on an open
@@ -6384,12 +6629,12 @@ fn a_routed_fstat_is_served_on_the_descriptor_the_others_are_refused_on() {
 /// reliably reach the same syscall as the obvious C spelling. It does not for
 /// `try_clone` and it does not for `sync_all`. So "the Rust side's served
 /// member is served" is a separate measurement from the C side's, not a
-/// corollary of it, and without it the four Rust refusals would rest on the C
+/// corollary of it, and without it the three Rust refusals would rest on the C
 /// control alone.
 ///
 /// WHAT CHANGES WHEN THE OTHERS ARE ADMITTED: nothing, and it inverts the same
 /// way the C control does -- anything but `141` here is a regression, and it
-/// would invalidate the four Rust refusal cases rather than improve them.
+/// would invalidate the three Rust refusal cases rather than improve them.
 #[test]
 fn a_rust_file_metadata_is_served_on_the_descriptor_the_others_are_refused_on() {
     if declared_probe().is_some() {
@@ -6411,7 +6656,7 @@ fn a_rust_file_metadata_is_served_on_the_descriptor_the_others_are_refused_on() 
 // The no-follow path walk: `O_SEARCH` directory open, `openat` leaf, and what
 // `O_NOFOLLOW` means when the final component is a symlink.
 //
-// Nine cases, and what separates them from the twelve descriptor cases above is
+// Nine cases, and what separates them from the descriptor cases above is
 // the question they ask. Those ask "is this call on a routed descriptor served
 // or refused". These ask "does the WALK compose, and which COMPONENT does a flag
 // govern" -- a path-resolution question, not a descriptor-operation one. The
@@ -7029,6 +7274,35 @@ fn the_routed_open_flag_decoder_admits_every_o_search_combination_including_bare
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
+// Both negative coverage controls depend on the complete public wrapper set.
+// A replacement of one symbol by another must also force review.
+fn checked_interposer_symbols(interpose: &str) -> &str {
+    let replaced = interpose
+        .split_once("umbra_interposed[]")
+        .expect("the interpose array is defined")
+        .1
+        .split_once("};")
+        .expect("the interpose array is terminated")
+        .0;
+    let symbols = [
+        "open", "lseek", "pread", "mmap", "dup", "dup2", "read", "write", "getcwd", "flock",
+        "close", "fcntl",
+    ];
+    assert_eq!(
+        replaced.matches("(const void *)umbra_").count(),
+        symbols.len()
+    );
+    for name in symbols {
+        assert!(
+            replaced.contains(&format!(
+                "(const void *)umbra_{name}, (const void *){name}}}"
+            )),
+            "missing public interposition for {name}"
+        );
+    }
+    replaced
+}
+
 /// **`mkfifo` is in neither the interposed set nor `TRACED_STUBS`, so it reaches
 /// the kernel bare** -- which is why no FIFO case exists anywhere in this group.
 ///
@@ -7078,23 +7352,7 @@ fn mkfifo_is_in_neither_the_interposed_set_nor_the_traced_stubs() {
         );
     }
 
-    let replaced = interpose
-        .split_once("umbra_interposed[]")
-        .expect("the interpose array is defined")
-        .1
-        .split_once("};")
-        .expect("the interpose array is terminated")
-        .0;
-    // The public cwd and shared-lock shims do not handle special-file creation.
-    // Count them rather than trusting the number: the sibling fixture's doc comment claimed an
-    // "interposer's refused descriptor-relative set" that has never existed,
-    // and this is the assertion that would have caught it.
-    assert_eq!(
-        replaced.matches("(const void *)umbra_").count(),
-        7,
-        "the interposer no longer replaces exactly seven symbols, so every claim \
-         in this group about what is kernel-bare needs re-measuring"
-    );
+    let replaced = checked_interposer_symbols(interpose);
     for call in ["mkfifo", "mknod"] {
         assert!(
             !replaced.contains(call),
@@ -7508,23 +7766,7 @@ fn stat_lstat_and_legacy_getdirentries_are_bare_but_refill_is_traced() {
         );
     }
 
-    let replaced = interpose
-        .split_once("umbra_interposed[]")
-        .expect("the interpose array is defined")
-        .1
-        .split_once("};")
-        .expect("the interpose array is terminated")
-        .0;
-    // The public cwd and shared-lock shims do not handle path metadata.
-    // Count them rather than trusting the number: no path metadata operation
-    // is interposed, and
-    // this is the assertion that catches the first one that is.
-    assert_eq!(
-        replaced.matches("(const void *)umbra_").count(),
-        7,
-        "the interposer no longer replaces exactly seven symbols, so every claim \
-         in this group about what is kernel-bare needs re-measuring"
-    );
+    let replaced = checked_interposer_symbols(interpose);
     for call in ["stat", "lstat", "getdirentries", "readlink"] {
         assert!(
             !replaced.contains(call),
@@ -7559,11 +7801,9 @@ fn stat_lstat_and_legacy_getdirentries_are_bare_but_refill_is_traced() {
 /// at 4. Only a write issued by the PARENT after the child has advanced the
 /// position discriminates.
 ///
-/// **Why the verdict is bytes and never `lseek`.** `lseek`(199) is in neither
-/// `abi::TRACED_STUBS` nor the interposer's replaced set, so it is kernel-bare
-/// and answers `EBADF`(9) on a virtual descriptor -- #165's shape. The object is
-/// read back out of the export **through the client**, which shares no
-/// resolution code with the run. The host control below runs the identical
+/// **Why the verdict is bytes.** A reported position alone cannot prove
+/// where the writes landed. Read back through the independent NFS client.
+/// The host control below runs the identical
 /// binary unrouted and gets the same 15 bytes.
 #[test]
 fn a_forked_child_s_write_and_its_parent_s_next_write_share_one_offset() {
@@ -9886,9 +10126,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // Delivery::Fork and WaitPlan::Park are byte-identical to bce8351c.
     // Merging #425 into #409 combines both native.rs changes; single_thread
     // and both arms are byte-identical to 81f31a76, 477b7ba9 and 59d8cd8a.
+    // Merging #426 into #424's routed descriptor work combines both native.rs
+    // changes; single_thread and both arms are byte-identical to 59d8cd8a,
+    // e53de86c and 7553ed41.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("ab4805cd4effca02f9879a0c76c55c61bdd81a94704669306f57a49c6d51483b"),
+        Some("0923133deb5100d9bdae295fd821f199125b66df1e90363242329dd69729eb6a"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -11919,11 +12162,8 @@ fn slate_c11_05_collision_premise_apparatus() {
             slate_unqualified_detail(&routed)
         },
     );
-    // MEASURED: the kernel refuses a dup2 onto a live routed descriptor with
-    // EBADF, because umbra puts every virtual descriptor at or above the
-    // RLIMIT_NOFILE it fences the tracee at (interpose.rs DESCRIPTOR_LIMIT).
-    // dup2 is neither traced nor interposed; the refusal is the kernel's limit
-    // check, so it says nothing about the logical table.
+    // The source is a kernel pipe. The dup2 wrapper passes that source
+    // through, so RLIMIT_NOFILE still rules out a target above the fence.
     assert_eq!(slate_field(&pre, "dup2-live-victim", "result"), "-1");
     assert_eq!(slate_field(&pre, "dup2-live-victim", "errno"), "9");
     assert_eq!(limit, 4096);
@@ -13607,19 +13847,32 @@ fn c13_case(case: usize) {
                     format!("{bytes:?}"),
                 )
                 .unwrap();
+                if case == 4 && name != "seed.txt" {
+                    assert!(bytes.is_none(), "mapping refusal must precede {name}");
+                    continue;
+                }
                 objects.insert(name, bytes.expect("required shadow object"));
             }
-            assert_eq!(
-                c13_shadow_names(&host, port, &run),
-                vec![
-                    b"c13-report.json".to_vec(),
-                    b"c13-sentinel.txt".to_vec(),
-                    b"seed.txt".to_vec()
-                ]
-            );
-            assert_eq!(run.child_exit(), if case == 5 { 0 } else { 9 });
+            let stored = c13_shadow_names(&host, port, &run);
+            if case == 4 {
+                assert!(run
+                    .stderr
+                    .contains("shared writable mapping of routed file"));
+                assert!(!journal_records_completion(&run));
+                assert_eq!(stored, vec![b"seed.txt".to_vec()]);
+            } else {
+                assert_eq!(
+                    stored,
+                    vec![
+                        b"c13-report.json".to_vec(),
+                        b"c13-sentinel.txt".to_vec(),
+                        b"seed.txt".to_vec()
+                    ]
+                );
+                assert_eq!(run.child_exit(), if case == 5 { 0 } else { 9 });
+                assert!(journal_records_completion(&run));
+            }
             assert_eq!(run.status, Some(if case == 5 { 0 } else { 1 }));
-            assert!(journal_records_completion(&run));
             assert_workspace_pristine(&run);
             assert_host_write_root_empty(&run);
             assert_eq!(std::fs::read(root.join("seed.txt")).unwrap(), seed);
@@ -13642,6 +13895,11 @@ fn c13_case(case: usize) {
         for (name, bytes) in &objects {
             std::fs::write(evidence.join(format!("{mode}-{name}")), bytes).unwrap();
         }
+        if case == 4 && mode == "routed" {
+            assert_eq!(objects["seed.txt"], seed);
+            slate_finish_cleanup();
+            continue;
+        }
         c13_report(&objects["c13-report.json"], case, mode, &nonce, &side);
         assert_eq!(
             objects["c13-sentinel.txt"],
@@ -13656,7 +13914,7 @@ fn c13_case(case: usize) {
     }
     eprintln!(
         "C13-{case:02} qualified; C13-06 paired control={}",
-        case != 5
+        case != 5 && case != 4
     );
 }
 #[test]
@@ -14707,13 +14965,16 @@ fn r14_case(seeded: bool) {
     let before = r14_snapshot(&approved);
     let (run, records) = r14_routed(mode, routed.as_path(), &evidence.join("routed-reading"));
     let after = r14_snapshot(&approved);
-    std::fs::write(evidence.join("disposition.txt"),format!("case={case} expected=supported-and-correct supervisor={:?} records={records:?} host_unchanged={}\n{}",run.status,before==after,run.stderr)).unwrap();
+    let (code, message) = ("3850", "disk I/O error");
+    eprintln!(
+        "routed: {case} supervisor {:?} records {records:?}",
+        run.status
+    );
+    std::fs::write(evidence.join("disposition.txt"),format!("case={case} expected=connect-error-{code} supervisor={:?} records={records:?} host_unchanged={}\n{}",run.status,before==after,run.stderr)).unwrap();
     assert_eq!(before, after, "routed run changed host roots");
     assert_host_write_root_empty(&run);
-    // Exact measured refusal, never compatibility: original afed50b9 positive
-    // assertions failed for both cases and remain in the first-reading evidence.
-    // The metadata contract may select dotlock. Observe both before the
-    // terminal exchange and after teardown, even if the error oracle changes.
+    // Neither connect failure leaves a lock. Check the observer barrier and
+    // the independent store reading after teardown.
     let lock_snapshot: serde_json::Value = serde_json::from_slice(
         &std::fs::read(evidence.join("routed-reading/observer/sidecars-5.json")).unwrap(),
     )
@@ -14737,18 +14998,13 @@ fn r14_case(seeded: bool) {
         .unwrap(),
     )
     .unwrap();
-    assert!(
-        lock_snapshot.get("state.sqlite.lock").is_some(),
-        "lock observation missing"
+    assert_eq!(
+        lock_snapshot.get("state.sqlite.lock"),
+        Some(&serde_json::Value::Null)
     );
-    assert!(
-        lock_snapshot["state.sqlite.lock"].is_null(),
-        "persistent lock directory requires anchor ruling"
-    );
-    assert!(
-        lock_after.is_null(),
-        "persistent lock directory requires anchor ruling"
-    );
+    assert_eq!(lock_after, serde_json::Value::Null);
+    let directory = serde_json::json!({"names":[b"state.sqlite"]});
+    assert_eq!(lock_snapshot["directory"], directory);
     assert_eq!(run.status, Some(1), "{}", run.stderr);
     assert_eq!(run.child_exit(), 20);
     assert!(run.stderr.contains("ProcessFailed during run.child"));
@@ -14759,17 +15015,15 @@ fn r14_case(seeded: bool) {
         .collect::<Vec<_>>();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0]["phase"], "connect");
-    assert_eq!(errors[0]["data"]["code"], "266");
+    assert_eq!(errors[0]["seq"], 5);
+    assert_eq!(errors[0]["data"]["code"], code);
     assert_eq!(
         errors[0]["data"]["variant"],
-        "Database(SqliteError { code: 266, message: \"disk I/O error\" })"
+        format!("Database(SqliteError {{ code: {code}, message: \"{message}\" }})")
     );
     assert_eq!(records.last().unwrap()["data"]["ok"], false);
     assert!(!records.iter().any(|r| r["phase"] == "schema"));
-    let sidecars: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(evidence.join("routed-reading/observer/sidecars-5.json")).unwrap(),
-    )
-    .unwrap();
+    let sidecars = lock_snapshot;
     assert_eq!(sidecars["state.sqlite"]["stable"], true);
     let bytes: Vec<u8> = serde_json::from_value(sidecars["state.sqlite"]["bytes"].clone()).unwrap();
     let expected_bytes = if seeded {
@@ -14778,8 +15032,9 @@ fn r14_case(seeded: bool) {
         Vec::new()
     };
     assert_eq!(bytes, expected_bytes);
-    assert!(sidecars["state.sqlite-wal"].is_null());
-    assert!(sidecars["state.sqlite-shm"].is_null());
+    for name in ["state.sqlite-wal", "state.sqlite-shm"] {
+        assert_eq!(sidecars.get(name), Some(&serde_json::Value::Null));
+    }
     let (host, port) = fixture().unwrap();
     let post = r14_nfs_object(
         &host,
@@ -14794,6 +15049,23 @@ fn r14_case(seeded: bool) {
     )
     .unwrap();
     assert_eq!(post["sha256"], r14_sha256(&expected_bytes));
+    assert_eq!(post["stable"], true);
+    assert_eq!(post["bytes"], serde_json::json!(expected_bytes));
+    let mut parent = shadow_path(&run);
+    parent.pop();
+    let listing = r14_nfs_object(
+        &host,
+        port,
+        &parent,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    std::fs::write(
+        evidence.join("post-stop-directory.json"),
+        serde_json::to_vec(&listing).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(listing, directory);
     assert!(journal_records_completion(&run));
     std::fs::write(
         evidence.join("journal-disposition.txt"),
@@ -14817,6 +15089,7 @@ fn r14_case(seeded: bool) {
         String::from_utf8_lossy(&release.stderr)
     );
     assert!(String::from_utf8_lossy(&release.stderr).contains("requires no reconciliation"));
+    eprintln!("routed: {case} connect error {code}, database, sidecars, absent lock and clean resume verified");
     slate_finish_cleanup();
 }
 #[test]

@@ -314,20 +314,13 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
         "env" => assert_eq!(names, ["bash", "env", "sandbox-exec", "twinsign"]),
         _ => assert_eq!(names, ["bash", "sandbox-exec", "twinsign"]),
     }
-    if routed {
-        // Qualified only up to the device refusal tracked in #368.
-        assert_eq!(actual.stdout, request.as_bytes());
-        assert_eq!(actual.status.code(), Some(1));
-        assert!(errors.contains("UnsupportedCapability during base.stat: /dev/tty: special host entry (character device) is unsupported"));
+    assert_eq!(actual.stdout, native.stdout);
+    assert_eq!(actual.status.code(), Some(i32::from(exec)));
+    assert!(errors.contains(if exec {
+        "finished: Some(Code(37)) after 1 process exits"
     } else {
-        assert_eq!(actual.stdout, native.stdout);
-        assert_eq!(actual.status.code(), Some(i32::from(exec)));
-        assert!(errors.contains(if exec {
-            "finished: Some(Code(37)) after 1 process exits"
-        } else {
-            "finished: Some(Code(0)) after 2 process exits"
-        }));
-    }
+        "finished: Some(Code(0)) after 2 process exits"
+    }));
 }
 
 fn supervised(

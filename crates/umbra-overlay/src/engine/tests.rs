@@ -874,6 +874,133 @@ impl Fixture {
         Ok(buffer)
     }
 }
+fn positioned_fixture() -> Fixture {
+    let mut f = Fixture::new(&[(b"seed", b"original")]);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    let object = f
+        .overlay
+        .lookup(&root(b"seed").unwrap())
+        .unwrap()
+        .0
+        .object_id;
+    f.process.fds.insert(
+        TracedFd(4096),
+        FdState {
+            filesystem: None,
+            object,
+            logical_path: Some(bytes(b"/seed")),
+            directory: false,
+            flags: OpenFlags {
+                read: true,
+                ..Default::default()
+            },
+            offset: 1,
+        },
+    );
+    f
+}
+
+#[test]
+fn revision_stale_binding() {
+    let fd = TracedFd(4096);
+    for op in [
+        FsOp::Seek {
+            fd,
+            delta: 0,
+            whence: 2,
+        },
+        FsOp::Read {
+            fd,
+            length: 1,
+            offset: Some(0),
+        },
+    ] {
+        let mut f = positioned_fixture();
+        let path = root(b"seed").unwrap();
+        f.overlay.copy_up(&path).unwrap();
+        // Hold both old objects, so the file system cannot recycle either ID.
+        let _base = fs::File::open(f.base_root.join("seed")).unwrap();
+        let _copy = fs::File::open(f.shadow_root.join("seed")).unwrap();
+        f.overlay
+            .set_routed_request(RoutedRequest::default())
+            .unwrap();
+        let unlink = f.prepare(&unlink(b"/seed"));
+        f.complete(unlink);
+        assert!(f.overlay.routed_copies.is_empty());
+        for replaced in [false, true] {
+            if replaced {
+                fs::write(f.shadow_root.join("seed"), b"replacement").unwrap();
+            }
+            f.overlay
+                .set_routed_request(RoutedRequest {
+                    read_buffer: Some(Ok(IoBuffer {
+                        address: 1024,
+                        length: 1,
+                    })),
+                    ..Default::default()
+                })
+                .unwrap();
+            let result = f.overlay.resolve(&f.process, &op);
+            eprintln!("routed: {op:?} replaced={replaced} {result:?}");
+            let refusal = result.unwrap_err();
+            assert!(refusal.context.contains(if replaced {
+                "replaced while open"
+            } else {
+                "removed while open"
+            }));
+        }
+    }
+}
+
+#[test]
+fn positional_copy_fault_releases_prepared_read() {
+    let mut f = positioned_fixture();
+    let op = FsOp::Read {
+        fd: TracedFd(4096),
+        length: 1,
+        offset: Some(0),
+    };
+    for fault in [true, false] {
+        f.overlay
+            .set_routed_request(RoutedRequest {
+                read_buffer: Some(Ok(IoBuffer {
+                    address: 1024,
+                    length: 1,
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let prepared = f.prepare(&op);
+        let id = prepared.operation_id;
+        if fault {
+            assert!(f
+                .overlay
+                .observe_result(id, &OperationOutcome::Failure(Errno(9)))
+                .is_err());
+            f.overlay
+                .observe_result(id, &OperationOutcome::Failure(Errno(14)))
+                .unwrap();
+            f.overlay
+                .abort(id, &AbortReason::KernelRefused(Errno(14)))
+                .unwrap();
+        } else {
+            let ResolvedAction::Emulate(answer) = prepared.action else {
+                panic!("expected positional data")
+            };
+            assert_eq!(answer.memory_writes[0].bytes, b"o");
+            f.overlay.observe_result(id, &answer.outcome).unwrap();
+            f.overlay.commit(id).unwrap();
+        }
+        assert!(f.overlay.pending.is_none());
+    }
+}
+
 fn open(path: &[u8], flags: OpenFlags) -> FsOp {
     FsOp::Open {
         dir: DirRef::Cwd,

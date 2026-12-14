@@ -311,6 +311,10 @@ pub trait DirectoryEncoder: Send {
 
 type DirectoryKey = (TaskId, u64, TracedFd, ObjectId);
 
+// Aliases share this cell even before the first read. None means unstarted;
+// a cursor with no remaining entries means EOF. Only commit advances it.
+type Listing = std::sync::Arc<std::sync::Mutex<Option<DirectoryCursor>>>;
+
 #[derive(Clone)]
 struct DirectoryCursor {
     consumed: u64,
@@ -705,7 +709,7 @@ pub struct Overlay {
     pages: BTreeMap<Vec<u8>, (StoragePath, Vec<DirectoryEntry>)>,
     session: u64,
     directory_encoder: Option<Box<dyn DirectoryEncoder>>,
-    directories: BTreeMap<DirectoryKey, DirectoryCursor>,
+    directories: BTreeMap<DirectoryKey, Listing>,
     used_operations: BTreeSet<OperationId>,
     readlink_buffer: Option<(u64, u32)>,
     stat_encoder: Option<Box<dyn StatEncoder>>,
@@ -756,6 +760,9 @@ pub struct Overlay {
     local_descriptors: bool,
     // Live store directory -> base directory, independent of path spelling.
     local_directory_origins: BTreeMap<ObjectId, ObjectId>,
+    // A read-only open may predate the first writable open of this name.
+    // Only a completed copy of that exact object can bridge the two IDs.
+    routed_copies: BTreeMap<Vec<u8>, (ObjectId, ObjectId)>,
     resolved_local_destination: Option<Result<BytePath>>,
 }
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -1018,6 +1025,7 @@ impl Overlay {
             resolved_local_path: None,
             local_descriptors: false,
             local_directory_origins: BTreeMap::new(),
+            routed_copies: BTreeMap::new(),
             resolved_local_destination: None,
         }
     }
@@ -2117,6 +2125,16 @@ impl Overlay {
         // A `Denied` carry leaves the object exactly as copy-up left it before
         // this PR; see `carry_ownership` for why no verdict comes back from it.
         self.carry_ownership(path, (stat.uid, stat.gid))?;
+        if self.routed()? {
+            let copy = self.shadow_stat(path)?.ok_or_else(|| {
+                error(
+                    ErrorKind::InvalidState,
+                    "copy-up completed without a shadow file",
+                )
+            })?;
+            self.routed_copies
+                .insert(path.as_bytes().to_vec(), (stat.object_id, copy.object_id));
+        }
         Ok(())
     }
     /// Whether this run's operations have to be *routed* rather than rewritten.
@@ -2208,6 +2226,82 @@ impl Overlay {
         Ok(Ok((state, path)))
     }
 
+    fn positioned_binding(
+        &mut self,
+        context: &ProcessContext,
+        fd: TracedFd,
+    ) -> Result<std::result::Result<(FdState, StoragePath, BlobStat, bool), ResolvedAction>> {
+        let lost = || error(ErrorKind::NotFound, "routed file removed while open");
+        let (state, path) = match self.routed_binding(context, fd)? {
+            Ok(binding) => binding,
+            Err(ResolvedAction::Deny(Errno::ENOENT)) => return Err(lost()),
+            Err(denial) => return Ok(Err(denial)),
+        };
+        let (stat, shadow) = match self.lookup(&path) {
+            Err(e) if e.kind == ErrorKind::NotFound => return Err(lost()),
+            result => result?,
+        };
+        let same_origin = if state.directory {
+            stat.kind == ObjectKind::Directory
+                && self.local_directory_origins.get(&stat.object_id) == Some(&state.object)
+        } else {
+            self.routed_copies.get(path.as_bytes()) == Some(&(state.object, stat.object_id))
+        };
+        if stat.object_id != state.object && !(shadow && same_origin) {
+            return Err(unsupported("routed file replaced while open"));
+        }
+        Ok(Ok((state, path, stat, shadow)))
+    }
+
+    fn resolve_seek(
+        &mut self,
+        context: &ProcessContext,
+        operation: &FsOp,
+        fd: TracedFd,
+        delta: i64,
+        whence: i32,
+    ) -> Result<ResolvedAction> {
+        let (state, path, stat, _) = match self.positioned_binding(context, fd)? {
+            Ok(binding) => binding,
+            Err(denial) => return Ok(denial),
+        };
+        if state.directory || stat.kind != ObjectKind::File {
+            return Ok(ResolvedAction::Deny(Errno(9)));
+        }
+        let base = match whence {
+            0 => 0,
+            1 => state.offset,
+            2 => stat.len,
+            3 | 4 => return Ok(ResolvedAction::Deny(Errno(45))),
+            _ => return Ok(ResolvedAction::Deny(Errno(22))),
+        };
+        let position = i128::from(base) + i128::from(delta);
+        if position < 0 {
+            return Ok(ResolvedAction::Deny(Errno(22)));
+        }
+        if position > i128::from(i64::MAX) {
+            return Ok(ResolvedAction::Deny(Errno(84)));
+        }
+        let action = ResolvedAction::Emulate(EmulatedResult {
+            outcome: OperationOutcome::Success {
+                return_value: position as u64,
+            },
+            memory_writes: vec![],
+        });
+        self.planned = Some(Plan {
+            local_open: None,
+            action: action.clone(),
+            operation: operation.clone(),
+            path,
+            destination: None,
+            mutation: false,
+            directory_next: None,
+            routed_write: None,
+            directory_closed: None,
+        });
+        Ok(action)
+    }
+
     /// Resolve a routed `read`: fetch the bytes now and answer with them.
     ///
     /// The read is performed here, during `resolve`, which is correct for a
@@ -2224,9 +2318,23 @@ impl Overlay {
         offset: Option<u64>,
         routed: Option<RoutedRequest>,
     ) -> Result<ResolvedAction> {
-        let (state, path) = match self.routed_binding(context, fd)? {
-            Ok(binding) => binding,
-            Err(denied) => return Ok(denied),
+        let (state, path, positioned) = if let Some(position) = offset {
+            let (state, path, stat, shadow) = match self.positioned_binding(context, fd)? {
+                Ok(binding) => binding,
+                Err(denial) => return Ok(denial),
+            };
+            if position > i64::MAX as u64 {
+                return Ok(ResolvedAction::Deny(Errno(22)));
+            }
+            if state.directory && state.flags.read {
+                return Ok(ResolvedAction::Deny(Errno(21)));
+            }
+            (state, path, Some((stat, shadow)))
+        } else {
+            match self.routed_binding(context, fd)? {
+                Ok((state, path)) => (state, path, None),
+                Err(denied) => return Ok(denied),
+            }
         };
         if state.directory {
             return Ok(ResolvedAction::Deny(Errno(9)));
@@ -2245,7 +2353,10 @@ impl Overlay {
             Some(Ok(buffer)) => Some(buffer),
             None => None,
         };
-        let (stat, shadow) = self.lookup(&path)?;
+        let (stat, shadow) = match positioned {
+            Some(found) => found,
+            None => self.lookup(&path)?,
+        };
         if stat.kind != ObjectKind::File {
             return Err(error(ErrorKind::InvalidPath, "read target is not a file"));
         }
@@ -3104,6 +3215,11 @@ impl NamespaceResolver for Overlay {
         self.routed_descriptor = None;
         self.routed_stat = None;
         self.routed_cwd = None;
+        if routed.is_some() && self.routed()? {
+            if let Some(action) = self.routed_device(context, operation)? {
+                return Ok(action);
+            }
+        }
         if let FsOp::ReadDir { fd, max_bytes } = operation {
             return self.resolve_directory(context, operation, *fd, *max_bytes);
         }
@@ -3119,6 +3235,9 @@ impl NamespaceResolver for Overlay {
                 return self.resolve_routed_write(context, operation, *fd, *length, *offset, routed)
             }
             FsOp::GetCwd if routed.is_some() => return self.resolve_getcwd(context, routed),
+            FsOp::Seek { fd, delta, whence } => {
+                return self.resolve_seek(context, operation, *fd, *delta, *whence)
+            }
             FsOp::GetDescriptorFlags { fd } => {
                 let Some(state) = context.fds.get(fd) else {
                     return Ok(ResolvedAction::Deny(Errno(9)));
@@ -3932,6 +4051,7 @@ impl NamespaceSession for Overlay {
 
     fn release_routed_directory(&mut self, task: TaskId) {
         self.working_directories.remove(&task);
+        self.directories.retain(|(owner, ..), _| *owner != task);
     }
 
     fn bind_routed_start(&mut self, cwd: &BytePath) -> Result<()> {
@@ -4048,6 +4168,62 @@ impl NamespaceSession for Overlay {
         self.config()?;
         Ok(self.routed_descriptor.clone())
     }
+    fn inherit_listings(&mut self, source: TaskId, generation: u64, survivors: &ProcessContext) {
+        let task = survivors.task;
+        let mut groups = BTreeMap::<_, Listing>::new();
+        let mut bindings = Vec::new();
+        for (&fd, state) in &survivors.fds {
+            if !state.directory {
+                continue;
+            }
+            let Some(cursor) = self
+                .directories
+                .get(&(source, generation, fd, state.object))
+            else {
+                continue;
+            };
+            let listing = if task == source {
+                // Exec preserves the open description, even at partial progress or EOF.
+                cursor.clone()
+            } else {
+                // A child starts fresh (#194), but aliases inside it still agree.
+                groups
+                    .entry(std::sync::Arc::as_ptr(cursor))
+                    .or_default()
+                    .clone()
+            };
+            bindings.push(((task, survivors.exec_generation, fd, state.object), listing));
+        }
+        self.directories.retain(|(owner, ..), _| *owner != task);
+        self.directories.extend(bindings);
+    }
+
+    fn duplicate_listing(
+        &mut self,
+        context: &ProcessContext,
+        source: TracedFd,
+        target: TracedFd,
+    ) -> Result<()> {
+        self.idle()?;
+        let task = context.task;
+        let generation = context.exec_generation;
+        if let Some(old) = context.fds.get(&target) {
+            self.directories
+                .remove(&(task, generation, target, old.object));
+        }
+        let state = &context.fds[&source];
+        if state.directory {
+            let listing = self
+                .directories
+                .entry((task, generation, source, state.object))
+                .or_default()
+                .clone();
+            self.directories
+                .insert((task, generation, target, state.object), listing);
+        }
+        Ok(())
+    }
+
     fn directory_page(&self, id: OperationId) -> Result<(u64, bool)> {
         let (key, next) = self
             .pending_for(id)?
@@ -4055,7 +4231,7 @@ impl NamespaceSession for Overlay {
             .directory_next
             .as_ref()
             .ok_or_else(|| error(ErrorKind::InvalidState, "no pending directory page"))?;
-        let start = self.directories.get(key).map_or(0, |c| c.consumed);
+        let start = self.listing(key, |c| c.consumed)?.unwrap_or(0);
         Ok((start, next.remaining.is_empty()))
     }
 
@@ -4782,7 +4958,20 @@ impl NamespaceSession for Overlay {
             return Err(error(ErrorKind::InvalidState, "result already observed"));
         }
         if let ResolvedAction::Emulate(expected) = &pending.plan.action {
-            if &expected.outcome != result {
+            // A positional read can still fail while copying its resolved
+            // bytes to the caller. Only this non-mutating reply admits that
+            // failure; the observed errno then corroborates the normal abort.
+            let copy_fault = !pending.plan.mutation
+                && matches!(
+                    pending.plan.operation,
+                    FsOp::Read {
+                        offset: Some(_),
+                        ..
+                    }
+                )
+                && !expected.memory_writes.is_empty()
+                && matches!(result, OperationOutcome::Failure(Errno(14)));
+            if &expected.outcome != result && !copy_fault {
                 return Err(error(
                     ErrorKind::InvalidInput,
                     "outcome differs from executed emulation",
@@ -4815,29 +5004,21 @@ impl NamespaceSession for Overlay {
         let closed = pending.plan.directory_closed;
         if !pending.plan.mutation {
             if let Some((key, entries)) = pending.plan.directory_next.clone() {
-                self.directories.insert(key, entries);
+                *self
+                    .directories
+                    .entry(key)
+                    .or_default()
+                    .lock()
+                    .map_err(|_| error(ErrorKind::InvalidState, "directory cursor poisoned"))? =
+                    Some(entries);
             }
             // The other half of the same cache, applied in the same place and
             // under the same guard: observed success, nothing journalled. A
             // descriptor that really closed cannot answer another `ReadDir`, and
             // its number is about to be reissued.
             //
-            // **`close` is the only eviction, and a descriptor abandoned by
-            // `exec` is deliberately not one.** Its entries survive the exec,
-            // because nothing tells this engine an exec happened. They are
-            // unreachable rather than stale: [`DirectoryKey`] carries
-            // `exec_generation`, which the exec advances, so no later read can
-            // collide with them. What is left is accumulation -- an empty
-            // remainder after a completed enumeration, or a tail bounded by
-            // `MAX_DIRECTORY_ENTRIES` after a partial one -- bounded again by
-            // the run's own deadline.
-            //
-            // Evicting them would need a new overlay hook for an event this
-            // engine is not told about, which is more surface than an
-            // unreachable entry is worth. Recorded rather than fixed, so the
-            // next reader knows it was weighed: if the map ever becomes
-            // reachable by anything but `(task, generation, fd)`, this stops
-            // being an accounting note and becomes a correctness one.
+            // Close detaches this binding only. Replacement detaches its target
+            // in duplicate_listing; exec rebinds survivors in inherit_listings.
             if let Some((task, generation, fd)) = closed {
                 // MUTATION PROBE G -- the eviction itself. Compiled out of every
                 // build that does not ask for it, so no product binary contains
@@ -4889,6 +5070,8 @@ impl NamespaceSession for Overlay {
             }
             for (path, present) in whiteouts {
                 self.set_whiteout(&path, present)?;
+                // Unlink, creation and both sides of rename retire the old name.
+                self.routed_copies.remove(path.as_bytes());
             }
             // After the markers and before the flush. A shadow object outranks
             // its own whiteout, so a destruction that fails here leaves the path
@@ -5456,6 +5639,21 @@ impl NamespaceSession for Overlay {
     }
 }
 impl Overlay {
+    fn listing<T>(
+        &self,
+        key: &DirectoryKey,
+        read: impl FnOnce(&DirectoryCursor) -> T,
+    ) -> Result<Option<T>> {
+        match self.directories.get(key) {
+            None => Ok(None),
+            Some(cell) => Ok(cell
+                .lock()
+                .map_err(|_| error(ErrorKind::InvalidState, "directory cursor poisoned"))?
+                .as_ref()
+                .map(read)),
+        }
+    }
+
     fn resolve_directory(
         &mut self,
         context: &ProcessContext,
@@ -5523,8 +5721,10 @@ impl Overlay {
             .as_ref()
             .ok_or_else(|| unsupported("missing native directory encoder"))?
             .dirent_refill()?;
-        let entries = if let Some(cursor) = self.directories.get(&key) {
-            cursor.remaining.clone()
+        let cursor = self.listing(&key, Clone::clone)?;
+        let consumed = cursor.as_ref().map_or(0, |c| c.consumed);
+        let entries = if let Some(cursor) = cursor {
+            cursor.remaining
         } else {
             if self.routed()?
                 && state.object != stat.object_id
@@ -5556,6 +5756,19 @@ impl Overlay {
             }
             entries
         };
+        // A refill may have returned only `.`. Bulk never exposes dot entries.
+        // Skip them in this view only: an encoder failure must not advance any
+        // alias. Count both implicit dots when bulk starts a fresh listing.
+        let skip = if refill {
+            0
+        } else {
+            entries
+                .iter()
+                .take_while(|entry| matches!(entry.name.as_bytes(), b"." | b".."))
+                .count()
+        };
+        let entries = &entries[skip..];
+        let consumed = if refill { consumed } else { consumed.max(2) };
         let encoded = match self
             .directory_encoder
             .as_mut()
@@ -5564,7 +5777,7 @@ impl Overlay {
                     "ReadDir requires injected native directory encoder; typed list is available",
                 )
             })?
-            .encode(context, operation, &entries)
+            .encode(context, operation, entries)
         {
             Ok(encoded) => encoded,
             // **An errno on an encoder error means the tracee caused it, and the
@@ -5630,8 +5843,7 @@ impl Overlay {
             directory_next: Some((
                 key,
                 DirectoryCursor {
-                    consumed: self.directories.get(&key).map_or(0, |c| c.consumed)
-                        + encoded.consumed as u64,
+                    consumed: consumed + encoded.consumed as u64,
                     remaining: entries[encoded.consumed..].to_vec(),
                 },
             )),

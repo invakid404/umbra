@@ -133,8 +133,13 @@ Strict remote persistence remains refused, and no fencing is qualified.
 `umbra run` can now use it. Because that backend has no kernel-visible path for
 a run, a supervised command over it cannot have its file operations serviced by
 rewriting a syscall's path operand, so umbra loads an interposer into the tracee
-and services `open`, `read`, `write` and `close` itself, through the overlay and
-that client. Routed programs can query their logical working directory, iterate
+and serves `open`, `read`, `write`, `close`, `lseek` and `pread` on routed
+regular files. Public `dup` and `dup2` share the position changed by seek;
+positional reads leave it alone. Plain `MAP_PRIVATE` with `PROT_READ` copies a
+snapshot without modeling later changes or truncation.
+Shared or writable file mappings stop the run. `F_GETPATH` returns the logical
+name and `F_GETLK` reports no record locks because none can be acquired. Selected devfs character devices open in the kernel; ordinary files still
+use the overlay and the NFS client. Routed programs can query their logical working directory, iterate
 merged directory entries and hold shared locks within the run. `touch`, `cat`,
 `mkdir` and `ls` work over it too, routed through
 the tracer rather than the interposer. The userspace-routing CI job proves all of it against
@@ -155,8 +160,9 @@ path does **not** claim, and why, is enumerated in that crate's README. The
 `storage-nfs` adapter, which the routed path does not replace.
 
 The rank-14 SQLx fixture characterizes a persistence blocker: with Codex's
-WAL options, both fresh and seeded databases return SQLite `266`
-(`SQLITE_IOERR_READ`) at connection setup under routing. Native controls
+WAL options, both fresh and seeded databases fail at routed connect with
+SQLite `3850` (disk I/O error). Neither store has a lock directory at the
+observation point or after teardown. Native controls
 complete their transactions and integrity checks. The userspace job builds the
 pinned fixture and retains its phase, sidecar and cleanup evidence; a passing
 refusal test does not qualify SQLite compatibility.

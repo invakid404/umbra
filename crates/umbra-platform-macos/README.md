@@ -419,12 +419,16 @@ The M1 mechanisms named in the tracker spec are all present:
    the exec. The library ships **inert** and is switched on by
    `Session::arm_interposer`, which writes its `__DATA,__umbra_arm` control block
    after `install_image` has breakpointed its traps — it has no constructor and
-   reads no environment. Its public `fcntl` shim routes only `F_GETFD` on an
-   armed descriptor at or above the virtual floor, through `UMBRA_OP_GETFD`.
-   The fixed-signature handler answers descriptor-local `close_on_exec` without
-   looking up a pathname; missing entries answer `EBADF`. All other commands,
-   inactive calls, negative descriptors and kernel-range descriptors tail-branch
-   to libc with the caller's argument registers and variadic stack untouched.
+   reads no environment. Its public `fcntl` shim selects `F_GETFD`, `F_GETPATH` and
+   `F_GETLK` on armed routed descriptors. It validates the descriptor and
+   only reads the stack argument for commands taking a pointer. Other commands
+   and ordinary kernel descriptors tail-branch to libc. Public `dup2` can bind
+   a routed alias below the floor; a pipe read end reserves that kernel number.
+   Public close releases the alias and its slot. Either traced internal close
+   stub stops the run on that alias because it cannot clear the routing bit.
+   Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies a snapshot
+   using positional reads and `mprotect`, without modeling later changes or truncation.
+   Shared and writable routed mappings stop the run before returning a pointer.
    Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The shim does not
    catch libc-internal calls. See **What interception does not cover** below.
    The armed library also routes public `getcwd` and virtual shared `flock`
@@ -1000,7 +1004,18 @@ before returning. Launch requires explicit `LocalDevelopment` or
 `NfsClientFsync` persistence, stdio descriptors only, absolute executable/cwd,
 and non-empty argv. A backend accepts one run, including after termination.
 The caller must rewrite ordinary-volume write-intent opens before resuming.
+Routed regular files support public `lseek` and `pread` through the armed
+interposer. The ABI reads the signed displacement or explicit offset, checks
+the descriptor and output range, and leaves kernel descriptors to libc.
+This adds no breakpoints for internal or direct system calls.
+
 Local operations selected for native devfs handling retain the kernel result.
+In routed runs, a selected character device opens through a temporary directory
+descriptor. The provider checks its device and inode, moves it to free the
+lowest descriptor, opens one leaf with no final link following, and closes the
+directory before returning the kernel result. Sibling threads remain stopped.
+The directory needs a spare descriptor; failure to verify or release it stops
+the run. The profile does not grant writes by path prefix.
 
 `mounts.rs` captures the mount table with `getmntinfo(MNT_NOWAIT)` and copies
 the filesystem names, flags and mount-point bytes immediately. Local preparation
@@ -1382,8 +1397,10 @@ compare direct calls with supervised launches. Both self-hosted jobs install
 The local cases check child exit 37, native errors and named refusals.
 A run-only binary or link to a binary must return `ENOENT` and let the
 local caller continue. A run-only link to a script must stop the run by name.
-The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. Shell launches
-reach the known `/dev/tty` refusal. The run-only binary or directory must end the run
+The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. The four script
+cases check native output and exit status: direct and linked exec exit 37;
+spawn with or without file actions waits for 37 and exits zero.
+The run-only binary or directory must end the run
 with the missing `twin source` error. Both suites check that an unchanged
 host binary runs and a replacement is refused. With the same script,
 the unchanged `true` interpreter exits zero; replacing it or creating it

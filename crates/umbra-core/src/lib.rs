@@ -494,6 +494,15 @@ pub enum FsOp {
         /// Fd.
         fd: TracedFd,
     },
+    /// Seek.
+    Seek {
+        /// Descriptor.
+        fd: TracedFd,
+        /// Offset.
+        delta: i64,
+        /// Origin.
+        whence: i32,
+    },
     /// Get cwd.
     GetCwd,
     /// Read link.
@@ -1210,9 +1219,10 @@ pub struct LaunchPolicy {
     /// tracee lifetime rather than only at the instant one is allocated. POSIX
     /// requires `open` to return the lowest free number, so "this number is free
     /// now" is not an invariant: a later real `open` can legitimately be handed
-    /// it. Fencing the kernel's range instead makes the two ranges disjoint by
-    /// construction -- the kernel never returns a number at or above the limit,
-    /// and the interposer allocates only at or above it.
+    /// it. The kernel cannot allocate at or above the fence. Ordinary routed
+    /// allocations start there. A public `dup2` to a lower number instead
+    /// reserves that kernel slot with a pipe read end. A bypass of the routed
+    /// wrappers and traced stubs can see that pipe instead of `EBADF`.
     ///
     /// **Lowering the hard limit is the load-bearing half.** With only the soft
     /// limit lowered the tracee can raise it back and walk into the virtual
@@ -1220,27 +1230,25 @@ pub struct LaunchPolicy {
     /// soft limit above it answers `EINVAL`. The bound survives `fork` and
     /// `exec`.
     ///
-    /// The cost is stated rather than hidden: the tracee may hold at most this
-    /// many descriptors, `getrlimit` and `sysconf(_SC_OPEN_MAX)` report it, and a
-    /// program wanting more is refused `EMFILE` -- an honest POSIX answer. It
-    /// also fails *closed* for everything umbra does not implement: a virtual
-    /// descriptor is not a kernel object, so `lseek`, `dup`, unsupported `fcntl` commands, `mmap`,
-    /// `fsync` and `ftruncate` on one receive `EBADF` from the kernel rather
-    /// than a plausible wrong answer.
+    /// The kernel limit is visible through `getrlimit` and `sysconf(_SC_OPEN_MAX)`.
+    /// Exhausting kernel slots gives `EMFILE`. Kernel calls such as `pwrite` or
+    /// `fsync` on high routed numbers get `EBADF`: no kernel object exists there.
     ///
-    /// Public dyld-bound `fcntl(F_GETFD)` is served by the armed interposer:
-    /// it queries descriptor-local `close_on_exec` without a pathname lookup.
-    /// Other fcntl commands and libc-internal fcntl calls retain their native
-    /// path; no fcntl kernel stub is breakpointed.
+    /// Public `dup` and `dup2` share the open description, clear close-on-exec
+    /// on the new descriptor and leave a live self-duplication unchanged.
+    /// On routed regular files `lseek` sets the shared offset; `pread` leaves
+    /// it alone. Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies
+    /// a snapshot. Later changes and truncation are not modeled. Shared or
+    /// writable file mappings stop the run.
     ///
-    /// **`fstat` is deliberately not in that list, and used to be.** It is
+    /// Public `fcntl` serves descriptor-local `F_GETFD`, the recorded logical
+    /// path for `F_GETPATH` and an unlocked `F_GETLK` result because routed
+    /// record locks cannot be acquired. No fcntl kernel stub is breakpointed.
+    ///
+    /// Libsystem's own calls can bypass dyld interposition. `fstat` is
     /// served: `fstat`(339) and `__fstat`(189) are breakpointed libc stubs,
     /// resolved against the descriptor's logical object and encoded back into
-    /// the tracee. It is *not* one of the interposer's functions -- libsystem
-    /// calls its own, where `DYLD_INTERPOSE` cannot reach -- which is why the
-    /// sentence above says "everything umbra does not implement" rather than
-    /// "everything the interposer does not implement": the two sets stopped
-    /// being the same set once calls were routed at the stub. `fchdir`(13),
+    /// the tracee. `fchdir`(13),
     /// `chdir`(12), `getattrlistbulk`(461) and both `close` forms are served the
     /// same way. The authoritative list is `abi::TRACED_STUBS`; this comment
     /// names the shape, not the membership.

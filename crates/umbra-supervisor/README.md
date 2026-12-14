@@ -421,9 +421,19 @@ model, and no backend emits it today.
 What this is not: the whole of a POSIX open file description. It shares the
 regular-file position. A routed directory's enumeration cursor is still kept
 per process by the overlay (#194); `O_CLOFORK` is not decoded, so a
-close-on-fork routed descriptor is still inherited (#195); and the dup family
-is not routed at all (`dup`, `dup2` and the `fcntl` duplication commands reach the kernel and answer
-`EBADF`).
+close-on-fork routed descriptor is still inherited (#195); `fcntl` duplication still fails with `EBADF`.
+
+Public `dup` and `dup2` share the source description. Replacement releases the
+target's old reference. In one process, duplicates also share the directory
+listing position through EOF, including across exec when both survive. The new descriptor clears close-on-exec; duplicating
+onto itself leaves its flags intact. For a routed source and a target below
+4096, the interposer reserves the kernel slot with a pipe read end. The
+supervisor tracks the alias in the process descriptor table. Public close
+releases the binding and reservation and clears the routing bit. Either traced
+internal close stub stops the run on this alias before partial release. Exec and
+spawn (plain or packed) with an active low alias are refused because a new image loses the
+interposer's alias set. The public write and restore sequence is tested;
+libc-internal writes and concurrent replacement are outside that result.
 
 **The ordering contract a shared position depends on.** A routed operation reads
 the position at its entry and advances it at its exit, after the outcome is
@@ -533,8 +543,19 @@ In local mode,
 resolved devfs operations go to the program's kernel before namespace preparation:
 no operation ID, shadow mutation or journal record is created. The sandbox grants
 writes to the run root and devfs objects by filesystem name, without a `/dev`
-path grant. Ordinary mounts nested under devfs remain ordinary. Routed devfs
-operations retain the existing base refusals (Refs #244).
+path grant. Ordinary mounts nested under devfs remain ordinary. Selected routed opens of a
+single resolved devfs character device use a kernel descriptor below the fence.
+This handoff excludes relative paths from a directory descriptor.
+A public open delegates once to the matching native stub on the same thread.
+The supervisor compares the path and flags and uses the resolved operand.
+The device needs no virtual descriptor or journal operation. This does not
+provide general access to other special files or guarantee shell support.
+
+For routed regular files, successful seeks publish the absolute position to
+all views of the same open description, including those inherited by fork.
+Independent opens keep their own positions. A positional read never advances
+the cursor. If copying the bytes fails, the supervisor observes the error and
+aborts the prepared read before the next request.
 
 The platform captures one mount table before binding a fresh run and captures
 another on local resume. Topology and devfs contents are assumed stable during a run;

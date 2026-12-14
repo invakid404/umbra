@@ -33,6 +33,18 @@ pub mod dirents;
 pub const INTERPOSE_TRAP: u64 = 0x554d_4252;
 /// Shared-lock operation handled on the supervisor open description.
 pub const INTERPOSE_FLOCK: u64 = 8;
+/// Routed seek: descriptor, signed displacement, signed origin.
+pub const INTERPOSE_SEEK: u64 = 9;
+/// Routed positional read: descriptor, buffer, length, signed offset.
+pub const INTERPOSE_PREAD: u64 = 10;
+/// Darwin F_GETPATH: descriptor and caller's MAXPATHLEN buffer.
+pub const INTERPOSE_GETPATH: u64 = 11;
+/// Stop the run for a shared or writable routed mapping.
+pub const INTERPOSE_REFUSE_MAP: u64 = 12;
+/// Duplicate a routed descriptor onto the lowest free virtual number.
+pub const INTERPOSE_DUP: u64 = 13;
+/// Replace a descriptor with another reference to a routed open description.
+pub const INTERPOSE_DUP2: u64 = 14;
 pub mod shutdown;
 
 pub use umbra_core::{

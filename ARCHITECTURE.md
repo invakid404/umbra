@@ -267,7 +267,9 @@ using its stable recorded session. External credentials remain external.
 M1/M1.5 subsequently implemented the Rust tracer, storage backends and overlay copy-up/read-through, byte path/dirfd
 resolution and logical symlinks. The userspace-routing suite now exercises the end-to-end CLI with live Ganesha,
 independent NFS readback and a host journal. The rank-14 SQLx workload still fails
-at SQLite connection setup with `SQLITE_IOERR_READ` (266); a completed journal and
+at connection setup (SQLite 3850, disk I/O error) on fresh and seeded databases.
+Neither store has a lock directory at the observation point or after teardown.
+A completed journal and
 clean writer release do not imply application success. The platform README records
 the repaired `exec-write` path and current qualification boundaries. Remaining work includes
 multithreaded fork, raw vfork, spawn attributes/file actions beyond the qualified

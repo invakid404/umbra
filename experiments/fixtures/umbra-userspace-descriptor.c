@@ -1,46 +1,15 @@
 /*
- * The descriptor fixture: six ways to ask a routed namespace to operate on a
- * descriptor it already handed out, plus one that it answers.
+ * Routed descriptor cases, paired with umbra-userspace-descriptorstd.rs.
+ * Public seek and positional read operate on regular files above the fence.
+ * positions() checks offsets, shared and independent opens, copy-up, errors
+ * and bounded transfers. It reports the first failed condition on stderr.
+ * After a whiteout, the run must stop before END returns to the caller.
+ * device_case() instead requires a kernel descriptor below the fence.
  *
- * Half of a pair. `umbra-userspace-descriptorstd.rs` issues four of the same
- * shapes through `std::fs::File`, and the comparison *is* the point -- see "WHY
- * A PAIR" below. Neither file is worth reading without the other.
- *
- * WHAT THESE CASES MEASURE
- * ------------------------
- * A routed `open` succeeds and returns a descriptor above the 4096 fence -- it
- * is umbra's, not the kernel's. `read` and `write` on that descriptor are
- * served. Six other descriptor-relative calls are **not**: each has no row in
- * `abi::TRACED_STUBS`, so no breakpoint covers it, the call goes to the kernel
- * bare, and the kernel has never heard of the number. The tracee gets
- * `EBADF`(9) -- a plain POSIX answer, delivered to the tracee, with the run
- * surviving and recording its terminal completion.
- *
- *   lseek      `lseek(fd, 0, SEEK_END)` -- 199. The one a reader expects to
- *              work, because a descriptor without a position is not a file
- *              descriptor in any sense a program recognises.
- *   dupfd      `fcntl(fd, F_DUPFD, 0)` -- 92, command 0. The aliasing shape.
- *   ftruncate  `ftruncate(fd, 2)` -- 201. The destructive one, and the only
- *              case here that would change the target's bytes if it worked.
- *   fsync      `fsync(fd)` -- 95. The durability shape, and the one whose
- *              refusal a program is least able to compensate for.
- *   pread      `pread(fd, buf, 4, 0)` -- 153. Positional read; `read` on the
- *              same descriptor is served, so the pair isolates *positional*.
- *   pwrite     `pwrite(fd, "X", 1, 0)` -- 154. Positional write, same logic.
- *   fstat      `fstat(fd, &info)` -- 339. **The served-member control.** It
- *              SUCCEEDS on the very descriptor the six are refused on.
- *
- * WHY THE CONTROL IS THE MOST IMPORTANT CASE IN THE FILE
- * ------------------------------------------------------
- * Without it, six `EBADF`s are consistent with a much duller and much less
- * actionable claim: that descriptor-relative calls simply do not work on a
- * routed descriptor, perhaps because the open did not really route. `fstat` is
- * descriptor-relative, is issued on the same descriptor at the same point in
- * the same run, and is **answered**. That makes the six refusals a statement
- * about `TRACED_STUBS` *membership* -- one call site per row, and these six
- * have no row -- rather than about descriptors. It is also the non-vacuity
- * proof for the whole slice, and a stronger one than a mutation probe because
- * it runs in the **unmutated** job.
+ * Four calls still reach a kernel that cannot use a routed descriptor:
+ * F_DUPFD, ftruncate, fsync and pwrite. Their shared reporting path checks
+ * EBADF and continued routing. The fstat control on the same kind of file
+ * succeeds. The harness also reads the stored bytes independently.
  *
  * WHY A PAIR, AND WHY NOT AN ARGV MODE IN AN EXISTING FIXTURE
  * -----------------------------------------------------------
@@ -66,11 +35,7 @@
  * shipped fixtures are the suite's controls and are not edited to carry new
  * claims.
  *
- * ONE BINARY WITH ARGV MODES, NOT SEVEN BINARIES. Seven would need seven
- * `fixture_binary` names, seven `UMBRA_*_PATH` variables and seven launchers to
- * express one disposition that measured identically six times out of six.
- * `umbra-userspace-edges.c` is the tree's own demonstration that one
- * argv-dispatched binary scales to nineteen call sites.
+ * All cases share one binary and select their operation by name.
  *
  * THE FENCE GUARD, AND WHY EVERY CASE HAS ONE
  * --------------------------------------------
@@ -106,12 +71,8 @@
  * through two different paths, and a disagreement between them would be a
  * finding in its own right.
  *
- * NO DIAGNOSTIC OUTPUT, DELIBERATELY. `umbra-userspace-toy.c:21-27`'s reason: a
- * traced tracee inherits the platform provider's standard output and providers
- * are spawned with it closed, so nothing printed here is readable by any
- * harness. The verdict travels in the exit status, and unlike the append pair's
- * two refused cases the verdict here is this program's own -- the tracee is
- * resumed and does report one.
+ * The following status codes describe the refusal and metadata cases.
+ * Device checks use 149-158; returning from whiteout END gives 159.
  *
  * EXIT CODES
  * ----------
@@ -124,9 +85,7 @@
  * in: the blocks ascend 70s, 90s-100s, 110s, 120s, 130s, and now 140s. The
  * qualifier is load-bearing twice over. 10-69 is entirely unused, so 140 is
  * emphatically not the first free decade; and 135-139 *is* free, but a block
- * starting mid-decade would be the first here to do so, which
- * `umbra-userspace-append.c`'s header explicitly declines as a precedent. 149
- * is left free: the block is allocated to the codes the cases can actually
+ * starting mid-decade would split the group.
  * produce and no spare is pre-spent.
  *
  * Shared code-for-code with `umbra-userspace-descriptorstd.rs`, which is the
@@ -222,8 +181,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <spawn.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <sys/attr.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -349,9 +314,9 @@ static int survived(const char *path, const char *case_name) {
  * Report what a primitive that was expected to be refused actually did, and
  * check the two halves of the boundedness invariant when it was refused.
  *
- * Shared by all seven cases, because the reporting is the delicate part and
+ * Shared by all five refusal and control cases, because the reporting is the delicate part and
  * must not drift between them: a *successful* primitive is 141 -- the alarm for
- * six of the cases and the expected status for the control -- a failure with an
+ * four of the cases and the expected status for the control -- a failure with an
  * errno other than `EBADF` is a disposition change worth its own code, and a
  * failure without an errno must never read as success.
  *
@@ -382,10 +347,10 @@ static int report(const char *path, const char *case_name, long result, int answ
 }
 
 /*
- * Everything the seven cases share: the unrelated kernel descriptor's state,
+ * Everything the refusal and metadata cases share: the unrelated kernel descriptor's state,
  * the pre-refusal sentinel, the target, and the routed open behind the fence.
  *
- * Kept in one function rather than repeated seven times because a case that
+ * Kept in one function rather than repeated for each case because a case that
  * differed here by accident would be measuring something other than its
  * primitive, and the whole slice turns on all seven reaching the identical
  * state before the one call that distinguishes them.
@@ -435,6 +400,268 @@ static int prepare(const char *path, const char *case_name, int *fence_before, i
  * the primitive, and the primitive is the first thing the routed descriptor
  * sees after the open that produced it.
  */
+#define CHECK(expr) do {                                                       \
+    errno = 0;                                                                 \
+    if (!(expr)) {                                                             \
+        int saved = errno;                                                     \
+        dprintf(2, "routed: %s failed %s errno=%d\n", case_name, #expr, saved); \
+        return saved ? saved : 151;                                            \
+    }                                                                          \
+} while (0)
+
+extern ssize_t __getdirentries64(int, void *, size_t, off_t *);
+extern int __close_nocancel(int);
+
+/* The Darwin refill packs each of these short names into one 32-byte record. */
+static int next_name(int fd, const char *expected) {
+    char record[32] = {0};
+    off_t pos = 0;
+    ssize_t n = __getdirentries64(fd, record, sizeof record, &pos);
+    dprintf(2, "routed: dir fd=%d bytes=%zd name=%.10s expected=%s\n",
+            fd, n, record + 21, expected);
+    return *expected ? n == sizeof record && !memcmp(record + 21, expected, strlen(expected) + 1)
+                     : n == 0;
+}
+
+static int positions(const char *path, const char *case_name) {
+    char seed[1024], b[16];
+    CHECK(!sibling(seed, sizeof seed, path, "seed.txt"));
+    int fence = fcntl(2, F_GETFD);
+    CHECK(fence >= 0);
+    CHECK(!sentinel(path, case_name, "live"));
+    int base = !strcmp(case_name, "copy") || !strcmp(case_name, "whiteout") ||
+               !strcmp(case_name, "chunks");
+    int extra = !strncmp(case_name, "dup", 3) ? O_CLOEXEC : 0;
+    int fd = open(seed, (base ? O_RDONLY : O_RDWR) | extra);
+    CHECK(fd >= 4096);
+    if (!strcmp(case_name, "dirseek") || !strcmp(case_name, "dirpread")) {
+        int dir = open("base", O_RDONLY | O_DIRECTORY);
+        CHECK(dir >= 4096);
+        int child = open("base/child", O_CREAT | O_WRONLY, 0600);
+        CHECK(child >= 4096 && write(child, "x", 1) == 1 && !close(child));
+        dprintf(2, "routed: %s after materialization\n", case_name);
+        if (!strcmp(case_name, "dirseek")) {
+            CHECK(lseek(dir, 0, SEEK_CUR) == -1 && errno == EBADF);
+        } else {
+            CHECK(pread(dir, b, 1, 0) == -1 && errno == EISDIR);
+        }
+        CHECK(!close(dir) && pread(fd, b, 1, 0) == 1 && *b == 's');
+    } else if (!strcmp(case_name, "devdir") || !strcmp(case_name, "devfddir")) {
+        const char *path = !strcmp(case_name, "devdir") ? "/dev" : "/dev/fd";
+        dprintf(2, "routed: %s before directory open\n", case_name);
+        int dir = open(path, O_RDONLY | O_DIRECTORY);
+        CHECK(dir >= 4096 && !close(dir));
+    } else if (!strcmp(case_name, "aliasclose") || !strcmp(case_name, "aliaspublic")) {
+        int slot = dup(2);
+        CHECK(slot >= 0 && slot < 4096 && dup2(fd, slot) == slot);
+        if (!strcmp(case_name, "aliasclose")) {
+            dprintf(2, "routed: aliasclose before internal close slot=%d\n", slot);
+            CHECK(__close_nocancel(slot) == 0);
+        } else {
+            CHECK(close(slot) == 0);
+        }
+        int restored = dup(2);
+        int flags = fcntl(restored, F_GETFD);
+        dprintf(2, "routed: %s kernel reuse=%d expected=%d flags=%d\n",
+                case_name, restored, slot, flags);
+        CHECK(restored == slot && flags == 0 && !close(restored));
+    } else if (!strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2")) {
+        CHECK(!mkdir("list", 0700));
+        CHECK(!close(open("list/a", O_CREAT | O_WRONLY, 0600)));
+        CHECK(!close(open("list/b", O_CREAT | O_WRONLY, 0600)));
+        int replace = !strcmp(case_name, "dirdup2");
+        for (int drained = 0; drained <= 1; ++drained) {
+            int a = open("list", O_RDONLY | O_DIRECTORY);
+            int bfd = replace ? open("list", O_RDONLY | O_DIRECTORY) : -1;
+            CHECK(a >= 4096);
+            if (replace) {
+                CHECK(bfd >= 4096 && next_name(bfd, "."));
+                if (!drained)
+                    CHECK(next_name(bfd, "..") && next_name(bfd, "a") &&
+                          next_name(bfd, "b") && next_name(bfd, ""));
+            }
+            CHECK(next_name(a, ".") && next_name(a, "..") && next_name(a, "a"));
+            if (drained) CHECK(next_name(a, "b") && next_name(a, ""));
+            int alias = replace ? dup2(a, bfd) : dup(a);
+            CHECK(alias >= 4096 && (!replace || alias == bfd));
+            if (!drained) CHECK(next_name(alias, "b"));
+            CHECK(next_name(a, "") && !close(a));
+            CHECK(next_name(alias, "") && !close(alias));
+        }
+    } else if (!strcmp(case_name, "dup2")) {
+        int target = open(seed, O_RDONLY | O_CLOEXEC);
+        CHECK(target >= 4096 && target != fd);
+        CHECK(lseek(fd, 3, SEEK_SET) == 3);
+        CHECK(dup2(fd, target) == target);
+        CHECK(dup2(fd, fd) == fd && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+        CHECK(fcntl(target, F_GETFD) == 0);
+        CHECK(read(target, b, 1) == 1 && *b == 'd' && lseek(fd, 0, SEEK_CUR) == 4);
+        CHECK(!close(fd) && dup2(fd, target) == -1 && errno == EBADF);
+        CHECK(read(target, b, 1) == 1 && *b == '\n');
+        fd = target;
+    } else if (!strcmp(case_name, "redirect")) {
+        int saved_out = fcntl(1, F_DUPFD, 10);
+        CHECK(saved_out >= 10 && saved_out < 4096);
+        CHECK(dup2(fd, 1) == 1);
+        CHECK(fcntl(1, F_GETFD) == 0 && !close(fd));
+        CHECK(write(1, "X", 1) == 1 && lseek(1, 0, SEEK_CUR) == 1);
+        CHECK(dup2(saved_out, 1) == 1 && !close(saved_out));
+        fd = open(seed, O_RDONLY);
+        CHECK(fd >= 4096 && read(fd, b, 5) == 5 && !memcmp(b, "Xeed\n", 5));
+    } else if (!strcmp(case_name, "dup")) {
+        CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+        CHECK(lseek(fd, 1, SEEK_SET) == 1);
+        int alias;
+        CHECK((alias = dup(fd)) >= 4096 && alias != fd);
+        CHECK(fcntl(alias, F_GETFD) == 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+        CHECK(read(alias, b, 1) == 1 && *b == 'e');
+        CHECK(lseek(fd, 0, SEEK_CUR) == 2);
+        CHECK(lseek(fd, 3, SEEK_SET) == 3 && read(alias, b, 1) == 1 && *b == 'd');
+        CHECK(!close(alias) && dup(alias) == -1 && errno == EBADF);
+        CHECK(read(fd, b, 1) == 1 && *b == '\n');
+    } else if (!strcmp(case_name, "map")) {
+        CHECK(lseek(fd, 2, SEEK_SET) == 2);
+        const char *map;
+        CHECK((map = mmap(NULL, 5, PROT_READ, MAP_PRIVATE, fd, 0)) != MAP_FAILED);
+        CHECK(!memcmp(map, "seed\n", 5));
+        CHECK(lseek(fd, 0, SEEK_CUR) == 2);
+        CHECK(!munmap((void *)map, 5));
+    } else if (!strcmp(case_name, "mapshared") || !strcmp(case_name, "mapwrite")) {
+        int shared = !strcmp(case_name, "mapshared");
+        dprintf(2, "routed: %s before mmap\n", case_name);
+        void *map = mmap(NULL, 5, shared ? PROT_READ : PROT_READ | PROT_WRITE,
+                         shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+        dprintf(2, "routed: %s returned failed=%d errno=%d\n", case_name, map == MAP_FAILED, errno);
+        return 160;
+    } else if (!strcmp(case_name, "getpath")) {
+        char name[1024];
+        memset(name, 0xff, sizeof name);
+        CHECK(!fcntl(fd, F_GETPATH, name));
+        CHECK(!memcmp(name, seed, strlen(seed) + 1));
+        CHECK(fcntl(fd, F_GETPATH, (void *)1) == -1 && errno == EFAULT);
+        int dir = open(".", O_RDONLY | O_DIRECTORY);
+        CHECK(dir >= 4096 && !fcntl(dir, F_GETPATH, name));
+        size_t length = strrchr(seed, '/') - seed;
+        CHECK(!memcmp(name, seed, length) && !name[length]);
+        CHECK(!close(dir));
+        CHECK(fcntl(dir, F_GETPATH, name) == -1 && errno == EBADF);
+    } else if (!strcmp(case_name, "getlk")) {
+        struct flock q = {.l_start = 0, .l_len = 1, .l_type = F_WRLCK, .l_whence = SEEK_SET};
+        CHECK(!fcntl(fd, F_GETLK, &q));
+        CHECK(q.l_type == F_UNLCK && q.l_len == 1);
+        q.l_type = F_WRLCK;
+        CHECK(fcntl(fd, F_SETLK, &q) == -1 && errno == EBADF);
+        CHECK(!fcntl(fd, F_GETLK, &q) && q.l_type == F_UNLCK);
+        CHECK(fcntl(fd, F_GETLK, (void *)1) == -1 && errno == EFAULT);
+        int stale = open(seed, O_RDONLY);
+        CHECK(stale >= 4096 && !close(stale));
+        CHECK(fcntl(stale, F_GETLK, &q) == -1 && errno == EBADF);
+    } else if (!strcmp(case_name, "whiteout")) {
+        CHECK(!unlinkat(AT_FDCWD, seed, 0));
+        dprintf(2, "routed: whiteout before END\n");
+        off_t n = lseek(fd, 0, SEEK_END);
+        dprintf(2, "routed: whiteout returned %lld errno=%d\n", (long long)n, errno);
+        return 159;
+    } else if (!strcmp(case_name, "copy")) {
+        int writer = open(seed, O_RDWR);
+        CHECK(writer >= 4096 && write(writer, "Xeed\n!", 6) == 6 && !close(writer));
+        off_t end = lseek(fd, 0, SEEK_END);
+        dprintf(2, "routed: copy END=%lld\n", (long long)end);
+        CHECK(end == 6);
+        CHECK(pread(fd, b, 1, 0) == 1 && *b == 'X');
+    } else if (!strcmp(case_name, "chunks")) {
+        static unsigned char data[2097152];
+        CHECK(read(fd, b, 1) == 1 && *b == 0);
+        size_t used = 0;
+        while (used < sizeof data) {
+            ssize_t n;
+            CHECK((n = pread(fd, data + used, sizeof data - used, 2 + used)) > 0);
+            CHECK((size_t)n <= sizeof data - used);
+            if (!used) CHECK(n == 1048572);
+            used += n;
+        }
+        for (size_t i = 0; i < used; i++) CHECK(data[i] == (i + 2) % 251);
+        CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+        CHECK(read(fd, b, 1) == 1 && *b == 1);
+    } else if (!strcmp(case_name, "badbuf")) {
+        CHECK(read(fd, b, 1) == 1 && *b == 's');
+        void *ro = mmap(NULL, 4096, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK(ro != MAP_FAILED);
+        void *bad[] = {NULL, (void *)1, ro};
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            CHECK(pread(fd, bad[i], 1, 2) == -1 && errno == EFAULT);
+            CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+            CHECK(pread(fd, b, 1, 3) == 1 && *b == 'd');
+        }
+        CHECK(*(volatile char *)ro == 0 && !munmap(ro, 4096));
+        CHECK(read(fd, b, 1) == 1 && *b == 'e');
+    } else if (!strcmp(case_name, "pread")) {
+        CHECK(read(fd, b, 1) == 1 && *b == 's');
+        CHECK(pread(fd, b, 1, 3) == 1 && *b == 'd');
+        CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+        CHECK(pread(fd, b, 9, 3) == 2 && !memcmp(b, "d\n", 2));
+        CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+        CHECK(pread(fd, b, 1, 5) == 0);
+        CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+        CHECK(pread(fd, b, 1, -1) == -1 && errno == EINVAL);
+        CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+        CHECK(read(fd, b, 1) == 1 && *b == 'e');
+        int w = open(seed, O_WRONLY);
+        CHECK(w >= 4096 && pread(w, b, 1, 0) == -1 && errno == EBADF);
+        CHECK(lseek(w, 0, SEEK_END) == 5 && !close(w));
+        int dir = open(".", O_RDONLY | O_DIRECTORY);
+        CHECK(dir >= 4096 && pread(dir, b, 1, 0) == -1 && errno == EISDIR);
+        CHECK(lseek(dir, 0, SEEK_CUR) == -1 && errno == EBADF);
+        CHECK(!close(dir));
+    } else if (!strcmp(case_name, "lseek")) {
+        CHECK(lseek(fd, 0, SEEK_END) == 5);
+        CHECK(read(fd, b, 1) == 0);
+        CHECK(lseek(fd, 0, SEEK_SET) == 0);
+        CHECK(read(fd, b, 1) == 1 && *b == 's');
+        CHECK(lseek(fd, 2, SEEK_CUR) == 3);
+        CHECK(lseek(fd, -4, SEEK_CUR) == -1 && errno == EINVAL);
+        CHECK(lseek(fd, 0, 66) == -1 && errno == EINVAL);
+        CHECK(lseek(fd, INT64_MAX, SEEK_CUR) == -1 && errno == EOVERFLOW);
+        CHECK(lseek(fd, 0, SEEK_DATA) == -1 && errno == ENOTSUP);
+        CHECK(lseek(fd, 0, SEEK_HOLE) == -1 && errno == ENOTSUP);
+        CHECK(lseek(fd, 0, SEEK_CUR) == 3);
+        CHECK(read(fd, b, 1) == 1 && *b == 'd');
+        char target[1024];
+        CHECK(!derive(target, sizeof target, path, ".grow"));
+        int g = open(target, O_RDWR | O_CREAT | O_EXCL, 0600);
+        CHECK(g >= 4096 && write(g, "abcd", 4) == 4);
+        CHECK(lseek(g, -2, SEEK_END) == 2 && write(g, "XYZ", 3) == 3);
+        CHECK(lseek(g, 0, SEEK_END) == 5);
+        CHECK(lseek(g, 3, SEEK_END) == 8 && write(g, "!", 1) == 1);
+        CHECK(lseek(g, 0, SEEK_END) == 9 && !close(g));
+    } else {
+        CHECK(lseek(fd, 1, SEEK_SET) == 1);
+        int other = open(seed, O_RDONLY);
+        CHECK(other >= 4096);
+        int pipefd[2], status;
+        CHECK(!pipe(pipefd));
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            close(pipefd[0]);
+            CHECK(lseek(fd, 3, SEEK_SET) == 3);
+            CHECK(pread(fd, b, 1, 0) == 1 && *b == 's');
+            CHECK(write(pipefd[1], "!", 1) == 1);
+            _exit(0);
+        }
+        close(pipefd[1]);
+        CHECK(read(pipefd[0], b, 1) == 1 && *b == '!');
+        CHECK(waitpid(child, &status, 0) == child && status == 0);
+        CHECK(read(fd, b, 1) == 1 && *b == 'd');
+        CHECK(read(other, b, 1) == 1 && *b == 's');
+        CHECK(!close(other) && !close(pipefd[0]));
+    }
+    CHECK(!close(fd) && fcntl(2, F_GETFD) == fence);
+    CHECK(!survived(path, case_name));
+    dprintf(2, "routed: %s position checked\n", case_name);
+    return 0;
+}
+
 static int run_case(const char *path, const char *case_name) {
     int fence_before = -1;
     int fd = -1;
@@ -443,20 +670,15 @@ static int run_case(const char *path, const char *case_name) {
         return failure;
     }
 
-    char buffer[8];
     struct stat info;
     long result = -1;
     errno = 0;
-    if (strcmp(case_name, "lseek") == 0) {
-        result = (long)lseek(fd, 0, SEEK_END);
-    } else if (strcmp(case_name, "dupfd") == 0) {
+    if (strcmp(case_name, "dupfd") == 0) {
         result = (long)fcntl(fd, F_DUPFD, 0);
     } else if (strcmp(case_name, "ftruncate") == 0) {
         result = (long)ftruncate(fd, 2);
     } else if (strcmp(case_name, "fsync") == 0) {
         result = (long)fsync(fd);
-    } else if (strcmp(case_name, "pread") == 0) {
-        result = (long)pread(fd, buffer, 4, 0);
     } else if (strcmp(case_name, "pwrite") == 0) {
         result = (long)pwrite(fd, "X", 1, 0);
     } else if (strcmp(case_name, "fstat") == 0) {
@@ -480,14 +702,182 @@ static int run_case(const char *path, const char *case_name) {
     return verdict;
 }
 
+/* The public open and the openat stub enter the supervisor differently. */
+static int device_case(const char *path, const char *name) {
+    int random = strcmp(name, "dev_random") == 0;
+    const char *device = random ? "/dev/urandom" : "/dev/null";
+    int access = random ? O_RDONLY : O_RDWR;
+    int flags = access | O_CLOEXEC;
+    char bytes[16];
+    if (sentinel(path, name, "live")) return 144;
+    if (!strcmp(name, "dev_missing_parent")) {
+        const char *missing = "/dev/umbra-absent-directory/child";
+        dprintf(2, "routed: %s opening %s\n", name, missing);
+        int result = open(missing, O_RDONLY);
+        int error = errno;
+        dprintf(2, "routed: %s result=%d errno=%d\n", name, result, error);
+        if (result != -1 || error != ENOENT) return 156;
+        if (sentinel(path, name, "success") || sentinel(path, name, "failure")) return 155;
+        return survived(path, name);
+    }
+    int lowest = dup(2);
+    if (lowest < 0 || close(lowest)) return 149;
+    int fd = random ? open(device, flags) : openat(AT_FDCWD, device, flags);
+    if (fd < 0 || fd >= 4096 || fcntl(fd, F_GETFD) != FD_CLOEXEC ||
+        (fcntl(fd, F_GETFL) & O_ACCMODE) != access) return 150;
+    if (fd != lowest) return 157;
+    if (read(fd, bytes, sizeof bytes) != (random ? (ssize_t)sizeof bytes : 0))
+        return 151;
+    if (!random && write(fd, "null", 4) != 4) return 152;
+    if (close(fd) || sentinel(path, name, "success")) return 153;
+
+    if (open(device, O_RDONLY | O_DIRECTORY) != -1 || errno != ENOTDIR)
+        return 154;
+    if (sentinel(path, name, "failure")) return 155;
+    if (open("/dev/umbra-absent-device", O_RDONLY) != -1 || errno != ENOENT)
+        return 156;
+    if (!random) {
+        fd = open(device, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        if (fd != lowest || fcntl(fd, F_GETFD) != 0 || write(fd, "x", 1) != 1 ||
+            close(fd)) return 158;
+    }
+    return survived(path, name);
+}
+
+static int bulk_remainder(int a, int b, int consumed_a) {
+    const char *case_name = "dirbulk";
+    struct attrlist attrs = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_FILEID | ATTR_CMN_OBJTYPE |
+                      ATTR_CMN_DEVID | ATTR_CMN_NAME, .fileattr = ATTR_FILE_LINKCOUNT};
+    char buf[4096] = {0};
+    int count = getattrlistbulk(b, &attrs, buf, sizeof buf, FSOPT_PACK_INVAL_ATTRS);
+    dprintf(2, "routed: dirbulk count=%d\n", count);
+    CHECK(count == 2 - consumed_a);
+    size_t pos = 0;
+    for (int i = 0; i < count; ++i) {
+        uint32_t len;
+        attrreference_t name;
+        size_t ref = sizeof len + sizeof(attribute_set_t);
+        CHECK(sizeof buf - pos >= ref + sizeof name);
+        memcpy(&len, buf + pos, sizeof len);
+        memcpy(&name, buf + pos + ref, sizeof name);
+        CHECK(len <= sizeof buf - pos && name.attr_dataoffset > 0 &&
+              ref + name.attr_dataoffset + 2 <= len && name.attr_length == 2);
+        const char *text = buf + pos + ref + name.attr_dataoffset;
+        dprintf(2, "routed: dirbulk name=%.2s\n", text);
+        CHECK(!memcmp(text, (i || consumed_a) ? "b" : "a", 2));
+        pos += len;
+    }
+    CHECK(next_name(a, ""));
+    CHECK(getattrlistbulk(b, &attrs, buf, sizeof buf, FSOPT_PACK_INVAL_ATTRS) == 0);
+    return 0;
+}
+
+static int listing_alias(const char *case_name, const char *path, const char *program) {
+    CHECK(!sentinel(path, case_name, "live"));
+    int seed = open("seed.txt", O_RDWR);
+    CHECK(seed >= 4096 && !close(seed));
+    CHECK(!mkdir("list", 0700));
+    CHECK(!close(open("list/a", O_CREAT | O_WRONLY, 0600)));
+    CHECK(!close(open("list/b", O_CREAT | O_WRONLY, 0600)));
+    int a = open("list", O_RDONLY | O_DIRECTORY);
+    CHECK(a >= 4096);
+    int bulk = !strcmp(case_name, "dirbulk");
+    if (bulk) CHECK(next_name(a, "."));
+    int b = dup(a);
+    dprintf(2, "routed: %s source=%d alias=%d\n", case_name, a, b);
+    CHECK(b >= 4096);
+    if (!bulk) {
+        CHECK(next_name(a, "."));
+        char left[16], right[16];
+        snprintf(left, sizeof left, "%d", a);
+        snprintf(right, sizeof right, "%d", b);
+        execl(program, program, "afterexec", path, left, right, (char *)NULL);
+        CHECK(0);
+    }
+    CHECK(!bulk_remainder(a, b, 0));
+    CHECK(!close(a) && !close(b));
+    a = open("list", O_RDONLY | O_DIRECTORY);
+    CHECK(a >= 4096 && next_name(a, ".") && next_name(a, "..") && next_name(a, "a"));
+    b = dup(a);
+    CHECK(b >= 4096 && !bulk_remainder(a, b, 1));
+    CHECK(!close(a) && !close(b) && !survived(path, case_name));
+    dprintf(2, "routed: dirbulk position checked\n");
+    return 0;
+}
+
+static int low_spawn(char *binary) {
+    const char *case_name = "lowspawn";
+    int fd = open("seed.txt", O_RDONLY);
+    CHECK(fd >= 0 && dup2(fd, 19) == 19);
+    int copy = dup(19);
+    CHECK(copy >= 0);
+    char byte;
+    CHECK(read(fd, &byte, 1) == 1 && byte == 'a');
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(read(19, &byte, 1) == 1 && byte == 'b');
+        CHECK(read(copy, &byte, 1) == 1 && byte == 'c');
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    CHECK(read(fd, &byte, 1) == 1 && byte == 'd');
+    dprintf(2, "routed: lowspawn fork b c parent d\n");
+
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    CHECK(read(fd, &byte, 1) == 1 && byte == 'a');
+    char *args[] = {binary, "read19", NULL};
+    extern char **environ;
+    CHECK(!posix_spawn(&pid, binary, NULL, NULL, args, environ));
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "lowspawn"))
+        return low_spawn(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "read19")) {
+        char byte;
+        ssize_t n = read(19, &byte, 1);
+        dprintf(2, "routed: lowspawn read19 bytes=%zd\n", n);
+        return !(n == 1 && byte == 'b');
+    }
+    if (argc == 4 && (!strcmp(argv[1], "dirbulk") || !strcmp(argv[1], "direxec")))
+        return listing_alias(argv[1], argv[3], argv[2]);
+    if (argc == 5 && !strcmp(argv[1], "afterexec")) {
+        const char *case_name = "direxec";
+        int a = atoi(argv[3]), b = atoi(argv[4]);
+        CHECK(next_name(b, ".."));
+        CHECK(next_name(a, "a") && next_name(b, "b") && next_name(a, ""));
+        CHECK(!close(a) && !close(b) && !survived(argv[2], case_name));
+        dprintf(2, "routed: direxec position checked\n");
+        return 0;
+    }
     if (argc != 3) {
         return 140;
     }
     const char *case_name = argv[1];
-    if (strcmp(case_name, "lseek") != 0 && strcmp(case_name, "dupfd") != 0 &&
+    if (!strcmp(case_name, "dev_random") || !strcmp(case_name, "dev_null") ||
+        !strcmp(case_name, "dev_missing_parent"))
+        return device_case(argv[2], case_name);
+    if (!strcmp(case_name, "lseek") || !strcmp(case_name, "pread") ||
+        !strcmp(case_name, "shared") || !strcmp(case_name, "badbuf") ||
+        !strcmp(case_name, "chunks") || !strcmp(case_name, "copy") ||
+        !strcmp(case_name, "getlk") || !strcmp(case_name, "getpath") ||
+        !strcmp(case_name, "map") || !strcmp(case_name, "mapshared") ||
+        !strcmp(case_name, "mapwrite") || !strcmp(case_name, "dup") ||
+        !strcmp(case_name, "dup2") || !strcmp(case_name, "redirect") ||
+        !strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2") ||
+        !strcmp(case_name, "aliasclose") || !strcmp(case_name, "aliaspublic") ||
+        !strcmp(case_name, "devdir") || !strcmp(case_name, "devfddir") ||
+        !strcmp(case_name, "dirseek") || !strcmp(case_name, "dirpread") ||
+        !strcmp(case_name, "whiteout"))
+        return positions(argv[2], case_name);
+    if (strcmp(case_name, "dupfd") != 0 &&
         strcmp(case_name, "ftruncate") != 0 && strcmp(case_name, "fsync") != 0 &&
-        strcmp(case_name, "pread") != 0 && strcmp(case_name, "pwrite") != 0 &&
+        strcmp(case_name, "pwrite") != 0 &&
         strcmp(case_name, "fstat") != 0) {
         return 140;
     }

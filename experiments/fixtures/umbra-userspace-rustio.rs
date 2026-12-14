@@ -384,11 +384,8 @@ fn case_big(destination: &Path) -> i32 {
     // both matter. `std::fs::read` sizes its buffer from the descriptor's
     // metadata alone. `File::read_to_end` goes through
     // `buffer_capacity_required`, which also asks `stream_position()` --
-    // `lseek`(199), which a virtual descriptor refuses with EBADF. Both of its
-    // legs are `.ok()?`, so the hint degrades to `None` and
-    // `default_read_to_end` still reads correctly by probing. Requiring the two
-    // to *agree* is the only thing here that would catch a future `lseek` that
-    // answered a wrong offset instead of refusing outright.
+    // public lseek on a routed descriptor. Compare the bytes from both
+    // wrappers to catch a wrong position or a short transfer.
     let big = sibling(destination, ".big");
     let payload = big_payload();
     if replace(&big, &payload, 104, 104).is_err() {

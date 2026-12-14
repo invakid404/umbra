@@ -10,7 +10,7 @@
 //! This table is what the processes share. It is runtime-only, like
 //! `ProcessTree`, and holds the position and shared lock state, both of
 //! which can change after open. Every other per-OFD field (`object`, `logical_path`,
-//! `directory`, `flags`) is fixed at the open, because no routed operation
+//! `directory`, file status flags) is fixed at the open, because no routed operation
 //! rewrites it and `F_SETFL` is not routed. Those fields can therefore stay
 //! copied in each process's [`umbra_core::FdState`] view without any observable
 //! difference. The views' `offset` is kept equal to the position by the
@@ -23,12 +23,11 @@
 //! **What this shares, and what it does not.** It shares the regular-file
 //! position. It is not the whole of a POSIX open file description:
 //! - a routed directory's enumeration cursor is still kept per process by the
-//!   overlay, keyed by task and exec generation (#194);
+//!   overlay. Within a process duplicates share it, including EOF (#194);
 //! - `O_CLOFORK` is not decoded, so a close-on-fork routed descriptor is still
 //!   inherited (#195);
-//! - the dup family is not routed at all (`dup`, `dup2` and the `fcntl` duplication commands reach the
-//!   kernel and answer `EBADF`). [`OfdTable::share`] is what a routed dup would
-//!   call.
+//! - public `dup` and `dup2` share the description, with a separate
+//!   close-on-exec bit. The fcntl duplication commands are not served.
 use std::collections::{BTreeMap, BTreeSet};
 
 use umbra_core::{ObjectId, TaskId, TracedFd};
@@ -153,8 +152,7 @@ impl OfdTable {
         Ok(())
     }
 
-    /// `to` now refers to the description `from` refers to (fork, spawn, and
-    /// the shape a future routed `dup` would use).
+    /// `to` now refers to the description `from` refers to (fork, spawn, dup and dup2).
     pub(crate) fn share(&mut self, from: Binding, to: Binding) -> Result<(), &'static str> {
         let id = *self
             .bindings
@@ -213,6 +211,22 @@ impl OfdTable {
         binding: Binding,
         count: u64,
     ) -> Result<(u64, Vec<Binding>), &'static str> {
+        self.update_position(binding, |position| position.saturating_add(count))
+    }
+
+    pub(crate) fn seek(
+        &mut self,
+        binding: Binding,
+        position: u64,
+    ) -> Result<(u64, Vec<Binding>), &'static str> {
+        self.update_position(binding, |_| position)
+    }
+
+    fn update_position(
+        &mut self,
+        binding: Binding,
+        update: impl FnOnce(u64) -> u64,
+    ) -> Result<(u64, Vec<Binding>), &'static str> {
         let id = self
             .bindings
             .get(&binding)
@@ -221,7 +235,7 @@ impl OfdTable {
             .ofds
             .get_mut(id)
             .expect("a binding names a live description");
-        ofd.position = ofd.position.saturating_add(count);
+        ofd.position = update(ofd.position);
         Ok((ofd.position, ofd.references.iter().copied().collect()))
     }
 

@@ -5,7 +5,8 @@
  * ------------
  * A dylib umbra loads into the tracee before its first instruction, via
  * DYLD_INSERT_LIBRARIES on the supervised launch. It replaces libc's `open`,
- * `read`, `write`, `close`, public `fcntl(F_GETFD)`, `getcwd` and shared
+ * `read`, `write`, `close`, `lseek`, `pread`, `dup`, `dup2`, `mmap`, public
+ * `fcntl` queries, `getcwd` and shared
  * `flock` with functions that hand routed operations to umbra. It
  * exists so a run can be backed by storage with no kernel-visible path at all --
  * a userspace NFS client -- where rewriting a syscall's path operand has nothing
@@ -120,15 +121,14 @@
  * tracee before exec, and written into this library beside the arming magic. The kernel never allocates a number at or above its
  * own RLIMIT_NOFILE, so the two ranges cannot collide for the lifetime of the
  * process or any descendant, and the tracee cannot move the boundary because the
- * hard limit was lowered too. `read`, `write` and `close` route on exactly that
- * test: below the floor is a kernel descriptor and goes to libc unchanged --
- * which is what keeps writes to inherited stdout and stderr working -- and at or
- * above it is umbra's.
+ * hard limit was lowered too. An explicit dup2 can alias a routed file
+ * below the floor. A pipe read end occupies the slot until close or restore.
+ * Other kernel descriptors pass through unchanged.
  *
  * LIMITS -- read these before assuming an operation is covered
  * ------------------------------------------------------------
  * 1. Public `getcwd` and shared `flock` join the file calls listed above.
- *    Only F_GETFD on an armed virtual descriptor takes fcntl's routed path;
+ *    F_GETFD, F_GETLK and F_GETPATH use the routed fcntl path;
  *    all other fcntl calls tail-branch to libc. Calls internal to libc are
  *    outside that shim's reach; no fcntl kernel stub is breakpointed. "Not
  *    interposed" is not the same as "not routed". umbra still breakpoints the
@@ -150,13 +150,13 @@
  *    not less: every `fstat` in the process reaches a breakpoint, including
  *    libsystem's own on kernel descriptors, so the supervisor applies the same
  *    floor test this file applies to `read`/`write`/`close` before the call is
- *    resolved at all. Below the floor it passes through to the kernel
+ *    resolved at all. Below the floor ordinary kernel descriptors pass through
  *    untouched. Measured: XPC bundle resolution `fstat`s fd 3 during startup
  *    and `cat` `fstat`s fd 1.
  *
  *    What is genuinely refused is the rest of the **descriptor-relative** set:
- *    `lseek`, `dup`, `dup2`, unsupported `fcntl` commands, `ftruncate`, `fsync`, `pread`, `pwrite`,
- *    `readv`, `writev`, `mmap`, the directory-reading calls entry 6 below does
+ *    unsupported `fcntl` commands, `ftruncate`, `fsync`, `pwrite`,
+ *    `readv`, `writev`, the directory-reading calls entry 6 below does
  *    not claim. `openat` with a tracked virtual dirfd is routed through the
  *    tracer's path resolver. A virtual descriptor is not
  *    a kernel object, so these reach the kernel, which does not know the
@@ -164,20 +164,8 @@
  *    refusal, not a wrong answer, and it is why the descriptor fence above is
  *    load-bearing rather than tidy.
  *
- *    The list lost a member, and it also changed **which of the remaining
- *    members a program can reach** -- which is a separate consequence and is
- *    not implied by the first. A program that previously bailed at the refused
- *    `fstat` now gets an answer and proceeds to whatever it calls next, so a
- *    refusal one call further on becomes reachable for the first time.
- *    Measured, on `/bin/cat`: its locale open is routed, so the descriptor is
- *    virtual; `_Read_RuneMagi` `fstat`s it -- previously refused, now answered
- *    -- and then `mmap`s it, which it never used to reach. With that `mmap`
- *    refused EBADF, `cat` still exits 0 with correct bytes and still exits 1
- *    with its own `No such file or directory` on an absent operand, so the
- *    mapping refusal stays fail-closed and the utility does not regress. The
- *    general shape is what matters: routing one member of a refused set moves
- *    the failure point rather than removing it, and the next member has to be
- *    checked rather than assumed unreached.
+ *    Private read-only file mappings are snapshots. A shared or writable
+ *    mapping stops the run, including when requested by a library.
  * 2. A program that reaches the syscall layer directly -- its own `svc`, or a
  *    libc entry point that is not interposed -- is not routed by this file at
  *    all. Nothing here can prevent that, and nothing here claims to: what stops
@@ -205,9 +193,9 @@
  *    are in `TRACED_STUBS`; three of them are *only* there, and `close`(6) is
  *    **both breakpointed and interposed by this file**. That pair is not a
  *    double route and it is the newly interesting fact here: `umbra_close`
- *    traps for a descriptor above the fence and calls the real `close` below
- *    it, and *that* call lands on the breakpoint and is passed straight back
- *    out by the supervisor's floor test. The two layers cover different
+ *    traps for a virtual descriptor. Public close of a low alias releases its routed
+ *    binding before closing the reserved kernel slot. Only the latter reaches
+ *    the real close stub. The two layers cover different
  *    callers -- this file rebinds the executable's call sites, and the
  *    breakpoint catches the intra-library calls `DYLD_INTERPOSE` cannot reach,
  *    which is how `fts` releases its dirfd (through `__close_nocancel`, which
@@ -274,9 +262,13 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 
 /*
@@ -293,12 +285,19 @@
 
 /* Operation codes, in x0. Mirrored by `abi.rs`. */
 #define UMBRA_OP_OPEN 1
+#define UMBRA_DEVICE_OPEN 0x100000000L
 #define UMBRA_OP_READ 2
 #define UMBRA_OP_WRITE 3
 #define UMBRA_OP_CLOSE 4
 #define UMBRA_OP_GETFD 5
 #define UMBRA_OP_GETCWD 6
 #define UMBRA_OP_FLOCK 8
+#define UMBRA_OP_SEEK 9
+#define UMBRA_OP_PREAD 10
+#define UMBRA_OP_GETPATH 11
+#define UMBRA_OP_REFUSE_MAP 12
+#define UMBRA_OP_DUP 13
+#define UMBRA_OP_DUP2 14
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -348,9 +347,14 @@ static int umbra_active(void) { return umbra_control.magic == UMBRA_ARM_MAGIC; }
  * `main`. Do not reintroduce it.
  */
 extern int open(const char *, int, ...);
+extern off_t lseek(int, off_t, int);
+extern ssize_t pread(int, void *, size_t, off_t);
 extern ssize_t read(int, void *, size_t);
 extern ssize_t write(int, const void *, size_t);
 extern int close(int);
+extern int dup(int);
+extern int dup2(int, int);
+extern int pipe(int *);
 extern int fcntl(int, int, ...);
 
 /*
@@ -366,20 +370,24 @@ extern int fcntl(int, int, ...);
  * while the thread is stopped at this instruction; without it the compiler is
  * free to keep a stale copy of those bytes.
  */
-static long umbra_trap(long op, long a1, long a2, long a3, int *failed) {
+static long umbra_trap4(long op, long a1, long a2, long a3, long a4, int *failed) {
     register long x16 __asm__("x16") = UMBRA_TRAP_NUMBER;
     register long x0 __asm__("x0") = op;
     register long x1 __asm__("x1") = a1;
     register long x2 __asm__("x2") = a2;
     register long x3 __asm__("x3") = a3;
-    register long carry __asm__("x4");
+    register long carry __asm__("x4") = a4;
     __asm__ __volatile__("svc #0x80\n\t"
                          "cset x4, cs"
-                         : "+r"(x0), "=r"(carry)
+                         : "+r"(x0), "+r"(carry)
                          : "r"(x16), "r"(x1), "r"(x2), "r"(x3)
                          : "cc", "memory");
     *failed = (int)carry;
     return x0;
+}
+
+static long umbra_trap(long op, long a1, long a2, long a3, int *failed) {
+    return umbra_trap4(op, a1, a2, a3, 0, failed);
 }
 
 /* Translate a trap answer into the POSIX return convention. */
@@ -409,9 +417,14 @@ static long umbra_finish(long value, int failed) {
  * pins this function's text so a change here fails a test that names the Rust
  * twin. Change one, change both.
  */
+/* A dup2 onto a kernel number reserves that slot with a read-only pipe
+ * end. The supervisor owns the binding; this fork-inherited set selects
+ * the public wrapper path. Exec with such a binding is refused. */
+__attribute__((used)) static _Atomic unsigned char umbra_aliases[4096];
+
 static int umbra_owns(int fd) {
     return umbra_active() && fd >= 0 &&
-           (uint64_t)fd >= umbra_control.floor;
+           ((uint64_t)fd >= umbra_control.floor || umbra_aliases[fd]);
 }
 
 /*
@@ -443,7 +456,69 @@ static int umbra_open(const char *path, int flags, ...) {
     int failed = 0;
     long value =
         umbra_trap(UMBRA_OP_OPEN, (long)path, (long)flags, (long)mode, &failed);
+    /* Outside the range of a descriptor. The supervisor owns the resolved
+     * operand and will bind it to this same-image import's open stub. */
+    if (!failed && value == UMBRA_DEVICE_OPEN)
+        return open(path, flags, mode);
     return (int)umbra_finish(value, failed);
+}
+
+static off_t umbra_lseek(int fd, off_t offset, int whence) {
+    if (!umbra_owns(fd)) return lseek(fd, offset, whence);
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_SEEK, fd, offset, whence, &failed);
+    return umbra_finish(value, failed);
+}
+
+static ssize_t umbra_pread(int fd, void *buffer, size_t count, off_t offset) {
+    if (!umbra_owns(fd)) return pread(fd, buffer, count, offset);
+    int failed = 0;
+    long value = umbra_trap4(UMBRA_OP_PREAD, fd, (long)buffer, count, offset, &failed);
+    return umbra_finish(value, failed);
+}
+
+/* Snapshot only. Never let a shared or writable request silently receive
+ * anonymous memory in place of a mapping backed by the routed object. */
+static void *umbra_mmap(void *address, size_t length, int prot, int flags,
+                        int fd, off_t offset) {
+    if (!umbra_owns(fd) || (flags & MAP_ANON))
+        return mmap(address, length, prot, flags, fd, offset);
+    if ((flags & MAP_SHARED) || (prot & PROT_WRITE)) {
+        int failed = 0;
+        long result = umbra_trap(UMBRA_OP_REFUSE_MAP, fd, flags & MAP_SHARED,
+                                 prot & PROT_WRITE, &failed);
+        errno = failed ? (int)result : ENOTSUP;
+        return MAP_FAILED;
+    }
+    if (prot != PROT_READ || flags != MAP_PRIVATE || !length || offset < 0 ||
+        (uint64_t)offset % vm_page_size || length > (uint64_t)(INT64_MAX - offset)) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    char *bytes = mmap(address, length, PROT_READ | PROT_WRITE,
+                       MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (bytes == MAP_FAILED) return MAP_FAILED;
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = umbra_pread(fd, bytes + done, length - done, offset + (off_t)done);
+        if (n < 0) goto fail;
+        if (!n) break;
+        done += (size_t)n;
+    }
+    if (!mprotect(bytes, length, PROT_READ)) return bytes;
+fail: {
+        int saved = errno;
+        munmap(bytes, length);
+        errno = saved;
+        return MAP_FAILED;
+    }
+}
+
+static int umbra_dup(int fd) {
+    if (!umbra_owns(fd)) return dup(fd);
+    int failed = 0;
+    long result = umbra_trap(UMBRA_OP_DUP, fd, 0, 0, &failed);
+    return (int)umbra_finish(result, failed);
 }
 
 static ssize_t umbra_read(int fd, void *buffer, size_t count) {
@@ -466,13 +541,19 @@ static ssize_t umbra_write(int fd, const void *buffer, size_t count) {
     return (ssize_t)umbra_finish(value, failed);
 }
 
+static int umbra_release(int fd) {
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_CLOSE, (long)fd, 0, 0, &failed);
+    if (!failed && (uint64_t)fd < umbra_control.floor) umbra_aliases[fd] = 0;
+    return (int)umbra_finish(value, failed);
+}
+
 static int umbra_close(int fd) {
     if (!umbra_owns(fd)) {
         return close(fd);
     }
-    int failed = 0;
-    long value = umbra_trap(UMBRA_OP_CLOSE, (long)fd, 0, 0, &failed);
-    return (int)umbra_finish(value, failed);
+    if (umbra_release(fd)) return -1;
+    return (uint64_t)fd < umbra_control.floor ? close(fd) : 0;
 }
 
 /* Fixed-signature slow path. No variadic operand is consumed for F_GETFD. */
@@ -482,6 +563,77 @@ __attribute__((used, noinline)) static int umbra_getfd(int fd) {
     return (int)umbra_finish(value, failed);
 }
 
+static int umbra_dup2(int fd, int target) {
+    if (!umbra_owns(fd)) {
+        int result = dup2(fd, target);
+        if (result >= 0 && umbra_owns(target) && umbra_release(target)) return -1;
+        return result;
+    }
+    if (target < 0 || (uint64_t)target >= 2 * umbra_control.floor) {
+        errno = EBADF;
+        return -1;
+    }
+    int reserve = (uint64_t)target < umbra_control.floor && !umbra_aliases[target];
+    if (reserve) {
+        /* Validate before displacing anything. Never leave the original
+         * kernel file available for a libc-internal write to the alias. */
+        if (umbra_getfd(fd) < 0) return -1;
+        int pair[2];
+        if (pipe(pair)) return -1;
+        int result = dup2(pair[0], target);
+        int saved = errno;
+        if (pair[0] != target) close(pair[0]);
+        if (pair[1] != target || result < 0) close(pair[1]);
+        if (result < 0) {
+            errno = saved;
+            return -1;
+        }
+    }
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_DUP2, fd, target, 0, &failed);
+    if (reserve) {
+        if (failed) close(target);
+        else umbra_aliases[target] = 1;
+    }
+    return (int)umbra_finish(value, failed);
+}
+
+/* Use a checked copy even in our own task: a bad fcntl argument must not
+ * turn into a fault in the caller. */
+static int umbra_copy(void *to, const void *from, size_t length) {
+    mach_vm_size_t copied = 0;
+    if (mach_vm_read_overwrite(mach_task_self(), (uintptr_t)from, length,
+                               (uintptr_t)to, &copied) != KERN_SUCCESS ||
+        copied != length) {
+        errno = EFAULT;
+        return -1;
+    }
+    return 0;
+}
+
+__attribute__((used, noinline)) static int umbra_getlk(int fd, struct flock *arg) {
+    if (umbra_getfd(fd) < 0) return -1;
+    struct flock query;
+    if (umbra_copy(&query, arg, sizeof query)) return -1;
+    if ((query.l_type != F_RDLCK && query.l_type != F_WRLCK) ||
+        (query.l_whence != SEEK_SET && query.l_whence != SEEK_CUR &&
+         query.l_whence != SEEK_END)) {
+        errno = EINVAL;
+        return -1;
+    }
+    /* No routed descriptor can acquire a record lock. If SETLK is served
+     * later, query that lock table here. Whole-file flock is independent. */
+    query.l_type = F_UNLCK;
+    return umbra_copy(arg, &query, sizeof query);
+}
+
+__attribute__((used, noinline)) static int umbra_getpath(int fd, char *path) {
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_GETPATH, fd, (long)path, 0, &failed);
+    return (int)umbra_finish(value, failed);
+}
+
+_Static_assert(F_GETLK == 7 && F_GETFD == 1 && F_GETPATH == 50, "fcntl shim command numbers");
 _Static_assert(UMBRA_ARM_MAGIC == 0x554d425241524d31ULL,
                "fcntl shim immediates must match UMBRA_ARM_MAGIC");
 _Static_assert(offsetof(struct umbra_control, floor) == 8,
@@ -495,8 +647,12 @@ _Static_assert(offsetof(struct umbra_control, floor) == 8,
 __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), int command __attribute__((unused)), ...) {
     __asm__ __volatile__(
         "cmp w1, #1\n\t" /* F_GETFD */
+        "b.eq 2f\n\t"
+        "cmp w1, #7\n\t" /* F_GETLK */
+        "b.eq 2f\n\t"
+        "cmp w1, #50\n\t" /* F_GETPATH */
         "b.ne 1f\n\t"
-        "tbnz w0, #31, 1f\n\t"
+        "2: tbnz w0, #31, 1f\n\t"
         "adrp x9, _umbra_control@PAGE\n\t"
         "add x9, x9, _umbra_control@PAGEOFF\n\t"
         "ldr x10, [x9]\n\t"
@@ -509,8 +665,21 @@ __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), in
         "ldr x10, [x9, #8]\n\t"
         "uxtw x11, w0\n\t"
         "cmp x11, x10\n\t"
-        "b.lo 1f\n\t"
+        "b.hs 5f\n\t"
+        "adrp x9, _umbra_aliases@PAGE\n\t"
+        "add x9, x9, _umbra_aliases@PAGEOFF\n\t"
+        "add x9, x9, x11\n\t"
+        "ldarb w10, [x9]\n\t"
+        "cbz w10, 1f\n\t"
+        "5: cmp w1, #1\n\t"
+        "b.ne 3f\n\t"
         "b _umbra_getfd\n\t"
+        "3: cmp w1, #50\n\t"
+        "ldr x1, [sp]\n\t"
+        "b.ne 4f\n\t"
+        "b _umbra_getpath\n\t"
+        "4: "
+        "b _umbra_getlk\n\t"
         "1: b _fcntl\n\t");
 }
 
@@ -570,6 +739,11 @@ struct umbra_interpose_entry {
 __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
     __attribute__((section("__DATA,__interpose"))) = {
         {(const void *)umbra_open, (const void *)open},
+        {(const void *)umbra_lseek, (const void *)lseek},
+        {(const void *)umbra_pread, (const void *)pread},
+        {(const void *)umbra_mmap, (const void *)mmap},
+        {(const void *)umbra_dup, (const void *)dup},
+        {(const void *)umbra_dup2, (const void *)dup2},
         {(const void *)umbra_read, (const void *)read},
         {(const void *)umbra_write, (const void *)write},
         {(const void *)umbra_getcwd, (const void *)getcwd},

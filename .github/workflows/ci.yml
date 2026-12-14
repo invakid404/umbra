@@ -1763,18 +1763,65 @@ jobs:
       - name: Proof 1 -- end to end, the toy and the Rust I/O fixture must exit 0
         id: proof1
         run: |
+          set -o pipefail
+          test -n "$UMBRA_NFS_RAW_FIXTURE"
+          test -z "${UMBRA_MUTATION_PROBE:-}"
+          test -x "$UMBRA_SLATE_R14_PATH"
           cargo build --workspace --bins
           cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness
           cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness,shutdown-witness
           cargo build -p umbra-cli --features probe-idle-renewal
           cargo build -p umbra-storage-nfs-userspace --features transport-raw --bins
           status=0
+          proof="$RUNNER_TEMP/routed-proof-1.log"
+          {
           cargo test -p umbra-storage-nfs-userspace --features transport-raw \
-            --test userspace_run -- --nocapture --test-threads=1 || status=$?
+            --test userspace_run -- --nocapture --test-threads=1
+          } 2>&1 | tee "$proof" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
           if [ "$status" -ne 0 ]; then
             echo "::error::Proof 1 tests failed (exit $status). The later test steps still run; 'Fail the job if Proof 1 tests failed' fails the job."
           fi
+          # A fixture guard can return without exercising a caller. Require
+          # the markers printed only after the child and store checks.
+          grep -Fq 'test routed_dev_missing_parent ... ' "$proof"
+          grep -Fxq 'routed: dev_missing_parent verified' "$proof"
+          for case in routed_directory_dup_bulk routed_directory_dup_exec routed_low_alias_plain_spawn; do
+            grep -Fq "test $case ... " "$proof"
+          done
+          for case in dirbulk direxec lowspawn; do
+            grep -Fxq "routed: $case verified" "$proof"
+          done
+          for case in routed_directory_dup_position routed_directory_dup2_position \
+              routed_dev_directory routed_dev_fd_directory \
+              routed_materialized_directory_seek routed_materialized_directory_pread \
+              routed_alias_close_nocancel routed_alias_close_public; do
+            grep -Fq "test $case ... " "$proof"
+          done
+          for case in dirdup dirdup2 devdir devfddir dirseek dirpread aliasclose aliaspublic; do
+            grep -Fxq "routed: $case verified" "$proof"
+          done
+          for case in routed_getlk_reports_unlocked routed_getpath_returns_logical_name \
+              routed_private_readonly_mapping routed_shared_mapping_ends_run \
+              routed_writable_mapping_ends_run routed_dup_shares_position \
+              routed_dup2_replaces_descriptor routed_dup2_redirects_stdout; do
+            grep -Fq "test $case ... " "$proof"
+          done
+          for case in getlk getpath map mapshared mapwrite dup dup2 redirect; do
+            grep -Fxq "routed: $case verified" "$proof"
+          done
+          for case in routed_dev_null routed_dev_random routed_seek_offsets \
+              routed_pread_preserves_position routed_rust_seek routed_seek_shared_position \
+              routed_seek_pread_copy_up routed_seek_whiteout_ends_run \
+              routed_pread_continues_short_read routed_pread_fault_cleanup \
+              slate_r14_01_fresh_sqlite_wal slate_r14_02_existing_sqlite_wal; do
+            grep -Fq "test $case ... " "$proof"
+          done
+          for case in dev_null dev_random lseek pread seek shared copy whiteout chunks badbuf; do
+            grep -Fxq "routed: $case verified" "$proof"
+          done
+          grep -Fxq 'routed: C14-01 connect error 3850, database, sidecars, absent lock and clean resume verified' "$proof"
+          grep -Fxq 'routed: C14-02 connect error 3850, database, sidecars, absent lock and clean resume verified' "$proof"
 
       - name: K2 enforced fchmodat refusal
         run: |

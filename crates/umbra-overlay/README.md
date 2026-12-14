@@ -21,14 +21,22 @@ Construction does no I/O. The owner must call `NamespaceSession::bind` with:
   session and validates its fingerprint; the overlay never opens arbitrary host
   paths or chooses a base/storage implementation.
 
-For local runs, the base also supplies a platform mount snapshot and no-follow
+For supervised runs, the base also supplies a platform mount snapshot and no-follow
 host entry facts. Resolution walks the whole operand, following logical links
 between ordinary and special mounts. The longest mount point on a component
 boundary wins; the only production selection rule is filesystem type `devfs`.
 `LocalHost` carries the original operation and resolved operands to the supervisor
 without preparation, storage mutation or journaling. Resume captures new mount
-facts and has no delegated device work to replay. Routed runs retain their
-existing resolution path (Refs #244).
+facts and has no delegated device work to replay. Routed runs select only opens of a single
+resolved devfs character device, excluding paths relative to a directory
+descriptor. The native operation uses the resolved name,
+so changing the original link cannot redirect it.
+
+On routed regular files, seek and positional read check the open file against
+the current object. Copy-up records both IDs for that name so a reader opened
+before a write can see the copied bytes. Removal or replacement ends the run
+if a later seek or positional read can no longer identify the open file. These
+checks do not provide general access to unlinked files.
 
 Cross-boundary rename/link operations validate the ordinary operand first and
 then answer `EXDEV`; they do not reproduce the host's competing special-operand
@@ -109,15 +117,13 @@ new resolutions are blocked while a transaction is pending.
   supplied by the caller's ABI adapter. Darwin refills include `.` and `..`
   and return bytes; bulk attribute reads return a record count.
   The overlay checks output bounds and whole
-  entry progress, retains a snapshot per task/exec-generation/fd/object, and
-  advances only after observed success and commit. **The snapshot is evicted when
-  that descriptor is closed**, in `commit` rather than at resolve, because a
-  *refused* close leaves the enumeration mid-flight and evicting there would
-  restart a partial read and re-serve entries the tracee already had. Eviction is
-  not optional bookkeeping: descriptor numbers are reused, so a snapshot that
-  outlived its descriptor was inherited by the next one to take that number —
-  a completed enumeration leaves an *empty* remainder, so the second read of a
-  directory in one process returned zero entries and end-of-directory. Without an
+  entry progress, retains a snapshot per open in the process, and advances it
+  only after observed success and commit. Duplicates share the remainder,
+  including EOF, even across exec when both survive. A bulk read skips any
+  remaining dot entries. Inherited aliases share a fresh cursor within the
+  child, separate from the parent (#194). Successful close or `dup2` replacement detaches the old
+  binding before reuse; surviving duplicates retain their position. A refused
+  close leaves the binding intact so a partial listing cannot restart. Without an
   encoder, callers can use typed `list`; native ReadDir fails with
   `UnsupportedCapability`.
 - Create/mkdir creates shadow parents through `Storage::create`. Exclusive create
@@ -976,11 +982,11 @@ most-argued arm and poisons (#65): the backing index is keyed by the backend
 object ID the shadow assigned the placeholder, which no intent carries, so its
 undo cannot be rebuilt from durable state at all.
 
-Directory subtree rename, hard links, unsupported metadata mutations, routed descriptor
-duplication, renamed or unlinked directory handles, and restart recovery fail
+Directory subtree rename, hard links, unsupported metadata mutations,
+renamed or unlinked directory handles, and restart recovery fail
 explicitly or require future caller integration. Routed read/write and close
 already participate in the supervisor's descriptor lifecycle; successful close
-evicts the directory snapshot before the number can be reused. This is an
+detaches the directory binding before the number can be reused. This is an
 executable regular-file MVP, not complete POSIX coverage.
 <!-- /memoria:section -->
 
