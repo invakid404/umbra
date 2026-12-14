@@ -96,6 +96,20 @@ pub trait NamespaceResolver {
 
 /// Transaction lifecycle; errors require retaining a stopped or recovery-required run.
 pub trait NamespaceSession: NamespaceResolver {
+    /// Verify the open host binding and guard its identity until run end.
+    /// A failed placement ends the run; no later operation can reuse the guard.
+    fn register_host_mapping(
+        &mut self,
+        _state: &umbra_core::FdState,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<u64> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "mmap",
+            "shared mapping of routed file",
+        ))
+    }
     /// Rebind surviving directory views after exec or child descriptor inheritance.
     fn inherit_listings(
         &mut self,

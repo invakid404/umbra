@@ -690,6 +690,9 @@ struct Pending {
 /// Standard storage-independent namespace engine. Construction performs no I/O.
 /// Call NamespaceSession::bind before use and serialize resolve/prepare/observe/commit.
 pub struct Overlay {
+    // Shared by all tasks. Close and unmap cannot establish that the last
+    // inherited view disappeared, so keep each identity until run end.
+    protected_maps: BTreeSet<ObjectId>,
     routed_start: Option<DirectoryIdentity>,
     working_directories: BTreeMap<TaskId, DirectoryIdentity>,
     storage: Box<dyn Storage>,
@@ -1012,6 +1015,7 @@ impl Overlay {
             directory_encoder: None,
             directories: BTreeMap::new(),
             used_operations: BTreeSet::new(),
+            protected_maps: BTreeSet::new(),
             readlink_buffer: None,
             stat_encoder: None,
             routed_request: None,
@@ -2043,8 +2047,17 @@ impl Overlay {
             .rollback
             .extend(ancestors.into_iter().map(RollbackEntry::Directory));
     }
+    fn check_mapped(&self, stat: &BlobStat) -> Result<()> {
+        if self.protected_maps.contains(&stat.object_id) {
+            return Err(unsupported("shadow of shared mapped file"));
+        }
+        Ok(())
+    }
+
     fn copy_up(&mut self, path: &StoragePath) -> Result<()> {
         let (stat, shadow) = self.lookup(path)?;
+        // A host rename could have changed the binding since resolution.
+        self.check_mapped(&stat)?;
         if shadow {
             return Ok(());
         }
@@ -3316,6 +3329,11 @@ impl NamespaceResolver for Overlay {
         // which always exists. Symlink target validation retains precedence.
         let collision_operation = matches!(operation, FsOp::Mkdir { .. } | FsOp::Symlink { .. })
             || matches!(operation, FsOp::Open { flags, .. } if flags.create && flags.exclusive);
+        // Before validation can return an errno and before a Prepare record.
+        // Match object identity so another process or hard link cannot copy it.
+        if let (true, Some((stat, _))) = (mutation && !collision_operation, &existing) {
+            self.check_mapped(stat)?;
+        }
         if mutation && path.as_bytes().is_empty() && !collision_operation {
             return Err(error(ErrorKind::Denied, "cannot mutate namespace root"));
         }
@@ -3595,7 +3613,11 @@ impl NamespaceResolver for Overlay {
                 if dest.as_bytes().is_empty() {
                     return Err(error(ErrorKind::Denied, "cannot replace root"));
                 }
-                if absent(self.lookup(&dest))?.is_some_and(|(s, _)| {
+                let target = absent(self.lookup(&dest))?;
+                if let Some((stat, _)) = &target {
+                    self.check_mapped(stat)?;
+                }
+                if target.is_some_and(|(s, _)| {
                     !matches!(s.kind, ObjectKind::File | ObjectKind::LogicalSymlink)
                 }) {
                     return Err(error(
@@ -4024,6 +4046,37 @@ fn reconcilable_on_reopen(operation: &JournalPendingOperation) -> bool {
         )
 }
 impl NamespaceSession for Overlay {
+    fn register_host_mapping(&mut self, state: &FdState, offset: u64, length: u64) -> Result<u64> {
+        self.idle()?;
+        let changed = || unsupported("shared mapping binding changed");
+        let relative = state
+            .logical_path
+            .as_ref()
+            .and_then(|path| path.as_bytes().strip_prefix(b"/"))
+            .ok_or_else(changed)?;
+        let (stat, shadow) = absent(self.lookup(&root(relative)?))?.ok_or_else(changed)?;
+        // A writable open already materialised the file. Preserve the store
+        // refusal even when that descriptor also fails the access check.
+        if shadow || !self.routed()? {
+            return Err(unsupported("shared mapping of routed file"));
+        }
+        if stat.object_id != state.object {
+            return Err(changed());
+        }
+        if stat.kind != ObjectKind::File
+            || !state.flags.read
+            || state.flags.write
+            || state.flags.append
+            || length == 0
+            || offset >= stat.len
+            || length > stat.len - offset
+        {
+            return Err(unsupported("unsupported shared mapping request"));
+        }
+        self.protected_maps.insert(stat.object_id);
+        Ok(stat.len)
+    }
+
     fn query_routed_cwd(
         &mut self,
         context: &ProcessContext,

@@ -849,13 +849,37 @@ impl Supervisor {
             }
             if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_REFUSE_MAP) {
                 let fd = umbra_core::TracedFd(raw as i32);
-                if !self.process(task)?.context.fds.contains_key(&fd) {
+                let Some(state) = self.process(task)?.context.fds.get(&fd).cloned() else {
                     return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+                };
+                // Darwin MAP_SHARED and PROT_READ are both 1; PROT_WRITE is 2.
+                let mode = darwin_word(&registers, 2).unwrap();
+                let (flags, prot) = (mode >> 32, mode as u32);
+                if (flags, prot) == (1, 1) {
+                    let offset = darwin_word(&registers, 3).unwrap();
+                    let length = darwin_word(&registers, 4).unwrap();
+                    let size = self
+                        .namespace
+                        .register_host_mapping(&state, offset, length)?;
+                    let path = state.logical_path.ok_or_else(|| {
+                        error(ErrorKind::InvalidState, "mmap", "missing mapped path")
+                    })?;
+                    let addr = self.platform.control.map_host(
+                        task,
+                        umbra_platform::HostMapping {
+                            path,
+                            object: state.object,
+                            offset,
+                            length,
+                            size,
+                        },
+                    )?;
+                    return self.descriptor_success(thread, &mut registers, addr);
                 }
-                let reason = match (darwin_word(&registers, 2), darwin_word(&registers, 3)) {
-                    (Some(1), Some(2)) => "shared writable mapping of routed file",
-                    (Some(1), Some(0)) => "shared mapping of routed file",
-                    (Some(0), Some(2)) => "writable mapping of routed file",
+                let reason = match (flags & 1, prot & 2) {
+                    (1, 2) => "shared writable mapping of routed file",
+                    (1, 0) => "unsupported shared mapping request",
+                    (0, 2) => "writable mapping of routed file",
                     _ => "invalid routed mapping request",
                 };
                 return Err(error(ErrorKind::UnsupportedCapability, "mmap", reason));

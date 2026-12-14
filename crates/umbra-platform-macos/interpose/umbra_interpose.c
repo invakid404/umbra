@@ -164,8 +164,8 @@
  *    refusal, not a wrong answer, and it is why the descriptor fence above is
  *    load-bearing rather than tidy.
  *
- *    Private read-only file mappings are snapshots. A shared or writable
- *    mapping stops the run, including when requested by a library.
+ *    Private read-only file mappings are snapshots. Shared reads need a
+ *    verified host view. Writable mappings stop the run.
  * 2. A program that reaches the syscall layer directly -- its own `svc`, or a
  *    libc entry point that is not interposed -- is not routed by this file at
  *    all. Nothing here can prevent that, and nothing here claims to: what stops
@@ -477,17 +477,19 @@ static ssize_t umbra_pread(int fd, void *buffer, size_t count, off_t offset) {
     return umbra_finish(value, failed);
 }
 
-/* Snapshot only. Never let a shared or writable request silently receive
+/* Never let a shared or writable request silently receive
  * anonymous memory in place of a mapping backed by the routed object. */
 static void *umbra_mmap(void *address, size_t length, int prot, int flags,
                         int fd, off_t offset) {
     if (!umbra_owns(fd) || (flags & MAP_ANON))
         return mmap(address, length, prot, flags, fd, offset);
     if ((flags & MAP_SHARED) || (prot & PROT_WRITE)) {
+        /* Pack both complete masks so extra bits cannot qualify as plain. */
+        uint64_t mode = ((uint64_t)(unsigned)flags << 32) | (unsigned)prot;
         int failed = 0;
-        long result = umbra_trap(UMBRA_OP_REFUSE_MAP, fd, flags & MAP_SHARED,
-                                 prot & PROT_WRITE, &failed);
-        errno = failed ? (int)result : ENOTSUP;
+        long result = umbra_trap4(UMBRA_OP_REFUSE_MAP, fd, mode, offset, length, &failed);
+        if (!failed) return (void *)result;
+        errno = (int)result;
         return MAP_FAILED;
     }
     if (prot != PROT_READ || flags != MAP_PRIVATE || !length || offset < 0 ||
