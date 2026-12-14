@@ -707,6 +707,16 @@ static int device_case(const char *path, const char *name) {
     int flags = access | O_CLOEXEC;
     char bytes[16];
     if (sentinel(path, name, "live")) return 144;
+    if (!strcmp(name, "dev_missing_parent")) {
+        const char *missing = "/dev/umbra-absent-directory/child";
+        dprintf(2, "routed: %s opening %s\n", name, missing);
+        int result = open(missing, O_RDONLY);
+        int error = errno;
+        dprintf(2, "routed: %s result=%d errno=%d\n", name, result, error);
+        if (result != -1 || error != ENOENT) return 156;
+        if (sentinel(path, name, "success") || sentinel(path, name, "failure")) return 155;
+        return survived(path, name);
+    }
     int lowest = dup(2);
     if (lowest < 0 || close(lowest)) return 149;
     int fd = random ? open(device, flags) : openat(AT_FDCWD, device, flags);
@@ -797,7 +807,8 @@ int main(int argc, char **argv) {
         return 140;
     }
     const char *case_name = argv[1];
-    if (!strcmp(case_name, "dev_random") || !strcmp(case_name, "dev_null"))
+    if (!strcmp(case_name, "dev_random") || !strcmp(case_name, "dev_null") ||
+        !strcmp(case_name, "dev_missing_parent"))
         return device_case(argv[2], case_name);
     if (!strcmp(case_name, "lseek") || !strcmp(case_name, "pread") ||
         !strcmp(case_name, "shared") || !strcmp(case_name, "badbuf") ||

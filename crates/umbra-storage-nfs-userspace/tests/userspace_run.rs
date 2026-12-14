@@ -1219,6 +1219,11 @@ fn routed_dev_null() {
     check_device("dev_null");
 }
 
+#[test]
+fn routed_dev_missing_parent() {
+    check_device("dev_missing_parent");
+}
+
 fn check_device(case: &str) {
     if declared_probe().is_some() {
         return;
