@@ -449,16 +449,15 @@ static int positions(const char *path, const char *case_name) {
         int dir = open(path, O_RDONLY | O_DIRECTORY);
         CHECK(dir >= 4096 && !close(dir));
     } else if (!strcmp(case_name, "aliasclose")) {
-        int pair[2];
-        CHECK(!pipe(pair));
-        int slot = dup(pair[0]);
+        int slot = dup(2);
         CHECK(slot >= 0 && slot < 4096 && dup2(fd, slot) == slot);
+        dprintf(2, "routed: aliasclose before internal close slot=%d\n", slot);
         CHECK(__close_nocancel(slot) == 0);
-        int restored = dup2(pair[0], slot);
-        dprintf(2, "routed: aliasclose kernel restore=%d expected=%d\n", restored, slot);
-        CHECK(restored == slot && write(pair[1], "K", 1) == 1);
-        CHECK(fcntl(slot, F_GETFD) == 0 && read(slot, b, 1) == 1 && *b == 'K');
-        CHECK(!close(slot) && !close(pair[0]) && !close(pair[1]));
+        int restored = dup(2);
+        int flags = fcntl(restored, F_GETFD);
+        dprintf(2, "routed: aliasclose kernel reuse=%d expected=%d flags=%d\n",
+                restored, slot, flags);
+        CHECK(restored == slot && flags == 0 && !close(restored));
     } else if (!strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2")) {
         CHECK(!mkdir("list", 0700));
         CHECK(!close(open("list/a", O_CREAT | O_WRONLY, 0600)));
