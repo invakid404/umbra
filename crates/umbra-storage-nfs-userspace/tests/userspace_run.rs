@@ -6112,6 +6112,16 @@ fn routed_dup_shares_position() {
 }
 
 #[test]
+fn routed_dev_directory() {
+    check_position("devdir");
+}
+
+#[test]
+fn routed_dev_fd_directory() {
+    check_position("devfddir");
+}
+
+#[test]
 fn routed_alias_close_nocancel() {
     check_position("aliasclose");
 }

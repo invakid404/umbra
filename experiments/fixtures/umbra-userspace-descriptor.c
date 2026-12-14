@@ -431,7 +431,12 @@ static int positions(const char *path, const char *case_name) {
     int extra = !strncmp(case_name, "dup", 3) ? O_CLOEXEC : 0;
     int fd = open(seed, (base ? O_RDONLY : O_RDWR) | extra);
     CHECK(fd >= 4096);
-    if (!strcmp(case_name, "aliasclose")) {
+    if (!strcmp(case_name, "devdir") || !strcmp(case_name, "devfddir")) {
+        const char *path = !strcmp(case_name, "devdir") ? "/dev" : "/dev/fd";
+        dprintf(2, "routed: %s before directory open\n", case_name);
+        int dir = open(path, O_RDONLY | O_DIRECTORY);
+        CHECK(dir >= 4096 && !close(dir));
+    } else if (!strcmp(case_name, "aliasclose")) {
         int pair[2];
         CHECK(!pipe(pair));
         int slot = dup(pair[0]);
@@ -725,6 +730,7 @@ int main(int argc, char **argv) {
         !strcmp(case_name, "dup2") || !strcmp(case_name, "redirect") ||
         !strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2") ||
         !strcmp(case_name, "aliasclose") ||
+        !strcmp(case_name, "devdir") || !strcmp(case_name, "devfddir") ||
         !strcmp(case_name, "whiteout"))
         return positions(argv[2], case_name);
     if (strcmp(case_name, "dupfd") != 0 &&
