@@ -3854,8 +3854,7 @@ fn mutation_probe_readdir_makes_the_listed_names_wrong() {
 ///   the cache-hit path rather than the first `merged` call.
 /// - **Descriptor reuse, and why it is not assumed.** umbra allocates the
 ///   lowest free number at or above the run's floor, so close-then-reopen
-///   reuses it; `dup2` would not work here at all, since `FsOp::Dup` is decoded
-///   nowhere and reaches the kernel as `EBADF`. The fixture records the number
+///   reuses it without `dup2`. The fixture records the number
 ///   it is handed immediately before each `fts_open`, and the two must match --
 ///   which is what makes the cache key collide, and therefore what makes pass 2
 ///   a test of eviction rather than of a fresh key.
@@ -6162,12 +6161,8 @@ fn routed_seek_offsets() {
 /// `F_DUPFD_CLOEXEC`(67) instead -- a different command on the same syscall,
 /// which is why
 /// `a_rust_file_try_clone_on_a_routed_descriptor_is_answered_ebadf` is a
-/// separate case and not a duplicate of this one. A read-only command on the
-/// same syscall (`F_GETFL`) was measured to be refused identically, so the
-/// refusal is the **syscall's** and not the command's; that is recorded here
-/// rather than given a case of its own, because it adds no disposition. Bare
-/// `dup`(41) is a third syscall again and is deliberately out of scope: it is
-/// in neither language's `std` path.
+/// separate case. Public `dup` and `dup2` are served independently;
+/// neither `fcntl` duplication command goes through those wrappers.
 ///
 /// WHAT REPLACES THIS WHEN `fcntl` IS ADMITTED. The positive invariant for an
 /// alias is **shared offsets**: the two descriptors name one open file
@@ -6338,12 +6333,8 @@ fn routed_rust_seek() {
 /// command **67**, `F_DUPFD_CLOEXEC`, because `std` sets the close-on-exec
 /// variant unconditionally. Same syscall number, different command, and a
 /// C-only fixture would have reported the wrong call for Rust's aliasing path.
-/// The disposition is the same -- `EBADF`(9), run surviving -- because
-/// `fcntl` has no `TRACED_STUBS` row at all, so no command of it is reachable.
-///
-/// Bare `dup`(41) is a third syscall again. It was measured to be refused
-/// identically and is deliberately **not** a case here: it is in neither
-/// language's `std` path, so a case for it would be scope rather than coverage.
+/// The fcntl shim passes this command through, so the kernel returns
+/// `EBADF`. The separate public `dup` wrapper shares the open description.
 ///
 /// WHAT REPLACES THIS WHEN `fcntl` IS ADMITTED. The alias invariant --
 /// **shared offsets** -- stated through `std`: the clone and the original name
@@ -12024,11 +12015,8 @@ fn slate_c11_05_collision_premise_apparatus() {
             slate_unqualified_detail(&routed)
         },
     );
-    // MEASURED: the kernel refuses a dup2 onto a live routed descriptor with
-    // EBADF, because umbra puts every virtual descriptor at or above the
-    // RLIMIT_NOFILE it fences the tracee at (interpose.rs DESCRIPTOR_LIMIT).
-    // dup2 is neither traced nor interposed; the refusal is the kernel's limit
-    // check, so it says nothing about the logical table.
+    // The source is a kernel pipe. The dup2 wrapper passes that source
+    // through, so RLIMIT_NOFILE still rules out a target above the fence.
     assert_eq!(slate_field(&pre, "dup2-live-victim", "result"), "-1");
     assert_eq!(slate_field(&pre, "dup2-live-victim", "errno"), "9");
     assert_eq!(limit, 4096);

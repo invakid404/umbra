@@ -10,7 +10,7 @@
 //! This table is what the processes share. It is runtime-only, like
 //! `ProcessTree`, and holds the position and shared lock state, both of
 //! which can change after open. Every other per-OFD field (`object`, `logical_path`,
-//! `directory`, `flags`) is fixed at the open, because no routed operation
+//! `directory`, file status flags) is fixed at the open, because no routed operation
 //! rewrites it and `F_SETFL` is not routed. Those fields can therefore stay
 //! copied in each process's [`umbra_core::FdState`] view without any observable
 //! difference. The views' `offset` is kept equal to the position by the
@@ -26,9 +26,8 @@
 //!   overlay, keyed by task and exec generation (#194);
 //! - `O_CLOFORK` is not decoded, so a close-on-fork routed descriptor is still
 //!   inherited (#195);
-//! - the dup family is not routed at all (`dup`, `dup2` and the `fcntl` duplication commands reach the
-//!   kernel and answer `EBADF`). [`OfdTable::share`] is what a routed dup would
-//!   call.
+//! - public `dup` and `dup2` share the description, with a separate
+//!   close-on-exec bit. The fcntl duplication commands are not served.
 use std::collections::{BTreeMap, BTreeSet};
 
 use umbra_core::{ObjectId, TaskId, TracedFd};
@@ -153,8 +152,7 @@ impl OfdTable {
         Ok(())
     }
 
-    /// `to` now refers to the description `from` refers to (fork, spawn, and
-    /// the shape a future routed `dup` would use).
+    /// `to` now refers to the description `from` refers to (fork, spawn, dup and dup2).
     pub(crate) fn share(&mut self, from: Binding, to: Binding) -> Result<(), &'static str> {
         let id = *self
             .bindings

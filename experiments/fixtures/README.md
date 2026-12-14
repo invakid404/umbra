@@ -253,6 +253,12 @@ root. Final CI must exercise the corrected instrument independently.
 
 ## Descriptor flags and prepared-observer regressions
 
+The routed descriptor caller checks the logical path, an unlocked record
+query before and after refused lock acquisition, shared positions and separate
+flags across `dup` and `dup2`, and a stdout redirect with restore. The private
+mapping case checks bytes and cursor. Shared and writable cases require a
+named run end before the after-call sentinel.
+
 The `umbra-fix-227-fdflags.c` fixture checks public F_GETFD, unchanged refusal
 commands, close/reuse, fork/exec I/O, and ordered cross-thread close. Build it
 with `clang -arch arm64 -O1 -Wall -Wextra -Werror` and set

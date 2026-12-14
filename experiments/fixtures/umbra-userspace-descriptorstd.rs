@@ -31,9 +31,7 @@
 //              half's `dupfd` case issues. std sets the close-on-exec variant
 //              unconditionally. Measured, and the reason this case is not a
 //              duplicate of `dupfd`.
-//              A bare `dup`(41) is a *third* syscall again, and is deliberately
-//              not a case here: it is in neither language's `std` path, so
-//              adding it would be scope rather than coverage.
+//              The C fixture exercises public dup and dup2 separately.
 //   set_len    `File::set_len(2)` -> `ftruncate`(201). Same syscall as the C
 //              half's `ftruncate`. The pair agrees here.
 //   sync_all   `File::sync_all()` -> `fcntl`(92) with command **51**,

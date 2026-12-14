@@ -122,8 +122,10 @@ Strict remote persistence remains refused, and no fencing is qualified.
 a run, a supervised command over it cannot have its file operations serviced by
 rewriting a syscall's path operand, so umbra loads an interposer into the tracee
 and serves `open`, `read`, `write`, `close`, `lseek` and `pread` on routed
-regular files. Public seeks change the shared position. Positional reads leave it
-alone. Selected devfs character devices open in the kernel; ordinary files still
+regular files. Public `dup` and `dup2` share the position changed by seek;
+positional reads leave it alone. Private read-only mappings copy a snapshot.
+Shared or writable file mappings stop the run. `F_GETPATH` returns the logical
+name and `F_GETLK` reports no record locks because none can be acquired. Selected devfs character devices open in the kernel; ordinary files still
 use the overlay and the NFS client. Routed programs can query their logical working directory, iterate
 merged directory entries and hold shared locks within the run. `touch`, `cat`,
 `mkdir` and `ls` work over it too, routed through

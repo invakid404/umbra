@@ -90,29 +90,12 @@ fn darwin_word(registers: &umbra_core::RegisterSet, slot: usize) -> Option<u64> 
 
 /// Whether a descriptor is one umbra issued, rather than one the kernel did.
 ///
-/// **This is the Rust twin of `umbra_owns` in `umbra_interpose.c`, and it is
-/// named after it deliberately** so the correspondence is nominal rather than
-/// only semantic. The C applies the test before interposing `read`, `write` and
-/// `close`; this applies it before resolving an `fstat`, which reaches umbra
-/// through the tracer instead because libsystem calls its own entry point and
-/// there is nothing to interpose. Term for term:
-///
-/// ```text
-/// C:     umbra_active()   &&  fd >= 0   &&  (uint64_t)fd >= umbra_control.floor
-/// Rust:  floor.is_some()  &&  fd.0 >= 0 &&  (fd.0 as u32)  >= floor
-/// ```
-///
-/// The *value* cannot drift: `descriptor_floor` is `DESCRIPTOR_FENCE`, which is
-/// also the `RLIMIT_NOFILE` written into `umbra_control.floor`, and there is one
-/// constant and one assignment in the tree. The *comparison* is written twice,
-/// in two languages, and what links them is
-/// `umbra_platform_macos::abi::tests::the_interposers_descriptor_test_is_the_one_the_supervisor_applies`,
-/// which pins the C's text and names this function.
-///
-/// **That pairing is a change-detector, not a proof of agreement**, and the
-/// table above is the only thing asserting the two predicates mean the same:
-/// edit the C and this function consistently wrong and both tests pass. The
-/// cited test's own doc comment sets out the three parts and their limits.
+/// The range half of the interposer's `umbra_owns` test. Both compare a
+/// nonnegative number against the configured descriptor fence. Below that
+/// fence, dispatch also checks the process descriptor table for explicit
+/// dup2 aliases. The C wrappers use a fork-inherited set for those numbers.
+/// The ABI source pin checks the C expression, while the redirect caller
+/// exercises both halves with an actual write and a kernel restore.
 ///
 /// `floor` is `None` on a rewrite-backed run, which has no virtual descriptors
 /// at all: every descriptor is the kernel's, so nothing is owned and every
@@ -906,9 +889,8 @@ impl Supervisor {
         // the tracer carries rather than the interposer.**
         //
         // `read`, `write` and `close` reach umbra through the interposer, which
-        // applies this test in C before it ever traps: below the floor is a
-        // kernel descriptor and goes to libc unchanged, at or above it is
-        // umbra's (`umbra_interpose.c`, VIRTUAL DESCRIPTORS). `fstat` has no
+        // passes through numbers below the floor unless dup2 bound an alias.
+        // At or above the floor the descriptor is umbra's (`umbra_interpose.c`, VIRTUAL DESCRIPTORS). `fstat` has no
         // interposed entry point -- libsystem calls its own -- so it is
         // breakpointed at the libc stub instead, and *every* `fstat` in the
         // process traps here, including libsystem's own on kernel descriptors.

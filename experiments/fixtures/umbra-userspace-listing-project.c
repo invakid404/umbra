@@ -28,8 +28,7 @@
 // lowest number absent from the run's descriptor set
 // (`umbra-supervisor/src/events.rs:964-1010`), so closing a directory and
 // reopening it reuses the number on its own -- no `dup2`, no `RLIMIT_NOFILE`
-// discipline, and `dup2` would not work anyway (`FsOp::Dup` is decoded
-// nowhere, so it reaches the kernel and gets `EBADF`). What the reuse *does*
+// discipline. What the reuse *does*
 // require is that this program hold the **same** descriptors when each pass
 // begins. The control opens its output file after `fts_open`; doing that here
 // would leave pass 2 starting from a different free-slot state, the allocator

@@ -5,7 +5,8 @@
  * ------------
  * A dylib umbra loads into the tracee before its first instruction, via
  * DYLD_INSERT_LIBRARIES on the supervised launch. It replaces libc's `open`,
- * `read`, `write`, `close`, `lseek`, `pread`, public `fcntl(F_GETFD)`, `getcwd` and shared
+ * `read`, `write`, `close`, `lseek`, `pread`, `dup`, `dup2`, `mmap`, public
+ * `fcntl` queries, `getcwd` and shared
  * `flock` with functions that hand routed operations to umbra. It
  * exists so a run can be backed by storage with no kernel-visible path at all --
  * a userspace NFS client -- where rewriting a syscall's path operand has nothing
@@ -120,15 +121,14 @@
  * tracee before exec, and written into this library beside the arming magic. The kernel never allocates a number at or above its
  * own RLIMIT_NOFILE, so the two ranges cannot collide for the lifetime of the
  * process or any descendant, and the tracee cannot move the boundary because the
- * hard limit was lowered too. `read`, `write`, `close`, `lseek` and `pread` route on exactly that
- * test: below the floor is a kernel descriptor and goes to libc unchanged --
- * which is what keeps writes to inherited stdout and stderr working -- and at or
- * above it is umbra's.
+ * hard limit was lowered too. An explicit dup2 can alias a routed file
+ * below the floor. A pipe read end occupies the slot until close or restore.
+ * Other kernel descriptors pass through unchanged.
  *
  * LIMITS -- read these before assuming an operation is covered
  * ------------------------------------------------------------
  * 1. Public `getcwd` and shared `flock` join the file calls listed above.
- *    Only F_GETFD on an armed virtual descriptor takes fcntl's routed path;
+ *    F_GETFD, F_GETLK and F_GETPATH use the routed fcntl path;
  *    all other fcntl calls tail-branch to libc. Calls internal to libc are
  *    outside that shim's reach; no fcntl kernel stub is breakpointed. "Not
  *    interposed" is not the same as "not routed". umbra still breakpoints the
@@ -150,13 +150,13 @@
  *    not less: every `fstat` in the process reaches a breakpoint, including
  *    libsystem's own on kernel descriptors, so the supervisor applies the same
  *    floor test this file applies to `read`/`write`/`close` before the call is
- *    resolved at all. Below the floor it passes through to the kernel
+ *    resolved at all. Below the floor ordinary kernel descriptors pass through
  *    untouched. Measured: XPC bundle resolution `fstat`s fd 3 during startup
  *    and `cat` `fstat`s fd 1.
  *
  *    What is genuinely refused is the rest of the **descriptor-relative** set:
- *    `dup`, `dup2`, unsupported `fcntl` commands, `ftruncate`, `fsync`, `pwrite`,
- *    `readv`, `writev`, `mmap`, the directory-reading calls entry 6 below does
+ *    unsupported `fcntl` commands, `ftruncate`, `fsync`, `pwrite`,
+ *    `readv`, `writev`, the directory-reading calls entry 6 below does
  *    not claim. `openat` with a tracked virtual dirfd is routed through the
  *    tracer's path resolver. A virtual descriptor is not
  *    a kernel object, so these reach the kernel, which does not know the
@@ -164,20 +164,8 @@
  *    refusal, not a wrong answer, and it is why the descriptor fence above is
  *    load-bearing rather than tidy.
  *
- *    The list lost a member, and it also changed **which of the remaining
- *    members a program can reach** -- which is a separate consequence and is
- *    not implied by the first. A program that previously bailed at the refused
- *    `fstat` now gets an answer and proceeds to whatever it calls next, so a
- *    refusal one call further on becomes reachable for the first time.
- *    Measured, on `/bin/cat`: its locale open is routed, so the descriptor is
- *    virtual; `_Read_RuneMagi` `fstat`s it -- previously refused, now answered
- *    -- and then `mmap`s it, which it never used to reach. With that `mmap`
- *    refused EBADF, `cat` still exits 0 with correct bytes and still exits 1
- *    with its own `No such file or directory` on an absent operand, so the
- *    mapping refusal stays fail-closed and the utility does not regress. The
- *    general shape is what matters: routing one member of a refused set moves
- *    the failure point rather than removing it, and the next member has to be
- *    checked rather than assumed unreached.
+ *    Private read-only file mappings are snapshots. A shared or writable
+ *    mapping stops the run, including when requested by a library.
  * 2. A program that reaches the syscall layer directly -- its own `svc`, or a
  *    libc entry point that is not interposed -- is not routed by this file at
  *    all. Nothing here can prevent that, and nothing here claims to: what stops
@@ -205,9 +193,9 @@
  *    are in `TRACED_STUBS`; three of them are *only* there, and `close`(6) is
  *    **both breakpointed and interposed by this file**. That pair is not a
  *    double route and it is the newly interesting fact here: `umbra_close`
- *    traps for a descriptor above the fence and calls the real `close` below
- *    it, and *that* call lands on the breakpoint and is passed straight back
- *    out by the supervisor's floor test. The two layers cover different
+ *    traps for a virtual descriptor. Closing a low alias releases its routed
+ *    binding before closing the reserved kernel slot. Only the latter reaches
+ *    the real close stub. The two layers cover different
  *    callers -- this file rebinds the executable's call sites, and the
  *    breakpoint catches the intra-library calls `DYLD_INTERPOSE` cannot reach,
  *    which is how `fts` releases its dirfd (through `__close_nocancel`, which

@@ -2774,8 +2774,9 @@ mod tests {
     ///    `the_descriptor_fence_owns_exactly_the_fenced_range` in
     ///    `umbra-supervisor`, covering the unfenced branch, both fenced
     ///    branches and negative descriptors.
-    /// 3. *A human-judged equivalence between them*, recorded as the term-for-
-    ///    term table in `umbra_owns_descriptor`'s doc comment.
+    /// 3. The routed stdout redirect control also exercises an explicit dup2
+    ///    alias below the fence. C consults the alias set and the supervisor
+    ///    consults the process descriptor table for these numbers.
     ///
     /// **It is not a proof that the two implementations agree.** Edit both
     /// consistently wrong -- change the C's `>=` to `>` and update this literal

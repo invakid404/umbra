@@ -411,9 +411,16 @@ model, and no backend emits it today.
 What this is not: the whole of a POSIX open file description. It shares the
 regular-file position. A routed directory's enumeration cursor is still kept
 per process by the overlay (#194); `O_CLOFORK` is not decoded, so a
-close-on-fork routed descriptor is still inherited (#195); and the dup family
-is not routed at all (`dup`, `dup2` and the `fcntl` duplication commands reach the kernel and answer
-`EBADF`).
+close-on-fork routed descriptor is still inherited (#195); `fcntl` duplication still fails with `EBADF`.
+
+Public `dup` and `dup2` share the source description. Replacement releases the
+target's old reference. The new descriptor clears close-on-exec; duplicating
+onto itself leaves its flags intact. For a routed source and a target below
+4096, the interposer reserves the kernel slot with a pipe read end. The
+supervisor tracks the alias in the process descriptor table. Exec and packed
+spawn with an active low alias are refused because a new image loses the
+interposer's alias set. The public write and restore sequence is tested;
+libc-internal writes and concurrent replacement are outside that result.
 
 **The ordering contract a shared position depends on.** A routed operation reads
 the position at its entry and advances it at its exit, after the outcome is
