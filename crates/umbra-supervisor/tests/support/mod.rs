@@ -83,6 +83,7 @@ enum Recorded {
 
 #[derive(Default)]
 struct Recording {
+    allow_chdir: bool,
     fail_commit: bool,
     poll_failure: bool,
     poll_cutoff: bool,
@@ -174,6 +175,17 @@ impl TraceBackend for Platform {
         self.fail(thread, "rewrite")?;
         self.push(Recorded::SetRegisters(thread));
         Ok(())
+    }
+    fn prepare_spawn_directories(&mut self, _: umbra_core::SpawnDirectories) -> Result<()> {
+        if self.log.lock().unwrap().allow_chdir {
+            Ok(())
+        } else {
+            Err(umbra_core::UmbraError::new(
+                umbra_core::ErrorKind::UnsupportedCapability,
+                "platform.spawn",
+                "spawn unsupported action CHDIR",
+            ))
+        }
     }
     fn resume(&mut self, command: ResumeCommand) -> Result<()> {
         self.fail(command.thread, "resume")?;
@@ -645,7 +657,7 @@ impl Harness {
 
     #[allow(dead_code)]
     pub fn with_routed_receipts(files: &[(&[u8], &[u8])]) -> Self {
-        Self::build_with_mode(files, None, true, None, true)
+        Self::build_with_mode(files, None, true, None, true, None)
     }
 
     fn build(files: &[(&[u8], &[u8])], skew: Option<Errno>, receipts: bool) -> Self {
@@ -677,15 +689,26 @@ impl Harness {
         receipts: bool,
         control: Option<&std::path::Path>,
     ) -> Self {
-        Self::build_with_mode(files, skew, receipts, control, false)
+        Self::build_with_mode(files, skew, receipts, control, false, None)
     }
 
+    pub fn cleanup(control: &std::path::Path, lose_writer: bool) -> Self {
+        Self::build_with_mode(
+            &[(b"file", b"data")],
+            None,
+            false,
+            Some(control),
+            false,
+            Some(lose_writer),
+        )
+    }
     fn build_with_mode(
         files: &[(&[u8], &[u8])],
         skew: Option<Errno>,
         receipts: bool,
         control: Option<&std::path::Path>,
         routed: bool,
+        cleanup: Option<bool>,
     ) -> Self {
         let base_dir = tempfile::tempdir().unwrap();
         let shadow_dir = tempfile::tempdir().unwrap();
@@ -707,7 +730,10 @@ impl Harness {
         )
         .unwrap();
 
-        let (shadow, mut binding, lease) = open_storage(&shadow_dir);
+        let (mut shadow, mut binding, lease) = open_storage(&shadow_dir);
+        if cleanup == Some(true) {
+            shadow.release_writer(&lease).unwrap();
+        }
         // Hoisted before `binding` moves into `SessionConfig`, and then used by
         // every layer: the storage run, the journal, the session context, the
         // recovery inventory and the supervisor all name one run. In production
@@ -747,11 +773,50 @@ impl Harness {
             binding: binding.clone(),
             lease: lease.clone(),
         };
+        struct Searchable(StorageBase);
+        impl umbra_overlay::Base for Searchable {
+            fn can_search(&self, directory: &umbra_core::PhysicalPath) -> Result<bool> {
+                Ok(native(&directory.0).join(".").is_dir())
+            }
+            fn stat(&mut self, path: &umbra_core::StoragePath) -> Result<umbra_core::BlobStat> {
+                self.0.stat(path)
+            }
+            fn read_link(&mut self, path: &umbra_core::StoragePath) -> Result<BytePath> {
+                self.0.read_link(path)
+            }
+            fn read_at(
+                &mut self,
+                path: &umbra_core::StoragePath,
+                offset: u64,
+                out: &mut [u8],
+            ) -> Result<usize> {
+                self.0.read_at(path, offset, out)
+            }
+            fn list(
+                &mut self,
+                path: &umbra_core::StoragePath,
+                cursor: Option<&umbra_core::ListCursor>,
+                limit: u32,
+            ) -> Result<umbra_core::DirectoryPage> {
+                self.0.list(path, cursor, limit)
+            }
+            fn physical_path(
+                &self,
+                path: &umbra_core::StoragePath,
+            ) -> Result<umbra_core::PhysicalPath> {
+                self.0.physical_path(path)
+            }
+        }
         let mut overlay = Overlay::new(Box::new(shadow), journal);
-        overlay.bind(config, Box::new(base)).unwrap();
+        let base: Box<dyn umbra_overlay::Base + Send> = if cleanup.is_some() {
+            Box::new(Searchable(base))
+        } else {
+            Box::new(base)
+        };
+        overlay.bind(config, base).unwrap();
         let mut retained_overlay = None;
         let namespace: Box<dyn NamespaceSession + Send> = match skew {
-            None if control.is_some() => {
+            None if control.is_some() && receipts => {
                 let shared = Arc::new(Mutex::new(Some(overlay)));
                 retained_overlay = Some(shared.clone());
                 Box::new(SharedOverlay(shared))
@@ -764,6 +829,7 @@ impl Harness {
         };
 
         let log = Arc::new(Mutex::new(Recording::default()));
+        log.lock().unwrap().allow_chdir = cleanup.is_some();
         let namespace: Box<dyn NamespaceSession + Send> = if receipts {
             Box::new(Receipts {
                 inner: namespace,
@@ -1096,7 +1162,7 @@ pub fn idle_namespace(
     }
 }
 
-fn durable_journal_request(
+pub fn durable_journal_request(
     control: &std::path::Path,
     run_id: RunId,
     epoch: u64,
