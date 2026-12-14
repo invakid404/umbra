@@ -87,6 +87,20 @@ pub trait NamespaceResolver {
 
 /// Transaction lifecycle; errors require retaining a stopped or recovery-required run.
 pub trait NamespaceSession: NamespaceResolver {
+    /// Replace the target's listing binding when a routed descriptor is duplicated.
+    fn duplicate_listing(
+        &mut self,
+        _context: &ProcessContext,
+        _source: TracedFd,
+        _target: TracedFd,
+    ) -> Result<()> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "overlay.dup",
+            "provider cannot share directory position",
+        ))
+    }
+
     /// Starting entry and whether this pending page exhausts the snapshot.
     fn directory_page(&self, _id: OperationId) -> Result<(u64, bool)> {
         Err(umbra_core::UmbraError::new(

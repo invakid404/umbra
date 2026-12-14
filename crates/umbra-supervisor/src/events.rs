@@ -747,9 +747,6 @@ impl Supervisor {
                     if source == target {
                         return self.descriptor_success(thread, &mut registers, number);
                     }
-                    if context.fds.contains_key(&target) {
-                        self.ofds.release((task, target)).map_err(ofd_error)?;
-                    }
                     target
                 } else {
                     match self.allocate_descriptor(context)? {
@@ -757,6 +754,17 @@ impl Supervisor {
                         Err(errno) => return self.deny_to_tracee(thread, &mut registers, errno),
                     }
                 };
+                let old = context.fds.get(&target).map(|state| state.directory);
+                if view.directory || old == Some(true) {
+                    self.namespace.duplicate_listing(
+                        &self.state.processes.processes[&task].context,
+                        source,
+                        target,
+                    )?;
+                }
+                if old.is_some() {
+                    self.ofds.release((task, target)).map_err(ofd_error)?;
+                }
                 view.flags.close_on_exec = false;
                 self.ofds
                     .share((task, source), (task, target))

@@ -311,6 +311,10 @@ pub trait DirectoryEncoder: Send {
 
 type DirectoryKey = (TaskId, u64, TracedFd, ObjectId);
 
+// Aliases share this cell even before the first read. None means unstarted;
+// a cursor with no remaining entries means EOF. Only commit advances it.
+type Listing = std::sync::Arc<std::sync::Mutex<Option<DirectoryCursor>>>;
+
 #[derive(Clone)]
 struct DirectoryCursor {
     consumed: u64,
@@ -705,7 +709,7 @@ pub struct Overlay {
     pages: BTreeMap<Vec<u8>, (StoragePath, Vec<DirectoryEntry>)>,
     session: u64,
     directory_encoder: Option<Box<dyn DirectoryEncoder>>,
-    directories: BTreeMap<DirectoryKey, DirectoryCursor>,
+    directories: BTreeMap<DirectoryKey, Listing>,
     used_operations: BTreeSet<OperationId>,
     readlink_buffer: Option<(u64, u32)>,
     stat_encoder: Option<Box<dyn StatEncoder>>,
@@ -4079,6 +4083,32 @@ impl NamespaceSession for Overlay {
         self.config()?;
         Ok(self.routed_descriptor.clone())
     }
+    fn duplicate_listing(
+        &mut self,
+        context: &ProcessContext,
+        source: TracedFd,
+        target: TracedFd,
+    ) -> Result<()> {
+        self.idle()?;
+        let task = context.task;
+        let generation = context.exec_generation;
+        if let Some(old) = context.fds.get(&target) {
+            self.directories
+                .remove(&(task, generation, target, old.object));
+        }
+        let state = &context.fds[&source];
+        if state.directory {
+            let listing = self
+                .directories
+                .entry((task, generation, source, state.object))
+                .or_default()
+                .clone();
+            self.directories
+                .insert((task, generation, target, state.object), listing);
+        }
+        Ok(())
+    }
+
     fn directory_page(&self, id: OperationId) -> Result<(u64, bool)> {
         let (key, next) = self
             .pending_for(id)?
@@ -4086,7 +4116,7 @@ impl NamespaceSession for Overlay {
             .directory_next
             .as_ref()
             .ok_or_else(|| error(ErrorKind::InvalidState, "no pending directory page"))?;
-        let start = self.directories.get(key).map_or(0, |c| c.consumed);
+        let start = self.listing(key, |c| c.consumed)?.unwrap_or(0);
         Ok((start, next.remaining.is_empty()))
     }
 
@@ -4859,7 +4889,13 @@ impl NamespaceSession for Overlay {
         let closed = pending.plan.directory_closed;
         if !pending.plan.mutation {
             if let Some((key, entries)) = pending.plan.directory_next.clone() {
-                self.directories.insert(key, entries);
+                *self
+                    .directories
+                    .entry(key)
+                    .or_default()
+                    .lock()
+                    .map_err(|_| error(ErrorKind::InvalidState, "directory cursor poisoned"))? =
+                    Some(entries);
             }
             // The other half of the same cache, applied in the same place and
             // under the same guard: observed success, nothing journalled. A
@@ -5502,6 +5538,21 @@ impl NamespaceSession for Overlay {
     }
 }
 impl Overlay {
+    fn listing<T>(
+        &self,
+        key: &DirectoryKey,
+        read: impl FnOnce(&DirectoryCursor) -> T,
+    ) -> Result<Option<T>> {
+        match self.directories.get(key) {
+            None => Ok(None),
+            Some(cell) => Ok(cell
+                .lock()
+                .map_err(|_| error(ErrorKind::InvalidState, "directory cursor poisoned"))?
+                .as_ref()
+                .map(read)),
+        }
+    }
+
     fn resolve_directory(
         &mut self,
         context: &ProcessContext,
@@ -5569,8 +5620,10 @@ impl Overlay {
             .as_ref()
             .ok_or_else(|| unsupported("missing native directory encoder"))?
             .dirent_refill()?;
-        let entries = if let Some(cursor) = self.directories.get(&key) {
-            cursor.remaining.clone()
+        let cursor = self.listing(&key, Clone::clone)?;
+        let consumed = cursor.as_ref().map_or(0, |c| c.consumed);
+        let entries = if let Some(cursor) = cursor {
+            cursor.remaining
         } else {
             if self.routed()?
                 && state.object != stat.object_id
@@ -5676,8 +5729,7 @@ impl Overlay {
             directory_next: Some((
                 key,
                 DirectoryCursor {
-                    consumed: self.directories.get(&key).map_or(0, |c| c.consumed)
-                        + encoded.consumed as u64,
+                    consumed: consumed + encoded.consumed as u64,
                     remaining: entries[encoded.consumed..].to_vec(),
                 },
             )),
