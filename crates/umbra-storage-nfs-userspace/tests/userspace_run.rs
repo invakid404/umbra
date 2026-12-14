@@ -1358,11 +1358,14 @@ fn launch_seeded(
         .arg(program)
         .args(leading)
         .arg(&destination);
-    let output = if leading.ends_with(&["handoff"]) {
-        routed_startup::observe_handoff(command, &workspace)
-    } else {
-        command.stdin(Stdio::null()).output().expect("umbra run")
-    };
+    let output =
+        if matches!(leading, ["writer" | "before", _]) && program.ends_with("umbra-host-map") {
+            mapping_barrier(command, &workspace.join("seed.txt"))
+        } else if leading.ends_with(&["handoff"]) {
+            routed_startup::observe_handoff(command, &workspace)
+        } else {
+            command.stdin(Stdio::null()).output().expect("umbra run")
+        };
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let run_id = stderr
         .lines()
@@ -6150,6 +6153,240 @@ fn routed_getpath_returns_logical_name() {
 #[test]
 fn routed_private_readonly_mapping() {
     check_position("map");
+}
+
+// The parent keeps the original inode open across replacement. The child
+// signals either after open or after its first load, and waits for the write.
+fn mapping_barrier(mut command: Command, path: &Path) -> std::process::Output {
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let (mut host, caller) = UnixStream::pair().unwrap();
+    host.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let mut original = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let child = command
+        .stdin(OwnedFd::from(caller.try_clone().unwrap()))
+        .stdout(OwnedFd::from(caller))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(command);
+    let mut marker = [0];
+    if host.read_exact(&mut marker).is_ok() {
+        assert_eq!(marker, *b"A");
+        std::fs::rename(path, path.with_extension("old")).unwrap();
+        std::fs::write(path, b"X").unwrap();
+        original.write_all(b"B").unwrap();
+        host.write_all(b"B").unwrap();
+    }
+    drop(host);
+    child.wait_with_output().unwrap()
+}
+
+fn check_host_map(case: &str) {
+    if declared_probe().is_some() {
+        return;
+    }
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let binary = fixture_binary(root, "umbra-host-map", "UMBRA_HOST_MAP_PATH");
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let path = workspace.join("seed.txt");
+    let other = workspace.join("out.txt");
+    // SAFETY: sysconf takes a constant and no pointers.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+    let mut data = vec![0; page + 3];
+    data[0] = b'A';
+    data[page] = b'P';
+    data[page + 2] = b'Z';
+    std::fs::write(&path, &data).unwrap();
+    if case == "alias" {
+        std::fs::hard_link(&path, &other).unwrap();
+    } else {
+        std::fs::write(&other, b"X").unwrap();
+    }
+    let barrier = matches!(case, "writer" | "before");
+    let refusal = match case {
+        "read" | "writer" | "offset" | "partial" | "reuse" | "closed" => None,
+        "before" => Some("shared mapping binding changed"),
+        "writable" => Some("shared mapping of routed file"),
+        "flags" | "past" => Some("unsupported shared mapping request"),
+        _ => Some("shadow of shared mapped file"),
+    };
+    if refusal.is_none() || matches!(case, "before" | "writable" | "flags" | "past") {
+        let native = root.join("native");
+        std::fs::write(&native, &data).unwrap();
+        let mut cmd = Command::new(&binary);
+        cmd.arg(case).arg(&native).arg(&other);
+        let output = if barrier {
+            mapping_barrier(cmd, &native)
+        } else {
+            cmd.output().unwrap()
+        };
+        let log = String::from_utf8_lossy(&output.stderr);
+        eprintln!("routed: native {case}: {log}");
+        assert!(output.status.success());
+    }
+    let run = launch_seeded(
+        root,
+        &host,
+        port,
+        &binary,
+        &[case, path.to_str().unwrap()],
+        &[],
+    );
+    eprintln!("routed: {case}: {}", run.stderr);
+    assert!(run
+        .stderr
+        .contains(&format!("routed: {case} before mmap page={page}")));
+    if let Some(reason) = refusal {
+        assert_eq!(run.status, Some(1));
+        assert!(run.stderr.contains(reason));
+        assert!(!run.stderr.contains("mutation returned"));
+        if reason == "shadow of shared mapped file" {
+            assert!(run.stderr.contains(&format!("routed: {case} loaded A")));
+            if case == "child" {
+                assert!(run.stderr.contains("routed: child opening"));
+            }
+            assert!(!journal_records(&run)
+                .1
+                .iter()
+                .any(|r| matches!(r.payload, JournalPayload::Prepare { .. })));
+        }
+        let reopened = Command::new(binaries().join("umbra"))
+            .args(["resume", "--registry"])
+            .arg(&run.registry)
+            .arg("--workspace")
+            .arg(&run.workspace)
+            .arg("--state-dir")
+            .arg(&run.state)
+            .arg(run.run_id.0.to_string())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&reopened.stderr);
+        assert!(
+            reopened.status.success() && log.contains("requires no reconciliation"),
+            "{log}"
+        );
+    } else {
+        assert_eq!(run.status, Some(0));
+        assert_eq!(run.child_exit(), 0);
+        assert!(run.stderr.contains(if case == "closed" {
+            "closed EBADF"
+        } else {
+            "loaded "
+        }));
+    }
+    if case != "writable" {
+        assert!(f302_shadow_is_absent(&host, port, &shadow_seed(&run)));
+    }
+    assert!(f302_shadow_is_absent(&host, port, &shadow_path(&run)));
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        if barrier { b"X".to_vec() } else { data.clone() }
+    );
+    assert_eq!(
+        std::fs::read(other).unwrap(),
+        if case == "alias" { data } else { b"X".to_vec() }
+    );
+    eprintln!("routed: host_map_{case} verified");
+}
+
+#[test]
+fn routed_host_map_read() {
+    check_host_map("read");
+}
+
+#[test]
+fn routed_host_map_writer() {
+    check_host_map("writer");
+}
+
+#[test]
+fn routed_host_map_offset() {
+    check_host_map("offset");
+}
+
+#[test]
+fn routed_host_map_partial() {
+    check_host_map("partial");
+}
+
+#[test]
+fn routed_host_map_reuse() {
+    check_host_map("reuse");
+}
+
+#[test]
+fn routed_host_map_closed() {
+    check_host_map("closed");
+}
+
+#[test]
+fn routed_host_map_before() {
+    check_host_map("before");
+}
+
+#[test]
+fn routed_host_map_write() {
+    check_host_map("write");
+}
+
+#[test]
+fn routed_host_map_truncate() {
+    check_host_map("truncate");
+}
+
+#[test]
+fn routed_host_map_alias() {
+    check_host_map("alias");
+}
+
+#[test]
+fn routed_host_map_child() {
+    check_host_map("child");
+}
+
+#[test]
+fn routed_host_map_metadata() {
+    check_host_map("metadata");
+}
+
+#[test]
+fn routed_host_map_rename() {
+    check_host_map("rename");
+}
+
+#[test]
+fn routed_host_map_destination() {
+    check_host_map("destination");
+}
+
+#[test]
+fn routed_host_map_unmap() {
+    check_host_map("unmap");
+}
+
+#[test]
+fn routed_host_map_writable() {
+    check_host_map("writable");
+}
+
+#[test]
+fn routed_host_map_flags() {
+    check_host_map("flags");
+}
+
+#[test]
+fn routed_host_map_past() {
+    check_host_map("past");
 }
 
 #[test]
