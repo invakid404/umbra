@@ -1,0 +1,569 @@
+//! Darwin descendant script dispatch. The caller stays stopped across the run lookup.
+use super::*;
+use std::{
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+};
+use umbra_platform::SyscallAbi;
+
+pub(super) struct Lookup {
+    thread: ThreadId,
+    regs: RegisterSet,
+    path: BytePath,
+    deadline: Instant,
+    file: File,
+    interpreter: Option<BytePath>,
+}
+
+enum File {
+    Image,
+    Missing,
+    Denied,
+    Unsupported,
+    Text(Vec<u8>),
+}
+
+// A single bounded read; never launch another helper or reserve another ledger
+// slot for ordinary binaries. Reject devices before opening and check the fd too.
+fn probe(path: &Path, deadline: Instant) -> Result<File> {
+    check_time(deadline)?;
+    let meta = match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => m,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(File::Missing),
+        _ => return Ok(File::Unsupported),
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| error("script open", e))?;
+    let opened = file.metadata().map_err(|e| error("script metadata", e))?;
+    if !opened.is_file() || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+        return Ok(File::Unsupported);
+    }
+    let mut data = [0; 512];
+    let len = file.read(&mut data).map_err(|e| error("script read", e))?;
+    check_time(deadline)?;
+    if matches!(
+        data[..len],
+        [0xcf | 0xce, 0xfa, 0xed, 0xfe, ..]
+            | [0xfe, 0xed, 0xfa, 0xce | 0xcf, ..]
+            | [0xca, 0xfe, 0xba, 0xbe | 0xbf, ..]
+            | [0xbe | 0xbf, 0xba, 0xfe, 0xca, ..]
+    ) {
+        return Ok(File::Image);
+    }
+    let name = cstr(path.as_os_str().as_bytes())?;
+    // SAFETY: name is a live NUL-terminated path. Check owner/ACL access, not
+    // whether some other user has an execute bit.
+    if unsafe { libc::access(name.as_ptr(), libc::X_OK) } != 0 {
+        return Ok(File::Denied);
+    }
+    if opened.mode() & 0o6000 != 0 {
+        return Ok(File::Unsupported);
+    }
+    Ok(File::Text(data[..len].to_vec()))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Vectors {
+    args: u64,
+    env: Option<u64>,
+}
+impl Vectors {
+    pub(super) fn save(regs: &RegisterSet) -> Result<[u64; 4]> {
+        Ok([get(regs, 1)?, get(regs, 2)?, get(regs, 3)?, get(regs, 4)?])
+    }
+    pub(super) fn restore(regs: &mut RegisterSet, saved: [u64; 4]) -> Result<()> {
+        for (i, value) in saved.into_iter().enumerate() {
+            set(regs, i + 1, value)?;
+        }
+        Ok(())
+    }
+    pub(super) fn apply(self, regs: &mut RegisterSet, slot: usize) -> Result<()> {
+        set(regs, slot, self.args)?;
+        if let Some(env) = self.env {
+            set(regs, slot + 1, env)?;
+        }
+        Ok(())
+    }
+}
+struct Expansion {
+    args: Vec<u8>,
+    env: Option<Vec<u8>>,
+}
+fn install(s: &mut Session, data: &[u8]) -> Result<u64> {
+    let address = s.allocate(data)?;
+    let mut pointers = Vec::new();
+    let mut offset = 0;
+    for arg in data.split_inclusive(|b| *b == 0) {
+        pointers.extend_from_slice(
+            &address
+                .checked_add(offset)
+                .ok_or_else(|| unsupported("vector address overflow"))?
+                .to_le_bytes(),
+        );
+        offset += arg.len() as u64;
+    }
+    pointers.extend_from_slice(&[0; 8]);
+    s.allocate(&pointers)
+}
+
+fn check_time(deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err(error("watchdog", "script preparation timed out"));
+    }
+    Ok(())
+}
+
+fn words(header: &[u8]) -> Option<Vec<&[u8]>> {
+    let line = header.get(..header.len().min(512))?.strip_prefix(b"#!")?;
+    let end = line.iter().position(|b| matches!(b, b'\n' | b'#'))?;
+    let parts: Vec<_> = line[..end]
+        .split(|b| matches!(b, b' ' | b'\t'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    (!parts.is_empty() && !line[..end].contains(&0)).then_some(parts)
+}
+
+// Snapshot the caller's strings, not just its pointer table. Charge both argv
+// and envp, including NULs, pointers and the interpreter expansion.
+fn vector(
+    memory: &mut dyn TraceMemory,
+    address: u64,
+    budget: &mut usize,
+    deadline: Instant,
+) -> Result<Vec<Vec<u8>>> {
+    let mut args = Vec::new();
+    let mut slot = address;
+    let invalid = || unsupported("malformed launch vector");
+    let large = || unsupported("launch exceeds ARG_MAX");
+    if slot == 0 {
+        return Err(invalid());
+    }
+    loop {
+        check_time(deadline)?;
+        *budget = budget.checked_sub(8).ok_or_else(large)?;
+        let next = slot.checked_add(8).ok_or_else(invalid)?;
+        let mut bytes = [0; 8];
+        memory.read(slot, &mut bytes)?;
+        slot = next;
+        let mut addr = u64::from_le_bytes(bytes);
+        if addr == 0 {
+            return Ok(args);
+        }
+        let mut value = Vec::new();
+        loop {
+            check_time(deadline)?;
+            let mut chunk = [0; 256];
+            let size = chunk.len().min(4096 - (addr as usize & 4095)).min(*budget);
+            if size == 0 {
+                return Err(large());
+            }
+            let next = addr.checked_add(size as u64).ok_or_else(invalid)?;
+            memory.read(addr, &mut chunk[..size])?;
+            if let Some(len) = chunk[..size].iter().position(|b| *b == 0) {
+                *budget -= len + 1;
+                value.extend_from_slice(&chunk[..len]);
+                args.push(value);
+                break;
+            }
+            *budget -= size;
+            value.extend_from_slice(&chunk[..size]);
+            addr = next;
+        }
+    }
+}
+
+fn expand(
+    memory: &mut dyn TraceMemory,
+    argv: u64,
+    env: u64,
+    line: &[&[u8]],
+    path: &[u8],
+    insert: Option<&Path>,
+    deadline: Instant,
+) -> Result<Expansion> {
+    // SAFETY: sysconf reads a scalar system limit without pointer arguments.
+    let mut budget = usize::try_from(unsafe { libc::sysconf(libc::_SC_ARG_MAX) })
+        .map_err(|_| unsupported("ARG_MAX unavailable"))?;
+    let args = vector(memory, argv, &mut budget, deadline)?;
+    let first = args.first().ok_or_else(|| unsupported("empty argv"))?;
+    let mut vars = if env != 0 {
+        vector(memory, env, &mut budget, deadline)?
+    } else {
+        budget = budget
+            .checked_sub(8)
+            .ok_or_else(|| unsupported("environment exceeds ARG_MAX"))?;
+        Vec::new()
+    };
+    budget += first.len() + 9;
+    let mut data = Vec::new();
+    for arg in line.iter().copied().chain([path]) {
+        budget = budget
+            .checked_sub(arg.len() + 9)
+            .ok_or_else(|| unsupported("expanded argv exceeds ARG_MAX"))?;
+        data.extend_from_slice(arg);
+        data.push(0);
+    }
+    for arg in &args[1..] {
+        data.extend_from_slice(arg);
+        data.push(0);
+    }
+    // A caller can supply a fresh environment. Only the run's published
+    // interposer may be inserted into a routed interpreter.
+    let mut env_data = None;
+    if let Some(lib) = insert {
+        let prefix = format!("{}=", interpose::INSERT_VARIABLE);
+        let mut entry = prefix.as_bytes().to_vec();
+        entry.extend_from_slice(lib.as_os_str().as_bytes());
+        let mut found = false;
+        for var in &vars {
+            if var.starts_with(prefix.as_bytes()) {
+                if found || *var != entry {
+                    return Err(unsupported("conflicting interpreter interposer"));
+                }
+                found = true;
+            }
+        }
+        if !found {
+            if budget < entry.len() + 9 {
+                return Err(unsupported("interpreter environment exceeds ARG_MAX"));
+            }
+            vars.push(entry);
+            let mut bytes = Vec::new();
+            for var in vars {
+                bytes.extend(var);
+                bytes.push(0);
+            }
+            env_data = Some(bytes);
+        }
+    }
+    Ok(Expansion {
+        args: data,
+        env: env_data,
+    })
+}
+
+fn refuse(path: &BytePath, kind: &str, reason: &str) -> UmbraError {
+    unsupported(format!(
+        "cannot supervise {kind} {}: {reason}",
+        path.as_bytes().escape_ascii()
+    ))
+}
+
+impl MacosTraceBackend {
+    pub(super) fn lookup_script(
+        &mut self,
+        index: usize,
+        thread: ThreadId,
+        regs: &RegisterSet,
+        path: &BytePath,
+        deadline: Instant,
+    ) -> Result<bool> {
+        let name = Path::new(OsStr::from_bytes(path.as_bytes()));
+        let file = probe(name, deadline).map_err(|e| refuse(path, "program", &e.to_string()))?;
+        if !self.launch_view && matches!(file, File::Image) {
+            return Ok(false);
+        }
+        let s = &mut self.sessions[index];
+        if s.script.is_some() {
+            return Err(refuse(path, "program", "lookup already pending"));
+        }
+        s.script = Some(Lookup {
+            thread,
+            regs: regs.clone(),
+            path: path.clone(),
+            deadline,
+            file,
+            interpreter: None,
+        });
+        self.events.push_back(TraceEvent::ScriptLookup {
+            task: s.id,
+            thread,
+            path: path.clone(),
+        });
+        Ok(true)
+    }
+
+    pub(super) fn script_reply(
+        &mut self,
+        index: usize,
+        thread: ThreadId,
+        view: ScriptView,
+    ) -> Result<()> {
+        let Lookup {
+            thread: owner,
+            regs,
+            path,
+            deadline,
+            file,
+            interpreter: pending,
+        } = self.sessions[index]
+            .script
+            .take()
+            .ok_or_else(|| unsupported("unsolicited script reply"))?;
+        let kind = if matches!(&file, File::Text(bytes) if bytes.starts_with(b"#!")) {
+            "script"
+        } else {
+            "program"
+        };
+        let refusal = |reason: &str| refuse(&path, kind, reason);
+        if thread != owner {
+            return Err(refusal("wrong lookup thread"));
+        }
+        if let Some(name) = &pending {
+            let reason = match view {
+                ScriptView::Base => None,
+                ScriptView::Unverified => Some("cannot verify launch path"),
+                ScriptView::Modified | ScriptView::ShadowNonScript => Some("modified in run"),
+            };
+            if let Some(reason) = reason {
+                return Err(refusal(&format!(
+                    "interpreter {}: {reason}",
+                    name.as_bytes().escape_ascii()
+                )));
+            }
+        } else {
+            match view {
+                ScriptView::Base => (),
+                ScriptView::ShadowNonScript if matches!(file, File::Missing) => {
+                    // Fall through to launch_path: only local development turns
+                    // a missing host path into ENOENT for the child.
+                }
+                ScriptView::Unverified => return Err(refusal("cannot verify launch path")),
+                ScriptView::Modified | ScriptView::ShadowNonScript => {
+                    return Err(refusal("modified in run"))
+                }
+            }
+        }
+        let answer = |s: &mut Session, mut regs: RegisterSet, code| {
+            abi::DarwinArm64Abi.emulate_result(
+                &mut regs,
+                &EmulatedResult {
+                    outcome: OperationOutcome::Failure(Errno(code)),
+                    memory_writes: vec![],
+                },
+            )?;
+            s.set_regs(thread, &regs)?;
+            s.continue_run()
+        };
+        let source = Path::new(OsStr::from_bytes(path.as_bytes()));
+        if matches!(file, File::Missing | File::Image) {
+            let twin = cache::launch_path(
+                source,
+                &self.options,
+                deadline,
+                Some(&self.ledger),
+                self.local_development,
+            )?;
+            return self.start_twin(index, thread, regs, twin, None);
+        }
+        let line = match &file {
+            File::Denied => return answer(&mut self.sessions[index], regs, libc::EACCES),
+            File::Text(bytes) => words(bytes),
+            _ => return Err(refusal("cannot verify executable file")),
+        };
+        let Some(line) = line else {
+            return answer(&mut self.sessions[index], regs, libc::ENOEXEC);
+        };
+        let interpreter = Path::new(OsStr::from_bytes(line[0]));
+        if pending.is_none() && interpreter.is_absolute() {
+            // Keep the same stopped call, header and deadline for both lookups.
+            let name = BytePath::new(line[0])?;
+            let s = &mut self.sessions[index];
+            s.script = Some(Lookup {
+                thread,
+                regs,
+                path,
+                deadline,
+                file,
+                interpreter: Some(name.clone()),
+            });
+            self.events.push_back(TraceEvent::ScriptLookup {
+                task: s.id,
+                thread,
+                path: name,
+            });
+            return Ok(());
+        }
+        // A verified cache hit can come from an executable copy with the
+        // same basename and digest. Its mode says nothing about this path.
+        if interpreter.is_absolute() {
+            let name = cstr(line[0])?;
+            // SAFETY: name is a live NUL-terminated interpreter path.
+            if unsafe { libc::access(name.as_ptr(), libc::X_OK) } != 0 {
+                let cause = std::io::Error::last_os_error();
+                if cause.raw_os_error() == Some(libc::EACCES) {
+                    return answer(&mut self.sessions[index], regs, libc::EACCES);
+                }
+                return Err(refusal(&format!(
+                    "interpreter {}: {cause}",
+                    line[0].escape_ascii()
+                )));
+            }
+        }
+        let prepare = || -> Result<Option<(PathBuf, Expansion)>> {
+            if !interpreter.is_absolute() {
+                return Err(unsupported("relative interpreter"));
+            }
+            match probe(interpreter, deadline)? {
+                File::Text(_) => return Ok(None),
+                File::Image => (),
+                _ => return Err(unsupported("interpreter unavailable")),
+            }
+            let slot = if get(&regs, 16)? == 244 { 3 } else { 1 };
+            let data = expand(
+                &mut &*self.sessions[index].task,
+                get(&regs, slot)?,
+                get(&regs, slot + 1)?,
+                &line,
+                path.as_bytes(),
+                self.interposer.as_ref().map(|(lib, _, _)| lib.as_path()),
+                deadline,
+            )?;
+            let twin = cache::launch_path(
+                interpreter,
+                &self.options,
+                deadline,
+                Some(&self.ledger),
+                false,
+            )?;
+            check_time(deadline)?;
+            Ok(Some((twin, data)))
+        };
+        let context = |mut e: UmbraError| {
+            e.context = format!(
+                "script {} via {}: {}",
+                path.as_bytes().escape_ascii(),
+                line[0].escape_ascii(),
+                e.context
+            );
+            e
+        };
+        let Some((twin, data)) = prepare().map_err(context)? else {
+            return answer(&mut self.sessions[index], regs, libc::ENOEXEC);
+        };
+        let s = &mut self.sessions[index];
+        let argv = Vectors {
+            args: install(s, &data.args).map_err(context)?,
+            env: data
+                .env
+                .as_deref()
+                .map(|e| install(s, e))
+                .transpose()
+                .map_err(context)?,
+        };
+        self.start_twin(index, thread, regs, twin, Some(argv))
+            .map_err(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twinsign_plan() {
+        let mut line = b"#!  /usr/bin/printf\t <%s> a b  \t".to_vec();
+        line.resize(511, b' ');
+        line.push(b'\n');
+        println!("twinsign: LF at byte 512, separate arguments, comment and CR");
+        assert_eq!(
+            words(&line).unwrap(),
+            [b"/usr/bin/printf".as_slice(), b"<%s>", b"a", b"b"]
+        );
+        line.insert(511, b' ');
+        assert!(words(&line).is_none());
+        assert_eq!(
+            words(b"#!/bin/echo x\r#tail\n").unwrap(),
+            [b"/bin/echo".as_slice(), b"x\r"]
+        );
+        for bad in [
+            b"text\n".as_slice(),
+            b"#!\n",
+            b"#!/bin/sh",
+            b"#! /bin/\0sh\n",
+        ] {
+            assert!(words(bad).is_none());
+        }
+    }
+
+    struct Memory(Vec<u8>);
+    impl TraceMemory for Memory {
+        fn read(&mut self, address: u64, out: &mut [u8]) -> Result<()> {
+            let start = address as usize;
+            let slice = self
+                .0
+                .get(start..start + out.len())
+                .ok_or_else(|| unsupported("invalid address"))?;
+            out.copy_from_slice(slice);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn twinsign_registers() {
+        println!("twinsign: exec and spawn pointer restoration preserves result and carry");
+        for slot in [1, 3] {
+            for (result, flags) in [(0, 0), (13, 1 << 29)] {
+                let mut regs = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
+                for i in 1..=4 {
+                    set(&mut regs, i, 100 + i as u64).unwrap();
+                }
+                let saved = Vectors::save(&regs).unwrap();
+                let mut expected = regs.clone();
+                Vectors {
+                    args: 999,
+                    env: Some(1000),
+                }
+                .apply(&mut regs, slot)
+                .unwrap();
+                assert_eq!(get(&regs, slot).unwrap(), 999);
+                assert_eq!(get(&regs, slot + 1).unwrap(), 1000);
+                for r in [&mut regs, &mut expected] {
+                    set(r, 0, result).unwrap();
+                    set(r, CPSR, flags).unwrap();
+                }
+                Vectors::restore(&mut regs, saved).unwrap();
+                assert_eq!(regs, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn twinsign_vectors() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut mem = Memory(vec![0; 8192]);
+        let line = [b"/bin/bash".as_slice(), b"-pu"];
+        let expand_at =
+            |m: &mut Memory, argv, env| expand(m, argv, env, &line, b"/my link", None, deadline);
+        println!("twinsign: invalid, empty, >256 and oversized vectors");
+        for argv in [0, 8, 8192, u64::MAX] {
+            assert!(expand_at(&mut mem, argv, 0).is_err());
+        }
+        for slot in 1..=300 {
+            mem.0[slot * 8..slot * 8 + 8].copy_from_slice(&4096u64.to_le_bytes());
+        }
+        mem.0[4096] = b'x';
+        let saved = mem.0.clone();
+        let data = expand_at(&mut mem, 8, 0).unwrap().args;
+        assert_eq!(
+            data,
+            [
+                b"/bin/bash\0-pu\0/my link\0".as_slice(),
+                &b"x\0".repeat(299)
+            ]
+            .concat()
+        );
+        assert_eq!(mem.0, saved);
+        assert!(expand_at(&mut mem, 8, u64::MAX).is_err());
+        mem.0[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(expand_at(&mut mem, 8, 0).is_err());
+        mem.0[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        mem.0[4096..].fill(1);
+        assert!(expand_at(&mut mem, 8, 0).is_err());
+        mem.0[8191] = 0;
+        assert!(expand_at(&mut mem, 8, 0).is_err());
+    }
+}

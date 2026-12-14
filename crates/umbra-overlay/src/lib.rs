@@ -58,6 +58,15 @@ pub enum StartLookup {
 /// Resolution produces a plan; it must not copy up, change whiteouts, or perform
 /// any other unjournaled mutation. The supervisor must deny/stop on an error.
 pub trait NamespaceResolver {
+    /// Classify the run view of one absolute launch path.
+    fn base_script(
+        &mut self,
+        _context: &ProcessContext,
+        _path: &BytePath,
+    ) -> Result<umbra_core::ScriptView> {
+        Ok(umbra_core::ScriptView::Unverified)
+    }
+
     /// Look up a local spawn operand without staging an operation.
     fn starting_directory(
         &mut self,

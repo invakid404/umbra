@@ -10142,3 +10142,60 @@ fn readlink_answers_do_not_enter_journal() {
     f.overlay.commit(prepared.operation_id).unwrap();
     assert_eq!(f.log.lock().unwrap().records.len(), before);
 }
+
+#[test]
+fn twinsign_base_script() {
+    let mut f = Fixture::new(&[(b"base", b"original"), (b"edited", b"original")]);
+    let base =
+        |f: &mut Fixture, name: &[u8]| f.overlay.base_script(&f.process, &bytes(name)).unwrap();
+    println!("twinsign: base, edit, whiteout, replacement, run-only file and link");
+    assert_eq!(base(&mut f, b"/base"), ScriptView::Base);
+    fs::write(f.shadow_root.join("edited"), b"edit").unwrap();
+    assert_eq!(base(&mut f, b"/edited"), ScriptView::ShadowNonScript);
+    f.run(&symlink(b"link", b"base"));
+    assert_eq!(base(&mut f, b"/link"), ScriptView::ShadowNonScript);
+    f.run(&symlink(b"nested", b"link"));
+    assert_eq!(base(&mut f, b"/nested"), ScriptView::ShadowNonScript);
+    f.run(&symlink(b"dangling", b"absent"));
+    assert_eq!(base(&mut f, b"/dangling"), ScriptView::ShadowNonScript);
+    f.run(&unlink(b"base"));
+    assert_eq!(base(&mut f, b"/base"), ScriptView::Modified);
+    assert_eq!(base(&mut f, b"/nested"), ScriptView::ShadowNonScript);
+    f.run(&symlink(b"loop", b"loop"));
+    assert_eq!(base(&mut f, b"/loop"), ScriptView::ShadowNonScript);
+    f.run(&symlink(b"dir", b"/"));
+    assert_eq!(base(&mut f, b"/dir"), ScriptView::ShadowNonScript);
+    assert_eq!(
+        base(&mut f, b"/dir/edited/child"),
+        ScriptView::ShadowNonScript
+    );
+    fs::write(f.shadow_root.join("base"), b"replacement").unwrap();
+    assert_eq!(base(&mut f, b"/base"), ScriptView::ShadowNonScript);
+    fs::write(f.shadow_root.join("new"), b"created").unwrap();
+    assert_eq!(base(&mut f, b"/new"), ScriptView::ShadowNonScript);
+    assert_eq!(base(&mut f, b"/absent"), ScriptView::Base);
+    fs::write(f.shadow_root.join("script"), b"#!/bin/sh\n").unwrap();
+    assert_eq!(base(&mut f, b"/script"), ScriptView::Modified);
+    f.run(&symlink(b"script-link", b"script"));
+    assert_eq!(base(&mut f, b"/script-link"), ScriptView::Modified);
+
+    assert_eq!(base(&mut f, b"/edited/child"), ScriptView::ShadowNonScript);
+    assert_eq!(base(&mut f, b"/"), ScriptView::Unverified);
+    f.process.root = bytes(b"/other");
+    assert_eq!(base(&mut f, b"/absent"), ScriptView::Unverified);
+}
+
+#[test]
+fn twinsign_round3_non_files() {
+    let mut f = Fixture::new(&[]);
+    fs::create_dir(f.shadow_root.join("build")).unwrap();
+    fs::write(f.shadow_root.join("item"), b"#!").unwrap();
+    f.run(&symlink(b"dir", b"build"));
+    f.run(&symlink(b"link", b"item"));
+    let views = ["/build", "/item/child", "/dir", "/link/child"].map(|name| {
+        f.overlay
+            .base_script(&f.process, &bytes(name.as_bytes()))
+            .unwrap()
+    });
+    assert_eq!(views, [ScriptView::ShadowNonScript; 4]);
+}

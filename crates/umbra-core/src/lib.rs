@@ -1081,6 +1081,15 @@ pub enum ExitStatus {
 /// Child events must be delivered while the child is stopped, before mutation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TraceEvent {
+    /// A stopped descendant needs a read-only launch lookup.
+    ScriptLookup {
+        /// Issuing process.
+        task: TaskId,
+        /// Issuing thread.
+        thread: ThreadId,
+        /// Absolute path as supplied by the caller.
+        path: BytePath,
+    },
     /// A captured packed spawn awaiting logical descriptor authorization.
     SpawnPrepare {
         /// Single-use issuing identity.
@@ -1289,9 +1298,24 @@ pub struct SignalToken {
     pub signal: i32,
 }
 
+/// Read-only launch lookup. No file contents leave the namespace provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptView {
+    /// Unchanged host path, including an unchanged miss.
+    Base,
+    /// Changed link, whiteout or script.
+    Modified,
+    /// A run file or link known not to lead to a script.
+    ShadowNonScript,
+    /// The walk could not establish a file or a modification.
+    Unverified,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 /// Resume mode.
 pub enum ResumeMode {
+    /// Reply to the issuing thread's pending script lookup.
+    ScriptBase(ScriptView),
     /// Deliver only the signal authorized by this exact stop.
     Signal(SignalToken),
     /// Approve the captured spawn; only the issuing thread may reach its return gate.

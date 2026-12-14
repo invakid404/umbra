@@ -124,6 +124,8 @@ pub enum Request {
     },
     /// Read-only lookup for a local starting directory.
     StartingDirectory(ProcessContext, BytePath),
+    /// Read-only script lookup.
+    BaseScript(ProcessContext, BytePath),
 }
 /// Method-tagged successful responses; errors travel in the transport envelope.
 #[derive(Serialize, Deserialize)]
@@ -169,6 +171,8 @@ pub enum Response {
     FailRun(()),
     /// Checked directory binding or native failure.
     StartingDirectory(crate::StartLookup),
+    /// Classification of one launch path.
+    BaseScript(umbra_core::ScriptView),
 }
 /// Synchronous proxy owning its provider process and connection.
 pub struct Proxy {
@@ -191,6 +195,17 @@ impl Proxy {
     }
 }
 impl NamespaceResolver for Proxy {
+    fn base_script(
+        &mut self,
+        context: &ProcessContext,
+        path: &BytePath,
+    ) -> Result<umbra_core::ScriptView> {
+        match self.call(&Request::BaseScript(context.clone(), path.clone()))? {
+            Response::BaseScript(value) => Ok(value),
+            _ => Err(protocol_error("namespace.base_script response mismatch")),
+        }
+    }
+
     fn starting_directory(
         &mut self,
         context: &ProcessContext,
@@ -460,6 +475,9 @@ fn serve_session<B: NamespaceSession>(connection: Connection, mut backend: B) ->
         } => backend
             .list(&path, cursor.as_ref(), limit)
             .map(Response::List),
+        Request::BaseScript(context, path) => backend
+            .base_script(&context, &path)
+            .map(Response::BaseScript),
         Request::StartingDirectory(context, path) => backend
             .starting_directory(&context, &path)
             .map(Response::StartingDirectory),
