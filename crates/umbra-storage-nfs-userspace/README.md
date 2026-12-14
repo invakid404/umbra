@@ -1102,9 +1102,11 @@ the compiled `umbra-host-map`. They check native and routed loads, including
 an outside writer, and require a named refusal before a conflicting mutation
 can record intent or create a shadow. Reopening must need no reconciliation.
 The `copy_swap` case uses `probe-copy-swap` to replace the host name after
-one chunk. A routed host copy reads one checked handle into an anonymous
-temporary file, then checks the names again before recording intent. Allow
-temporary space for the file being copied. The `unlinkat` case removes the
+one chunk. From the first shared host mapping until run end, each host copy
+reads one checked handle into an anonymous temporary file, then checks the
+names again before recording intent. Allow temporary space for that copy.
+The `no_mapping` case checks that a run without a shared host mapping copies
+directly into the store without staging. The `unlinkat` case removes the
 name from the run without copying the file or changing the host.
 Each case prints `routed: host_map_<case> verified` only after its checks.
 

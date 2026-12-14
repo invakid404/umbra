@@ -79,8 +79,10 @@ must fit, the descriptor must be read-only and the file must have no shadow.
 The session remembers that object across all tasks until run end, even after
 close or unmap. A conflicting mutation, including a write through another
 hard link or a rename involving either endpoint, stops before preparation.
-Removing the name with `unlinkat` only records a whiteout. For a routed
-host copy the supervisor stages the bytes from one handle checked against
+Removing the name with `unlinkat` only records a whiteout. Until the first
+shared host mapping, copies use ordinary bounded reads without staging.
+After that, any name could be replaced by the mapped file. For every host
+copy the supervisor stages the bytes from one handle checked against
 the resolved file's device, inode, size and type. The overlay checks the
 source and any rename destination again before setting pending state or
 recording intent. The store receives only the staged bytes.
