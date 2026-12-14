@@ -1360,7 +1360,7 @@ fn launch_seeded(
         .arg(&destination);
     let output =
         if matches!(leading, ["writer" | "before", _]) && program.ends_with("umbra-host-map") {
-            mapping_barrier(command, &workspace.join("seed.txt"))
+            mapping_barrier(command, Path::new(leading[1]))
         } else if leading.ends_with(&["handoff"]) {
             routed_startup::observe_handoff(command, &workspace)
         } else {
@@ -6197,7 +6197,13 @@ fn check_host_map(case: &str) {
     let workspace = root.join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let workspace = workspace.canonicalize().unwrap();
-    let path = workspace.join("seed.txt");
+    // Resume re-inventories the workspace. Replace a host file outside that
+    // inventory so it can also prove a clean reopen after the binding refusal.
+    let path = if case == "before" {
+        workspace.parent().unwrap().join("seed.txt")
+    } else {
+        workspace.join("seed.txt")
+    };
     let other = workspace.join("out.txt");
     // SAFETY: sysconf takes a constant and no pointers.
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
@@ -6285,7 +6291,11 @@ fn check_host_map(case: &str) {
         }));
     }
     if case != "writable" {
-        assert!(f302_shadow_is_absent(&host, port, &shadow_seed(&run)));
+        let mut seed = shadow_seed(&run);
+        if case == "before" {
+            seed.remove(seed.len() - 2);
+        }
+        assert!(f302_shadow_is_absent(&host, port, &seed));
     }
     assert!(f302_shadow_is_absent(&host, port, &shadow_path(&run)));
     assert_eq!(
