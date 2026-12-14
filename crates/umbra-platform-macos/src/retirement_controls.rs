@@ -42,6 +42,7 @@ fn slot(generation: u64, done: bool) -> (Session, std::net::TcpStream) {
             retirement: done.then(|| crate::retirement::Retirement::new(crate::clock::now())),
             retirement_report: None,
             live: Some(Box::new(LiveSession {
+                script: None,
                 returned_syscall: None,
                 _witness: Witness::new(pid, "body"),
                 task: Arc::new(Task::acquire(pid as i32).unwrap()),

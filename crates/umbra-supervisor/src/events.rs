@@ -67,6 +67,14 @@ fn error(kind: ErrorKind, operation: &str, context: impl Into<String>) -> UmbraE
     UmbraError::new(kind, operation, context)
 }
 
+fn admission_collision(reason: &str, launch: Option<&umbra_core::BytePath>) -> UmbraError {
+    let context = match launch {
+        Some(path) => format!("{reason}: cannot launch {}", path.as_bytes().escape_ascii()),
+        None => reason.to_owned(),
+    };
+    error(ErrorKind::InvalidState, "supervisor.admission", context)
+}
+
 /// An open-file-description bookkeeping fault is umbra's own inconsistency,
 /// never something the tracee asked for.
 fn ofd_error(context: &str) -> UmbraError {
@@ -322,6 +330,9 @@ impl Supervisor {
         }
         self.admit_during_routed_effect(&event)?;
         match event {
+            TraceEvent::ScriptLookup { task, thread, path } => {
+                self.admit_entry(task, thread, crate::native_admission::Request::Script(path))
+            }
             TraceEvent::SpawnPrepare { token, mut plan } => {
                 if !self.state.processes.processes.contains_key(&token.parent) {
                     return Err(ofd_error("spawn parent is not registered"));
@@ -582,20 +593,73 @@ impl Supervisor {
         Ok(())
     }
 
+    fn dispatch_script_lookup(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        path: umbra_core::BytePath,
+    ) -> Result<()> {
+        self.track_thread(task, thread, StopReason::SyscallEntry)?;
+        let process = self
+            .state
+            .processes
+            .processes
+            .get(&task)
+            .ok_or_else(|| ofd_error("script parent is not registered"))?;
+        let base = self
+            .namespace
+            .base_script(&process.context, &path)
+            .map_err(|mut e| {
+                e.context = format!("script lookup {path:?}: {}", e.context);
+                e
+            })?;
+        self.resume_checked(ResumeCommand {
+            thread,
+            mode: ResumeMode::ScriptBase(base),
+            signal: None,
+        })
+    }
+
     fn syscall_entry(
         &mut self,
         task: TaskId,
         thread: ThreadId,
         registers: umbra_core::RegisterSet,
     ) -> Result<()> {
-        use crate::native_admission::{lock_at_open, Entry, Slot};
+        self.admit_entry(
+            task,
+            thread,
+            crate::native_admission::Request::Syscall(registers),
+        )
+    }
+
+    fn dispatch_entry(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        request: crate::native_admission::Request,
+    ) -> Result<()> {
+        use crate::native_admission::Request;
+        match request {
+            Request::Syscall(registers) => self.dispatch_syscall_entry(task, thread, registers),
+            Request::Script(path) => self.dispatch_script_lookup(task, thread, path),
+        }
+    }
+
+    fn admit_entry(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        request: crate::native_admission::Request,
+    ) -> Result<()> {
+        use crate::native_admission::{lock_at_open, Entry, Request, Slot};
         if self
             .budget
             .as_ref()
             .and_then(|b| b.descriptor_floor)
             .is_some()
         {
-            return self.dispatch_syscall_entry(task, thread, registers);
+            return self.dispatch_entry(task, thread, request);
         }
         if matches!(self.native_admission.slot, Slot::Closing)
             || self
@@ -609,10 +673,9 @@ impl Supervisor {
                 .iter()
                 .any(|e| e.thread == thread)
         {
-            return Err(error(
-                ErrorKind::InvalidState,
-                "supervisor.admission",
+            return Err(admission_collision(
                 "native entry collision",
+                request.launch_path(),
             ));
         }
         self.track_thread(task, thread, StopReason::SyscallEntry)?;
@@ -620,8 +683,8 @@ impl Supervisor {
             task,
             thread,
             image: self.process(task)?.context.exec_generation,
-            lock_at_open: lock_at_open(&registers),
-            registers,
+            lock_at_open: matches!(&request, Request::Syscall(registers) if lock_at_open(registers)),
+            request,
         };
         self.native_admission.held.push_back(entry);
         self.drive_native_admission()
@@ -635,11 +698,12 @@ impl Supervisor {
             };
             if entry.lock_at_open && !self.native_admission.held.is_empty() {
                 self.native_admission.slot = Slot::Closing;
-                return Err(error(
-                    ErrorKind::InvalidState,
-                    "supervisor.admission",
-                    "lock-at-open collision",
-                ));
+                let launch = self
+                    .native_admission
+                    .held
+                    .iter()
+                    .find_map(|e| e.request.launch_path());
+                return Err(admission_collision("lock-at-open collision", launch));
             }
             if self.process(entry.task)?.context.exec_generation != entry.image {
                 self.native_admission.slot = Slot::Closing;
@@ -650,13 +714,11 @@ impl Supervisor {
                 ));
             }
             self.native_admission.slot = Slot::Dispatching(entry.clone());
-            if let Err(error) =
-                self.dispatch_syscall_entry(entry.task, entry.thread, entry.registers)
-            {
+            if let Err(error) = self.dispatch_entry(entry.task, entry.thread, entry.request) {
                 self.native_admission.slot = Slot::Closing;
                 return Err(error);
             }
-            // Only the positively decoded non-file path leaves Dispatching.
+            // Lookups and non-file calls have no matching file return.
             if matches!(self.native_admission.slot, Slot::Dispatching(_)) {
                 self.native_admission.slot = Slot::Idle;
             }
@@ -4189,6 +4251,87 @@ mod tests {
     }
 
     #[test]
+    fn twinsign_round3_lookup_admission() {
+        let mut h = crate::native_test_support::Harness::new(&[(b"file", b"contents")]);
+        let a = h.child(2);
+        let b = h.child(3);
+        let retired = h.child(4);
+        let c = h.child(5);
+        let exited = h.child(6);
+        let earlier = h.child(7);
+        let path = BytePath::new(b"/file".to_vec()).unwrap();
+        let open = || FsOp::Open {
+            dir: DirRef::Cwd,
+            path: path.clone(),
+            flags: OpenFlags {
+                read: true,
+                ..OpenFlags::default()
+            },
+            mode: 0,
+        };
+        let lookup = |task: TaskId| TraceEvent::ScriptLookup {
+            task,
+            thread: ThreadId(task.0),
+            path: path.clone(),
+        };
+        h.entry_for(a, open()).unwrap();
+        assert!(matches!(
+            h.supervisor.native_admission.slot,
+            crate::native_admission::Slot::PreparedOwner(..)
+        ));
+        let mark = h.mark();
+        h.entry_for(earlier, open()).unwrap();
+        h.supervisor.handle_event(lookup(b)).unwrap();
+        h.supervisor.handle_event(lookup(retired)).unwrap();
+        h.supervisor.handle_event(lookup(exited)).unwrap();
+        h.entry_for(c, open()).unwrap();
+        h.supervisor
+            .handle_event(TraceEvent::Exit {
+                task: exited,
+                status: ExitStatus::Code(0),
+            })
+            .unwrap();
+        h.supervisor
+            .handle_event(TraceEvent::ThreadExited {
+                task: retired,
+                thread: ThreadId(retired.0),
+            })
+            .unwrap();
+        assert!(h.resumes_since(mark).is_empty());
+        h.outcome_for(a, OperationOutcome::Success { return_value: 7 })
+            .unwrap();
+        let first = h.resumes_since(mark);
+        assert_eq!(first.last().unwrap().thread, ThreadId(earlier.0));
+        assert!(!first
+            .iter()
+            .any(|r| matches!(r.mode, ResumeMode::ScriptBase(_))));
+        let mark = h.mark();
+        h.outcome_for(earlier, OperationOutcome::Success { return_value: 7 })
+            .unwrap();
+        let resumes = h.resumes_since(mark);
+        let peers: Vec<_> = resumes
+            .iter()
+            .filter(|r| r.thread != ThreadId(earlier.0))
+            .collect();
+        assert_eq!(
+            peers.iter().map(|r| r.thread).collect::<Vec<_>>(),
+            [ThreadId(b.0), ThreadId(c.0)]
+        );
+        assert!(matches!(
+            peers[0].mode,
+            ResumeMode::ScriptBase(umbra_core::ScriptView::Base)
+        ));
+        h.outcome_for(c, OperationOutcome::Success { return_value: 8 })
+            .unwrap();
+        // A lock owner must not wait on a launch it might itself block.
+        h.entry_with_flags(a, open(), 0x20).unwrap();
+        assert_eq!(
+            h.supervisor.handle_event(lookup(b)).unwrap_err().kind,
+            ErrorKind::InvalidState
+        );
+    }
+
+    #[test]
     fn f311_inheritance_preserves_context_with_held_entry() {
         use crate::native_admission::{Entry, Slot};
         for kind in [ChildKind::Spawn, ChildKind::Fork] {
@@ -4203,7 +4346,9 @@ mod tests {
                 task: task_id,
                 thread: ThreadId(task_id.0),
                 image: 0,
-                registers: RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap(),
+                request: crate::native_admission::Request::Syscall(
+                    RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap(),
+                ),
                 lock_at_open: false,
             };
             s.native_admission.slot = Slot::AwaitingUnpreparedReturn(entry(task(3)));

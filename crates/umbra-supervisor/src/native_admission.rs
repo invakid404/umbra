@@ -8,8 +8,23 @@ pub(super) struct Entry {
     pub task: TaskId,
     pub thread: ThreadId,
     pub image: u64,
-    pub registers: RegisterSet,
+    pub request: Request,
     pub lock_at_open: bool,
+}
+
+#[derive(Clone)]
+pub(super) enum Request {
+    Syscall(RegisterSet),
+    Script(umbra_core::BytePath),
+}
+
+impl Request {
+    pub fn launch_path(&self) -> Option<&umbra_core::BytePath> {
+        match self {
+            Self::Script(path) => Some(path),
+            Self::Syscall(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]

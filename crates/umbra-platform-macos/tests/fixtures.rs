@@ -1,5 +1,7 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod support;
+#[path = "support/twinsign.rs"]
+mod twinsign;
 mod zombies;
 use std::{
     collections::BTreeMap,
@@ -2525,4 +2527,147 @@ fn fchmodat_traced_matches_native() {
     );
     let _ = std::fs::remove_dir_all(&base);
     assert_no_launchd_zombie(since, &[(process.0 .0.native_id as i32, None)]);
+}
+
+#[test]
+fn twinsign_exec() {
+    twinsign::check("exec", false, false);
+}
+
+#[test]
+fn twinsign_spawn() {
+    twinsign::check("spawn", false, false);
+}
+
+#[test]
+fn twinsign_spawn_actions() {
+    twinsign::check("action", false, false);
+}
+
+#[test]
+fn twinsign_link() {
+    twinsign::check("exec", true, false);
+}
+
+#[test]
+fn twinsign_sh() {
+    twinsign::compare("exec", "sh", false);
+}
+
+#[test]
+fn twinsign_env() {
+    twinsign::compare("exec", "env", false);
+}
+
+#[test]
+fn twinsign_missing_interpreter() {
+    twinsign::compare("exec", "missing", false);
+}
+
+#[test]
+fn twinsign_text_exec() {
+    twinsign::compare("exec", "text", false);
+}
+
+#[test]
+fn twinsign_text_spawn() {
+    twinsign::compare("spawn", "text", false);
+}
+
+#[test]
+fn twinsign_denied_exec() {
+    twinsign::compare("exec", "denied", false);
+}
+
+#[test]
+fn twinsign_denied_spawn() {
+    twinsign::compare("spawn", "denied", false);
+}
+
+#[test]
+fn twinsign_run_edit() {
+    twinsign::compare("edit", "changed", false);
+}
+
+#[test]
+fn twinsign_run_replace() {
+    twinsign::compare("replace", "changed", false);
+}
+
+#[test]
+fn twinsign_nested_exec() {
+    twinsign::compare("exec", "nested", false);
+}
+#[test]
+fn twinsign_nested_spawn() {
+    twinsign::compare("spawn", "nested", false);
+}
+
+#[test]
+fn twinsign_round1_warm_exec() {
+    twinsign::compare("exec", "warm", false);
+}
+
+#[test]
+fn twinsign_round1_warm_spawn() {
+    twinsign::compare("spawn", "warm", false);
+}
+
+#[test]
+fn twinsign_round1_control() {
+    twinsign::view("control", false);
+}
+
+#[test]
+fn twinsign_round1_swap() {
+    twinsign::view("swap", false);
+}
+
+#[test]
+fn twinsign_round1_link() {
+    twinsign::view("link", false);
+}
+
+#[test]
+fn twinsign_round1_binary() {
+    twinsign::view("binary", false);
+}
+
+#[test]
+fn twinsign_round1_script() {
+    twinsign::view("script", false);
+}
+
+#[test]
+fn twinsign_round1_rebuild() {
+    twinsign::view("rebuild", false);
+}
+
+#[test]
+fn twinsign_round2_alias() {
+    twinsign::view("alias", false);
+}
+#[test]
+fn twinsign_round2_script_alias() {
+    twinsign::view("script-alias", false);
+}
+
+#[test]
+fn twinsign_round3_interp_control() {
+    twinsign::view("interp-control", false);
+}
+
+#[test]
+fn twinsign_round3_interp_edit() {
+    twinsign::view("interp-edit", false);
+}
+
+#[test]
+fn twinsign_round3_interp_only() {
+    twinsign::view("interp-only", false);
+}
+
+#[test]
+fn twinsign_round3_directory() {
+    twinsign::view("directory", false);
 }

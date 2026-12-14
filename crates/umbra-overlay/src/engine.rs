@@ -2873,12 +2873,13 @@ impl Overlay {
     // components before "..". Do not allocate a plan or bind an open request.
     fn walk_start(
         &mut self,
+        mut script: Option<&mut ScriptView>,
         context: &ProcessContext,
         name: &BytePath,
     ) -> Result<crate::StartLookup> {
         use crate::StartLookup::*;
         self.idle()?;
-        if !self.local_descriptors {
+        if script.is_none() && !self.local_descriptors {
             return Err(unsupported("local starting directory required"));
         }
         let boundary = absolute_components(&context.root)?;
@@ -2906,14 +2907,67 @@ impl Overlay {
                 (logical_stat(self.storage.as_mut(), &context, stat)?, true)
             } else {
                 if self.whiteouted(&path)? {
+                    if let Some(view) = &mut script {
+                        if **view != ScriptView::ShadowNonScript {
+                            **view = ScriptView::Modified;
+                        }
+                    }
                     return Ok(Missing);
                 }
-                match absent(self.base().start_entry(&path))? {
-                    None => return Ok(Missing),
+                let entry = if script.is_some() {
+                    self.base().stat(&path).map(StartEntry::Stat)
+                } else {
+                    self.base().start_entry(&path)
+                };
+                match absent(entry)? {
+                    None => {
+                        if let Some(base) = &mut script {
+                            if **base != ScriptView::ShadowNonScript {
+                                **base = ScriptView::Base;
+                            }
+                        }
+                        return Ok(Missing);
+                    }
                     Some(StartEntry::NotDirectory) => return Ok(NotDirectory),
                     Some(StartEntry::Stat(stat)) => (stat, false),
                 }
             };
+            if let Some(base) = &mut script {
+                if stat.kind == ObjectKind::File && todo.is_empty() {
+                    **base = if !shadow && **base != ScriptView::ShadowNonScript {
+                        ScriptView::Base
+                    } else {
+                        // Follow run-created aliases to classify their final file, but
+                        // never treat the changed path as an unchanged host image.
+                        let mut marker = [0; 2];
+                        let n = if stat.len < 2 {
+                            0
+                        } else if shadow {
+                            let context = self.context()?;
+                            self.storage.read_at(&context, &path, 0, &mut marker)?
+                        } else {
+                            self.base().read_at(&path, 0, &mut marker)?
+                        };
+                        if stat.len < 2 || (n == 2 && marker != *b"#!") {
+                            ScriptView::ShadowNonScript
+                        } else {
+                            ScriptView::Modified
+                        }
+                    };
+                    return Ok(NotDirectory);
+                }
+                if shadow
+                    && (stat.kind != ObjectKind::Directory
+                        || (todo.is_empty()
+                            && **base == ScriptView::Unverified
+                            && absent(self.base().stat(&path))?.is_none()))
+                {
+                    // A terminal directory or a non-directory before the end
+                    // cannot be a script. For a link, carry the change until
+                    // the target's marker can override this answer.
+                    **base = ScriptView::ShadowNonScript;
+                }
+            }
             if stat.kind == ObjectKind::LogicalSymlink {
                 links += 1;
                 if links > MAX_SYMLINK_EXPANSIONS {
@@ -2934,6 +2988,20 @@ impl Overlay {
             }
             if stat.kind != ObjectKind::Directory {
                 return Ok(NotDirectory);
+            }
+            if script.is_some() {
+                // No physical directory binding for scripts (including routed runs).
+                match todo.pop_front().as_deref() {
+                    None => return Ok(NotDirectory),
+                    Some(b"" | b".") => (),
+                    Some(b"..") => {
+                        if parts.len() > boundary.len() {
+                            parts.pop();
+                        }
+                    }
+                    Some(part) => parts.push(part.to_vec()),
+                }
+                continue;
             }
             let origin = if !shadow {
                 Some(stat.object_id)
@@ -2978,13 +3046,26 @@ impl Overlay {
 }
 
 impl NamespaceResolver for Overlay {
+    fn base_script(&mut self, context: &ProcessContext, name: &BytePath) -> Result<ScriptView> {
+        if !name.is_absolute() || context.root.as_bytes() != b"/" {
+            return Ok(ScriptView::Unverified);
+        }
+        let hit = self.whiteout_hit;
+        let mut base = ScriptView::Unverified;
+        let result = self.walk_start(Some(&mut base), context, name);
+        self.whiteout_hit = hit;
+        // An absent base path with no whiteout is unchanged too. The platform
+        // preserves its original missing-path result in that case.
+        result.map(|_| base)
+    }
+
     fn starting_directory(
         &mut self,
         context: &ProcessContext,
         name: &BytePath,
     ) -> Result<crate::StartLookup> {
         let hit = self.whiteout_hit;
-        let result = self.walk_start(context, name);
+        let result = self.walk_start(None, context, name);
         self.whiteout_hit = hit;
         result
     }

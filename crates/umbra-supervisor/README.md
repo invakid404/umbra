@@ -249,6 +249,13 @@ or the floored interval leaves no timeout headroom before expiry.
 <!-- memoria:section id="event-loop" files="src/events.rs src/lib.rs src/native_admission.rs src/ofd.rs" -->
 ## Event loop
 
+For `ScriptLookup`, the supervisor records the stopped thread, asks the
+namespace to classify the requested path in the run and replies
+with `ScriptBase` on that thread. An unchanged script can prompt a second
+lookup for its interpreter while the same launch stays stopped.
+This happens before any packed spawn
+preparation. It neither prepares a write nor records a child.
+
 `Supervisor::launch_prepared` takes ownership of the stopped tree.
 `run`/`step`/`handle_event` maintain process, thread and exec-generation
 inventory, service lease renewal between provider/namespace calls (including
@@ -288,7 +295,10 @@ At the matching exit it drops the frame and leaves the kernel return registers
 unchanged. Thread/task retirement clears the frame too. No storage mutation or
 journal operation is created, and ordinary transaction handling remains separate.
 
-Native file entries use a per-run FIFO admission queue. An entry waits for the
+Native file entries and launch lookups use a per-run FIFO admission queue.
+A lookup takes its turn without reserving a return slot. Time in the queue
+counts against the platform's existing launch deadline.
+An entry waits for the
 current operation's matching return and successful commit or abort before it
 resolves; an entry answered without prepare retains admission until its real or
 emulated return. Reads also wait, so a slow operation delays other file entries

@@ -1,5 +1,6 @@
 //! Thread-affine debugger controller. Unsafe code is limited to owned Mach rights,
 //! local libSystem calls and bounded remote memory copies.
+mod script;
 use crate::{
     abi::{self, get, set, CPSR, PC},
     cache, error, interpose,
@@ -450,6 +451,7 @@ enum ReturnKind {
     },
     Spawn {
         pid_pointer: u64,
+        restore: Option<[u64; 4]>,
         twin: PathBuf,
     },
     PackedSpawn,
@@ -473,6 +475,7 @@ enum ReturnKind {
     /// `x16 = UMBRA_TRAP_NUMBER` that nothing covered, and the run died on an
     /// undecoded `SIGSYS`. That is the #116 shape, reached from a new direction.
     Exec {
+        restore: Option<[u64; 4]>,
         twin: PathBuf,
     },
 }
@@ -573,6 +576,7 @@ struct SpawnInFlight {
     directories: Option<Box<PreparedDirectories>>,
     plan: SpawnPlan,
     authorization: Option<SpawnAuthorization>,
+    argv: Option<script::Vectors>,
     original: RegisterSet,
     returned: Option<RegisterSet>,
     caller_pid: u64,
@@ -703,6 +707,7 @@ struct Session {
 
 struct LiveSession {
     _witness: crate::ownership::Witness,
+    script: Option<script::Lookup>,
     spawn: Option<SpawnInFlight>,
     task: Arc<Task>,
     rsp: Rsp,
@@ -810,6 +815,7 @@ impl LiveSession {
     ) -> Self {
         Self {
             _witness: crate::ownership::Witness::new(pid as u64, "body"),
+            script: None,
             spawn: None,
             task,
             rsp,
@@ -2185,6 +2191,7 @@ pub struct MacosTraceBackend {
     spawn_sequence: u64,
     spawn_profile: SpawnQualification,
     local_development: bool,
+    launch_view: bool,
     options: Options,
     sessions: Vec<Session>,
     failed_retirements: Vec<Session>,
@@ -2277,6 +2284,7 @@ impl MacosTraceBackend {
             spawn_sequence: 0,
             spawn_profile: SpawnQualification::default(),
             local_development: false,
+            launch_view: false,
             options,
             sessions: vec![],
             failed_retirements: vec![],
@@ -2308,6 +2316,7 @@ impl MacosTraceBackend {
         thread: ThreadId,
         regs: RegisterSet,
         twin: PathBuf,
+        argv: Option<script::Vectors>,
     ) -> Result<()> {
         let layout = self.spawn_profile.get(|| spawn_host::qualify().ok());
         let layout = layout.ok_or_else(|| unsupported("spawn ABI profile mismatch"))?;
@@ -2396,6 +2405,7 @@ impl MacosTraceBackend {
             directories: None,
             plan: plan.clone(),
             authorization: None,
+            argv,
             original: regs,
             returned: None,
             caller_pid,
@@ -2466,6 +2476,9 @@ impl MacosTraceBackend {
         let check_directory = pending.directories.is_some();
         let pid_offset = pending.snapshot.layout().pid_offset;
         let mut regs = pending.original.clone();
+        if let Some(argv) = pending.argv {
+            argv.apply(&mut regs, 3)?;
+        }
         let mut path = pending.twin.as_os_str().as_bytes().to_vec();
         path.push(0);
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -2658,8 +2671,12 @@ impl MacosTraceBackend {
                 }
             }
         }
-        set(&mut regs, 1, get(&pending.original, 1)?)?;
-        set(&mut regs, 2, get(&pending.original, 2)?)?;
+        if pending.argv.is_some() {
+            script::Vectors::restore(&mut regs, script::Vectors::save(&pending.original)?)?;
+        } else {
+            set(&mut regs, 1, get(&pending.original, 1)?)?;
+            set(&mut regs, 2, get(&pending.original, 2)?)?;
+        }
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         if self.probe_spawn_completion(index, "register-commit")? {
             return Err(error("spawn", "injected final register commit failure"));
@@ -3181,6 +3198,9 @@ impl MacosTraceBackend {
                 self.watchdog = None;
                 return Err(e);
             }
+            // The trusted installer and unsandboxed experiments have no run
+            // namespace. Only the supervised target can ask the supervisor.
+            self.launch_view = true;
         }
         #[cfg(feature = "shutdown-witness")]
         crate::performance_observation::record(
@@ -3238,6 +3258,7 @@ impl MacosTraceBackend {
                     ))
                 }
                 TraceEvent::Child { .. }
+                | TraceEvent::ScriptLookup { .. }
                 | TraceEvent::SpawnPrepare { .. }
                 | TraceEvent::SpawnChild { .. }
                 | TraceEvent::SpawnAbort { .. } => {
@@ -3530,6 +3551,19 @@ impl MacosTraceBackend {
             s.write(pending.gate, &restore[&pending.gate])?;
         }
         s.install_breakpoint(pending.entry, pending.entry_breakpoint)?;
+        if let ReturnKind::Spawn {
+            restore: Some(values),
+            ..
+        }
+        | ReturnKind::Exec {
+            restore: Some(values),
+            ..
+        } = &pending.kind
+        {
+            let mut returned = regs.clone();
+            script::Vectors::restore(&mut returned, *values)?;
+            s.set_regs(thread, &returned)?;
+        }
         match pending.kind {
             ReturnKind::PackedSpawn => {
                 let outcome = abi::outcome(&regs)?;
@@ -3618,7 +3652,9 @@ impl MacosTraceBackend {
                 }
                 self.sessions[index].continue_run()?;
             }
-            ReturnKind::Spawn { pid_pointer, twin } => {
+            ReturnKind::Spawn {
+                pid_pointer, twin, ..
+            } => {
                 if let OperationOutcome::Success { .. } = abi::outcome(&regs)? {
                     let mut bytes = [0; 4];
                     #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -3660,7 +3696,9 @@ impl MacosTraceBackend {
             // The candidate is bound and discarded rather than ignored with
             // `..`, so that a later edit adding a use for it has to decide what
             // a *failed* exec means for it rather than inheriting an answer.
-            ReturnKind::Exec { twin: _candidate } => {
+            ReturnKind::Exec {
+                twin: _candidate, ..
+            } => {
                 self.sessions[index].continue_run()?;
             }
         }
@@ -3781,42 +3819,18 @@ impl MacosTraceBackend {
                 if !old.is_absolute() {
                     return Err(unsupported("relative exec/spawn path"));
                 }
+                let deadline = operation_deadline(self.deadline, Duration::from_secs(10));
+                if self.lookup_script(index, thread, &regs, &old, deadline)? {
+                    return Ok(());
+                }
                 let twin = cache::launch_path(
                     Path::new(OsStr::from_bytes(old.as_bytes())),
                     &self.options,
-                    operation_deadline(self.deadline, Duration::from_secs(10)),
+                    deadline,
                     Some(&self.ledger),
                     self.local_development,
                 )?;
-                if number == 244 && get(&regs, 2)? != 0 {
-                    return self.capture_spawn(index, thread, regs, twin);
-                }
-                let s = &mut self.sessions[index];
-                let mut bytes = twin.as_os_str().as_bytes().to_vec();
-                bytes.push(0);
-                set(&mut regs, slot, s.allocate(&bytes)?)?;
-                if number == 244 {
-                    if std::env::var_os("UMBRA_SPAWN_LOG").is_some() {
-                        eprintln!("spawn-capture descriptor=null");
-                    }
-                    let attributes = spawn_attributes()?;
-                    let attr = s.allocate(&attributes.block)?;
-                    let descriptor = spawn_descriptor(attr, attributes.len);
-                    set(&mut regs, 2, s.allocate(&descriptor)?)?;
-                    let mut pid_pointer = get(&regs, 0)?;
-                    if pid_pointer == 0 {
-                        pid_pointer = s.allocate(&[0; 4])?;
-                        set(&mut regs, 0, pid_pointer)?;
-                    }
-                    s.set_regs(thread, &regs)?;
-                    s.return_stop(thread, ReturnKind::Spawn { pid_pointer, twin })?;
-                } else {
-                    // Not `s.twin = twin` -- see `ReturnKind::Exec`. The image
-                    // this session runs may not move until an exec has actually
-                    // happened, and at this entry it has not.
-                    s.set_regs(thread, &regs)?;
-                    s.return_stop(thread, ReturnKind::Exec { twin })?;
-                }
+                self.start_twin(index, thread, regs, twin, None)?;
             }
             // A breakpoint fired for a number no row in `abi::TRACED_STUBS`
             // issues, and that is umbra's own wiring fault rather than anything
@@ -3826,6 +3840,61 @@ impl MacosTraceBackend {
             // guessing a disposition would resume or refuse a call nobody chose
             // to intercept.
             None => return Err(unsupported(format!("intercepted raw syscall {number}"))),
+        }
+        Ok(())
+    }
+    fn start_twin(
+        &mut self,
+        index: usize,
+        thread: ThreadId,
+        mut regs: RegisterSet,
+        twin: PathBuf,
+        argv: Option<script::Vectors>,
+    ) -> Result<()> {
+        let number = get(&regs, 16)?;
+        let slot = abi::path_slot(number)?;
+        if number == 244 && get(&regs, 2)? != 0 {
+            return self.capture_spawn(index, thread, regs, twin, argv);
+        }
+        let restore = if let Some(argv) = argv {
+            let saved = script::Vectors::save(&regs)?;
+            argv.apply(&mut regs, if number == 244 { 3 } else { 1 })?;
+            Some(saved)
+        } else {
+            None
+        };
+        let s = &mut self.sessions[index];
+        let mut bytes = twin.as_os_str().as_bytes().to_vec();
+        bytes.push(0);
+        set(&mut regs, slot, s.allocate(&bytes)?)?;
+        if number == 244 {
+            if std::env::var_os("UMBRA_SPAWN_LOG").is_some() {
+                eprintln!("spawn-capture descriptor=null");
+            }
+            let attributes = spawn_attributes()?;
+            let attr = s.allocate(&attributes.block)?;
+            let descriptor = spawn_descriptor(attr, attributes.len);
+            set(&mut regs, 2, s.allocate(&descriptor)?)?;
+            let mut pid_pointer = get(&regs, 0)?;
+            if pid_pointer == 0 {
+                pid_pointer = s.allocate(&[0; 4])?;
+                set(&mut regs, 0, pid_pointer)?;
+            }
+            s.set_regs(thread, &regs)?;
+            s.return_stop(
+                thread,
+                ReturnKind::Spawn {
+                    pid_pointer,
+                    twin,
+                    restore,
+                },
+            )?;
+        } else {
+            // Not `s.twin = twin` -- see `ReturnKind::Exec`. The image
+            // this session runs may not move until an exec has actually
+            // happened, and at this entry it has not.
+            s.set_regs(thread, &regs)?;
+            s.return_stop(thread, ReturnKind::Exec { twin, restore })?;
         }
         Ok(())
     }
@@ -3969,7 +4038,7 @@ impl MacosTraceBackend {
             // leave the exec'd image half-mediated. At most one window is open,
             // and none of them could survive the address space being replaced.
             let adopted = s.pending.take().into_values().find_map(|p| match p.kind {
-                ReturnKind::Exec { twin } => Some(twin),
+                ReturnKind::Exec { twin, .. } => Some(twin),
                 _ => None,
             });
             if let Some(twin) = adopted {
@@ -5980,6 +6049,14 @@ impl TraceBackend for MacosTraceBackend {
         self.service_retirements();
         self.check_deadline()?;
         let i = self.thread_index(command.thread)?;
+        if self.sessions[i].script.is_some() || matches!(command.mode, ResumeMode::ScriptBase(_)) {
+            if let (ResumeMode::ScriptBase(base), None, true) =
+                (command.mode, command.signal, self.sessions[i].stopped)
+            {
+                return self.script_reply(i, command.thread, base);
+            }
+            return Err(unsupported("resume before script lookup"));
+        }
         if command.signal.is_none() && self.sessions[i].stopped {
             match command.mode {
                 ResumeMode::SpawnAuthorize(auth) if auth.token.thread == command.thread => {
@@ -6470,6 +6547,7 @@ mod tests {
         .unwrap();
         let mut parent = make();
         parent.spawn = Some(SpawnInFlight {
+            argv: None,
             creation: None,
             token: barrier.token,
             snapshot,
@@ -7116,6 +7194,7 @@ mod tests {
                     rsp: Rsp::retirement_test(),
                     twin: PathBuf::new(),
                     interposer: None,
+                    script: None,
                     spawn: None,
                     breaks: crate::ownership::Owned::new(
                         BTreeMap::new(),

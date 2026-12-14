@@ -1160,6 +1160,16 @@ store can reuse the object ID. Rollback leaves ancestors over live base
 directories in place. Renamed or unlinked open-directory lifetime remains
 a limitation of path-based resolution.
 
+`base_script` lets the supervisor check an absolute launch path without
+preparing a mutation. It follows base and shadow links in both local and
+routed runs. For a shadow file or a file reached through a shadow link,
+the provider checks the first two bytes for `#!`. A shadow link that
+reaches no file, including a link to a whiteout, gets the non-script
+answer. So do a directory absent on the host and a shadow file used as
+a directory. A whiteout on the original path still counts as a change.
+A path absent from both views is unchanged, so the platform can
+preserve a missing-path answer. The lookup binds no descriptor.
+
 `starting_directory` walks a local spawn path through links and whiteouts
 without preparing a mutation. It asks the base to check search access to
 each selected directory before advancing, even for `..`. At the root, `..`

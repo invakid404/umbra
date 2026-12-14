@@ -188,6 +188,9 @@ fn drive(case: &str, fixture: &Path, root: &Path, rewrite: bool) -> Outcome {
                 None
             }
             TraceEvent::ThreadExited { .. } | TraceEvent::Signal { .. } => None,
+            TraceEvent::ScriptLookup { path, .. } => {
+                panic!("sandbox launch fixture unexpectedly requested launch lookup for {path:?}")
+            }
             TraceEvent::SpawnPrepare { .. }
             | TraceEvent::SpawnChild { .. }
             | TraceEvent::SpawnAbort { .. } => {

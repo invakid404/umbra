@@ -172,6 +172,81 @@ fn f311_parent_child_forced_order() {
     collision(1, true);
 }
 
+fn launch(task: TaskId) -> umbra_core::TraceEvent {
+    umbra_core::TraceEvent::ScriptLookup {
+        task,
+        thread: ThreadId(task.0),
+        path: BytePath::new(b"/tools/check".to_vec()).unwrap(),
+    }
+}
+
+#[test]
+fn twinsign_lock_owner_names_launch() {
+    for flags in [0x10, 0x20] {
+        let mut h = Harness::new(&[(b"file", b"contents")]);
+        let owner = TaskId(h.thread().0);
+        let peer = h.child(2);
+        h.entry_with_flags(owner, read_open(), flags).unwrap();
+        let mark = h.mark();
+        let err = h.supervisor.handle_event(launch(peer)).unwrap_err();
+        assert_eq!(err.kind, umbra_core::ErrorKind::InvalidState);
+        assert!(h.resumes_since(mark).is_empty());
+        assert_eq!(
+            err.context,
+            "native entry collision: cannot launch /tools/check"
+        );
+    }
+}
+
+#[test]
+fn twinsign_queued_lock_names_launch() {
+    for flags in [0x10, 0x20] {
+        let mut h = Harness::new(&[(b"file", b"contents")]);
+        let owner = TaskId(h.thread().0);
+        let lock = h.child(2);
+        let reader = h.child(3);
+        let peer = h.child(4);
+        h.entry_for(owner, read_open()).unwrap();
+        let mark = h.mark();
+        h.entry_with_flags(lock, read_open(), flags).unwrap();
+        h.entry_for(reader, read_open()).unwrap();
+        h.supervisor.handle_event(launch(peer)).unwrap();
+        assert!(h.resumes_since(mark).is_empty());
+        let err = h
+            .outcome_for(owner, OperationOutcome::Success { return_value: 7 })
+            .unwrap_err();
+        assert_eq!(err.kind, umbra_core::ErrorKind::InvalidState);
+        let resumes = h.resumes_since(mark);
+        assert_eq!(resumes.len(), 1);
+        assert_eq!(resumes[0].thread, ThreadId(owner.0));
+        assert_eq!(
+            err.context,
+            "lock-at-open collision: cannot launch /tools/check"
+        );
+    }
+}
+
+#[test]
+fn twinsign_launch_after_lock_return() {
+    for flags in [0x10, 0x20] {
+        let mut h = Harness::new(&[(b"file", b"contents"), (b"tools/check", b"binary")]);
+        let owner = TaskId(h.thread().0);
+        let peer = h.child(2);
+        h.entry_with_flags(owner, read_open(), flags).unwrap();
+        h.outcome_for(owner, OperationOutcome::Success { return_value: 7 })
+            .unwrap();
+        let mark = h.mark();
+        h.supervisor.handle_event(launch(peer)).unwrap();
+        let resumes = h.resumes_since(mark);
+        assert_eq!(resumes.len(), 1);
+        assert_eq!(resumes[0].thread, ThreadId(peer.0));
+        assert!(matches!(
+            resumes[0].mode,
+            umbra_core::ResumeMode::ScriptBase(umbra_core::ScriptView::Base)
+        ));
+    }
+}
+
 #[test]
 fn f311_lock_owner_refuses_peer() {
     for flags in [0x10, 0x20] {
