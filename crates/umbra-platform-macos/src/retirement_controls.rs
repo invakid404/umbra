@@ -43,6 +43,7 @@ fn slot(generation: u64, done: bool) -> (Session, std::net::TcpStream) {
             retirement_report: None,
             live: Some(Box::new(LiveSession {
                 returned_syscall: None,
+                device: None,
                 _witness: Witness::new(pid, "body"),
                 task: Arc::new(Task::acquire(pid as i32).unwrap()),
                 rsp,

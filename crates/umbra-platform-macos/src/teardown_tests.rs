@@ -47,6 +47,7 @@ fn session(pid: i32, rsp: Rsp) -> Session {
         retirement_report: None,
         live: Some(Box::new(LiveSession {
             returned_syscall: None,
+            device: None,
             _witness: crate::ownership::Witness::new(later_id.0.native_id, "body"),
             task,
             rsp,
