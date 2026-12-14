@@ -308,6 +308,7 @@
 #define UMBRA_OP_PREAD 10
 #define UMBRA_OP_GETPATH 11
 #define UMBRA_OP_REFUSE_MAP 12
+#define UMBRA_OP_DUP 13
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -362,6 +363,7 @@ extern ssize_t pread(int, void *, size_t, off_t);
 extern ssize_t read(int, void *, size_t);
 extern ssize_t write(int, const void *, size_t);
 extern int close(int);
+extern int dup(int);
 extern int fcntl(int, int, ...);
 
 /*
@@ -514,6 +516,13 @@ fail: {
         errno = saved;
         return MAP_FAILED;
     }
+}
+
+static int umbra_dup(int fd) {
+    if (!umbra_owns(fd)) return dup(fd);
+    int failed = 0;
+    long result = umbra_trap(UMBRA_OP_DUP, fd, 0, 0, &failed);
+    return (int)umbra_finish(result, failed);
 }
 
 static ssize_t umbra_read(int fd, void *buffer, size_t count) {
@@ -691,6 +700,7 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_lseek, (const void *)lseek},
         {(const void *)umbra_pread, (const void *)pread},
         {(const void *)umbra_mmap, (const void *)mmap},
+        {(const void *)umbra_dup, (const void *)dup},
         {(const void *)umbra_read, (const void *)read},
         {(const void *)umbra_write, (const void *)write},
         {(const void *)umbra_getcwd, (const void *)getcwd},

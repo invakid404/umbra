@@ -706,6 +706,7 @@ impl Supervisor {
                         | umbra_platform::INTERPOSE_PREAD
                         | umbra_platform::INTERPOSE_GETPATH
                         | umbra_platform::INTERPOSE_REFUSE_MAP
+                        | umbra_platform::INTERPOSE_DUP
                 )
             )
         {
@@ -719,6 +720,23 @@ impl Supervisor {
                     "supervisor.routing",
                     "invalid reserved descriptor",
                 ));
+            }
+            if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_DUP) {
+                let source = umbra_core::TracedFd(raw as i32);
+                let context = &self.process(task)?.context;
+                let Some(mut view) = context.fds.get(&source).cloned() else {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+                };
+                let target = match self.allocate_descriptor(context)? {
+                    Ok(fd) => fd,
+                    Err(errno) => return self.deny_to_tracee(thread, &mut registers, errno),
+                };
+                view.flags.close_on_exec = false;
+                self.ofds
+                    .share((task, source), (task, target))
+                    .map_err(ofd_error)?;
+                self.process_mut(task)?.context.fds.insert(target, view);
+                return self.descriptor_success(thread, &mut registers, target.0 as u64);
             }
             if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_REFUSE_MAP) {
                 let fd = umbra_core::TracedFd(raw as i32);

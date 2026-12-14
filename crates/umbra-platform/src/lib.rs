@@ -41,6 +41,8 @@ pub const INTERPOSE_PREAD: u64 = 10;
 pub const INTERPOSE_GETPATH: u64 = 11;
 /// Stop the run for a shared or writable routed mapping.
 pub const INTERPOSE_REFUSE_MAP: u64 = 12;
+/// Duplicate a routed descriptor onto the lowest free virtual number.
+pub const INTERPOSE_DUP: u64 = 13;
 pub mod shutdown;
 
 pub use umbra_core::{

@@ -7141,7 +7141,7 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         .expect("the interpose array is terminated")
         .0;
     let symbols = [
-        "open", "lseek", "pread", "mmap", "read", "write", "getcwd", "flock", "close", "fcntl",
+        "open", "lseek", "pread", "mmap", "dup", "read", "write", "getcwd", "flock", "close", "fcntl",
     ];
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
