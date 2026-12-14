@@ -284,10 +284,10 @@ returns EEXIST and keeps the first file.
 
 The launch profile permits the directory lookup service
 `com.apple.system.opendirectoryd.libinfo`, so preference sync can find the current
-user. It adds no preferences-service access or file-write allowance. Preference
-writes reached the known two-path rename limit (#381) and ended with a
-pending-transaction overlay error before interrupted local calls were settled
-at finish. Resume of that store is unmeasured.
+user. It adds no preferences-service access or file-write allowance. In an
+earlier reading, preference writes reached the known two-path rename limit
+(#381) and ended with a pending-transaction overlay error. Resume of that
+store is unmeasured.
 
 `LocalHost` is handled before operation-ID allocation and namespace preparation.
 The platform plans resolved operands in task-owned scratch; the supervisor applies

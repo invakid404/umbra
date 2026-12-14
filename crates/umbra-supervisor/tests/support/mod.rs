@@ -692,6 +692,7 @@ impl Harness {
         Self::build_with_mode(files, skew, receipts, control, false, None)
     }
 
+    #[allow(dead_code)] // Only the supervisor unit tests use this shared fixture.
     pub fn cleanup(control: &std::path::Path, lose_writer: bool) -> Self {
         Self::build_with_mode(
             &[(b"file", b"data")],
