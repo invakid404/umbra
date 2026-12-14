@@ -6003,6 +6003,18 @@ fn check_position(case: &str) {
         b"seed\n".to_vec()
     };
     let run = match case {
+        "dirbulk" | "direxec" => {
+            let binary =
+                fixture_binary(root, "umbra-userspace-descriptor", "UMBRA_DESCRIPTOR_PATH");
+            launch(
+                root,
+                &host,
+                port,
+                &binary,
+                &[case, binary.to_str().unwrap()],
+                &[],
+            )
+        }
         "seek" => routed_descriptor_std(root, &host, port, case),
         "chunks" | "dirseek" | "dirpread" => {
             let workspace = root.join("workspace");
@@ -6166,6 +6178,16 @@ fn routed_alias_close_public() {
 #[test]
 fn routed_alias_close_nocancel() {
     check_position("aliasclose");
+}
+
+#[test]
+fn routed_directory_dup_bulk() {
+    check_position("dirbulk");
+}
+
+#[test]
+fn routed_directory_dup_exec() {
+    check_position("direxec");
 }
 
 #[test]
