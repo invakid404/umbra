@@ -6063,6 +6063,11 @@ fn check_position(case: &str) {
 }
 
 #[test]
+fn routed_getlk_reports_unlocked() {
+    check_position("getlk");
+}
+
+#[test]
 fn routed_seek_shared_position() {
     check_position("shared");
 }

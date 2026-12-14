@@ -416,7 +416,18 @@ static int positions(const char *path, const char *case_name) {
                !strcmp(case_name, "chunks");
     int fd = open(seed, base ? O_RDONLY : O_RDWR);
     CHECK(fd >= 4096);
-    if (!strcmp(case_name, "whiteout")) {
+    if (!strcmp(case_name, "getlk")) {
+        struct flock q = {.l_start = 0, .l_len = 1, .l_type = F_WRLCK, .l_whence = SEEK_SET};
+        CHECK(!fcntl(fd, F_GETLK, &q));
+        CHECK(q.l_type == F_UNLCK && q.l_len == 1);
+        q.l_type = F_WRLCK;
+        CHECK(fcntl(fd, F_SETLK, &q) == -1 && errno == EBADF);
+        CHECK(!fcntl(fd, F_GETLK, &q) && q.l_type == F_UNLCK);
+        CHECK(fcntl(fd, F_GETLK, (void *)1) == -1 && errno == EFAULT);
+        int stale = open(seed, O_RDONLY);
+        CHECK(stale >= 4096 && !close(stale));
+        CHECK(fcntl(stale, F_GETLK, &q) == -1 && errno == EBADF);
+    } else if (!strcmp(case_name, "whiteout")) {
         CHECK(!unlinkat(AT_FDCWD, seed, 0));
         dprintf(2, "routed: whiteout before END\n");
         off_t n = lseek(fd, 0, SEEK_END);
@@ -602,7 +613,7 @@ int main(int argc, char **argv) {
     if (!strcmp(case_name, "lseek") || !strcmp(case_name, "pread") ||
         !strcmp(case_name, "shared") || !strcmp(case_name, "badbuf") ||
         !strcmp(case_name, "chunks") || !strcmp(case_name, "copy") ||
-        !strcmp(case_name, "whiteout"))
+        !strcmp(case_name, "getlk") || !strcmp(case_name, "whiteout"))
         return positions(argv[2], case_name);
     if (strcmp(case_name, "dupfd") != 0 &&
         strcmp(case_name, "ftruncate") != 0 && strcmp(case_name, "fsync") != 0 &&
