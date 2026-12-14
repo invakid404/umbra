@@ -1243,8 +1243,15 @@ fn check_device(case: &str) {
     assert_eq!(run.child_exit(), 0);
     assert!(journal_records_completion(&run));
     let phases = ["live", "success", "failure", "after"];
+    let mut writes = std::collections::HashSet::new();
     for phase in phases {
         let leaf = shadow_leaf(&run, format!(".{case}{phase}").as_bytes());
+        let attr = attributes_through_client(&host, port, &leaf).unwrap();
+        let identity = umbra_storage_nfs_userspace::handle::ObjectIdentity {
+            fsid: attr.fsid.unwrap(),
+            fileid: attr.fileid.unwrap(),
+        };
+        assert!(writes.insert(umbra_storage_nfs_userspace::identity::object_id(identity)));
         assert_eq!(
             read_through_client(&host, port, &leaf).as_deref(),
             Some(case.as_bytes())
@@ -1259,16 +1266,23 @@ fn check_device(case: &str) {
                     assert!(phases.iter().any(|phase| path
                         .as_bytes()
                         .ends_with(format!(".{case}{phase}").as_bytes())));
-                    assert!(created.insert(object));
+                    assert_eq!(object, ObjectId(record.operation_id.0));
+                    assert!(created.insert(path));
                 }
-                JournalIntent::Write { object, .. } | JournalIntent::Truncate { object, .. } => {
-                    assert!(created.contains(&object));
+                JournalIntent::Write {
+                    object,
+                    offset: Some(0),
+                    length,
+                } => {
+                    assert_eq!(length, case.len() as u64);
+                    assert!(writes.remove(&object));
                 }
                 other => panic!("unexpected device run intent: {other:?}"),
             }
         }
     }
     assert_eq!(created.len(), phases.len());
+    assert!(writes.is_empty());
     assert_host_write_root_empty(&run);
     assert_workspace_pristine(&run);
     assert_no_nfs_mount(&host, port, &[root], "after the run");

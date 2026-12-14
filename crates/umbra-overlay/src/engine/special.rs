@@ -1,15 +1,54 @@
-//! Read-only operand probing before local dispatch.
+//! Read-only operand probing before local dispatch and routed device opens.
 
 use super::*;
 use umbra_core::special_mount::{is_special, mount_for_path, SPECIAL_RULES};
 
 enum Probe {
+    MissingDevice,
     Ordinary(Result<BytePath>, bool),
     Special(BytePath),
     Existing,
 }
 
 impl Overlay {
+    pub(super) fn routed_device(
+        &mut self,
+        context: &ProcessContext,
+        operation: &FsOp,
+    ) -> Result<Option<ResolvedAction>> {
+        let FsOp::Open { dir, path, .. } = operation else {
+            return Ok(None);
+        };
+        let probe =
+            self.probe_operand_inner(context, *dir, path, Self::follow_final(operation), true)?;
+        if matches!(probe, Probe::MissingDevice) {
+            return Ok(Some(ResolvedAction::Deny(Errno(2))));
+        }
+        let Probe::Special(path) = probe else {
+            return Ok(None);
+        };
+        let bytes = path.as_bytes();
+        let mount = mount_for_path(self.base().mounts(), bytes)
+            .filter(|m| is_special(m, SPECIAL_RULES))
+            .ok_or_else(|| error(ErrorKind::UnsupportedCapability, "unverified routed mount"))?;
+        let leaf = bytes[mount.mount_point.len()..]
+            .strip_prefix(b"/")
+            .unwrap_or_default();
+        if leaf.is_empty() || leaf.contains(&b'/') || matches!(leaf, b"." | b"..") {
+            return Err(error(
+                ErrorKind::UnsupportedCapability,
+                "routed device requires one leaf",
+            ));
+        }
+        Ok(Some(ResolvedAction::LocalHost(PhysicalOperation {
+            operation: operation.clone(),
+            paths: vec![PathRewrite {
+                operand: PathOperand::Path,
+                path: PhysicalPath(path),
+            }],
+        })))
+    }
+
     pub(super) fn resolve_special(
         &mut self,
         context: &ProcessContext,
@@ -162,7 +201,7 @@ impl Overlay {
         // If ownership cannot be established, retain the original resolver's
         // path and error handling rather than manufacturing a new outcome.
         Ok(self
-            .probe_operand_inner(context, dir, path, follow_final)
+            .probe_operand_inner(context, dir, path, follow_final, false)
             .unwrap_or(Probe::Existing))
     }
 
@@ -172,6 +211,7 @@ impl Overlay {
         dir: DirRef,
         path: &BytePath,
         follow_final: bool,
+        device: bool,
     ) -> Result<Probe> {
         if self.base().mounts().is_empty() || path.as_bytes().is_empty() {
             return Ok(Probe::Existing);
@@ -241,6 +281,12 @@ impl Overlay {
             };
             let entry = match entry {
                 Ok(entry) => entry,
+                Err(e) if selected && device => {
+                    if queue.is_empty() && e.kind == ErrorKind::NotFound {
+                        return Ok(Probe::MissingDevice);
+                    }
+                    return Err(e);
+                }
                 Err(_) if selected => {
                     return Self::native_suffix(prefix, queue);
                 }
@@ -279,6 +325,12 @@ impl Overlay {
                 }
             }
             if !queue.is_empty() && !entry.directory {
+                if selected && device {
+                    return Err(error(
+                        ErrorKind::UnsupportedCapability,
+                        "routed device suffix",
+                    ));
+                }
                 return if selected {
                     Self::native_suffix(prefix, queue)
                 } else {

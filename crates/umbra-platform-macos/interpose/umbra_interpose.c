@@ -293,6 +293,7 @@
 
 /* Operation codes, in x0. Mirrored by `abi.rs`. */
 #define UMBRA_OP_OPEN 1
+#define UMBRA_DEVICE_OPEN 0x100000000L
 #define UMBRA_OP_READ 2
 #define UMBRA_OP_WRITE 3
 #define UMBRA_OP_CLOSE 4
@@ -443,6 +444,10 @@ static int umbra_open(const char *path, int flags, ...) {
     int failed = 0;
     long value =
         umbra_trap(UMBRA_OP_OPEN, (long)path, (long)flags, (long)mode, &failed);
+    /* Outside the range of a descriptor. The supervisor owns the resolved
+     * operand and will bind it to this same-image import's open stub. */
+    if (!failed && value == UMBRA_DEVICE_OPEN)
+        return open(path, flags, mode);
     return (int)umbra_finish(value, failed);
 }
 

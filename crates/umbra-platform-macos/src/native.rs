@@ -24,6 +24,8 @@ use std::{
 use umbra_core::*;
 use umbra_platform::{TraceBackend, TraceControl, TraceMemory};
 
+mod device;
+
 fn mach(code: i32, operation: &str) -> Result<()> {
     if code == 0 {
         Ok(())
@@ -740,6 +742,7 @@ struct LiveSession {
     /// `Session::thread` names whoever stopped last.
     entry: crate::ownership::Owned<BTreeMap<ThreadId, u64>>,
     returned_syscall: Option<ThreadId>,
+    device: Option<device::Open>,
     registers: crate::ownership::Owned<Vec<(usize, usize)>>,
     scratch: crate::ownership::Owned<Vec<(u64, usize, usize)>>,
     /// The routing interposer this run loads, and **the image this session is
@@ -818,6 +821,7 @@ impl LiveSession {
             pending: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "pending"),
             waiting: crate::ownership::Owned::new(vec![], pid as u64, "waiting"),
             returned_syscall: None,
+            device: None,
             entry: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "entry"),
             registers: crate::ownership::Owned::new(registers, pid as u64, "registers"),
             scratch: crate::ownership::Owned::new(vec![], pid as u64, "scratch"),
@@ -3517,7 +3521,19 @@ impl MacosTraceBackend {
     /// `thread` names the window to close. The exit is attributed from that
     /// window's own [`Pending::thread`] and **never** from `Session::thread` --
     /// see that field for what reading the session slot here would cost.
-    fn finish_return(&mut self, index: usize, thread: ThreadId, regs: RegisterSet) -> Result<()> {
+    fn finish_return(
+        &mut self,
+        index: usize,
+        thread: ThreadId,
+        mut regs: RegisterSet,
+    ) -> Result<()> {
+        let s = &mut self.sessions[index];
+        if let Some(open) = s.device.take() {
+            match open.advance(s, thread, &regs)? {
+                Some(result) => regs = result,
+                None => return Ok(()),
+            }
+        }
         let pending = self.sessions[index].pending.remove(&thread).unwrap();
         let creation = pending.creation;
         let s = &mut self.sessions[index];
@@ -3845,6 +3861,7 @@ impl MacosTraceBackend {
             let s = &mut self.sessions[index];
             s.signals.invalidate();
             s.done = true;
+            s.device = None;
             s.stopped = false;
             s.exit_report = Some(reply.clone());
             #[cfg(feature = "shutdown-witness")]
@@ -3976,6 +3993,7 @@ impl MacosTraceBackend {
                 s.twin = twin;
             }
             s.scratch.clear();
+            s.device = None;
             s.entry.clear();
             s.returned_syscall = None;
             s.exec_generation += 1;
@@ -5113,6 +5131,7 @@ impl Session {
         self.ordered_teardown_inner(false)
     }
     fn ordered_teardown_inner(&mut self, emergency_retirement: bool) -> TeardownReport {
+        self.device = None;
         self.torn_down = true;
         let started = crate::clock::now();
         let deadline = self
@@ -6067,6 +6086,10 @@ impl TraceBackend for MacosTraceBackend {
         if let Some(pc) = s.entry.remove(&command.thread) {
             let regs = s.regs(command.thread)?;
             if get(&regs, PC)? == pc {
+                if let Some(open) = s.device.as_ref() {
+                    let pin = open.pin(command.thread, regs)?;
+                    s.set_regs(command.thread, &pin)?;
+                }
                 s.return_stop(command.thread, ReturnKind::Syscall)
             } else {
                 // Attributed to the thread the caller is answering for, not to
@@ -6111,7 +6134,13 @@ impl TraceControl for MacosTraceBackend {
         thread: ThreadId,
         operation: PhysicalOperation,
     ) -> Result<PreparedRewrite> {
-        self.prepare_physical(thread, operation)
+        let plan = self.prepare_physical(thread, operation)?;
+        let i = self.thread_index(thread)?;
+        let session = &mut self.sessions[i];
+        if let Some((_, _, floor)) = session.interposer {
+            session.device = Some(device::Open::prepare(session, thread, floor, &plan)?);
+        }
+        Ok(plan)
     }
     fn mount_table(&mut self) -> Result<Vec<umbra_core::special_mount::Mount>> {
         crate::mounts::snapshot()
@@ -7129,6 +7158,7 @@ mod tests {
                     ),
                     waiting: crate::ownership::Owned::new(vec![], later_id.0.native_id, "waiting"),
                     returned_syscall: None,
+                    device: None,
                     entry: crate::ownership::Owned::new(
                         BTreeMap::new(),
                         later_id.0.native_id,

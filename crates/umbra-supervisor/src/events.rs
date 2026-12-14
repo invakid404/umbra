@@ -537,6 +537,13 @@ impl Supervisor {
                 signal,
                 token,
             } => {
+                if self.device_open.remove(&thread).is_some() {
+                    return Err(error(
+                        ErrorKind::UnsupportedCapability,
+                        "device",
+                        "signal during device handoff",
+                    ));
+                }
                 self.track_thread(task, thread, StopReason::Signal(signal))?;
                 self.resume_checked(ResumeCommand {
                     thread,
@@ -558,6 +565,9 @@ impl Supervisor {
     }
 
     fn retire_native_entries(&mut self, task: TaskId, thread: Option<ThreadId>) -> Result<()> {
+        self.device_open.retain(|owner, (owner_task, _, _)| {
+            *owner_task != task || thread.is_some_and(|thread| thread != *owner)
+        });
         self.local_cwd.retain(|owner, pending| {
             pending.task != task || thread.is_some_and(|thread| thread != *owner)
         });
@@ -678,6 +688,14 @@ impl Supervisor {
             ));
         }
         self.track_thread(task, thread, StopReason::SyscallEntry)?;
+        let delegated = self.device_open.remove(&thread);
+        if delegated.is_some() && !matches!(darwin_word(&registers, 16), Some(5 | 398)) {
+            return Err(error(
+                ErrorKind::InvalidState,
+                "device",
+                "expected matching open stub",
+            ));
+        }
         // The interposer's flock request changes only the open description,
         // never the namespace or journal. Do not send it to the path decoder.
         if darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP)
@@ -721,6 +739,21 @@ impl Supervisor {
             };
             self.platform.abi.decode_entry(&registers, &mut memory)?
         };
+        if let Some((owner, raw, physical)) = delegated {
+            if owner != task
+                || darwin_word(&registers, 1).map(|v| v as u32) != Some(raw)
+                || !matches!((&physical.operation, &operation),
+                    (FsOp::Open { path, mode, .. }, Some(FsOp::Open {path: actual, mode: supplied, ..}))
+                    if path == actual && (raw & 0x200 == 0 || mode == supplied))
+            {
+                return Err(error(
+                    ErrorKind::InvalidState,
+                    "device",
+                    "device handoff mismatch",
+                ));
+            }
+            return self.native_operand(task, thread, registers, physical);
+        }
         // `None` is a positively classified non-filesystem call, never an unknown
         // syscall: the decoder errors on anything it cannot classify.
         let Some(operation) = operation else {
@@ -1219,28 +1252,23 @@ impl Supervisor {
         if let ResolvedAction::Deny(errno) = action {
             return self.deny_to_tracee(thread, &mut registers, errno);
         }
-        if let ResolvedAction::LocalHost(physical) = &action {
-            self.service_renewal()?;
-            let plan = self
-                .platform
-                .control
-                .prepare_local_host(thread, physical.clone())?;
-            for write in &plan.memory_writes {
-                self.service_renewal()?;
-                self.platform
-                    .control
-                    .write_memory(task, write.address, &write.bytes)?;
+        if let ResolvedAction::LocalHost(physical) = action {
+            if routed && darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP) {
+                let raw = darwin_word(&registers, 2).unwrap() as u32;
+                self.platform.abi.emulate_result(
+                    &mut registers,
+                    &EmulatedResult {
+                        outcome: OperationOutcome::Success {
+                            return_value: 0x1_0000_0000,
+                        },
+                        memory_writes: vec![],
+                    },
+                )?;
+                self.platform.control.set_registers(thread, &registers)?;
+                self.device_open.insert(thread, (task, raw, physical));
+                return self.resume_thread(thread);
             }
-            self.platform.abi.apply_rewrite(&mut registers, &plan)?;
-            self.platform.control.set_registers(thread, &registers)?;
-            if self.local_host.insert(thread, (task, plan)).is_some() {
-                return Err(error(
-                    ErrorKind::InvalidState,
-                    "supervisor.local_host",
-                    "thread already owns a native completion frame",
-                ));
-            }
-            return self.resume_thread(thread);
+            return self.native_operand(task, thread, registers, physical);
         }
         let id = OperationId(Uuid::new_v4());
         self.service_renewal()?;
@@ -2176,6 +2204,33 @@ impl Supervisor {
         self.platform.abi.apply_rewrite(registers, &plan)?;
         self.service_renewal()?;
         self.platform.control.set_registers(thread, registers)
+    }
+
+    fn native_operand(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        mut registers: umbra_core::RegisterSet,
+        physical: umbra_core::PhysicalOperation,
+    ) -> Result<()> {
+        self.service_renewal()?;
+        let plan = self.platform.control.prepare_local_host(thread, physical)?;
+        for write in &plan.memory_writes {
+            self.service_renewal()?;
+            self.platform
+                .control
+                .write_memory(task, write.address, &write.bytes)?;
+        }
+        self.platform.abi.apply_rewrite(&mut registers, &plan)?;
+        self.platform.control.set_registers(thread, &registers)?;
+        if self.local_host.insert(thread, (task, plan)).is_some() {
+            return Err(error(
+                ErrorKind::InvalidState,
+                "supervisor.local_host",
+                "thread already owns a native completion frame",
+            ));
+        }
+        self.resume_thread(thread)
     }
 
     fn syscall_exit(

@@ -3023,6 +3023,11 @@ impl NamespaceResolver for Overlay {
         self.routed_descriptor = None;
         self.routed_stat = None;
         self.routed_cwd = None;
+        if routed.is_some() && self.routed()? {
+            if let Some(action) = self.routed_device(context, operation)? {
+                return Ok(action);
+            }
+        }
         if let FsOp::ReadDir { fd, max_bytes } = operation {
             return self.resolve_directory(context, operation, *fd, *max_bytes);
         }
