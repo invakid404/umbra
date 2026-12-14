@@ -407,6 +407,7 @@ static int prepare(const char *path, const char *case_name, int *fence_before, i
 } while (0)
 
 extern ssize_t __getdirentries64(int, void *, size_t, off_t *);
+extern int __close_nocancel(int);
 
 /* The Darwin refill packs each of these short names into one 32-byte record. */
 static int next_name(int fd, const char *expected) {
@@ -430,7 +431,18 @@ static int positions(const char *path, const char *case_name) {
     int extra = !strncmp(case_name, "dup", 3) ? O_CLOEXEC : 0;
     int fd = open(seed, (base ? O_RDONLY : O_RDWR) | extra);
     CHECK(fd >= 4096);
-    if (!strcmp(case_name, "pathlost") || !strcmp(case_name, "pathreplaced")) {
+    if (!strcmp(case_name, "aliasclose")) {
+        int pair[2];
+        CHECK(!pipe(pair));
+        int slot = dup(pair[0]);
+        CHECK(slot >= 0 && slot < 4096 && dup2(fd, slot) == slot);
+        CHECK(__close_nocancel(slot) == 0);
+        int restored = dup2(pair[0], slot);
+        dprintf(2, "routed: aliasclose kernel restore=%d expected=%d\n", restored, slot);
+        CHECK(restored == slot && write(pair[1], "K", 1) == 1);
+        CHECK(fcntl(slot, F_GETFD) == 0 && read(slot, b, 1) == 1 && *b == 'K');
+        CHECK(!close(slot) && !close(pair[0]) && !close(pair[1]));
+    } else if (!strcmp(case_name, "pathlost") || !strcmp(case_name, "pathreplaced")) {
         CHECK(!unlinkat(AT_FDCWD, seed, 0));
         if (!strcmp(case_name, "pathreplaced")) {
             int other = open(seed, O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -724,6 +736,7 @@ int main(int argc, char **argv) {
         !strcmp(case_name, "dup2") || !strcmp(case_name, "redirect") ||
         !strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2") ||
         !strcmp(case_name, "pathlost") || !strcmp(case_name, "pathreplaced") ||
+        !strcmp(case_name, "aliasclose") ||
         !strcmp(case_name, "whiteout"))
         return positions(argv[2], case_name);
     if (strcmp(case_name, "dupfd") != 0 &&

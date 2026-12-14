@@ -6128,6 +6128,11 @@ fn routed_dup_shares_position() {
 }
 
 #[test]
+fn routed_alias_close_nocancel() {
+    check_position("aliasclose");
+}
+
+#[test]
 fn routed_getpath_removed() {
     check_position("pathlost");
 }
