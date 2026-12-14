@@ -414,10 +414,30 @@ static int positions(const char *path, const char *case_name) {
     CHECK(!sentinel(path, case_name, "live"));
     int base = !strcmp(case_name, "copy") || !strcmp(case_name, "whiteout") ||
                !strcmp(case_name, "chunks");
-    int extra = !strcmp(case_name, "dup") ? O_CLOEXEC : 0;
+    int extra = !strncmp(case_name, "dup", 3) ? O_CLOEXEC : 0;
     int fd = open(seed, (base ? O_RDONLY : O_RDWR) | extra);
     CHECK(fd >= 4096);
-    if (!strcmp(case_name, "dup")) {
+    if (!strcmp(case_name, "dup2")) {
+        int target = open(seed, O_RDONLY | O_CLOEXEC);
+        CHECK(target >= 4096 && target != fd);
+        CHECK(lseek(fd, 3, SEEK_SET) == 3);
+        CHECK(dup2(fd, target) == target);
+        CHECK(dup2(fd, fd) == fd && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+        CHECK(fcntl(target, F_GETFD) == 0);
+        CHECK(read(target, b, 1) == 1 && *b == 'd' && lseek(fd, 0, SEEK_CUR) == 4);
+        CHECK(!close(fd) && dup2(fd, target) == -1 && errno == EBADF);
+        CHECK(read(target, b, 1) == 1 && *b == '\n');
+        fd = target;
+    } else if (!strcmp(case_name, "redirect")) {
+        int saved_out = fcntl(1, F_DUPFD, 10);
+        CHECK(saved_out >= 10 && saved_out < 4096);
+        CHECK(dup2(fd, 1) == 1);
+        CHECK(fcntl(1, F_GETFD) == 0 && !close(fd));
+        CHECK(write(1, "X", 1) == 1 && lseek(1, 0, SEEK_CUR) == 1);
+        CHECK(dup2(saved_out, 1) == 1 && !close(saved_out));
+        fd = open(seed, O_RDONLY);
+        CHECK(fd >= 4096 && read(fd, b, 5) == 5 && !memcmp(b, "Xeed\n", 5));
+    } else if (!strcmp(case_name, "dup")) {
         CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
         CHECK(lseek(fd, 1, SEEK_SET) == 1);
         int alias;
@@ -654,6 +674,7 @@ int main(int argc, char **argv) {
         !strcmp(case_name, "getlk") || !strcmp(case_name, "getpath") ||
         !strcmp(case_name, "map") || !strcmp(case_name, "mapshared") ||
         !strcmp(case_name, "mapwrite") || !strcmp(case_name, "dup") ||
+        !strcmp(case_name, "dup2") || !strcmp(case_name, "redirect") ||
         !strcmp(case_name, "whiteout"))
         return positions(argv[2], case_name);
     if (strcmp(case_name, "dupfd") != 0 &&

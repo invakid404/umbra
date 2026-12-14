@@ -6062,7 +6062,11 @@ fn check_position(case: &str) {
         assert!(journal_records_completion(&run));
         assert_eq!(sentinel("after").as_deref(), Some(case.as_bytes()));
         if case != "chunks" {
-            let expected = if case == "copy" { b"Xeed\n" } else { b"seed\n" };
+            let expected = if matches!(case, "copy" | "redirect") {
+                b"Xeed\n"
+            } else {
+                b"seed\n"
+            };
             assert_eq!(
                 read_through_client(&host, port, &shadow_seed(&run)).as_deref(),
                 Some(&expected[..])
@@ -6106,6 +6110,16 @@ fn routed_writable_mapping_ends_run() {
 #[test]
 fn routed_dup_shares_position() {
     check_position("dup");
+}
+
+#[test]
+fn routed_dup2_replaces_descriptor() {
+    check_position("dup2");
+}
+
+#[test]
+fn routed_dup2_redirects_stdout() {
+    check_position("redirect");
 }
 
 #[test]
