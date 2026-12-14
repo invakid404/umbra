@@ -415,7 +415,7 @@ close-on-fork routed descriptor is still inherited (#195); `fcntl` duplication s
 
 Public `dup` and `dup2` share the source description. Replacement releases the
 target's old reference. In one process, duplicates also share the directory
-listing position through EOF. The new descriptor clears close-on-exec; duplicating
+listing position through EOF, including across exec when both survive. The new descriptor clears close-on-exec; duplicating
 onto itself leaves its flags intact. For a routed source and a target below
 4096, the interposer reserves the kernel slot with a pipe read end. The
 supervisor tracks the alias in the process descriptor table. Public close
@@ -533,8 +533,9 @@ In local mode,
 resolved devfs operations go to the program's kernel before namespace preparation:
 no operation ID, shadow mutation or journal record is created. The sandbox grants
 writes to the run root and devfs objects by filesystem name, without a `/dev`
-path grant. Ordinary mounts nested under devfs remain ordinary. Routed opens of a single
-resolved devfs character device use a kernel descriptor below the fence.
+path grant. Ordinary mounts nested under devfs remain ordinary. Selected routed opens of a
+single resolved devfs character device use a kernel descriptor below the fence.
+This handoff excludes relative paths from a directory descriptor.
 A public open delegates once to the matching native stub on the same thread.
 The supervisor compares the path and flags and uses the resolved operand.
 The device needs no virtual descriptor or journal operation. This does not

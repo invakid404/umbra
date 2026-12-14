@@ -28,7 +28,8 @@ boundary wins; the only production selection rule is filesystem type `devfs`.
 `LocalHost` carries the original operation and resolved operands to the supervisor
 without preparation, storage mutation or journaling. Resume captures new mount
 facts and has no delegated device work to replay. Routed runs select only opens of a single
-resolved devfs character device. The native operation uses the resolved name,
+resolved devfs character device, excluding paths relative to a directory
+descriptor. The native operation uses the resolved name,
 so changing the original link cannot redirect it.
 
 On routed regular files, seek and positional read check the open file against
@@ -118,7 +119,9 @@ new resolutions are blocked while a transaction is pending.
   The overlay checks output bounds and whole
   entry progress, retains a snapshot per open in the process, and advances it
   only after observed success and commit. Duplicates share the remainder,
-  including EOF. Successful close or `dup2` replacement detaches the old
+  including EOF, even across exec when both survive. A bulk read skips any
+  remaining dot entries. Inherited aliases share a fresh cursor within the
+  child, separate from the parent (#194). Successful close or `dup2` replacement detaches the old
   binding before reuse; surviving duplicates retain their position. A refused
   close leaves the binding intact so a partial listing cannot restart. Without an
   encoder, callers can use typed `list`; native ReadDir fails with

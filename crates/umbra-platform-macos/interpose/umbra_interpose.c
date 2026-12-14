@@ -193,7 +193,7 @@
  *    are in `TRACED_STUBS`; three of them are *only* there, and `close`(6) is
  *    **both breakpointed and interposed by this file**. That pair is not a
  *    double route and it is the newly interesting fact here: `umbra_close`
- *    traps for a virtual descriptor. Closing a low alias releases its routed
+ *    traps for a virtual descriptor. Public close of a low alias releases its routed
  *    binding before closing the reserved kernel slot. Only the latter reaches
  *    the real close stub. The two layers cover different
  *    callers -- this file rebinds the executable's call sites, and the

@@ -1536,8 +1536,8 @@ impl Supervisor {
                         } else {
                             // For the measured continuation, set the high word to 1
                             // and use the consumed entry count in the low word.
-                            // The overlay keeps this cursor per task, exec
-                            // generation, descriptor and object.
+                            // Surviving aliases share the cursor across exec
+                            // within this process.
                             (1u64 << 32) | start
                         };
                         self.platform.control.copyout_memory(
@@ -1855,22 +1855,9 @@ impl Supervisor {
                     "a routed open needs this run's descriptor fence",
                 )
             })?;
-        // **Bounded, and the bound is the one the tracee was told about.**
-        //
-        // `DESCRIPTOR_FENCE` is a single constant used twice: as the tracee's
-        // `RLIMIT_NOFILE` and as this floor. So `[floor, floor + floor)` makes
-        // umbra's range exactly as large as the kernel's, which is what lets the
-        // advertised limit mean something: the tracee can hold at most
-        // `descriptor_limit` kernel descriptors *and* at most `descriptor_limit`
-        // routed ones, and `ProcessContext::fds` is bounded by the second.
-        //
-        // It used to scan to `i32::MAX`, which made two claims false at once.
-        // The tracee was told `getrlimit = 4096` while umbra would hand out far
-        // more -- an advertised limit that was not the enforced one -- and the
-        // `EMFILE` refusal was unreachable: measured, a tracee held **400**
-        // routed descriptors with no refusal and the practical ceiling was the
-        // run deadline, not the fence. Capping here makes the refusal reachable
-        // and the map bounded.
+        // Ordinary allocations search [4096, 8192) independently of low
+        // dup2 targets. Those bindings also live in ProcessContext::fds,
+        // but each reserves a kernel slot below the fence instead.
         let ceiling = i64::from(floor) * 2;
         let mut candidate = i64::from(floor);
         // A descriptor is an `i32`; the fence keeps this range far below that

@@ -308,9 +308,10 @@ pub enum Delivery {
 ///   interposed nor previously breakpointed; `close`(6) joins it so the same
 ///   descriptor cannot be released through one path and leak through the other.
 ///   `close` is *also* interposed, which is not a conflict: `umbra_close`
-///   traps for a descriptor above the fence and calls the real `close` below
-///   it, and that call lands on this breakpoint and is passed through by the
-///   supervisor's floor test, exactly as every libsystem `fstat` already is.
+///   traps for high descriptors and tracked low aliases. After successful
+///   logical release of a low alias it clears routing and closes the reserved
+///   slot like an ordinary kernel descriptor. A traced internal close of a
+///   live low alias stops before partial release.
 /// * `utimensat` and `futimens` carry **no `svc` at all** -- both scan clean --
 ///   because they are wrappers that build an `attrlist` and tail-call
 ///   `setattrlistat`(524). Neither is a stub candidate; that one is.

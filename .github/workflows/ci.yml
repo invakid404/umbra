@@ -1717,6 +1717,12 @@ jobs:
           } 2>&1 | tee "$proof"
           # A fixture guard can return without exercising a caller. Require
           # the markers printed only after the child and store checks.
+          for case in routed_directory_dup_bulk routed_directory_dup_exec; do
+            grep -Fq "test $case ... " "$proof"
+          done
+          for case in dirbulk direxec; do
+            grep -Fxq "routed: $case verified" "$proof"
+          done
           for case in routed_directory_dup_position routed_directory_dup2_position \
               routed_dev_directory routed_dev_fd_directory \
               routed_materialized_directory_seek routed_materialized_directory_pread \
