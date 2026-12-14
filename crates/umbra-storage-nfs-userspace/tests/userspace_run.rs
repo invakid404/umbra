@@ -6043,7 +6043,14 @@ fn check_position(case: &str) {
         )
     };
     assert_eq!(sentinel("live").as_deref(), Some(case.as_bytes()));
-    if matches!(case, "mapshared" | "mapwrite") {
+    if case == "aliasclose" {
+        assert_eq!(run.status, Some(1));
+        assert!(run.stderr.contains("routed: aliasclose before internal close"));
+        assert!(run.stderr.contains("internal close of routed low alias"));
+        assert!(!run.stderr.contains("routed: aliasclose kernel reuse"));
+        assert!(!journal_records_completion(&run));
+        assert!(sentinel("after").is_none());
+    } else if matches!(case, "mapshared" | "mapwrite") {
         let refusal = if case == "mapshared" {
             "shared mapping of routed file"
         } else {
@@ -6145,6 +6152,11 @@ fn routed_dev_directory() {
 #[test]
 fn routed_dev_fd_directory() {
     check_position("devfddir");
+}
+
+#[test]
+fn routed_alias_close_public() {
+    check_position("aliaspublic");
 }
 
 #[test]

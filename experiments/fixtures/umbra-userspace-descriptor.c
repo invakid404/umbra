@@ -448,15 +448,19 @@ static int positions(const char *path, const char *case_name) {
         dprintf(2, "routed: %s before directory open\n", case_name);
         int dir = open(path, O_RDONLY | O_DIRECTORY);
         CHECK(dir >= 4096 && !close(dir));
-    } else if (!strcmp(case_name, "aliasclose")) {
+    } else if (!strcmp(case_name, "aliasclose") || !strcmp(case_name, "aliaspublic")) {
         int slot = dup(2);
         CHECK(slot >= 0 && slot < 4096 && dup2(fd, slot) == slot);
-        dprintf(2, "routed: aliasclose before internal close slot=%d\n", slot);
-        CHECK(__close_nocancel(slot) == 0);
+        if (!strcmp(case_name, "aliasclose")) {
+            dprintf(2, "routed: aliasclose before internal close slot=%d\n", slot);
+            CHECK(__close_nocancel(slot) == 0);
+        } else {
+            CHECK(close(slot) == 0);
+        }
         int restored = dup(2);
         int flags = fcntl(restored, F_GETFD);
-        dprintf(2, "routed: aliasclose kernel reuse=%d expected=%d flags=%d\n",
-                restored, slot, flags);
+        dprintf(2, "routed: %s kernel reuse=%d expected=%d flags=%d\n",
+                case_name, restored, slot, flags);
         CHECK(restored == slot && flags == 0 && !close(restored));
     } else if (!strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2")) {
         CHECK(!mkdir("list", 0700));
@@ -740,7 +744,7 @@ int main(int argc, char **argv) {
         !strcmp(case_name, "mapwrite") || !strcmp(case_name, "dup") ||
         !strcmp(case_name, "dup2") || !strcmp(case_name, "redirect") ||
         !strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2") ||
-        !strcmp(case_name, "aliasclose") ||
+        !strcmp(case_name, "aliasclose") || !strcmp(case_name, "aliaspublic") ||
         !strcmp(case_name, "devdir") || !strcmp(case_name, "devfddir") ||
         !strcmp(case_name, "dirseek") || !strcmp(case_name, "dirpread") ||
         !strcmp(case_name, "whiteout"))
