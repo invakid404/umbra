@@ -2241,10 +2241,13 @@ impl Overlay {
             Err(e) if e.kind == ErrorKind::NotFound => return Err(lost()),
             result => result?,
         };
-        if stat.object_id != state.object
-            && !(shadow
-                && self.routed_copies.get(path.as_bytes()) == Some(&(state.object, stat.object_id)))
-        {
+        let same_origin = if state.directory {
+            stat.kind == ObjectKind::Directory
+                && self.local_directory_origins.get(&stat.object_id) == Some(&state.object)
+        } else {
+            self.routed_copies.get(path.as_bytes()) == Some(&(state.object, stat.object_id))
+        };
+        if stat.object_id != state.object && !(shadow && same_origin) {
             return Err(unsupported("routed file replaced while open"));
         }
         Ok(Ok((state, path, stat, shadow)))
