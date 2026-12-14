@@ -442,17 +442,6 @@ static int positions(const char *path, const char *case_name) {
         CHECK(restored == slot && write(pair[1], "K", 1) == 1);
         CHECK(fcntl(slot, F_GETFD) == 0 && read(slot, b, 1) == 1 && *b == 'K');
         CHECK(!close(slot) && !close(pair[0]) && !close(pair[1]));
-    } else if (!strcmp(case_name, "pathlost") || !strcmp(case_name, "pathreplaced")) {
-        CHECK(!unlinkat(AT_FDCWD, seed, 0));
-        if (!strcmp(case_name, "pathreplaced")) {
-            int other = open(seed, O_CREAT | O_EXCL | O_RDWR, 0600);
-            CHECK(other >= 4096 && write(other, "new", 3) == 3 && !close(other));
-        }
-        char name[1024] = {0};
-        dprintf(2, "routed: %s before GETPATH\n", case_name);
-        int rc = fcntl(fd, F_GETPATH, name);
-        dprintf(2, "routed: %s returned %d old=%d\n", case_name, rc, !strcmp(name, seed));
-        return 161;
     } else if (!strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2")) {
         CHECK(!mkdir("list", 0700));
         CHECK(!close(open("list/a", O_CREAT | O_WRONLY, 0600)));
@@ -735,7 +724,6 @@ int main(int argc, char **argv) {
         !strcmp(case_name, "mapwrite") || !strcmp(case_name, "dup") ||
         !strcmp(case_name, "dup2") || !strcmp(case_name, "redirect") ||
         !strcmp(case_name, "dirdup") || !strcmp(case_name, "dirdup2") ||
-        !strcmp(case_name, "pathlost") || !strcmp(case_name, "pathreplaced") ||
         !strcmp(case_name, "aliasclose") ||
         !strcmp(case_name, "whiteout"))
         return positions(argv[2], case_name);

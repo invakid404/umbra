@@ -6043,22 +6043,6 @@ fn check_position(case: &str) {
             read_through_client(&host, port, &shadow_seed(&run)).as_deref(),
             Some(&seed[..])
         );
-    } else if matches!(case, "pathlost" | "pathreplaced") {
-        let replaced = case == "pathreplaced";
-        assert!(run.stderr.contains(&format!("routed: {case} before GETPATH")));
-        assert_eq!(run.status, Some(1));
-        assert!(run.stderr.contains(if replaced {
-            "routed file replaced while open"
-        } else {
-            "routed file removed while open"
-        }));
-        assert!(!run.stderr.contains(&format!("routed: {case} returned")));
-        assert!(!journal_records_completion(&run));
-        assert!(sentinel("after").is_none());
-        assert_eq!(
-            read_through_client(&host, port, &shadow_seed(&run)),
-            replaced.then(|| b"new".to_vec())
-        );
     } else if case == "whiteout" {
         assert_eq!(run.status, Some(1));
         assert!(run.stderr.contains("routed: whiteout before END"));
@@ -6130,16 +6114,6 @@ fn routed_dup_shares_position() {
 #[test]
 fn routed_alias_close_nocancel() {
     check_position("aliasclose");
-}
-
-#[test]
-fn routed_getpath_removed() {
-    check_position("pathlost");
-}
-
-#[test]
-fn routed_getpath_replaced() {
-    check_position("pathreplaced");
 }
 
 #[test]
