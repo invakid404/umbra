@@ -39,6 +39,8 @@ pub const INTERPOSE_SEEK: u64 = 9;
 pub const INTERPOSE_PREAD: u64 = 10;
 /// Darwin F_GETPATH: descriptor and caller's MAXPATHLEN buffer.
 pub const INTERPOSE_GETPATH: u64 = 11;
+/// Stop the run for a shared or writable routed mapping.
+pub const INTERPOSE_REFUSE_MAP: u64 = 12;
 pub mod shutdown;
 
 pub use umbra_core::{

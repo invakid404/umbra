@@ -280,6 +280,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 
 /*
@@ -306,6 +307,7 @@
 #define UMBRA_OP_SEEK 9
 #define UMBRA_OP_PREAD 10
 #define UMBRA_OP_GETPATH 11
+#define UMBRA_OP_REFUSE_MAP 12
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -475,6 +477,43 @@ static ssize_t umbra_pread(int fd, void *buffer, size_t count, off_t offset) {
     int failed = 0;
     long value = umbra_trap4(UMBRA_OP_PREAD, fd, (long)buffer, count, offset, &failed);
     return umbra_finish(value, failed);
+}
+
+/* Snapshot only. Never let a shared or writable request silently receive
+ * anonymous memory in place of a mapping backed by the routed object. */
+static void *umbra_mmap(void *address, size_t length, int prot, int flags,
+                        int fd, off_t offset) {
+    if (!umbra_owns(fd) || (flags & MAP_ANON))
+        return mmap(address, length, prot, flags, fd, offset);
+    if ((flags & MAP_SHARED) || (prot & PROT_WRITE)) {
+        int failed = 0;
+        long result = umbra_trap(UMBRA_OP_REFUSE_MAP, fd, flags & MAP_SHARED,
+                                 prot & PROT_WRITE, &failed);
+        errno = failed ? (int)result : ENOTSUP;
+        return MAP_FAILED;
+    }
+    if (prot != PROT_READ || flags != MAP_PRIVATE || !length || offset < 0 ||
+        (uint64_t)offset % vm_page_size || length > (uint64_t)(INT64_MAX - offset)) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    char *bytes = mmap(address, length, PROT_READ | PROT_WRITE,
+                       MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (bytes == MAP_FAILED) return MAP_FAILED;
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = umbra_pread(fd, bytes + done, length - done, offset + (off_t)done);
+        if (n < 0) goto fail;
+        if (!n) break;
+        done += (size_t)n;
+    }
+    if (!mprotect(bytes, length, PROT_READ)) return bytes;
+fail: {
+        int saved = errno;
+        munmap(bytes, length);
+        errno = saved;
+        return MAP_FAILED;
+    }
 }
 
 static ssize_t umbra_read(int fd, void *buffer, size_t count) {
@@ -651,6 +690,7 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_open, (const void *)open},
         {(const void *)umbra_lseek, (const void *)lseek},
         {(const void *)umbra_pread, (const void *)pread},
+        {(const void *)umbra_mmap, (const void *)mmap},
         {(const void *)umbra_read, (const void *)read},
         {(const void *)umbra_write, (const void *)write},
         {(const void *)umbra_getcwd, (const void *)getcwd},

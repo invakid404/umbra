@@ -705,6 +705,7 @@ impl Supervisor {
                     umbra_platform::INTERPOSE_SEEK
                         | umbra_platform::INTERPOSE_PREAD
                         | umbra_platform::INTERPOSE_GETPATH
+                        | umbra_platform::INTERPOSE_REFUSE_MAP
                 )
             )
         {
@@ -718,6 +719,19 @@ impl Supervisor {
                     "supervisor.routing",
                     "invalid reserved descriptor",
                 ));
+            }
+            if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_REFUSE_MAP) {
+                let fd = umbra_core::TracedFd(raw as i32);
+                if !self.process(task)?.context.fds.contains_key(&fd) {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+                }
+                let reason = match (darwin_word(&registers, 2), darwin_word(&registers, 3)) {
+                    (Some(1), Some(2)) => "shared writable mapping of routed file",
+                    (Some(1), Some(0)) => "shared mapping of routed file",
+                    (Some(0), Some(2)) => "writable mapping of routed file",
+                    _ => "invalid routed mapping request",
+                };
+                return Err(error(ErrorKind::UnsupportedCapability, "mmap", reason));
             }
             if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_GETPATH) {
                 let fd = umbra_core::TracedFd(raw as i32);

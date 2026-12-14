@@ -7136,7 +7136,7 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         .expect("the interpose array is terminated")
         .0;
     let symbols = [
-        "open", "lseek", "pread", "read", "write", "getcwd", "flock", "close", "fcntl",
+        "open", "lseek", "pread", "mmap", "read", "write", "getcwd", "flock", "close", "fcntl",
     ];
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
@@ -13692,19 +13692,30 @@ fn c13_case(case: usize) {
                     format!("{bytes:?}"),
                 )
                 .unwrap();
+                if case == 4 && name != "seed.txt" {
+                    assert!(bytes.is_none(), "mapping refusal must precede {name}");
+                    continue;
+                }
                 objects.insert(name, bytes.expect("required shadow object"));
             }
-            assert_eq!(
-                c13_shadow_names(&host, port, &run),
-                vec![
-                    b"c13-report.json".to_vec(),
-                    b"c13-sentinel.txt".to_vec(),
-                    b"seed.txt".to_vec()
-                ]
-            );
-            assert_eq!(run.child_exit(), if case == 5 { 0 } else { 9 });
+            let stored = c13_shadow_names(&host, port, &run);
+            if case == 4 {
+                assert!(run.stderr.contains("shared writable mapping of routed file"));
+                assert!(!journal_records_completion(&run));
+                assert_eq!(stored, vec![b"seed.txt".to_vec()]);
+            } else {
+                assert_eq!(
+                    stored,
+                    vec![
+                        b"c13-report.json".to_vec(),
+                        b"c13-sentinel.txt".to_vec(),
+                        b"seed.txt".to_vec()
+                    ]
+                );
+                assert_eq!(run.child_exit(), if case == 5 { 0 } else { 9 });
+                assert!(journal_records_completion(&run));
+            }
             assert_eq!(run.status, Some(if case == 5 { 0 } else { 1 }));
-            assert!(journal_records_completion(&run));
             assert_workspace_pristine(&run);
             assert_host_write_root_empty(&run);
             assert_eq!(std::fs::read(root.join("seed.txt")).unwrap(), seed);
@@ -13727,6 +13738,11 @@ fn c13_case(case: usize) {
         for (name, bytes) in &objects {
             std::fs::write(evidence.join(format!("{mode}-{name}")), bytes).unwrap();
         }
+        if case == 4 && mode == "routed" {
+            assert_eq!(objects["seed.txt"], seed);
+            slate_finish_cleanup();
+            continue;
+        }
         c13_report(&objects["c13-report.json"], case, mode, &nonce, &side);
         assert_eq!(
             objects["c13-sentinel.txt"],
@@ -13741,7 +13757,7 @@ fn c13_case(case: usize) {
     }
     eprintln!(
         "C13-{case:02} qualified; C13-06 paired control={}",
-        case != 5
+        case != 5 && case != 4
     );
 }
 #[test]
