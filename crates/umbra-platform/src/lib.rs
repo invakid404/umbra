@@ -43,6 +43,8 @@ pub const INTERPOSE_GETPATH: u64 = 11;
 pub const INTERPOSE_REFUSE_MAP: u64 = 12;
 /// Duplicate a routed descriptor onto the lowest free virtual number.
 pub const INTERPOSE_DUP: u64 = 13;
+/// Replace a descriptor with another reference to a routed open description.
+pub const INTERPOSE_DUP2: u64 = 14;
 pub mod shutdown;
 
 pub use umbra_core::{

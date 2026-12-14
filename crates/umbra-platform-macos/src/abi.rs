@@ -1542,6 +1542,10 @@ mod tests {
             ("UMBRA_OP_FLOCK", umbra_platform::INTERPOSE_FLOCK),
             ("UMBRA_OP_SEEK", umbra_platform::INTERPOSE_SEEK),
             ("UMBRA_OP_PREAD", umbra_platform::INTERPOSE_PREAD),
+            ("UMBRA_OP_GETPATH", umbra_platform::INTERPOSE_GETPATH),
+            ("UMBRA_OP_REFUSE_MAP", umbra_platform::INTERPOSE_REFUSE_MAP),
+            ("UMBRA_OP_DUP", umbra_platform::INTERPOSE_DUP),
+            ("UMBRA_OP_DUP2", umbra_platform::INTERPOSE_DUP2),
         ] {
             assert_eq!(
                 ours,
@@ -2803,7 +2807,7 @@ mod tests {
             .0;
         let normalised = body.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(
-            normalised, "return umbra_active() && fd >= 0 && (uint64_t)fd >= umbra_control.floor;",
+            normalised, "return umbra_active() && fd >= 0 && ((uint64_t)fd >= umbra_control.floor || umbra_aliases[fd]);",
             "`umbra_owns` changed. Its twin is `umbra_owns_descriptor` in \
              umbra-supervisor/src/events.rs, which gates the `FsOp::Fstat | \
              ReadDir | Fchdir | Close` descriptor fence and must express the \

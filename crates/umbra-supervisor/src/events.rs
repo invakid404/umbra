@@ -323,6 +323,7 @@ impl Supervisor {
         self.admit_during_routed_effect(&event)?;
         match event {
             TraceEvent::SpawnPrepare { token, mut plan } => {
+                self.check_image_aliases(token.parent)?;
                 if !self.state.processes.processes.contains_key(&token.parent) {
                     return Err(ofd_error("spawn parent is not registered"));
                 }
@@ -475,6 +476,7 @@ impl Supervisor {
             } => {
                 self.retire_native_entries(task, None)?;
                 self.filesystem_queries.cancel_task(task);
+                self.check_image_aliases(task)?;
                 let process = self.process_mut(task)?;
                 process.context.exec_generation = exec_generation;
                 // Close-on-exec descriptors are gone and mappings are replaced;
@@ -589,6 +591,26 @@ impl Supervisor {
             ));
         }
         self.native_admission.held.retain(|entry| !matches(entry));
+        Ok(())
+    }
+
+    fn check_image_aliases(&self, task: TaskId) -> Result<()> {
+        let Some(floor) = self.budget.as_ref().and_then(|b| b.descriptor_floor) else {
+            return Ok(());
+        };
+        if self
+            .process(task)?
+            .context
+            .fds
+            .keys()
+            .any(|fd| fd.0 < floor as i32)
+        {
+            return Err(error(
+                ErrorKind::UnsupportedCapability,
+                "dup2",
+                "exec or spawn with a routed alias below the descriptor fence",
+            ));
+        }
         Ok(())
     }
 
@@ -707,29 +729,50 @@ impl Supervisor {
                         | umbra_platform::INTERPOSE_GETPATH
                         | umbra_platform::INTERPOSE_REFUSE_MAP
                         | umbra_platform::INTERPOSE_DUP
+                        | umbra_platform::INTERPOSE_DUP2
                 )
             )
         {
             let raw = darwin_word(&registers, 1).unwrap();
             let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
-            if !i32::try_from(raw)
-                .is_ok_and(|fd| umbra_owns_descriptor(floor, umbra_core::TracedFd(fd)))
-            {
+            let context = &self.process(task)?.context;
+            if !i32::try_from(raw).is_ok_and(|number| {
+                let fd = umbra_core::TracedFd(number);
+                umbra_owns_descriptor(floor, fd)
+                    || (floor.is_some() && number >= 0 && context.fds.contains_key(&fd))
+            }) {
                 return Err(error(
                     ErrorKind::UnsupportedCapability,
                     "supervisor.routing",
                     "invalid reserved descriptor",
                 ));
             }
-            if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_DUP) {
+            if matches!(
+                darwin_word(&registers, 0),
+                Some(umbra_platform::INTERPOSE_DUP | umbra_platform::INTERPOSE_DUP2)
+            ) {
                 let source = umbra_core::TracedFd(raw as i32);
-                let context = &self.process(task)?.context;
                 let Some(mut view) = context.fds.get(&source).cloned() else {
                     return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
                 };
-                let target = match self.allocate_descriptor(context)? {
-                    Ok(fd) => fd,
-                    Err(errno) => return self.deny_to_tracee(thread, &mut registers, errno),
+                let target = if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_DUP2) {
+                    let number = darwin_word(&registers, 2).unwrap();
+                    if number >= u64::from(floor.unwrap()) * 2 {
+                        return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+                    }
+                    let target = umbra_core::TracedFd(number as i32);
+                    if source == target {
+                        return self.descriptor_success(thread, &mut registers, number);
+                    }
+                    if context.fds.contains_key(&target) {
+                        self.ofds.release((task, target)).map_err(ofd_error)?;
+                    }
+                    target
+                } else {
+                    match self.allocate_descriptor(context)? {
+                        Ok(fd) => fd,
+                        Err(errno) => return self.deny_to_tracee(thread, &mut registers, errno),
+                    }
                 };
                 view.flags.close_on_exec = false;
                 self.ofds
@@ -787,7 +830,10 @@ impl Supervisor {
             let fd = umbra_core::TracedFd(darwin_word(&registers, 1).unwrap() as i32);
             let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
             let op = darwin_word(&registers, 2).unwrap();
-            if !umbra_owns_descriptor(floor, fd) || !matches!(op, 1 | 5 | 8 | 12) {
+            if (!umbra_owns_descriptor(floor, fd)
+                && !self.process(task)?.context.fds.contains_key(&fd))
+                || !matches!(op, 1 | 5 | 8 | 12)
+            {
                 return Err(error(
                     ErrorKind::UnsupportedCapability,
                     "flock",
@@ -1003,7 +1049,9 @@ impl Supervisor {
         | FsOp::Close { fd } = &operation
         {
             let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
-            if !umbra_owns_descriptor(floor, *fd) {
+            if floor.is_none()
+                || (!umbra_owns_descriptor(floor, *fd) && !context.fds.contains_key(fd))
+            {
                 if matches!(operation, FsOp::Close { .. }) {
                     if let Some(records) = self.local_descriptors.get_mut(&task) {
                         records.remove(fd);
@@ -1845,7 +1893,7 @@ impl Supervisor {
         }
         let binding = match operation {
             FsOp::FstatFs { fd } => {
-                if !umbra_owns_descriptor(floor, *fd) {
+                if !umbra_owns_descriptor(floor, *fd) && !context.fds.contains_key(fd) {
                     return self.resume_thread(thread);
                 }
                 let Some(state) = context.fds.get(fd) else {

@@ -309,6 +309,7 @@
 #define UMBRA_OP_GETPATH 11
 #define UMBRA_OP_REFUSE_MAP 12
 #define UMBRA_OP_DUP 13
+#define UMBRA_OP_DUP2 14
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -364,6 +365,8 @@ extern ssize_t read(int, void *, size_t);
 extern ssize_t write(int, const void *, size_t);
 extern int close(int);
 extern int dup(int);
+extern int dup2(int, int);
+extern int pipe(int *);
 extern int fcntl(int, int, ...);
 
 /*
@@ -426,9 +429,14 @@ static long umbra_finish(long value, int failed) {
  * pins this function's text so a change here fails a test that names the Rust
  * twin. Change one, change both.
  */
+/* A dup2 onto a kernel number reserves that slot with a read-only pipe
+ * end. The supervisor owns the binding; this fork-inherited set selects
+ * the public wrapper path. Exec with such a binding is refused. */
+__attribute__((used)) static _Atomic unsigned char umbra_aliases[4096];
+
 static int umbra_owns(int fd) {
     return umbra_active() && fd >= 0 &&
-           (uint64_t)fd >= umbra_control.floor;
+           ((uint64_t)fd >= umbra_control.floor || umbra_aliases[fd]);
 }
 
 /*
@@ -545,19 +553,60 @@ static ssize_t umbra_write(int fd, const void *buffer, size_t count) {
     return (ssize_t)umbra_finish(value, failed);
 }
 
+static int umbra_release(int fd) {
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_CLOSE, (long)fd, 0, 0, &failed);
+    if (!failed && (uint64_t)fd < umbra_control.floor) umbra_aliases[fd] = 0;
+    return (int)umbra_finish(value, failed);
+}
+
 static int umbra_close(int fd) {
     if (!umbra_owns(fd)) {
         return close(fd);
     }
-    int failed = 0;
-    long value = umbra_trap(UMBRA_OP_CLOSE, (long)fd, 0, 0, &failed);
-    return (int)umbra_finish(value, failed);
+    if (umbra_release(fd)) return -1;
+    return (uint64_t)fd < umbra_control.floor ? close(fd) : 0;
 }
 
 /* Fixed-signature slow path. No variadic operand is consumed for F_GETFD. */
 __attribute__((used, noinline)) static int umbra_getfd(int fd) {
     int failed = 0;
     long value = umbra_trap(UMBRA_OP_GETFD, (long)fd, 0, 0, &failed);
+    return (int)umbra_finish(value, failed);
+}
+
+static int umbra_dup2(int fd, int target) {
+    if (!umbra_owns(fd)) {
+        int result = dup2(fd, target);
+        if (result >= 0 && umbra_owns(target) && umbra_release(target)) return -1;
+        return result;
+    }
+    if (target < 0 || (uint64_t)target >= 2 * umbra_control.floor) {
+        errno = EBADF;
+        return -1;
+    }
+    int reserve = (uint64_t)target < umbra_control.floor && !umbra_aliases[target];
+    if (reserve) {
+        /* Validate before displacing anything. Never leave the original
+         * kernel file available for a libc-internal write to the alias. */
+        if (umbra_getfd(fd) < 0) return -1;
+        int pair[2];
+        if (pipe(pair)) return -1;
+        int result = dup2(pair[0], target);
+        int saved = errno;
+        if (pair[0] != target) close(pair[0]);
+        if (pair[1] != target || result < 0) close(pair[1]);
+        if (result < 0) {
+            errno = saved;
+            return -1;
+        }
+    }
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_DUP2, fd, target, 0, &failed);
+    if (reserve) {
+        if (failed) close(target);
+        else umbra_aliases[target] = 1;
+    }
     return (int)umbra_finish(value, failed);
 }
 
@@ -628,8 +677,13 @@ __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), in
         "ldr x10, [x9, #8]\n\t"
         "uxtw x11, w0\n\t"
         "cmp x11, x10\n\t"
-        "b.lo 1f\n\t"
-        "cmp w1, #1\n\t"
+        "b.hs 5f\n\t"
+        "adrp x9, _umbra_aliases@PAGE\n\t"
+        "add x9, x9, _umbra_aliases@PAGEOFF\n\t"
+        "add x9, x9, x11\n\t"
+        "ldarb w10, [x9]\n\t"
+        "cbz w10, 1f\n\t"
+        "5: cmp w1, #1\n\t"
         "b.ne 3f\n\t"
         "b _umbra_getfd\n\t"
         "3: cmp w1, #50\n\t"
@@ -701,6 +755,7 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_pread, (const void *)pread},
         {(const void *)umbra_mmap, (const void *)mmap},
         {(const void *)umbra_dup, (const void *)dup},
+        {(const void *)umbra_dup2, (const void *)dup2},
         {(const void *)umbra_read, (const void *)read},
         {(const void *)umbra_write, (const void *)write},
         {(const void *)umbra_getcwd, (const void *)getcwd},

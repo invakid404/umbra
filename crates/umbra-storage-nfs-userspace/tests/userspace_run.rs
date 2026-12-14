@@ -7155,7 +7155,8 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         .expect("the interpose array is terminated")
         .0;
     let symbols = [
-        "open", "lseek", "pread", "mmap", "dup", "read", "write", "getcwd", "flock", "close", "fcntl",
+        "open", "lseek", "pread", "mmap", "dup", "dup2", "read", "write", "getcwd", "flock",
+        "close", "fcntl",
     ];
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
@@ -13719,7 +13720,9 @@ fn c13_case(case: usize) {
             }
             let stored = c13_shadow_names(&host, port, &run);
             if case == 4 {
-                assert!(run.stderr.contains("shared writable mapping of routed file"));
+                assert!(run
+                    .stderr
+                    .contains("shared writable mapping of routed file"));
                 assert!(!journal_records_completion(&run));
                 assert_eq!(stored, vec![b"seed.txt".to_vec()]);
             } else {
