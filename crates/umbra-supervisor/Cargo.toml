@@ -42,6 +42,7 @@ mutation-probe-readdir = []
 mutation-probe-spawn-lifecycle = []
 
 [dependencies]
+tempfile.workspace = true
 serde.workspace = true
 sha2 = "=0.11.3"
 tracing.workspace = true
@@ -62,7 +63,6 @@ umbra-isolation = { path = "../umbra-isolation" }
 
 [dev-dependencies]
 libc = "=0.2.191"
-tempfile.workspace = true
 # `tests/kernel_refusal.rs` binds a real `Overlay` to real storage on
 # tempdirs. Routed custody tests select storage through a provider descriptor.
 umbra-storage-local = { path = "../umbra-storage-local" }

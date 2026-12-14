@@ -1001,7 +1001,7 @@ fn revision_stale_binding() {
     ] {
         let mut f = positioned_fixture();
         let path = root(b"seed").unwrap();
-        f.overlay.copy_up(&path).unwrap();
+        f.overlay.copy_up(&path, None, None).unwrap();
         // Hold both old objects, so the file system cannot recycle either ID.
         let _base = fs::File::open(f.base_root.join("seed")).unwrap();
         let _copy = fs::File::open(f.shadow_root.join("seed")).unwrap();
