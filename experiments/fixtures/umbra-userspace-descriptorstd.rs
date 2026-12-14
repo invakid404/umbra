@@ -259,7 +259,23 @@ fn run_case(destination: &Path, case: &str) -> i32 {
         Err(code) => return code,
     };
     let outcome = match case {
-        "seek" => file.seek(SeekFrom::End(0)).map(|_| ()).err(),
+        "seek" => {
+            let end = file.seek(SeekFrom::End(0));
+            eprintln!("routed: Rust END {end:?}");
+            match end {
+                Ok(5) => {}
+                Err(e) => return e.raw_os_error().unwrap_or(151),
+                _ => return 152,
+            }
+            let mut byte = [0];
+            assert_eq!(file.read(&mut byte).unwrap(), 0);
+            assert_eq!(file.seek(SeekFrom::Start(0)).unwrap(), 0);
+            file.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [b's']);
+            assert_eq!(file.stream_position().unwrap(), 1);
+            eprintln!("routed: seek position checked");
+            return survived(destination, case);
+        }
         "try_clone" => file.try_clone().map(|_| ()).err(),
         "set_len" => file.set_len(2).err(),
         "sync_all" => file.sync_all().err(),

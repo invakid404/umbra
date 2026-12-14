@@ -5990,33 +5990,7 @@ fn assert_descriptor_control_was_served(run: &Run, host: &str, port: u16, case: 
     assert_workspace_pristine(run);
 }
 
-/// `lseek(fd, 0, SEEK_END)` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED, not predicted. The routed `open` of `seed.txt` succeeds and
-/// returns a descriptor above the 4096 fence -- it is umbra's -- and `read` on
-/// that same descriptor is served. `lseek`(199) has no row in
-/// `abi::TRACED_STUBS`, so no breakpoint covers it, the call reaches the kernel
-/// bare, and the kernel has never heard of the number: `errno` is `EBADF`(9),
-/// the tracee is resumed to report it, and the run records `RunCompleted`.
-///
-/// This is the one a reader expects to work, and that is why it leads: a
-/// descriptor with no file position is not a file descriptor in any sense a
-/// program recognises. Every `std`-style read-then-seek-then-read loop, every
-/// "how big is this" probe written as seek-to-end, and every format reader that
-/// rewinds breaks on it, and breaks with an errno that says the descriptor is
-/// invalid rather than that the operation is unsupported -- which sends the
-/// caller looking for its own bug.
-///
-/// WHAT REPLACES THIS WHEN `lseek` IS ADMITTED. The fixture exits `141` and
-/// this case fails on `child_exit() == 9`, deliberately, rather than passing
-/// vacuously. What to write in its place is the **positive invariant**: a seek
-/// to `SEEK_END` returns the object's size -- `5` for `seed\n` -- a seek to
-/// `SEEK_SET` returns `0`, and a `read` after each one starts at the offset the
-/// seek named. Keep the two sentinels and the shadow `seed.txt` read exactly as
-/// they are; it is only the exit code and the new offset claim that change.
-/// Nothing recorded here is acceptable permanent behaviour.
-#[test]
-fn a_routed_lseek_on_a_routed_descriptor_is_answered_ebadf() {
+fn check_position(case: &str) {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -6025,11 +5999,100 @@ fn a_routed_lseek_on_a_routed_descriptor_is_answered_ebadf() {
         return;
     };
     let scratch = tempfile::tempdir().unwrap();
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
-    let run = routed_descriptor(scratch.path(), &host, port, "lseek");
+    let root = scratch.path();
+    assert_no_nfs_mount(&host, port, &[root], "before descriptor run");
+    let seed = if case == "chunks" {
+        (0..2_097_154).map(|i| (i % 251) as u8).collect::<Vec<_>>()
+    } else {
+        b"seed\n".to_vec()
+    };
+    let run = match case {
+        "seek" => routed_descriptor_std(root, &host, port, case),
+        "chunks" => {
+            let workspace = root.join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            std::fs::write(workspace.join("seed.txt"), &seed).unwrap();
+            let binary =
+                fixture_binary(root, "umbra-userspace-descriptor", "UMBRA_DESCRIPTOR_PATH");
+            launch_seeded(root, &host, port, &binary, &[case], &[])
+        }
+        _ => routed_descriptor(root, &host, port, case),
+    };
+    eprintln!("routed: {case} status {:?}: {}", run.status, run.stderr);
+    assert_no_nfs_mount(&host, port, &[root], "after descriptor run");
+    assert_host_write_root_empty(&run);
+    assert_workspace_pristine(&run);
+    assert!(std::fs::read(run.workspace.join("seed.txt")).unwrap() == seed);
+    let sentinel = |phase: &str| {
+        read_through_client(
+            &host,
+            port,
+            &shadow_leaf(&run, format!(".{case}{phase}").as_bytes()),
+        )
+    };
+    assert_eq!(sentinel("live").as_deref(), Some(case.as_bytes()));
+    if case == "whiteout" {
+        assert_eq!(run.status, Some(1));
+        assert!(run.stderr.contains("routed: whiteout before END"));
+        assert!(run.stderr.contains("removed while open"));
+        assert!(!run.stderr.contains("routed: whiteout returned"));
+        assert!(!journal_records_completion(&run));
+        assert!(sentinel("after").is_none());
+    } else {
+        assert_eq!(run.child_exit(), 0);
+        assert_eq!(run.status, Some(0));
+        assert!(run
+            .stderr
+            .lines()
+            .any(|line| line == format!("routed: {case} position checked")));
+        assert!(!run.stderr.contains("UnsupportedCapability"));
+        assert!(journal_records_completion(&run));
+        assert_eq!(sentinel("after").as_deref(), Some(case.as_bytes()));
+        if case != "chunks" {
+            let expected = if case == "copy" { b"Xeed\n" } else { b"seed\n" };
+            assert_eq!(
+                read_through_client(&host, port, &shadow_seed(&run)).as_deref(),
+                Some(&expected[..])
+            );
+        }
+        if case == "lseek" {
+            assert_eq!(
+                read_through_client(&host, port, &shadow_leaf(&run, b".grow")).unwrap(),
+                b"abXYZ\0\0\0!"
+            );
+        }
+    }
+    eprintln!("routed: {case} verified");
+}
 
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "lseek");
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
+#[test]
+fn routed_seek_shared_position() {
+    check_position("shared");
+}
+
+#[test]
+fn routed_pread_continues_short_read() {
+    check_position("chunks");
+}
+
+#[test]
+fn routed_pread_fault_cleanup() {
+    check_position("badbuf");
+}
+
+#[test]
+fn routed_seek_pread_copy_up() {
+    check_position("copy");
+}
+
+#[test]
+fn routed_seek_whiteout_ends_run() {
+    check_position("whiteout");
+}
+
+#[test]
+fn routed_seek_offsets() {
+    check_position("lseek");
 }
 
 /// `fcntl(fd, F_DUPFD, 0)` on a routed descriptor is answered `EBADF`.
@@ -6166,48 +6229,9 @@ fn a_routed_fsync_on_a_routed_descriptor_is_answered_ebadf() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// `pread(fd, buf, 4, 0)` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED, and the sharpest pair in the file: `read` on this very descriptor
-/// is **served**, and `pread`(153) -- the same transfer at an explicit offset --
-/// is not. So what the refusal isolates is *positional*, not reading. The
-/// descriptor is umbra's and the data is reachable through it, and the two
-/// spellings are served by **different mechanisms, not by one table**: `read`
-/// is one of the functions the interposer replaces, `fstat`(339) below is
-/// reached through a `TRACED_STUBS` breakpoint, and `pread` has **neither** --
-/// no interposer entry and no row. "Not interposed" is not the same as "not
-/// routed", which is the distinction `umbra_interpose.c`'s own LIMITS block
-/// warns against collapsing and which this file's header states for
-/// `__write_nocancel`(397).
-///
-/// This is the shape a reader of a random-access format issues -- an index, a
-/// page cache, a database file -- and such a reader rarely has a fallback,
-/// because "seek then read" is also refused (see
-/// `a_routed_lseek_on_a_routed_descriptor_is_answered_ebadf`). The two
-/// refusals together leave no way to read anything but a stream.
-///
-/// WHAT REPLACES THIS WHEN `pread` IS ADMITTED. The positive invariant is an
-/// **unchanged file offset**: `pread` returns the bytes at the offset it names
-/// -- `seed` for offset 0, length 4 -- and the descriptor's own position is
-/// exactly what it was before the call. Assert the second half by reading
-/// through the same descriptor afterwards and requiring that it continues from
-/// where it was, not from where the `pread` ended; a `pread` implemented as
-/// seek-read-seek would pass the first half and fail this.
 #[test]
-fn a_routed_pread_on_a_routed_descriptor_is_answered_ebadf() {
-    if declared_probe().is_some() {
-        eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
-        return;
-    }
-    let Some((host, port)) = fixture() else {
-        return;
-    };
-    let scratch = tempfile::tempdir().unwrap();
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
-    let run = routed_descriptor(scratch.path(), &host, port, "pread");
-
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "pread");
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
+fn routed_pread_preserves_position() {
+    check_position("pread");
 }
 
 /// `pwrite(fd, "X", 1, 0)` on a routed descriptor is answered `EBADF`.
@@ -6246,43 +6270,9 @@ fn a_routed_pwrite_on_a_routed_descriptor_is_answered_ebadf() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// `File::seek(SeekFrom::End(0))` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED, and the Rust half of the pair agrees with the C half here:
-/// `std` compiles this straight to `lseek`(199), the same syscall
-/// `a_routed_lseek_on_a_routed_descriptor_is_answered_ebadf` issues, and the
-/// disposition is identical -- `child_exit()` `9`, a `finished:` line, a
-/// recorded `RunCompleted`.
-///
-/// That agreement is the measurement rather than an assumption, and it is not
-/// the default outcome in this file: `umbra-userspace-buffered.rs` exists
-/// because C stdio and Rust `std` were measured to reach *different* syscalls
-/// for an identical-looking write, and two of this pair's four shared shapes do
-/// the same. Both halves are tested for that reason -- `std` could have
-/// pre-`stat`ed, or cached the length, and then this would not be the same
-/// measurement as its C twin. It is.
-///
-/// WHAT REPLACES THIS WHEN `lseek` IS ADMITTED. The C case's positive
-/// invariant, expressed through `std`: `seek(End(0))` returns `5` for `seed\n`,
-/// `rewind()` returns the position to `0`, and `Read` after each starts at the
-/// offset the seek named. `stream_position()` is worth asserting in the same
-/// breath, since it is the method callers actually use and it is a `seek` of
-/// its own.
 #[test]
-fn a_rust_file_seek_on_a_routed_descriptor_is_answered_ebadf() {
-    if declared_probe().is_some() {
-        eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
-        return;
-    }
-    let Some((host, port)) = fixture() else {
-        return;
-    };
-    let scratch = tempfile::tempdir().unwrap();
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
-    let run = routed_descriptor_std(scratch.path(), &host, port, "seek");
-
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "seek");
-    assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
+fn routed_rust_seek() {
+    check_position("seek");
 }
 
 /// `File::try_clone()` on a routed descriptor is answered `EBADF`.

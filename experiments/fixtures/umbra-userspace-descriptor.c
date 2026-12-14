@@ -224,6 +224,9 @@
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -435,6 +438,129 @@ static int prepare(const char *path, const char *case_name, int *fence_before, i
  * the primitive, and the primitive is the first thing the routed descriptor
  * sees after the open that produced it.
  */
+#define CHECK(expr) do {                                                       \
+    errno = 0;                                                                 \
+    if (!(expr)) {                                                             \
+        int saved = errno;                                                     \
+        dprintf(2, "routed: %s failed %s errno=%d\n", case_name, #expr, saved); \
+        return saved ? saved : 151;                                            \
+    }                                                                          \
+} while (0)
+
+static int positions(const char *path, const char *case_name) {
+    char seed[1024], b[16];
+    CHECK(!sibling(seed, sizeof seed, path, "seed.txt"));
+    int fence = fcntl(2, F_GETFD);
+    CHECK(fence >= 0);
+    CHECK(!sentinel(path, case_name, "live"));
+    int base = !strcmp(case_name, "copy") || !strcmp(case_name, "whiteout") ||
+               !strcmp(case_name, "chunks");
+    int fd = open(seed, base ? O_RDONLY : O_RDWR);
+    CHECK(fd >= 4096);
+    if (!strcmp(case_name, "whiteout")) {
+        CHECK(!unlinkat(AT_FDCWD, seed, 0));
+        dprintf(2, "routed: whiteout before END\n");
+        off_t n = lseek(fd, 0, SEEK_END);
+        dprintf(2, "routed: whiteout returned %lld errno=%d\n", (long long)n, errno);
+        return 159;
+    } else if (!strcmp(case_name, "copy")) {
+        int writer = open(seed, O_RDWR);
+        CHECK(writer >= 4096 && write(writer, "X", 1) == 1 && !close(writer));
+        CHECK(lseek(fd, 0, SEEK_END) == 5);
+        CHECK(pread(fd, b, 1, 0) == 1 && *b == 'X');
+    } else if (!strcmp(case_name, "chunks")) {
+        static unsigned char data[2097152];
+        CHECK(read(fd, b, 1) == 1 && *b == 0);
+        size_t used = 0;
+        while (used < sizeof data) {
+            ssize_t n;
+            CHECK((n = pread(fd, data + used, sizeof data - used, 2 + used)) > 0);
+            CHECK((size_t)n <= sizeof data - used);
+            if (!used) CHECK(n == 1048572);
+            used += n;
+        }
+        for (size_t i = 0; i < used; i++) CHECK(data[i] == (i + 2) % 251);
+        CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+        CHECK(read(fd, b, 1) == 1 && *b == 1);
+    } else if (!strcmp(case_name, "badbuf")) {
+        CHECK(read(fd, b, 1) == 1 && *b == 's');
+        void *ro = mmap(NULL, 4096, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK(ro != MAP_FAILED);
+        void *bad[] = {NULL, (void *)1, ro};
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            CHECK(pread(fd, bad[i], 1, 2) == -1 && errno == EFAULT);
+            CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+            CHECK(pread(fd, b, 1, 3) == 1 && *b == 'd');
+        }
+        CHECK(*(volatile char *)ro == 0 && !munmap(ro, 4096));
+        CHECK(read(fd, b, 1) == 1 && *b == 'e');
+    } else if (!strcmp(case_name, "pread")) {
+        CHECK(read(fd, b, 1) == 1 && *b == 's');
+        CHECK(pread(fd, b, 1, 3) == 1 && *b == 'd');
+        CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+        CHECK(pread(fd, b, 9, 3) == 2 && !memcmp(b, "d\n", 2));
+        CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+        CHECK(pread(fd, b, 1, 5) == 0);
+        CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+        CHECK(pread(fd, b, 1, -1) == -1 && errno == EINVAL);
+        CHECK(lseek(fd, 0, SEEK_CUR) == 1);
+        CHECK(read(fd, b, 1) == 1 && *b == 'e');
+        int w = open(seed, O_WRONLY);
+        CHECK(w >= 4096 && pread(w, b, 1, 0) == -1 && errno == EBADF);
+        CHECK(lseek(w, 0, SEEK_END) == 5 && !close(w));
+        int dir = open(".", O_RDONLY | O_DIRECTORY);
+        CHECK(dir >= 4096 && pread(dir, b, 1, 0) == -1 && errno == EISDIR);
+        CHECK(lseek(dir, 0, SEEK_CUR) == -1 && errno == EBADF);
+        CHECK(!close(dir));
+    } else if (!strcmp(case_name, "lseek")) {
+        CHECK(lseek(fd, 0, SEEK_END) == 5);
+        CHECK(read(fd, b, 1) == 0);
+        CHECK(lseek(fd, 0, SEEK_SET) == 0);
+        CHECK(read(fd, b, 1) == 1 && *b == 's');
+        CHECK(lseek(fd, 2, SEEK_CUR) == 3);
+        CHECK(lseek(fd, -4, SEEK_CUR) == -1 && errno == EINVAL);
+        CHECK(lseek(fd, 0, 66) == -1 && errno == EINVAL);
+        CHECK(lseek(fd, INT64_MAX, SEEK_CUR) == -1 && errno == EOVERFLOW);
+        CHECK(lseek(fd, 0, SEEK_DATA) == -1 && errno == ENOTSUP);
+        CHECK(lseek(fd, 0, SEEK_HOLE) == -1 && errno == ENOTSUP);
+        CHECK(lseek(fd, 0, SEEK_CUR) == 3);
+        CHECK(read(fd, b, 1) == 1 && *b == 'd');
+        char target[1024];
+        CHECK(!derive(target, sizeof target, path, ".grow"));
+        int g = open(target, O_RDWR | O_CREAT | O_EXCL, 0600);
+        CHECK(g >= 4096 && write(g, "abcd", 4) == 4);
+        CHECK(lseek(g, -2, SEEK_END) == 2 && write(g, "XYZ", 3) == 3);
+        CHECK(lseek(g, 0, SEEK_END) == 5);
+        CHECK(lseek(g, 3, SEEK_END) == 8 && write(g, "!", 1) == 1);
+        CHECK(lseek(g, 0, SEEK_END) == 9 && !close(g));
+    } else {
+        CHECK(lseek(fd, 1, SEEK_SET) == 1);
+        int other = open(seed, O_RDONLY);
+        CHECK(other >= 4096);
+        int pipefd[2], status;
+        CHECK(!pipe(pipefd));
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            close(pipefd[0]);
+            CHECK(lseek(fd, 3, SEEK_SET) == 3);
+            CHECK(pread(fd, b, 1, 0) == 1 && *b == 's');
+            CHECK(write(pipefd[1], "!", 1) == 1);
+            _exit(0);
+        }
+        close(pipefd[1]);
+        CHECK(read(pipefd[0], b, 1) == 1 && *b == '!');
+        CHECK(waitpid(child, &status, 0) == child && status == 0);
+        CHECK(read(fd, b, 1) == 1 && *b == 'd');
+        CHECK(read(other, b, 1) == 1 && *b == 's');
+        CHECK(!close(other) && !close(pipefd[0]));
+    }
+    CHECK(!close(fd) && fcntl(2, F_GETFD) == fence);
+    CHECK(!survived(path, case_name));
+    dprintf(2, "routed: %s position checked\n", case_name);
+    return 0;
+}
+
 static int run_case(const char *path, const char *case_name) {
     int fence_before = -1;
     int fd = -1;
@@ -443,20 +569,15 @@ static int run_case(const char *path, const char *case_name) {
         return failure;
     }
 
-    char buffer[8];
     struct stat info;
     long result = -1;
     errno = 0;
-    if (strcmp(case_name, "lseek") == 0) {
-        result = (long)lseek(fd, 0, SEEK_END);
-    } else if (strcmp(case_name, "dupfd") == 0) {
+    if (strcmp(case_name, "dupfd") == 0) {
         result = (long)fcntl(fd, F_DUPFD, 0);
     } else if (strcmp(case_name, "ftruncate") == 0) {
         result = (long)ftruncate(fd, 2);
     } else if (strcmp(case_name, "fsync") == 0) {
         result = (long)fsync(fd);
-    } else if (strcmp(case_name, "pread") == 0) {
-        result = (long)pread(fd, buffer, 4, 0);
     } else if (strcmp(case_name, "pwrite") == 0) {
         result = (long)pwrite(fd, "X", 1, 0);
     } else if (strcmp(case_name, "fstat") == 0) {
@@ -519,9 +640,14 @@ int main(int argc, char **argv) {
     const char *case_name = argv[1];
     if (!strcmp(case_name, "dev_random") || !strcmp(case_name, "dev_null"))
         return device_case(argv[2], case_name);
-    if (strcmp(case_name, "lseek") != 0 && strcmp(case_name, "dupfd") != 0 &&
+    if (!strcmp(case_name, "lseek") || !strcmp(case_name, "pread") ||
+        !strcmp(case_name, "shared") || !strcmp(case_name, "badbuf") ||
+        !strcmp(case_name, "chunks") || !strcmp(case_name, "copy") ||
+        !strcmp(case_name, "whiteout"))
+        return positions(argv[2], case_name);
+    if (strcmp(case_name, "dupfd") != 0 &&
         strcmp(case_name, "ftruncate") != 0 && strcmp(case_name, "fsync") != 0 &&
-        strcmp(case_name, "pread") != 0 && strcmp(case_name, "pwrite") != 0 &&
+        strcmp(case_name, "pwrite") != 0 &&
         strcmp(case_name, "fstat") != 0) {
         return 140;
     }
