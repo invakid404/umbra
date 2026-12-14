@@ -181,6 +181,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <spawn.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -805,7 +806,44 @@ static int listing_alias(const char *case_name, const char *path, const char *pr
     return 0;
 }
 
+static int low_spawn(char *binary) {
+    const char *case_name = "lowspawn";
+    int fd = open("seed.txt", O_RDONLY);
+    CHECK(fd >= 0 && dup2(fd, 19) == 19);
+    int copy = dup(19);
+    CHECK(copy >= 0);
+    char byte;
+    CHECK(read(fd, &byte, 1) == 1 && byte == 'a');
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(read(19, &byte, 1) == 1 && byte == 'b');
+        CHECK(read(copy, &byte, 1) == 1 && byte == 'c');
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    CHECK(read(fd, &byte, 1) == 1 && byte == 'd');
+    dprintf(2, "routed: lowspawn fork b c parent d\n");
+
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    CHECK(read(fd, &byte, 1) == 1 && byte == 'a');
+    char *args[] = {binary, "read19", NULL};
+    extern char **environ;
+    CHECK(!posix_spawn(&pid, binary, NULL, NULL, args, environ));
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "lowspawn"))
+        return low_spawn(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "read19")) {
+        char byte;
+        ssize_t n = read(19, &byte, 1);
+        dprintf(2, "routed: lowspawn read19 bytes=%zd\n", n);
+        return !(n == 1 && byte == 'b');
+    }
     if (argc == 4 && (!strcmp(argv[1], "dirbulk") || !strcmp(argv[1], "direxec")))
         return listing_alias(argv[1], argv[3], argv[2]);
     if (argc == 5 && !strcmp(argv[1], "afterexec")) {

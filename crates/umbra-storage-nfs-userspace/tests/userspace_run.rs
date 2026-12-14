@@ -6208,6 +6208,39 @@ fn routed_directory_dup_exec() {
 }
 
 #[test]
+fn routed_low_alias_plain_spawn() {
+    if declared_probe().is_some() {
+        eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
+        return;
+    }
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("seed.txt"), b"abcd").unwrap();
+    let binary = fixture_binary(root, "umbra-userspace-descriptor", "UMBRA_DESCRIPTOR_PATH");
+    let args = ["lowspawn", binary.to_str().unwrap()];
+    assert!(Command::new(&binary)
+        .current_dir(&workspace)
+        .args(args)
+        .arg("unused")
+        .status()
+        .unwrap()
+        .success());
+    let run = launch_seeded(root, &host, port, &binary, &args, &[]);
+    eprintln!("routed: lowspawn status {:?}: {}", run.status, run.stderr);
+    assert!(run.stderr.contains("routed: lowspawn fork b c parent d"));
+    assert_eq!(run.status, Some(1));
+    assert!(run.stderr.contains(
+        "UnsupportedCapability during dup2: exec or spawn with a routed alias below the descriptor fence"
+    ));
+    eprintln!("routed: lowspawn verified");
+}
+
+#[test]
 fn routed_directory_dup_position() {
     check_position("dirdup");
 }
