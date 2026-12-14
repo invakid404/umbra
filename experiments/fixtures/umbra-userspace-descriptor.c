@@ -416,7 +416,19 @@ static int positions(const char *path, const char *case_name) {
                !strcmp(case_name, "chunks");
     int fd = open(seed, base ? O_RDONLY : O_RDWR);
     CHECK(fd >= 4096);
-    if (!strcmp(case_name, "getlk")) {
+    if (!strcmp(case_name, "getpath")) {
+        char name[1024];
+        memset(name, 0xff, sizeof name);
+        CHECK(!fcntl(fd, F_GETPATH, name));
+        CHECK(!memcmp(name, seed, strlen(seed) + 1));
+        CHECK(fcntl(fd, F_GETPATH, (void *)1) == -1 && errno == EFAULT);
+        int dir = open(".", O_RDONLY | O_DIRECTORY);
+        CHECK(dir >= 4096 && !fcntl(dir, F_GETPATH, name));
+        size_t length = strrchr(seed, '/') - seed;
+        CHECK(!memcmp(name, seed, length) && !name[length]);
+        CHECK(!close(dir));
+        CHECK(fcntl(dir, F_GETPATH, name) == -1 && errno == EBADF);
+    } else if (!strcmp(case_name, "getlk")) {
         struct flock q = {.l_start = 0, .l_len = 1, .l_type = F_WRLCK, .l_whence = SEEK_SET};
         CHECK(!fcntl(fd, F_GETLK, &q));
         CHECK(q.l_type == F_UNLCK && q.l_len == 1);
@@ -613,7 +625,8 @@ int main(int argc, char **argv) {
     if (!strcmp(case_name, "lseek") || !strcmp(case_name, "pread") ||
         !strcmp(case_name, "shared") || !strcmp(case_name, "badbuf") ||
         !strcmp(case_name, "chunks") || !strcmp(case_name, "copy") ||
-        !strcmp(case_name, "getlk") || !strcmp(case_name, "whiteout"))
+        !strcmp(case_name, "getlk") || !strcmp(case_name, "getpath") ||
+        !strcmp(case_name, "whiteout"))
         return positions(argv[2], case_name);
     if (strcmp(case_name, "dupfd") != 0 &&
         strcmp(case_name, "ftruncate") != 0 && strcmp(case_name, "fsync") != 0 &&

@@ -6068,6 +6068,11 @@ fn routed_getlk_reports_unlocked() {
 }
 
 #[test]
+fn routed_getpath_returns_logical_name() {
+    check_position("getpath");
+}
+
+#[test]
 fn routed_seek_shared_position() {
     check_position("shared");
 }
