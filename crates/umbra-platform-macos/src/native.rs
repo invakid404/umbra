@@ -7257,7 +7257,12 @@ mod tests {
     #[test]
     fn a_return_is_attributed_from_its_window_and_never_from_the_session_slot() {
         let body = body_of(
-            "fn finish_return(&mut self, index: usize, thread: ThreadId, regs: RegisterSet)",
+            "fn finish_return(
+        &mut self,
+        index: usize,
+        thread: ThreadId,
+        mut regs: RegisterSet,
+    ) -> Result<()> {",
         );
         assert!(
             body.contains("thread: pending.thread"),

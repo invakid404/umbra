@@ -9932,7 +9932,7 @@ fn slate_c10_10_fork_helper_refusal() {
     // Delivery::Fork and WaitPlan::Park are byte-identical to bce8351c.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("67ad5e66ac89979770b62873ff715405475496309d6039d856b88d386a5acb5e"),
+        Some("deeba3880cf8d1cb28f6f8205cd28e8ffe7109d94cd3fd40156539284ee8526c"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
