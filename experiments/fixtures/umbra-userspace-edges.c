@@ -1180,7 +1180,7 @@ static int case_mkdirexists(const char *path) {
  * `unlinkat(AT_FDCWD, dir, AT_REMOVEDIR)` **and not `rmdir`(2)**, and the
  * difference decides whether this case measures anything at all. Bare `rmdir`
  * has no `TRACED_STUBS` row, so nothing resolves its symbol and no breakpoint
- * is planted on it, and it is not one of the interposer's four entries either
+ * is planted on it, and it is not one of the interposer's entries either
  * -- so it reaches the kernel directly, against a path whose shadow object has
  * no host existence, and answers ENOENT. That is a plausible ordinary error
  * which says nothing whatever about this refusal, and a later edit that

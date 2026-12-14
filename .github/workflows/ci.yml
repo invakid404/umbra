@@ -1545,6 +1545,17 @@ jobs:
           echo "UMBRA_SLATE_R14_PATH=$GITHUB_WORKSPACE/target/debug/umbra-slate-r14-sqlite" >> "$GITHUB_ENV"
           echo "UMBRA_SLATE_R14_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/rank14-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
 
+      - name: Build routed startup caller
+        run: |
+          rustc --edition 2021 -O experiments/fixtures/umbra-routed-startup.rs -o "$GITHUB_WORKSPACE/target/debug/umbra-routed-startup"
+          echo "UMBRA_ROUTED_STARTUP_PATH=$GITHUB_WORKSPACE/target/debug/umbra-routed-startup" >> "$GITHUB_ENV"
+
+      - name: Check routed cwd ABI, directory identity and shared lock lifetime
+        run: |
+          cargo test -p umbra-platform-macos --lib interpose_getcwd -- --nocapture
+          cargo test -p umbra-overlay --lib routed_getcwd_moved_parent -- --nocapture
+          cargo test -p umbra-supervisor --lib routed_shared_lock_lifetime -- --nocapture
+
       - name: Build rank-17 native watcher fixtures
         run: |
           df -h /System/Volumes/Data

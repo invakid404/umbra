@@ -83,8 +83,7 @@
 //   * `File::set_len`. It is `ftruncate`(201), which answers EBADF on a virtual
 //     descriptor -- but NOT because anything in umbra refuses it, which is what
 //     this note used to say. There is no "interposer's refused
-//     descriptor-relative set": the interposer replaces exactly four symbols
-//     (`open`, `read`, `write`, `close`) and refuses nothing at all, and
+//     descriptor-relative set": the interposer routes selected calls, and
 //     `ftruncate` is in neither that set nor `abi::TRACED_STUBS`. So the call is
 //     kernel-bare -- it reaches the kernel untouched, and the EBADF is the
 //     KERNEL's, for a descriptor above the `RLIMIT_NOFILE` fence umbra allocates
