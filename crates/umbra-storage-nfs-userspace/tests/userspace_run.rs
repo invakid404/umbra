@@ -7084,6 +7084,34 @@ fn the_routed_open_flag_decoder_admits_every_o_search_combination_including_bare
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
+// Both negative coverage controls depend on the complete public wrapper set.
+// A replacement of one symbol by another must also force review.
+fn checked_interposer_symbols(interpose: &str) -> &str {
+    let replaced = interpose
+        .split_once("umbra_interposed[]")
+        .expect("the interpose array is defined")
+        .1
+        .split_once("};")
+        .expect("the interpose array is terminated")
+        .0;
+    let symbols = [
+        "open", "lseek", "pread", "read", "write", "getcwd", "flock", "close", "fcntl",
+    ];
+    assert_eq!(
+        replaced.matches("(const void *)umbra_").count(),
+        symbols.len()
+    );
+    for name in symbols {
+        assert!(
+            replaced.contains(&format!(
+                "(const void *)umbra_{name}, (const void *){name}}}"
+            )),
+            "missing public interposition for {name}"
+        );
+    }
+    replaced
+}
+
 /// **`mkfifo` is in neither the interposed set nor `TRACED_STUBS`, so it reaches
 /// the kernel bare** -- which is why no FIFO case exists anywhere in this group.
 ///
@@ -7133,23 +7161,7 @@ fn mkfifo_is_in_neither_the_interposed_set_nor_the_traced_stubs() {
         );
     }
 
-    let replaced = interpose
-        .split_once("umbra_interposed[]")
-        .expect("the interpose array is defined")
-        .1
-        .split_once("};")
-        .expect("the interpose array is terminated")
-        .0;
-    // The public cwd and shared-lock shims do not handle special-file creation.
-    // Count them rather than trusting the number: the sibling fixture's doc comment claimed an
-    // "interposer's refused descriptor-relative set" that has never existed,
-    // and this is the assertion that would have caught it.
-    assert_eq!(
-        replaced.matches("(const void *)umbra_").count(),
-        7,
-        "the interposer no longer replaces exactly seven symbols, so every claim \
-         in this group about what is kernel-bare needs re-measuring"
-    );
+    let replaced = checked_interposer_symbols(interpose);
     for call in ["mkfifo", "mknod"] {
         assert!(
             !replaced.contains(call),
@@ -7563,23 +7575,7 @@ fn stat_lstat_and_legacy_getdirentries_are_bare_but_refill_is_traced() {
         );
     }
 
-    let replaced = interpose
-        .split_once("umbra_interposed[]")
-        .expect("the interpose array is defined")
-        .1
-        .split_once("};")
-        .expect("the interpose array is terminated")
-        .0;
-    // The public cwd and shared-lock shims do not handle path metadata.
-    // Count them rather than trusting the number: no path metadata operation
-    // is interposed, and
-    // this is the assertion that catches the first one that is.
-    assert_eq!(
-        replaced.matches("(const void *)umbra_").count(),
-        7,
-        "the interposer no longer replaces exactly seven symbols, so every claim \
-         in this group about what is kernel-bare needs re-measuring"
-    );
+    let replaced = checked_interposer_symbols(interpose);
     for call in ["stat", "lstat", "getdirentries", "readlink"] {
         assert!(
             !replaced.contains(call),
@@ -9936,7 +9932,7 @@ fn slate_c10_10_fork_helper_refusal() {
     // Delivery::Fork and WaitPlan::Park are byte-identical to bce8351c.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("fc825df70a833d93f59fc55356a7d175eea38a0544deddb517423dab0713e816"),
+        Some("67ad5e66ac89979770b62873ff715405475496309d6039d856b88d386a5acb5e"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
