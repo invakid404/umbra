@@ -500,6 +500,10 @@ an 8-second CPU loop, requiring Code(0) under the default registry deadline.
 The optional `probe-idle-renewal` feature forwards the supervisor's test-only
 successful-renewal marker; it changes no storage or deadline policy. The
 userspace integration job builds it for its renewal observation.
+Proof 1 also enables `probe-copy-swap`, which forwards the supervisor's
+test barrier after the first chunk of a staged host copy. The routed tests
+use it to replace a name during a copy and to check that a run without a
+shared host mapping never enters the barrier.
 
 Launch requires runtime platform support for `bounded-event-poll-v1` and
 `platform.shutdown-ledger.v1` even

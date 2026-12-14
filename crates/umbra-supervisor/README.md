@@ -3,8 +3,9 @@
 Synchronous run composition and the debug-control event loop. Runtime
 dependencies include `umbra-core`, the five contracts, and, on macOS,
 `umbra-isolation` for managed process ownership. On macOS the supervisor
-also uses `rustix` and `libc` only for the read-only check of long names
-in a local spawn's starting directory.
+uses `rustix` and `libc` to check long names in a local spawn's starting
+directory. It also uses `libc` for the open flags on a guarded host copy
+and `tempfile` to stage the bytes before recording intent.
 `umbra-storage-local` and `umbra-journal-file` are dev-dependencies: the
 integration tests bind a real overlay over real storage on tempdirs, and build a
 run's durable journal state directly before reopening it. The reopen suite skips
@@ -537,6 +538,12 @@ skip unrepresentable special entries and advance past them. For a local
 spawn's starting directory, `start_entry` identifies special entries as
 non-directories without opening them. `can_search` asks the kernel to
 traverse the selected directory with the caller's permissions.
+
+After the first routed shared host mapping, `stage_copy` checks the open
+file's type, device, inode and size against the resolved source. It reads
+that handle into an anonymous temporary file so the overlay can recheck
+the names before changing the store. A run without a shared host mapping
+keeps using `read_at` for each chunk.
 
 On macOS, for a component over 255 bytes, `start_name_too_long` uses
 `rustix::fs::open` with `libc::O_SEARCH` to open the selected directory
