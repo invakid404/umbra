@@ -33,6 +33,10 @@ pub mod dirents;
 pub const INTERPOSE_TRAP: u64 = 0x554d_4252;
 /// Shared-lock operation handled on the supervisor open description.
 pub const INTERPOSE_FLOCK: u64 = 8;
+/// Routed seek: descriptor, signed displacement, signed origin.
+pub const INTERPOSE_SEEK: u64 = 9;
+/// Routed positional read: descriptor, buffer, length, signed offset.
+pub const INTERPOSE_PREAD: u64 = 10;
 pub mod shutdown;
 
 pub use umbra_core::{

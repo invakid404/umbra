@@ -213,6 +213,22 @@ impl OfdTable {
         binding: Binding,
         count: u64,
     ) -> Result<(u64, Vec<Binding>), &'static str> {
+        self.update_position(binding, |position| position.saturating_add(count))
+    }
+
+    pub(crate) fn seek(
+        &mut self,
+        binding: Binding,
+        position: u64,
+    ) -> Result<(u64, Vec<Binding>), &'static str> {
+        self.update_position(binding, |_| position)
+    }
+
+    fn update_position(
+        &mut self,
+        binding: Binding,
+        update: impl FnOnce(u64) -> u64,
+    ) -> Result<(u64, Vec<Binding>), &'static str> {
         let id = self
             .bindings
             .get(&binding)
@@ -221,7 +237,7 @@ impl OfdTable {
             .ofds
             .get_mut(id)
             .expect("a binding names a live description");
-        ofd.position = ofd.position.saturating_add(count);
+        ofd.position = update(ofd.position);
         Ok((ofd.position, ofd.references.iter().copied().collect()))
     }
 

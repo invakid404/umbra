@@ -70,13 +70,15 @@ fn transfer_length(requested: u64) -> u64 {
 /// everything but the `open` path, which is read through the same
 /// [`read_path`] the `open` syscall arm uses.
 ///
-/// `offset: None` on both transfers means "at the descriptor's current
-/// position", which is the whole of what the interposer promises: it interposes
-/// `read` and `write` and not `pread`/`pwrite`/`lseek`, so a routed transfer is
-/// always positional-by-descriptor. The position itself lives in
-/// [`FdState::offset`] and is umbra's, never the interposer's.
+/// Only pread supplies an explicit position (x4). Preserve the signed
+/// offset's bits until resolution so a negative offset gets EINVAL.
 fn decode_interpose(regs: &RegisterSet, memory: &mut dyn TraceMemory) -> Result<FsOp> {
+    use umbra_platform::{INTERPOSE_PREAD, INTERPOSE_SEEK};
     let operation = get(regs, 0)?;
+    let signed = |slot| {
+        i32::try_from(get(regs, slot)? as i64)
+            .map_err(|_| unsupported("noncanonical descriptor or seek origin"))
+    };
     Ok(match operation {
         INTERPOSE_OPEN => FsOp::Open {
             // Always `Cwd`: the interposer replaces `open`, which has no dirfd
@@ -88,10 +90,21 @@ fn decode_interpose(regs: &RegisterSet, memory: &mut dyn TraceMemory) -> Result<
             flags: open_flags(get(regs, 2)?),
             mode: get(regs, 3)? as u32,
         },
-        INTERPOSE_READ => FsOp::Read {
-            fd: TracedFd(get(regs, 1)? as i32),
+        INTERPOSE_SEEK => FsOp::Seek {
+            fd: TracedFd(signed(1)?),
+            delta: get(regs, 2)? as i64,
+            whence: signed(3)?,
+        },
+        INTERPOSE_READ | INTERPOSE_PREAD => FsOp::Read {
+            fd: TracedFd(if operation == INTERPOSE_PREAD {
+                signed(1)?
+            } else {
+                get(regs, 1)? as i32
+            }),
             length: transfer_length(get(regs, 3)?),
-            offset: None,
+            offset: (operation == INTERPOSE_PREAD)
+                .then(|| get(regs, 4))
+                .transpose()?,
         },
         INTERPOSE_WRITE => FsOp::Write {
             fd: TracedFd(get(regs, 1)? as i32),
@@ -1354,7 +1367,10 @@ impl SyscallAbi for DarwinArm64Abi {
             // interposer's.
             return Ok(None);
         }
-        if !matches!(get(regs, 0)?, INTERPOSE_READ | INTERPOSE_WRITE) {
+        if !matches!(
+            get(regs, 0)?,
+            INTERPOSE_READ | INTERPOSE_WRITE | umbra_platform::INTERPOSE_PREAD
+        ) {
             return Ok(None);
         }
         let address = get(regs, 2)?;
@@ -1524,6 +1540,8 @@ mod tests {
             ("UMBRA_OP_GETFD", INTERPOSE_GETFD),
             ("UMBRA_OP_GETCWD", INTERPOSE_GETCWD),
             ("UMBRA_OP_FLOCK", umbra_platform::INTERPOSE_FLOCK),
+            ("UMBRA_OP_SEEK", umbra_platform::INTERPOSE_SEEK),
+            ("UMBRA_OP_PREAD", umbra_platform::INTERPOSE_PREAD),
         ] {
             assert_eq!(
                 ours,
@@ -1531,6 +1549,53 @@ mod tests {
                 "{name} disagrees with the interposer's"
             );
         }
+    }
+
+    #[test]
+    fn seek_abi_parity() {
+        let mut memory = strings();
+        let seek = defined("UMBRA_OP_SEEK");
+        let pread = defined("UMBRA_OP_PREAD");
+        let mut decode =
+            |args| DarwinArm64Abi.decode_entry(&entry(INTERPOSE_TRAP, args), &mut memory);
+        assert_eq!(
+            decode([seek, 4096, u64::MAX, 2, 0]).unwrap(),
+            Some(FsOp::Seek {
+                fd: TracedFd(4096),
+                delta: -1,
+                whence: 2
+            })
+        );
+        let args = [pread, 4096, 1024, 5, 3];
+        assert_eq!(
+            decode(args).unwrap(),
+            Some(FsOp::Read {
+                fd: TracedFd(4096),
+                length: 5,
+                offset: Some(3)
+            })
+        );
+        assert_eq!(
+            DarwinArm64Abi
+                .io_buffer(&entry(INTERPOSE_TRAP, args))
+                .unwrap(),
+            Some(IoBuffer {
+                address: 1024,
+                length: 5
+            })
+        );
+        for opcode in [seek, pread] {
+            assert!(decode([opcode, (1 << 32) + 4096, 0, 0, 0]).is_err());
+        }
+        assert!(decode([seek, 4096, 0, 1 << 32, 0]).is_err());
+        assert!(decode([99, 0, 0, 0, 0]).is_err());
+        assert_eq!(
+            DarwinArm64Abi
+                .io_buffer(&entry(INTERPOSE_TRAP, [pread, 4096, u64::MAX, 4, 0]))
+                .unwrap_err()
+                .errno,
+            Some(Errno(14))
+        );
     }
 
     #[test]

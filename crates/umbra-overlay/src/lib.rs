@@ -515,7 +515,7 @@ pub fn dispatch(operation: &FsOp) -> Dispatch {
         FsOp::ReadDir { .. } => Dispatch::MergeDirectory,
         FsOp::Chdir { .. }
         | FsOp::Fchdir { .. }
-        | FsOp::GetCwd
+        | FsOp::Seek { .. } | FsOp::GetCwd
         | FsOp::Close { .. }
         | FsOp::Dup { .. }
         | FsOp::Sync { .. } => Dispatch::ProcessState,

@@ -414,6 +414,7 @@ enum RoutedEffect {
     /// A routed `read` or `write` succeeded: advance the position by the byte
     /// count the *outcome* reported, never by the count the call requested.
     Advanced(umbra_core::TracedFd),
+    Sought(umbra_core::TracedFd),
     /// A routed `close` succeeded: release the binding.
     Closed(umbra_core::TracedFd),
     /// A routed `fchdir` succeeded: move the logical working directory to the

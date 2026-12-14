@@ -300,6 +300,8 @@
 #define UMBRA_OP_GETFD 5
 #define UMBRA_OP_GETCWD 6
 #define UMBRA_OP_FLOCK 8
+#define UMBRA_OP_SEEK 9
+#define UMBRA_OP_PREAD 10
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -349,6 +351,8 @@ static int umbra_active(void) { return umbra_control.magic == UMBRA_ARM_MAGIC; }
  * `main`. Do not reintroduce it.
  */
 extern int open(const char *, int, ...);
+extern off_t lseek(int, off_t, int);
+extern ssize_t pread(int, void *, size_t, off_t);
 extern ssize_t read(int, void *, size_t);
 extern ssize_t write(int, const void *, size_t);
 extern int close(int);
@@ -367,20 +371,24 @@ extern int fcntl(int, int, ...);
  * while the thread is stopped at this instruction; without it the compiler is
  * free to keep a stale copy of those bytes.
  */
-static long umbra_trap(long op, long a1, long a2, long a3, int *failed) {
+static long umbra_trap4(long op, long a1, long a2, long a3, long a4, int *failed) {
     register long x16 __asm__("x16") = UMBRA_TRAP_NUMBER;
     register long x0 __asm__("x0") = op;
     register long x1 __asm__("x1") = a1;
     register long x2 __asm__("x2") = a2;
     register long x3 __asm__("x3") = a3;
-    register long carry __asm__("x4");
+    register long carry __asm__("x4") = a4;
     __asm__ __volatile__("svc #0x80\n\t"
                          "cset x4, cs"
-                         : "+r"(x0), "=r"(carry)
+                         : "+r"(x0), "+r"(carry)
                          : "r"(x16), "r"(x1), "r"(x2), "r"(x3)
                          : "cc", "memory");
     *failed = (int)carry;
     return x0;
+}
+
+static long umbra_trap(long op, long a1, long a2, long a3, int *failed) {
+    return umbra_trap4(op, a1, a2, a3, 0, failed);
 }
 
 /* Translate a trap answer into the POSIX return convention. */
@@ -449,6 +457,20 @@ static int umbra_open(const char *path, int flags, ...) {
     if (!failed && value == UMBRA_DEVICE_OPEN)
         return open(path, flags, mode);
     return (int)umbra_finish(value, failed);
+}
+
+static off_t umbra_lseek(int fd, off_t offset, int whence) {
+    if (!umbra_owns(fd)) return lseek(fd, offset, whence);
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_SEEK, fd, offset, whence, &failed);
+    return umbra_finish(value, failed);
+}
+
+static ssize_t umbra_pread(int fd, void *buffer, size_t count, off_t offset) {
+    if (!umbra_owns(fd)) return pread(fd, buffer, count, offset);
+    int failed = 0;
+    long value = umbra_trap4(UMBRA_OP_PREAD, fd, (long)buffer, count, offset, &failed);
+    return umbra_finish(value, failed);
 }
 
 static ssize_t umbra_read(int fd, void *buffer, size_t count) {
@@ -575,6 +597,8 @@ struct umbra_interpose_entry {
 __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
     __attribute__((section("__DATA,__interpose"))) = {
         {(const void *)umbra_open, (const void *)open},
+        {(const void *)umbra_lseek, (const void *)lseek},
+        {(const void *)umbra_pread, (const void *)pread},
         {(const void *)umbra_read, (const void *)read},
         {(const void *)umbra_write, (const void *)write},
         {(const void *)umbra_getcwd, (const void *)getcwd},

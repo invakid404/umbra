@@ -494,6 +494,15 @@ pub enum FsOp {
         /// Fd.
         fd: TracedFd,
     },
+    /// Seek.
+    Seek {
+        /// Descriptor.
+        fd: TracedFd,
+        /// Offset.
+        delta: i64,
+        /// Origin.
+        whence: i32,
+    },
     /// Get cwd.
     GetCwd,
     /// Read link.

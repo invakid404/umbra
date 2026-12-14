@@ -696,6 +696,26 @@ impl Supervisor {
                 "expected matching open stub",
             ));
         }
+        // A reserved instruction must never fall through to native resume.
+        // Validate the full register before narrowing it to a descriptor.
+        if darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP)
+            && matches!(
+                darwin_word(&registers, 0),
+                Some(umbra_platform::INTERPOSE_SEEK | umbra_platform::INTERPOSE_PREAD)
+            )
+        {
+            let raw = darwin_word(&registers, 1).unwrap();
+            let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
+            if !i32::try_from(raw)
+                .is_ok_and(|fd| umbra_owns_descriptor(floor, umbra_core::TracedFd(fd)))
+            {
+                return Err(error(
+                    ErrorKind::UnsupportedCapability,
+                    "supervisor.routing",
+                    "invalid reserved descriptor",
+                ));
+            }
+        }
         // The interposer's flock request changes only the open description,
         // never the namespace or journal. Do not send it to the path decoder.
         if darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP)
@@ -768,6 +788,17 @@ impl Supervisor {
             umbra_overlay::Dispatch::Materialise | umbra_overlay::Dispatch::Whiteout
         );
         let mut context = self.process(task)?.context.clone();
+        if let FsOp::Seek { fd, .. }
+        | FsOp::Read {
+            fd,
+            offset: Some(_),
+            ..
+        } = &operation
+        {
+            if !context.fds.contains_key(fd) {
+                return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
+            }
+        }
         if matches!(operation, FsOp::FstatFs { .. }) {
             return self.filesystem_query(task, thread, &mut registers, &context, &operation);
         }
@@ -1338,6 +1369,31 @@ impl Supervisor {
                     .chain(&result.memory_writes)
                 {
                     self.service_renewal()?;
+                    if matches!(
+                        operation,
+                        FsOp::Read {
+                            offset: Some(_),
+                            ..
+                        }
+                    ) {
+                        if let Err(e) =
+                            self.platform
+                                .control
+                                .copyout_memory(task, write.address, &write.bytes)
+                        {
+                            if e.errno == Some(umbra_core::Errno(14)) {
+                                // Keep the prepared ID until SyscallExit observes
+                                // this failure and aborts the read normally.
+                                return self.deny_to_tracee(
+                                    thread,
+                                    &mut registers,
+                                    umbra_core::Errno(14),
+                                );
+                            }
+                            return Err(e);
+                        }
+                        continue;
+                    }
                     if matches!(operation, FsOp::ReadDir { .. })
                         && darwin_word(&registers, 16) == Some(344)
                     {
@@ -1979,7 +2035,13 @@ impl Supervisor {
                 // also routes. Nothing to record.
                 None => return Ok(()),
             },
-            FsOp::Read { fd, .. } | FsOp::Write { fd, .. } => RoutedEffect::Advanced(*fd),
+            FsOp::Read {
+                fd, offset: None, ..
+            }
+            | FsOp::Write {
+                fd, offset: None, ..
+            } => RoutedEffect::Advanced(*fd),
+            FsOp::Seek { fd, .. } => RoutedEffect::Sought(*fd),
             FsOp::Close { fd } => RoutedEffect::Closed(*fd),
             FsOp::Fchdir { fd } => RoutedEffect::ChangedCwd(*fd),
             FsOp::Chdir { .. } => match self.namespace.routed_cwd()? {
@@ -2047,7 +2109,7 @@ impl Supervisor {
                 // one object never share a position.
                 self.ofds.open((task, fd), position).map_err(ofd_error)?;
             }
-            RoutedEffect::Advanced(fd) => {
+            RoutedEffect::Advanced(fd) | RoutedEffect::Sought(fd) => {
                 if !context.fds.contains_key(&fd) {
                     return Err(error(
                         ErrorKind::InvalidState,
@@ -2061,10 +2123,12 @@ impl Supervisor {
                 // The position belongs to the open file description, so it moves
                 // for every descriptor that refers to it -- a forked or spawned
                 // relative's view included (#172, #190).
-                let (position, views) = self
-                    .ofds
-                    .advance((task, fd), *return_value)
-                    .map_err(ofd_error)?;
+                let (position, views) = if matches!(effect, RoutedEffect::Sought(_)) {
+                    self.ofds.seek((task, fd), *return_value)
+                } else {
+                    self.ofds.advance((task, fd), *return_value)
+                }
+                .map_err(ofd_error)?;
                 for (holder, number) in views {
                     let view = self
                         .state
@@ -2629,6 +2693,7 @@ impl Supervisor {
             self.native_admission.held.clear();
         }
         self.filesystem_queries.clear();
+        self.device_open.clear();
         let Some(process) = self.state.processes.root else {
             return Ok(());
         };
@@ -4199,6 +4264,106 @@ mod tests {
                 ..OpenFlags::default()
             },
             ..bound_fd(b"/out.txt")
+        }
+    }
+
+    #[test]
+    fn seek_shared_views() {
+        let mut s = supervisor();
+        open_routed(&mut s, task(1), TracedFd(8), routed_file(false));
+        transferred(&mut s, task(1), 8, 5);
+        child_of(&mut s, task(1), task(2), ChildKind::Fork);
+        for (outcome, position) in [
+            (OperationOutcome::Failure(Errno(22)), 5),
+            (OperationOutcome::Success { return_value: 2 }, 2),
+        ] {
+            routed_outcome(&mut s, task(2), RoutedEffect::Sought(TracedFd(8)), outcome);
+            assert_eq!(
+                (view(&s, task(1), 8), view(&s, task(2), 8)),
+                (position, position)
+            );
+        }
+    }
+
+    #[test]
+    fn positional_no_advance() {
+        let mut s = supervisor();
+        s.budget = Some(routed_budget(8));
+        let thread = ThreadId(task(1).0);
+        open_routed(&mut s, task(1), TracedFd(8), routed_file(false));
+        for (offset, expected) in [(None, 2), (Some(3), 2), (None, 4)] {
+            s.record_routed_effect(
+                thread,
+                &FsOp::Read {
+                    fd: TracedFd(8),
+                    length: 4,
+                    offset,
+                },
+            )
+            .unwrap();
+            s.apply_routed_effect(
+                task(1),
+                thread,
+                &OperationOutcome::Success { return_value: 2 },
+            )
+            .unwrap();
+            assert_eq!(view(&s, task(1), 8), expected);
+        }
+    }
+
+    #[test]
+    fn reserved_range() {
+        for opcode in [
+            umbra_platform::INTERPOSE_SEEK,
+            umbra_platform::INTERPOSE_PREAD,
+        ] {
+            for (floor, raw) in [
+                (None, 8),
+                (Some(8), u64::MAX),
+                (Some(8), 7),
+                (Some(8), (1 << 32) + 8),
+                (Some(8), 8),
+            ] {
+                let fd = TracedFd(raw as i32);
+                let operation = if opcode == umbra_platform::INTERPOSE_SEEK {
+                    FsOp::Seek {
+                        fd,
+                        delta: 0,
+                        whence: 0,
+                    }
+                } else {
+                    FsOp::Read {
+                        fd,
+                        length: 0,
+                        offset: Some(0),
+                    }
+                };
+                let (mut s, log) =
+                    scripted_supervisor(operation, Ok(ResolvedAction::AllowBaseRead));
+                s.budget = floor.map(routed_budget);
+                let mut bytes = vec![0; 272];
+                for (slot, value) in [(16, umbra_platform::INTERPOSE_TRAP), (0, opcode), (1, raw)] {
+                    bytes[slot * 8..slot * 8 + 8].copy_from_slice(&value.to_le_bytes());
+                }
+                let result = s.handle_event(TraceEvent::SyscallEntry {
+                    task: task(1),
+                    thread: ThreadId(task(1).0),
+                    registers: RegisterSet::new(Architecture::Aarch64, bytes).unwrap(),
+                });
+                let log = log.lock().unwrap();
+                if floor.is_some() && raw == 8 {
+                    result.unwrap();
+                    assert_eq!(log.order(), ["emulate", "set_registers", "resume"]);
+                    assert_eq!(
+                        log.emulated()[0].outcome,
+                        OperationOutcome::Failure(Errno(9))
+                    );
+                } else {
+                    assert_eq!(result.unwrap_err().kind, ErrorKind::UnsupportedCapability);
+                    assert!(log.order().is_empty());
+                }
+                assert!(s.operations.is_empty() && s.routed.is_empty());
+            }
         }
     }
 
