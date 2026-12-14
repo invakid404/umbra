@@ -385,6 +385,8 @@ impl Supervisor {
                         .map_err(ofd_error)?;
                 }
                 self.track_process(child.0, Some(parent));
+                self.namespace
+                    .inherit_listings(parent, context.exec_generation, &context);
                 self.process_mut(child.0)?.context = context;
                 if let Some(records) = self.local_descriptors.get(&parent).cloned() {
                     self.local_descriptors.insert(child.0, records);
@@ -461,6 +463,7 @@ impl Supervisor {
                 self.filesystem_queries.cancel_task(task);
                 self.check_image_aliases(task)?;
                 let process = self.process_mut(task)?;
+                let previous = process.context.exec_generation;
                 process.context.exec_generation = exec_generation;
                 // Close-on-exec descriptors are gone and mappings are replaced;
                 // the backend re-arms interception before exposing this stop.
@@ -472,6 +475,11 @@ impl Supervisor {
                 for fd in swept {
                     self.ofds.release((task, fd)).map_err(ofd_error)?;
                 }
+                self.namespace.inherit_listings(
+                    task,
+                    previous,
+                    &self.state.processes.processes[&task].context,
+                );
                 self.track_thread(task, thread, StopReason::Exec)?;
                 self.resume_thread(thread)
             }
@@ -2665,7 +2673,13 @@ impl Supervisor {
         if kind == umbra_core::ChildKind::Spawn {
             Self::sweep_close_on_exec(context);
         }
+        let generation = context.exec_generation;
         let inherited = context.fds.keys().copied().collect::<Vec<_>>();
+        self.namespace.inherit_listings(
+            parent,
+            generation,
+            &self.state.processes.processes[&child].context,
+        );
         for fd in inherited {
             self.ofds
                 .share((parent, fd), (child, fd))

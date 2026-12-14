@@ -3970,6 +3970,7 @@ impl NamespaceSession for Overlay {
 
     fn release_routed_directory(&mut self, task: TaskId) {
         self.working_directories.remove(&task);
+        self.directories.retain(|(owner, ..), _| *owner != task);
     }
 
     fn bind_routed_start(&mut self, cwd: &BytePath) -> Result<()> {
@@ -4086,6 +4087,36 @@ impl NamespaceSession for Overlay {
         self.config()?;
         Ok(self.routed_descriptor.clone())
     }
+    fn inherit_listings(&mut self, source: TaskId, generation: u64, survivors: &ProcessContext) {
+        let task = survivors.task;
+        let mut groups = BTreeMap::<_, Listing>::new();
+        let mut bindings = Vec::new();
+        for (&fd, state) in &survivors.fds {
+            if !state.directory {
+                continue;
+            }
+            let Some(cursor) = self
+                .directories
+                .get(&(source, generation, fd, state.object))
+            else {
+                continue;
+            };
+            let listing = if task == source {
+                // Exec preserves the open description, even at partial progress or EOF.
+                cursor.clone()
+            } else {
+                // A child starts fresh (#194), but aliases inside it still agree.
+                groups
+                    .entry(std::sync::Arc::as_ptr(cursor))
+                    .or_default()
+                    .clone()
+            };
+            bindings.push(((task, survivors.exec_generation, fd, state.object), listing));
+        }
+        self.directories.retain(|(owner, ..), _| *owner != task);
+        self.directories.extend(bindings);
+    }
+
     fn duplicate_listing(
         &mut self,
         context: &ProcessContext,
@@ -4905,22 +4936,8 @@ impl NamespaceSession for Overlay {
             // descriptor that really closed cannot answer another `ReadDir`, and
             // its number is about to be reissued.
             //
-            // **`close` is the only eviction, and a descriptor abandoned by
-            // `exec` is deliberately not one.** Its entries survive the exec,
-            // because nothing tells this engine an exec happened. They are
-            // unreachable rather than stale: [`DirectoryKey`] carries
-            // `exec_generation`, which the exec advances, so no later read can
-            // collide with them. What is left is accumulation -- an empty
-            // remainder after a completed enumeration, or a tail bounded by
-            // `MAX_DIRECTORY_ENTRIES` after a partial one -- bounded again by
-            // the run's own deadline.
-            //
-            // Evicting them would need a new overlay hook for an event this
-            // engine is not told about, which is more surface than an
-            // unreachable entry is worth. Recorded rather than fixed, so the
-            // next reader knows it was weighed: if the map ever becomes
-            // reachable by anything but `(task, generation, fd)`, this stops
-            // being an accounting note and becomes a correctness one.
+            // Close detaches this binding only. Replacement detaches its target
+            // in duplicate_listing; exec rebinds survivors in inherit_listings.
             if let Some((task, generation, fd)) = closed {
                 // MUTATION PROBE G -- the eviction itself. Compiled out of every
                 // build that does not ask for it, so no product binary contains
@@ -5658,6 +5675,19 @@ impl Overlay {
             }
             entries
         };
+        // A refill may have returned only `.`. Bulk never exposes dot entries.
+        // Skip them in this view only: an encoder failure must not advance any
+        // alias. Count both implicit dots when bulk starts a fresh listing.
+        let skip = if refill {
+            0
+        } else {
+            entries
+                .iter()
+                .take_while(|entry| matches!(entry.name.as_bytes(), b"." | b".."))
+                .count()
+        };
+        let entries = &entries[skip..];
+        let consumed = if refill { consumed } else { consumed.max(2) };
         let encoded = match self
             .directory_encoder
             .as_mut()
@@ -5666,7 +5696,7 @@ impl Overlay {
                     "ReadDir requires injected native directory encoder; typed list is available",
                 )
             })?
-            .encode(context, operation, &entries)
+            .encode(context, operation, entries)
         {
             Ok(encoded) => encoded,
             // **An errno on an encoder error means the tracee caused it, and the

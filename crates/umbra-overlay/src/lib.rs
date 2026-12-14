@@ -87,6 +87,15 @@ pub trait NamespaceResolver {
 
 /// Transaction lifecycle; errors require retaining a stopped or recovery-required run.
 pub trait NamespaceSession: NamespaceResolver {
+    /// Rebind surviving directory views after exec or child descriptor inheritance.
+    fn inherit_listings(
+        &mut self,
+        _source: umbra_core::TaskId,
+        _generation: u64,
+        _survivors: &ProcessContext,
+    ) {
+    }
+
     /// Replace the target's listing binding when a routed descriptor is duplicated.
     fn duplicate_listing(
         &mut self,
