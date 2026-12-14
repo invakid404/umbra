@@ -14830,11 +14830,7 @@ fn r14_case(seeded: bool) {
     let before = r14_snapshot(&approved);
     let (run, records) = r14_routed(mode, routed.as_path(), &evidence.join("routed-reading"));
     let after = r14_snapshot(&approved);
-    let (code, message) = if seeded {
-        ("14", "unable to open database file")
-    } else {
-        ("1802", "disk I/O error")
-    };
+    let (code, message) = ("3850", "disk I/O error");
     eprintln!(
         "routed: {case} supervisor {:?} records {records:?}",
         run.status
@@ -14842,8 +14838,8 @@ fn r14_case(seeded: bool) {
     std::fs::write(evidence.join("disposition.txt"),format!("case={case} expected=connect-error-{code} supervisor={:?} records={records:?} host_unchanged={}\n{}",run.status,before==after,run.stderr)).unwrap();
     assert_eq!(before, after, "routed run changed host roots");
     assert_host_write_root_empty(&run);
-    // Both connect failures leave an empty dotlock directory in the store.
-    // Pin it at the observer barrier and independently after teardown.
+    // Neither connect failure leaves a lock. Check the observer barrier and
+    // the independent store reading after teardown.
     let lock_snapshot: serde_json::Value = serde_json::from_slice(
         &std::fs::read(evidence.join("routed-reading/observer/sidecars-5.json")).unwrap(),
     )
@@ -14867,10 +14863,12 @@ fn r14_case(seeded: bool) {
         .unwrap(),
     )
     .unwrap();
-    let empty_lock = serde_json::json!({"names":[]});
-    assert_eq!(lock_snapshot["state.sqlite.lock"], empty_lock);
-    assert_eq!(lock_after, empty_lock);
-    let directory = serde_json::json!({"names":[b"state.sqlite", b"state.sqlite.lock"]});
+    assert_eq!(
+        lock_snapshot.get("state.sqlite.lock"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(lock_after, serde_json::Value::Null);
+    let directory = serde_json::json!({"names":[b"state.sqlite"]});
     assert_eq!(lock_snapshot["directory"], directory);
     assert_eq!(run.status, Some(1), "{}", run.stderr);
     assert_eq!(run.child_exit(), 20);
@@ -14956,7 +14954,7 @@ fn r14_case(seeded: bool) {
         String::from_utf8_lossy(&release.stderr)
     );
     assert!(String::from_utf8_lossy(&release.stderr).contains("requires no reconciliation"));
-    eprintln!("routed: {case} connect error {code}, database, sidecars, empty lock and clean resume verified");
+    eprintln!("routed: {case} connect error {code}, database, sidecars, absent lock and clean resume verified");
     slate_finish_cleanup();
 }
 #[test]
