@@ -418,8 +418,8 @@ static int positions(const char *path, const char *case_name) {
     CHECK(fd >= 4096);
     if (!strcmp(case_name, "map")) {
         CHECK(lseek(fd, 2, SEEK_SET) == 2);
-        const char *map = mmap(NULL, 5, PROT_READ, MAP_PRIVATE, fd, 0);
-        CHECK(map != MAP_FAILED);
+        const char *map;
+        CHECK((map = mmap(NULL, 5, PROT_READ, MAP_PRIVATE, fd, 0)) != MAP_FAILED);
         CHECK(!memcmp(map, "seed\n", 5));
         CHECK(lseek(fd, 0, SEEK_CUR) == 2);
         CHECK(!munmap((void *)map, 5));
