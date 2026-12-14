@@ -6026,7 +6026,9 @@ fn check_position(case: &str) {
             std::fs::read_dir(run.workspace.join("base")).unwrap().count(),
             0
         );
-        let mut child = shadow_leaf(&run, b"base");
+        let mut child = shadow_path(&run);
+        child.pop();
+        child.push(b"base".to_vec());
         child.push(b"child".to_vec());
         assert_eq!(read_through_client(&host, port, &child), Some(vec![b'x']));
     } else {
