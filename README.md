@@ -147,9 +147,9 @@ path does **not** claim, and why, is enumerated in that crate's README. The
 `storage-nfs` adapter, which the routed path does not replace.
 
 The rank-14 SQLx fixture characterizes a persistence blocker: with Codex's
-WAL options, routed connection setup fails with SQLite `1802` on a fresh
-database and `14` on a seeded one. Both leave an empty lock directory in the
-store after teardown. Native controls
+WAL options, both fresh and seeded databases fail at routed connect with
+SQLite `3850` (disk I/O error). Neither store has a lock directory at the
+observation point or after teardown. Native controls
 complete their transactions and integrity checks. The userspace job builds the
 pinned fixture and retains its phase, sidecar and cleanup evidence; a passing
 refusal test does not qualify SQLite compatibility.
