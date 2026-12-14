@@ -1039,6 +1039,21 @@ impl Supervisor {
         | FsOp::Close { fd } = &operation
         {
             let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
+            // Only the public wrapper can both clear its alias bit and close
+            // the reserved pipe. Never complete just the logical close when
+            // libc calls a traced close stub directly.
+            if matches!(operation, FsOp::Close { .. })
+                && floor.is_some()
+                && !umbra_owns_descriptor(floor, *fd)
+                && context.fds.contains_key(fd)
+                && darwin_word(&registers, 16) != Some(umbra_platform::INTERPOSE_TRAP)
+            {
+                return Err(error(
+                    ErrorKind::UnsupportedCapability,
+                    "close",
+                    "internal close of routed low alias",
+                ));
+            }
             if floor.is_none()
                 || (!umbra_owns_descriptor(floor, *fd) && !context.fds.contains_key(fd))
             {
