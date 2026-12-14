@@ -295,6 +295,11 @@ impl Overlay {
                 }
                 Err(e) => return Ok(Probe::Ordinary(Err(e), false)),
             };
+            // A directory on devfs is still an ordinary routed directory.
+            // Only a terminal device leaf needs the kernel handoff.
+            if device && selected && entry.directory && queue.is_empty() {
+                return Ok(Probe::Existing);
+            }
             if let Some(target) = entry.link {
                 if follow_final || !queue.is_empty() {
                     followed_special_link |= selected;
