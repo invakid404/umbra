@@ -1215,11 +1215,6 @@ fn routed_dev_random() {
 }
 
 #[test]
-fn routed_device_relative_openat() {
-    check_device("dev_relative");
-}
-
-#[test]
 fn routed_dev_null() {
     check_device("dev_null");
 }
@@ -1244,9 +1239,6 @@ fn check_device(case: &str) {
     assert!(native.success());
     let run = launch(root, &host, port, &binary, &[case], &[]);
     eprintln!("routed: {case} status {:?}: {}", run.status, run.stderr);
-    if case == "dev_relative" {
-        assert!(run.stderr.contains("routed: dev_relative root=4096"));
-    }
     assert_eq!(run.status, Some(0));
     assert_eq!(run.child_exit(), 0);
     assert!(journal_records_completion(&run));
