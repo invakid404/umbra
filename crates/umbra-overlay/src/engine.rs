@@ -4046,7 +4046,13 @@ fn reconcilable_on_reopen(operation: &JournalPendingOperation) -> bool {
         )
 }
 impl NamespaceSession for Overlay {
-    fn register_host_mapping(&mut self, state: &FdState, offset: u64, length: u64) -> Result<u64> {
+    fn register_host_mapping(
+        &mut self,
+        state: &FdState,
+        plain_read: bool,
+        offset: u64,
+        length: u64,
+    ) -> Result<u64> {
         self.idle()?;
         let changed = || unsupported("shared mapping binding changed");
         let relative = state
@@ -4058,12 +4064,17 @@ impl NamespaceSession for Overlay {
         // A writable open already materialised the file. Preserve the store
         // refusal even when that descriptor also fails the access check.
         if shadow || !self.routed()? {
-            return Err(unsupported("shared mapping of routed file"));
+            return Err(UmbraError::new(
+                ErrorKind::UnsupportedCapability,
+                "mmap",
+                "shared mapping of routed file",
+            ));
         }
         if stat.object_id != state.object {
             return Err(changed());
         }
-        if stat.kind != ObjectKind::File
+        if !plain_read
+            || stat.kind != ObjectKind::File
             || !state.flags.read
             || state.flags.write
             || state.flags.append

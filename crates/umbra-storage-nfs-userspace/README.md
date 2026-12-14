@@ -1096,6 +1096,13 @@ missing-evidence refusal back into a clean verdict.
 
 ### Proving it
 
+`routed_host_map_*` runs in Proof 1 with `UMBRA_NFS_RAW_FIXTURE` set.
+The tests compile `umbra-host-map.c` unless `UMBRA_HOST_MAP_PATH` names
+the compiled `umbra-host-map`. They check native and routed loads, including
+an outside writer, and require a named refusal before a conflicting mutation
+can record intent or create a shadow. Reopening must need no reconciliation.
+Each case prints `routed: host_map_<case> verified` only after its checks.
+
 The rank-13 `slate_c13_` cases independently probe Rust `File::try_lock`,
 exclusive nonblocking `flock`, `fcntl(F_SETLK)`, shared file-backed mapping and anonymous
 mapping. Each native control succeeds. The three routed lock cases return

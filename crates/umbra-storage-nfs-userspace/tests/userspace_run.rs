@@ -6221,7 +6221,7 @@ fn check_host_map(case: &str) {
     let refusal = match case {
         "read" | "writer" | "offset" | "partial" | "reuse" | "closed" => None,
         "before" => Some("shared mapping binding changed"),
-        "writable" => Some("shared mapping of routed file"),
+        "writable" => Some("UnsupportedCapability during mmap: shared mapping of routed file"),
         "flags" | "past" => Some("unsupported shared mapping request"),
         _ => Some("shadow of shared mapped file"),
     };

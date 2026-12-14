@@ -101,6 +101,7 @@ pub trait NamespaceSession: NamespaceResolver {
     fn register_host_mapping(
         &mut self,
         _state: &umbra_core::FdState,
+        _plain_read: bool,
         _offset: u64,
         _length: u64,
     ) -> Result<u64> {

@@ -855,12 +855,15 @@ impl Supervisor {
                 // Darwin MAP_SHARED and PROT_READ are both 1; PROT_WRITE is 2.
                 let mode = darwin_word(&registers, 2).unwrap();
                 let (flags, prot) = (mode >> 32, mode as u32);
-                if (flags, prot) == (1, 1) {
+                if flags & 1 != 0 && prot & 2 == 0 {
                     let offset = darwin_word(&registers, 3).unwrap();
                     let length = darwin_word(&registers, 4).unwrap();
-                    let size = self
-                        .namespace
-                        .register_host_mapping(&state, offset, length)?;
+                    let size = self.namespace.register_host_mapping(
+                        &state,
+                        (flags, prot) == (1, 1),
+                        offset,
+                        length,
+                    )?;
                     let path = state.logical_path.ok_or_else(|| {
                         error(ErrorKind::InvalidState, "mmap", "missing mapped path")
                     })?;
@@ -878,7 +881,6 @@ impl Supervisor {
                 }
                 let reason = match (flags & 1, prot & 2) {
                     (1, 2) => "shared writable mapping of routed file",
-                    (1, 0) => "unsupported shared mapping request",
                     (0, 2) => "writable mapping of routed file",
                     _ => "invalid routed mapping request",
                 };

@@ -104,6 +104,15 @@ Limitations and integration notes:
 - These are untraced fixture checks. Descendant capture, signing/attach access,
   syscall redirection, and NFS behavior remain the Track A tracer's tests.
 
+## Shared host reads
+
+`umbra-host-map.c` takes a case, a base file and a second name. The routed
+tests seed those names and run the same program natively for the mapping
+controls. In the replacement cases the child sends `A` after opening or
+mapping the file. The harness replaces the name, writes the original object
+and sends `B` before the child continues. Mutation cases must stop in the
+supervisor; reaching `mutation returned` fails the test.
+
 ## Rank-12 publication fixtures
 
 The build/smoke instructions and command table above describe `umbra-test-child`.
