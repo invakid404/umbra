@@ -696,6 +696,18 @@ static int device_case(const char *path, const char *name) {
     int flags = access | O_CLOEXEC;
     char bytes[16];
     if (sentinel(path, name, "live")) return 144;
+    if (!strcmp(name, "dev_relative")) {
+        int dir = open("/", O_RDONLY | O_DIRECTORY);
+        dprintf(2, "routed: dev_relative root=%d\n", dir);
+        if (dir < 0) return 162;
+        int leaf = openat(dir, "dev/null", O_RDWR | O_CLOEXEC);
+        if (leaf < 0 || leaf >= 4096 || fcntl(leaf, F_GETFD) != FD_CLOEXEC ||
+            write(leaf, "x", 1) != 1 || read(leaf, bytes, 1) != 0 ||
+            close(leaf) || sentinel(path, name, "success")) return 163;
+        if (openat(dir, "dev/umbra-absent-device", O_RDONLY) != -1 ||
+            errno != ENOENT || sentinel(path, name, "failure") || close(dir)) return 164;
+        return survived(path, name);
+    }
     int lowest = dup(2);
     if (lowest < 0 || close(lowest)) return 149;
     int fd = random ? open(device, flags) : openat(AT_FDCWD, device, flags);
@@ -725,7 +737,8 @@ int main(int argc, char **argv) {
         return 140;
     }
     const char *case_name = argv[1];
-    if (!strcmp(case_name, "dev_random") || !strcmp(case_name, "dev_null"))
+    if (!strcmp(case_name, "dev_random") || !strcmp(case_name, "dev_null") ||
+        !strcmp(case_name, "dev_relative"))
         return device_case(argv[2], case_name);
     if (!strcmp(case_name, "lseek") || !strcmp(case_name, "pread") ||
         !strcmp(case_name, "shared") || !strcmp(case_name, "badbuf") ||
