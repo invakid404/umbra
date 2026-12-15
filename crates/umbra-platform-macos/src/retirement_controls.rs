@@ -832,7 +832,7 @@ fn refusal_survives_register_error() {
         let sum = text.bytes().fold(0u8, u8::wrapping_add);
         write!(peer, "${text}#{sum:02x}").unwrap();
     }
-    let err = backend.0.sessions[0].single_thread().unwrap_err();
+    let err = backend.0.sessions[0].single_thread(2).unwrap_err();
     eprintln!("fork: register error after two threads: {err}");
     drop(backend);
     let mut wire = String::new();
@@ -862,7 +862,7 @@ fn thread_reply_diagnostics() {
             let sum = text.bytes().fold(0u8, u8::wrapping_add);
             write!(peer, "${text}#{sum:02x}").unwrap();
         }
-        let result = backend.0.sessions[0].single_thread();
+        let result = backend.0.sessions[0].single_thread(7);
         eprintln!("fork: first packet {reply} result={result:?}");
         if reply == "m64" {
             result.unwrap();

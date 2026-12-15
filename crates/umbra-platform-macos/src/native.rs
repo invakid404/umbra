@@ -1258,7 +1258,7 @@ impl Session {
             None => self.continue_run(),
         }
     }
-    fn single_thread(&mut self) -> Result<()> {
+    fn single_thread(&mut self, number: u64) -> Result<()> {
         let threads = self.rsp.request("qfThreadInfo")?;
         let mut seen = std::collections::BTreeSet::new();
         let valid = threads.strip_prefix('m').is_some_and(|page| {
@@ -1268,23 +1268,30 @@ impl Session {
             })
         });
         if !valid || seen.len() != 1 {
-            let regs = self.regs(self.thread)?;
-            let number = get(&regs, 16)?;
+            // The dispatch number is already known. A failed diagnostic read
+            // must not replace the refusal or lose the caller.
             let caller = match number {
-                7 | 400 => format!(
-                    "park wait4 syscall={number} wanted={} options={}",
-                    get(&regs, 0)? as i32,
-                    get(&regs, 2)? as u32
-                ),
-                _ => format!("fork delivery syscall={number} options=n/a"),
+                7 | 400 => format!("park wait4 syscall={number}"),
+                _ => format!("fork delivery syscall={number}"),
             };
+            let details = self
+                .regs(self.thread)
+                .and_then(|regs| match number {
+                    7 | 400 => Ok(format!(
+                        "wanted={} options={}",
+                        get(&regs, 0)? as i32,
+                        get(&regs, 2)? as u32
+                    )),
+                    _ => Ok("options=n/a".to_owned()),
+                })
+                .unwrap_or_else(|_| "diagnostic unavailable".to_owned());
             let answer = if valid {
                 format!("first packet count={}", seen.len())
             } else {
                 "unexpected thread list shape".to_owned()
             };
             return Err(unsupported(format!(
-                "fork/deferred wait requires one thread: {caller} {answer}"
+                "fork/deferred wait requires one thread: {caller} {details} {answer}"
             )));
         }
         Ok(())
@@ -3857,7 +3864,7 @@ impl MacosTraceBackend {
             }
             Some(abi::Delivery::Fork) => {
                 let s = &mut self.sessions[index];
-                s.single_thread()?;
+                s.single_thread(number)?;
                 let mut restore = s
                     .breaks
                     .iter()
@@ -3925,7 +3932,7 @@ impl MacosTraceBackend {
                         if park::admits(self.local_development, number, wanted, get(&regs, 2)?) {
                             return s.park_wait(thread, &children, &regs);
                         }
-                        s.single_thread()?;
+                        s.single_thread(number)?;
                         s.waiting =
                             crate::ownership::Owned::new(children, s.id.0.native_id, "waiting");
                         #[cfg(feature = "signal-witness")]
@@ -7732,11 +7739,11 @@ mod tests {
         let parked = intercept.split_once("WaitPlan::Park => {").unwrap().1;
         let compact = |s: &str| s.split_whitespace().collect::<String>();
         assert!(compact(fork)
-            .starts_with("lets=&mutself.sessions[index];s.single_thread()?;letmutrestore="));
+            .starts_with("lets=&mutself.sessions[index];s.single_thread(number)?;letmutrestore="));
         let policy = parked.split_once("if park::admits").unwrap();
         assert!(!policy.0.contains("return "));
-        assert!(compact(policy.1).starts_with("(self.local_development,number,wanted,get(&regs,2)?){returns.park_wait(thread,&children,&regs);}s.single_thread()?;s.waiting="));
-        assert_eq!(production().matches("s.single_thread()?;").count(), 2);
+        assert!(compact(policy.1).starts_with("(self.local_development,number,wanted,get(&regs,2)?){returns.park_wait(thread,&children,&regs);}s.single_thread(number)?;s.waiting="));
+        assert_eq!(production().matches("s.single_thread(number)?;").count(), 2);
         assert_eq!(production().matches("s.park_wait(").count(), 1);
     }
 
