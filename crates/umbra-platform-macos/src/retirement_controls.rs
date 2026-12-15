@@ -903,7 +903,7 @@ fn b_wire() {
     for (name, pages) in [
         ("two", vec!["m64,1", "m2,3", "l"]),
         ("signal", vec!["m64,1", "m2,3", "l"]),
-        ("missing", vec!["m64,1", "E01"]),
+        ("missing", vec!["m64,2", "l"]),
         ("duplicate", vec!["m64,1", "m1"]),
         ("malformed", vec!["m64,+1"]),
         ("oversize", vec![big.as_str(), "l"]),
@@ -950,7 +950,11 @@ fn b_wire() {
                 result.unwrap();
                 want += &frame("vCont;c:2;c:3;c:64");
             } else {
-                eprintln!("fork: refused {name} {}", result.unwrap_err());
+                let error = result.unwrap_err().to_string();
+                eprintln!("fork: refused {name} {error}");
+                if name == "missing" {
+                    assert!(error.contains("park: waiter missing"), "{error}");
+                }
             }
         }
         drop(b);
