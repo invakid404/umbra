@@ -444,6 +444,19 @@ struct Breakpoint {
     #[allow(dead_code)]
     raw: bool,
 }
+
+fn entry_delivery(
+    regs: &RegisterSet,
+    _routed: bool,
+    _sites: &BTreeMap<u64, Breakpoint>,
+) -> Result<Option<abi::Delivery>> {
+    let number = get(regs, 16)?;
+    if number == abi::INTERPOSE_TRAP {
+        Ok(Some(abi::Delivery::Namespace))
+    } else {
+        Ok(abi::delivery(number))
+    }
+}
 #[derive(Clone)]
 enum ReturnKind {
     /// A filesystem syscall whose result the caller observes as a SyscallExit.
@@ -3745,11 +3758,8 @@ impl MacosTraceBackend {
         // filesystem operation, it is answered by the same decode / resolve /
         // prepare / emulate / observe / commit sequence, and `resume` already
         // synthesises the exit stop for an entry whose PC moved past the `svc`.
-        let delivery = if number == abi::INTERPOSE_TRAP {
-            Some(abi::Delivery::Namespace)
-        } else {
-            abi::delivery(number)
-        };
+        let session = &self.sessions[index];
+        let delivery = entry_delivery(&regs, session.interposer.is_some(), &session.breaks)?;
         match delivery {
             // Filesystem calls the caller decodes, rewrites and observes, plus
             // umbra's own routing trap.
@@ -6467,6 +6477,37 @@ fn termination_result(sessions: Vec<String>, unenrolled: Vec<String>) -> Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn routed_fchmod_dispatch() {
+        use super::*;
+        let mut regs = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
+        abi::set(&mut regs, 16, abi::INTERPOSE_TRAP).unwrap();
+        abi::set(&mut regs, 0, 15).unwrap();
+        abi::set(&mut regs, 1, 4096).unwrap();
+        abi::set(&mut regs, 2, 0o644).unwrap();
+        let site = |raw| Breakpoint { original: [1, 16, 0, 212], raw };
+        let sites = BTreeMap::from([(0x1000, site(false)), (0x2000, site(true))]);
+        for (routed, pc) in [
+            (false, 0x1000), // local, mounted and other non-routed launches
+            (false, 0x2000), // a site alone cannot enable routing
+            (true, 0x1000),  // unrelated main-image svc
+            (true, 0x3000),  // no current registration
+            (true, 0x2000),  // armed interposer
+        ] {
+            abi::set(&mut regs, PC, pc).unwrap();
+            let answer = entry_delivery(&regs, routed, &sites);
+            eprintln!("routed: routing={routed} pc={pc:#x} delivery={answer:?}");
+            if routed && pc == 0x2000 {
+                assert_eq!(answer.unwrap(), Some(abi::Delivery::Namespace));
+            } else {
+                let err = answer.unwrap_err();
+                assert_eq!(err.kind, ErrorKind::UnsupportedCapability);
+                assert_eq!(err.context, "unknown umbra interposer operation 15");
+            }
+        }
+        eprintln!("routed: routed_fchmod_dispatch verified");
+    }
+
     #[test]
     fn twin_routed_missing_source_is_fatal() {
         use super::*;
