@@ -10650,10 +10650,7 @@ fn slate_c10_10_fork_helper_refusal() {
         })
         .expect("guard test executable");
     let guard = slate_bounded(
-        Command::new(executable).args([
-            "fork_and_unqualified_park_still_refuse",
-            "--nocapture",
-        ]),
+        Command::new(executable).args(["fork_and_unqualified_park_still_refuse", "--nocapture"]),
         &evidence.join("guard"),
     );
     assert!(guard.status.success());
