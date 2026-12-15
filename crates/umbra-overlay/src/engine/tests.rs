@@ -1765,7 +1765,10 @@ fn chdir_origin_and_pending_operation() {
     let mut f = Fixture::new(&[(b"dir/file", b"data")]);
     let name = bytes(b"/dir");
     let binding = |f: &mut Fixture| {
-        let crate::StartLookup::Found(d) = f.overlay.starting_directory(&f.process, &name).unwrap()
+        let crate::StartLookup::Found(d) = f
+            .overlay
+            .starting_directory(&f.process, &name, None)
+            .unwrap()
         else {
             panic!("directory unavailable")
         };
@@ -1773,7 +1776,10 @@ fn chdir_origin_and_pending_operation() {
     };
     let base = binding(&mut f);
     let prepared = f.prepare(&create_open(b"dir/created"));
-    let failure = f.overlay.starting_directory(&f.process, &name).unwrap_err();
+    let failure = f
+        .overlay
+        .starting_directory(&f.process, &name, None)
+        .unwrap_err();
     assert_eq!(failure.kind, ErrorKind::InvalidState);
     f.overlay
         .observe_result(prepared.operation_id, &OperationOutcome::Failure(ENOSPC))
@@ -1797,7 +1803,7 @@ fn chdir_origin_and_pending_operation() {
     );
     assert_eq!(
         f.overlay
-            .starting_directory(&f.process, &bytes(b"/dir/created"))
+            .starting_directory(&f.process, &bytes(b"/dir/created"), None)
             .unwrap(),
         crate::StartLookup::Missing
     );
@@ -1805,7 +1811,7 @@ fn chdir_origin_and_pending_operation() {
     let warm = binding(&mut f);
     assert_eq!(
         f.overlay
-            .starting_directory(&f.process, &bytes(b"/alias"))
+            .starting_directory(&f.process, &bytes(b"/alias"), None)
             .unwrap(),
         crate::StartLookup::Found(warm.clone())
     );

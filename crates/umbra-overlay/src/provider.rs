@@ -210,6 +210,7 @@ impl NamespaceResolver for Proxy {
         &mut self,
         context: &ProcessContext,
         path: &BytePath,
+        _previous: Option<&crate::StartingDirectory>,
     ) -> Result<crate::StartLookup> {
         match self.call(&Request::StartingDirectory(context.clone(), path.clone()))? {
             Response::StartingDirectory(value) => Ok(value),
@@ -479,7 +480,7 @@ fn serve_session<B: NamespaceSession>(connection: Connection, mut backend: B) ->
             .base_script(&context, &path)
             .map(Response::BaseScript),
         Request::StartingDirectory(context, path) => backend
-            .starting_directory(&context, &path)
+            .starting_directory(&context, &path, None)
             .map(Response::StartingDirectory),
         Request::Resolve { context, operation } => {
             backend.resolve(&context, &operation).map(Response::Resolve)

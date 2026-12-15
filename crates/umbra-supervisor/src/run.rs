@@ -666,6 +666,7 @@ fn run_budget(
         abi,
         descriptor_floor: interpose.then_some(DESCRIPTOR_FENCE),
         local_descriptors: !interpose && persistence == RunPersistence::LocalDevelopment,
+        routed_chdir: interpose && persistence == RunPersistence::NfsClientFsync,
     }
 }
 

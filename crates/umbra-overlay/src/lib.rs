@@ -22,7 +22,7 @@ pub use umbra_storage::{
     ApprovedBaseObject, RequestContext, Storage, StorageCapabilities, StoragePath,
 };
 
-/// A checked binding in a local run. A materialized directory can have
+/// A checked binding in the run. A materialized directory can have
 /// different logical and kernel identities.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StartingDirectory {
@@ -34,6 +34,8 @@ pub struct StartingDirectory {
     pub physical: umbra_core::PhysicalPath,
     /// Identity to compare with the stopped child.
     pub kernel_object: umbra_core::ObjectId,
+    /// Routed ancestor identities, from the logical root to the parent.
+    pub ancestors: Option<Vec<umbra_core::ObjectId>>,
 }
 
 /// Caller errors are distinct from a failed lookup service.
@@ -67,16 +69,17 @@ pub trait NamespaceResolver {
         Ok(umbra_core::ScriptView::Unverified)
     }
 
-    /// Look up a local spawn operand without staging an operation.
+    /// Look up a spawn operand without staging an operation.
     fn starting_directory(
         &mut self,
         _context: &ProcessContext,
         _path: &BytePath,
+        _previous: Option<&StartingDirectory>,
     ) -> Result<StartLookup> {
         Err(umbra_core::UmbraError::new(
             umbra_core::ErrorKind::UnsupportedCapability,
             "namespace.spawn",
-            "no local starting directory lookup",
+            "no starting directory lookup",
         ))
     }
     /// Resolve a candidate for publication after a native cwd change succeeds.
@@ -158,6 +161,20 @@ pub trait NamespaceSession: NamespaceResolver {
         ))
     }
 
+    /// Install a checked starting directory before publishing a spawned child.
+    fn install_routed_directory(
+        &mut self,
+        _task: umbra_core::TaskId,
+        _start: &StartingDirectory,
+    ) -> Result<()> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "namespace.spawn",
+            "cannot install a routed directory",
+        ))
+    }
+    /// Enable starting directory actions for an interposed NFS launch.
+    fn set_routed_chdir(&mut self, _enabled: bool) {}
     /// Copy the parent's pinned directory while the new child is stopped.
     fn inherit_routed_directory(
         &mut self,

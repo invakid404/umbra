@@ -10,6 +10,27 @@ pub(super) struct DirectoryIdentity {
     deleted: bool,
 }
 
+impl DirectoryIdentity {
+    pub(super) fn from_start(start: &crate::StartingDirectory) -> Result<Self> {
+        let ancestors = start.ancestors.clone().ok_or_else(stale)?;
+        if ancestors.len() != absolute_components(&start.logical)?.len() {
+            return Err(stale());
+        }
+        Ok(Self {
+            name: start.logical.clone(),
+            ancestors,
+            object: start.object,
+            deleted: false,
+        })
+    }
+
+    pub(super) fn chain(&self) -> Vec<ObjectId> {
+        let mut chain = self.ancestors.clone();
+        chain.push(self.object);
+        chain
+    }
+}
+
 impl Overlay {
     fn directory_object(&mut self, path: &StoragePath) -> Result<Option<ObjectId>> {
         let Some((stat, shadow)) = absent(self.lookup(path))? else {
@@ -67,8 +88,7 @@ impl Overlay {
             return Ok(None);
         }
         let mut path = root(b"")?;
-        let mut chain = binding.ancestors.clone();
-        chain.push(binding.object);
+        let chain = binding.chain();
         if self.directory_object(&path)? != Some(chain[0]) {
             return Err(stale());
         }

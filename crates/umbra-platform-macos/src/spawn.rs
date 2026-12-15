@@ -366,7 +366,7 @@ pub(crate) fn decode_for_mode(
             let tag = i32_at(record, 0);
             let path = match tag {
                 0 => Some(&record[14..]),
-                5 if local => Some(&record[8..1032]),
+                5 if local || routed_group => Some(&record[8..1032]),
                 5 => Some(&record[8..]),
                 _ => None,
             };
@@ -434,7 +434,7 @@ pub(crate) fn decode_for_mode(
         {
             let tag = i32_at(record, 0);
             let fd = i32_at(record, 4);
-            if local && tag == 5 {
+            if (local || routed_group) && tag == 5 {
                 let end = 8 + record[8..1032]
                     .iter()
                     .position(|&b| b == 0)

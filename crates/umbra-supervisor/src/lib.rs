@@ -348,6 +348,8 @@ pub struct RunBudget {
     pub descriptor_floor: Option<u32>,
     /// Track local directory descriptors and working directory changes.
     pub local_descriptors: bool,
+    /// Interposed NFS runs can start a child with a logical directory.
+    pub routed_chdir: bool,
 }
 
 mod filesystem;

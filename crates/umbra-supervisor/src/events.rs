@@ -163,6 +163,13 @@ impl Supervisor {
         }
         self.namespace
             .set_local_descriptors(budget.local_descriptors);
+        if budget.routed_chdir
+            && (!spec.policy.interpose
+                || spec.policy.persistence != umbra_core::PersistencePolicy::NfsClientFsync)
+        {
+            return Err(ofd_error("inconsistent routed starting directory policy"));
+        }
+        self.namespace.set_routed_chdir(budget.routed_chdir);
         let process = self.platform.control.launch(spec)?;
         self.renew_at = Some(Instant::now() + budget.renew_after);
         self.budget = Some(budget);
@@ -325,7 +332,11 @@ impl Supervisor {
                 // Register it with the same platform trust as SyscallEntry.
                 self.track_thread(token.parent, token.thread, StopReason::SyscallEntry)?;
                 let process = &self.state.processes.processes[&token.parent];
-                if !self.budget.as_ref().is_some_and(|b| b.local_descriptors) {
+                if !self
+                    .budget
+                    .as_ref()
+                    .is_some_and(|b| b.local_descriptors || b.routed_chdir)
+                {
                     for action in &mut plan.actions {
                         if matches!(action, umbra_core::SpawnAction::Chdir(_)) {
                             *action = umbra_core::SpawnAction::Unsupported(5);
@@ -370,13 +381,17 @@ impl Supervisor {
                 }
                 crate::spawn::validate(&plan, &context)?;
                 let mut uncertain = self.unverified_cwd.contains(&parent);
-                if let Some(binding) = self.spawns.directory(authorization)? {
-                    let current = self
-                        .namespace
-                        .starting_directory(&context, &binding.logical)?;
-                    if !matches!(current, umbra_overlay::StartLookup::Found(ref d) if d == binding)
-                    {
-                        return Err(ofd_error("spawn starting directory changed"));
+                let start = self.spawns.directory(authorization)?;
+                let routed = self.budget.as_ref().is_some_and(|b| b.routed_chdir);
+                if let Some(binding) = start {
+                    if !routed {
+                        let current =
+                            self.namespace
+                                .starting_directory(&context, &binding.logical, None)?;
+                        if !matches!(current, umbra_overlay::StartLookup::Found(ref d) if d == binding)
+                        {
+                            return Err(ofd_error("spawn starting directory changed"));
+                        }
                     }
                     context.cwd = binding.logical.clone();
                     uncertain = false;
@@ -395,7 +410,12 @@ impl Supervisor {
                     ofds.share((parent, *fd), (child.0, *fd))
                         .map_err(ofd_error)?;
                 }
-                self.track_process(child.0, Some(parent));
+                if let Some(binding) = start.filter(|_| routed) {
+                    self.namespace.install_routed_directory(child.0, binding)?;
+                    self.publish_process(child.0, Some(parent));
+                } else {
+                    self.track_process(child.0, Some(parent));
+                }
                 self.namespace
                     .inherit_listings(parent, context.exec_generation, &context);
                 self.process_mut(child.0)?.context = context;
@@ -2783,6 +2803,10 @@ impl Supervisor {
 
     fn track_process(&mut self, task: TaskId, parent: Option<TaskId>) {
         self.namespace.inherit_routed_directory(task, parent);
+        self.publish_process(task, parent);
+    }
+
+    fn publish_process(&mut self, task: TaskId, parent: Option<TaskId>) {
         let budget = self.budget.clone();
         let inherited = parent
             .and_then(|p| self.state.processes.processes.get(&p))
@@ -2998,6 +3022,7 @@ mod tests {
             &mut self,
             context: &ProcessContext,
             name: &BytePath,
+            _previous: Option<&umbra_overlay::StartingDirectory>,
         ) -> Result<umbra_overlay::StartLookup> {
             let logical = if name.is_absolute() {
                 name.clone()
@@ -3017,6 +3042,7 @@ mod tests {
                     logical,
                     object: id,
                     kernel_object: id,
+                    ancestors: None,
                 },
             ))
         }
@@ -4345,6 +4371,7 @@ mod tests {
             abi: "test-abi".to_owned(),
             descriptor_floor: Some(fence),
             local_descriptors: false,
+            routed_chdir: false,
         }
     }
 
