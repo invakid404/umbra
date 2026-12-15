@@ -30,6 +30,7 @@ fn slot(generation: u64, done: bool) -> (Session, std::net::TcpStream) {
             done,
             reaped: true,
             birth: None,
+            birth_untrusted: false,
             torn_down: false,
             exit_evidence: Some(BarrierEvidence::ReapedByPlatform),
             exit_report: Some("W00".into()),
