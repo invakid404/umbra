@@ -102,6 +102,7 @@ pub struct Rsp {
     buffer: Vec<u8>,
     no_ack: bool,
     request_active: bool,
+    interrupt: Option<Interrupt>,
     stop_evidence: bool,
     deadline: Option<Instant>,
     setup_deadline: Option<Instant>,
@@ -213,6 +214,13 @@ fn discover_debugserver_owned(
             .join("Library/PrivateFrameworks/LLDB.framework/Resources/debugserver"),
     )
 }
+// A stop already on the wire can race an interrupt. Only the very next
+// register request may receive a second copy of that exact trap.
+enum Interrupt {
+    Waiting,
+    Trap(String),
+}
+
 impl Rsp {
     fn managed_cutoff(&self) -> Result<Option<u64>> {
         self.ownership
@@ -443,6 +451,7 @@ impl Rsp {
             buffer: Vec::new(),
             no_ack: false,
             request_active: false,
+            interrupt: None,
             stop_evidence: false,
             deadline,
             setup_deadline: Some(limit),
@@ -661,6 +670,9 @@ impl Rsp {
         if self.deadline.is_some_and(|d| crate::clock::now() >= d) {
             return Err(error("watchdog", "session deadline expired"));
         }
+        if !body.starts_with("g;thread:") {
+            self.interrupt = None;
+        }
         let mut escaped = Vec::new();
         for b in body.bytes() {
             if matches!(b, b'$' | b'#' | b'}' | b'*') {
@@ -681,7 +693,9 @@ impl Rsp {
         self.interrupt_until(self.limit(Duration::from_secs(2)))
     }
     pub fn interrupt_until(&mut self, limit: Instant) -> Result<()> {
-        self.write_packet(&[3], limit.min(self.limit(Duration::from_secs(2))))
+        self.write_packet(&[3], limit.min(self.limit(Duration::from_secs(2))))?;
+        self.interrupt = Some(Interrupt::Waiting);
+        Ok(())
     }
     #[cfg(feature = "test-park-order")]
     pub fn wait_readable(&mut self) -> Result<()> {
@@ -694,7 +708,16 @@ impl Rsp {
         Ok(())
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<String>> {
-        self.poll_until(self.limit(timeout))
+        let packet = self.poll_until(self.limit(timeout))?;
+        if let (Some(Interrupt::Waiting), Some(stop)) = (
+            &self.interrupt,
+            packet.as_deref().filter(|s| !s.starts_with('O')),
+        ) {
+            self.interrupt = stop
+                .starts_with("T05")
+                .then(|| Interrupt::Trap(stop.to_owned()));
+        }
+        Ok(packet)
     }
     /// `poll` against an explicit limit. Teardown reads through this with its
     /// own bound, because the session deadline may already have expired (the
@@ -893,6 +916,12 @@ impl Rsp {
             }
             #[cfg(feature = "test-park-order")]
             wire::observe(body, &reply);
+            // Read the actual reply under the same deadline, without resending.
+            if body.starts_with("g;thread:")
+                && matches!(self.interrupt.take(), Some(Interrupt::Trap(stop)) if stop == reply)
+            {
+                continue;
+            }
             return Ok(reply);
         }
     }
@@ -1052,6 +1081,7 @@ impl Rsp {
                 buffer: Vec::new(),
                 no_ack: true,
                 request_active: false,
+                interrupt: None,
                 stop_evidence: false,
                 deadline: None,
                 setup_deadline: None,
@@ -1873,6 +1903,7 @@ mod poll_bound_tests {
             buffer: Vec::new(),
             no_ack: true,
             request_active: false,
+            interrupt: None,
             stop_evidence: false,
             deadline: Some(crate::clock::now() + Duration::from_secs(2)),
             setup_deadline: None,
@@ -1932,6 +1963,7 @@ mod early_packet_test {
             buffer: vec![],
             no_ack: true,
             request_active: false,
+            interrupt: None,
             stop_evidence: false,
             deadline: None,
             setup_deadline: None,
