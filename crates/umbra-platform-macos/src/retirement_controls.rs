@@ -815,3 +815,43 @@ fn retirement_barrier_keeps_real_owners() {
         "confirmation must release the owner"
     );
 }
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn thread_reply_diagnostics() {
+    use std::io::Write;
+    for reply in ["m64", "m64,65", "m64,64", "m", "m+1", "m0", "mxx", "l"] {
+        let mut backend = SelfTaskBackend(MacosTraceBackend::default());
+        let (mut session, mut peer) = slot(100, false);
+        for i in 0..17 {
+            session.registers.push((i * 8, 8));
+        }
+        backend.0.sessions.push(session);
+        let mut regs = [0u8; 136];
+        regs[128] = 7;
+        regs[0] = 42;
+        for text in [reply.to_string(), rsp::hex(&regs)] {
+            let sum = text.bytes().fold(0u8, u8::wrapping_add);
+            write!(peer, "${text}#{sum:02x}").unwrap();
+        }
+        let result = backend.0.sessions[0].single_thread();
+        eprintln!("fork: first packet {reply} result={result:?}");
+        if reply == "m64" {
+            result.unwrap();
+        } else {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(
+                "fork/deferred wait requires one thread: park wait4 syscall=7 wanted=42 options=0"
+            ));
+            assert!(err.contains(if reply == "m64,65" {
+                "first packet count=2"
+            } else {
+                "unexpected thread list shape"
+            }));
+        }
+        drop(backend);
+        let mut wire = String::new();
+        peer.read_to_string(&mut wire).unwrap();
+        assert!(!wire.contains("vCont") && !wire.contains("$c#"));
+    }
+}
