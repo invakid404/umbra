@@ -5,6 +5,8 @@
  * and bounded transfers. It reports the first failed condition on stderr.
  * After a whiteout, the run must stop before END returns to the caller.
  * device_case() instead requires a kernel descriptor below the fence.
+ * chmod_new and chmod_existing check fchmod, position and alias lifetime;
+ * chmod_special must end the run before the call returns.
  *
  * Four calls still reach a kernel that cannot use a routed descriptor:
  * F_DUPFD, ftruncate, fsync and pwrite. Their shared reporting path checks

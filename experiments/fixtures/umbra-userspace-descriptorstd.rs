@@ -1,4 +1,5 @@
-// Rust descriptor controls: seek and metadata succeed. Clone, set_len and
+// Rust descriptor controls: seek, metadata and set_permissions (chmod)
+// succeed. The chmod case checks each mode with metadata. Clone, set_len and
 // sync_all still get EBADF on a routed file.
 //
 // WHY A PAIR

@@ -6103,6 +6103,10 @@ impl Overlay {
                     length: 0,
                 },
             },
+            FsOp::Fchmod { mode, .. } => JournalIntent::Chmod {
+                object,
+                mode: *mode,
+            },
             // A routed write. The offset is the resolved one -- the descriptor's
             // position, not the operation's `Option` -- because that is the
             // position the bytes actually went to, and a recovery reading
@@ -6113,10 +6117,6 @@ impl Overlay {
             // count. Journalling the request would describe a write that never
             // happened, and recovery reads this record as the effect to replay --
             // so it is the bound count or nothing.
-            FsOp::Fchmod { mode, .. } => JournalIntent::Chmod {
-                object,
-                mode: *mode,
-            },
             FsOp::Write { length, .. } => JournalIntent::Write {
                 object,
                 offset: plan.routed_write.as_ref().map(|(offset, _)| *offset),

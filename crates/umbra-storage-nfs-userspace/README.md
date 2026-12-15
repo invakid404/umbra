@@ -1002,6 +1002,9 @@ uses the owner reported by routed `fstat` and the supervisor's effective uid.
 It assumes the child keeps that uid. As with `write`, the descriptor's name
 is resolved again. Unlinking and recreating the file can redirect the change
 to the replacement. Copy-up can still widen the initial mode before `fchmod`.
+The provider opens the object again for later transfers. Continued I/O
+through an already open descriptor after dropping owner access (for example
+with mode `0000`) is unverified.
 
 The entries distinguish explicit refusals, kernel-bare calls and operations
 whose post-effect checks can stop the run. Read this before assuming an
