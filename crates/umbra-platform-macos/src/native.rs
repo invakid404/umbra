@@ -5359,7 +5359,8 @@ impl Session {
         let mut exit_seen = self.done;
         // Quiesce can hand over either side of the stop read. A repeated
         // trap consumed on the register request already spent this allowance.
-        let mut interrupt_sent = self.rsp.interrupt_outstanding();
+        let inherited_interrupt = self.rsp.interrupt_outstanding();
+        let mut interrupt_sent = inherited_interrupt;
         #[cfg(feature = "test-park-order")]
         if interrupt_sent {
             eprintln!("fork: teardown inherited interrupt");
@@ -5403,7 +5404,7 @@ impl Session {
                 }
             }
             if failure.is_none() && !exit_seen && !self.stopped {
-                if !interrupt_sent {
+                if !inherited_interrupt {
                     match self.rsp.teardown_interrupt(stop_deadline) {
                         Ok(()) => {
                             interrupt_sent = true;
@@ -5429,7 +5430,11 @@ impl Session {
                             steps.push(TeardownStep::Reply(packet));
                             match kind {
                                 Ok(TeardownReply::Stop(signal)) => {
-                                    interrupt_sent &= signal != 0x11;
+                                    // T11 settles an inherited interrupt. Teardown's own
+                                    // interrupt still allows one racing stop after k.
+                                    if inherited_interrupt && signal == 0x11 {
+                                        interrupt_sent = false;
+                                    }
                                     self.stopped = true;
                                     stopped = true;
                                     break;

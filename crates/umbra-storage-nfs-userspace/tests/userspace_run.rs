@@ -10616,9 +10616,10 @@ fn slate_c10_10_fork_helper_refusal() {
     // the rest of that arm is byte-identical. WaitPlan::Park adds test output
     // and admits selected local waits before the numbered guard. The waiting
     // assignment and signal probe after it are byte-identical.
+    // Teardown's own interrupt handling now matches master again.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("a62a9fafddf305f0873f14fa8dd865dfe84dd3b3ba651a45344f78f651356a15"),
+        Some("9e266da5f0e60ee7fe87a357482769fbbba3d47e702d3ab5c822f4a4e5f1cb87"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
