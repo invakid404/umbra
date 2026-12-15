@@ -16,12 +16,12 @@
  *
  * HOW A REQUEST REACHES UMBRA
  * ---------------------------
- * One instruction: `svc #0x80` with UMBRA_TRAP_NUMBER in x16. umbra plants a
- * breakpoint on that instruction -- and only on instructions inside this image,
- * because that is the only extra image it scans for them -- so the trap is
- * honoured at these call sites and nowhere else. Arguments go in x0..x3 exactly
- * as a syscall's would, and umbra answers the way the kernel would: x0 carries
- * the result, and the carry flag distinguishes an errno from a return value.
+ * A request uses `svc #0x80` with UMBRA_TRAP_NUMBER in x16. Umbra scans both
+ * the main image and the interposer for `svc` instructions. The trap number
+ * alone does not identify the image. For `fchmod`, native dispatch also
+ * requires routing and a breakpoint in the current interposer.
+ * Arguments go in x0..x3 as for a syscall. Umbra answers like the kernel:
+ * x0 holds the result, and the carry flag distinguishes errno from a value.
  * Bytes for a read are written straight into the caller's buffer by umbra, while
  * the thread is stopped at the `svc`, before it steps past it.
  *
