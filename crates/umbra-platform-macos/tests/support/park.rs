@@ -110,7 +110,10 @@ fn drive(test: &str, case: &str) {
             assert!(after(setup, "fork: Park").contains("requires one thread"));
             format!("park wait4 syscall={call} wanted={pid} options=0")
         };
-        assert!(refusal.starts_with(&format!("{details} first packet count=2")));
+        assert_eq!(
+            refusal.split_once('"').unwrap().0,
+            format!("{details} first packet count=2")
+        );
         return;
     }
     let pid = field(setup, "child=");
