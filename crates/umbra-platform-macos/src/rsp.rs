@@ -103,6 +103,7 @@ pub struct Rsp {
     no_ack: bool,
     request_active: bool,
     interrupt: Option<Interrupt>,
+    teardown_packet: Option<String>,
     stop_evidence: bool,
     deadline: Option<Instant>,
     setup_deadline: Option<Instant>,
@@ -455,6 +456,7 @@ impl Rsp {
             no_ack: false,
             request_active: false,
             interrupt: None,
+            teardown_packet: None,
             stop_evidence: false,
             deadline,
             setup_deadline: Some(limit),
@@ -981,8 +983,17 @@ impl Rsp {
             .map_err(std::io::Error::other)
     }
 
+    /// Expiry can win after poll drained a frame. Give cleanup the decoded
+    /// packet before any later bytes, using its usual identity checks.
+    pub(crate) fn handoff_to_teardown(&mut self, packet: Option<String>) {
+        self.teardown_packet = packet;
+    }
+
     /// Consume only bytes already available, retaining incomplete packets.
     pub(crate) fn teardown_read_buffered(&mut self) -> TeardownRead {
+        if let Some(packet) = self.teardown_packet.take() {
+            return TeardownRead::Packet(packet);
+        }
         match self.poll_packets(crate::clock::now() + Duration::from_millis(1), true) {
             Ok(Some(packet)) => TeardownRead::Packet(packet),
             Ok(None) => TeardownRead::Quiet,
@@ -1107,6 +1118,7 @@ impl Rsp {
                 no_ack: true,
                 request_active: false,
                 interrupt: None,
+                teardown_packet: None,
                 stop_evidence: false,
                 deadline: None,
                 setup_deadline: None,
@@ -1929,6 +1941,7 @@ mod poll_bound_tests {
             no_ack: true,
             request_active: false,
             interrupt: None,
+            teardown_packet: None,
             stop_evidence: false,
             deadline: Some(crate::clock::now() + Duration::from_secs(2)),
             setup_deadline: None,
@@ -1989,6 +2002,7 @@ mod early_packet_test {
             no_ack: true,
             request_active: false,
             interrupt: None,
+            teardown_packet: None,
             stop_evidence: false,
             deadline: None,
             setup_deadline: None,

@@ -6163,6 +6163,7 @@ impl TraceBackend for MacosTraceBackend {
                     .wake_deadline
                     .is_some_and(|wake| crate::clock::now() >= wake)
                 {
+                    session.rsp.handoff_to_teardown(reply);
                     return Err(error("park wait4", "wake stop deadline expired"));
                 }
                 if let Some(reply) = reply {
@@ -6563,7 +6564,10 @@ impl TraceControl for MacosTraceBackend {
                         let wait = Duration::from_millis(10)
                             .min(until.saturating_duration_since(crate::clock::now()));
                         let reply = self.sessions[i].rsp.poll(wait)?;
-                        self.stop_limit(quiesce_limit)?;
+                        if let Err(err) = self.stop_limit(quiesce_limit) {
+                            self.sessions[i].rsp.handoff_to_teardown(reply);
+                            return Err(err);
+                        }
                         let Some(reply) = reply else {
                             continue;
                         };
