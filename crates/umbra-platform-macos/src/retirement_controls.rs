@@ -53,6 +53,8 @@ fn slot(generation: u64, done: bool) -> (Session, std::net::TcpStream) {
                 spawn: None,
                 breaks: Owned::new(BTreeMap::new(), pid, "breaks"),
                 pending: Owned::new(BTreeMap::new(), pid, "pending"),
+                parked: BTreeMap::new(),
+                wake_deadline: None,
                 waiting: Owned::new(vec![], pid, "waiting"),
                 entry: Owned::new(BTreeMap::new(), pid, "entry"),
                 registers: Owned::new(vec![], pid, "registers"),
@@ -814,4 +816,152 @@ fn retirement_barrier_keeps_real_owners() {
         owner.upgrade().is_none(),
         "confirmation must release the owner"
     );
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn refusal_survives_register_error() {
+    use std::io::Write;
+    let mut backend = SelfTaskBackend(MacosTraceBackend::default());
+    let (mut session, mut peer) = slot(100, false);
+    for i in 0..17 {
+        session.registers.push((i * 8, 8));
+    }
+    backend.0.sessions.push(session);
+    for text in ["m64,65", "E01"] {
+        let sum = text.bytes().fold(0u8, u8::wrapping_add);
+        write!(peer, "${text}#{sum:02x}").unwrap();
+    }
+    let err = backend.0.sessions[0].single_thread(2).unwrap_err();
+    eprintln!("fork: register error after two threads: {err}");
+    drop(backend);
+    let mut wire = String::new();
+    peer.read_to_string(&mut wire).unwrap();
+    assert!(wire.starts_with("$qfThreadInfo#") && wire.contains("$g;thread:"));
+    assert!(!wire.contains("vCont") && !wire.contains("$c#"));
+    let message = err.to_string();
+    assert!(message.contains("fork/deferred wait requires one thread: fork delivery syscall=2"));
+    assert!(message.contains("first packet count=2"));
+    assert!(message.contains("diagnostic unavailable"));
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn thread_reply_diagnostics() {
+    use std::io::Write;
+    for reply in ["m64", "m64,65", "m64,64", "m", "m+1", "m0", "mxx", "l"] {
+        let mut backend = SelfTaskBackend(MacosTraceBackend::default());
+        let (mut session, mut peer) = slot(100, false);
+        for i in 0..17 {
+            session.registers.push((i * 8, 8));
+        }
+        backend.0.sessions.push(session);
+        let mut regs = [0u8; 136];
+        regs[128] = 7;
+        regs[0] = 42;
+        for text in [reply.to_string(), rsp::hex(&regs)] {
+            let sum = text.bytes().fold(0u8, u8::wrapping_add);
+            write!(peer, "${text}#{sum:02x}").unwrap();
+        }
+        let result = backend.0.sessions[0].single_thread(7);
+        eprintln!("fork: first packet {reply} result={result:?}");
+        if reply == "m64" {
+            result.unwrap();
+        } else {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(
+                "fork/deferred wait requires one thread: park wait4 syscall=7 wanted=42 options=0"
+            ));
+            assert!(err.contains(if reply == "m64,65" {
+                "first packet count=2"
+            } else {
+                "unexpected thread list shape"
+            }));
+        }
+        drop(backend);
+        let mut wire = String::new();
+        peer.read_to_string(&mut wire).unwrap();
+        assert!(!wire.contains("vCont") && !wire.contains("$c#"));
+    }
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn b_wire() {
+    use std::io::Write;
+    fn frame(s: &str) -> String {
+        let sum = s.bytes().fold(0u8, u8::wrapping_add);
+        format!("${s}#{sum:02x}")
+    }
+    let big = format!(
+        "m{}",
+        (1..250)
+            .map(|v| format!("{v:x}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for (name, pages) in [
+        ("two", vec!["m64,1", "m2,3", "l"]),
+        ("signal", vec!["m64,1", "m2,3", "l"]),
+        ("missing", vec!["m64,2", "l"]),
+        ("duplicate", vec!["m64,1", "m1"]),
+        ("malformed", vec!["m64,+1"]),
+        ("oversize", vec![big.as_str(), "l"]),
+    ] {
+        eprintln!("fork: sibling wire case={name}");
+        let mut b = SelfTaskBackend(MacosTraceBackend::default());
+        let (mut s, mut peer) = slot(100, false);
+        s.parked.insert(tid(1, 100), park::Wait::default());
+        let thread = s.thread;
+        let token = s.signals.issue(s.id, thread, 0, 30).unwrap();
+        b.0.sessions.push(s);
+        let mut want = String::new();
+        for (i, p) in pages.iter().enumerate() {
+            peer.write_all(frame(p).as_bytes()).unwrap();
+            want += &frame(if i == 0 {
+                "qfThreadInfo"
+            } else {
+                "qsThreadInfo"
+            });
+        }
+        if name == "signal" {
+            crate::rsp::SIGNAL_WRITE_FAULT.with(|f| f.set(Some((usize::MAX, "completed"))));
+            let cmd = || ResumeCommand {
+                thread,
+                mode: ResumeMode::Signal(token),
+                signal: Some(30),
+            };
+            assert!(b
+                .0
+                .resume(cmd())
+                .unwrap_err()
+                .to_string()
+                .contains("completed"));
+            assert!(b
+                .0
+                .resume(cmd())
+                .unwrap_err()
+                .to_string()
+                .contains("closed"));
+            want += &frame("vCont;C1e:64;c:2;c:3");
+        } else {
+            let result = b.0.sessions[0].continue_run();
+            if name == "two" {
+                result.unwrap();
+                want += &frame("vCont;c:2;c:3;c:64");
+            } else {
+                let error = result.unwrap_err().to_string();
+                eprintln!("fork: refused {name} {error}");
+                if name == "missing" {
+                    assert!(error.contains("park: waiter missing"), "{error}");
+                }
+            }
+        }
+        drop(b);
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut got = String::new();
+        peer.read_to_string(&mut got).unwrap();
+        eprintln!("fork: {name} wire={got}");
+        assert_eq!(got, want);
+    }
 }

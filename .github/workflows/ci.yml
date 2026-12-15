@@ -844,6 +844,50 @@ jobs:
           done
           cargo test -p umbra-supervisor --test observer_failure f284_same_process_overlap -- --exact --nocapture
 
+      - name: Qualify multithreaded parked waits
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          qualify() {
+            local name=$1
+            shift
+            echo "fork: qualifying $name"
+            cargo test -p umbra-platform-macos --features test-park-order "$@" \
+              -- --exact --nocapture --test-threads=1 "$name" 2>&1 | tee "$RUNNER_TEMP/park-result.log"
+            grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/park-result.log"
+          }
+          UMBRA_FORCE_DUPLICATE=1 qualify mt_write --test fixtures
+          for name in \
+            native::teardown_tests::parked_sigchld_register_reply \
+            native::teardown_tests::expired_wake_after_drain \
+            native::teardown_tests::parked_wake_stop_budget \
+            native::teardown_tests::teardown_interrupt_drains_late_stop \
+            native::teardown_tests::inherited_interrupt_before_k \
+            native::teardown_tests::order_handoff \
+            native::teardown_tests::spent_interrupt_rejects_extra_stop \
+            native::retirement_controls::b_wire \
+            native::retirement_controls::thread_reply_diagnostics \
+            native::retirement_controls::refusal_survives_register_error \
+            native::tests::park_admission_matrix \
+            native::tests::fork_and_unqualified_park_still_refuse
+          do
+            qualify "$name" --lib
+          done
+          export UMBRA_TEST_FIXTURE_PATH="${UMBRA_TEST_FIXTURE_PATH%/*}/parked-wait"
+          clang -arch arm64 -pthread -Wall -Wextra -Werror experiments/fixtures/parked-wait.c -o "$UMBRA_TEST_FIXTURE_PATH"
+          for name in \
+            mt_park_wait4_pid mt_park_owner_order mt_park_sibling_reply mt_park_mediated_sibling \
+            mt_park_stub_contention mt_park_child_first_call mt_park_busy_wake mt_park_competing \
+            mt_park_many mt_park_sigchld mt_park_signal_resume mt_park_edit \
+            mt_park_absorbed_signal mt_park_owner_loss mt_park_quiesce_race mt_park_failed_exec \
+            mt_park_spawn mt_park_exec mt_park_exit mt_park_opt_in_expiry \
+            mt_fork_refused mt_nonlocal_park_refused mt_park_any_refused mt_park_nocancel_refused \
+            mt_park_quiesce_before_ready mt_park_wire_order mt_park_wrong_owner single_thread_park_legal
+          do
+            qualify "$name" --test fixtures
+          done
+
       - name: Qualify enforcement, IPC, and the local run-fixture matrix
         run: |
           clang -arch arm64 -Wall -Wextra -Werror experiments/fixtures/twinsign.c -o target/debug/twinsign

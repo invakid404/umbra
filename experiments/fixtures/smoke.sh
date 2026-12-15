@@ -52,11 +52,9 @@ fi
 # measurement is `mt_write`/`mt_spawn` in
 # crates/umbra-platform-macos/tests/fixtures.rs.
 #
-# `--mt-spawn` deliberately does not reap its spawned child: a blocking wait
-# over a live child is `WaitPlan::Park`, which `single_thread()` gates, and the
-# case has to stay off that path to measure the ungated spawn one. So untraced
-# the child may still be writing after the parent has exited, and this waits for
-# the result instead of racing it.
+# --mt-spawn leaves the child unreaped to isolate spawn from wait handling.
+# A qualified local wait can now let siblings run. Untraced, the child may
+# still be writing after the parent exits, so wait for its output.
 wait_for_content() {
     i=0
     while [ "$i" -lt 200 ]; do

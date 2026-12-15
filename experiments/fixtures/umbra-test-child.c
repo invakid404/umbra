@@ -686,18 +686,16 @@ static int argv0_check(const char *argv0, const char *expected, const char *path
 /* ------------------------------------------------------------------------- *
  * Multithreaded cases, on the dispatch paths `single_thread()` does not gate.
  *
- * `single_thread()` refuses only `Delivery::Fork` and `WaitPlan::Park`. Four
- * arms are ungated -- `Namespace`, `Exec`, `Wait`+`Native` and `Wait`+`Poll` --
+ * Fork always requires one thread. Park has a local wait4 exception; see
+ * parked-wait.c for those cases. Four other arms are ungated --
+ * `Namespace`, `Exec`, `Wait`+`Native` and `Wait`+`Poll` --
  * and they do not all touch the slots: `Namespace` records the entry PC (the
  * return gate is planted one hop later, when the caller resumes), `Exec` and
  * `Wait`+`Native` write `pending`, and `Wait`+`Poll` writes neither. The two
  * cases here drive `Namespace` and `Exec`, so they reach the transaction-slot
  * model without going anywhere near the fork refusal.
  *
- * `Wait`+`Native` is a third ungated slot writer and is deliberately NOT
- * measured here; the per-arm table in
- * crates/umbra-platform-macos/tests/fixtures.rs says so in the one place that
- * has to stay reconciled with this comment and with the crate README.
+ * The parked-wait fixture checks `Wait`+`Native` after a successful reap.
  *
  * Raw `open`/`write`/`close` throughout, never stdio: open issue #127 records
  * that a buffered stdio write reaches a routed descriptor as zero bytes with
@@ -823,10 +821,8 @@ static int mt_write(const char *first, const char *second)
  * `Delivery::Exec` is the path the audit measured Node and Tokio onto, and it
  * is ungated, so this is a shipped path rather than a hypothetical one.
  *
- * **No `wait4`, deliberately.** A blocking wait over a live child is
- * `WaitPlan::Park`, which `single_thread()` *does* gate, so reaping the spawned
- * child here would refuse the run before the spawn path had been measured at
- * all. The child is left to the tracer's own event loop, which sees it exit. */
+ * This fixture leaves the child exit to the tracer. The separate
+ * mt_park_spawn case in parked-wait.c also checks a blocking wait. */
 static int mt_spawn(const char *first, const char *second)
 {
     char executable[PATH_MAX];

@@ -57,6 +57,8 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             spawn: None,
             breaks: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "breaks"),
             pending: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "pending"),
+            parked: BTreeMap::new(),
+            wake_deadline: None,
             waiting: crate::ownership::Owned::new(vec![], later_id.0.native_id, "waiting"),
             entry: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "entry"),
             registers: crate::ownership::Owned::new(vec![], later_id.0.native_id, "registers"),
@@ -1794,4 +1796,431 @@ fn f328_run_to_no_stale_stop() {
 #[test]
 fn f328_dyld_no_stale_stop() {
     f328_stale_stop(F306Resume::Dyld);
+}
+
+#[cfg(feature = "test-park-order")]
+fn interrupt_handoff(queued: bool, late: bool, spent: bool) -> bool {
+    // Use ordinary children only. A failed barrier must still leave both
+    // children in the test's custody for collection.
+    let mut child = TestChild {
+        child: std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+        reaped: false,
+    };
+    let pid = child.child.id() as i32;
+    let (rsp, mut peer) = Rsp::retirement_test_pair();
+    peer.set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let mut session = session(pid, rsp);
+    session.stopped = queued;
+    session.rsp.interrupt().unwrap();
+    let mut byte = [0];
+    peer.read_exact(&mut byte).unwrap();
+    eprintln!("fork: interrupt={byte:?} queued={queued} late={late} spent={spent}");
+    assert_eq!(byte, [3]);
+    let trap = "T05thread:1;";
+    packet(&mut peer, trap);
+    if queued {
+        let stop = session.rsp.poll(Duration::from_millis(25)).unwrap();
+        eprintln!("fork: queued {stop:?}");
+        assert_eq!(stop.as_deref(), Some(trap));
+    } else {
+        session.rsp.buffer_test_packets(1);
+    }
+    if spent {
+        packet(&mut peer, trap);
+        packet(&mut peer, "");
+        let request = "g;thread:1;";
+        let answer = session.rsp.request(request).unwrap();
+        let mut bytes = vec![0; request.len() + 4];
+        peer.read_exact(&mut bytes).unwrap();
+        eprintln!("fork: register request {bytes:?} after repeat {answer:?}");
+        assert!(bytes.starts_with(b"$g;thread:1;#") && answer.is_empty());
+    }
+    let worker = std::thread::spawn(move || {
+        let mut bytes = [0; 5];
+        peer.read_exact(&mut bytes).unwrap();
+        if late {
+            packet(&mut peer, "T11thread:1;");
+        }
+        // SAFETY: this test owns the ordinary child and it is still alive.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        packet(&mut peer, "X09");
+        bytes
+    });
+    let report = session.ordered_teardown();
+    child.reaped = session.reaped;
+    let bytes = worker.join().unwrap();
+    eprintln!("fork: handoff report={report:?} wire={bytes:?}");
+    assert_eq!(&bytes, b"$k#6b");
+    assert!(report.steps.contains(&TeardownStep::TracerReaped(true)));
+    assert!(report.steps.contains(&TeardownStep::TraceeReaped(true)));
+    if spent {
+        return report.unconfirmed && report.steps.iter().any(|step| matches!(step,
+            TeardownStep::Barrier(BarrierReading::Unconfirmed(why)) if why == "unsolicited or duplicate stop during kill"));
+    }
+    !report.timed_out
+        && !report.unconfirmed
+        && report
+            .steps
+            .iter()
+            .any(|step| matches!(step, TeardownStep::Barrier(BarrierReading::Confirmed(_))))
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn inherited_interrupt_before_k() {
+    for stopped in [true, false] {
+        let (mut child, mut backend, mut peer) = interrupted_wait();
+        let mut s = backend.sessions.pop().unwrap();
+        let pid = child.child.id() as i32;
+        let trap = "T05thread:1;";
+        packet(&mut peer, trap);
+        if stopped {
+            assert_eq!(
+                s.rsp.poll(Duration::from_secs(1)).unwrap().as_deref(),
+                Some(trap)
+            );
+            s.stopped = true;
+        }
+        let answer = "T11thread:1;";
+        packet(&mut peer, answer);
+        s.rsp.buffer_test_packets(if stopped { 1 } else { 2 });
+        assert!(s.rsp.interrupt_outstanding());
+        let worker = std::thread::spawn(move || {
+            let mut wire = [0; 5];
+            let read = peer.read_exact(&mut wire);
+            if read.is_ok() {
+                // SAFETY: this test owns the live ordinary child.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                packet(&mut peer, "X09");
+            }
+            wire
+        });
+        let report = s.ordered_teardown();
+        child.reaped = s.reaped;
+        let wire = worker.join().unwrap();
+        eprintln!("fork: stopped={stopped} report={report:?} wire={wire:?}");
+        let steps = &report.steps;
+        assert!(steps.contains(&TeardownStep::TracerReaped(true)));
+        assert!(steps.contains(&TeardownStep::TraceeReaped(true)));
+        assert_eq!(&wire, b"$k#6b");
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| **s == TeardownStep::KillSent)
+                .count(),
+            1
+        );
+        assert!(steps
+            .windows(2)
+            .any(|pair| pair == [TeardownStep::Reply(answer.into()), TeardownStep::KillSent]));
+        assert!(steps
+            .iter()
+            .any(|s| matches!(s, TeardownStep::Barrier(BarrierReading::Confirmed(_)))));
+        assert!(!steps.iter().any(|s| matches!(
+            s,
+            TeardownStep::Barrier(BarrierReading::Unconfirmed(_))
+                | TeardownStep::EmergencyTracer(_)
+        )));
+        assert!(!report.timed_out && !report.unconfirmed);
+    }
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn teardown_interrupt_drains_late_stop() {
+    let mut child = TestChild {
+        child: std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+        reaped: false,
+    };
+    let pid = child.child.id() as i32;
+    let (rsp, mut peer) = Rsp::retirement_test_pair();
+    peer.set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let mut session = session(pid, rsp);
+    let worker = std::thread::spawn(move || {
+        let mut interrupt = [0];
+        peer.read_exact(&mut interrupt).unwrap();
+        assert_eq!(interrupt, [3]);
+        packet(&mut peer, "T11thread:1;");
+        let mut kill = [0; 5];
+        peer.read_exact(&mut kill).unwrap();
+        assert_eq!(&kill, b"$k#6b");
+        packet(&mut peer, "T05thread:1;");
+        packet(&mut peer, "X09");
+        // SAFETY: the test owns this live ordinary child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    });
+    let report = session.ordered_teardown();
+    child.reaped = session.reaped;
+    worker.join().unwrap();
+    eprintln!("fork: teardown interrupt report={report:?}");
+    assert!(report.steps.contains(&TeardownStep::TracerReaped(true)));
+    assert!(report.steps.contains(&TeardownStep::TraceeReaped(true)));
+    assert!(report
+        .steps
+        .contains(&TeardownStep::Reply("T05thread:1;".into())));
+    assert!(!report.timed_out && !report.unconfirmed);
+    assert!(report
+        .steps
+        .iter()
+        .any(|step| matches!(step, TeardownStep::Barrier(BarrierReading::Confirmed(_)))));
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn order_handoff() {
+    let mut confirmed = true;
+    for queued in [true, false] {
+        for late in [false, true] {
+            confirmed &= interrupt_handoff(queued, late, false);
+        }
+    }
+    assert!(confirmed, "fork: collection not confirmed");
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn spent_interrupt_rejects_extra_stop() {
+    assert!(interrupt_handoff(true, true, true));
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn parked_wake_stop_budget() {
+    use crate::clock::NOW_CALLBACK;
+    struct ResetClock;
+    impl Drop for ResetClock {
+        fn drop(&mut self) {
+            NOW_CALLBACK.with(|slot| slot.replace(None));
+        }
+    }
+
+    let mut passed = true;
+    for (console, handoff) in [(false, false), (true, false), (true, true)] {
+        let (mut child, mut backend, mut peer) = interrupted_wait();
+        let root = ProcessHandle(backend.sessions[0].id);
+        let start = Instant::now();
+        eprintln!("fork: silent peer console={console} quiesce={handoff}");
+        if console {
+            packet(&mut peer, "O41");
+            backend.sessions[0].rsp.buffer_test_packets(1);
+        }
+        // A short event poll after four seconds is still allowed to idle.
+        let reset = ResetClock;
+        NOW_CALLBACK
+            .with(|slot| slot.replace(Some(Box::new(|| Instant::now() + Duration::from_secs(4)))));
+        let first = backend.poll_event(Duration::from_millis(10));
+        eprintln!("fork: poll before stop deadline={first:?}");
+        assert!(matches!(first, Ok(umbra_platform::EventPoll::Idle)));
+        // Advance awake time inside quiesce, or between two caller polls.
+        // No real timeout is used as the oracle, including on the old code.
+        let expired = if handoff {
+            let mut now = start + Duration::from_secs(4);
+            NOW_CALLBACK.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    now += Duration::from_millis(50);
+                    now
+                })))
+            });
+            backend.quiesce(root).err()
+        } else {
+            NOW_CALLBACK.with(|slot| {
+                slot.replace(Some(Box::new(|| Instant::now() + Duration::from_secs(6))))
+            });
+            backend.poll_event(Duration::from_millis(10)).err()
+        };
+        let elapsed = crate::clock::now().duration_since(start);
+        drop(reset);
+        eprintln!("fork: elapsed={elapsed:?} error={expired:?}");
+        let mut s = backend.sessions.pop().unwrap();
+        // Model terminate's task termination before ordered teardown. This
+        // fixture owns an ordinary child, not a Mach right to the child.
+        child.child.kill().unwrap();
+        let report = s.ordered_teardown();
+        child.reaped = s.reaped;
+        drop(s);
+        let mut extra = Vec::new();
+        peer.read_to_end(&mut extra).unwrap();
+        eprintln!("fork: cleanup={report:?} extra bytes={extra:?}");
+        assert!(report.unconfirmed && report.timed_out && extra.is_empty());
+        assert!(report.steps.contains(&TeardownStep::TracerReaped(true)));
+        assert!(report.steps.contains(&TeardownStep::TraceeReaped(true)));
+        passed &= expired.is_some_and(|err| {
+            err.to_string()
+                .contains("park wait4: wake stop deadline expired")
+        }) && (!handoff || elapsed < Duration::from_secs(6));
+    }
+    assert!(passed, "fork: wake must keep the original stop deadline");
+}
+
+#[cfg(feature = "test-park-order")]
+fn interrupted_wait() -> (TestChild, MacosTraceBackend, std::net::TcpStream) {
+    let child = TestChild {
+        child: std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+        reaped: false,
+    };
+    let (rsp, mut peer) = Rsp::retirement_test_pair();
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut s = session(child.child.id() as i32, rsp);
+    // Quiesce can terminate the task on error. Use the synthetic null
+    // right, never the test process's own right from the session helper.
+    s.task = Arc::new(Task(0, None));
+    let mut wait = park::Wait::default();
+    wait.ready = true;
+    s.parked.insert(tid(7, 1), wait);
+    let mut backend = MacosTraceBackend::default();
+    backend.sessions.push(s);
+    assert!(backend.deadline.is_none());
+    backend.service_waiters(0).unwrap();
+    let mut byte = [0];
+    peer.read_exact(&mut byte).unwrap();
+    eprintln!("fork: interrupt={byte:?}");
+    assert_eq!(byte, [3]);
+    (child, backend, peer)
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn parked_sigchld_register_reply() {
+    let (mut child, mut backend, mut peer) = interrupted_wait();
+    let mut s = backend.sessions.pop().unwrap();
+    let stop = "T14thread:1;";
+    packet(&mut peer, stop);
+    assert_eq!(
+        s.rsp.poll(Duration::from_secs(1)).unwrap().as_deref(),
+        Some(stop)
+    );
+    s.stopped = true;
+    s.registers.push((0, 8));
+    packet(&mut peer, stop);
+    packet(&mut peer, "2500000000000000");
+    let regs = s.regs(tid(1, 1));
+    let mut wire = [0; 15];
+    peer.read_exact(&mut wire).unwrap();
+    eprintln!(
+        "fork: stop={stop} repeat={stop} request={} error={:?}",
+        String::from_utf8_lossy(&wire),
+        regs.as_ref().err()
+    );
+    child.child.kill().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut kill = [0; 5];
+        peer.read_exact(&mut kill).unwrap();
+        assert_eq!(&kill, b"$k#6b");
+        packet(&mut peer, "X09");
+    });
+    let report = s.ordered_teardown();
+    child.reaped = s.reaped;
+    worker.join().unwrap();
+    assert!(!report.unconfirmed && !report.timed_out);
+    assert!(report.steps.contains(&TeardownStep::TracerReaped(true)));
+    assert!(report.steps.contains(&TeardownStep::TraceeReaped(true)));
+    assert_eq!(&wire, b"$g;thread:1;#c0");
+    assert_eq!(get(&regs.unwrap(), 0).unwrap(), 37);
+
+    // Neither an ordinary interrupt, a different sibling nor a second
+    // duplicate authorizes consuming another stop as register traffic.
+    for (wake, spent, unexpected) in [
+        (false, false, stop),
+        (true, false, "T14thread:2;"),
+        (true, true, stop),
+    ] {
+        let (mut rsp, mut peer) = Rsp::retirement_test_pair();
+        if wake {
+            rsp.wake_interrupt_until(Instant::now() + Duration::from_secs(1))
+                .unwrap();
+        } else {
+            rsp.interrupt().unwrap();
+        }
+        packet(&mut peer, stop);
+        assert_eq!(
+            rsp.poll(Duration::from_secs(1)).unwrap().as_deref(),
+            Some(stop)
+        );
+        if spent {
+            packet(&mut peer, stop);
+        }
+        packet(&mut peer, unexpected);
+        packet(&mut peer, "");
+        let reply = rsp.request("g;thread:1;").unwrap();
+        eprintln!("fork: wake={wake} spent={spent} register reply={reply}");
+        assert_eq!(reply, unexpected);
+    }
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn expired_wake_after_drain() {
+    let mut passed = true;
+    for quiesce in [false, true] {
+        for reply in ["T11thread:1;", "T05thread:1;", "X09"] {
+            let (mut child, mut backend, mut peer) = interrupted_wait();
+            let s = &mut backend.sessions[0];
+            let root = ProcessHandle(s.id);
+            let expired = s.wake_deadline.unwrap() + Duration::from_millis(1);
+            packet(&mut peer, reply);
+            s.rsp.buffer_test_packets(1);
+            rsp::F306_HOOK.with(|hook| {
+                hook.replace(Some(Box::new(move |event| {
+                    if let rsp::F306Event::Drained(body) = event {
+                        assert_eq!(body, reply.as_bytes());
+                        crate::clock::NOW_CALLBACK.with(|slot| {
+                            slot.replace(Some(Box::new(move || expired)));
+                        });
+                    }
+                    Ok(())
+                })));
+            });
+            let err = if quiesce {
+                backend.quiesce(root).err()
+            } else {
+                backend.poll_event(Duration::from_millis(50)).err()
+            };
+            rsp::F306_HOOK.with(|hook| hook.replace(None));
+            crate::clock::NOW_CALLBACK.with(|slot| assert!(slot.replace(None).is_some()));
+            let mut s = backend.sessions.pop().unwrap();
+            child.child.kill().unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut wire = Vec::new();
+                let mut byte = [0];
+                while peer.read(&mut byte).unwrap() != 0 {
+                    wire.push(byte[0]);
+                    if wire == b"$k#6b" {
+                        packet(&mut peer, "X09");
+                    }
+                }
+                wire
+            });
+            let report = s.ordered_teardown();
+            child.reaped = s.reaped;
+            drop(s);
+            let wire = worker.join().unwrap();
+            eprintln!("fork: quiesce={quiesce} drained={reply} err={err:?} wire={wire:?} cleanup={report:?}");
+            passed &= err.is_some_and(|e| {
+                e.to_string()
+                    .contains("park wait4: wake stop deadline expired")
+            }) && backend.events.is_empty()
+                && backend.quiesced_stops.is_empty()
+                && (if reply == "X09" {
+                    wire.is_empty()
+                } else {
+                    wire == b"$k#6b"
+                })
+                && !report.unconfirmed
+                && !report.timed_out
+                && report.steps.contains(&TeardownStep::TracerReaped(true))
+                && report.steps.contains(&TeardownStep::TraceeReaped(true));
+        }
+    }
+    assert!(passed, "fork: cleanup lost a decoded reply");
 }

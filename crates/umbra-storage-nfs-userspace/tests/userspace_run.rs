@@ -10610,9 +10610,17 @@ fn slate_c10_10_fork_helper_refusal() {
     // Delivery::Fork and WaitPlan::Park arms match 82428073 byte for byte.
     // The routed refusal and writer reopen were observed again with the same
     // runtime-witness limitation.
+    // Since 6f917432, single_thread validates distinct nonzero thread IDs and
+    // reports the caller and first reply even if the register read fails.
+    // Delivery::Fork passes the syscall number before the memory snapshot;
+    // the rest of that arm is byte-identical. WaitPlan::Park adds test output
+    // and admits selected local waits before the numbered guard. The waiting
+    // assignment and signal probe after it are byte-identical.
+    // Teardown's own interrupt handling now matches master again.
+    // A buffered T11 can settle an inherited interrupt before k.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("52494e875ae039c95cf0a7d272112008873ffad79daabac14e62804c7b8383e8"),
+        Some("bbfa6a9819cdbeeb837d9e9ccba4ecaa99ed8e7e81e7dc2a06f3e0bdb98906cc"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -10644,10 +10652,7 @@ fn slate_c10_10_fork_helper_refusal() {
         })
         .expect("guard test executable");
     let guard = slate_bounded(
-        Command::new(executable).args([
-            "the_fork_and_park_paths_still_refuse_a_multithreaded_tracee",
-            "--nocapture",
-        ]),
+        Command::new(executable).args(["fork_and_unqualified_park_still_refuse", "--nocapture"]),
         &evidence.join("guard"),
     );
     assert!(guard.status.success());

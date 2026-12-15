@@ -1,0 +1,242 @@
+//! Waits held at an armed entry site. The kernel still supplies every answer.
+use super::*;
+
+pub(super) fn admits(local: bool, number: u64, wanted: i32, options: u64) -> bool {
+    local && number == 7 && wanted > 0 && options as u32 == 0
+}
+
+// Session indices are permanent, including after child retirement. A positive
+// PID selects one unreaped child. Competing callers all go back to the kernel
+// after its exit, one at a time, including those that will receive ECHILD.
+#[cfg_attr(all(test, feature = "test-park-order"), derive(Default))]
+pub(super) struct Wait {
+    pub(super) child: usize,
+    pub(super) ready: bool,
+    exec: u64,
+    call: [u64; 6],
+}
+
+fn call(regs: &RegisterSet) -> Result<[u64; 6]> {
+    Ok([
+        get(regs, PC)?,
+        get(regs, 16)?,
+        get(regs, 0)?,
+        get(regs, 1)?,
+        get(regs, 2)?,
+        get(regs, 3)?,
+    ])
+}
+
+#[cfg(feature = "test-park-order")]
+pub(super) fn case(name: &str) -> bool {
+    std::env::var("UMBRA_PARK_HELPER").as_deref() == Ok(name)
+}
+
+#[cfg(feature = "test-park-order")]
+pub(super) fn test(name: &str) -> bool {
+    std::env::var("UMBRA_PARK_TEST").as_deref() == Ok(name)
+}
+
+impl Session {
+    pub(super) fn park_wait(
+        &mut self,
+        thread: ThreadId,
+        children: &[usize],
+        regs: &RegisterSet,
+    ) -> Result<()> {
+        let [child] = children else {
+            return Err(unsupported("park: expected one matching child"));
+        };
+        let wait = Wait {
+            child: *child,
+            ready: false,
+            exec: self.exec_generation,
+            call: call(regs)?,
+        };
+        if self.parked.insert(thread, wait).is_some() {
+            return Err(unsupported("park: duplicate waiter"));
+        }
+        #[cfg(feature = "test-park-order")]
+        eprintln!(
+            "fork: saved tid={} pc={:x} task={:?} exec={}",
+            thread.0.native_id,
+            get(regs, PC)?,
+            self.id,
+            self.exec_generation
+        );
+        #[cfg(feature = "signal-witness")]
+        self.signal_probe("park")?;
+        self.continue_run()
+    }
+
+    pub(super) fn ready_waiter(&self) -> Option<ThreadId> {
+        self.parked
+            .iter()
+            .find_map(|(&thread, wait)| wait.ready.then_some(thread))
+    }
+
+    pub(super) fn can_wake(&self) -> bool {
+        self.pending.is_empty()
+            && self.returned_syscall.is_none()
+            && self.entry.is_empty()
+            && !self.signals.pending()
+            && !self.signals.closed()
+            && self.spawn.is_none()
+            && self.script.is_none()
+    }
+
+    // No default action: the list must be complete, unambiguous and fit a
+    // single send. Never split the resume or fall back to a general continue.
+    pub(super) fn sibling_actions(
+        &mut self,
+        signal: Option<(ThreadId, i32)>,
+    ) -> Result<Option<String>> {
+        let mut ids = std::collections::BTreeSet::new();
+        for page in 0..=64 {
+            let raw = self.rsp.request(if page == 0 {
+                "qfThreadInfo"
+            } else {
+                "qsThreadInfo"
+            })?;
+            if raw == "l" {
+                break;
+            }
+            if page == 64 {
+                return Err(unsupported("park: incomplete thread list"));
+            }
+            for id in raw
+                .strip_prefix('m')
+                .ok_or_else(|| unsupported("park: unexpected thread list"))?
+                .split(',')
+            {
+                if !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(unsupported("park: invalid thread id"));
+                }
+                let n = rsp::number(id)?;
+                if n == 0 || !ids.insert(tid(n, self.id.0.generation)) {
+                    return Err(unsupported("park: invalid thread list"));
+                }
+            }
+        }
+        for waiter in self.parked.keys() {
+            if !ids.remove(waiter) {
+                return Err(unsupported("park: waiter missing"));
+            }
+        }
+        let mut cmd = String::from("vCont");
+        if let Some((thread, sig)) = signal {
+            if !ids.remove(&thread) {
+                return Err(unsupported("park: missing signal owner"));
+            }
+            cmd.push_str(&format!(";C{sig:02x}:{:x}", thread.0.native_id));
+        }
+        for thread in ids {
+            cmd.push_str(&format!(";c:{:x}", thread.0.native_id));
+        }
+        if cmd.len() > 1024 {
+            return Err(unsupported("park: oversize wait resume"));
+        }
+        Ok((cmd != "vCont").then_some(cmd))
+    }
+
+    fn wake_waiter(&mut self, thread: ThreadId) -> Result<()> {
+        let wait = self
+            .parked
+            .remove(&thread)
+            .ok_or_else(|| unsupported("park: missing owner"))?;
+        #[cfg(feature = "test-park-order")]
+        if case("mt_park_owner_order") {
+            let raw = self.rsp.request("qfThreadInfo")?;
+            let other = raw
+                .trim_start_matches('m')
+                .split(',')
+                .filter_map(|x| rsp::number(x).ok())
+                .find(|x| *x != thread.0.native_id)
+                .ok_or_else(|| unsupported("no sibling"))?;
+            self.thread = tid(other, self.id.0.generation);
+            eprintln!("fork: injection sibling={other}");
+        }
+        #[cfg(feature = "test-park-order")]
+        let selected = if test("mt_park_wrong_owner") {
+            self.thread
+        } else {
+            thread
+        };
+        #[cfg(not(feature = "test-park-order"))]
+        let selected = thread;
+        if selected != thread
+            || wait.exec != self.exec_generation
+            || wait.call != call(&self.regs(selected)?)?
+        {
+            return Err(unsupported(
+                "park: wrong owner before edits or parked call changed",
+            ));
+        }
+        self.return_stop(selected, ReturnKind::Wait)?;
+        #[cfg(feature = "test-park-order")]
+        eprintln!("fork: resume waiter tid={}", thread.0.native_id);
+        Ok(())
+    }
+}
+
+impl MacosTraceBackend {
+    pub(super) fn stop_limit(&self, limit: Instant) -> Result<Instant> {
+        let earliest = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.live.as_ref()?.wake_deadline)
+            .min();
+        match earliest {
+            Some(deadline) if crate::clock::now() >= deadline => {
+                Err(error("park wait4", "wake stop deadline expired"))
+            }
+            Some(deadline) => Ok(deadline.min(limit)),
+            None => Ok(limit),
+        }
+    }
+
+    // Return true when the poller should move on. After sending an interrupt
+    // keep polling this connection: its first stop can be a real sibling trap.
+    pub(super) fn service_waiters(&mut self, index: usize) -> Result<bool> {
+        let s = &mut self.sessions[index];
+        let Some(thread) = s.ready_waiter() else {
+            return Ok(false);
+        };
+        if !s.can_wake() || s.wake_deadline.is_some() {
+            return Ok(false);
+        }
+        if s.stopped {
+            s.wake_waiter(thread)?;
+            return Ok(true);
+        }
+        #[cfg(feature = "test-park-order")]
+        if test("mt_park_wire_order") {
+            s.rsp.wait_readable()?;
+            rsp::wire::arm();
+        }
+        let until = crate::clock::clamp_deadline(
+            operation_deadline(self.deadline, STOP_BUDGET),
+            self.ledger.admission_cutoff()?,
+        )?;
+        s.rsp.wake_interrupt_until(until)?;
+        s.wake_deadline = Some(until);
+        #[cfg(feature = "test-park-order")]
+        {
+            eprintln!("fork: interrupt sent");
+            if case("mt_park_quiesce_race") {
+                self.quiesce(ProcessHandle(self.sessions[0].id))?;
+                return Ok(true);
+            }
+            if case("mt_park_owner_loss") {
+                return Err(unsupported("fork: loss before ack"));
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(feature = "test-park-order")]
+pub(super) fn force_quiesce() -> bool {
+    thread_local! { static FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    case("mt_park_quiesce_before_ready") && !FIRED.replace(true)
+}

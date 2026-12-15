@@ -7,6 +7,8 @@ edition.workspace = true
 publish = false
 
 [features]
+# Forced stop ordering for the native qualification fixtures.
+test-park-order = []
 # Deterministic signal-state witnesses; absent from production builds.
 signal-witness = []
 # Qualification-only allocation witnesses; no fault injection.

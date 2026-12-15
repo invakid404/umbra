@@ -102,6 +102,8 @@ pub struct Rsp {
     buffer: Vec<u8>,
     no_ack: bool,
     request_active: bool,
+    interrupt: Option<Interrupt>,
+    teardown_packet: Option<String>,
     stop_evidence: bool,
     deadline: Option<Instant>,
     setup_deadline: Option<Instant>,
@@ -213,6 +215,16 @@ fn discover_debugserver_owned(
             .join("Library/PrivateFrameworks/LLDB.framework/Resources/debugserver"),
     )
 }
+// A stop already on the wire can race an interrupt. Only the very next
+// register request may receive a second copy of that exact trap, or of
+// SIGCHLD when child exit triggered the parked waiter's interrupt.
+enum Interrupt {
+    Waiting,
+    Waking,
+    Repeat(String),
+    Racing,
+}
+
 impl Rsp {
     fn managed_cutoff(&self) -> Result<Option<u64>> {
         self.ownership
@@ -443,6 +455,8 @@ impl Rsp {
             buffer: Vec::new(),
             no_ack: false,
             request_active: false,
+            interrupt: None,
+            teardown_packet: None,
             stop_evidence: false,
             deadline,
             setup_deadline: Some(limit),
@@ -661,6 +675,9 @@ impl Rsp {
         if self.deadline.is_some_and(|d| crate::clock::now() >= d) {
             return Err(error("watchdog", "session deadline expired"));
         }
+        if !body.starts_with("g;thread:") && matches!(self.interrupt, Some(Interrupt::Repeat(_))) {
+            self.interrupt = Some(Interrupt::Racing);
+        }
         let mut escaped = Vec::new();
         for b in body.bytes() {
             if matches!(b, b'$' | b'#' | b'}' | b'*') {
@@ -674,17 +691,56 @@ impl Rsp {
         let mut packet = vec![b'$'];
         packet.extend(escaped);
         packet.extend(format!("#{sum:02x}").bytes());
-        self.write_packet(&packet, self.limit(Duration::from_secs(2)))
+        self.write_packet(&packet, self.limit(Duration::from_secs(2)))?;
+        if body == "c" || body.starts_with('C') || body.starts_with("vCont;") {
+            self.interrupt = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn interrupt_outstanding(&self) -> bool {
+        self.interrupt.is_some()
     }
     #[allow(dead_code)]
     pub fn interrupt(&mut self) -> Result<()> {
         self.interrupt_until(self.limit(Duration::from_secs(2)))
     }
     pub fn interrupt_until(&mut self, limit: Instant) -> Result<()> {
-        self.write_packet(&[3], limit.min(self.limit(Duration::from_secs(2))))
+        self.write_packet(&[3], limit.min(self.limit(Duration::from_secs(2))))?;
+        self.interrupt = Some(Interrupt::Waiting);
+        Ok(())
+    }
+    pub fn wake_interrupt_until(&mut self, limit: Instant) -> Result<()> {
+        self.interrupt_until(limit)?;
+        self.interrupt = Some(Interrupt::Waking);
+        Ok(())
+    }
+    #[cfg(feature = "test-park-order")]
+    pub fn wait_readable(&mut self) -> Result<()> {
+        if self.buffer.is_empty()
+            && !self.ready(libc::POLLIN, self.limit(Duration::from_secs(2)), false)?
+        {
+            return Err(error("fork: quiesce", "no readable stop"));
+        }
+        eprintln!("fork: server readable before interrupt");
+        Ok(())
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<String>> {
-        self.poll_until(self.limit(timeout))
+        let packet = self.poll_until(self.limit(timeout))?;
+        if let (Some(kind @ (Interrupt::Waiting | Interrupt::Waking)), Some(stop)) = (
+            &self.interrupt,
+            packet.as_deref().filter(|s| !s.starts_with('O')),
+        ) {
+            self.interrupt = match stop.get(..3) {
+                Some("T05") => Some(Interrupt::Repeat(stop.to_owned())),
+                Some("T14") if matches!(kind, Interrupt::Waking) => {
+                    Some(Interrupt::Repeat(stop.to_owned()))
+                }
+                Some("T11" | "S11") => None,
+                _ => Some(Interrupt::Racing),
+            };
+        }
+        Ok(packet)
     }
     /// `poll` against an explicit limit. Teardown reads through this with its
     /// own bound, because the session deadline may already have expired (the
@@ -881,6 +937,18 @@ impl Rsp {
             if reply.starts_with('O') && reply != "OK" {
                 continue;
             }
+            #[cfg(feature = "test-park-order")]
+            wire::observe(body, &reply);
+            // Read the actual reply under the same deadline, without resending.
+            if body.starts_with("g;thread:") {
+                if let Some(Interrupt::Repeat(stop)) = &self.interrupt {
+                    if stop == &reply {
+                        self.interrupt = None;
+                        continue;
+                    }
+                    self.interrupt = Some(Interrupt::Racing);
+                }
+            }
             return Ok(reply);
         }
     }
@@ -915,8 +983,17 @@ impl Rsp {
             .map_err(std::io::Error::other)
     }
 
+    /// Expiry can win after poll drained a frame. Give cleanup the decoded
+    /// packet before any later bytes, using its usual identity checks.
+    pub(crate) fn handoff_to_teardown(&mut self, packet: Option<String>) {
+        self.teardown_packet = packet;
+    }
+
     /// Consume only bytes already available, retaining incomplete packets.
     pub(crate) fn teardown_read_buffered(&mut self) -> TeardownRead {
+        if let Some(packet) = self.teardown_packet.take() {
+            return TeardownRead::Packet(packet);
+        }
         match self.poll_packets(crate::clock::now() + Duration::from_millis(1), true) {
             Ok(Some(packet)) => TeardownRead::Packet(packet),
             Ok(None) => TeardownRead::Quiet,
@@ -1040,6 +1117,8 @@ impl Rsp {
                 buffer: Vec::new(),
                 no_ack: true,
                 request_active: false,
+                interrupt: None,
+                teardown_packet: None,
                 stop_evidence: false,
                 deadline: None,
                 setup_deadline: None,
@@ -1861,6 +1940,8 @@ mod poll_bound_tests {
             buffer: Vec::new(),
             no_ack: true,
             request_active: false,
+            interrupt: None,
+            teardown_packet: None,
             stop_evidence: false,
             deadline: Some(crate::clock::now() + Duration::from_secs(2)),
             setup_deadline: None,
@@ -1920,6 +2001,8 @@ mod early_packet_test {
             buffer: vec![],
             no_ack: true,
             request_active: false,
+            interrupt: None,
+            teardown_packet: None,
             stop_evidence: false,
             deadline: None,
             setup_deadline: None,
@@ -1941,4 +2024,52 @@ mod early_packet_test {
 #[cfg(test)]
 thread_local! {
     pub(crate) static WATCHDOG_READY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
+#[cfg(feature = "test-park-order")]
+pub(crate) mod wire {
+    use std::cell::RefCell;
+    enum Phase {
+        Off,
+        Armed,
+        Queued(String),
+        Repeated,
+        Complete,
+    }
+    thread_local! { static STATE: RefCell<Phase> = const { RefCell::new(Phase::Off) }; }
+    pub fn arm() {
+        STATE.set(Phase::Armed);
+    }
+    pub fn qualify(run: impl FnOnce()) {
+        arm();
+        run();
+        let complete = matches!(STATE.replace(Phase::Off), Phase::Complete);
+        eprintln!("fork: register reply after repeat complete={complete}");
+        assert!(complete);
+    }
+    pub fn armed() -> bool {
+        STATE.with_borrow(|s| matches!(s, Phase::Armed))
+    }
+    pub fn queued(stop: &str) {
+        if armed() {
+            eprintln!("fork: quiesce received {:?}", stop.get(..3));
+            assert!(stop.starts_with("T05"));
+            STATE.set(Phase::Queued(stop.to_owned()));
+        }
+    }
+    pub fn observe(body: &str, reply: &str) {
+        STATE.with_borrow_mut(|phase| match phase {
+            Phase::Queued(stop) => {
+                eprintln!("fork: request={body} exact repeat={}", reply == stop);
+                assert!(body.starts_with("g;thread:") && reply == stop);
+                *phase = Phase::Repeated;
+            }
+            Phase::Repeated => {
+                eprintln!("fork: request={body} empty reply={}", reply.is_empty());
+                assert!(body.starts_with("g;thread:") && reply.is_empty());
+                *phase = Phase::Complete;
+            }
+            _ => {}
+        });
+    }
 }

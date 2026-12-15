@@ -148,8 +148,20 @@ fn fixture_argv_locked(
     let shadow = root.join(host.strip_prefix("/").unwrap());
     assert!(!host.exists(), "fixture host output already exists");
     assert!(!shadow.exists(), "fixture shadow output already exists");
+    #[cfg(feature = "test-park-order")]
+    let mut write_open = None;
+    #[cfg(feature = "test-park-order")]
+    let timeout_ms = if case == "mt_park_opt_in_expiry" {
+        4000
+    } else {
+        25_000
+    };
+    #[cfg(not(feature = "test-park-order"))]
+    let timeout_ms = 25_000;
     let mut tracer = MacosTraceBackend::new(Options {
-        timeout_ms: Some(25_000),
+        timeout_ms: Some(timeout_ms),
+        #[cfg(feature = "test-park-order")]
+        twin_cache: std::env::var_os("UMBRA_PARK_CACHE").map(PathBuf::from),
         ..Options::default()
     });
     let process = tracer
@@ -159,7 +171,13 @@ fn fixture_argv_locked(
             environment: vec![],
             cwd: byte_path(&std::env::current_dir().unwrap()),
             policy: LaunchPolicy {
-                persistence: PersistencePolicy::LocalDevelopment,
+                persistence: if cfg!(feature = "test-park-order")
+                    && case == "mt_nonlocal_park_refused"
+                {
+                    PersistencePolicy::NfsClientFsync
+                } else {
+                    PersistencePolicy::LocalDevelopment
+                },
                 inherited_fds: vec![TracedFd(0), TracedFd(1), TracedFd(2)],
                 // Not a routed launch: no interposer, no descriptor fence.
                 interpose: false,
@@ -222,6 +240,14 @@ fn fixture_argv_locked(
                             }
                             DarwinArm64Abi.apply_rewrite(&mut registers, &plan).unwrap();
                             tracer.set_registers(thread, &registers).unwrap();
+                            #[cfg(feature = "test-park-order")]
+                            if case.starts_with("mt_park_") {
+                                eprintln!(
+                                    "fork: open pid={} tid={}",
+                                    task.0.native_id, thread.0.native_id
+                                );
+                                assert!(write_open.replace(thread).is_none());
+                            }
                             opens += 1;
                         }
                     }
@@ -279,6 +305,54 @@ fn fixture_argv_locked(
                 }
                 Some(thread)
             }
+            #[cfg(feature = "test-park-order")]
+            TraceEvent::SyscallExit {
+                thread, outcome, ..
+            } if write_open.is_some() => {
+                eprintln!("fork: open return tid={} {outcome:?}", thread.0.native_id);
+                assert_eq!(write_open.take(), Some(thread));
+                assert!(matches!(outcome, OperationOutcome::Success { .. }));
+                Some(thread)
+            }
+            #[cfg(feature = "test-park-order")]
+            TraceEvent::ScriptLookup { thread, .. } if case == "mt_park_failed_exec" => {
+                eprintln!("fork: failed exec lookup");
+                tracer
+                    .resume(ResumeCommand {
+                        thread,
+                        mode: ResumeMode::ScriptBase(ScriptView::Base),
+                        signal: None,
+                    })
+                    .unwrap();
+                None
+            }
+            #[cfg(feature = "test-park-order")]
+            TraceEvent::Signal {
+                thread,
+                signal,
+                token,
+                ..
+            } if case == "mt_park_signal_resume" => {
+                let command = || ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Signal(token),
+                    signal: Some(signal),
+                };
+                tracer.resume(command()).unwrap();
+                let replay = tracer.resume(command());
+                eprintln!("fork: signal replay={replay:?}");
+                assert!(replay.is_err());
+                None
+            }
+            #[cfg(feature = "test-park-order")]
+            TraceEvent::Exit { task, status }
+                if case.starts_with("mt_park_") && task != process.0 =>
+            {
+                eprintln!("fork: child exit pid={} {status:?}", task.0.native_id);
+                assert_eq!(status, ExitStatus::Code(37));
+                live -= 1;
+                None
+            }
             TraceEvent::SyscallExit { thread, .. } => {
                 // Non-rewritten (read-only) opens legitimately return errors
                 // (files missing under this test harness); the target write
@@ -326,6 +400,31 @@ fn fixture_argv_locked(
             ))),
             "{case}: the orphaned child was not admitted as TracerReportedExit: {reports:?}"
         );
+    }
+    #[cfg(feature = "test-park-order")]
+    if case.starts_with("mt_park_") {
+        let count = match case {
+            "mt_park_stub_contention" => 2,
+            "mt_park_quiesce_race"
+            | "mt_park_mediated_sibling"
+            | "mt_park_edit"
+            | "mt_park_absorbed_signal"
+            | "mt_park_child_first_call"
+            | "mt_park_spawn" => 1,
+            _ => 0,
+        };
+        eprintln!("fork: write opens={opens} pending={write_open:?}");
+        assert_eq!(opens, count);
+        assert!(write_open.is_none());
+        for suffix in ["", ".2"].iter().take(count) {
+            assert!(!PathBuf::from(format!("{}{suffix}", host.display())).exists());
+            assert_eq!(
+                std::fs::read(format!("{}{suffix}", shadow.display())).unwrap(),
+                b"ok"
+            );
+        }
+        eprintln!("fork: shadow-only={count}");
+        return;
     }
     assert!(opens > 0);
     assert!(!host.exists(), "MISSED {case}: host output exists");
@@ -402,20 +501,15 @@ fn argv0_check() {
 // ---------------------------------------------------------------------------
 // Multithreaded cases, on the dispatch paths `single_thread()` does not gate.
 //
-// `Session::single_thread` is called from exactly two places -- the
-// `Delivery::Fork` and `WaitPlan::Park` arms of `Session::intercept`. Four arms
-// are ungated, and they do **not** all touch the slots. Per arm, read off
-// `native.rs` rather than generalised -- a generalisation is what put a false
-// claim in this crate's README on the first pass. Symbols rather than line
-// numbers: this table first carried line numbers, and they had rotted by the
-// time the window it describes was closed.
+// Fork always checks for one thread. Park checks unless `park::admits`
+// permits a local wait. Neither kind of park opens a window until wake.
 //
 //   | arm            | gated | `Session::entry` | `Session::pending`          |
 //   |----------------|-------|------------------|-----------------------------|
 //   | `Namespace`    | no    | set at the entry | one hop later, via `resume`  |
 //   | `Fork`         | YES   | --               | `return_stop`               |
 //   | `Wait`+`Poll`  | no    | --               | -- (neither slot)           |
-//   | `Wait`+`Park`  | YES   | --               | -- (sets `s.waiting` only)  |
+//   | `Wait`+`Park`  | varies| --               | -- (`parked` or `waiting`)  |
 //   | `Wait`+`Native`| no    | --               | `return_stop`               |
 //   | `Exec`         | no    | --               | `return_stop`               |
 //
@@ -432,14 +526,8 @@ fn argv0_check() {
 // thread, so no sibling is running to enter it. They pass; they are kept
 // because the window is what they exist to hold shut.
 //
-// **`WaitPlan::Native` is a third ungated `return_stop` caller and no fixture
-// here drives it.** Stated rather than left to be inferred from the two cases
-// below. It writes `pending` exactly as `Exec` does, so slice 0 recorded it as
-// *expected to collide* the way `mt_spawn` then did -- and that prediction has
-// been overtaken rather than confirmed: `mt_spawn` no longer collides, because a
-// thread inside a return window is the only thread running, and the same reason
-// covers this arm. It is still unmeasured, so nothing here rests on it, and a
-// case for it belongs with the follow-up issue.
+// `WaitPlan::Native` also opens a return window. The separate parked-wait
+// cases check the kernel's ECHILD answer after the successful reap.
 // ---------------------------------------------------------------------------
 
 /// A second destination alongside the one `fixture_argv` owns.
@@ -851,6 +939,12 @@ fn mt_fixture(case: &str, option: &str, first: &[u8], second: &[u8]) {
 /// before the guard existed, one before the guard tracked what it owned.
 #[test]
 fn mt_write() {
+    #[cfg(feature = "test-park-order")]
+    if std::env::var_os("UMBRA_FORCE_DUPLICATE").is_some() {
+        return MacosTraceBackend::qualify_duplicate_stop(|| {
+            mt_fixture("mt-write", "--mt-write", b"one\n", b"two\n");
+        });
+    }
     mt_fixture("mt-write", "--mt-write", b"one\n", b"two\n")
 }
 
@@ -916,10 +1010,8 @@ fn mt_write() {
 /// discriminate them, and saying it did would be the prediction this paragraph
 /// replaced, made twice.
 ///
-/// The case does not reap its child. A blocking wait over a live child is
-/// `WaitPlan::Park`, which `single_thread()` does gate, so reaping would refuse
-/// the run before the spawn had been measured; the harness's own loop sees the
-/// child exit instead.
+/// This case leaves the child exit to the harness. `mt_park_spawn` separately
+/// checks a positive-PID wait through syscall 7 with a live sibling.
 ///
 /// **One measured side effect, and the harness contains it.** The tripwire fired
 /// after the `posix_spawn` syscall had already run, so the child existed, was
@@ -2671,3 +2763,47 @@ fn twinsign_round3_interp_only() {
 fn twinsign_round3_directory() {
     twinsign::view("directory", false);
 }
+
+#[cfg(feature = "test-park-order")]
+#[path = "support/park.rs"]
+mod park;
+
+#[cfg(feature = "test-park-order")]
+macro_rules! parked_waits {
+    ($($name:ident),*) => { $(
+        #[test]
+        fn $name() { park::run(stringify!($name)); }
+    )* };
+}
+
+#[cfg(feature = "test-park-order")]
+parked_waits!(
+    mt_park_wait4_pid,
+    mt_park_owner_order,
+    mt_park_sibling_reply,
+    mt_park_mediated_sibling,
+    mt_park_stub_contention,
+    mt_park_child_first_call,
+    mt_park_busy_wake,
+    mt_park_competing,
+    mt_park_many,
+    mt_park_sigchld,
+    mt_park_signal_resume,
+    mt_park_edit,
+    mt_park_absorbed_signal,
+    mt_park_owner_loss,
+    mt_park_quiesce_race,
+    mt_park_failed_exec,
+    mt_park_spawn,
+    mt_park_exec,
+    mt_park_exit,
+    mt_park_opt_in_expiry,
+    mt_fork_refused,
+    mt_nonlocal_park_refused,
+    mt_park_any_refused,
+    mt_park_nocancel_refused,
+    mt_park_quiesce_before_ready,
+    mt_park_wire_order,
+    mt_park_wrong_owner,
+    single_thread_park_legal
+);
