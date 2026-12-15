@@ -11011,7 +11011,7 @@ fn slate_tokio_records(bytes: &[u8], case: &str) {
 // ---------------------------------------------------------------------------
 
 /// The full E8 request is structurally valid but requests SETSID, which this
-/// slice refuses before its later CHDIR action or any child execution.
+/// routed runs refuse before processing file actions or starting the child.
 const SLATE_SPAWN_REFUSAL: &str = "spawn unsupported attribute SETSID";
 
 /// One case's built fixtures and its evidence directory.
@@ -11515,7 +11515,8 @@ fn slate_spawn_shape(mode: &str, admitted: bool) {
         slate_field(&child, "identity ", "pid")
     );
     let routed = slate_spawn_routed(&spawn, mode, &["child.txt", "parent.txt"]);
-    let refused = routed.run.stderr.contains(SLATE_SPAWN_REFUSAL);
+    let refused = routed.run.stderr.contains(SLATE_SPAWN_REFUSAL)
+        && !routed.run.stderr.contains("spawn unsupported action CHDIR");
     let correct = routed.run.status == Some(0)
         && routed.object("child.txt") == Some(b"CHILD".as_slice())
         && routed.object("parent.txt") == Some(b"PARENT".as_slice());
@@ -12536,7 +12537,7 @@ fn fix_243_refuses_virtual_before_chdir() {
 fn fix_243_refuses_chdir_before_virtual() {
     fix_243_refusal(
         "fix-243-refuse-chdir-before-virtual",
-        "spawn unsupported action CHDIR",
+        "spawn virtual descriptor action",
     );
 }
 #[test]
@@ -13441,7 +13442,7 @@ fn race_alternations(bytes: &[u8]) -> usize {
 
 /// C11-10: E8's full pipe launch in single-threaded C. Natively the whole
 /// composition must be exact; routed, SETSID is refused before authorization
-/// and before the later CHDIR action. A refusal qualifies that boundary only,
+/// even though CHDIR alone is admitted. A refusal qualifies that boundary only,
 /// never composition support.
 #[test]
 fn slate_c11_10_e8_pipe_refusal() {
@@ -13487,7 +13488,8 @@ fn slate_c11_10_e8_pipe_refusal() {
     let ledger = std::fs::read_to_string(spawn.evidence.join("native.ledger.json")).unwrap();
     assert!(ledger.contains(&format!("\"pid\": {pid}")), "{ledger}");
     let routed = slate_spawn_routed(&spawn, "c11-10", &["child.txt"]);
-    let refused = routed.run.stderr.contains(SLATE_SPAWN_REFUSAL);
+    let refused = routed.run.stderr.contains(SLATE_SPAWN_REFUSAL)
+        && !routed.run.stderr.contains("spawn unsupported action CHDIR");
     let exact = refused
         && routed.run.status != Some(0)
         && !routed.run.stderr.contains("finished:")

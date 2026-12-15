@@ -1760,6 +1760,177 @@ fn routed_getcwd_moved_parent_held_directory() {
     assert_eq!(result.unwrap_err().kind, ErrorKind::StaleHandle);
 }
 
+fn spawn_view() -> Fixture {
+    let mut f = Fixture::new(&[(b"dir/leaf/file", b"base")]);
+    f.overlay.set_local_descriptors(false);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.overlay.bind_routed_start(&f.process.cwd).unwrap();
+    f.overlay.inherit_routed_directory(f.process.task, None);
+    f.overlay.set_routed_chdir(true);
+    f
+}
+
+fn start(f: &mut Fixture, path: &[u8]) -> crate::StartingDirectory {
+    let crate::StartLookup::Found(start) = f
+        .overlay
+        .starting_directory(&f.process, &bytes(path), None)
+        .unwrap()
+    else {
+        panic!("expected a directory")
+    };
+    start
+}
+
+#[test]
+fn chdir_mode_matrix() {
+    let mut f = spawn_view();
+    f.overlay.set_routed_chdir(false);
+    assert!(f
+        .overlay
+        .starting_directory(&f.process, &bytes(b"/dir"), None)
+        .is_err());
+    f.overlay.set_routed_chdir(true);
+    assert!(start(&mut f, b"/dir").ancestors.is_some());
+    f.overlay.set_local_descriptors(true);
+    assert!(f
+        .overlay
+        .starting_directory(&f.process, &bytes(b"/dir"), None)
+        .is_err());
+}
+
+#[test]
+fn chdir_neutral_target() {
+    let mut f = spawn_view();
+    let checked = start(&mut f, b"/dir/leaf");
+    assert_eq!(checked.physical.0, bytes(b"/"));
+    assert_eq!(
+        checked.kernel_object,
+        f.overlay
+            .base()
+            .stat(&root(b"").unwrap())
+            .unwrap()
+            .object_id
+    );
+    assert_ne!(checked.kernel_object, checked.object);
+    assert_eq!(checked.logical, bytes(b"/dir/leaf"));
+}
+
+#[test]
+fn chdir_routed_pin_changed() {
+    let mut f = spawn_view();
+    let checked = start(&mut f, b"/dir/leaf");
+    fs::rename(f.base_root.join("dir/leaf"), f.base_root.join("dir/moved")).unwrap();
+    fs::create_dir(f.base_root.join("dir/leaf")).unwrap();
+    let mut child = f.process.task;
+    child.0.native_id += 1;
+    f.overlay.install_routed_directory(child, &checked).unwrap();
+    let pin = f.overlay.working_directories[&child].clone();
+    assert_eq!(
+        f.overlay.verified_directory(&pin).unwrap(),
+        Some(root(b"dir/moved").unwrap())
+    );
+}
+
+#[test]
+fn chdir_pin_deleted() {
+    let mut f = spawn_view();
+    fs::create_dir(f.base_root.join("empty")).unwrap();
+    let checked = start(&mut f, b"/empty");
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    f.run(&rmdir(b"/empty"));
+    let mut child = f.process.task;
+    child.0.native_id += 1;
+    assert!(f.overlay.install_routed_directory(child, &checked).is_err());
+    assert!(!f.overlay.working_directories.contains_key(&child));
+}
+
+#[test]
+fn chdir_ancestor_replaced() {
+    let mut f = spawn_view();
+    let checked = start(&mut f, b"/dir/leaf");
+    fs::create_dir(f.base_root.join("other")).unwrap();
+    fs::rename(f.base_root.join("dir"), f.base_root.join("other/old")).unwrap();
+    fs::create_dir(f.base_root.join("dir")).unwrap();
+    fs::rename(
+        f.base_root.join("other/old/leaf"),
+        f.base_root.join("dir/leaf"),
+    )
+    .unwrap();
+    assert_eq!(
+        f.overlay
+            .install_routed_directory(f.process.task, &checked)
+            .unwrap_err()
+            .kind,
+        ErrorKind::StaleHandle
+    );
+}
+
+#[test]
+fn chdir_copied_origin() {
+    let mut f = spawn_view();
+    let before = start(&mut f, b"/dir");
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    f.run(&FsOp::Mkdir {
+        dir: DirRef::Cwd,
+        path: bytes(b"/dir/made"),
+        mode: 0o755,
+    });
+    assert_eq!(start(&mut f, b"/dir"), before);
+    fs::rename(f.base_root.join("dir"), f.base_root.join("old")).unwrap();
+    fs::create_dir(f.base_root.join("dir")).unwrap();
+    assert_eq!(
+        f.overlay
+            .starting_directory(&f.process, &bytes(b"/dir"), None)
+            .unwrap_err()
+            .kind,
+        ErrorKind::StaleHandle
+    );
+}
+
+#[test]
+fn chdir_routed_search_parent() {
+    let mut f = spawn_view();
+    let checked = start(&mut f, b"/dir");
+    f.overlay
+        .install_routed_directory(f.process.task, &checked)
+        .unwrap();
+    f.process.cwd = checked.logical;
+    fs::rename(f.base_root.join("dir"), f.base_root.join("moved")).unwrap();
+    fs::create_dir(f.base_root.join("dir")).unwrap();
+    assert_eq!(start(&mut f, b"leaf").logical, bytes(b"/moved/leaf"));
+}
+
+#[test]
+fn chdir_component_access() {
+    let mut f = spawn_view();
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    f.run(&FsOp::Mkdir {
+        dir: DirRef::Cwd,
+        path: bytes(b"/closed"),
+        mode: 0o600,
+    });
+    let answer = f
+        .overlay
+        .starting_directory(&f.process, &bytes(b"/closed/../dir"), None);
+    if rustix::process::geteuid().is_root() {
+        assert_eq!(answer.unwrap_err().kind, ErrorKind::UnsupportedCapability);
+    } else {
+        assert_eq!(answer.unwrap(), crate::StartLookup::Denied);
+    }
+}
+
 #[test]
 fn chdir_origin_and_pending_operation() {
     let mut f = Fixture::new(&[(b"dir/file", b"data")]);

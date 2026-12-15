@@ -671,6 +671,30 @@ fn run_budget(
 }
 
 #[test]
+fn chdir_mode_matrix() {
+    use RunPersistence::{LocalDevelopment, NfsClientFsync};
+    for (policy, interpose, local, routed) in [
+        (LocalDevelopment, false, true, false),
+        (LocalDevelopment, true, false, false),
+        (NfsClientFsync, false, false, false),
+        (NfsClientFsync, true, false, true),
+    ] {
+        let budget = run_budget(
+            interpose,
+            policy,
+            Duration::from_secs(1),
+            BytePath::new(b"/".to_vec()).unwrap(),
+            umbra_core::Architecture::Aarch64,
+            "test".into(),
+        );
+        assert_eq!(
+            (budget.local_descriptors, budget.routed_chdir),
+            (local, routed)
+        );
+    }
+}
+
+#[test]
 fn review_local_descriptor_policy_requires_local_development() {
     let config = |physical_path: Option<&str>, persistence| {
         run_budget(

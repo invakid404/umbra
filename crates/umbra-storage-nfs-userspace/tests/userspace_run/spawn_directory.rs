@@ -314,6 +314,7 @@ fn directory_case(case: &'static str) {
         "{case}: {}",
         routed.run.stderr
     );
+    eprintln!("routed: directory-{case} verified");
 }
 
 macro_rules! directory_cases {

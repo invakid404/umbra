@@ -2965,6 +2965,9 @@ mod tests {
             message: umbra_core::SpawnDirectories,
         ) -> Result<()> {
             assert!(!message.paths.is_empty());
+            if message.paths[0].original == b"/fail-prepare" {
+                return Err(ofd_error("forced preparation failure"));
+            }
             Ok(())
         }
         fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
@@ -3401,6 +3404,63 @@ mod tests {
                 table_generation: sequence,
             },
         )
+    }
+
+    fn routed_spawn() -> Supervisor {
+        let mut s = supervisor();
+        let mut budget = routed_budget(4096);
+        budget.routed_chdir = true;
+        s.budget = Some(budget);
+        s
+    }
+
+    #[test]
+    fn chdir_mixed_virtual_order() {
+        use SpawnAction::{Chdir, Dup2};
+        for actions in [
+            vec![Chdir(b"/new".to_vec()), Dup2(4096, 1)],
+            vec![Dup2(4096, 1), Chdir(b"/new".to_vec())],
+        ] {
+            let mut s = routed_spawn();
+            s.process_mut(task(1))
+                .unwrap()
+                .context
+                .fds
+                .insert(TracedFd(4096), routed_file(false));
+            let (request, _) = directory_request(&s, 1, actions);
+            assert!(s
+                .dispatch(request)
+                .unwrap_err()
+                .to_string()
+                .contains("spawn virtual descriptor action"));
+        }
+    }
+
+    #[test]
+    fn chdir_unverified_parent() {
+        let mut s = routed_spawn();
+        s.unverified_cwd.insert(task(1));
+        let (request, _) = directory_request(&s, 1, vec![SpawnAction::Chdir(b"sub".to_vec())]);
+        assert_eq!(
+            s.dispatch(request).unwrap_err().kind,
+            ErrorKind::StaleHandle
+        );
+    }
+
+    #[test]
+    fn chdir_forced_prepare_failure() {
+        let mut s = routed_spawn();
+        let old = s.process(task(1)).unwrap().context.cwd.clone();
+        let (request, _) =
+            directory_request(&s, 1, vec![SpawnAction::Chdir(b"/fail-prepare".to_vec())]);
+        assert!(s
+            .dispatch(request)
+            .unwrap_err()
+            .to_string()
+            .contains("forced preparation failure"));
+        assert_eq!(s.process(task(1)).unwrap().context.cwd, old);
+        assert_eq!(s.live, 1);
+        assert!(s.process(task(1)).unwrap().children.is_empty());
     }
 
     #[test]
