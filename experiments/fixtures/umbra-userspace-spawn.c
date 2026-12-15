@@ -626,8 +626,6 @@ static int refused_plan(const char *mode, const char *root, const char *helper) 
         rc = add(&actions, port, 100);
     } else if (!strcmp(mode, "fix-243-refuse-setsid"))
         rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-    else if (!strcmp(mode, "fix-243-refuse-setpgroup"))
-        rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
     else if (!strcmp(mode, "fix-243-refuse-resetids"))
         rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_RESETIDS);
     else if (!strcmp(mode, "fix-243-refuse-open"))

@@ -326,6 +326,12 @@ the same caller launches `echo`; a failed spawn must leave no child. The
 
 ## Packed-spawn fixtures
 
+`routed-group.c` compares the group a child requests with the one it gets.
+It checks a new group, the caller's group, a held sibling's group and an
+absent group. The routed harness checks the child's writes independently,
+including after the parent's pipe closes, and checks teardown while a child
+is held. The plain control starts a child without SETPGROUP.
+
 `umbra-userspace-spawn.c` and its separate child fixture exercise the experimental
 exact-profile packed-spawn subset: initialized attributes, signal policy,
 ordered kernel pipe actions, CLOEXEC_DEFAULT, kernel-error recovery and precise

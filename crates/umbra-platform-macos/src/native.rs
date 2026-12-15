@@ -45,7 +45,11 @@ fn tid(id: u64, generation: u64) -> ThreadId {
         generation,
     })
 }
-struct Task(u32, Option<umbra_platform::shutdown::Reservation>);
+struct Task(
+    u32,
+    Option<umbra_platform::shutdown::Reservation>,
+    Option<(u64, u64)>,
+);
 impl Task {
     fn acquire_owned(pid: i32, slot: umbra_platform::shutdown::Reservation) -> Result<Self> {
         let mut task = match Self::acquire(pid) {
@@ -64,9 +68,8 @@ impl Task {
             birth: None,
         })?;
         task.1 = Some(slot.clone());
-        slot.capture_birth(
-            bsd_info(pid).map(|info| (info.pbi_start_tvsec, info.pbi_start_tvusec)),
-        )?;
+        task.2 = bsd_info(pid).map(|info| (info.pbi_start_tvsec, info.pbi_start_tvusec));
+        slot.capture_birth(task.2)?;
         Ok(task)
     }
     fn writable_pid_slot(&self, pointer: u64) -> bool {
@@ -108,7 +111,7 @@ impl Task {
                 "task_for_pid",
             )?;
         }
-        Ok(Self(port, None))
+        Ok(Self(port, None, None))
     }
     fn read(&self, address: u64, out: &mut [u8]) -> Result<()> {
         if out.len() > MAX_IO_BYTES || address.checked_add(out.len() as u64).is_none() {
@@ -611,6 +614,8 @@ struct SpawnInFlight {
     region: Option<u64>,
     twin: PathBuf,
     child: Option<usize>,
+    #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+    cancel_before_attach: bool,
 }
 impl Drop for SpawnInFlight {
     fn drop(&mut self) {
@@ -708,6 +713,8 @@ struct Session {
     /// at attach while it is alive. The ordered teardown's SZOMB evidence only
     /// counts when a later lookup returns this same identity (#186).
     birth: Option<(u64, u64)>,
+    /// An absent PID cannot resolve a missing or contradictory spawn identity.
+    birth_untrusted: bool,
     /// Set once [`Session::ordered_teardown`] has run, so `Drop` does not
     /// run it a second time.
     torn_down: bool,
@@ -897,6 +904,17 @@ impl Session {
         #[cfg(any(test, feature = "retirement-witness"))]
         crate::ownership::task(pid as u64, &task);
         let birth = bsd_info(pid).map(|info| (info.pbi_start_tvsec, info.pbi_start_tvusec));
+        #[cfg(all(
+            feature = "mutation-probe-spawn-lifecycle",
+            feature = "shutdown-witness"
+        ))]
+        let birth = if parent.is_some()
+            && std::env::var("UMBRA_GROUP_PHASE").as_deref() == Ok("setup-conflict")
+        {
+            task.2.map(|(sec, us)| (sec, us ^ 1))
+        } else {
+            birth
+        };
         ownership.tracee.capture_birth(birth)?;
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         if parent.is_some() {
@@ -980,6 +998,7 @@ impl Session {
             reaped: false,
             birth,
             torn_down: false,
+            birth_untrusted: false,
             exit_evidence: None,
             exit_report: None,
             exec_generation: 0,
@@ -2131,7 +2150,7 @@ fn traced_stub_site(name: &str, number: u64) -> Result<u64> {
     // Strip arm64e function pointer authentication; only inspect local executable memory.
     let start = (ptr as u64) & 0x0000_ffff_ffff_ffff;
     let mut code = [0; 96];
-    let me = Task(unsafe { mach_task_self() }, None);
+    let me = Task(unsafe { mach_task_self() }, None, None);
     let result = me.read(start, &mut code);
     std::mem::forget(me);
     result?;
@@ -2218,6 +2237,12 @@ impl Session {
         let Some(owner) = self.ownership.take() else {
             return;
         };
+        if self.birth_untrusted {
+            let _ = owner
+                .tracee
+                .unconfirmed("stopped child birth not established");
+            return;
+        }
         if let Some(evidence) = &self.exit_evidence {
             if self.parent.is_some() || self.reaped {
                 let _ = owner
@@ -2290,6 +2315,7 @@ pub struct MacosTraceBackend {
     spawn_sequence: u64,
     spawn_profile: SpawnQualification,
     local_development: bool,
+    routed_group: bool,
     launch_view: bool,
     options: Options,
     sessions: Vec<Session>,
@@ -2383,6 +2409,7 @@ impl MacosTraceBackend {
             spawn_sequence: 0,
             spawn_profile: SpawnQualification::default(),
             local_development: false,
+            routed_group: false,
             launch_view: false,
             options,
             sessions: vec![],
@@ -2439,6 +2466,7 @@ impl MacosTraceBackend {
             .map_err(|_| unsupported("spawn malformed packed descriptor"))?;
         let snapshot = spawn::decode_for_mode(
             self.local_development,
+            self.routed_group,
             layout,
             &descriptor,
             |address, output| s.task.read(address, output),
@@ -2511,6 +2539,8 @@ impl MacosTraceBackend {
             region: None,
             twin,
             child: None,
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            cancel_before_attach: false,
         });
         preparation.spawned = true;
         self.events
@@ -3025,6 +3055,7 @@ impl MacosTraceBackend {
         self.launched = true;
         // Same policy as the supervisor's local_descriptors flag. All
         // descendants of this launch share this backend.
+        self.routed_group = spawn::routed_group(spec.policy.persistence, spec.policy.interpose);
         self.local_development =
             crate::spawn::local_development(spec.policy.persistence, spec.policy.interpose);
         self.deadline = deadline;
@@ -3468,6 +3499,14 @@ impl MacosTraceBackend {
     #[cfg(feature = "mutation-probe-spawn-lifecycle")]
     fn probe_teardown_trigger(&mut self, phase: &str) -> Result<()> {
         let trigger = std::env::var("UMBRA_FIX_243_PROBE_TRIGGER").unwrap_or_default();
+        if trigger == "terminate" && std::env::var("UMBRA_GROUP_PHASE").as_deref() == Ok(phase) {
+            // Return to the ordinary teardown owner; terminating here as well
+            // would ask the backend to clean up the same root twice.
+            return Err(error(
+                "spawn probe",
+                format!("injected {phase} terminate failure"),
+            ));
+        }
         self.probe_teardown(phase, &trigger)
     }
     #[cfg(any(test, feature = "mutation-probe-spawn-lifecycle"))]
@@ -3550,7 +3589,64 @@ impl MacosTraceBackend {
             return self.probe_teardown_trigger("acquired");
         }
         let mut child = child_result?;
+        // Any setup error from here drops the stopped session. Decide what
+        // Drop may trust before even resolving the child's image.
+        let group = self.routed_group
+            && kind == ChildKind::Spawn
+            && self.sessions[parent]
+                .spawn
+                .as_ref()
+                .is_some_and(|spawn| spawn.snapshot.attributes[0] & 2 != 0);
+        let mut birth_fault = None;
+        if group {
+            let (guard, born) = (child.task.2, child.birth);
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            let (guard, born) = match std::env::var("UMBRA_GROUP_PHASE").as_deref() {
+                Ok("missing") => (guard, None),
+                Ok("lost") => (None, None),
+                Ok("conflict") => (guard.map(|(sec, us)| (sec, us ^ 1)), born),
+                _ => (guard, born),
+            };
+            birth_fault = match (guard, born) {
+                (None, None) => Some("lost"),
+                (Some(_), None) => Some("missing"),
+                (Some(a), Some(b)) if a != b => Some("conflict"),
+                _ => None,
+            };
+            if birth_fault.is_some() {
+                // A lone task start can establish cleanup, never release.
+                // A disagreement disqualifies both observations.
+                child.birth = if born.is_none() { guard } else { None };
+                child.birth_untrusted = child.birth.is_none();
+                if let Some(start) = child.birth {
+                    child
+                        .ownership
+                        .as_ref()
+                        .unwrap()
+                        .tracee
+                        .capture_birth(Some(start))?;
+                }
+            }
+        }
+        #[cfg(all(
+            feature = "mutation-probe-spawn-lifecycle",
+            feature = "shutdown-witness"
+        ))]
+        let image = if std::env::var("UMBRA_GROUP_PHASE").as_deref() == Ok("setup-conflict") {
+            group_receipt(pid, child.task.2, self.deadline)?;
+            // The executable is a file, so resolving a path below it must fail.
+            image.join("not-a-directory")
+        } else {
+            image
+        };
         child.retarget_interposer(&image)?;
+        if let Some(fault) = birth_fault {
+            #[cfg(feature = "shutdown-witness")]
+            group_receipt(pid, child.task.2, self.deadline)?;
+            return Err(unsupported(format!(
+                "spawn group fault {fault}: stopped child birth unavailable or inconsistent"
+            )));
+        }
         // The parent supplied memory repairs, not breakpoints owned by this RSP.
         debug_assert!(child.breaks.is_empty());
         if let Some(restore) = restore {
@@ -3592,10 +3688,14 @@ impl MacosTraceBackend {
             thread: child.thread,
         };
         self.sessions.push(child);
+        let child_index = self.sessions.len() - 1;
+        #[cfg(feature = "shutdown-witness")]
+        if self.sessions[parent].spawn.is_none() {
+            group_receipt(pid, self.sessions[child_index].birth, self.deadline)?;
+        }
         if kind == ChildKind::Spawn {
             if let Some(spawn) = self.sessions[parent].spawn.as_ref() {
                 let authorization = spawn.authorization.expect("armed spawn");
-                let child_index = self.sessions.len() - 1;
                 if let Some(prepared) = &spawn.directories {
                     // SAFETY: proc_pidinfo fills at most the supplied size of this plain C record.
                     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
@@ -3615,6 +3715,24 @@ impl MacosTraceBackend {
                     if count != size || prepared.message.expected != Some(identity.to_be_bytes()) {
                         return Err(error("spawn", "child starting directory changed"));
                     }
+                }
+                #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+                let cancelled = spawn.cancel_before_attach;
+                #[cfg(feature = "shutdown-witness")]
+                {
+                    let phase = std::env::var("UMBRA_GROUP_PHASE").unwrap_or_default();
+                    if !(matches!(phase.as_str(), "inserted" | "unregistered" | "acquired")
+                        || phase == "drop" && group)
+                    {
+                        group_receipt(pid, self.sessions[child_index].birth, self.deadline)?;
+                    }
+                }
+                if group {
+                    self.check_deadline()?;
+                }
+                #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+                if cancelled {
+                    return self.probe_teardown_trigger("unregistered");
                 }
                 self.sessions[parent].spawn.as_mut().unwrap().child = Some(child_index);
                 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -3688,7 +3806,13 @@ impl MacosTraceBackend {
                     let slot = spawn.region.expect("armed region") + 400;
                     #[cfg(feature = "mutation-probe-spawn-lifecycle")]
                     let slot = if probe_unregistered(&live.task, slot)? {
-                        0
+                        if std::env::var("UMBRA_GROUP_PHASE").as_deref() == Ok("unregistered") {
+                            // Keep the creator stopped until the child can be cleaned up.
+                            spawn.cancel_before_attach = true;
+                            slot
+                        } else {
+                            0
+                        }
                     } else {
                         slot
                     };
@@ -5634,7 +5758,8 @@ impl Session {
             }
             steps.push(TeardownStep::TraceeReaped(self.reaped));
         }
-        let unconfirmed = timed_out
+        let unconfirmed = self.birth_untrusted
+            || timed_out
             || post_kill_unconfirmed(post_kill.as_ref(), self.parent.is_none(), self.reaped);
         TeardownReport {
             pid,
@@ -6837,7 +6962,7 @@ mod tests {
     fn f247_child_has_no_inherited_pending_snapshot() {
         use super::*;
         let pid = 247;
-        let task = Arc::new(Task(0, None));
+        let task = Arc::new(Task(0, None, None));
         let make = || {
             LiveSession::attached(
                 pid,
@@ -6875,6 +7000,8 @@ mod tests {
             region: None,
             twin: PathBuf::new(),
             child: None,
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            cancel_before_attach: false,
         });
         let before = parent.spawn.as_ref().unwrap() as *const SpawnInFlight;
         let child = make();
@@ -7438,6 +7565,7 @@ mod tests {
                 reaped: true,
                 birth: None,
                 torn_down: true,
+                birth_untrusted: false,
                 exit_evidence: Some(BarrierEvidence::ReapedByPlatform),
                 exit_report: Some("W00".into()),
                 exec_generation: 0,
@@ -7489,6 +7617,7 @@ mod tests {
                 reaped: false,
                 birth: None,
                 torn_down: false,
+                birth_untrusted: false,
                 exit_evidence: Some(BarrierEvidence::ReapedByPlatform),
                 exit_report: Some("W00".into()),
                 exec_generation: 0,
@@ -8312,4 +8441,30 @@ impl MacosTraceBackend {
     pub fn qualify_duplicate_stop(run: impl FnOnce()) {
         rsp::wire::qualify(run);
     }
+}
+
+#[cfg(feature = "shutdown-witness")]
+fn group_receipt(pid: i32, birth: Option<(u64, u64)>, deadline: Option<Instant>) -> Result<()> {
+    let Some(dir) = std::env::var_os("UMBRA_GROUP_DIR") else {
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let start = birth.ok_or_else(|| unsupported("group fault missing"))?;
+    eprintln!("routed: stopped {pid} {start:?} seq={seq}");
+    let temp = dir.join(format!("tmp{seq}"));
+    std::fs::write(&temp, serde_json::to_vec(&(pid, start)).unwrap())
+        .map_err(|e| error("birth", e.to_string()))?;
+    std::fs::rename(temp, dir.join(format!("birth{seq}")))
+        .map_err(|e| error("birth", e.to_string()))?;
+    let limit = operation_deadline(deadline, Duration::from_secs(2));
+    let ack = dir.join(format!("ack{seq}"));
+    while !ack.exists() {
+        if crate::clock::now() >= limit {
+            return Err(unsupported("group receipt timeout"));
+        }
+        std::thread::yield_now();
+    }
+    Ok(())
 }

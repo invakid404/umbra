@@ -34,6 +34,7 @@ fn session(pid: i32, rsp: Rsp) -> Session {
         done: false,
         reaped: false,
         birth: bsd_info(pid).map(|i| (i.pbi_start_tvsec, i.pbi_start_tvusec)),
+        birth_untrusted: false,
         torn_down: false,
         exit_evidence: None,
         exit_report: None,
@@ -2074,7 +2075,7 @@ fn interrupted_wait() -> (TestChild, MacosTraceBackend, std::net::TcpStream) {
     let mut s = session(child.child.id() as i32, rsp);
     // Quiesce can terminate the task on error. Use the synthetic null
     // right, never the test process's own right from the session helper.
-    s.task = Arc::new(Task(0, None));
+    s.task = Arc::new(Task(0, None, None));
     let mut wait = park::Wait::default();
     wait.ready = true;
     s.parked.insert(tid(7, 1), wait);
