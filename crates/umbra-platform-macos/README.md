@@ -945,6 +945,14 @@ child and root exit records to `UMBRA_FIX_271_EVIDENCE_FILE`. Setting
 serves requests, with `UMBRA_SESSION_GROUP_LOG` as its required output path.
 Both probes are off by default.
 
+With `shutdown-witness`, `UMBRA_GROUP_DIR` selects a fresh directory for
+stopped child receipts. Before release the observer must acknowledge the
+PID and start time within two seconds and the existing run deadline.
+`UMBRA_GROUP_PHASE=drop` withholds the group child's receipt. With
+`mutation-probe-spawn-lifecycle`, `missing`, `lost` and `conflict` exercise
+birth checks; `unregistered`, `acquired` and `inserted` select the group
+tests' cleanup path at the matching spawn probe. These are test controls.
+
 `src/main.rs` is the shipped `umbra-platform-macos` provider binary. It first
 validates any managed re-entry as a Provider parented by CleanupOwner. It calls
 `keep_lifetime_with_owner()` (below, "Signals"), captures its parent identity,

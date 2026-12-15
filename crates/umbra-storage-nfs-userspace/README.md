@@ -99,6 +99,9 @@ With `UMBRA_NFS_RAW_FIXTURE` and `UMBRA_SLATE_EVIDENCE` set, the routed
 answers, waits and stored bytes. They require a pristine host and a reopened
 writer. Build the platform with `shutdown-witness` and run the tests with
 `transport-raw` and `--test-threads=1`.
+The harness builds `routed-group.c` unless `UMBRA_ROUTED_GROUP_PATH` names
+a prebuilt fixture. It sets `UMBRA_GROUP_DIR` and `UMBRA_GROUP_PHASE` on
+the platform provider for each test.
 
 Add `mutation-probe-spawn-lifecycle` to both builds for the `_group_exit`
 faults and `fix_243_acquired_plain_exit`. Before registration, after insertion
