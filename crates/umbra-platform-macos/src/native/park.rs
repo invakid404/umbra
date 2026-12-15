@@ -218,7 +218,7 @@ impl MacosTraceBackend {
             operation_deadline(self.deadline, STOP_BUDGET),
             self.ledger.admission_cutoff()?,
         )?;
-        s.rsp.interrupt_until(until)?;
+        s.rsp.wake_interrupt_until(until)?;
         s.wake_deadline = Some(until);
         #[cfg(feature = "test-park-order")]
         {

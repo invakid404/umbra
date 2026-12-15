@@ -215,10 +215,12 @@ fn discover_debugserver_owned(
     )
 }
 // A stop already on the wire can race an interrupt. Only the very next
-// register request may receive a second copy of that exact trap.
+// register request may receive a second copy of that exact trap, or of
+// SIGCHLD when child exit triggered the parked waiter's interrupt.
 enum Interrupt {
     Waiting,
-    Trap(String),
+    Waking,
+    Repeat(String),
     Racing,
 }
 
@@ -671,7 +673,7 @@ impl Rsp {
         if self.deadline.is_some_and(|d| crate::clock::now() >= d) {
             return Err(error("watchdog", "session deadline expired"));
         }
-        if !body.starts_with("g;thread:") && matches!(self.interrupt, Some(Interrupt::Trap(_))) {
+        if !body.starts_with("g;thread:") && matches!(self.interrupt, Some(Interrupt::Repeat(_))) {
             self.interrupt = Some(Interrupt::Racing);
         }
         let mut escaped = Vec::new();
@@ -706,6 +708,11 @@ impl Rsp {
         self.interrupt = Some(Interrupt::Waiting);
         Ok(())
     }
+    pub fn wake_interrupt_until(&mut self, limit: Instant) -> Result<()> {
+        self.interrupt_until(limit)?;
+        self.interrupt = Some(Interrupt::Waking);
+        Ok(())
+    }
     #[cfg(feature = "test-park-order")]
     pub fn wait_readable(&mut self) -> Result<()> {
         if self.buffer.is_empty()
@@ -718,12 +725,15 @@ impl Rsp {
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<String>> {
         let packet = self.poll_until(self.limit(timeout))?;
-        if let (Some(Interrupt::Waiting), Some(stop)) = (
+        if let (Some(kind @ (Interrupt::Waiting | Interrupt::Waking)), Some(stop)) = (
             &self.interrupt,
             packet.as_deref().filter(|s| !s.starts_with('O')),
         ) {
             self.interrupt = match stop.get(..3) {
-                Some("T05") => Some(Interrupt::Trap(stop.to_owned())),
+                Some("T05") => Some(Interrupt::Repeat(stop.to_owned())),
+                Some("T14") if matches!(kind, Interrupt::Waking) => {
+                    Some(Interrupt::Repeat(stop.to_owned()))
+                }
                 Some("T11" | "S11") => None,
                 _ => Some(Interrupt::Racing),
             };
@@ -929,7 +939,7 @@ impl Rsp {
             wire::observe(body, &reply);
             // Read the actual reply under the same deadline, without resending.
             if body.starts_with("g;thread:") {
-                if let Some(Interrupt::Trap(stop)) = &self.interrupt {
+                if let Some(Interrupt::Repeat(stop)) = &self.interrupt {
                     if stop == &reply {
                         self.interrupt = None;
                         continue;
