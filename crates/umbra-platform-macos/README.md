@@ -152,11 +152,18 @@ CLOEXEC_DEFAULT. The supervisor authorizes each immutable plan against the
 parent's logical descriptor table. Actions touching virtual descriptors, OPEN,
 FCHDIR, FILEPORT_DUP2, RESETIDS and other unadmitted extensions fail closed.
 
-In local development without interposition, SETPGROUP passes the requested
+In routed runs and local development without interposition, SETPGROUP passes the requested
 process group to the kernel at spawn. Zero starts a group led by the child;
 an existing group in the same session can take the child. The caller gets the
 kernel's error if the request fails. Umbra follows and retires the child by
-process identity even if its parent exits first. Routed runs refuse SETPGROUP.
+process identity even if its parent exits first. Mounted runs still refuse SETPGROUP.
+
+Before releasing a routed child started with this flag, Umbra requires its PID
+and start time while stopped. A missing session observation or a disagreement
+with the task observation stops the run. A task observation alone can confirm
+cleanup, never release. Without a trusted identity the writer stays fenced.
+Cancellation before debugger attach can briefly leave a child under PID 1,
+with or without the flag. In that case shutdown was unconfirmed in the tests.
 This does not grant the parent permission to signal the child (see #403).
 
 The same local path passes the new-session flag (0x0400, SETSID) to the
@@ -257,7 +264,7 @@ Mach handle to the owner monitor; see
 the in-process watchdog. The historical unarmed terminal/library comparison had
 no outer guardian sweep; its no-spawn, null-spawn and packed-spawn runs left
 root/debugger survivors requiring test recovery. A live-process census does not prove reap.
-The current qualification restores 51 of the 54 packed-spawn arms. The three
+An earlier qualification restored 51 of the original 54 packed-spawn arms. The three
 guardian provider-loss arms remain unchanged and out of CI pending
 [#303](https://github.com/invakid404/umbra/issues/303). The no-spawn and null-spawn
 provider-loss comparison readings also exposed that defect: Cargo reported
