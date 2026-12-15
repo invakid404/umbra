@@ -37,7 +37,8 @@ static void *worker(void *unused) {
     struct rusage usage;
     memset(&usage, 0xa5, sizeof usage);
     int status = -1;
-    int pid = stub(strstr(name, "any") ? -1 : child, &status, 0, &usage);
+    int any = IS(any_refused) || IS(7_any) || IS(400_any);
+    int pid = stub(any ? -1 : child, &status, 0, &usage);
     int err = errno;
     if (pid == child && status == 9472 && usage.ru_utime.tv_sec >= 0 &&
         usage.ru_utime.tv_usec >= 0 && usage.ru_utime.tv_usec < 1000000) {
