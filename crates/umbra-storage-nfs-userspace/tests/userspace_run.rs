@@ -9661,6 +9661,7 @@ fn slate_launch(
 //  - a birth-identity ledger for fixture children that leave the group.
 // Group census, deadline, grace and the L26 taxonomy are the r10 code above.
 struct SlateWatch {
+    receipts: Option<StoppedReceipts>,
     observer: Option<PathBuf>,
     signals: PathBuf,
     ledger: bool,
@@ -9668,6 +9669,7 @@ struct SlateWatch {
 impl SlateWatch {
     fn new(scratch: &Path, evidence: &Path, ledger: bool) -> SlateWatch {
         SlateWatch {
+            receipts: None,
             observer: Some(slate_observer(scratch)),
             signals: evidence.with_extension("signals"),
             ledger,
@@ -9685,6 +9687,8 @@ struct SlateBirth {
 
 #[derive(Default)]
 struct SlateWatchState {
+    stopped: Vec<SlateBirth>,
+    receipt_dir: Option<PathBuf>,
     input: Option<std::process::ChildStdin>,
     ledger: Vec<SlateBirth>,
     announced: usize,
@@ -9695,7 +9699,89 @@ struct SlateWatchState {
     /// #193 (O8): the run's session in launchd's session, once found.
     session: Option<SlateRunSession>,
 }
+struct StoppedReceipts {
+    dir: PathBuf,
+    listener: std::os::unix::net::UnixListener,
+}
 impl SlateWatchState {
+    fn observe_stopped(&mut self, receipts: &StoppedReceipts, group: u32) -> std::io::Result<()> {
+        use std::io::{BufRead, Write};
+        let dir = &receipts.dir;
+        let i = self.stopped.len();
+        let mut reply = None;
+        let request = dir.join(format!("birth{i}"));
+        let (pid, start) = match receipts.listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+                let mut line = String::new();
+                std::io::BufReader::new(&mut stream).read_line(&mut line)?;
+                std::fs::write(dir.join("phase"), &line)?;
+                #[derive(serde::Deserialize)]
+                struct Phase {
+                    child: i32,
+                    start_sec: u64,
+                    start_usec: u64,
+                }
+                let phase: Phase = serde_json::from_str(&line)?;
+                reply = Some(stream);
+                (phase.child, (phase.start_sec, phase.start_usec))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if !request.try_exists()? {
+                    return Ok(());
+                }
+                serde_json::from_slice(&std::fs::read(request)?)?
+            }
+            Err(e) => return Err(e),
+        };
+        let birth = SlateBirth { pid, start };
+        let sample = slate_pidinfo_with_zombies(pid, true)?
+            .ok_or_else(|| std::io::Error::other("missing stopped child"))?;
+        if sample.start != start || sample.ppid == 1 || self.stopped.contains(&birth) {
+            return Err(std::io::Error::other("invalid stopped birth"));
+        }
+        self.stopped.push(birth);
+        self.receipt_dir = Some(dir.clone());
+        if !self.ledger.contains(&birth) {
+            self.ledger.push(birth);
+        }
+        self.snapshot(group, "stopped");
+        std::fs::write(
+            dir.join("observed"),
+            serde_json::to_vec(
+                &self
+                    .stopped
+                    .iter()
+                    .map(|b| (b.pid, b.start))
+                    .collect::<Vec<_>>(),
+            )?,
+        )?;
+        if let Some(mut stream) = reply {
+            stream.write_all(b"E")
+        } else {
+            std::fs::write(dir.join(format!("ack{i}")), b"ok")
+        }
+    }
+    fn sample_birth(&self, birth: &SlateBirth) -> Result<Option<SlateProcess>, String> {
+        if !self.stopped.contains(birth) {
+            return slate_process(birth.pid);
+        }
+        let sample = slate_pidinfo_with_zombies(birth.pid, true)
+            .map_err(|e| e.to_string())?
+            .filter(|p| p.start == birth.start);
+        if let Some(p) = &sample {
+            if p.ppid == 1 {
+                std::fs::write(
+                    self.receipt_dir.as_ref().unwrap().join("handoff"),
+                    p.pid.to_string(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(sample)
+    }
+
     fn poll(
         &mut self,
         watch: &SlateWatch,
@@ -9704,6 +9790,13 @@ impl SlateWatchState {
         members: &str,
     ) -> Result<(), String> {
         use std::io::Write;
+        if let Some(receipts) = &watch.receipts {
+            self.observe_stopped(receipts, group)
+                .map_err(|e| e.to_string())?;
+            for birth in &self.stopped {
+                self.sample_birth(birth)?;
+            }
+        }
         if !self.launched {
             self.launched = true;
             self.snapshot(group, "launch");
@@ -9743,10 +9836,13 @@ impl SlateWatchState {
             // acknowledgment this has not sent yet, so its PID is its own.
             let found = slate_process(pid)?
                 .ok_or_else(|| format!("announced child {pid} not live at identification"))?;
-            self.ledger.push(SlateBirth {
+            let birth = SlateBirth {
                 pid,
                 start: found.start,
-            });
+            };
+            if !self.ledger.contains(&birth) {
+                self.ledger.push(birth);
+            }
             self.snapshot(group, "ledger-announce");
             let input = self.input.as_mut().ok_or("ledger without stdin")?;
             input
@@ -9765,7 +9861,7 @@ impl SlateWatchState {
         }
         let mut live = Vec::new();
         for birth in &self.ledger {
-            if let Some(found) = slate_process(birth.pid)? {
+            if let Some(found) = self.sample_birth(birth)? {
                 if found.start == birth.start {
                     live.push(*birth);
                 }
@@ -9857,6 +9953,9 @@ fn slate_process(pid: i32) -> Result<Option<SlateProcess>, String> {
     slate_pidinfo(pid).map_err(|e| format!("proc_pidinfo({pid}): {e}"))
 }
 fn slate_pidinfo(pid: i32) -> std::io::Result<Option<SlateProcess>> {
+    slate_pidinfo_with_zombies(pid, false)
+}
+fn slate_pidinfo_with_zombies(pid: i32, zombies: bool) -> std::io::Result<Option<SlateProcess>> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
@@ -9864,7 +9963,7 @@ fn slate_pidinfo(pid: i32) -> std::io::Result<Option<SlateProcess>> {
         libc::proc_pidinfo(
             pid,
             libc::PROC_PIDTBSDINFO,
-            0,
+            u64::from(zombies),
             (&mut info as *mut libc::proc_bsdinfo).cast(),
             size,
         )
@@ -10900,7 +10999,12 @@ fn slate_spawn(case: &str) -> Option<SlateSpawn> {
     let evidence = slate_evidence()?.join(case);
     std::fs::create_dir_all(&evidence).unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let program = fixture_binary(scratch.path(), "umbra-userspace-spawn", "UMBRA_SPAWN_PATH");
+    let group = case.starts_with("group-");
+    let program = if group {
+        fixture_binary(scratch.path(), "routed-group", "UMBRA_ROUTED_GROUP_PATH")
+    } else {
+        fixture_binary(scratch.path(), "umbra-userspace-spawn", "UMBRA_SPAWN_PATH")
+    };
     // Absolute by construction: umbra refuses a relative spawn path before
     // the guard, which would be a different stage.
     let helper = fixture_binary(
@@ -11040,7 +11144,17 @@ fn slate_spawn_routed_for(
         std::fs::write(&registry, serde_json::to_vec(&config).unwrap()).unwrap();
     }
     assert_no_nfs_mount(&host, port, &[&workspace], "rank-11 before");
-    let watch = SlateWatch::new(spawn.scratch.path(), &spawn.evidence.join("routed"), false);
+    let mut watch = SlateWatch::new(spawn.scratch.path(), &spawn.evidence.join("routed"), false);
+    if let Some((_, dir)) = spawn
+        .provider_environment
+        .iter()
+        .find(|(k, _)| k == "UMBRA_GROUP_DIR")
+    {
+        let dir = PathBuf::from(dir);
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("p")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        watch.receipts = Some(StoppedReceipts { dir, listener });
+    }
     let mut command = Command::new(if spawn.guardian {
         binaries().join("examples/umbra243relay")
     } else {
@@ -12028,12 +12142,278 @@ fn fix_243_refuses_setsid() {
         "spawn unsupported attribute SETSID",
     );
 }
-#[test]
-fn fix_243_refuses_setpgroup() {
-    fix_243_refusal(
-        "fix-243-refuse-setpgroup",
-        "spawn unsupported attribute SETPGROUP",
+fn group_case(case: &str, phase: &str) {
+    let Some(mut sp) = slate_spawn(&format!("group-{case}-{phase}")) else {
+        return;
+    };
+    let fenced = matches!(phase, "acquired" | "lost" | "conflict");
+    sp.helper = PathBuf::from("routed");
+    let mode = if matches!(case, "force" | "plain") {
+        "new"
+    } else {
+        case
+    };
+    let root = sp.scratch.path().join("native");
+    std::fs::create_dir(&root).unwrap();
+    let watch = SlateWatch::new(sp.scratch.path(), &sp.evidence.join("native"), false);
+    let n = slate_watched(
+        Command::new(&sp.program).arg(mode).arg(&root).arg("native"),
+        &sp.evidence.join("native"),
+        &watch,
     );
+    let out = String::from_utf8_lossy(&n.stdout);
+    println!("routed: native {out}");
+    assert!(n.status.success(), "native {}", n.status);
+    let leave = matches!(case, "leave" | "exec");
+    let name = if leave { "after-exit" } else { "group-answer" };
+    if case != "absent" {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), b"child");
+    }
+    if leave {
+        assert!(out.contains("reader saw child") && out.contains("stored after parent exit"));
+    }
+    let dir = sp.scratch.path().join("births");
+    std::fs::create_dir(&dir).unwrap();
+    sp.provider_environment.extend([
+        ("UMBRA_TEARDOWN_LOG".into(), "1".into()),
+        ("UMBRA_GROUP_PHASE".into(), phase.into()),
+        ("UMBRA_GROUP_DIR".into(), dir.display().to_string()),
+    ]);
+    let sock = dir.join("p");
+    let stage = match phase {
+        "acquired" => "task-acquired",
+        "unregistered" => "unregistered",
+        "inserted" => "inserted",
+        _ => "none",
+    };
+    if stage != "none" {
+        sp.provider_environment.extend([
+            (
+                "UMBRA_FIX_243_PROBE_SOCKET".into(),
+                sock.display().to_string(),
+            ),
+            ("UMBRA_FIX_243_PROBE_PHASE".into(), stage.into()),
+            ("UMBRA_FIX_243_PROBE_TRIGGER".into(), "terminate".into()),
+        ]);
+    }
+    let r = slate_spawn_routed(&sp, case, &["group-answer", "after-exit"]);
+    let err = &r.run.stderr;
+    let got = String::from_utf8_lossy(&r.output.stdout);
+    let ids: Vec<(i32, (u64, u64))> = if dir.join("observed").exists() {
+        serde_json::from_slice(&std::fs::read(dir.join("observed")).unwrap()).unwrap()
+    } else {
+        vec![]
+    };
+    println!(
+        "routed: {case}/{phase} status={:?} ids={ids:?} {got} {err}",
+        r.run.status
+    );
+    assert!(
+        !err.contains("spawn unsupported attribute SETPGROUP"),
+        "spawn unsupported attribute SETPGROUP"
+    );
+    assert!(phase == "acquired" || !dir.join("handoff").exists());
+    for &(pid, start) in &ids {
+        assert!(slate_pidinfo_with_zombies(pid, true)
+            .unwrap()
+            .is_none_or(|p| p.start != start));
+    }
+    if stage != "none" {
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("phase")).unwrap()).unwrap();
+        assert_eq!(data["phase"], stage);
+        assert_eq!(data["watchdog_registered"], phase != "unregistered");
+        if phase != "acquired" {
+            assert_eq!(data["session_inserted"], phase == "inserted");
+        }
+        if phase == "inserted" {
+            for key in ["child_stopped", "parent_stopped", "region_owned"] {
+                assert_eq!(data[key], true);
+            }
+        }
+    }
+    slate_spawn_finish_reopen(&sp, &r, fenced);
+    slate_finish_cleanup();
+    assert_eq!(err.contains("unconfirmed obligations"), fenced, "{err}");
+    if !fenced {
+        assert!(!err.contains("cleanup also failed"), "{err}");
+    }
+    if phase != "normal" && phase != "drop" {
+        if !fenced {
+            let (pid, start) = ids[0];
+            let report = err
+                .lines()
+                .find(|l| {
+                    l.contains(&format!(
+                        "TeardownReport {{ pid: {pid}, identity: Some({start:?})"
+                    ))
+                })
+                .expect("child teardown");
+            assert!(report
+                .split_once("KillSent")
+                .unwrap()
+                .1
+                .split_once("Barrier(Confirmed(")
+                .unwrap()
+                .1
+                .contains("TracerReaped(true)"));
+            assert!(report.contains("unconfirmed: false"));
+        }
+
+        assert_ne!(r.run.status, Some(0));
+        assert_eq!(ids.len(), 1);
+        assert!(
+            err.contains(&format!("group fault {phase}"))
+                || err.contains(&format!("injected {phase} terminate failure")),
+            "{err}"
+        );
+        assert!(r.object(name).is_none() && !got.contains("running pid="));
+    } else {
+        if case == "force" {
+            assert!(
+                got.contains("held peer=") && err.contains("spawn unsupported attribute RESETIDS"),
+                "{err}"
+            );
+        } else {
+            assert_eq!(r.run.status, Some(0), "{err}");
+        }
+        if case == "absent" {
+            for o in [&out, &got] {
+                assert!(
+                    o.contains("answer=1 pid=-1")
+                        && o.contains("absent wait=-1 status=-1 errno=10")
+                        && o.contains("next answer=0"),
+                    "{o}"
+                );
+            }
+        } else {
+            assert_eq!(r.object(name), Some(b"child".as_slice()));
+        }
+        if leave {
+            assert!(got.contains("reader saw child") && got.contains("stored after parent exit"));
+        }
+        if leave || case == "force" {
+            let pid = got
+                .split("leader=")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            let line = err
+                .lines()
+                .find(|l| l.contains(&format!("TeardownReport {{ pid: {pid},")))
+                .expect("teardown");
+            let action = if leave { "KillSkipped" } else { "KillSent" };
+            let confirmed = line
+                .split_once(action)
+                .unwrap()
+                .1
+                .split_once("Barrier(Confirmed(")
+                .unwrap()
+                .1
+                .split_once("TracerReaped(true)")
+                .unwrap()
+                .0;
+            assert!(
+                line.contains("unconfirmed: false") && (!leave || confirmed.contains("W00")),
+                "{line}"
+            );
+        }
+        let expected = match case {
+            "existing" => 3,
+            "force" | "absent" => 1,
+            _ => 2,
+        };
+        if phase == "drop" {
+            assert_eq!(ids.len(), expected - 1);
+            println!("routed: program succeeded and drain clean; testing dropped receipt");
+        }
+        assert_eq!(ids.len(), expected, "missing stopped receipt for {got}");
+
+        for line in got.lines().filter(|l| {
+            l.contains("running pid=") || l.contains("waited=") && !l.contains("waited=-1")
+        }) {
+            let pid: i32 = line
+                .split('=')
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(ids.iter().any(|id| id.0 == pid));
+        }
+    }
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn fix_243_acquired_plain_exit() {
+    group_case("plain", "acquired");
+}
+#[test]
+fn fix_243_group_new() {
+    group_case("new", "normal");
+}
+#[test]
+fn fix_243_group_own() {
+    group_case("own", "normal");
+}
+#[test]
+fn fix_243_group_existing() {
+    group_case("existing", "normal");
+}
+#[test]
+fn fix_243_group_absent() {
+    group_case("absent", "normal");
+}
+#[test]
+fn fix_243_group_force() {
+    group_case("force", "normal");
+}
+#[test]
+fn fix_243_group_leave() {
+    group_case("leave", "normal");
+}
+#[test]
+fn fix_243_group_exec() {
+    group_case("exec", "normal");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn fix_243_unregistered_group_exit() {
+    group_case("new", "unregistered");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn fix_243_acquired_group_exit() {
+    group_case("new", "acquired");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn fix_243_inserted_group_exit() {
+    group_case("new", "inserted");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn fix_243_missing_group_exit() {
+    group_case("new", "missing");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn fix_243_drop_group_exit() {
+    group_case("new", "drop");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn fix_243_lost_group_exit() {
+    group_case("new", "lost");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn fix_243_conflict_group_exit() {
+    group_case("new", "conflict");
 }
 #[test]
 fn fix_243_refuses_resetids() {
@@ -14275,6 +14655,7 @@ fn c13_case(case: usize) {
             .arg(mode)
             .arg(&nonce);
         let watch = SlateWatch {
+            receipts: None,
             observer: None,
             signals: side.with_extension("signals"),
             ledger: false,
