@@ -864,6 +864,7 @@ jobs:
             native::teardown_tests::spent_interrupt_rejects_extra_stop \
             native::retirement_controls::b_wire \
             native::retirement_controls::thread_reply_diagnostics \
+            native::retirement_controls::refusal_survives_register_error \
             native::tests::park_admission_matrix \
             native::tests::fork_and_unqualified_park_still_refuse
           do

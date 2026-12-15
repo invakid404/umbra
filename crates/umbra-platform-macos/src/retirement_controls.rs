@@ -820,6 +820,32 @@ fn retirement_barrier_keeps_real_owners() {
 
 #[cfg(feature = "test-park-order")]
 #[test]
+fn refusal_survives_register_error() {
+    use std::io::Write;
+    let mut backend = SelfTaskBackend(MacosTraceBackend::default());
+    let (mut session, mut peer) = slot(100, false);
+    for i in 0..17 {
+        session.registers.push((i * 8, 8));
+    }
+    backend.0.sessions.push(session);
+    for text in ["m64,65", "E01"] {
+        let sum = text.bytes().fold(0u8, u8::wrapping_add);
+        write!(peer, "${text}#{sum:02x}").unwrap();
+    }
+    let err = backend.0.sessions[0].single_thread().unwrap_err();
+    eprintln!("fork: register error after two threads: {err}");
+    drop(backend);
+    let mut wire = String::new();
+    peer.read_to_string(&mut wire).unwrap();
+    assert!(wire.starts_with("$qfThreadInfo#") && wire.contains("$g;thread:"));
+    assert!(!wire.contains("vCont") && !wire.contains("$c#"));
+    let message = err.to_string();
+    assert!(message.contains("fork/deferred wait requires one thread: fork delivery syscall=2"));
+    assert!(message.contains("first packet count=2"));
+    assert!(message.contains("diagnostic unavailable"));
+}
+
+#[test]
 fn thread_reply_diagnostics() {
     use std::io::Write;
     for reply in ["m64", "m64,65", "m64,64", "m", "m+1", "m0", "mxx", "l"] {
