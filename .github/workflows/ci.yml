@@ -415,6 +415,21 @@ jobs:
           cargo test -p umbra-overlay --lib engine::tests::custody::r2_stale_owner_failure_generation -- --exact --nocapture
           cargo test -p umbra-overlay --lib engine::tests::custody::r2_finish_commit_ack_lost -- --exact --nocapture
           cargo test -p umbra-overlay --lib engine::tests::custody::r2_concurrent_resume_single_writer -- --exact --nocapture
+          cargo test -p umbra-overlay --lib engine::tests::custody::cleanup_read_cancel -- --exact --nocapture
+          cargo test -p umbra-overlay --lib engine::tests::custody::cleanup_known_success -- --exact --nocapture
+          cargo test -p umbra-overlay --lib engine::tests::custody::cleanup_known_errno -- --exact --nocapture
+          cargo test -p umbra-overlay --lib engine::tests::custody::cleanup_unknown_change -- --exact --nocapture
+          cargo test -p umbra-overlay --lib engine::tests::custody::cleanup_poisoned -- --exact --nocapture
+          cargo test -p umbra-overlay --lib engine::tests::custody::cleanup_nonlocal -- --exact --nocapture
+          cargo test -p umbra-overlay --lib engine::tests::custody::cleanup_bad_proof -- --exact --nocapture
+          cargo test -p umbra-overlay --lib engine::tests::custody::cleanup_failed_effects -- --exact --nocapture
+          cargo test -p umbra-overlay --lib engine::tests::custody::cleanup_lost_recovery -- --exact --nocapture
+          cargo test -p umbra-overlay --lib engine::tests::custody::cleanup_during_finish -- --exact --nocapture
+
+      - name: Interrupted managed reads
+        run: |
+          cargo test -p umbra-supervisor --lib run::cleanup_interrupted_read -- --exact --nocapture
+          cargo test -p umbra-supervisor --lib run::cleanup_poisoned -- --exact --nocapture
 
       - name: Managed parent custody after lost acknowledgements
         if: runner.os == 'macOS'

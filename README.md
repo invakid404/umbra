@@ -216,6 +216,10 @@ requirement for PR #313.
 <!-- memoria:section id="ci-checks" files=".github/workflows/ci.yml" -->
 ## CI checks
 
+Both Rust jobs force interrupted local file calls through managed finish.
+They check the store and journal and preserve the original run error. The
+supervisor tests supply a collection proof; they do not collect a live child.
+
 The [protocol models](spec/README.md) check abstract request and completion
 ordering on hosted CI. They state their fairness assumptions and deliberately
 check missing safeguards; a passing model does not exclude runtime stalls.

@@ -2330,3 +2330,195 @@ mod validate_tests {
         );
     }
 }
+
+#[cfg(test)]
+use crate::native_test_support as cleanup_support;
+#[test]
+fn cleanup_interrupted_read() {
+    use umbra_core::*;
+    use umbra_journal::Journal;
+    let mut failures = vec![];
+    for case in ["poll", "owner", "prepare", "child"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = cleanup_support::Harness::cleanup(dir.path(), false);
+        let root = TaskId(h.thread().0);
+        let peer = h.child(2);
+        let (run_id, generation) = arm_cleanup(&mut h);
+        let token = SpawnToken {
+            run_generation: 1,
+            parent: peer,
+            exec_generation: h.supervisor.state().processes.processes[&peer]
+                .context
+                .exec_generation,
+            thread: ThreadId(peer.0),
+            sequence: 1,
+        };
+        let plan = SpawnPlan {
+            digest: [42; 32],
+            actions: vec![SpawnAction::Chdir(b"/".to_vec())],
+            close_on_exec_default: false,
+        };
+        let authorization = SpawnAuthorization {
+            token,
+            digest: plan.digest,
+            table_generation: 1,
+        };
+        let entry = TraceEvent::SpawnPrepare { token, plan };
+        let event = if case == "child" {
+            h.supervisor.handle_event(entry).unwrap();
+            TraceEvent::SpawnChild {
+                authorization,
+                child: ProcessHandle(TaskId(TaskIdentity {
+                    native_id: 3,
+                    generation: 3,
+                })),
+            }
+        } else {
+            entry
+        };
+        let read = FsOp::Open {
+            dir: DirRef::Cwd,
+            path: BytePath::new(b"file".to_vec()).unwrap(),
+            flags: OpenFlags {
+                read: true,
+                ..Default::default()
+            },
+            mode: 0,
+        };
+        h.entry_for(root, read.clone()).unwrap();
+        let thread = h.thread();
+        let id = h.supervisor.operations[&thread];
+        let mark = h.mark();
+        if matches!(case, "poll" | "owner") {
+            h.entry_for(peer, read).unwrap();
+        }
+        let primary = match case {
+            "poll" => {
+                h.fail_poll();
+                h.supervisor.step()
+            }
+            "owner" => h.supervisor.handle_event(TraceEvent::Exit {
+                task: root,
+                status: ExitStatus::Code(1),
+            }),
+            _ => h.supervisor.handle_event(event),
+        }
+        .unwrap_err();
+        match case {
+            "poll" => assert_eq!(primary.operation, "scripted.poll"),
+            "owner" => assert_eq!(primary.context, "owner ended without an outcome"),
+            _ => assert_eq!(primary.context, "transaction pending or recovery required"),
+        };
+        assert_eq!(h.supervisor.operations[&thread], id);
+        h.supervisor
+            .terminate_tree(TerminationPolicy::Immediate)
+            .unwrap();
+        assert_eq!(h.supervisor.operations[&thread], id);
+        assert!(h.resumes_since(mark).is_empty());
+        let mut parts = h.supervisor.into_parts();
+        let proof = CustodyFinishProof {
+            generation,
+            certificate: [7; 32],
+            ledger_final: true,
+            provider_collected: true,
+            creators_terminal: true,
+            cleanup_confirmed: true,
+            root_result: i32::MIN,
+        };
+        let result = crate::managed_finish::FinishArbitration::new(run_id, generation)
+            .unwrap()
+            .finish(&mut *parts.namespace, &proof);
+        let combined = with_cleanup(primary.clone(), result.map(|_| ()));
+        let mut req = cleanup_support::durable_journal_request(dir.path(), run_id, 1);
+        req.access = JournalAccess::ReadOnly;
+        let state = umbra_journal_file::FileJournal::new().open(&req).unwrap();
+        eprintln!("cleanup: {case} {id:?} {combined} clean={}", state.clean);
+        if combined.to_string() != primary.to_string() {
+            assert!(
+                combined.context.contains(
+                    "cleanup also failed: InvalidState during overlay: transaction pending"
+                ) && combined
+                    .context
+                    .contains("custody reconciliation lacks the exact durable decision")
+            );
+            assert!(matches!(
+                state.custody.unwrap().record.state,
+                CustodyPhase::Armed { .. }
+            ));
+            failures.push(case);
+        } else {
+            assert!(
+                state.clean
+                    && matches!(
+                        state.custody.unwrap().record.state,
+                        CustodyPhase::Complete { .. }
+                    )
+            );
+        }
+    }
+    assert!(failures.is_empty(), "added cleanup failures: {failures:?}");
+}
+
+#[cfg(test)]
+fn arm_cleanup(h: &mut cleanup_support::Harness) -> (umbra_core::RunId, uuid::Uuid) {
+    use umbra_core::*;
+    let run_id = h.supervisor.state().run_id;
+    let generation = uuid::Uuid::new_v4();
+    h.supervisor
+        .namespace
+        .arm_custody(&CustodyRecord {
+            run_id,
+            generation,
+            sequence: 1,
+            state: CustodyPhase::Armed {
+                capacity: 64,
+                startup_nonce: uuid::Uuid::new_v4(),
+                participants: vec![CustodyParticipant {
+                    pid: std::process::id(),
+                    birth: 1,
+                }],
+            },
+        })
+        .unwrap();
+    (run_id, generation)
+}
+#[test]
+fn cleanup_poisoned() {
+    use umbra_core::*;
+    use umbra_journal::Journal;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = cleanup_support::Harness::cleanup(dir.path(), true);
+    let (run_id, generation) = arm_cleanup(&mut h);
+    let mut parts = h.supervisor.into_parts();
+    let err = parts.namespace.renew_writer().unwrap_err();
+    let proof = CustodyFinishProof {
+        generation,
+        certificate: [7; 32],
+        ledger_final: true,
+        provider_collected: true,
+        creators_terminal: true,
+        cleanup_confirmed: true,
+        root_result: i32::MIN,
+    };
+    let result = crate::managed_finish::FinishArbitration::new(run_id, generation)
+        .unwrap()
+        .finish(&mut *parts.namespace, &proof);
+    let mut req = cleanup_support::durable_journal_request(dir.path(), run_id, 1);
+    req.access = JournalAccess::ReadOnly;
+    let state = umbra_journal_file::FileJournal::new().open(&req).unwrap();
+    let failure = result.err().unwrap();
+    eprintln!("cleanup: first={err} then {failure}");
+    assert_eq!(err.kind, ErrorKind::LeaseLost);
+    assert!(
+        failure
+            .context
+            .contains("transaction pending or recovery required")
+            && failure
+                .context
+                .contains("custody reconciliation lacks the exact durable decision")
+    );
+    assert!(matches!(
+        state.custody.unwrap().record.state,
+        CustodyPhase::Armed { .. }
+    ));
+}
