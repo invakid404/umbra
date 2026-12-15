@@ -10610,9 +10610,15 @@ fn slate_c10_10_fork_helper_refusal() {
     // Delivery::Fork and WaitPlan::Park arms match 82428073 byte for byte.
     // The routed refusal and writer reopen were observed again with the same
     // runtime-witness limitation.
+    // Since 6f917432, single_thread validates distinct nonzero thread IDs and
+    // reports the caller and first reply even if the register read fails.
+    // Delivery::Fork passes the syscall number before the memory snapshot;
+    // the rest of that arm is byte-identical. WaitPlan::Park adds test output
+    // and admits selected local waits before the numbered guard. The waiting
+    // assignment and signal probe after it are byte-identical.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("52494e875ae039c95cf0a7d272112008873ffad79daabac14e62804c7b8383e8"),
+        Some("a59556bf393dd6e4cb5ba0e5c7d5b1102979412fbf2c104c586c5df0cd50c5b8"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -10645,7 +10651,7 @@ fn slate_c10_10_fork_helper_refusal() {
         .expect("guard test executable");
     let guard = slate_bounded(
         Command::new(executable).args([
-            "the_fork_and_park_paths_still_refuse_a_multithreaded_tracee",
+            "fork_and_unqualified_park_still_refuse",
             "--nocapture",
         ]),
         &evidence.join("guard"),
