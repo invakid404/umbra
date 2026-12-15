@@ -1968,6 +1968,7 @@ jobs:
           UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-inserted-${{ github.run_attempt }}
         run: |
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo build -p umbra-platform-macos --features mutation-probe-spawn-lifecycle,shutdown-witness
           cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
             --test userspace_run fix_243_inserted_ -- --nocapture --test-threads=1
 
@@ -1978,6 +1979,32 @@ jobs:
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
             --test userspace_run fix_243_acquired_ -- --nocapture --test-threads=1
+
+      - name: Packed spawn -- group before registration and missing or conflicting births
+        env:
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-groups
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
+            --test userspace_run -- --exact fix_243_unregistered_group_exit fix_243_missing_group_exit \
+            fix_243_lost_group_exit fix_243_conflict_group_exit --nocapture --test-threads=1
+
+      - name: Packed spawn -- dropping a stopped birth must fail after clean drain
+        env:
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-drop
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          log="$RUNNER_TEMP/routed-drop.log"
+          status=0
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
+            --test userspace_run fix_243_drop_group_exit -- --exact --nocapture --test-threads=1 > "$log" 2>&1 || status=$?
+          cat "$log"
+          test "$status" -eq 101
+          grep -F 'routed: program succeeded and drain clean; testing dropped receipt' "$log"
+          grep -F 'assertion `left == right` failed: missing stopped receipt for ' "$log"
+          grep -F 'test result: FAILED. 0 passed; 1 failed;' "$log"
+          grep -q '^cleanup CLEAN' "$UMBRA_SLATE_EVIDENCE/group-new-drop/routed.cleanup"
+          cargo build -p umbra-platform-macos --features mutation-probe-spawn-lifecycle
 
       - name: Packed spawn -- policy before Ready failure
         env:
