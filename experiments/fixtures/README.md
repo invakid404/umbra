@@ -117,6 +117,13 @@ reaching `mutation returned` fails the test. `unlinkat` must succeed without
 copying. `no_mapping` skips `mmap` and requires an ordinary write-open to
 copy the file without entering the staging barrier.
 
+## Routed descriptor permissions
+
+`umbra-userspace-descriptor.c` exercises `fchmod` after shared lock, stat
+and read on a new file and a copied file. `umbra-userspace-descriptorstd.rs`
+uses Rust `File::set_permissions`. The routed tests check the mode and bytes
+through a separate NFS connection, the host file and the special-bit refusal.
+
 ## Rank-12 publication fixtures
 
 The build/smoke instructions and command table above describe `umbra-test-child`.
@@ -178,11 +185,6 @@ readdir error after the expected vnode refusal. Neither failing report has a
 COMPLETE frame. The offline test preserves that fact and rejects missing frames
 as successful event observations. The live tests now require both lists, teardown
 and COMPLETE, including after the vnode registration refusal. Refs #225.
-
-`umbra-userspace-descriptor.c` exercises `fchmod` after shared lock, stat
-and read on a new file and a copied file. `umbra-userspace-descriptorstd.rs`
-uses Rust `File::set_permissions`. The routed tests check the mode and bytes
-through a separate NFS connection, the host file and the special-bit refusal.
 
 `umbra-routed-startup.rs` compares public `getcwd`, Rust `current_dir`,
 directory iteration and shared `flock` with native callers. The harness checks
