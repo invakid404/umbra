@@ -10746,9 +10746,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #460 including the early child birth check, single_thread and the
     // complete Delivery::Fork and WaitPlan::Park
     // arms match 9e33a773 byte for byte. The same witness limitation applies.
+    // For #471 only prepare_spawn_directories changed. single_thread and
+    // both complete guard arms are byte-identical to a79501b3.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("a6224c096f215d161a6ce400ff202345226df683ffc0f92e64646fa14c453a88"),
+        Some("71e43b8bcfdd0de77168051c401a1e5bb05f7f3608ac5451af1ac8fcca442d19"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
