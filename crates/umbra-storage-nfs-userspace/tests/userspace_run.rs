@@ -9747,6 +9747,14 @@ impl SlateWatchState {
             self.ledger.push(birth);
         }
         self.snapshot(group, "stopped");
+        let row = self.snapshots.last().unwrap();
+        if !row["processes"].as_array().is_some_and(|members| {
+            members
+                .iter()
+                .any(|p| p["pid"] == pid && p["start_sec"] == start.0 && p["start_usec"] == start.1)
+        }) {
+            return Err(std::io::Error::other("stopped child absent from sample"));
+        }
         std::fs::write(
             dir.join("observed"),
             serde_json::to_vec(
@@ -9879,7 +9887,12 @@ impl SlateWatchState {
         Ok((live, unannounced))
     }
     fn snapshot(&mut self, group: u32, phase: &str) {
-        let owners: Vec<i32> = self.ledger.iter().map(|b| b.pid).collect();
+        let owners: Vec<i32> = self
+            .ledger
+            .iter()
+            .filter(|b| !self.stopped.contains(b))
+            .map(|b| b.pid)
+            .collect();
         let at = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -9888,6 +9901,7 @@ impl SlateWatchState {
             Ok(all) => serde_json::json!({"phase": phase, "unix_us": at, "processes": all
                 .iter()
                 .filter(|p| p.pgid == group as i32 || owners.contains(&p.pid)
+                    || self.stopped.iter().any(|b| b.pid==p.pid && b.start==p.start)
                     || owners.contains(&p.pgid) || owners.contains(&p.sid)
                     || self.session.is_some_and(|s| p.sid == s.sid && p.start < s.seen))
                 .map(SlateProcess::json)
@@ -12268,6 +12282,7 @@ fn group_case(case: &str, phase: &str) {
             "{err}"
         );
         assert!(r.object(name).is_none() && !got.contains("running pid="));
+        assert!(r.object("after-exit").is_none());
     } else {
         if case == "force" {
             assert!(
@@ -12278,6 +12293,7 @@ fn group_case(case: &str, phase: &str) {
             assert_eq!(r.run.status, Some(0), "{err}");
         }
         if case == "absent" {
+            assert!(r.object("after-exit").is_none() && r.object("group-answer").is_none());
             for o in [&out, &got] {
                 assert!(
                     o.contains("answer=1 pid=-1")
@@ -12300,9 +12316,14 @@ fn group_case(case: &str, phase: &str) {
                 .split_whitespace()
                 .next()
                 .unwrap();
+            let start = ids.iter().find(|(id, _)| id.to_string() == pid).unwrap().1;
             let line = err
                 .lines()
-                .find(|l| l.contains(&format!("TeardownReport {{ pid: {pid},")))
+                .find(|l| {
+                    l.contains(&format!(
+                        "TeardownReport {{ pid: {pid}, identity: Some({start:?})"
+                    ))
+                })
                 .expect("teardown");
             let action = if leave { "KillSkipped" } else { "KillSent" };
             let confirmed = line

@@ -3,6 +3,9 @@
 use crate::unsupported;
 use umbra_core::Result;
 
+pub(crate) fn routed_group(policy: umbra_core::PersistencePolicy, interpose: bool) -> bool {
+    interpose && policy == umbra_core::PersistencePolicy::NfsClientFsync
+}
 pub(crate) fn local_development(policy: umbra_core::PersistencePolicy, interpose: bool) -> bool {
     !interpose && policy == umbra_core::PersistencePolicy::LocalDevelopment
 }
@@ -312,11 +315,12 @@ pub(crate) fn decode(
     descriptor: &[u8],
     read: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<Snapshot> {
-    decode_for_mode(local_development, layout, descriptor, read)
+    decode_for_mode(local_development, false, layout, descriptor, read)
 }
 
 pub(crate) fn decode_for_mode(
     local: bool,
+    routed_group: bool,
     layout: &'static Layout,
     descriptor: &[u8],
     mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
@@ -382,7 +386,13 @@ pub(crate) fn decode_for_mode(
         return Err(unsupported("spawn unsupported attribute field 2"));
     }
     let flags = u16::from_le_bytes(attributes[..2].try_into().unwrap());
-    let local_flags = if local { 0x0400 | 0x0002 } else { 0 };
+    let admitted_flags = if local {
+        0x0400 | 0x0002
+    } else if routed_group {
+        0x0002
+    } else {
+        0
+    };
     for (bit, name) in [
         (0x0040, "SETEXEC"),
         (0x0080, "START_SUSPENDED"),
@@ -390,11 +400,11 @@ pub(crate) fn decode_for_mode(
         (0x0002, "SETPGROUP"),
         (0x0001, "RESETIDS"),
     ] {
-        if flags & bit & !local_flags != 0 {
+        if flags & bit & !admitted_flags != 0 {
             return Err(unsupported(format!("spawn unsupported attribute {name}")));
         }
     }
-    let unknown = flags & !(local_flags | 0x0004 | 0x0008 | 0x4000);
+    let unknown = flags & !(admitted_flags | 0x0004 | 0x0008 | 0x4000);
     if unknown != 0 {
         return Err(unsupported(format!(
             "spawn unsupported attribute {:#06x}",
@@ -457,6 +467,84 @@ pub(crate) fn decode_for_mode(
 mod tests {
     use super::*;
 
+    #[test]
+    fn pgroup_policy_answers() {
+        use umbra_core::PersistencePolicy::{LocalDevelopment as L, NfsClientFsync as N};
+        let mut errors = Vec::new();
+        for layout in [&LEGACY, &CURRENT] {
+            for (policy, routing, mask) in
+                [(N, false, 0), (L, true, 0), (L, false, 0x402), (N, true, 2)]
+            {
+                let local = local_development(policy, routing);
+                for (flags, field) in [
+                    (2u16, None),
+                    (0x400e, None),
+                    (0x402, None),
+                    (0x42, None),
+                    (0x82, None),
+                    (3, None),
+                    (0x12, None),
+                    (2, Some(16)),
+                    (2, Some(layout.kernel_prefix)),
+                ] {
+                    let mut b = layout.baseline();
+                    b[..2].copy_from_slice(&flags.to_le_bytes());
+                    b[12..16].copy_from_slice(&123i32.to_le_bytes());
+                    if let Some(i) = field {
+                        b[i] ^= 1;
+                    }
+                    let mut d = [0; DESCRIPTOR_BYTES];
+                    d[..8].copy_from_slice(&(b.len() as u64).to_le_bytes());
+                    d[8..16].copy_from_slice(&4096u64.to_le_bytes());
+                    let got = decode_for_mode(
+                        local,
+                        routed_group(policy, routing),
+                        layout,
+                        &d,
+                        |_, out| {
+                            out.copy_from_slice(&b);
+                            Ok(())
+                        },
+                    );
+                    let expected = if field == Some(layout.kernel_prefix) {
+                        "extension"
+                    } else if flags & 64 != 0 {
+                        "SETEXEC"
+                    } else if flags & 128 != 0 {
+                        "START_SUSPENDED"
+                    } else if flags & 1024 != 0 && mask & 1024 == 0 {
+                        "SETSID"
+                    } else if mask == 0 {
+                        "SETPGROUP"
+                    } else if flags & 1 != 0 {
+                        "RESETIDS"
+                    } else if flags & 16 != 0 {
+                        "0x0010"
+                    } else if field.is_some() {
+                        "field 16"
+                    } else {
+                        "ok"
+                    };
+                    let answer = match got {
+                        Ok(snapshot) => {
+                            b[..2].copy_from_slice(&(flags | 128).to_le_bytes());
+                            assert_eq!(snapshot.attributes, b);
+                            "ok".to_owned()
+                        }
+                        Err(e) => e.to_string(),
+                    };
+                    println!(
+                        "routed: {} {policy:?} {routing} {flags:x} {field:?} {answer}",
+                        layout.id
+                    );
+                    if !answer.contains(expected) {
+                        errors.push((expected, answer));
+                    }
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+    }
     fn group_request(
         layout: &'static Layout,
         local: bool,
@@ -621,9 +709,9 @@ mod tests {
                     );
                 }
             }
-            let routed = group_request(layout, false, 2, 0, None).unwrap_err();
+            let mounted = group_request(layout, false, 2, 0, None).unwrap_err();
             assert_eq!(
-                routed.to_string(),
+                mounted.to_string(),
                 unsupported("spawn unsupported attribute SETPGROUP").to_string()
             );
         }
@@ -901,7 +989,7 @@ mod tests {
         let mut descriptor = [0; DESCRIPTOR_BYTES];
         descriptor[16..24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
         descriptor[24..32].copy_from_slice(&8192u64.to_le_bytes());
-        decode_for_mode(local, &LEGACY, &descriptor, |address, output| {
+        decode_for_mode(local, false, &LEGACY, &descriptor, |address, output| {
             assert_eq!(address, 8192);
             output.copy_from_slice(bytes);
             Ok(())
