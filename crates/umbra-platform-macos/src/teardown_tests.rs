@@ -2009,11 +2009,49 @@ fn parked_sigchld_register_reply() {
         regs.as_ref().err()
     );
     child.child.kill().unwrap();
-    drop(peer);
-    s.ordered_teardown();
+    let worker = std::thread::spawn(move || {
+        let mut kill = [0; 5];
+        peer.read_exact(&mut kill).unwrap();
+        assert_eq!(&kill, b"$k#6b");
+        packet(&mut peer, "X09");
+    });
+    let report = s.ordered_teardown();
     child.reaped = s.reaped;
-    assert!(wire.starts_with(b"$g;thread:1;#"));
+    worker.join().unwrap();
+    assert!(!report.unconfirmed && !report.timed_out);
+    assert!(report.steps.contains(&TeardownStep::TracerReaped(true)));
+    assert!(report.steps.contains(&TeardownStep::TraceeReaped(true)));
+    assert_eq!(&wire, b"$g;thread:1;#c0");
     assert_eq!(get(&regs.unwrap(), 0).unwrap(), 37);
+
+    // Neither an ordinary interrupt, a different sibling nor a second
+    // duplicate authorizes consuming another stop as register traffic.
+    for (wake, spent, unexpected) in [
+        (false, false, stop),
+        (true, false, "T14thread:2;"),
+        (true, true, stop),
+    ] {
+        let (mut rsp, mut peer) = Rsp::retirement_test_pair();
+        if wake {
+            rsp.wake_interrupt_until(Instant::now() + Duration::from_secs(1))
+                .unwrap();
+        } else {
+            rsp.interrupt().unwrap();
+        }
+        packet(&mut peer, stop);
+        assert_eq!(
+            rsp.poll(Duration::from_secs(1)).unwrap().as_deref(),
+            Some(stop)
+        );
+        if spent {
+            packet(&mut peer, stop);
+        }
+        packet(&mut peer, unexpected);
+        packet(&mut peer, "");
+        let reply = rsp.request("g;thread:1;").unwrap();
+        eprintln!("fork: wake={wake} spent={spent} register reply={reply}");
+        assert_eq!(reply, unexpected);
+    }
 }
 
 #[cfg(feature = "test-park-order")]
