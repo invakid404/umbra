@@ -1886,3 +1886,95 @@ fn order_handoff() {
 fn spent_interrupt_rejects_extra_stop() {
     assert!(interrupt_handoff(true, true, true));
 }
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn parked_wake_stop_budget() {
+    use crate::clock::NOW_CALLBACK;
+    struct ResetClock;
+    impl Drop for ResetClock {
+        fn drop(&mut self) {
+            NOW_CALLBACK.with(|slot| slot.replace(None));
+        }
+    }
+
+    let mut passed = true;
+    for (console, handoff) in [(false, false), (true, false), (true, true)] {
+        let mut child = TestChild {
+            child: std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+            reaped: false,
+        };
+        let (rsp, mut peer) = Rsp::retirement_test_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut s = session(child.child.id() as i32, rsp);
+        // Quiesce can terminate the task on error. Use the synthetic null
+        // right, never the test process's own right from the session helper.
+        s.task = Arc::new(Task(0, None));
+        let root = ProcessHandle(s.id);
+        let mut wait = park::Wait::default();
+        wait.ready = true;
+        s.parked.insert(tid(7, 1), wait);
+        let mut backend = MacosTraceBackend::default();
+        backend.sessions.push(s);
+        eprintln!(
+            "fork: silent peer console={console} quiesce={handoff} lifetime={:?}",
+            backend.deadline
+        );
+        assert!(backend.deadline.is_none());
+        let start = Instant::now();
+        backend.service_waiters(0).unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        eprintln!("fork: interrupt={byte:?}");
+        assert_eq!(byte, [3]);
+        if console {
+            packet(&mut peer, "O41");
+            backend.sessions[0].rsp.buffer_test_packets(1);
+        }
+        // A short event poll after four seconds is still allowed to idle.
+        let reset = ResetClock;
+        NOW_CALLBACK
+            .with(|slot| slot.replace(Some(Box::new(|| Instant::now() + Duration::from_secs(4)))));
+        let first = backend.poll_event(Duration::from_millis(10));
+        eprintln!("fork: poll before stop deadline={first:?}");
+        assert!(matches!(first, Ok(umbra_platform::EventPoll::Idle)));
+        // Advance awake time inside quiesce, or between two caller polls.
+        // No real timeout is used as the oracle, including on the old code.
+        let expired = if handoff {
+            let mut now = start + Duration::from_secs(4);
+            NOW_CALLBACK.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    now += Duration::from_millis(50);
+                    now
+                })))
+            });
+            backend.quiesce(root).err()
+        } else {
+            NOW_CALLBACK.with(|slot| {
+                slot.replace(Some(Box::new(|| Instant::now() + Duration::from_secs(6))))
+            });
+            backend.poll_event(Duration::from_millis(10)).err()
+        };
+        let elapsed = crate::clock::now().duration_since(start);
+        drop(reset);
+        eprintln!("fork: elapsed={elapsed:?} error={expired:?}");
+        let mut s = backend.sessions.pop().unwrap();
+        let report = s.ordered_teardown();
+        child.reaped = s.reaped;
+        drop(s);
+        let mut extra = Vec::new();
+        peer.read_to_end(&mut extra).unwrap();
+        eprintln!("fork: cleanup={report:?} extra bytes={extra:?}");
+        assert!(report.unconfirmed && report.timed_out && extra.is_empty());
+        assert!(report.steps.contains(&TeardownStep::TracerReaped(true)));
+        assert!(report.steps.contains(&TeardownStep::TraceeReaped(true)));
+        passed &= expired.is_some_and(|err| {
+            err.to_string()
+                .contains("park wait4: wake stop deadline expired")
+        }) && (!handoff || elapsed < Duration::from_secs(6));
+    }
+    assert!(passed, "fork: wake must keep the original stop deadline");
+}
