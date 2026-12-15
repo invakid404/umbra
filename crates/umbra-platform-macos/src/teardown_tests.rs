@@ -2015,3 +2015,70 @@ fn parked_sigchld_register_reply() {
     assert!(wire.starts_with(b"$g;thread:1;#"));
     assert_eq!(get(&regs.unwrap(), 0).unwrap(), 37);
 }
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn expired_wake_after_drain() {
+    let mut passed = true;
+    for quiesce in [false, true] {
+        for reply in ["T11thread:1;", "T05thread:1;", "X09"] {
+            let (mut child, mut backend, mut peer) = interrupted_wait();
+            let s = &mut backend.sessions[0];
+            let root = ProcessHandle(s.id);
+            let expired = s.wake_deadline.unwrap() + Duration::from_millis(1);
+            packet(&mut peer, reply);
+            s.rsp.buffer_test_packets(1);
+            rsp::F306_HOOK.with(|hook| {
+                hook.replace(Some(Box::new(move |event| {
+                    if let rsp::F306Event::Drained(body) = event {
+                        assert_eq!(body, reply.as_bytes());
+                        crate::clock::NOW_CALLBACK.with(|slot| {
+                            slot.replace(Some(Box::new(move || expired)));
+                        });
+                    }
+                    Ok(())
+                })));
+            });
+            let err = if quiesce {
+                backend.quiesce(root).err()
+            } else {
+                backend.poll_event(Duration::from_millis(50)).err()
+            };
+            rsp::F306_HOOK.with(|hook| hook.replace(None));
+            crate::clock::NOW_CALLBACK.with(|slot| assert!(slot.replace(None).is_some()));
+            let mut s = backend.sessions.pop().unwrap();
+            child.child.kill().unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut wire = Vec::new();
+                let mut byte = [0];
+                while peer.read(&mut byte).unwrap() != 0 {
+                    wire.push(byte[0]);
+                    if wire == b"$k#6b" {
+                        packet(&mut peer, "X09");
+                    }
+                }
+                wire
+            });
+            let report = s.ordered_teardown();
+            child.reaped = s.reaped;
+            drop(s);
+            let wire = worker.join().unwrap();
+            eprintln!("fork: quiesce={quiesce} drained={reply} err={err:?} wire={wire:?} cleanup={report:?}");
+            passed &= err.is_some_and(|e| {
+                e.to_string()
+                    .contains("park wait4: wake stop deadline expired")
+            }) && backend.events.is_empty()
+                && backend.quiesced_stops.is_empty()
+                && (if reply == "X09" {
+                    wire.is_empty()
+                } else {
+                    wire == b"$k#6b"
+                })
+                && !report.unconfirmed
+                && !report.timed_out
+                && report.steps.contains(&TeardownStep::TracerReaped(true))
+                && report.steps.contains(&TeardownStep::TraceeReaped(true));
+        }
+    }
+    assert!(passed, "fork: cleanup lost a decoded reply");
+}
