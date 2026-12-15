@@ -241,6 +241,9 @@ frame may be recovered under documented rules; interior corruption is an error.
 
 Managed resource acquisition requires admission before entry. Durable Armed
 custody binds the writer epoch and generation before the worker receives GO.
+After confirmed collection and cleanup, managed local finish can cancel a
+read with no effects or settle a recorded result before FinishPrepared. An
+unknown change requires recovery and prevents completion.
 FinishPrepared preserves the command outcome; Complete requires independently
 confirmed cleanup before writer release. Unresolved custody permits recovery
 inspection without admitting another writer.

@@ -888,7 +888,19 @@ impl Overlay {
                 };
             }
         }
-        self.idle()?;
+        // A stopped local thread may never report its file call's exit. Keep
+        // the usual idle check for every other session, including failed ones.
+        let interrupted = self.pending.as_ref().filter(|_| {
+            self.local_descriptors
+                && self.custody_durable
+                && !self.poisoned
+                && self.prepared_custody.is_none()
+        });
+        if interrupted.is_some() {
+            self.config()?;
+        } else {
+            self.idle()?;
+        }
         if self.planned.is_some()
             || !proof.ledger_final
             || !proof.provider_collected
@@ -917,6 +929,29 @@ impl Overlay {
             .sequence
             .checked_add(1)
             .ok_or_else(|| error(ErrorKind::InvalidState, "custody sequence exhausted"))?;
+        if let Some(pending) = interrupted {
+            // Check room for Complete as well as FinishPrepared before touching
+            // the store. Only the recorded outcome can justify commit or undo.
+            next.sequence
+                .checked_add(1)
+                .ok_or_else(|| error(ErrorKind::InvalidState, "custody sequence exhausted"))?;
+            let id = pending.id;
+            match pending.outcome {
+                Some(OperationOutcome::Success { .. }) => {
+                    self.commit(id)?;
+                }
+                Some(OperationOutcome::Failure(errno)) => {
+                    self.abort(id, &AbortReason::KernelRefused(errno))?;
+                }
+                // For an unknown change abort records recovery and refuses
+                // finish. A read can be cancelled only if it has no effects.
+                None if pending.plan.mutation || pending.rollback.is_empty() => {
+                    self.abort(id, &AbortReason::Cancelled)?;
+                }
+                None => return Err(error(ErrorKind::InvalidState, "unexpected read effects")),
+            }
+            self.idle()?;
+        }
         next.state = CustodyPhase::FinishPrepared {
             certificate: proof.certificate,
             root_result: proof.root_result,

@@ -2907,7 +2907,8 @@ impl Supervisor {
             .is_none()
         {
             // Cancellation ends volatile admission before disposing of the tree.
-            // Keep prepared operations for the existing reconciliation path.
+            // Leave the prepared call with the overlay. Only confirmed managed
+            // cleanup can settle an interrupted local call at finish.
             self.native_admission.slot = crate::native_admission::Slot::Closing;
             self.native_admission.held.clear();
         }

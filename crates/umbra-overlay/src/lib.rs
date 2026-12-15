@@ -415,6 +415,8 @@ pub trait NamespaceSession: NamespaceResolver {
         ))
     }
     /// Prepare an exact terminal certificate while retaining authority.
+    /// With confirmed cleanup the local overlay may settle a pending call;
+    /// a change without an observed result requires recovery instead.
     fn prepare_finish(
         &mut self,
         _proof: &umbra_core::CustodyFinishProof,

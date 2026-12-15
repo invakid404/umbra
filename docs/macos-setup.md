@@ -65,8 +65,8 @@ profile, and returns only at the verified target exec stop. It advertises
 The launch profile permits `com.apple.system.opendirectoryd.libinfo` for user
 and group lookups, allowing a loaded preference source to synchronize with the
 native answer. The membership and preferences services remain unavailable.
-Ordinary file writes still land in the run's store. A program that writes
-preferences can now reach the known two-path rename limit (#381); that run ends
+Ordinary file writes still land in the run's store. In an earlier reading,
+preference writes reached the known two-path rename limit (#381) and ended
 with a pending-transaction overlay error. Resume of that store is unmeasured.
 
 The former LLDB-specific `/dev/null` write and `mach-priv-task-port` same-sandbox

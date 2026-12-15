@@ -1007,6 +1007,12 @@ executable regular-file MVP, not complete POSIX coverage.
 <!-- memoria:section id="validation" files="src/engine/tests.rs src/engine/tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Validation
 
+`cargo test -p umbra-overlay --lib custody::cleanup_` uses local files and a
+file journal. It checks bytes, rollback, replay and writer release after a
+known result, and no operation records for a cancelled read. Unknown changes
+must keep their files and require recovery. Invalid proof, exhausted sequence
+numbers, failed settlement and lost journal replies must never yield Complete.
+
 `cargo test -p umbra-overlay --lib routed_getcwd_moved_parent` moves a
 directory's parent and puts a replacement at the old name. The answer must be
 the new path with its terminating NUL. Parent and child relative reads must
@@ -1103,8 +1109,17 @@ The caller must hold the bound writer claim. Arming accepts only an Armed-phase
 record, then appends and flushes it;
 an uncertain append/flush retains custody conservatively. Preparation requires
 validated ledger Final, provider parent collection, terminal creators and
-confirmed cleanup, then flushes run data and FinishPrepared while retaining
-authority. The storage receipt must match the run and writer epoch, report
+confirmed cleanup. Before flushing run data and FinishPrepared, a usable
+session with local descriptors and durable Armed custody can settle an
+interrupted call. It checks the proof, generation and space for both custody
+records first. A recorded success commits; a recorded refusal rolls back with
+the same errno. Without a result, a read with no effects can be cancelled.
+For a change, the overlay flushes RecoveryRequired before Abort, keeps the
+file and journal history and refuses completion. A failed settlement stops
+the session. Nonlocal sessions still reject pending calls before checking
+the proof.
+
+Preparation retains authority. The storage receipt must match the run and writer epoch, report
 nonzero durability, and cover `FlushScope::EntireRun`; a partial-scope receipt
 cannot authorize preparation. It prevents further ordinary namespace operations. Commit accepts
 only the exact prepared generation and certificate, flushes Complete, then

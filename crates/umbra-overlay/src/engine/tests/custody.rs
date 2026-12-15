@@ -753,3 +753,414 @@ fn f311_prepared_custody_replay_still_refuses() {
     );
     assert_eq!(reopen(&request), recovered);
 }
+
+fn records(r: &JournalOpenRequest, id: OperationId) -> Vec<JournalPayload> {
+    let mut req = r.clone();
+    req.access = JournalAccess::ReadOnly;
+    let mut j = FileJournal::new();
+    j.open(&req).unwrap();
+    j.replay(Sequence(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|x| x.operation_id == id)
+        .map(|x| x.payload)
+        .collect()
+}
+
+fn finish_once(f: &mut Fixture, r: &JournalOpenRequest, p: &CustodyFinishProof) {
+    let result = f.overlay.prepare_finish(p.clone());
+    eprintln!("cleanup: prepare {result:?}");
+    let seq = result.unwrap();
+    let receipt = f.overlay.commit_custody(p).unwrap();
+    let state = reopen(r);
+    assert!(
+        state.clean
+            && matches!(
+                state.custody.as_ref().unwrap().record.state,
+                CustodyPhase::Complete { .. }
+            )
+    );
+    assert_eq!(f.overlay.prepare_finish(p.clone()).unwrap(), seq);
+    assert_eq!(
+        f.overlay.commit_custody(p).unwrap().completed_through,
+        receipt.completed_through
+    );
+    assert_eq!(state, reopen(r));
+    let mut storage = LocalStorage::new(f._dirs[1].path()).unwrap();
+    let run_id = r.control.run_id;
+    storage.open_run(&registry_request(run_id, true)).unwrap();
+    let lease = storage
+        .acquire_writer(&AcquireWriterRequest {
+            run_id,
+            writer_id: WriterId("next".into()),
+            takeover: TakeoverPolicy::Refuse,
+        })
+        .unwrap();
+    assert!(lease.epoch.0 > receipt.durability.writer_epoch.0);
+}
+
+#[test]
+fn cleanup_read_cancel() {
+    let (mut f, r, p) = setup_fixture(Fixture::new(&[(b"file", b"data")]), true);
+    let id = f.prepare(&stat(b"file")).operation_id;
+    finish_once(&mut f, &r, &p);
+    assert!(records(&r, id).is_empty());
+}
+
+#[test]
+fn cleanup_known_success() {
+    let (mut f, r, p) = setup_fixture(Fixture::new(&[]), true);
+    let id = f.prepare(&create_open(b"fresh")).operation_id;
+    let file = f.shadow_root.join("fresh");
+    assert!(file.is_file());
+    let fd = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    std::io::Write::write_all(&mut &fd, b"visible").unwrap();
+    fd.sync_all().unwrap();
+    let outcome = OperationOutcome::Success {
+        return_value: std::os::fd::AsRawFd::as_raw_fd(&fd) as u64,
+    };
+    f.overlay.observe_result(id, &outcome).unwrap();
+    drop(fd);
+    finish_once(&mut f, &r, &p);
+    assert_eq!(fs::read(file).unwrap(), b"visible");
+    let rows = records(&r, id);
+    assert!(
+        matches!(&rows[..],[JournalPayload::Prepare{..},JournalPayload::ObservedResult{outcome:o},JournalPayload::Commit] if o==&outcome)
+    );
+}
+
+#[test]
+fn cleanup_known_errno() {
+    let (mut f, r, p) = setup_fixture(Fixture::new(&[]), true);
+    let id = f.prepare(&create_open(b"fresh")).operation_id;
+    let file = f.shadow_root.join("fresh");
+    assert!(file.is_file());
+    f.overlay
+        .observe_result(id, &OperationOutcome::Failure(EPERM))
+        .unwrap();
+    finish_once(&mut f, &r, &p);
+    assert!(!file.exists());
+    let rows = records(&r, id);
+    assert!(
+        matches!(&rows[..],[JournalPayload::Prepare{..},JournalPayload::ObservedResult{outcome:OperationOutcome::Failure(EPERM)},JournalPayload::Abort{reason}] if reason==&format!("{:?}",AbortReason::KernelRefused(EPERM)))
+    );
+}
+
+#[test]
+fn cleanup_unknown_change() {
+    let (mut f, r, p) = setup_fixture(Fixture::new(&[]), true);
+    let id = f.prepare(&create_open(b"fresh")).operation_id;
+    let file = f.shadow_root.join("fresh");
+    fs::write(&file, b"unknown").unwrap();
+    let err = f.overlay.prepare_finish(p.clone()).unwrap_err();
+    let state = reopen(&r);
+    eprintln!(
+        "cleanup: {err} recovery_required={}",
+        state.recovery_required
+    );
+    assert!(matches!(
+        state.custody.unwrap().record.state,
+        CustodyPhase::Armed { .. }
+    ));
+    assert_eq!(fs::read(file).unwrap(), b"unknown");
+    assert!(
+        state.recovery_required,
+        "missing durable recovery declaration"
+    );
+    assert!(
+        matches!(&records(&r,id)[..],[JournalPayload::Prepare{..},JournalPayload::Lifecycle(JournalLifecycle::RecoveryRequired),JournalPayload::Abort{reason}] if reason=="Cancelled")
+    );
+    assert!(f.overlay.commit_custody(&p).is_err());
+    assert!(f.overlay.resolve(&f.process, &stat(b"fresh")).is_err());
+    let mut config = f.overlay.config.take().unwrap();
+    config.recovery = reopen(&r);
+    let base = f.overlay.base.take().unwrap();
+    let (s, j) = f.overlay.into_backends();
+    let mut o = Overlay::new(s, j);
+    o.bind(config, base).unwrap();
+    assert!(o.requires_recovery().unwrap());
+    assert!(o.resolve(&f.process, &stat(b"fresh")).is_err());
+}
+
+#[test]
+fn cleanup_poisoned() {
+    for (pending, lost) in [(false, false), (false, true), (true, true)] {
+        let (mut f, r, p) = setup_fixture(Fixture::new(&[(b"file", b"data")]), true);
+        if pending {
+            f.prepare(&stat(b"file"));
+        }
+        if lost {
+            let lease = f.overlay.config().unwrap().lease.clone();
+            f.overlay.storage.release_writer(&lease).unwrap();
+            let err = f.overlay.renew_writer().unwrap_err();
+            assert_eq!(err.kind, ErrorKind::LeaseLost);
+            assert!(f.overlay.poisoned);
+            assert_eq!(f.overlay.pending.is_some(), pending);
+            let failure = f.overlay.prepare_finish(p).unwrap_err();
+            eprintln!("cleanup: pending={pending} first={err} then {failure}");
+            assert_eq!(failure.context, "transaction pending or recovery required");
+            assert!(matches!(
+                reopen(&r).custody.unwrap().record.state,
+                CustodyPhase::Armed { .. }
+            ));
+        } else {
+            finish_once(&mut f, &r, &p);
+            assert!(reopen(&r).clean);
+        }
+    }
+}
+
+#[test]
+fn cleanup_nonlocal() {
+    let (mut f, r, mut p) = setup_fixture(Fixture::new(&[]), true);
+    f.overlay.set_local_descriptors(false);
+    let id = f.prepare(&create_open(b"fresh")).operation_id;
+    for valid in [false, true] {
+        p.cleanup_confirmed = valid;
+        let err = f.overlay.prepare_finish(p.clone()).unwrap_err();
+        eprintln!("cleanup: nonlocal {err}");
+        assert_eq!(err.context, "transaction pending or recovery required");
+        assert_eq!(f.overlay.pending.as_ref().unwrap().id, id);
+        assert_eq!(records(&r, id).len(), 1);
+    }
+}
+
+#[test]
+fn cleanup_bad_proof() {
+    for case in 0..5 {
+        let (mut f, r, mut p) = setup_fixture(Fixture::new(&[]), true);
+        let id = f.prepare(&create_open(b"fresh")).operation_id;
+        f.overlay
+            .observe_result(id, &OperationOutcome::Failure(EPERM))
+            .unwrap();
+        let before = reopen(&r);
+        match case {
+            0 => p.cleanup_confirmed = false,
+            1 => p.generation = Uuid::new_v4(),
+            2 => f.overlay.custody.as_mut().unwrap().record.sequence = u64::MAX,
+            3 => f.overlay.custody.as_mut().unwrap().record.sequence = u64::MAX - 1,
+            _ => {
+                f.overlay.custody.as_mut().unwrap().record.state = CustodyPhase::Complete {
+                    certificate: p.certificate,
+                }
+            }
+        };
+        let err = f.overlay.prepare_finish(p).unwrap_err();
+        eprintln!("cleanup: proof {case} {err}");
+        assert_eq!(reopen(&r), before);
+        assert!(f.shadow_root.join("fresh").exists());
+        assert_eq!(f.overlay.pending.as_ref().unwrap().id, id);
+    }
+}
+
+struct LostReply(Box<dyn Journal>);
+impl Journal for LostReply {
+    fn open(&mut self, r: &JournalOpenRequest) -> Result<RecoveryState> {
+        self.0.open(r)
+    }
+    fn append(&mut self, r: &JournalRecord) -> Result<Sequence> {
+        let n = self.0.append(r)?;
+        if matches!(r.payload, JournalPayload::ObservedResult { .. }) {
+            return Err(error(ErrorKind::Io, "lost observation reply"));
+        }
+        if matches!(
+            r.payload,
+            JournalPayload::Lifecycle(JournalLifecycle::RecoveryRequired)
+        ) {
+            return Err(error(ErrorKind::Io, "lost recovery reply"));
+        }
+        Ok(n)
+    }
+    fn flush(&mut self, n: Sequence) -> Result<DurableSequence> {
+        self.0.flush(n)
+    }
+    fn replay(
+        &mut self,
+        n: Sequence,
+    ) -> Result<Box<dyn Iterator<Item = Result<JournalRecord>> + Send + '_>> {
+        self.0.replay(n)
+    }
+    fn write_checkpoint(&mut self, c: &Checkpoint) -> Result<CheckpointId> {
+        self.0.write_checkpoint(c)
+    }
+    fn close(&mut self) -> Result<()> {
+        self.0.close()
+    }
+}
+
+#[test]
+fn cleanup_failed_effects() {
+    for case in ["undo", "flush", "append", "lease"] {
+        let (mut f, r, p) = setup_fixture(
+            Fixture::with_bad_receipt(&[], (case == "flush").then_some(0)),
+            true,
+        );
+        let id = f.prepare(&create_open(b"fresh")).operation_id;
+        if case == "append" {
+            let j = std::mem::replace(&mut f.overlay.journal, Box::new(FileJournal::new()));
+            f.overlay.journal = Box::new(LostReply(j));
+        }
+        let observed = f
+            .overlay
+            .observe_result(id, &OperationOutcome::Failure(EPERM));
+        if case == "append" {
+            assert_eq!(observed.unwrap_err().context, "lost observation reply");
+        } else {
+            observed.unwrap();
+        }
+        if case == "lease" {
+            let lease = f.overlay.config().unwrap().lease.clone();
+            f.overlay.storage.release_writer(&lease).unwrap();
+            f.overlay.renew_writer().unwrap_err();
+        }
+        eprintln!("cleanup: {case} {id:?}");
+        let restore = fs::metadata(&f.shadow_root).unwrap().permissions();
+        if case == "undo" {
+            fs::set_permissions(&f.shadow_root, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        if matches!(case, "undo" | "flush") {
+            let err = f
+                .overlay
+                .abort(id, &AbortReason::KernelRefused(EPERM))
+                .unwrap_err();
+            eprintln!("cleanup: {case} {err}");
+        }
+        fs::set_permissions(&f.shadow_root, restore).unwrap();
+        assert!(f.overlay.poisoned);
+        let before = reopen(&r);
+        assert_eq!(before.pending[0].operation_id, id);
+        assert!(before.custody.as_ref().unwrap().recovery_only());
+        assert!(f.overlay.prepare_finish(p.clone()).is_err());
+        assert!(f.overlay.commit_custody(&p).is_err());
+        assert_eq!(reopen(&r), before);
+        assert_eq!(f.shadow_root.join("fresh").exists(), case != "flush");
+        assert_eq!(records(&r, id).len(), 2);
+    }
+}
+
+#[test]
+fn cleanup_lost_recovery() {
+    let (mut f, r, p) = setup_fixture(Fixture::new(&[]), true);
+    let id = f.prepare(&create_open(b"fresh")).operation_id;
+    let j = std::mem::replace(&mut f.overlay.journal, Box::new(FileJournal::new()));
+    f.overlay.journal = Box::new(LostReply(j));
+    let err = f.overlay.prepare_finish(p.clone()).unwrap_err();
+    eprintln!("cleanup: {err}");
+    assert_eq!(err.context, "lost recovery reply");
+    assert!(f.overlay.poisoned);
+    let state = reopen(&r);
+    assert_eq!(state.pending[0].operation_id, id);
+    assert!(state.custody.as_ref().unwrap().recovery_only());
+    assert!(f.overlay.prepare_finish(p.clone()).is_err());
+    assert!(f.overlay.commit_custody(&p).is_err());
+    assert_eq!(reopen(&r), state);
+    assert!(matches!(
+        &records(&r, id)[..],
+        [
+            JournalPayload::Prepare { .. },
+            JournalPayload::Lifecycle(JournalLifecycle::RecoveryRequired)
+        ]
+    ));
+    assert!(f.shadow_root.join("fresh").exists());
+}
+
+struct FlushWitness(Box<dyn Journal>, OperationId, Option<Sequence>, bool);
+impl Journal for FlushWitness {
+    fn open(&mut self, r: &JournalOpenRequest) -> Result<RecoveryState> {
+        self.0.open(r)
+    }
+    fn append(&mut self, r: &JournalRecord) -> Result<Sequence> {
+        assert_eq!(r.operation_id, self.1);
+        if matches!(r.payload, JournalPayload::Abort { .. }) {
+            assert!(self.3);
+            eprintln!("cleanup: abort after durable recovery {:?}", self.1);
+        }
+        let n = self.0.append(r)?;
+        if matches!(
+            r.payload,
+            JournalPayload::Lifecycle(JournalLifecycle::RecoveryRequired)
+        ) {
+            self.2 = Some(n);
+        }
+        Ok(n)
+    }
+    fn flush(&mut self, n: Sequence) -> Result<DurableSequence> {
+        let receipt = self.0.flush(n)?;
+        if self.2 == Some(n) {
+            assert!(receipt.sequence.0 >= n.0);
+            self.3 = true;
+        }
+        Ok(receipt)
+    }
+    fn replay(
+        &mut self,
+        n: Sequence,
+    ) -> Result<Box<dyn Iterator<Item = Result<JournalRecord>> + Send + '_>> {
+        self.0.replay(n)
+    }
+    fn write_checkpoint(&mut self, c: &Checkpoint) -> Result<CheckpointId> {
+        self.0.write_checkpoint(c)
+    }
+    fn close(&mut self) -> Result<()> {
+        self.0.close()
+    }
+}
+
+#[test]
+fn cleanup_during_finish() {
+    for case in ["undo", "flush", "unknown", "commit-flush"] {
+        let (mut f, r, p) = setup_fixture(
+            Fixture::with_bad_receipt(&[], case.ends_with("flush").then_some(3)),
+            true,
+        );
+        let id = f.prepare(&create_open(b"fresh")).operation_id;
+        if case == "unknown" {
+            let j = std::mem::replace(&mut f.overlay.journal, Box::new(FileJournal::new()));
+            f.overlay.journal = Box::new(FlushWitness(j, id, None, false));
+        } else {
+            f.overlay
+                .observe_result(
+                    id,
+                    &if case == "commit-flush" {
+                        OperationOutcome::Success { return_value: 7 }
+                    } else {
+                        OperationOutcome::Failure(EPERM)
+                    },
+                )
+                .unwrap();
+        }
+        eprintln!("cleanup: {case} {id:?}");
+        let restore = fs::metadata(&f.shadow_root).unwrap().permissions();
+        if case == "undo" {
+            fs::set_permissions(&f.shadow_root, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let first = f.overlay.prepare_finish(p.clone()).unwrap_err();
+        fs::set_permissions(&f.shadow_root, restore).unwrap();
+        eprintln!("cleanup: {case} {first}");
+        if case.ends_with("flush") {
+            assert_eq!(first.kind, ErrorKind::Io);
+        }
+        assert!(f.overlay.poisoned);
+        let before = reopen(&r);
+        assert!(before.custody.as_ref().unwrap().recovery_only());
+        assert!(!before.clean);
+        if case == "unknown" {
+            assert!(before.recovery_required);
+            assert_eq!(records(&r, id).len(), 3);
+        } else {
+            assert_eq!(before.pending[0].operation_id, id);
+            assert_eq!(records(&r, id).len(), 2);
+        }
+        assert!(f.overlay.prepare_finish(p.clone()).is_err());
+        assert!(f.overlay.commit_custody(&p).is_err());
+        assert_eq!(reopen(&r), before);
+        assert_eq!(f.shadow_root.join("fresh").exists(), case != "flush");
+        let mut config = f.overlay.config.take().unwrap();
+        config.recovery = before;
+        let base = f.overlay.base.take().unwrap();
+        let (s, j) = f.overlay.into_backends();
+        let mut o = Overlay::new(s, j);
+        o.bind(config, base).unwrap();
+        assert!(o.requires_recovery().unwrap());
+    }
+}
