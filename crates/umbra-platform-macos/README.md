@@ -519,11 +519,12 @@ The M1 mechanisms named in the tracker spec are all present:
     on drop, with its results merged into their original failure reports.
     - It consumes buffered replies without blocking. A stop of any signal
       answers the outstanding resume; an already stopped session sends `k`
-      without an interrupt. Teardown inherits an outstanding interrupt across
-      a queued stop. After `k` it can drain one extra stop only if the interrupt
-      remains unspent. An acknowledged interrupt or a repeat already consumed
-      during a register read leaves no extra allowance. Unsolicited and duplicate
-      buffered stops still fail before `k`.
+      without an interrupt. When teardown sends its own interrupt, it can drain
+      one extra stop after `k` even if the first reply was `T11`. When it
+      inherits an interrupt across a queued stop, it can drain one extra stop
+      only if the interrupt is still outstanding. An acknowledgement or a repeat
+      consumed during a register read spends that allowance. Unsolicited and
+      duplicate buffered stops still fail before `k`.
     - It waits on a fail-closed barrier until the tracee has passed its exit
       accounting.
     - Only then does it kill and reap debugserver (`Rsp::kill_tracer`,
