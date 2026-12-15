@@ -9347,7 +9347,7 @@ fn slate_launch(
         )
         .unwrap();
     };
-    let ledgered = watch.is_some_and(|w| w.ledger);
+    let ledgered = watch.is_some_and(|w| w.ledger || w.directory_barrier.is_some());
     // The #284 command's pre_exec creates and verifies a fresh session.
     // Making it a group leader first would make that setsid fail with EPERM.
     if !command.get_envs().any(|(key, value)| {
@@ -9661,6 +9661,7 @@ fn slate_launch(
 //  - a birth-identity ledger for fixture children that leave the group.
 // Group census, deadline, grace and the L26 taxonomy are the r10 code above.
 struct SlateWatch {
+    directory_barrier: Option<Box<dyn Fn() -> Result<(), String>>>,
     receipts: Option<StoppedReceipts>,
     observer: Option<PathBuf>,
     signals: PathBuf,
@@ -9669,6 +9670,7 @@ struct SlateWatch {
 impl SlateWatch {
     fn new(scratch: &Path, evidence: &Path, ledger: bool) -> SlateWatch {
         SlateWatch {
+            directory_barrier: None,
             receipts: None,
             observer: Some(slate_observer(scratch)),
             signals: evidence.with_extension("signals"),
@@ -9824,6 +9826,16 @@ impl SlateWatchState {
         if delivered > self.delivered {
             self.delivered = delivered;
             self.snapshot(group, "signal-record");
+        }
+        if let Some(barrier) = &watch.directory_barrier {
+            if self.input.is_some() && stdout.ends_with(b"routed: barrier\n") {
+                barrier()?;
+                self.input
+                    .take()
+                    .unwrap()
+                    .write_all(b"G")
+                    .map_err(|e| e.to_string())?;
+            }
         }
         if !watch.ledger {
             return Ok(());
@@ -11143,13 +11155,26 @@ fn slate_spawn_routed_for(
     names: &[&str],
     timeout: std::time::Duration,
 ) -> SlateRouted {
+    slate_spawn_with_tree(spawn, mode, names, timeout, None)
+}
+
+fn slate_spawn_with_tree(
+    spawn: &SlateSpawn,
+    mode: &str,
+    names: &[&str],
+    timeout: std::time::Duration,
+    tree: Option<&DirectoryTree>,
+) -> SlateRouted {
     let (host, port) = fixture().expect("live Ganesha required; no skipped qualification");
     let workspace = spawn.scratch.path().join("workspace");
     let state = spawn.scratch.path().join("state");
-    std::fs::create_dir(&workspace).unwrap();
+    let workspace = tree.map_or(workspace, |tree| tree.root.clone());
+    if tree.is_none() {
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("seed.txt"), b"ABCDEF").unwrap();
+    }
     std::fs::create_dir(&state).unwrap();
     let workspace = workspace.canonicalize().unwrap();
-    std::fs::write(workspace.join("seed.txt"), b"ABCDEF").unwrap();
     let registry = registry(spawn.scratch.path(), &host, port);
     if let Some(timeout_ms) = spawn.platform_timeout_ms {
         let mut config: serde_json::Value =
@@ -11162,6 +11187,9 @@ fn slate_spawn_routed_for(
     }
     assert_no_nfs_mount(&host, port, &[&workspace], "rank-11 before");
     let mut watch = SlateWatch::new(spawn.scratch.path(), &spawn.evidence.join("routed"), false);
+    if let Some(tree) = tree {
+        tree.arm(&mut watch);
+    }
     if let Some((_, dir)) = spawn
         .provider_environment
         .iter()
@@ -11265,6 +11293,15 @@ fn slate_spawn_finish(spawn: &SlateSpawn, routed: &SlateRouted) {
 }
 
 fn slate_spawn_finish_reopen(spawn: &SlateSpawn, routed: &SlateRouted, unconfirmed: bool) {
+    slate_spawn_reopen_tree(spawn, routed, unconfirmed, None);
+}
+
+fn slate_spawn_reopen_tree(
+    spawn: &SlateSpawn,
+    routed: &SlateRouted,
+    unconfirmed: bool,
+    tree: Option<&DirectoryTree>,
+) {
     let reopened = slate_bounded(
         Command::new(binaries().join("umbra"))
             .args(["resume", "--registry"])
@@ -11304,7 +11341,11 @@ fn slate_spawn_finish_reopen(spawn: &SlateSpawn, routed: &SlateRouted, unconfirm
     } else {
         assert!(reopened.status.success(), "writer authority reopen failed");
     }
-    assert_workspace_pristine(&routed.run);
+    if let Some(tree) = tree {
+        tree.verify();
+    } else {
+        assert_workspace_pristine(&routed.run);
+    }
     assert_host_write_root_empty(&routed.run);
     assert_eq!(
         std::fs::read(routed.run.workspace.join("seed.txt")).unwrap(),
@@ -12472,16 +12513,14 @@ fn fix_243_refuses_open() {
     fix_243_refusal("fix-243-refuse-open", "spawn unsupported action OPEN");
 }
 #[test]
-fn fix_243_refuses_chdir() {
-    fix_243_refusal("fix-243-refuse-chdir", "spawn unsupported action CHDIR");
+fn fix_243_accepts_chdir() {
+    directory_case("accepts");
 }
 #[test]
-fn fix_243_refuses_late_chdir() {
-    fix_243_refusal(
-        "fix-243-refuse-late-chdir",
-        "spawn unsupported action CHDIR",
-    );
+fn fix_243_accepts_late_chdir() {
+    directory_case("accepts_late");
 }
+include!("userspace_run/spawn_directory.rs");
 #[test]
 fn fix_243_refuses_fchdir() {
     fix_243_refusal("fix-243-refuse-fchdir", "spawn unsupported action FCHDIR");
@@ -14693,6 +14732,7 @@ fn c13_case(case: usize) {
             .arg(mode)
             .arg(&nonce);
         let watch = SlateWatch {
+            directory_barrier: None,
             receipts: None,
             observer: None,
             signals: side.with_extension("signals"),

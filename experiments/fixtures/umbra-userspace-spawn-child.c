@@ -215,7 +215,10 @@ static int race_write(const char *root, int output, int go, int ready) {
     return got == 1 && token == 'G' && !short_writes ? 0 : 22;
 }
 
+#include "spawn-directory-child.h"
+
 int main(int argc, char **argv) {
+    if (argc == 5 && !strncmp(argv[1], "directory-", 10)) return directory_child(argv);
     if (argc == 3 && !strcmp(argv[1], "fix-243-thread-mask")) {
         sigset_t mask;
         int expected = atoi(argv[2]);
