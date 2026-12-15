@@ -270,6 +270,15 @@ pub trait Base: Send {
     fn read_link(&mut self, _path: &StoragePath) -> Result<BytePath> {
         Err(unsupported("base does not expose logical symlink targets"))
     }
+    /// Once the run has a shared host mapping, stage every host copy
+    /// from one checked handle, even when the name is unrelated.
+    fn stage_copy(
+        &mut self,
+        _path: &StoragePath,
+        _expected: &BlobStat,
+    ) -> Result<Box<dyn std::io::Read>> {
+        Err(unsupported("base cannot pin a shared mapping copy source"))
+    }
     /// Read bounded file bytes at an explicit offset.
     fn read_at(&mut self, path: &StoragePath, offset: u64, out: &mut [u8]) -> Result<usize>;
     /// Enumerate a bounded page of immutable names.
@@ -424,8 +433,17 @@ pub struct SessionConfig {
     pub lease: WriterLease,
 }
 
+type CopyEntry = (BlobStat, bool);
+
+#[derive(Clone)]
+struct CopyBindings {
+    source: Option<CopyEntry>,
+    destination: Option<CopyEntry>,
+}
+
 #[derive(Clone)]
 struct Plan {
+    bindings: Option<CopyBindings>,
     local_open: Option<umbra_core::PreparedOpen>,
     action: ResolvedAction,
     operation: FsOp,
@@ -690,6 +708,9 @@ struct Pending {
 /// Standard storage-independent namespace engine. Construction performs no I/O.
 /// Call NamespaceSession::bind before use and serialize resolve/prepare/observe/commit.
 pub struct Overlay {
+    // Shared by all tasks. Close and unmap cannot establish that the last
+    // inherited view disappeared, so keep each identity until run end.
+    protected_maps: BTreeSet<ObjectId>,
     routed_start: Option<DirectoryIdentity>,
     working_directories: BTreeMap<TaskId, DirectoryIdentity>,
     storage: Box<dyn Storage>,
@@ -1012,6 +1033,7 @@ impl Overlay {
             directory_encoder: None,
             directories: BTreeMap::new(),
             used_operations: BTreeSet::new(),
+            protected_maps: BTreeSet::new(),
             readlink_buffer: None,
             stat_encoder: None,
             routed_request: None,
@@ -2043,8 +2065,52 @@ impl Overlay {
             .rollback
             .extend(ancestors.into_iter().map(RollbackEntry::Directory));
     }
-    fn copy_up(&mut self, path: &StoragePath) -> Result<()> {
-        let (stat, shadow) = self.lookup(path)?;
+    fn check_mapped(&self, stat: &BlobStat) -> Result<()> {
+        if self.protected_maps.contains(&stat.object_id) {
+            return Err(unsupported("shadow of shared mapped file"));
+        }
+        Ok(())
+    }
+
+    fn verify_copy_binding(
+        &mut self,
+        path: &StoragePath,
+        expected: &Option<CopyEntry>,
+    ) -> Result<()> {
+        let current = absent(self.lookup(path))?;
+        if let Some((stat, _)) = &current {
+            self.check_mapped(stat)?;
+        }
+        let identity = |(s, shadow): &CopyEntry| (s.object_id, s.kind, s.len, *shadow);
+        if current.as_ref().map(identity) != expected.as_ref().map(identity) {
+            return Err(unsupported("shared mapping binding changed"));
+        }
+        Ok(())
+    }
+
+    fn verify_copy_names(&mut self, plan: &Plan, bindings: &CopyBindings) -> Result<()> {
+        self.verify_copy_binding(&plan.path, &bindings.source)?;
+        if let Some(dest) = &plan.destination {
+            self.verify_copy_binding(dest, &bindings.destination)?;
+        }
+        Ok(())
+    }
+
+    fn copy_up(
+        &mut self,
+        path: &StoragePath,
+        bindings: Option<&CopyBindings>,
+        mut staged: Option<Box<dyn std::io::Read>>,
+    ) -> Result<()> {
+        // The last name check before Prepare fixes the source. Never combine
+        // staged bytes with another inode's length, mode or ownership.
+        let (stat, shadow) = match bindings {
+            Some(verified) => verified
+                .source
+                .clone()
+                .ok_or_else(|| error(ErrorKind::InvalidState, "missing copy source"))?,
+            None => self.lookup(path)?,
+        };
         if shadow {
             return Ok(());
         }
@@ -2093,7 +2159,13 @@ impl Overlay {
         let mut offset = 0;
         while offset < stat.len {
             let count = (stat.len - offset).min(max as u64) as usize;
-            let read = self.base().read_at(path, offset, &mut buffer[..count])?;
+            let read = if let Some(input) = staged.as_mut() {
+                input
+                    .read(&mut buffer[..count])
+                    .map_err(|_| error(ErrorKind::Io, "read staged host copy"))?
+            } else {
+                self.base().read_at(path, offset, &mut buffer[..count])?
+            };
             if read == 0 || read > count {
                 return Err(error(
                     ErrorKind::ProtocolMismatch,
@@ -2289,6 +2361,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
+            bindings: None,
             local_open: None,
             action: action.clone(),
             operation: operation.clone(),
@@ -2424,6 +2497,7 @@ impl Overlay {
             memory_writes,
         });
         self.planned = Some(Plan {
+            bindings: None,
             local_open: None,
             action: action.clone(),
             operation: operation.clone(),
@@ -2490,7 +2564,8 @@ impl Overlay {
         if bytes.len() as u64 > bound {
             bytes.truncate(bound as usize);
         }
-        let (stat, _) = self.lookup(&path)?;
+        let (stat, shadow) = self.lookup(&path)?;
+        self.check_mapped(&stat)?;
         if stat.kind != ObjectKind::File {
             return Err(error(ErrorKind::InvalidPath, "write target is not a file"));
         }
@@ -2513,6 +2588,10 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
+            bindings: (!self.protected_maps.is_empty()).then_some(CopyBindings {
+                source: Some((stat, shadow)),
+                destination: None,
+            }),
             local_open: None,
             action: action.clone(),
             operation: operation.clone(),
@@ -2572,6 +2651,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
+            bindings: None,
             local_open: None,
             action: action.clone(),
             operation: operation.clone(),
@@ -2636,6 +2716,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
+            bindings: None,
             local_open: None,
             action: action.clone(),
             operation: operation.clone(),
@@ -2705,6 +2786,7 @@ impl Overlay {
         }
         self.routed_cwd = Some(cwd);
         self.planned = Some(Plan {
+            bindings: None,
             local_open: None,
             action: action.clone(),
             operation: operation.clone(),
@@ -2783,6 +2865,7 @@ impl Overlay {
                 memory_writes: vec![],
             });
             self.planned = Some(Plan {
+                bindings: None,
                 local_open: None,
                 action: action.clone(),
                 operation: operation.clone(),
@@ -3251,6 +3334,7 @@ impl NamespaceResolver for Overlay {
                 // A non-mutating plan participates in the normal operation
                 // lifecycle but performs no pathname lookup or journal intent.
                 self.planned = Some(Plan {
+                    bindings: None,
                     local_open: None,
                     action: action.clone(),
                     operation: operation.clone(),
@@ -3316,10 +3400,18 @@ impl NamespaceResolver for Overlay {
         // which always exists. Symlink target validation retains precedence.
         let collision_operation = matches!(operation, FsOp::Mkdir { .. } | FsOp::Symlink { .. })
             || matches!(operation, FsOp::Open { flags, .. } if flags.create && flags.exclusive);
+        // Before validation can return an errno and before a Prepare record.
+        // Match object identity so another process or hard link cannot copy it.
+        let guard = !self.protected_maps.is_empty()
+            && super::dispatch(operation) == super::Dispatch::Materialise;
+        if let (true, Some((stat, _))) = (guard && !collision_operation, &existing) {
+            self.check_mapped(stat)?;
+        }
         if mutation && path.as_bytes().is_empty() && !collision_operation {
             return Err(error(ErrorKind::Denied, "cannot mutate namespace root"));
         }
         let mut destination = None;
+        let mut target_binding = None;
         match operation {
             FsOp::Open { flags, .. } => {
                 if existing.is_none() && !flags.create {
@@ -3595,7 +3687,11 @@ impl NamespaceResolver for Overlay {
                 if dest.as_bytes().is_empty() {
                     return Err(error(ErrorKind::Denied, "cannot replace root"));
                 }
-                if absent(self.lookup(&dest))?.is_some_and(|(s, _)| {
+                let target = absent(self.lookup(&dest))?;
+                if let Some((stat, _)) = &target {
+                    self.check_mapped(stat)?;
+                }
+                if target.as_ref().is_some_and(|(s, _)| {
                     !matches!(s.kind, ObjectKind::File | ObjectKind::LogicalSymlink)
                 }) {
                     return Err(error(
@@ -3603,6 +3699,7 @@ impl NamespaceResolver for Overlay {
                         "rename destination is not a file",
                     ));
                 }
+                target_binding = target;
                 destination = Some(dest);
             }
             _ => {
@@ -3800,6 +3897,10 @@ impl NamespaceResolver for Overlay {
             None
         };
         self.planned = Some(Plan {
+            bindings: guard.then_some(CopyBindings {
+                source: existing,
+                destination: target_binding,
+            }),
             local_open,
             action: action.clone(),
             operation: operation.clone(),
@@ -4024,6 +4125,48 @@ fn reconcilable_on_reopen(operation: &JournalPendingOperation) -> bool {
         )
 }
 impl NamespaceSession for Overlay {
+    fn register_host_mapping(
+        &mut self,
+        state: &FdState,
+        plain_read: bool,
+        offset: u64,
+        length: u64,
+    ) -> Result<u64> {
+        self.idle()?;
+        let changed = || unsupported("shared mapping binding changed");
+        let relative = state
+            .logical_path
+            .as_ref()
+            .and_then(|path| path.as_bytes().strip_prefix(b"/"))
+            .ok_or_else(changed)?;
+        let (stat, shadow) = absent(self.lookup(&root(relative)?))?.ok_or_else(changed)?;
+        // A writable open already materialised the file. Preserve the store
+        // refusal even when that descriptor also fails the access check.
+        if shadow || !self.routed()? {
+            return Err(UmbraError::new(
+                ErrorKind::UnsupportedCapability,
+                "mmap",
+                "shared mapping of routed file",
+            ));
+        }
+        if stat.object_id != state.object {
+            return Err(changed());
+        }
+        if !plain_read
+            || stat.kind != ObjectKind::File
+            || !state.flags.read
+            || state.flags.write
+            || state.flags.append
+            || length == 0
+            || offset >= stat.len
+            || length > stat.len - offset
+        {
+            return Err(unsupported("unsupported shared mapping request"));
+        }
+        self.protected_maps.insert(stat.object_id);
+        Ok(stat.len)
+    }
+
     fn query_routed_cwd(
         &mut self,
         context: &ProcessContext,
@@ -4540,8 +4683,28 @@ impl NamespaceSession for Overlay {
             ));
         }
         let local_open = plan.local_open.clone();
+        // Do all potentially slow host reads before authorizing a durable
+        // intent, then recheck both names. Use that very binding for intent.
+        let mut staged = None;
         let intent = if plan.mutation {
-            Some(self.intent(&plan, operation)?)
+            let existing = if let Some(bindings) = &plan.bindings {
+                self.verify_copy_names(&plan, bindings)?;
+                if let Some((stat, false)) = &bindings.source {
+                    if stat.kind == ObjectKind::File
+                        && plan.destination.as_ref() != Some(&plan.path)
+                    {
+                        let copy = self.base().stage_copy(&plan.path, stat);
+                        // Prefer the mapped-object refusal even if a swap also
+                        // made the checked open or read fail.
+                        self.verify_copy_names(&plan, bindings)?;
+                        staged = Some(copy?);
+                    }
+                }
+                bindings.source.clone()
+            } else {
+                absent(self.lookup(&plan.path))?
+            };
+            Some(Self::intent(&plan, operation, existing)?)
         } else {
             None
         };
@@ -4567,8 +4730,12 @@ impl NamespaceSession for Overlay {
             let mut executable = plan.action.clone();
             match &plan.operation {
                 FsOp::Open { flags, mode, .. } if plan.mutation => {
-                    if absent(self.lookup(&plan.path))?.is_some() {
-                        self.copy_up(&plan.path)?;
+                    let exists = match &plan.bindings {
+                        Some(verified) => verified.source.is_some(),
+                        None => absent(self.lookup(&plan.path))?.is_some(),
+                    };
+                    if exists {
+                        self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
                     } else {
                         // The object itself is a file, so `abort` can unlink it;
                         // the ancestors materialised over nothing are
@@ -4732,7 +4899,7 @@ impl NamespaceSession for Overlay {
                             "a routed write reached prepare with no bytes",
                         )
                     })?;
-                    self.copy_up(&plan.path)?;
+                    self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
                     // MUTATION PROBE B -- write routing. Compiled out of every
                     // build that does not ask for it.
                     //
@@ -4768,7 +4935,7 @@ impl NamespaceSession for Overlay {
                 // shadow path, so the object has to be in the shadow first;
                 // otherwise the immutable base would be mutated in place.
                 FsOp::Fchownat { .. } => {
-                    self.copy_up(&plan.path)?;
+                    self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
                 }
                 // Same first step as the chown above and for the same reason,
                 // then the effect itself -- because unlike a chown there is no
@@ -4795,7 +4962,7 @@ impl NamespaceSession for Overlay {
                     modified_nanos,
                     ..
                 } => {
-                    self.copy_up(&plan.path)?;
+                    self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
                     let context = self.context()?;
                     match self.storage.execute(&StorageRequest {
                         context,
@@ -4828,7 +4995,7 @@ impl NamespaceSession for Overlay {
                 FsOp::Rename { .. } => {
                     let destination = plan.destination.as_ref().unwrap();
                     if destination != &plan.path {
-                        self.copy_up(&plan.path)?;
+                        self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
                         // Only parents this call had to create over *nothing*
                         // count. Renaming into a directory already in the shadow
                         // materialises nothing; renaming into one the base holds
@@ -5834,6 +6001,7 @@ impl Overlay {
         }
         let action = ResolvedAction::Emulate(encoded.result);
         self.planned = Some(Plan {
+            bindings: None,
             local_open: None,
             action: action.clone(),
             operation: operation.clone(),
@@ -5861,8 +6029,11 @@ impl Overlay {
             .filter(|p| p.id == id)
             .ok_or_else(|| error(ErrorKind::InvalidState, "operation is not pending"))
     }
-    fn intent(&mut self, plan: &Plan, operation: OperationId) -> Result<JournalIntent> {
-        let existing = absent(self.lookup(&plan.path))?;
+    fn intent(
+        plan: &Plan,
+        operation: OperationId,
+        existing: Option<CopyEntry>,
+    ) -> Result<JournalIntent> {
         let object = existing
             .as_ref()
             .map_or(ObjectId(operation.0), |(s, _)| s.object_id);

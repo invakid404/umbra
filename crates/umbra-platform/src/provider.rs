@@ -171,6 +171,8 @@ pub enum Request {
     },
     /// Local starting directories only; does not resume the caller.
     PrepareSpawnDirectories(umbra_core::SpawnDirectories),
+    /// Share a checked read-only host view.
+    MapHost(TaskId, super::HostMapping),
 }
 /// Owned method results, including buffers copied only after response validation.
 #[derive(Serialize, Deserialize)]
@@ -215,6 +217,8 @@ pub enum Response {
     Prepared(PreparedRewrite),
     /// Path-free descriptor observation.
     DescriptorInspection(umbra_core::DescriptorInspection),
+    /// Address of the new view in the stopped task.
+    HostAddr(u64),
 }
 /// Callback bound to the stopped task by the caller's TraceMemory adapter.
 #[derive(Serialize, Deserialize)]
@@ -542,6 +546,12 @@ impl TraceBackend for Control {
             }
         }
         result
+    }
+    fn map_host(&mut self, task: TaskId, mapping: super::HostMapping) -> Result<u64> {
+        match call(&self.client, &Request::MapHost(task, mapping))? {
+            Response::HostAddr(addr) => Ok(addr),
+            _ => Err(protocol_error("map host response")),
+        }
     }
     fn write_memory(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<()> {
         bounds(address, bytes.len())?;
@@ -913,6 +923,7 @@ fn control_request(control: &mut dyn TraceControl, request: Request) -> Result<R
         Request::PollEvent { max_wait_us } => control
             .poll_event(validate_poll_wait(max_wait_us)?)
             .map(Response::EventPoll),
+        Request::MapHost(task, mapping) => control.map_host(task, mapping).map(Response::HostAddr),
         Request::ReadMemory { task, address, len } => {
             bounds(address, len as usize)?;
             let mut bytes = vec![0; len as usize];

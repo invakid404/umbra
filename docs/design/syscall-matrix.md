@@ -47,7 +47,7 @@ Statuses are intended M2 behavior for run-backed files: **emulated** through the
 | `flock` | Partial | Routed shared ownership follows the open description within one run. Exclusive requests remain refused. M2 still requires external lock coordination, including fcntl interaction and NFS mapping with git/agent runtimes. |
 | `fsync`, `fdatasync` | emulated | H; explicit data/metadata barrier, original write errors and verifier recovery; receipts limited by qualification. No host fdatasync surrogate. |
 | `pipe` (and `pipe2`) | passthrough | Kernel pipe only; track descriptors, inheritance, poll and read/write dispatch. No persistent file content. |
-| `mmap`, `munmap`, `msync` | TODO | Routed macOS copies private read-only snapshots. Shared and writable mappings stop the run. Full file-backed semantics require the design below. Anonymous mappings may pass through after flag/address validation and descriptor classification. |
+| `mmap`, `munmap`, `msync` | TODO | Routed macOS copies private read-only snapshots. Plain shared reads of unshadowed host files use a verified host view. Copy-up stops the run for the rest of that session, even after unmap. Shared store mappings and writable mappings stop the run. Full file-backed semantics require the design below. Anonymous mappings may pass through after flag/address validation and descriptor classification. |
 
 ## Darwin-facing surface
 

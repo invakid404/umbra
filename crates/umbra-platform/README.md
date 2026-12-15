@@ -304,9 +304,14 @@ writes so read-only pages are not made writable by debugger behavior.
 Routed positional reads use the same checked copy. The reserved seek and
 pread requests use opcodes 9 and 10. Only pread has an output buffer; its
 fourth argument is the explicit signed file offset. The supervisor handles
-logical descriptor paths, refused shared or writable mappings, `dup` and
+logical descriptor paths, shared or writable mapping requests, `dup` and
 `dup2` with opcodes 11 through 14. A routed `dup2` targeting a number below
 the fence reserves that kernel slot and adds a process-local binding.
+For a plain shared read, `TraceBackend::map_host` takes the stopped task and
+`HostMapping` (resolved path, object, size and range). The provider must
+check the binding and return a shared address without giving the task a
+native descriptor. The default refuses. Other shared and writable requests
+stop the run.
 
 Bounded event polling uses the `bounded-event-poll-v1` platform capability.
 `EventPoll::Idle` is a quiet interval, not a trace event or a process exit. The

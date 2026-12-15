@@ -453,6 +453,52 @@ impl Base for HostReadOnlyBase {
         Ok(read)
     }
 
+    fn stage_copy(&mut self, path: &StoragePath, expected: &BlobStat) -> Result<Box<dyn Read>> {
+        use std::io::Write;
+        let host = self.host_path(path)?;
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = options
+            .open(&host)
+            .map_err(|e| not_found("copy open", &host, e))?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| io_error("copy stat", &host, e))?;
+        if !metadata.is_file()
+            || metadata.len() != expected.len
+            || blob_stat(&metadata)?.object_id != expected.object_id
+        {
+            return Err(error(
+                ErrorKind::UnsupportedCapability,
+                "copy open",
+                "shared mapping binding changed",
+            ));
+        }
+        // Bounded memory. Keep the staging file anonymous and outside both
+        // namespaces; only the checked descriptor supplies the bytes.
+        let io = |e| io_error("stage host copy", &host, e);
+        let mut staged = tempfile::tempfile().map_err(io)?;
+        let mut remaining = expected.len;
+        let mut buffer = vec![0; remaining.min(MAX_IO_BYTES as u64) as usize];
+        while remaining > 0 {
+            let count = remaining.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..count]).map_err(io)?;
+            #[cfg(feature = "probe-copy-swap")]
+            if remaining == expected.len {
+                copy_barrier(&host)?;
+            }
+            staged.write_all(&buffer[..count]).map_err(io)?;
+            remaining -= count as u64;
+        }
+        staged.rewind().map_err(io)?;
+        Ok(Box::new(staged))
+    }
+
     fn list(
         &mut self,
         path: &StoragePath,
@@ -655,4 +701,20 @@ mod tests {
             ErrorKind::InvalidPath
         );
     }
+}
+
+// Enabled only for the routed proof. No file data crosses this barrier.
+#[cfg(feature = "probe-copy-swap")]
+fn copy_barrier(host: &Path) -> Result<()> {
+    use std::io::Write;
+    if std::env::var_os("UMBRA_COPY_INPUT").as_deref() != Some(host.as_os_str()) {
+        return Ok(());
+    }
+    let sync = || -> std::io::Result<()> {
+        let mut socket = std::os::unix::net::UnixStream::connect(host.with_extension("sock"))?;
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+        socket.write_all(b"R")?;
+        socket.read_exact(&mut [0])
+    };
+    sync().map_err(|e| io_error("copy barrier", host, e))
 }

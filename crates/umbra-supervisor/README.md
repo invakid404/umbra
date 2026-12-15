@@ -3,8 +3,9 @@
 Synchronous run composition and the debug-control event loop. Runtime
 dependencies include `umbra-core`, the five contracts, and, on macOS,
 `umbra-isolation` for managed process ownership. On macOS the supervisor
-also uses `rustix` and `libc` only for the read-only check of long names
-in a local spawn's starting directory.
+uses `rustix` and `libc` to check long names in a local spawn's starting
+directory. It also uses `libc` for the open flags on a guarded host copy
+and `tempfile` to stage the bytes before recording intent.
 `umbra-storage-local` and `umbra-journal-file` are dev-dependencies: the
 integration tests bind a real overlay over real storage on tempdirs, and build a
 run's durable journal state directly before reopening it. The reopen suite skips
@@ -248,6 +249,12 @@ or the floored interval leaves no timeout headroom before expiry.
 
 <!-- memoria:section id="event-loop" files="src/events.rs src/lib.rs src/native_admission.rs src/ofd.rs" -->
 ## Event loop
+
+For a routed `mmap` trap the supervisor checks the descriptor and the full
+flag and protection masks. A plain shared read requires the overlay to
+register the binding before the platform can place a shared view in the
+stopped task. A missing descriptor returns `EBADF`; a refused mapping stops
+the run. Closing or reusing the number does not release the object guard.
 
 For `ScriptLookup`, the supervisor records the stopped thread, asks the
 namespace to classify the requested path in the run and replies
@@ -531,6 +538,12 @@ skip unrepresentable special entries and advance past them. For a local
 spawn's starting directory, `start_entry` identifies special entries as
 non-directories without opening them. `can_search` asks the kernel to
 traverse the selected directory with the caller's permissions.
+
+After the first routed shared host mapping, `stage_copy` checks the open
+file's type, device, inode and size against the resolved source. It reads
+that handle into an anonymous temporary file so the overlay can recheck
+the names before changing the store. A run without a shared host mapping
+keeps using `read_at` for each chunk.
 
 On macOS, for a component over 255 bytes, `start_name_too_long` uses
 `rustix::fs::open` with `libc::O_SEARCH` to open the selected directory
