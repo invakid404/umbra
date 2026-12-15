@@ -88,6 +88,10 @@ remains ([#135](https://github.com/invakid404/umbra/issues/135)). The secondary-
 null-descriptor case bypasses `SpawnPrepare` and is a comparison control, not
 proof of lazy registration.
 
+Proof 1 runs the starting directory cases with the live NFS fixture and
+`UMBRA_SLATE_EVIDENCE`. Each `routed: directory-… verified` line follows the
+native comparison, independent NFS checks, host checks and writer reopen.
+
 Packed spawn uses the platform's exact reviewed layout contract: current
 26B131 plus the explicitly historical 25F80 exception, with all other profiles
 refused. See the [platform matrix and requalification procedure](../umbra-platform-macos/README.md#packed-spawn-descriptors-experimental).

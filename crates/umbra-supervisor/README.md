@@ -542,7 +542,7 @@ is not implemented.
 
 `base::HostReadOnlyBase` serves the overlay's base layer as a read-only view of
 the host filesystem, mapping logical paths back to host paths. Directory pages
-skip unrepresentable special entries and advance past them. For a local
+skip unrepresentable special entries and advance past them. For a
 spawn's starting directory, `start_entry` identifies special entries as
 non-directories without opening them. `can_search` asks the kernel to
 traverse the selected directory with the caller's permissions.
