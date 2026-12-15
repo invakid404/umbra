@@ -3352,6 +3352,42 @@ impl NamespaceResolver for Overlay {
             FsOp::Write { fd, length, offset } => {
                 return self.resolve_routed_write(context, operation, *fd, *length, *offset, routed)
             }
+            FsOp::Fchmod { fd, mode } => {
+                let (_, path) = match self.routed_binding(context, *fd)? {
+                    Ok(binding) => binding,
+                    Err(denied) => return Ok(denied),
+                };
+                let (stat, shadow) = self.lookup(&path)?;
+                if stat.kind != ObjectKind::File {
+                    return Err(unsupported("fchmod requires a regular file"));
+                }
+                if mode & !0o777 != 0 {
+                    return Err(unsupported("fchmod special bits are unsupported"));
+                }
+                // Use the same owner the descriptor's fstat reports. A
+                // read-only descriptor is enough to change an owned file.
+                if stat.uid != rustix::process::geteuid().as_raw() {
+                    return Ok(ResolvedAction::Deny(Errno(1)));
+                }
+                self.check_mapped(&stat)?;
+                let action = success();
+                self.planned = Some(Plan {
+                    bindings: (!self.protected_maps.is_empty()).then_some(CopyBindings {
+                        source: Some((stat, shadow)),
+                        destination: None,
+                    }),
+                    local_open: None,
+                    action: action.clone(),
+                    operation: operation.clone(),
+                    path,
+                    destination: None,
+                    mutation: true,
+                    directory_next: None,
+                    routed_write: None,
+                    directory_closed: None,
+                });
+                return Ok(action);
+            }
             FsOp::GetCwd if routed.is_some() => return self.resolve_getcwd(context, routed),
             FsOp::Seek { fd, delta, whence } => {
                 return self.resolve_seek(context, operation, *fd, *delta, *whence)
@@ -4044,22 +4080,11 @@ fn replay_must_poison(intent: &JournalIntent) -> bool {
         // `AlreadyExists` forever. Failing closed over a transaction that
         // happened to create nothing costs a run that has already crashed.
         JournalIntent::Rename { .. } => true,
-        // Neither of these is reachable, and both die at the same place: the
-        // `_ =>` arm of `resolve`'s operation match, which answers
-        // `UnsupportedCapability` for `FsOp::Link` and `FsOp::Chmod` alike. So no
-        // plan for either ever reaches `prepare`, and `Overlay::intent` never
-        // runs on one. (`intent` has its own fall-through to `unsupported`, which
-        // would also refuse them -- but it is the second line, not the one
-        // holding, and a reader sent to check it would be checking the wrong
-        // guard.)
-        //
-        // A durable record carrying one was therefore not written by this
-        // engine's `prepare`, and nothing here can say what that `prepare` left
-        // behind. That is "don't know", and "don't know" poisons. These are not a
-        // wildcard wearing two names: each is written out so that making either
-        // reachable forces its arm to be reconsidered beside the `resolve` arm
-        // that made it so.
-        JournalIntent::Link { .. } | JournalIntent::Chmod { .. } => true,
+        // An interrupted fchmod may have copied the file or changed its mode.
+        // The intent alone cannot establish which effects reached the store.
+        JournalIntent::Chmod { .. } => true,
+        // This engine does not prepare links; their effects are unknown.
+        JournalIntent::Link { .. } => true,
         // The reconcilable half, and the only thing this widening lets a run
         // survive that it could not before. Every one of these arms creates
         // nothing during `prepare`:
@@ -4971,6 +4996,30 @@ impl NamespaceSession for Overlay {
                 // otherwise the immutable base would be mutated in place.
                 FsOp::Fchownat { .. } => {
                     self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
+                }
+                FsOp::Fchmod { mode, .. } => {
+                    self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
+                    let context = self.context()?;
+                    let response = self.storage.execute(&StorageRequest {
+                        context,
+                        operation: StorageOperation::SetMetadata {
+                            path: plan.path.clone(),
+                            update: MetadataUpdate {
+                                mode: Some(*mode),
+                                uid: None,
+                                gid: None,
+                                accessed_nanos: None,
+                                modified_nanos: None,
+                            },
+                        },
+                    })?;
+                    if !matches!(response, StorageResponse::MetadataSet(stat) if stat.mode & 0o7777 == *mode)
+                    {
+                        return Err(error(
+                            ErrorKind::ProtocolMismatch,
+                            "store did not confirm fchmod mode",
+                        ));
+                    }
                 }
                 // Same first step as the chown above and for the same reason,
                 // then the effect itself -- because unlike a chown there is no
@@ -6088,6 +6137,10 @@ impl Overlay {
                     offset: None,
                     length: 0,
                 },
+            },
+            FsOp::Fchmod { mode, .. } => JournalIntent::Chmod {
+                object,
+                mode: *mode,
             },
             // A routed write. The offset is the resolved one -- the descriptor's
             // position, not the operation's `Option` -- because that is the

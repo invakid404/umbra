@@ -288,8 +288,15 @@ new resolutions are blocked while a transaction is pending.
   `Materialise` contract, not something specific to ownership, but `fchownat` is
   the first operation to route a routinely-failing syscall into it — an
   unprivileged tracee chowning to another uid gets `EPERM`, which most programs
-  shrug off and which used to end the whole run. `FsOp::Chmod`, `FsOp::Fchmod`
+  shrug off and which used to end the whole run. `FsOp::Chmod`
   and `FsOp::Link` remain unimplemented at `resolve`.
+- Routed `FsOp::Fchmod` resolves the descriptor's name as `Write` does. A
+  missing descriptor gets `EBADF`. The regular file's `fstat` owner must
+  match the supervisor's effective uid or the caller gets `EPERM`. Special
+  bits and non-regular files stop the run. With the writer lease, `prepare`
+  flushes `Chmod`, copies up if necessary, then asks the store to set and
+  confirm the exact permission bits. An unfinished `Chmod` poisons recovery
+  because the mode may already have changed.
 - `FsOp::SetTimes` is the **second** metadata mutation wired through, and it is
   modelled on the chown above: `resolve` refuses an absent target, a base-only
   directory and a backend that cannot set times; `prepare` copies up and then
@@ -1006,6 +1013,10 @@ executable regular-file MVP, not complete POSIX coverage.
 
 <!-- memoria:section id="validation" files="src/engine/tests.rs src/engine/tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Validation
+
+`cargo test -p umbra-overlay --lib routed_fchmod` requires `EPERM` without
+copy-up for a different owner and refuses recovery after an interrupted
+mode change. Both cases use the in-process storage fixture.
 
 `cargo test -p umbra-overlay --lib custody::cleanup_` uses local files and a
 file journal. It checks bytes, rollback, replay and writer release after a

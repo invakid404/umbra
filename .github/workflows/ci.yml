@@ -1799,6 +1799,24 @@ jobs:
           fi
           # A fixture guard can return without exercising a caller. Require
           # the markers printed only after the child and store checks.
+          for case in routed_app_start_fchmod routed_fchmod_existing routed_fchmod_entry routed_fchmod_mode_limits; do
+            grep -Fq "test $case ... " "$proof"
+            test "$(grep -Fxc "routed: $case verified" "$proof")" -eq 1
+          done
+          for name in engine::tests::routed_fchmod_authority engine::tests::routed_fchmod_incomplete_prepare \
+              native::tests::routed_fchmod_dispatch \
+              abi::tests::routed_descriptor_entry_modes; do
+            package=umbra-overlay
+            if [[ "$name" == native::* ]]; then package=umbra-platform-macos; fi
+            if [[ "$name" == abi::* ]]; then package=umbra-platform-macos; fi
+            log="$RUNNER_TEMP/${name##*::}.log"
+            cargo test -p "$package" --lib "$name" -- --list > "$log"
+            test "$(grep -Fxc "$name: test" "$log")" -eq 1
+            cargo test -p "$package" --lib "$name" -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"
+            grep -Fq "test $name ... " "$log"
+            grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+            test "$(grep -Fxc "routed: ${name##*::} verified" "$log")" -eq 1
+          done
           for case in read writer offset partial reuse closed before write truncate alias child \
               metadata rename destination unmap writable flags past copy_swap unlinkat no_mapping; do
             grep -Fq "test routed_host_map_${case} ... " "$proof"

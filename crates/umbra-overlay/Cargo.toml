@@ -53,6 +53,7 @@ mutation-probe-fstat = []
 mutation-probe-dircache = []
 
 [dependencies]
+rustix = { version = "=1.1.6", features = ["process"] }
 uuid.workspace = true
 umbra-core = { path = "../umbra-core" }
 umbra-storage = { path = "../umbra-storage" }
