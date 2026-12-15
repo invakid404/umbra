@@ -301,7 +301,7 @@ and thread. `ResumeMode::ScriptBase` reports an unchanged path, a modified
 path, a run file or link known not to lead to a script, or an unverified
 lookup. It carries no file data and grants no descriptor actions.
 
-`SpawnAction::Chdir` carries the original local starting directory bytes.
+`SpawnAction::Chdir` carries the original starting directory bytes.
 `SpawnDirectories` binds ordered `SpawnPath` replacements and the expected
 kernel directory identity to the same authorization in a separate message.
 

@@ -653,11 +653,14 @@ the run, parent, thread, exec generation, request sequence and immutable plan.
 The supervisor checks actions in caller order: the first unsupported opcode or
 operand in the virtual descriptor table supplies the refusal. Structural and
 attribute validation still precede these checks in the platform.
-Only local development without interposition accepts CHDIR. The supervisor
+Routed NFS and local development without interposition accept CHDIR. The supervisor
 looks up the actions in order using a private copy of the parent's directory.
 It sends replacements before authorization and saves the final logical directory
 with the pending spawn. Before publishing the child it checks that the binding
-still matches. An absolute start can establish a verified directory even if the
+still matches. In a routed run, the first relative action uses the parent's
+verified directory. Later relative actions use the preceding result. The
+supervisor installs the checked directory and its ancestors in the stopped
+child in place of the inherited directory. An absolute start can establish a verified directory even if the
 parent's is uncertain. An abort discards the candidate; a plain child inherits
 both the parent's directory and its verification state.
 

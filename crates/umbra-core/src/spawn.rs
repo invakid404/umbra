@@ -28,7 +28,7 @@ pub enum SpawnAction {
     Inherit(i32),
     /// Refused opcode retained until ordered supervisor validation.
     Unsupported(i32),
-    /// Local starting directory, without the packed field's terminator.
+    /// Starting directory, without the packed field's terminator.
     Chdir(Vec<u8>),
 }
 
@@ -45,7 +45,7 @@ pub struct SpawnPath {
     pub failure: Option<i32>,
 }
 
-/// A separate, single-use message before authorization of a local spawn.
+/// A separate, single-use message before spawn authorization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnDirectories {
     /// Binds the capture, thread, parent, generation and descriptor epoch.

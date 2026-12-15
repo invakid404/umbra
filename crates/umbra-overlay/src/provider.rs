@@ -122,7 +122,7 @@ pub enum Request {
         /// Request.
         request: FailedRunRequest,
     },
-    /// Read-only lookup for a local starting directory.
+    /// Read-only lookup for a spawn starting directory.
     StartingDirectory(ProcessContext, BytePath),
     /// Read-only script lookup.
     BaseScript(ProcessContext, BytePath),
