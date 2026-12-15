@@ -3589,6 +3589,45 @@ impl MacosTraceBackend {
             return self.probe_teardown_trigger("acquired");
         }
         let mut child = child_result?;
+        // Any setup error from here drops the stopped session. Decide what
+        // Drop may trust before even resolving the child's image.
+        let group = self.routed_group
+            && kind == ChildKind::Spawn
+            && self.sessions[parent]
+                .spawn
+                .as_ref()
+                .is_some_and(|spawn| spawn.snapshot.attributes[0] & 2 != 0);
+        let mut birth_fault = None;
+        if group {
+            let (guard, born) = (child.task.2, child.birth);
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            let (guard, born) = match std::env::var("UMBRA_GROUP_PHASE").as_deref() {
+                Ok("missing") => (guard, None),
+                Ok("lost") => (None, None),
+                Ok("conflict") => (guard.map(|(sec, us)| (sec, us ^ 1)), born),
+                _ => (guard, born),
+            };
+            birth_fault = match (guard, born) {
+                (None, None) => Some("lost"),
+                (Some(_), None) => Some("missing"),
+                (Some(a), Some(b)) if a != b => Some("conflict"),
+                _ => None,
+            };
+            if birth_fault.is_some() {
+                // A lone task start can establish cleanup, never release.
+                // A disagreement disqualifies both observations.
+                child.birth = if born.is_none() { guard } else { None };
+                child.birth_untrusted = child.birth.is_none();
+                if let Some(start) = child.birth {
+                    child
+                        .ownership
+                        .as_ref()
+                        .unwrap()
+                        .tracee
+                        .capture_birth(Some(start))?;
+                }
+            }
+        }
         #[cfg(all(
             feature = "mutation-probe-spawn-lifecycle",
             feature = "shutdown-witness"
@@ -3601,6 +3640,13 @@ impl MacosTraceBackend {
             image
         };
         child.retarget_interposer(&image)?;
+        if let Some(fault) = birth_fault {
+            #[cfg(feature = "shutdown-witness")]
+            group_receipt(pid, child.task.2, self.deadline)?;
+            return Err(unsupported(format!(
+                "spawn group fault {fault}: stopped child birth unavailable or inconsistent"
+            )));
+        }
         // The parent supplied memory repairs, not breakpoints owned by this RSP.
         debug_assert!(child.breaks.is_empty());
         if let Some(restore) = restore {
@@ -3670,7 +3716,6 @@ impl MacosTraceBackend {
                         return Err(error("spawn", "child starting directory changed"));
                     }
                 }
-                let group = self.routed_group && spawn.snapshot.attributes[0] & 2 != 0;
                 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
                 let cancelled = spawn.cancel_before_attach;
                 #[cfg(feature = "shutdown-witness")]
@@ -3683,34 +3728,6 @@ impl MacosTraceBackend {
                     }
                 }
                 if group {
-                    // The PID came directly from the stopped spawn. The task
-                    // right and the session make independent birth observations.
-                    // Only the session observation may authorize release.
-                    let child = &mut self.sessions[child_index];
-                    let (guard, born) = (child.task.2, child.birth);
-                    #[cfg(feature = "mutation-probe-spawn-lifecycle")]
-                    let (guard, born) = match std::env::var("UMBRA_GROUP_PHASE").as_deref() {
-                        Ok("missing") => (guard, None),
-                        Ok("lost") => (None, None),
-                        Ok("conflict") => (guard.map(|(sec, us)| (sec, us ^ 1)), born),
-                        _ => (guard, born),
-                    };
-                    if born.is_none() || (guard.is_some() && guard != born) {
-                        // A lone task observation can confirm cleanup only. A
-                        // disagreement disqualifies both observations.
-                        child.birth = if born.is_none() { guard } else { None };
-                        child.birth_untrusted = child.birth.is_none();
-                        let tracee = &child.ownership.as_ref().unwrap().tracee;
-                        if let Some(start) = child.birth {
-                            tracee.capture_birth(Some(start))?;
-                        }
-                        let fault = match (guard, born) {
-                            (None, None) => "lost",
-                            (_, None) => "missing",
-                            _ => "conflict",
-                        };
-                        return Err(unsupported(format!("spawn group fault {fault}: stopped child birth unavailable or inconsistent")));
-                    }
                     self.check_deadline()?;
                 }
                 #[cfg(feature = "mutation-probe-spawn-lifecycle")]

@@ -1988,6 +1988,8 @@ jobs:
           cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
             --test userspace_run -- --exact fix_243_unregistered_group_exit fix_243_missing_group_exit \
             fix_243_lost_group_exit fix_243_conflict_group_exit --nocapture --test-threads=1
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
+            --test userspace_run fix_243_setup_conflict_group_exit -- --exact --nocapture --test-threads=1
 
       - name: Packed spawn -- dropping a stopped birth must fail after clean drain
         env:

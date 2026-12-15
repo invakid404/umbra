@@ -158,8 +158,9 @@ an existing group in the same session can take the child. The caller gets the
 kernel's error if the request fails. Umbra follows and retires the child by
 process identity even if its parent exits first. Mounted runs still refuse SETPGROUP.
 
-Before releasing a routed child started with this flag, Umbra requires its PID
-and start time while stopped. A missing session observation or a disagreement
+Immediately after attaching to a routed child started with this flag, Umbra
+checks its PID and start time while stopped, before resolving its image.
+A missing session observation or a disagreement
 with the task observation stops the run. A task observation alone can confirm
 cleanup, never release. Without a trusted identity the writer stays fenced.
 Cancellation before debugger attach can briefly leave a child under PID 1,
@@ -950,7 +951,8 @@ stopped child receipts. Before release the observer must acknowledge the
 PID and start time within two seconds and the existing run deadline.
 `UMBRA_GROUP_PHASE=drop` withholds the group child's receipt. With
 `mutation-probe-spawn-lifecycle`, `missing`, `lost` and `conflict` exercise
-birth checks; `unregistered`, `acquired` and `inserted` select the group
+birth checks. With both features, `setup-conflict` forces conflicting starts
+and an image resolution error. `unregistered`, `acquired` and `inserted` select the group
 tests' cleanup path at the matching spawn probe. These are test controls.
 
 `src/main.rs` is the shipped `umbra-platform-macos` provider binary. It first

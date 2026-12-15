@@ -108,7 +108,8 @@ faults and `fix_243_acquired_plain_exit`. Before registration, after insertion
 and with only the task birth available, require confirmed cleanup and reopen.
 At task acquisition both plain and group children must disappear with shutdown
 unconfirmed and the writer fenced. Losing both births or observing conflicting
-births also requires that fence. Run `fix_243_drop_group_exit` separately:
+births also requires that fence, even if image resolution fails immediately
+after attach (`fix_243_setup_conflict_group_exit`). Run `fix_243_drop_group_exit` separately:
 only the missing stopped receipt assertion after success and clean drain
 counts as detection.
 
