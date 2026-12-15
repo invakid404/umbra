@@ -219,6 +219,7 @@ fn discover_debugserver_owned(
 enum Interrupt {
     Waiting,
     Trap(String),
+    Racing,
 }
 
 impl Rsp {
@@ -670,8 +671,8 @@ impl Rsp {
         if self.deadline.is_some_and(|d| crate::clock::now() >= d) {
             return Err(error("watchdog", "session deadline expired"));
         }
-        if !body.starts_with("g;thread:") {
-            self.interrupt = None;
+        if !body.starts_with("g;thread:") && matches!(self.interrupt, Some(Interrupt::Trap(_))) {
+            self.interrupt = Some(Interrupt::Racing);
         }
         let mut escaped = Vec::new();
         for b in body.bytes() {
@@ -686,7 +687,15 @@ impl Rsp {
         let mut packet = vec![b'$'];
         packet.extend(escaped);
         packet.extend(format!("#{sum:02x}").bytes());
-        self.write_packet(&packet, self.limit(Duration::from_secs(2)))
+        self.write_packet(&packet, self.limit(Duration::from_secs(2)))?;
+        if body == "c" || body.starts_with('C') || body.starts_with("vCont;") {
+            self.interrupt = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn interrupt_outstanding(&self) -> bool {
+        self.interrupt.is_some()
     }
     #[allow(dead_code)]
     pub fn interrupt(&mut self) -> Result<()> {
@@ -713,9 +722,11 @@ impl Rsp {
             &self.interrupt,
             packet.as_deref().filter(|s| !s.starts_with('O')),
         ) {
-            self.interrupt = stop
-                .starts_with("T05")
-                .then(|| Interrupt::Trap(stop.to_owned()));
+            self.interrupt = match stop.get(..3) {
+                Some("T05") => Some(Interrupt::Trap(stop.to_owned())),
+                Some("T11" | "S11") => None,
+                _ => Some(Interrupt::Racing),
+            };
         }
         Ok(packet)
     }
@@ -917,10 +928,14 @@ impl Rsp {
             #[cfg(feature = "test-park-order")]
             wire::observe(body, &reply);
             // Read the actual reply under the same deadline, without resending.
-            if body.starts_with("g;thread:")
-                && matches!(self.interrupt.take(), Some(Interrupt::Trap(stop)) if stop == reply)
-            {
-                continue;
+            if body.starts_with("g;thread:") {
+                if let Some(Interrupt::Trap(stop)) = &self.interrupt {
+                    if stop == &reply {
+                        self.interrupt = None;
+                        continue;
+                    }
+                    self.interrupt = Some(Interrupt::Racing);
+                }
             }
             return Ok(reply);
         }

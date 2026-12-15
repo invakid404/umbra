@@ -5223,7 +5223,9 @@ impl Session {
             .then(|| "ordinary RSP frame incomplete at teardown handover".to_string());
         let mut closed = false;
         let mut exit_seen = self.done;
-        let mut interrupt_sent = false;
+        // Quiesce can hand over either side of the stop read. A repeated
+        // trap consumed on the register request already spent this allowance.
+        let mut interrupt_sent = self.rsp.interrupt_outstanding();
         let mut extra_stop_drained = false;
         if failure.is_none() && !self.done {
             // A buffered stop answers the outstanding resume, regardless of signal.
@@ -5245,7 +5247,8 @@ impl Session {
                                 exit_seen = true;
                                 break;
                             }
-                            Ok(TeardownReply::Stop(_)) if !self.stopped => {
+                            Ok(TeardownReply::Stop(signal)) if !self.stopped => {
+                                interrupt_sent &= signal != 0x11;
                                 self.stopped = true;
                             }
                             Ok(TeardownReply::Stop(_)) => {
@@ -5262,12 +5265,14 @@ impl Session {
                 }
             }
             if failure.is_none() && !exit_seen && !self.stopped {
-                match self.rsp.teardown_interrupt(stop_deadline) {
-                    Ok(()) => {
-                        interrupt_sent = true;
-                        steps.push(TeardownStep::InterruptSent);
+                if !interrupt_sent {
+                    match self.rsp.teardown_interrupt(stop_deadline) {
+                        Ok(()) => {
+                            interrupt_sent = true;
+                            steps.push(TeardownStep::InterruptSent);
+                        }
+                        Err(e) => failure = Some(format!("RSP interrupt failed: {e}")),
                     }
-                    Err(e) => failure = Some(format!("RSP interrupt failed: {e}")),
                 }
                 let mut stopped = false;
                 while failure.is_none() && crate::clock::now() < self.cleanup_limit(stop_deadline) {
@@ -5285,7 +5290,8 @@ impl Session {
                             let kind = teardown_reply(&packet, pid);
                             steps.push(TeardownStep::Reply(packet));
                             match kind {
-                                Ok(TeardownReply::Stop(_)) => {
+                                Ok(TeardownReply::Stop(signal)) => {
+                                    interrupt_sent &= signal != 0x11;
                                     self.stopped = true;
                                     stopped = true;
                                     break;
