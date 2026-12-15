@@ -683,6 +683,16 @@ impl Rsp {
     pub fn interrupt_until(&mut self, limit: Instant) -> Result<()> {
         self.write_packet(&[3], limit.min(self.limit(Duration::from_secs(2))))
     }
+    #[cfg(feature = "test-park-order")]
+    pub fn wait_readable(&mut self) -> Result<()> {
+        if self.buffer.is_empty()
+            && !self.ready(libc::POLLIN, self.limit(Duration::from_secs(2)), false)?
+        {
+            return Err(error("fork: quiesce", "no readable stop"));
+        }
+        eprintln!("fork: server readable before interrupt");
+        Ok(())
+    }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<String>> {
         self.poll_until(self.limit(timeout))
     }
@@ -881,6 +891,8 @@ impl Rsp {
             if reply.starts_with('O') && reply != "OK" {
                 continue;
             }
+            #[cfg(feature = "test-park-order")]
+            wire::observe(body, &reply);
             return Ok(reply);
         }
     }
@@ -1941,4 +1953,49 @@ mod early_packet_test {
 #[cfg(test)]
 thread_local! {
     pub(crate) static WATCHDOG_READY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
+#[cfg(feature = "test-park-order")]
+pub(crate) mod wire {
+    use std::cell::RefCell;
+    enum Phase {
+        Off,
+        Armed,
+        Queued(String),
+        Repeated,
+        Complete,
+    }
+    thread_local! { static STATE: RefCell<Phase> = const { RefCell::new(Phase::Off) }; }
+    pub fn qualify(run: impl FnOnce()) {
+        STATE.set(Phase::Armed);
+        run();
+        let complete = matches!(STATE.replace(Phase::Off), Phase::Complete);
+        eprintln!("fork: register reply after repeat complete={complete}");
+        assert!(complete);
+    }
+    pub fn armed() -> bool {
+        STATE.with_borrow(|s| matches!(s, Phase::Armed))
+    }
+    pub fn queued(stop: &str) {
+        if armed() {
+            eprintln!("fork: quiesce received {:?}", stop.get(..3));
+            assert!(stop.starts_with("T05"));
+            STATE.set(Phase::Queued(stop.to_owned()));
+        }
+    }
+    pub fn observe(body: &str, reply: &str) {
+        STATE.with_borrow_mut(|phase| match phase {
+            Phase::Queued(stop) => {
+                eprintln!("fork: request={body} exact repeat={}", reply == stop);
+                assert!(body.starts_with("g;thread:") && reply == stop);
+                *phase = Phase::Repeated;
+            }
+            Phase::Repeated => {
+                eprintln!("fork: request={body} empty reply={}", reply.is_empty());
+                assert!(body.starts_with("g;thread:") && reply.is_empty());
+                *phase = Phase::Complete;
+            }
+            _ => {}
+        });
+    }
 }

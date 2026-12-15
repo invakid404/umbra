@@ -5963,6 +5963,12 @@ impl TraceBackend for MacosTraceBackend {
                 {
                     continue;
                 }
+                #[cfg(feature = "test-park-order")]
+                if i == 0 && self.sessions[i].pending.is_empty() && rsp::wire::armed() {
+                    self.sessions[i].rsp.wait_readable()?;
+                    self.quiesce(ProcessHandle(self.sessions[i].id))?;
+                    break;
+                }
                 if let Some(reply) = self.sessions[i].rsp.poll(
                     Duration::from_millis(2)
                         .min(limit.saturating_duration_since(crate::clock::now())),
@@ -6347,6 +6353,8 @@ impl TraceControl for MacosTraceBackend {
                         if reply.starts_with('O') {
                             continue;
                         }
+                        #[cfg(feature = "test-park-order")]
+                        rsp::wire::queued(&reply);
                         if reply.starts_with('W') || reply.starts_with('X') {
                             self.stop(i, reply, false)?;
                             continue;
@@ -8012,4 +8020,11 @@ fn stop_reply_signal(operation: &str, reply: &str) -> Result<u8> {
         operation,
         format!("invalid stop reply header: {prefix}"),
     ))
+}
+
+#[cfg(feature = "test-park-order")]
+impl MacosTraceBackend {
+    pub fn qualify_duplicate_stop(run: impl FnOnce()) {
+        rsp::wire::qualify(run);
+    }
 }

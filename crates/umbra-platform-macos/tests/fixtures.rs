@@ -150,6 +150,8 @@ fn fixture_argv_locked(
     assert!(!shadow.exists(), "fixture shadow output already exists");
     let mut tracer = MacosTraceBackend::new(Options {
         timeout_ms: Some(25_000),
+        #[cfg(feature = "test-park-order")]
+        twin_cache: std::env::var_os("UMBRA_PARK_CACHE").map(PathBuf::from),
         ..Options::default()
     });
     let process = tracer
@@ -851,6 +853,12 @@ fn mt_fixture(case: &str, option: &str, first: &[u8], second: &[u8]) {
 /// before the guard existed, one before the guard tracked what it owned.
 #[test]
 fn mt_write() {
+    #[cfg(feature = "test-park-order")]
+    if std::env::var_os("UMBRA_FORCE_DUPLICATE").is_some() {
+        return MacosTraceBackend::qualify_duplicate_stop(|| {
+            mt_fixture("mt-write", "--mt-write", b"one\n", b"two\n");
+        });
+    }
     mt_fixture("mt-write", "--mt-write", b"one\n", b"two\n")
 }
 
