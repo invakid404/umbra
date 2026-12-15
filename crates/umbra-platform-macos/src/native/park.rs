@@ -180,6 +180,21 @@ impl Session {
 }
 
 impl MacosTraceBackend {
+    pub(super) fn stop_limit(&self, limit: Instant) -> Result<Instant> {
+        let earliest = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.live.as_ref()?.wake_deadline)
+            .min();
+        match earliest {
+            Some(deadline) if crate::clock::now() >= deadline => {
+                Err(error("park wait4", "wake stop deadline expired"))
+            }
+            Some(deadline) => Ok(deadline.min(limit)),
+            None => Ok(limit),
+        }
+    }
+
     // Return true when the poller should move on. After sending an interrupt
     // keep polling this connection: its first stop can be a real sibling trap.
     pub(super) fn service_waiters(&mut self, index: usize) -> Result<bool> {
@@ -187,7 +202,7 @@ impl MacosTraceBackend {
         let Some(thread) = s.ready_waiter() else {
             return Ok(false);
         };
-        if !s.can_wake() || s.waking {
+        if !s.can_wake() || s.wake_deadline.is_some() {
             return Ok(false);
         }
         if s.stopped {
@@ -199,8 +214,12 @@ impl MacosTraceBackend {
             s.rsp.wait_readable()?;
             rsp::wire::arm();
         }
-        s.waking = true;
-        s.rsp.interrupt()?;
+        let until = crate::clock::clamp_deadline(
+            operation_deadline(self.deadline, STOP_BUDGET),
+            self.ledger.admission_cutoff()?,
+        )?;
+        s.rsp.interrupt_until(until)?;
+        s.wake_deadline = Some(until);
         #[cfg(feature = "test-park-order")]
         {
             eprintln!("fork: interrupt sent");

@@ -741,7 +741,8 @@ struct LiveSession {
     waiting: crate::ownership::Owned<Vec<usize>>,
     // Qualified waiters have not entered the kernel. Their entry stays armed.
     parked: BTreeMap<ThreadId, park::Wait>,
-    waking: bool,
+    // Only while the wake interrupt awaits a stop, never while waiting for a child.
+    wake_deadline: Option<Instant>,
     /// Entry `svc` sites stopped and reported to the caller, keyed by thread.
     ///
     /// A `Delivery::Namespace` entry parks here between the `SyscallEntry` this
@@ -830,7 +831,7 @@ impl LiveSession {
             breaks: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "breaks"),
             pending: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "pending"),
             parked: BTreeMap::new(),
-            waking: false,
+            wake_deadline: None,
             waiting: crate::ownership::Owned::new(vec![], pid as u64, "waiting"),
             returned_syscall: None,
             device: None,
@@ -4017,7 +4018,7 @@ impl MacosTraceBackend {
             let s = &mut self.sessions[index];
             s.signals.invalidate();
             s.parked.clear();
-            s.waking = false;
+            s.wake_deadline = None;
             s.done = true;
             s.device = None;
             s.stopped = false;
@@ -4163,7 +4164,7 @@ impl MacosTraceBackend {
             s.entry.clear();
             s.returned_syscall = None;
             s.parked.clear();
-            s.waking = false;
+            s.wake_deadline = None;
             s.exec_generation += 1;
             s.policy_exec_generation = s.exec_generation;
             let owner = s
@@ -6011,6 +6012,7 @@ impl TraceBackend for MacosTraceBackend {
             .ok_or_else(|| error("poll_event", "wait overflow"))?;
         loop {
             self.check_deadline()?;
+            let poll_limit = self.stop_limit(limit)?;
             self.service_retirements();
             let hold_root = self.sessions.iter().any(|s| {
                 s.retirement
@@ -6060,7 +6062,7 @@ impl TraceBackend for MacosTraceBackend {
             let start = crate::clock::now();
             let count = self.sessions.len();
             for _ in 0..count {
-                if crate::clock::now() >= limit {
+                if crate::clock::now() >= poll_limit {
                     break;
                 }
                 let i = self.poll_cursor % self.sessions.len();
@@ -6121,14 +6123,23 @@ impl TraceBackend for MacosTraceBackend {
                     self.quiesce(ProcessHandle(self.sessions[i].id))?;
                     break;
                 }
-                if let Some(reply) = self.sessions[i].rsp.poll(
+                let session = &mut self.sessions[i];
+                let until = session
+                    .wake_deadline
+                    .map_or(poll_limit, |wake| wake.min(poll_limit));
+                let reply = session.rsp.poll(
                     Duration::from_millis(2)
-                        .min(limit.saturating_duration_since(crate::clock::now())),
-                )? {
-                    let interrupted = self.sessions[i].waking && !reply.starts_with('O');
-                    if interrupted {
-                        self.sessions[i].waking = false;
-                    }
+                        .min(until.saturating_duration_since(crate::clock::now())),
+                )?;
+                if session
+                    .wake_deadline
+                    .is_some_and(|wake| crate::clock::now() >= wake)
+                {
+                    return Err(error("park wait4", "wake stop deadline expired"));
+                }
+                if let Some(reply) = reply {
+                    let interrupted =
+                        !reply.starts_with('O') && session.wake_deadline.take().is_some();
                     self.stop(i, reply, interrupted)?;
                 }
                 if !self.events.is_empty() {
@@ -6136,10 +6147,10 @@ impl TraceBackend for MacosTraceBackend {
                 }
             }
             // A parked/stopped tree must not busy-spin between idle replies.
-            if self.events.is_empty() && crate::clock::now() < limit {
+            if self.events.is_empty() && crate::clock::now() < poll_limit {
                 let pause = Duration::from_millis(1)
                     .saturating_sub(start.elapsed())
-                    .min(limit.saturating_duration_since(crate::clock::now()));
+                    .min(poll_limit.saturating_duration_since(crate::clock::now()));
                 if !pause.is_zero() {
                     std::thread::sleep(pause);
                 }
@@ -6497,14 +6508,15 @@ impl TraceControl for MacosTraceBackend {
             }
             self.check_deadline()?;
             let quiesce_limit = crate::clock::clamp_deadline(
-                operation_deadline(self.deadline, Duration::from_secs(5)),
+                operation_deadline(self.deadline, STOP_BUDGET),
                 self.ledger.admission_cutoff()?,
             )?;
             let result = (|| {
                 // Interrupt all live connections before waiting on any one of them.
+                let interrupt_limit = self.stop_limit(quiesce_limit)?;
                 for s in &mut self.sessions {
-                    if !s.done && !s.stopped && !s.waking {
-                        s.rsp.interrupt_until(quiesce_limit)?;
+                    if !s.done && !s.stopped && s.wake_deadline.is_none() {
+                        s.rsp.interrupt_until(interrupt_limit)?;
                         #[cfg(feature = "test-park-order")]
                         if !s.parked.is_empty() {
                             eprintln!("fork: interrupt sent");
@@ -6514,11 +6526,17 @@ impl TraceControl for MacosTraceBackend {
                 for i in 0..self.sessions.len() {
                     while !self.sessions[i].done && !self.sessions[i].stopped {
                         self.check_deadline()?;
+                        // An earlier wake may be on a different connection. Recompute
+                        // after each stop so its deadline ends with its own reply.
+                        let until = self.stop_limit(quiesce_limit)?;
                         if crate::clock::now() >= quiesce_limit {
                             return Err(error("quiesce", "operation deadline expired"));
                         }
-                        let Some(reply) = self.sessions[i].rsp.poll(Duration::from_millis(10))?
-                        else {
+                        let wait = Duration::from_millis(10)
+                            .min(until.saturating_duration_since(crate::clock::now()));
+                        let reply = self.sessions[i].rsp.poll(wait)?;
+                        self.stop_limit(quiesce_limit)?;
+                        let Some(reply) = reply else {
                             continue;
                         };
                         if reply.starts_with('O') {
@@ -6547,7 +6565,7 @@ impl TraceControl for MacosTraceBackend {
                         s.stopped = true;
                         // Do not dispatch here: process-control stops can resume or attach
                         // children. Preserve the reply so no syscall trap is skipped.
-                        s.waking = false;
+                        s.wake_deadline = None;
                         self.quiesced_stops.push_back((i, reply));
                     }
                 }
@@ -7424,7 +7442,7 @@ mod tests {
                         "pending",
                     ),
                     parked: BTreeMap::new(),
-                    waking: false,
+                    wake_deadline: None,
                     waiting: crate::ownership::Owned::new(vec![], later_id.0.native_id, "waiting"),
                     returned_syscall: None,
                     device: None,
@@ -7996,6 +8014,8 @@ mod bounded_poll_tests {
         }
     }
 }
+
+const STOP_BUDGET: Duration = Duration::from_secs(5);
 
 fn operation_deadline(lifetime: Option<Instant>, budget: Duration) -> Instant {
     let limit = crate::clock::now() + budget;

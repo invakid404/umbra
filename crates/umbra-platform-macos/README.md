@@ -897,7 +897,13 @@ waiters, invalid or duplicate IDs, more than 64 data pages, or an action list
 over 1024 bytes. No runnable sibling means the parent stays stopped.
 
 Child exit makes matching waiters ready. If needed, the backend interrupts the
-running parent and handles the actual stop first. It waits for open return
+running parent and handles the actual stop first. The interrupt has one
+five-second stop budget, subject to earlier cutoffs. Short polls, console
+output and a handoff to quiesce do not restart it. On expiry the backend
+reports `park wait4: wake stop deadline expired` and cleanup inherits the
+interrupt. This budget does not limit how long the child can run.
+
+The backend waits for open return
 windows and outstanding replies, checks the saved call, then runs just that
 waiter to its return gate. The entry is armed again before another caller runs.
 Two waiters for the same child can therefore receive one PID and one `ECHILD`

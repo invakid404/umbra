@@ -54,7 +54,7 @@ fn slot(generation: u64, done: bool) -> (Session, std::net::TcpStream) {
                 breaks: Owned::new(BTreeMap::new(), pid, "breaks"),
                 pending: Owned::new(BTreeMap::new(), pid, "pending"),
                 parked: BTreeMap::new(),
-                waking: false,
+                wake_deadline: None,
                 waiting: Owned::new(vec![], pid, "waiting"),
                 entry: Owned::new(BTreeMap::new(), pid, "entry"),
                 registers: Owned::new(vec![], pid, "registers"),
