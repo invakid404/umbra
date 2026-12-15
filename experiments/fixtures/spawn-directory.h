@@ -6,7 +6,7 @@ static int directory_parent(const char *which, const char *root, const char *hel
 #define CHECK(expr) do { if (!(expr)) { dprintf(2, "routed: line %d %s errno=%d\n", __LINE__, #expr, errno); return 42; } } while (0)
     char target[4096], leaf[128], sibling[4096], parent[4096];
     snprintf(target, sizeof target, "%s/src", root);
-    snprintf(leaf, sizeof leaf, "probe-%s", strrchr(root, '/') + 1);
+    snprintf(leaf, sizeof leaf, "mark-%s", strrchr(root, '/') + 1);
     snprintf(sibling, sizeof sibling, "%s-sibling/old", root);
     CHECK(chdir(root) == 0);
     posix_spawn_file_actions_t actions;
@@ -65,7 +65,7 @@ static int directory_parent(const char *which, const char *root, const char *hel
         ACTION(chdir_np, "src");
         ACTION(chdir_np, root);
     }
-    if (CASE("parent_renamed") || CASE("denied_copied")) {
+    if (CASE("parent_renamed") || CASE("no_search_copied")) {
         if (CASE("parent_renamed")) {
             CHECK(!chdir(sibling));
             snprintf(target, sizeof target, "%s-sibling/moved/child", root);
@@ -82,13 +82,13 @@ static int directory_parent(const char *which, const char *root, const char *hel
         char go;
         CHECK(read(0, &go, 1) == 1 && go == 'G');
     }
-    if (CASE("denied_created")) {
+    if (CASE("no_search_created")) {
         CHECK(!mkdir("private", 0600));
         path = "private";
         expected = EACCES;
     }
-    if (CASE("denied") || CASE("denied_dotdot")) {
-        path = CASE("denied") ? "closed" : "closed/..";
+    if (CASE("no_search") || CASE("no_search_dotdot")) {
+        path = CASE("no_search") ? "closed" : "closed/..";
         expected = EACCES;
     }
     if (CASE("file")) { path = "seed.txt"; expected = ENOTDIR; }

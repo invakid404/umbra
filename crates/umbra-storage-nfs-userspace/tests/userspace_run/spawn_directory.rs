@@ -67,7 +67,7 @@ impl DirectoryTree {
         write(root.join("seed.txt"), b"ABCDEF").unwrap();
         write(root.join("marker"), b"decoy").unwrap();
         write(root.join("src/marker"), b"target").unwrap();
-        if matches!(case, "denied" | "denied_dotdot") {
+        if matches!(case, "no_search" | "no_search_dotdot") {
             create_dir(root.join("closed")).unwrap();
             set_permissions(root.join("closed"), Permissions::from_mode(0o600)).unwrap();
         }
@@ -111,11 +111,11 @@ impl DirectoryTree {
     }
 
     fn leaf(&self) -> String {
-        format!("probe-{}", self.root.file_name().unwrap().to_str().unwrap())
+        format!("mark-{}", self.root.file_name().unwrap().to_str().unwrap())
     }
 
     fn arm(&self, watch: &mut SlateWatch) {
-        if !matches!(self.case, "parent_renamed" | "denied_copied") {
+        if !matches!(self.case, "parent_renamed" | "no_search_copied") {
             return;
         }
         let tree = self.clone();
@@ -128,7 +128,7 @@ impl DirectoryTree {
     fn transition(&self) {
         use std::fs::*;
         let old = self.sibling.join("old");
-        if self.native && self.case == "denied_copied" {
+        if self.native && self.case == "no_search_copied" {
             let actual = directory_manifest(&self.sibling, false);
             let warm = actual[Path::new("old/warm")].clone();
             assert_eq!(warm.bytes, b"W");
@@ -172,8 +172,8 @@ impl DirectoryTree {
 
     fn targets(&self) -> Option<(PathBuf, PathBuf)> {
         let target = match self.case {
-            "missing" | "file" | "denied" | "denied_created" | "denied_copied"
-            | "denied_dotdot" | "chain_bad_fd" | "dup_before" | "dup_after" | "close_before"
+            "missing" | "file" | "no_search" | "no_search_created" | "no_search_copied"
+            | "no_search_dotdot" | "chain_bad_fd" | "dup_before" | "dup_after" | "close_before"
             | "close_after" => return None,
             "parent_renamed" => self.sibling.join("moved/child"),
             "created" | "parent_exec" => self.root.join("made"),
@@ -281,7 +281,7 @@ fn directory_case(case: &'static str) {
         routed.run.stderr
     );
     tree.verify();
-    if case == "denied_copied" {
+    if case == "no_search_copied" {
         directory_stored(&routed, &tree.sibling.join("old/warm"), b"W");
     }
     let completed = journal_records_completion(&routed.run);
@@ -334,7 +334,7 @@ directory_cases!(
     routed_chdir_chain_link,
     routed_chdir_missing,
     routed_chdir_file,
-    routed_chdir_denied,
+    routed_chdir_no_search,
     routed_chdir_dup_before,
     routed_chdir_dup_after,
     routed_chdir_close_before,
@@ -347,7 +347,7 @@ directory_cases!(
     routed_chdir_relative_stat,
     routed_chdir_relative_cleanup,
     routed_chdir_warm_base,
-    routed_chdir_denied_copied,
-    routed_chdir_denied_created,
-    routed_chdir_denied_dotdot,
+    routed_chdir_no_search_copied,
+    routed_chdir_no_search_created,
+    routed_chdir_no_search_dotdot,
 );
