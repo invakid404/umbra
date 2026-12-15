@@ -1207,8 +1207,32 @@ impl Session {
     }
     fn single_thread(&mut self) -> Result<()> {
         let threads = self.rsp.request("qfThreadInfo")?;
-        if !threads.starts_with('m') || threads.contains(',') {
-            return Err(unsupported("fork/deferred wait requires one thread"));
+        let mut seen = std::collections::BTreeSet::new();
+        let valid = threads.strip_prefix('m').is_some_and(|page| {
+            page.split(',').all(|id| {
+                id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && u64::from_str_radix(id, 16).is_ok_and(|tid| tid != 0 && seen.insert(tid))
+            })
+        });
+        if !valid || seen.len() != 1 {
+            let regs = self.regs(self.thread)?;
+            let number = get(&regs, 16)?;
+            let caller = match number {
+                7 | 400 => format!(
+                    "park wait4 syscall={number} wanted={} options={}",
+                    get(&regs, 0)? as i32,
+                    get(&regs, 2)? as u32
+                ),
+                _ => format!("fork delivery syscall={number} options=n/a"),
+            };
+            let answer = if valid {
+                format!("first packet count={}", seen.len())
+            } else {
+                "unexpected thread list shape".to_owned()
+            };
+            return Err(unsupported(format!(
+                "fork/deferred wait requires one thread: {caller} {answer}"
+            )));
         }
         Ok(())
     }
