@@ -937,7 +937,7 @@ At launch the platform loads umbra's interposer into the target image, lowers th
 tracee's `RLIMIT_NOFILE` — soft *and* hard — to 4096, and breakpoints the
 interposer's trap instruction. The interposer replaces libc's `open`, `read`,
 `write`, `close`, `lseek`, `pread`, `dup`, `dup2`, `mmap`, public `fcntl`
-queries, `getcwd` and shared `flock`.
+queries, `fchmod`, `getcwd` and shared `flock`.
 The supervisor handles locks on open descriptions. File operations use
 the overlay's ordinary
 resolve / prepare / emulate / observe / commit sequence, so a routed write is a
@@ -993,7 +993,15 @@ for the exact boundary and the distinction between raw calls and libc retries.
 `f302_nofollow_any_enforced_refusal` first observes the raw native success on a
 path without symlinks, then checks the enforced refusal and unchanged file mode
 and bytes through host and effective userspace views. The separate pass-through
-fixture is a native-equivalence control, not evidence of routed chmod support.
+fixture is a native-equivalence control, not evidence of pathname chmod support.
+
+Public `fchmod` on a routed regular file sets any mode from `0000` through
+`0777` exactly, without changing the open position. The run stops on special
+bits or a non-regular file. A different owner gets `EPERM`: the comparison
+uses the owner reported by routed `fstat` and the supervisor's effective uid.
+It assumes the child keeps that uid. As with `write`, the descriptor's name
+is resolved again. Unlinking and recreating the file can redirect the change
+to the replacement. Copy-up can still widen the initial mode before `fchmod`.
 
 The entries distinguish explicit refusals, kernel-bare calls and operations
 whose post-effect checks can stop the run. Read this before assuming an

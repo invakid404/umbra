@@ -6,7 +6,7 @@
  * A dylib umbra loads into the tracee before its first instruction, via
  * DYLD_INSERT_LIBRARIES on the supervised launch. It replaces libc's `open`,
  * `read`, `write`, `close`, `lseek`, `pread`, `dup`, `dup2`, `mmap`, public
- * `fcntl` queries, `getcwd` and shared
+ * `fcntl` queries, `fchmod`, `getcwd` and shared
  * `flock` with functions that hand routed operations to umbra. It
  * exists so a run can be backed by storage with no kernel-visible path at all --
  * a userspace NFS client -- where rewriting a syscall's path operand has nothing

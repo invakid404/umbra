@@ -7654,16 +7654,10 @@ fn a_reopen_that_finds_an_unfinished_self_rename_binds_poisoned_anyway() {
     );
 }
 
-// Neither intent is reachable, and both are refused at the same place:
-// `resolve`'s `_ =>` arm answers `UnsupportedCapability` for `FsOp::Link` and
-// `FsOp::Chmod` alike, so no plan for either reaches `prepare` and
-// `Overlay::intent` never runs on one. A record carrying one was therefore not
-// written by this engine's `prepare`, so nothing can say what that `prepare`
-// left behind -- which is "don't know", which poisons. The arms exist so that
-// making either reachable forces the verdict to be chosen rather than inherited
-// from a wildcard.
+// Link is foreign to this engine. A routed fchmod can leave a Chmod intent
+// without a terminal record. Neither tells recovery what reached the store.
 #[test]
-fn a_reopen_that_finds_an_intent_no_prepare_arm_produces_binds_poisoned() {
+fn a_reopen_with_an_unfinished_link_or_chmod_binds_poisoned() {
     assert_poisoned_open(
         reopen(|r| {
             r.pending = vec![unfinished(JournalIntent::Link {

@@ -186,9 +186,9 @@ pub enum JournalIntent {
     },
     /// Chown.
     ///
-    /// Unlike [`JournalIntent::Chmod`], this carries a path. Chmod and the other
-    /// object-keyed intents run against an object already in the shadow, so their
-    /// identity is stable; a chown may materialise its target as part of itself,
+    /// Unlike [`JournalIntent::Chmod`], this carries a path. Both operations
+    /// can materialise their target. An interrupted Chmod poisons recovery;
+    /// a chown may materialise its target as part of itself,
     /// and the shadow object's identity may then differ from the `object`
     /// recorded here. It need not: materialising a logical symlink preserves the
     /// base identity, so `copy_up` can be set while `object` still names the
@@ -585,7 +585,7 @@ mod tests {
     /// `Symlink` is the one intent the design argues cannot be rebuilt from
     /// durable state at all, so it is the worst one to lose.
     ///
-    /// `Chmod` and `Link` are here despite no `prepare` arm producing them. They
+    /// Routed fchmod prepares `Chmod`. No `prepare` arm produces `Link`. Both
     /// are decodable frames a foreign or future writer can put on disk, which is
     /// precisely why `replay_must_poison` gives them a named arm, and a format
     /// they cannot be decoded from is a `CorruptJournal` where the truth is
@@ -840,8 +840,8 @@ mod tests {
     /// on the inventory would be reading it as exactly the kind of false
     /// invariant #65 exists to remove. What it does do is name every variant in
     /// one place a reviewer can compare against the classifier's arms, and hold
-    /// `Link` and `Chmod` -- which no `prepare` arm produces, and which the
-    /// classifier therefore poisons on -- where they cannot be quietly dropped as
+    /// `Link` and `Chmod` -- both poison recovery if unfinished --
+    /// where they cannot be quietly dropped as
     /// dead weight. The byte-pinning of each variant is two tests above; that one
     /// does fail on a rename.
     #[test]

@@ -436,6 +436,10 @@ The M1 mechanisms named in the tracker spec are all present:
    Writable views, extra shared flags and shared views of store files stop the run.
    Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The shim does not
    catch libc-internal calls. See **What interception does not cover** below.
+   The armed library routes public `fchmod` on virtual descriptors and low
+   aliases through its own trap. `routed_descriptor_entry_modes` checks the
+   descriptor and mode decode and the refusal to decode raw syscall 124.
+   Kernel descriptors go to libc. The separate `fchmodat` limits are below.
    The armed library also routes public `getcwd` and virtual shared `flock`
    and unlock requests. A null cwd buffer asks for the verified allocation
    size first. Inactive calls delegate to libc.

@@ -134,7 +134,8 @@ Strict remote persistence remains refused, and no fencing is qualified.
 a run, a supervised command over it cannot have its file operations serviced by
 rewriting a syscall's path operand, so umbra loads an interposer into the tracee
 and serves `open`, `read`, `write`, `close`, `lseek` and `pread` on routed
-regular files. Public `dup` and `dup2` share the position changed by seek;
+regular files. Public `fchmod` sets ordinary permission bits in the run's store
+when the run's user owns the file. Public `dup` and `dup2` share the position changed by seek;
 positional reads leave it alone. Plain `MAP_PRIVATE` with `PROT_READ` copies a
 snapshot without modeling later changes or truncation.
 Plain shared reads of unshadowed host files see outside writes. Once mapped,
