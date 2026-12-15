@@ -859,6 +859,7 @@ jobs:
           }
           UMBRA_FORCE_DUPLICATE=1 qualify mt_write --test fixtures
           for name in \
+            native::teardown_tests::parked_sigchld_register_reply \
             native::teardown_tests::parked_wake_stop_budget \
             native::teardown_tests::order_handoff \
             native::teardown_tests::spent_interrupt_rejects_extra_stop \

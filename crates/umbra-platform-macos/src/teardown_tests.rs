@@ -1900,36 +1900,10 @@ fn parked_wake_stop_budget() {
 
     let mut passed = true;
     for (console, handoff) in [(false, false), (true, false), (true, true)] {
-        let mut child = TestChild {
-            child: std::process::Command::new("/bin/sleep")
-                .arg("30")
-                .spawn()
-                .unwrap(),
-            reaped: false,
-        };
-        let (rsp, mut peer) = Rsp::retirement_test_pair();
-        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut s = session(child.child.id() as i32, rsp);
-        // Quiesce can terminate the task on error. Use the synthetic null
-        // right, never the test process's own right from the session helper.
-        s.task = Arc::new(Task(0, None));
-        let root = ProcessHandle(s.id);
-        let mut wait = park::Wait::default();
-        wait.ready = true;
-        s.parked.insert(tid(7, 1), wait);
-        let mut backend = MacosTraceBackend::default();
-        backend.sessions.push(s);
-        eprintln!(
-            "fork: silent peer console={console} quiesce={handoff} lifetime={:?}",
-            backend.deadline
-        );
-        assert!(backend.deadline.is_none());
+        let (mut child, mut backend, mut peer) = interrupted_wait();
+        let root = ProcessHandle(backend.sessions[0].id);
         let start = Instant::now();
-        backend.service_waiters(0).unwrap();
-        let mut byte = [0];
-        peer.read_exact(&mut byte).unwrap();
-        eprintln!("fork: interrupt={byte:?}");
-        assert_eq!(byte, [3]);
+        eprintln!("fork: silent peer console={console} quiesce={handoff}");
         if console {
             packet(&mut peer, "O41");
             backend.sessions[0].rsp.buffer_test_packets(1);
@@ -1980,4 +1954,64 @@ fn parked_wake_stop_budget() {
         }) && (!handoff || elapsed < Duration::from_secs(6));
     }
     assert!(passed, "fork: wake must keep the original stop deadline");
+}
+
+#[cfg(feature = "test-park-order")]
+fn interrupted_wait() -> (TestChild, MacosTraceBackend, std::net::TcpStream) {
+    let child = TestChild {
+        child: std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+        reaped: false,
+    };
+    let (rsp, mut peer) = Rsp::retirement_test_pair();
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut s = session(child.child.id() as i32, rsp);
+    // Quiesce can terminate the task on error. Use the synthetic null
+    // right, never the test process's own right from the session helper.
+    s.task = Arc::new(Task(0, None));
+    let mut wait = park::Wait::default();
+    wait.ready = true;
+    s.parked.insert(tid(7, 1), wait);
+    let mut backend = MacosTraceBackend::default();
+    backend.sessions.push(s);
+    assert!(backend.deadline.is_none());
+    backend.service_waiters(0).unwrap();
+    let mut byte = [0];
+    peer.read_exact(&mut byte).unwrap();
+    eprintln!("fork: interrupt={byte:?}");
+    assert_eq!(byte, [3]);
+    (child, backend, peer)
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn parked_sigchld_register_reply() {
+    let (mut child, mut backend, mut peer) = interrupted_wait();
+    let mut s = backend.sessions.pop().unwrap();
+    let stop = "T14thread:1;";
+    packet(&mut peer, stop);
+    assert_eq!(
+        s.rsp.poll(Duration::from_secs(1)).unwrap().as_deref(),
+        Some(stop)
+    );
+    s.stopped = true;
+    s.registers.push((0, 8));
+    packet(&mut peer, stop);
+    packet(&mut peer, "2500000000000000");
+    let regs = s.regs(tid(1, 1));
+    let mut wire = [0; 15];
+    peer.read_exact(&mut wire).unwrap();
+    eprintln!(
+        "fork: stop={stop} repeat={stop} request={} error={:?}",
+        String::from_utf8_lossy(&wire),
+        regs.as_ref().err()
+    );
+    child.child.kill().unwrap();
+    drop(peer);
+    s.ordered_teardown();
+    child.reaped = s.reaped;
+    assert!(wire.starts_with(b"$g;thread:1;#"));
+    assert_eq!(get(&regs.unwrap(), 0).unwrap(), 37);
 }
