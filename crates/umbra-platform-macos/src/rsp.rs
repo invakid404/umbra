@@ -2013,8 +2013,11 @@ pub(crate) mod wire {
         Complete,
     }
     thread_local! { static STATE: RefCell<Phase> = const { RefCell::new(Phase::Off) }; }
-    pub fn qualify(run: impl FnOnce()) {
+    pub fn arm() {
         STATE.set(Phase::Armed);
+    }
+    pub fn qualify(run: impl FnOnce()) {
+        arm();
         run();
         let complete = matches!(STATE.replace(Phase::Off), Phase::Complete);
         eprintln!("fork: register reply after repeat complete={complete}");

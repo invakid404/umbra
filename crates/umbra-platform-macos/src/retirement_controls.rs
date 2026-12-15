@@ -53,6 +53,8 @@ fn slot(generation: u64, done: bool) -> (Session, std::net::TcpStream) {
                 spawn: None,
                 breaks: Owned::new(BTreeMap::new(), pid, "breaks"),
                 pending: Owned::new(BTreeMap::new(), pid, "pending"),
+                parked: BTreeMap::new(),
+                waking: false,
                 waiting: Owned::new(vec![], pid, "waiting"),
                 entry: Owned::new(BTreeMap::new(), pid, "entry"),
                 registers: Owned::new(vec![], pid, "registers"),
@@ -853,5 +855,82 @@ fn thread_reply_diagnostics() {
         let mut wire = String::new();
         peer.read_to_string(&mut wire).unwrap();
         assert!(!wire.contains("vCont") && !wire.contains("$c#"));
+    }
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn b_wire() {
+    use std::io::Write;
+    fn frame(s: &str) -> String {
+        let sum = s.bytes().fold(0u8, u8::wrapping_add);
+        format!("${s}#{sum:02x}")
+    }
+    let big = format!(
+        "m{}",
+        (1..250)
+            .map(|v| format!("{v:x}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for (name, pages) in [
+        ("two", vec!["m64,1", "m2,3", "l"]),
+        ("signal", vec!["m64,1", "m2,3", "l"]),
+        ("missing", vec!["m64,1", "E01"]),
+        ("duplicate", vec!["m64,1", "m1"]),
+        ("malformed", vec!["m64,+1"]),
+        ("oversize", vec![big.as_str(), "l"]),
+    ] {
+        eprintln!("fork: sibling wire case={name}");
+        let mut b = SelfTaskBackend(MacosTraceBackend::default());
+        let (mut s, mut peer) = slot(100, false);
+        s.parked.insert(tid(1, 100), park::Wait::default());
+        let thread = s.thread;
+        let token = s.signals.issue(s.id, thread, 0, 30).unwrap();
+        b.0.sessions.push(s);
+        let mut want = String::new();
+        for (i, p) in pages.iter().enumerate() {
+            peer.write_all(frame(p).as_bytes()).unwrap();
+            want += &frame(if i == 0 {
+                "qfThreadInfo"
+            } else {
+                "qsThreadInfo"
+            });
+        }
+        if name == "signal" {
+            crate::rsp::SIGNAL_WRITE_FAULT.with(|f| f.set(Some((usize::MAX, "completed"))));
+            let cmd = || ResumeCommand {
+                thread,
+                mode: ResumeMode::Signal(token),
+                signal: Some(30),
+            };
+            assert!(b
+                .0
+                .resume(cmd())
+                .unwrap_err()
+                .to_string()
+                .contains("completed"));
+            assert!(b
+                .0
+                .resume(cmd())
+                .unwrap_err()
+                .to_string()
+                .contains("closed"));
+            want += &frame("vCont;C1e:64;c:2;c:3");
+        } else {
+            let result = b.0.sessions[0].continue_run();
+            if name == "two" {
+                result.unwrap();
+                want += &frame("vCont;c:2;c:3;c:64");
+            } else {
+                eprintln!("fork: refused {name} {}", result.unwrap_err());
+            }
+        }
+        drop(b);
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut got = String::new();
+        peer.read_to_string(&mut got).unwrap();
+        eprintln!("fork: {name} wire={got}");
+        assert_eq!(got, want);
     }
 }

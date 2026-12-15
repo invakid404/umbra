@@ -57,6 +57,8 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             spawn: None,
             breaks: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "breaks"),
             pending: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "pending"),
+            parked: BTreeMap::new(),
+            waking: false,
             waiting: crate::ownership::Owned::new(vec![], later_id.0.native_id, "waiting"),
             entry: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "entry"),
             registers: crate::ownership::Owned::new(vec![], later_id.0.native_id, "registers"),
