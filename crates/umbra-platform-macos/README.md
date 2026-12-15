@@ -895,8 +895,10 @@ needs no debugger, fixture or environment variable.
 **Which waits let siblings run?** Only `Park` on syscall 7 in local development
 without interposition, with a positive child PID and zero low 32 option bits.
 All other `Park` calls and every `fork` still require one thread. The refusal
-reports the caller, syscall, options and first thread packet's count or an
-unexpected shape. The count need not cover every thread.
+reports the caller, syscall and first thread packet's count or an unexpected
+shape. The count need not cover every thread. When registers are available it
+also gives the requested PID and options for a wait, or `options=n/a` for fork.
+Otherwise it says `diagnostic unavailable`.
 
 `src/native/park.rs` saves the thread, child, image generation, PC and arguments.
 While the entry stays armed, the backend reads the thread list through its final
@@ -909,7 +911,8 @@ running parent and handles the actual stop first. The interrupt has one
 five-second stop budget, subject to earlier cutoffs. Short polls, console
 output and a handoff to quiesce do not restart it. On expiry the backend
 reports `park wait4: wake stop deadline expired` and cleanup inherits the
-interrupt. This budget does not limit how long the child can run.
+outstanding interrupt or the stop or exit already read, without dispatch or
+resume. This budget does not limit how long the child can run.
 
 The backend waits for open return
 windows and outstanding replies, checks the saved call, then runs just that
@@ -1119,7 +1122,8 @@ resuming the thread. When a transient stop is dispatched before child exit,
 the backend resumes eligible siblings and keeps parked threads stopped.
 If the first interrupted `T05` repeats byte for byte during the next
 `g;thread:` request, the connection consumes that repeat once and reads the
-register reply under the original deadline. If a syscall
+register reply under the original deadline. The same rule applies to `T14`
+(SIGCHLD) only for a parked wait's wake interrupt. If a syscall
 return is in flight, quiesce leaves the tree stopped and reports an error:
 drain events to a transaction boundary before retrying. Interrupted transport
 failures terminate held tasks. Preliminary termination uses `Request::Terminate`
@@ -1668,6 +1672,14 @@ admission, thread replies, resume bytes and ordinary-child collection. The
 fixture driver sets `UMBRA_PARK_HELPER` and `UMBRA_PARK_TEST` internally;
 `UMBRA_PARK_CACHE` optionally selects a private test cache root. Leave these
 unset for ordinary runs. Production builds omit the test hooks.
+
+For the scripted peers, run `cargo test -p umbra-platform-macos --features
+test-park-order --lib -- --test-threads=1 --exact
+native::teardown_tests::parked_sigchld_register_reply
+native::teardown_tests::expired_wake_after_drain`. The first requires the
+register value after a repeated SIGCHLD. The second expires the wake after
+poll or quiesce drains a reply. Cleanup must send only `k` after a stop,
+send nothing after exit and reap both processes.
 
 ### The original multithreaded cases: what they measured
 
