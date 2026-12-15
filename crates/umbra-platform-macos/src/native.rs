@@ -441,17 +441,28 @@ impl Drop for Watchdog {
 #[derive(Clone)]
 struct Breakpoint {
     original: [u8; 4],
-    #[allow(dead_code)]
-    raw: bool,
+    // Only the image selected for arming, never the main image or libc.
+    interposer: bool,
 }
 
 fn entry_delivery(
     regs: &RegisterSet,
-    _routed: bool,
-    _sites: &BTreeMap<u64, Breakpoint>,
+    routed: bool,
+    sites: &BTreeMap<u64, Breakpoint>,
 ) -> Result<Option<abi::Delivery>> {
     let number = get(regs, 16)?;
     if number == abi::INTERPOSE_TRAP {
+        let operation = get(regs, 0)?;
+        if operation == abi::INTERPOSE_FCHMOD
+            && !(routed
+                && sites
+                    .get(&get(regs, PC)?)
+                    .is_some_and(|site| site.interposer))
+        {
+            return Err(unsupported(format!(
+                "unknown umbra interposer operation {operation}"
+            )));
+        }
         Ok(Some(abi::Delivery::Namespace))
     } else {
         Ok(abi::delivery(number))
@@ -1070,7 +1081,7 @@ impl Session {
         self.write(address, bytes)?;
         Ok(address)
     }
-    fn breakpoint(&mut self, address: u64, raw: bool) -> Result<()> {
+    fn breakpoint(&mut self, address: u64, interposer: bool) -> Result<()> {
         if self.breaks.contains_key(&address) {
             return Ok(());
         }
@@ -1082,7 +1093,13 @@ impl Session {
                 format!("expected svc #0x80 at {address:x}, got {original:?}"),
             ));
         }
-        self.install_breakpoint(address, Breakpoint { original, raw })
+        self.install_breakpoint(
+            address,
+            Breakpoint {
+                original,
+                interposer,
+            },
+        )
     }
     fn install_breakpoint(&mut self, address: u64, breakpoint: Breakpoint) -> Result<()> {
         if self.breaks.contains_key(&address) {
@@ -1112,7 +1129,7 @@ impl Session {
             address,
             Breakpoint {
                 original,
-                raw: false,
+                interposer: false,
             },
         )
     }
@@ -1490,13 +1507,13 @@ impl Session {
         }
         let main = main_image_base(&self.loaded_images()?)?;
         let scan_deadline = self.rsp.request_deadline()?;
-        self.install_image(main, scan_deadline)?;
+        self.install_image(main, scan_deadline, false)?;
         // The interposer's trap is an `svc` in *its* text, so its sites have to
         // be breakpointed explicitly: `install_image` covers one image at a time,
         // and the main image is the only other one scanned. That is also why a
         // tracee's self-injected `svc` is not intercepted -- it is in neither.
         if let Some((base, floor, inherited_arming)) = interposer {
-            self.install_image(base, scan_deadline)?;
+            self.install_image(base, scan_deadline, true)?;
             // Last, and the order is the mechanism rather than a preference: the
             // library is inert until this call, so every instruction between
             // dyld mapping it and this poke -- the whole library-initializer
@@ -1937,7 +1954,7 @@ impl Session {
     /// that syscall is not intercepted. That limit is architectural rather than an
     /// oversight -- see `README.md` -- and what fail-closes host writes under it is
     /// the kernel-enforced Seatbelt profile, never this scan.
-    fn install_image(&mut self, base: u64, scan_deadline: Instant) -> Result<()> {
+    fn install_image(&mut self, base: u64, scan_deadline: Instant, interposer: bool) -> Result<()> {
         #[cfg(feature = "test-native-cleanup-order")]
         let mut scan_deadline = scan_deadline;
         let (header, commands) = self.load_commands(base)?;
@@ -1990,7 +2007,7 @@ impl Session {
                 for (i, insn) in chunk.as_chunks::<4>().0.iter().enumerate() {
                     if *insn == [1, 16, 0, 212] {
                         self.rsp.check_scan_deadline(scan_deadline)?;
-                        self.breakpoint(address + offset + (i * 4) as u64, true)?;
+                        self.breakpoint(address + offset + (i * 4) as u64, interposer)?;
                         self.rsp.check_scan_deadline(scan_deadline)?;
                     }
                 }
@@ -3748,16 +3765,10 @@ impl MacosTraceBackend {
         // routed without touching this function, and a row whose disposition
         // nobody chose does not compile.
         //
-        // `INTERPOSE_TRAP` keeps its own arm because it is not a libc stub: its
-        // sites are breakpointed by `install_image` on the interposer's own
-        // text, which is a different mechanism. Reaching here with it means the
-        // breakpoint that fired was planted there, because no other image is
-        // scanned. That is the containment: a trap number issued from anywhere
-        // else was never breakpointed, so the kernel sees it and refuses it.
-        // The trap is delivered on the namespace path deliberately: it *is* a
-        // filesystem operation, it is answered by the same decode / resolve /
-        // prepare / emulate / observe / commit sequence, and `resume` already
-        // synthesises the exit stop for an entry whose PC moved past the `svc`.
+        // Both the main image and the interposer can issue the reserved
+        // trap. Check fchmod against the current session's sites before
+        // publishing a namespace event. Exec clears them; fork installs its
+        // own sites. Installation must finish arming before dispatch resumes.
         let session = &self.sessions[index];
         let delivery = entry_delivery(&regs, session.interposer.is_some(), &session.breaks)?;
         match delivery {
@@ -6485,7 +6496,10 @@ mod tests {
         abi::set(&mut regs, 0, 15).unwrap();
         abi::set(&mut regs, 1, 4096).unwrap();
         abi::set(&mut regs, 2, 0o644).unwrap();
-        let site = |raw| Breakpoint { original: [1, 16, 0, 212], raw };
+        let site = |interposer| Breakpoint {
+            original: [1, 16, 0, 212],
+            interposer,
+        };
         let sites = BTreeMap::from([(0x1000, site(false)), (0x2000, site(true))]);
         for (routed, pc) in [
             (false, 0x1000), // local, mounted and other non-routed launches

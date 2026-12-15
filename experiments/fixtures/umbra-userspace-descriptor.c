@@ -870,7 +870,10 @@ static int chmod_case(const char *case_name, const char *path) {
     CHECK(lseek(alias, 0, SEEK_CUR) == 36 && !close(alias));
     fd = open(path, O_RDONLY);
     CHECK(fd >= 4096 && !fstat(fd, &st) && (st.st_mode & 07777) == mode);
-    CHECK(!fchmod(fd, mode) && !close(fd));
+    CHECK(!fchmod(fd, mode));
+    CHECK(dup2(fd, 19) == 19);
+    CHECK(!fchmod(19, 0600) && !fstat(fd, &st) && (st.st_mode & 07777) == 0600);
+    CHECK(!fchmod(19, mode) && !close(19) && !close(fd));
     return 0;
 }
 

@@ -14,11 +14,9 @@ pub const CPSR: usize = 33;
 /// syscall number and not a Mach trap (those are negative), so nothing the
 /// kernel implements can collide with it in either direction.
 ///
-/// It is reachable only from an instruction inside the interposer image: the
-/// backend scans that one extra image for `svc` sites and no other, so a trap
-/// number arriving from anywhere else was never breakpointed and never reaches
-/// this decoder. That containment is a property of where the breakpoints are
-/// planted, not of this constant, and `install_image` is where it lives.
+/// The main image is also scanned for svc instructions. The number alone
+/// does not establish the caller. Native dispatch checks the breakpoint's
+/// image for fchmod before this mode-independent decoder sees the request.
 pub use umbra_platform::INTERPOSE_TRAP;
 
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
@@ -29,7 +27,7 @@ const INTERPOSE_READ: u64 = 2;
 const INTERPOSE_WRITE: u64 = 3;
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
 const INTERPOSE_CLOSE: u64 = 4;
-const INTERPOSE_FCHMOD: u64 = 15;
+pub(crate) const INTERPOSE_FCHMOD: u64 = 15;
 const INTERPOSE_GETFD: u64 = 5;
 const INTERPOSE_GETCWD: u64 = 6;
 

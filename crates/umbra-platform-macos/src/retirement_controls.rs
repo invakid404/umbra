@@ -117,7 +117,7 @@ fn signal_window_stop(owner_stopped: bool) {
             entry: 0,
             entry_breakpoint: Breakpoint {
                 original: [0; 4],
-                raw: false,
+                interposer: false,
             },
             gate: 0,
             kind: ReturnKind::Syscall,
@@ -321,7 +321,7 @@ fn retirement_release_owns_all_resources() {
     let thread = retiring.thread;
     let breakpoint = Breakpoint {
         original: [0; 4],
-        raw: false,
+        interposer: false,
     };
     retiring.breaks.insert(1, breakpoint.clone());
     retiring.pending.insert(
