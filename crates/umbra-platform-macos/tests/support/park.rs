@@ -35,19 +35,27 @@ fn drive(test: &str, case: &str) {
             std::path::PathBuf::from(root).join(test).join(case),
         );
     }
+    let before = case == "mt_park_quiesce_before_ready";
+    let mut flag = before.then(|| {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(1).unwrap();
+        file
+    });
+    let stdin = match &flag {
+        Some(file) => Stdio::from(file.try_clone().unwrap()),
+        None => Stdio::piped(),
+    };
     let mut child = command
         .args([test, "--exact", "--nocapture"])
         .env("UMBRA_PARK_HELPER", case)
         .env("UMBRA_PARK_TEST", test)
-        .stdin(Stdio::piped())
+        .stdin(stdin)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut input = child.stdin.take().unwrap();
     let mut log = String::new();
     let mut saved = 0;
     let single = test == "single_thread_park_legal";
-    let before = case == "mt_park_quiesce_before_ready";
     let count = if case == "mt_park_competing" { 2 } else { 1 };
     for line in BufReader::new(child.stderr.take().unwrap()).lines() {
         let line = line.unwrap();
@@ -73,7 +81,11 @@ fn drive(test: &str, case: &str) {
         if release {
             eprintln!("fork: driver release");
             log.push_str("fork: driver release\n");
-            input.write_all(b"!").unwrap();
+            if let Some(file) = &mut flag {
+                file.write_all(b"!").unwrap();
+            } else {
+                child.stdin.as_mut().unwrap().write_all(b"!").unwrap();
+            }
         }
     }
     let result = child.wait().unwrap();
@@ -177,6 +189,11 @@ fn drive(test: &str, case: &str) {
     match case {
         "mt_park_quiesce_before_ready" => {
             let drained = after(cursor, "fork: queued dispatch T11");
+            let waiter = field(setup, "fork: saved tid=").parse::<u64>().unwrap();
+            let packet = field(drained, "fork: sibling packet=");
+            let sibling = packet.strip_prefix("vCont;c:").unwrap();
+            assert_ne!(u64::from_str_radix(sibling, 16).unwrap(), waiter);
+            assert_eq!(field(cursor, "fork: sibling packet="), packet);
             assert!(
                 after(drained, "fork: sibling continued after quiesce").contains("driver release")
             );

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -23,6 +24,7 @@ static pid_t child;
 static const char *name;
 static atomic_int finished, win, lose, poised;
 static volatile sig_atomic_t caught;
+static volatile const unsigned char *release_flag;
 #define IS(x) (!strcmp(name, "mt_park_" #x))
 
 static void handler(int signum) { caught += signum == SIGUSR1; }
@@ -77,7 +79,11 @@ static void child_work(const char *path, int many, int single) {
         put(path);
         if (write(ask[1], "c", 1) != 1) _exit(41);
     }
-    if (read(0, &c, 1) != 1) _exit(3);
+    if (release_flag) {
+        while (!*release_flag) {}
+    } else if (read(0, &c, 1) != 1) {
+        _exit(3);
+    }
     if (IS(opt_in_expiry)) {
         read(0, &c, 1);
         _exit(32);
@@ -96,6 +102,9 @@ static void child_work(const char *path, int many, int single) {
 
 static void sibling_work(const char *path) {
     char c;
+    if (release_flag) {
+        while (!*release_flag) {}
+    }
     if (read(ask[0], &c, 1) != 1 || finished) _exit(14);
     pthread_t w;
     if (IS(mediated_sibling)) {
@@ -136,6 +145,12 @@ int main(int argc, char **argv) {
     }
     if (argc != 3) return 1;
     name = argv[1];
+    // Whole-tree quiesce can interrupt either process's blocking read.
+    // Keep both in user space until the driver observes queued dispatch.
+    if (IS(quiesce_before_ready)) {
+        release_flag = mmap(NULL, 1, PROT_READ, MAP_SHARED, 0, 0);
+        if (release_flag == MAP_FAILED) return 48;
+    }
     const char *path = argv[2];
     stub = dlsym(RTLD_DEFAULT, "__wait4");
     if (IS(nocancel_refused) || strstr(name, "400")) stub = wait4;
