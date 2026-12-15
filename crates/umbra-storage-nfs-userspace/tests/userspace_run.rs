@@ -10617,9 +10617,10 @@ fn slate_c10_10_fork_helper_refusal() {
     // and admits selected local waits before the numbered guard. The waiting
     // assignment and signal probe after it are byte-identical.
     // Teardown's own interrupt handling now matches master again.
+    // A buffered T11 can settle an inherited interrupt before k.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("9e266da5f0e60ee7fe87a357482769fbbba3d47e702d3ab5c822f4a4e5f1cb87"),
+        Some("bbfa6a9819cdbeeb837d9e9ccba4ecaa99ed8e7e81e7dc2a06f3e0bdb98906cc"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

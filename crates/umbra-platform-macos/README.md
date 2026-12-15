@@ -522,9 +522,9 @@ The M1 mechanisms named in the tracker spec are all present:
       without an interrupt. When teardown sends its own interrupt, it can drain
       one extra stop after `k` even if the first reply was `T11`. When it
       inherits an interrupt across a queued stop, it can drain one extra stop
-      only if the interrupt is still outstanding. An acknowledgement or a repeat
-      consumed during a register read spends that allowance. Unsolicited and
-      duplicate buffered stops still fail before `k`.
+      only if the interrupt is still outstanding. A buffered `T11` before `k`
+      spends that allowance, as does a repeat consumed during a register read.
+      Unsolicited and duplicate buffered stops still fail before `k`.
     - It waits on a fail-closed barrier until the tracee has passed its exit
       accounting.
     - Only then does it kill and reap debugserver (`Rsp::kill_tracer`,
@@ -1678,12 +1678,16 @@ For the scripted peers, run `cargo test -p umbra-platform-macos --features
 test-park-order --lib -- --test-threads=1 --exact
 native::teardown_tests::parked_sigchld_register_reply
 native::teardown_tests::expired_wake_after_drain
-native::teardown_tests::teardown_interrupt_drains_late_stop`. The first requires the
+native::teardown_tests::teardown_interrupt_drains_late_stop
+native::teardown_tests::inherited_interrupt_before_k`. The first requires the
 register value after a repeated SIGCHLD. The second expires the wake after
 poll or quiesce drains a reply. Cleanup must send only `k` after a stop,
 send nothing after exit and reap both processes. The third lets teardown send
 its own interrupt. After `T11` and `k`, one more stop must still allow independent
 exit confirmation before tracer termination and both processes must be reaped.
+The fourth buffers `T11` after a trap, with the trap already read or still
+buffered. Both cases require one `k`, independent exit confirmation and both
+processes reaped without emergency cleanup.
 
 ### The original multithreaded cases: what they measured
 

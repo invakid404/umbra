@@ -5390,6 +5390,11 @@ impl Session {
                                 interrupt_sent &= signal != 0x11;
                                 self.stopped = true;
                             }
+                            Ok(TeardownReply::Stop(0x11)) if interrupt_sent => {
+                                // The resume already stopped. This T11 answers the
+                                // inherited interrupt, leaving no allowance after k.
+                                interrupt_sent = false;
+                            }
                             Ok(TeardownReply::Stop(_)) => {
                                 failure = Some("unsolicited or duplicate stop".into());
                                 break;
