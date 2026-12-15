@@ -1795,3 +1795,92 @@ fn f328_run_to_no_stale_stop() {
 fn f328_dyld_no_stale_stop() {
     f328_stale_stop(F306Resume::Dyld);
 }
+
+#[cfg(feature = "test-park-order")]
+fn interrupt_handoff(queued: bool, late: bool, spent: bool) -> bool {
+    // Use ordinary children only. A failed barrier must still leave both
+    // children in the test's custody for collection.
+    let mut child = TestChild {
+        child: std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+        reaped: false,
+    };
+    let pid = child.child.id() as i32;
+    let (rsp, mut peer) = Rsp::retirement_test_pair();
+    peer.set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let mut session = session(pid, rsp);
+    session.stopped = queued;
+    session.rsp.interrupt().unwrap();
+    let mut byte = [0];
+    peer.read_exact(&mut byte).unwrap();
+    eprintln!("fork: interrupt={byte:?} queued={queued} late={late} spent={spent}");
+    assert_eq!(byte, [3]);
+    let trap = "T05thread:1;";
+    packet(&mut peer, trap);
+    if queued {
+        let stop = session.rsp.poll(Duration::from_millis(25)).unwrap();
+        eprintln!("fork: queued {stop:?}");
+        assert_eq!(stop.as_deref(), Some(trap));
+    } else {
+        session.rsp.buffer_test_packets(1);
+    }
+    if spent {
+        packet(&mut peer, trap);
+        packet(&mut peer, "");
+        let request = "g;thread:1;";
+        let answer = session.rsp.request(request).unwrap();
+        let mut bytes = vec![0; request.len() + 4];
+        peer.read_exact(&mut bytes).unwrap();
+        eprintln!("fork: register request {bytes:?} after repeat {answer:?}");
+        assert!(bytes.starts_with(b"$g;thread:1;#") && answer.is_empty());
+    }
+    let worker = std::thread::spawn(move || {
+        let mut bytes = [0; 5];
+        peer.read_exact(&mut bytes).unwrap();
+        if late {
+            packet(&mut peer, "T11thread:1;");
+        }
+        // SAFETY: this test owns the ordinary child and it is still alive.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        packet(&mut peer, "X09");
+        bytes
+    });
+    let report = session.ordered_teardown();
+    child.reaped = session.reaped;
+    let bytes = worker.join().unwrap();
+    eprintln!("fork: handoff report={report:?} wire={bytes:?}");
+    assert_eq!(&bytes, b"$k#6b");
+    assert!(report.steps.contains(&TeardownStep::TracerReaped(true)));
+    assert!(report.steps.contains(&TeardownStep::TraceeReaped(true)));
+    if spent {
+        return report.unconfirmed && report.steps.iter().any(|step| matches!(step,
+            TeardownStep::Barrier(BarrierReading::Unconfirmed(why)) if why == "unsolicited or duplicate stop during kill"));
+    }
+    !report.timed_out
+        && !report.unconfirmed
+        && report
+            .steps
+            .iter()
+            .any(|step| matches!(step, TeardownStep::Barrier(BarrierReading::Confirmed(_))))
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn order_handoff() {
+    let mut confirmed = true;
+    for queued in [true, false] {
+        for late in [false, true] {
+            confirmed &= interrupt_handoff(queued, late, false);
+        }
+    }
+    assert!(confirmed, "fork: collection not confirmed");
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn spent_interrupt_rejects_extra_stop() {
+    assert!(interrupt_handoff(true, true, true));
+}
