@@ -298,6 +298,7 @@
 #define UMBRA_OP_REFUSE_MAP 12
 #define UMBRA_OP_DUP 13
 #define UMBRA_OP_DUP2 14
+#define UMBRA_OP_FCHMOD 15
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -685,6 +686,18 @@ __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), in
         "1: b _fcntl\n\t");
 }
 
+extern int fchmod(int, mode_t);
+static int umbra_fchmod(int fd, mode_t mode) {
+    if (!umbra_owns(fd)) return fchmod(fd, mode);
+    int failed = 0;
+    long result = umbra_trap(UMBRA_OP_FCHMOD, fd, mode, 0, &failed);
+    if (failed) {
+        errno = (int)result;
+        return -1;
+    }
+    return 0;
+}
+
 extern int flock(int, int);
 static int umbra_flock(int fd, int operation) {
     /* Darwin LOCK_SH, LOCK_SH|LOCK_NB, LOCK_UN and LOCK_UN|LOCK_NB. */
@@ -750,6 +763,7 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_write, (const void *)write},
         {(const void *)umbra_getcwd, (const void *)getcwd},
         {(const void *)umbra_flock, (const void *)flock},
+        {(const void *)umbra_fchmod, (const void *)fchmod},
         {(const void *)umbra_close, (const void *)close},
         {(const void *)umbra_fcntl, (const void *)fcntl},
 };

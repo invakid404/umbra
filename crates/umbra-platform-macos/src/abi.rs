@@ -29,6 +29,7 @@ const INTERPOSE_READ: u64 = 2;
 const INTERPOSE_WRITE: u64 = 3;
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
 const INTERPOSE_CLOSE: u64 = 4;
+const INTERPOSE_FCHMOD: u64 = 15;
 const INTERPOSE_GETFD: u64 = 5;
 const INTERPOSE_GETCWD: u64 = 6;
 
@@ -110,6 +111,10 @@ fn decode_interpose(regs: &RegisterSet, memory: &mut dyn TraceMemory) -> Result<
             fd: TracedFd(get(regs, 1)? as i32),
             length: transfer_length(get(regs, 3)?),
             offset: None,
+        },
+        INTERPOSE_FCHMOD => FsOp::Fchmod {
+            fd: TracedFd(get(regs, 1)? as i32),
+            mode: get(regs, 2)? as u32,
         },
         INTERPOSE_GETCWD => FsOp::GetCwd,
         INTERPOSE_GETFD => FsOp::GetDescriptorFlags {
@@ -1538,6 +1543,7 @@ mod tests {
             ("UMBRA_OP_READ", INTERPOSE_READ),
             ("UMBRA_OP_WRITE", INTERPOSE_WRITE),
             ("UMBRA_OP_CLOSE", INTERPOSE_CLOSE),
+            ("UMBRA_OP_FCHMOD", INTERPOSE_FCHMOD),
             ("UMBRA_OP_GETFD", INTERPOSE_GETFD),
             ("UMBRA_OP_GETCWD", INTERPOSE_GETCWD),
             ("UMBRA_OP_FLOCK", umbra_platform::INTERPOSE_FLOCK),
