@@ -904,6 +904,17 @@ impl Session {
         #[cfg(any(test, feature = "retirement-witness"))]
         crate::ownership::task(pid as u64, &task);
         let birth = bsd_info(pid).map(|info| (info.pbi_start_tvsec, info.pbi_start_tvusec));
+        #[cfg(all(
+            feature = "mutation-probe-spawn-lifecycle",
+            feature = "shutdown-witness"
+        ))]
+        let birth = if parent.is_some()
+            && std::env::var("UMBRA_GROUP_PHASE").as_deref() == Ok("setup-conflict")
+        {
+            task.2.map(|(sec, us)| (sec, us ^ 1))
+        } else {
+            birth
+        };
         ownership.tracee.capture_birth(birth)?;
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         if parent.is_some() {
@@ -3578,6 +3589,17 @@ impl MacosTraceBackend {
             return self.probe_teardown_trigger("acquired");
         }
         let mut child = child_result?;
+        #[cfg(all(
+            feature = "mutation-probe-spawn-lifecycle",
+            feature = "shutdown-witness"
+        ))]
+        let image = if std::env::var("UMBRA_GROUP_PHASE").as_deref() == Ok("setup-conflict") {
+            group_receipt(pid, child.task.2, self.deadline)?;
+            // The executable is a file, so resolving a path below it must fail.
+            image.join("not-a-directory")
+        } else {
+            image
+        };
         child.retarget_interposer(&image)?;
         // The parent supplied memory repairs, not breakpoints owned by this RSP.
         debug_assert!(child.breaks.is_empty());

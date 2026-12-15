@@ -12162,7 +12162,7 @@ fn group_case(case: &str, phase: &str) {
     let Some(mut sp) = slate_spawn(&format!("group-{case}-{phase}")) else {
         return;
     };
-    let fenced = matches!(phase, "acquired" | "lost" | "conflict");
+    let fenced = matches!(phase, "acquired" | "lost" | "conflict" | "setup-conflict");
     sp.helper = PathBuf::from("routed");
     let mode = if matches!(case, "force" | "plain") {
         "new"
@@ -12248,6 +12248,14 @@ fn group_case(case: &str, phase: &str) {
             }
         }
     }
+    if phase == "setup-conflict" {
+        assert_eq!(ids.len(), 1);
+        assert!(
+            err.contains("resolving the image this session now runs"),
+            "{err}"
+        );
+        assert!(!got.contains("running pid=") && r.object(name).is_none());
+    }
     slate_spawn_finish_reopen(&sp, &r, fenced);
     slate_finish_cleanup();
     assert_eq!(err.contains("unconfirmed obligations"), fenced, "{err}");
@@ -12279,7 +12287,8 @@ fn group_case(case: &str, phase: &str) {
         assert_ne!(r.run.status, Some(0));
         assert_eq!(ids.len(), 1);
         assert!(
-            err.contains(&format!("group fault {phase}"))
+            phase == "setup-conflict"
+                || err.contains(&format!("group fault {phase}"))
                 || err.contains(&format!("injected {phase} terminate failure")),
             "{err}"
         );
@@ -12437,6 +12446,11 @@ fn fix_243_lost_group_exit() {
 #[test]
 fn fix_243_conflict_group_exit() {
     group_case("new", "conflict");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn fix_243_setup_conflict_group_exit() {
+    group_case("new", "setup-conflict");
 }
 #[test]
 fn fix_243_refuses_resetids() {
