@@ -85,9 +85,10 @@ shutdown and completion; a refused or lost tracee cannot complete. The backend
 refuses signals during exposed return windows (including another thread's),
 at armed entry PCs, during bootstrap/internal operations or exec, and when stop
 identity or interrupt context is ambiguous. Diagnostics retain the stop packet.
-A parked wait remains debugger-stopped and unpolled: pending signals are observed
-only after the child finishes, often at an unsafe return window. No preemptive
-Park refusal or inactivity timer is added.
+A parked thread stays stopped. If the whole parent is stopped, a pending
+signal can surface only after the child exits, possibly at an unsafe return
+window. With a local wait that permits sibling progress, the backend can deliver
+a signal to a running sibling without releasing any parked thread.
 
 SIGINT remains unchanged, including the internal interrupted-stop absorption;
 foreground Ctrl-C role protection is a later slice of #284. Background terminal
@@ -266,10 +267,12 @@ must not be repeated before #303 is fixed.
 Guardian-isolated entry retains its existing session sweep and zombie caveat.
 Later child-initiated group/session changes remain outside this guarantee.
 
-Spawning from a secondary thread is supported; waiting for that child from a
-secondary thread remains refused by the inherited `WaitPlan::Park` guard
-([#135](https://github.com/invakid404/umbra/issues/135)). The thread-association
-fixtures therefore reap on the main thread after joining the spawning threads.
+Spawning from a secondary thread is supported. A blocking wait for an
+unfinished child still requires a single thread in routed runs
+([#135](https://github.com/invakid404/umbra/issues/135)). The routed
+thread-association fixtures reap after joining the spawning threads.
+Local development without interposition has an exception for `wait4`
+(see **Wait decisions**).
 
 Lifecycle probes are compiled only with `mutation-probe-spawn-lifecycle`.
 Fault tests cover the selected ownership, completion and cleanup boundaries;
@@ -404,8 +407,9 @@ The M1 mechanisms named in the tracker spec are all present:
    child, then reinstall the child's own breakpoints. See
    `native.rs::ReturnKind::Fork`.
 6. **`__wait4` / `__wait4_nocancel` deferred wait**: debugger attach
-   transiently reparents children, so parents get `ECHILD`; the tracer
-   intercepts and defers, and return breakpoints track reaped children.
+   temporarily reparents children. To avoid a premature `ECHILD`, the tracer
+   holds a blocking caller at the armed entry until a matching child exits.
+   The kernel answers the wait; the return breakpoint tracks a successful reap.
    See `native.rs::ReturnKind::Wait` and **Wait decisions** below.
 7. **SIGHUP suppression** on newly attached children.
 8. **Owner monitor and opt-in watchdog**: a kqueue worker terminates held Mach
@@ -506,9 +510,11 @@ The M1 mechanisms named in the tracker spec are all present:
     on drop, with its results merged into their original failure reports.
     - It consumes buffered replies without blocking. A stop of any signal
       answers the outstanding resume; an already stopped session sends `k`
-      without an interrupt. Only an unanswered resume requires one interrupt
-      and its stop reply before `k`. Unsolicited or duplicate stops fail loudly;
-      one extra interrupt-race stop after authorization is ignored.
+      without an interrupt. Teardown inherits an outstanding interrupt across
+      a queued stop. After `k` it can drain one extra stop only if the interrupt
+      remains unspent. An acknowledged interrupt or a repeat already consumed
+      during a register read leaves no extra allowance. Unsolicited and duplicate
+      buffered stops still fail before `k`.
     - It waits on a fail-closed barrier until the tracee has passed its exit
       accounting.
     - Only then does it kill and reap debugserver (`Rsp::kill_tracer`,
@@ -861,8 +867,8 @@ runs. Reads are answered from that metadata. Three ABI pieces make that work:
 
 ### Wait decisions
 
-`native.rs::wait_plan` is the whole decision for an intercepted `wait4` (7) or
-`wait4_nocancel` (400), separated from session I/O
+`native.rs::wait_plan` classifies `wait4` (7) and `wait4_nocancel` (400)
+before the backend checks thread admission. It is separate from session I/O
 so it has a truth table for a test. That test —
 `native.rs::tests::wait_plan_decides_from_the_callee_visible_arguments` —
 needs no debugger, fixture or environment variable.
@@ -875,8 +881,27 @@ needs no debugger, fixture or environment variable.
   finishes, then takes the return breakpoint.
 - `Native` — nothing tracked matches, or a match has already finished. The
   kernel answers, so `ECHILD` and the real `status`/`rusage` writes survive.
-- `Unsupported` — process-group selectors (`pid` 0 or negative other than -1)
-  and any option bit outside `WNOHANG`, refused rather than mis-emulated.
+- `Unsupported` — with tracked matches, process-group selectors (`pid` 0 or
+  negative other than -1) and option bits outside `WNOHANG` are refused.
+
+**Which waits let siblings run?** Only `Park` on syscall 7 in local development
+without interposition, with a positive child PID and zero low 32 option bits.
+All other `Park` calls and every `fork` still require one thread. The refusal
+reports the caller, syscall, options and first thread packet's count or an
+unexpected shape. The count need not cover every thread.
+
+`src/native/park.rs` saves the thread, child, image generation, PC and arguments.
+While the entry stays armed, the backend reads the thread list through its final
+packet and sends one `vCont` naming only runnable siblings. It refuses missing
+waiters, invalid or duplicate IDs, more than 64 data pages, or an action list
+over 1024 bytes. No runnable sibling means the parent stays stopped.
+
+Child exit makes matching waiters ready. If needed, the backend interrupts the
+running parent and handles the actual stop first. It waits for open return
+windows and outstanding replies, checks the saved call, then runs just that
+waiter to its return gate. The entry is armed again before another caller runs.
+Two waiters for the same child can therefore receive one PID and one `ECHILD`
+from the kernel. Successful exec and exit discard the old waits.
 
 `WNOHANG` is mask value 1 — the least significant bit, not `1 << 1`. The
 option register `x2` is truncated to 32 bits before it is read: arm64 leaves
@@ -1073,9 +1098,14 @@ Invoke the shipped binary through a platform `ProviderDescriptor` and
 requests. The binary's `umbra_core::provider::accept` and `serve_session` handle that handshake
 and dispatch. For an in-process socketpair, use `serve_provider_on(connection,
 "macos", …)`, which shares the same handshake and dispatcher.
-`Request::Quiesce(process)` interrupts live sessions and waits for stopped
-acknowledgements, returning the root and live task IDs. Stop replies remain
-queued for `NextEvent`; consume them before resuming that thread. If a syscall
+`Request::Quiesce(process)` interrupts running sessions, sharing any pending
+wake interrupt, and waits for stopped acknowledgements. It returns the root
+and live task IDs with stops queued for `NextEvent`. Consume them before
+resuming the thread. When a transient stop is dispatched before child exit,
+the backend resumes eligible siblings and keeps parked threads stopped.
+If the first interrupted `T05` repeats byte for byte during the next
+`g;thread:` request, the connection consumes that repeat once and reads the
+register reply under the original deadline. If a syscall
 return is in flight, quiesce leaves the tree stopped and reports an error:
 drain events to a transaction boundary before retrying. Interrupted transport
 failures terminate held tasks. Preliminary termination uses `Request::Terminate`
@@ -1166,8 +1196,8 @@ run's job, so a hangup, ^C, ^\ or `kill -pgid` reaches both.
   the provider, not by debugserver, and never inherits them. SIGTSTP stops
   debugserver with the job, and the teardown's SIGCONT continues it.
 
-Ordered teardown first interrupts a running program and consumes its stop
-reply, then sends `k`. The stop phase has 250 ms; termination and native
+Ordered teardown obtains a stop before sending `k`. It reuses any outstanding
+interrupt. The stop phase has 250 ms; termination and native
 identity/reap confirmation have at most 1250 ms, within the original absolute
 1.5 s deadline. Each of the two reaps retains its 250 ms limit (at most 2 s per
 session). A buffered stop answering the outstanding resume, of any signal,
@@ -1430,7 +1460,7 @@ passed, so qualification requires the `CAPTURED <case>` stderr verdict.
 These are direct tracer tests: they exercise interception without enforcement,
 and are lower-level than the integrated `umbra run` matrix, which drives the
 original seven cases through storage, journal, namespace and an installed sandbox.
-All thirteen direct tracer cases are enabled. The two multithreaded cases were
+All thirteen original direct tracer cases are enabled. The two multithreaded cases were
 `#[ignore]`d measurements that failed on purpose until the window they measured
 was closed (below). Fixture cases:
 
@@ -1592,10 +1622,43 @@ Further #205 coverage:
 is the barrier's decision table. It is a pure unit test that needs no
 debugger, fixture or environment variable.
 
-### The two multithreaded cases: what they measured, and how it was closed
+### Parked wait qualification
+
+On macOS ARM64 with debugger permission, use the self-hosted **Qualify
+multithreaded parked waits** step in `.github/workflows/ci.yml` for the exact
+case list. For example, from the repository root:
+
+```sh
+fixture_dir=$(mktemp -d)
+mkdir "$fixture_dir/shadow"
+clang -arch arm64 -pthread -Wall -Wextra -Werror experiments/fixtures/parked-wait.c -o "$fixture_dir/parked-wait"
+export UMBRA_TEST_FIXTURE_PATH="$fixture_dir/parked-wait"
+export UMBRA_TEST_REDIRECT_ROOT="$fixture_dir/shadow"
+export UMBRA_INTEGRATION_REQUIRED=1
+cargo test -p umbra-platform-macos --features test-park-order --test fixtures mt_park_sibling_reply -- --exact --nocapture --test-threads=1
+```
+
+These are direct tracer cases. The driver holds the child until it observes the
+saved waiter. The sibling must answer before wake; the caller checks the PID,
+raw status 9472, usage and subsequent `ECHILD`. The forced quiesce case holds
+both processes outside blocking reads until the same sibling alone resumes.
+The child-first and spawn cases require the child's write to reach only the
+shadow. The refusal controls require the named caller and first packet count.
+
+The same feature enables the wrong-owner, signal, owner-loss and explicit
+expiry controls. The outer test checks the expected refusal, delivery or
+termination; require one passing outer test per exact filter. `mt_write` uses
+**the original `umbra-test-child`** and `UMBRA_FORCE_DUPLICATE=1` to require
+an exact repeat followed by the register reply. The `--lib` controls check
+admission, thread replies, resume bytes and ordinary-child collection. The
+fixture driver sets `UMBRA_PARK_HELPER` and `UMBRA_PARK_TEST` internally;
+`UMBRA_PARK_CACHE` optionally selects a private test cache root. Leave these
+unset for ordinary runs. Production builds omit the test hooks.
+
+### The original multithreaded cases: what they measured
 
 `mt-write` and `mt-spawn` are the measurement that sized the multithreaded-tracee
-arc. They run on the two dispatch paths `single_thread()` does **not** gate:
+arc. They run on two paths without the one-thread check:
 `Delivery::Namespace` and `Delivery::Exec`. They were `#[ignore]`d while they
 failed on purpose; **both now pass**, and the rest of this section is kept because
 the defect they measured is the reason the current design looks the way it does.
@@ -1639,16 +1702,10 @@ shim tail-branches to libc and neither fcntl kernel stub is breakpointed.
 `tests/fcntl_passthrough.rs` guards that structural property. The userspace
 sibling-progress test is a behaviour check and does not prove a kernel lock wait.
 
-**Still deferred, deliberately:** `single_thread()` stays on `Delivery::Fork` and
-`WaitPlan::Park`, so a multithreaded parent that forks is refused rather than
-mediated — an explicit non-goal here, and pinned by
-`native.rs::tests::the_fork_and_park_paths_still_refuse_a_multithreaded_tracee`
-so it stays deferred by test rather than by intention.
-
-`single_thread()` (`native.rs`) is called from two places only, `Delivery::Fork`
-and `WaitPlan::Park`. Four dispatch arms are ungated, and they do **not** all
-touch the two single-element slots — stated per arm, because the generalisation
-that they do was wrong and stood in this README for one revision:
+`native.rs::tests::fork_and_unqualified_park_still_refuse` pins the unconditional
+fork check and the fallback check for `Park`. A qualified `Park` records a
+waiter without opening a return window (see **Wait decisions**). These other
+arms never require the one-thread check:
 
 | ungated arm | `Session::entry` | `Session::pending` |
 |---|---|---|
@@ -1665,12 +1722,9 @@ through an ungated arm into a window no sibling was held out of. **That is what
 the per-thread resume closed**, and it is why these two arms are ungated *and*
 mediated today rather than ungated and unmediated.
 
-**`WaitPlan::Native` is a third ungated slot writer and is still not measured.**
-It writes `pending` exactly as `Exec` does, so it was recorded as *expected to
-collide* the way `mt-spawn` then did. That prediction has been overtaken rather
-than confirmed: `mt-spawn` no longer collides, because a thread inside a return
-window is the only thread running, and the same reason covers this arm. No fixture
-drives it and no claim here rests on it.
+`WaitPlan::Native` also opens a return window. The parked-wait fixture checks
+this path with another wait after the successful reap: the kernel must return
+`ECHILD`.
 
 `mt-spawn` fired the `debug_assert!` in `return_stop` that was planted as this
 arc's tripwire: a second intercepted syscall enters while one is still in flight.

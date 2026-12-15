@@ -501,20 +501,15 @@ fn argv0_check() {
 // ---------------------------------------------------------------------------
 // Multithreaded cases, on the dispatch paths `single_thread()` does not gate.
 //
-// `Session::single_thread` is called from exactly two places -- the
-// `Delivery::Fork` and `WaitPlan::Park` arms of `Session::intercept`. Four arms
-// are ungated, and they do **not** all touch the slots. Per arm, read off
-// `native.rs` rather than generalised -- a generalisation is what put a false
-// claim in this crate's README on the first pass. Symbols rather than line
-// numbers: this table first carried line numbers, and they had rotted by the
-// time the window it describes was closed.
+// Fork always checks for one thread. Park checks unless `park::admits`
+// permits a local wait. Neither kind of park opens a window until wake.
 //
 //   | arm            | gated | `Session::entry` | `Session::pending`          |
 //   |----------------|-------|------------------|-----------------------------|
 //   | `Namespace`    | no    | set at the entry | one hop later, via `resume`  |
 //   | `Fork`         | YES   | --               | `return_stop`               |
 //   | `Wait`+`Poll`  | no    | --               | -- (neither slot)           |
-//   | `Wait`+`Park`  | YES   | --               | -- (sets `s.waiting` only)  |
+//   | `Wait`+`Park`  | varies| --               | -- (`parked` or `waiting`)  |
 //   | `Wait`+`Native`| no    | --               | `return_stop`               |
 //   | `Exec`         | no    | --               | `return_stop`               |
 //
@@ -531,14 +526,8 @@ fn argv0_check() {
 // thread, so no sibling is running to enter it. They pass; they are kept
 // because the window is what they exist to hold shut.
 //
-// **`WaitPlan::Native` is a third ungated `return_stop` caller and no fixture
-// here drives it.** Stated rather than left to be inferred from the two cases
-// below. It writes `pending` exactly as `Exec` does, so slice 0 recorded it as
-// *expected to collide* the way `mt_spawn` then did -- and that prediction has
-// been overtaken rather than confirmed: `mt_spawn` no longer collides, because a
-// thread inside a return window is the only thread running, and the same reason
-// covers this arm. It is still unmeasured, so nothing here rests on it, and a
-// case for it belongs with the follow-up issue.
+// `WaitPlan::Native` also opens a return window. The separate parked-wait
+// cases check the kernel's ECHILD answer after the successful reap.
 // ---------------------------------------------------------------------------
 
 /// A second destination alongside the one `fixture_argv` owns.
@@ -1021,10 +1010,8 @@ fn mt_write() {
 /// discriminate them, and saying it did would be the prediction this paragraph
 /// replaced, made twice.
 ///
-/// The case does not reap its child. A blocking wait over a live child is
-/// `WaitPlan::Park`, which `single_thread()` does gate, so reaping would refuse
-/// the run before the spawn had been measured; the harness's own loop sees the
-/// child exit instead.
+/// This case leaves the child exit to the harness. `mt_park_spawn` separately
+/// checks a positive-PID wait through syscall 7 with a live sibling.
 ///
 /// **One measured side effect, and the harness contains it.** The tripwire fired
 /// after the `posix_spawn` syscall had already run, so the child existed, was

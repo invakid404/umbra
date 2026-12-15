@@ -172,9 +172,11 @@ Delivery is limited to clean stable stops. A signal during an exposed return
 window, at an armed syscall entry, during bootstrap or exec, or with ambiguous
 interrupt/stop identity is refused with a named capability error. Such refusals
 never record successful command completion. Cleanup custody may reach Complete
-independently while the command remains failed. A process in a synthetic parked wait cannot observe a
-signal until its child exits; the delayed stop is then classified, and may be
-refused at the return window. These are temporary limitations tracked by #284
+independently while the command remains failed. When a parked wait stops the
+whole parent, a signal can be delayed until child exit and refused at the
+return window. In local development without interposition, a blocking `wait4`
+(syscall 7, positive child PID, zero options) can leave siblings running.
+These are temporary limitations tracked by #284
 and its signal-progress follow-ups, not full native signal parity. Ctrl-C role
 protection and foreground SIGINT delivery remain slice 2 of #284; SIGINT keeps
 its existing behavior, including killing the CLI in the foreground pty case.

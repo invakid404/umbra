@@ -733,11 +733,9 @@ struct LiveSession {
     /// perfectly well through [`Pending::thread`], and that was measured: keyed
     /// back onto one shared slot, `finish_return` kept attributing correctly,
     /// `thread_index` kept resolving, and both multithreaded fixtures stayed
-    /// green. What the map buys is that the per-thread invariant can be *stated*
-    /// -- `return_stop`'s tripwire is per thread because this is -- and that the
-    /// shape stays honest for the deferred `single_thread()` removal, at which
-    /// point a second concurrent window becomes reachable and the map becomes
-    /// load-bearing rather than expressive.
+    /// green. The map lets `return_stop` check ownership per thread. Parked
+    /// callers live in a separate map: several waits can be held at armed
+    /// entries, but only one return window may be open in a process.
     pending: crate::ownership::Owned<BTreeMap<ThreadId, Pending>>,
     // Unqualified calls still park the whole single-threaded session.
     waiting: crate::ownership::Owned<Vec<usize>>,
@@ -1210,9 +1208,8 @@ impl Session {
     /// goes to the window's owner instead and every other thread stays where
     /// debugserver stopped it.
     ///
-    /// **With no window open this is the bare `c`** -- what every such stop did
-    /// before, and what they all still do for the whole of a run that never
-    /// intercepts anything.
+    /// With no window open, `continue_run` excludes parked waiters and holds
+    /// for an eligible wake. Without parked waiters it sends a bare `c`.
     ///
     /// **`values().next()` is well-defined because at most one window is open,
     /// and it is the freeze that makes that true.** A window freezes every
@@ -6101,9 +6098,8 @@ impl TraceBackend for MacosTraceBackend {
                         .any(|j| self.sessions[*j].done)
                     {
                         self.sessions[i].waiting.clear();
-                        // `WaitPlan::Park` is gated by `single_thread()`, so the
-                        // parked thread is the only thread this session has and
-                        // the slot still names it.
+                        // Only the single-thread fallback uses `waiting`.
+                        // No sibling could have overwritten this slot.
                         let parked = self.sessions[i].thread;
                         self.sessions[i].return_stop(parked, ReturnKind::Wait)?;
                     }
@@ -7519,10 +7515,8 @@ mod tests {
     /// so nothing is running that could make the two values differ. The equality
     /// is a *consequence of the freeze*, not a property of `finish_return`, and
     /// it stops holding the moment anything resumes a sibling inside a window:
-    /// the deferred `single_thread()` removal, a `vCont` that names more than one
-    /// thread, or a future sibling-hold. That is the class of change this exists
-    /// to fail in front of, and it is precisely the class no runtime test on this
-    /// backend can be written for today.
+    /// for example, a multi-thread `vCont` sent before rearming. The sibling
+    /// actions for parked waits run only outside that window.
     ///
     /// It is therefore worth exactly one thing: it makes the swap impossible to
     /// make *silently*. It does not prove the attribution is right, and a reader
@@ -7609,8 +7603,7 @@ mod tests {
             "`stop` resumed with an unqualified `c`. If a return window is open \
              that releases every sibling into a stub this session has un-armed \
              process-wide, which is the `mt-write` escape with a signal in front \
-             of it. Use `continue_absorbed`, which is the bare `c` when no window \
-             is open and the window's owner alone when one is."
+             of it. Use `continue_absorbed` to preserve the window owner and parked waiters."
         );
     }
 
