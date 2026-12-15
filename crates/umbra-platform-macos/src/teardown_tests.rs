@@ -1962,6 +1962,9 @@ fn parked_wake_stop_budget() {
         drop(reset);
         eprintln!("fork: elapsed={elapsed:?} error={expired:?}");
         let mut s = backend.sessions.pop().unwrap();
+        // Model terminate's task termination before ordered teardown. This
+        // fixture owns an ordinary child, not a Mach right to the child.
+        child.child.kill().unwrap();
         let report = s.ordered_teardown();
         child.reaped = s.reaped;
         drop(s);
