@@ -1895,6 +1895,15 @@ fn chdir_copied_origin() {
             .kind,
         ErrorKind::StaleHandle
     );
+    // Without a recorded origin even a searchable store copy cannot authorize a start.
+    f.overlay.local_directory_origins.clear();
+    assert_eq!(
+        f.overlay
+            .starting_directory(&f.process, &bytes(b"/dir"), None)
+            .unwrap_err()
+            .kind,
+        ErrorKind::UnsupportedCapability
+    );
 }
 
 #[test]

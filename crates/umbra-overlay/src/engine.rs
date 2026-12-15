@@ -254,13 +254,13 @@ pub trait Base: Send {
     }
     /// Inspect an anchored logical object, returning NotFound for absence.
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat>;
-    /// Inspect a base component only for a local starting directory.
+    /// Inspect a base component for a spawn starting directory.
     fn start_entry(&mut self, path: &StoragePath) -> Result<StartEntry> {
         self.stat(path).map(StartEntry::Stat)
     }
     /// Test search access to the selected directory before consuming `..`.
     fn can_search(&self, _directory: &PhysicalPath) -> Result<bool> {
-        Err(unsupported("base cannot check local search access"))
+        Err(unsupported("base cannot check search access"))
     }
     /// Does the selected directory reject this component for length?
     fn start_name_too_long(&self, _directory: &PhysicalPath, _name: &[u8]) -> Result<bool> {
@@ -3100,6 +3100,51 @@ fn success() -> ResolvedAction {
 }
 
 impl Overlay {
+    // A materialized ancestor can have wider permissions than the caller
+    // requested. Only a committed mkdir supplies a mode for a new directory.
+    fn created_directory_search(&mut self, path: &StoragePath, stat: &BlobStat) -> Result<bool> {
+        let uid = rustix::process::geteuid().as_raw();
+        if uid == 0 || stat.uid != uid {
+            return Err(unsupported("unverified starting directory owner"));
+        }
+        let name = logical(path)?;
+        let mut mode = None;
+        let mut pending = None;
+        for record in self.journal.replay(Sequence(0))? {
+            let record = record?;
+            match record.payload {
+                JournalPayload::Prepare { intent } => {
+                    let change = match intent {
+                        JournalIntent::Create {
+                            path,
+                            directory: true,
+                            mode,
+                            ..
+                        } if path == name => Some(mode),
+                        JournalIntent::Unlink { path, .. } if path == name => None,
+                        JournalIntent::Rename { from, to, .. } if from == name || to == name => {
+                            None
+                        }
+                        _ => continue,
+                    };
+                    pending = Some((record.operation_id, change));
+                }
+                JournalPayload::Commit
+                    if pending.is_some_and(|(id, _)| id == record.operation_id) =>
+                {
+                    mode = pending.take().unwrap().1;
+                }
+                JournalPayload::Abort { .. } => pending = None,
+                _ => {}
+            }
+        }
+        let mode = mode.ok_or_else(|| unsupported("unverified starting directory origin"))?;
+        if (mode ^ stat.mode) & 0o100 != 0 {
+            return Err(unsupported("uncertain starting directory search access"));
+        }
+        Ok(mode & 0o100 != 0)
+    }
+
     // Unlike ordinary planning, stop at the first failed component, including
     // components before "..". Do not allocate a plan or bind an open request.
     fn walk_start(
@@ -3284,13 +3329,7 @@ impl Overlay {
                         return Ok(Denied);
                     }
                 } else if !parts.is_empty() {
-                    // A directory made in this run has the logical mkdir mode and
-                    // owner. Never apply this check to a widened copied parent.
-                    let uid = rustix::process::geteuid().as_raw();
-                    if stat.uid != uid || uid == 0 {
-                        return Err(unsupported("unverified starting directory owner"));
-                    }
-                    if stat.mode & 0o100 == 0 {
+                    if !self.created_directory_search(&path, &stat)? {
                         return Ok(Denied);
                     }
                 } else {
