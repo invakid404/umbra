@@ -3845,6 +3845,14 @@ impl MacosTraceBackend {
                         s.continue_run()?;
                     }
                     WaitPlan::Park => {
+                        #[cfg(feature = "test-park-order")]
+                        eprintln!(
+                            "fork: Park tid={} call={} pid={} options={}",
+                            thread.0.native_id,
+                            number,
+                            wanted,
+                            get(&regs, 2)? as u32
+                        );
                         s.single_thread()?;
                         s.waiting =
                             crate::ownership::Owned::new(children, s.id.0.native_id, "waiting");
