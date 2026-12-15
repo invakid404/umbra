@@ -1871,6 +1871,50 @@ fn interrupt_handoff(queued: bool, late: bool, spent: bool) -> bool {
 
 #[cfg(feature = "test-park-order")]
 #[test]
+fn teardown_interrupt_drains_late_stop() {
+    let mut child = TestChild {
+        child: std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+        reaped: false,
+    };
+    let pid = child.child.id() as i32;
+    let (rsp, mut peer) = Rsp::retirement_test_pair();
+    peer.set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let mut session = session(pid, rsp);
+    let worker = std::thread::spawn(move || {
+        let mut interrupt = [0];
+        peer.read_exact(&mut interrupt).unwrap();
+        assert_eq!(interrupt, [3]);
+        packet(&mut peer, "T11thread:1;");
+        let mut kill = [0; 5];
+        peer.read_exact(&mut kill).unwrap();
+        assert_eq!(&kill, b"$k#6b");
+        packet(&mut peer, "T05thread:1;");
+        packet(&mut peer, "X09");
+        // SAFETY: the test owns this live ordinary child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    });
+    let report = session.ordered_teardown();
+    child.reaped = session.reaped;
+    worker.join().unwrap();
+    eprintln!("fork: teardown interrupt report={report:?}");
+    assert!(report.steps.contains(&TeardownStep::TracerReaped(true)));
+    assert!(report.steps.contains(&TeardownStep::TraceeReaped(true)));
+    assert!(report
+        .steps
+        .contains(&TeardownStep::Reply("T05thread:1;".into())));
+    assert!(!report.timed_out && !report.unconfirmed);
+    assert!(report
+        .steps
+        .iter()
+        .any(|step| matches!(step, TeardownStep::Barrier(BarrierReading::Confirmed(_)))));
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
 fn order_handoff() {
     let mut confirmed = true;
     for queued in [true, false] {
