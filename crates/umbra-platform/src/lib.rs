@@ -39,7 +39,7 @@ pub const INTERPOSE_SEEK: u64 = 9;
 pub const INTERPOSE_PREAD: u64 = 10;
 /// Darwin F_GETPATH: descriptor and caller's MAXPATHLEN buffer.
 pub const INTERPOSE_GETPATH: u64 = 11;
-/// Stop the run for a shared or writable routed mapping.
+/// Classify a shared or writable routed mapping.
 pub const INTERPOSE_REFUSE_MAP: u64 = 12;
 /// Duplicate a routed descriptor onto the lowest free virtual number.
 pub const INTERPOSE_DUP: u64 = 13;
@@ -52,6 +52,21 @@ pub use umbra_core::{
     ProcessHandle, QuiescedTree, RegisterSet, Result, ResumeCommand, TaskId, TerminationPolicy,
     ThreadId, TraceEvent,
 };
+
+/// A shared read-only view authorized against an open routed descriptor.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct HostMapping {
+    /// Absolute resolved base name, never a store path.
+    pub path: BytePath,
+    /// Identity captured at descriptor open.
+    pub object: umbra_core::ObjectId,
+    /// File size at authorization, verified again on the platform handle.
+    pub size: u64,
+    /// Page-aligned file offset.
+    pub offset: u64,
+    /// Requested bytes, before page rounding.
+    pub length: u64,
+}
 
 /// A bounded wait distinguishes a real trace event from a quiet interval.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -93,6 +108,16 @@ pub trait TraceBackend {
     /// Scheduling and backend timer granularity can exceed the requested interval;
     /// the provider request deadline remains the fail-closed outer bound.
     fn poll_event(&mut self, max_wait: std::time::Duration) -> Result<EventPoll>;
+
+    /// Share a checked host view into a stopped task. Never install a file
+    /// descriptor there. An error leaves the task stopped for teardown.
+    fn map_host(&mut self, _task: TaskId, _mapping: HostMapping) -> Result<u64> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "mmap",
+            "platform cannot share a host mapping",
+        ))
+    }
 
     /// Read exactly `out.len()` bytes from a stopped task, or return an error.
     /// Check address/length bounds and preserve bytes without UTF-8 conversion.

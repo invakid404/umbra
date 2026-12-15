@@ -1785,7 +1785,7 @@ jobs:
           cargo build --workspace --bins
           cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness
           cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness,shutdown-witness
-          cargo build -p umbra-cli --features probe-idle-renewal
+          cargo build -p umbra-cli --features probe-idle-renewal,probe-copy-swap
           cargo build -p umbra-storage-nfs-userspace --features transport-raw --bins
           status=0
           proof="$RUNNER_TEMP/routed-proof-1.log"
@@ -1799,6 +1799,11 @@ jobs:
           fi
           # A fixture guard can return without exercising a caller. Require
           # the markers printed only after the child and store checks.
+          for case in read writer offset partial reuse closed before write truncate alias child \
+              metadata rename destination unmap writable flags past copy_swap unlinkat no_mapping; do
+            grep -Fq "test routed_host_map_${case} ... " "$proof"
+            grep -Fxq "routed: host_map_${case} verified" "$proof"
+          done
           grep -Fq 'test routed_dev_missing_parent ... ' "$proof"
           grep -Fxq 'routed: dev_missing_parent verified' "$proof"
           for case in routed_directory_dup_bulk routed_directory_dup_exec routed_low_alias_plain_spawn; do

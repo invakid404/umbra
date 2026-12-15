@@ -428,7 +428,12 @@ The M1 mechanisms named in the tracker spec are all present:
    stub stops the run on that alias because it cannot clear the routing bit.
    Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies a snapshot
    using positional reads and `mprotect`, without modeling later changes or truncation.
-   Shared and writable routed mappings stop the run before returning a pointer.
+   For plain shared reads the provider opens the resolved host file read-only,
+   verifies the open handle's device, inode and size, and checks the requested
+   range and runtime page alignment. It maps the file locally, shares that view
+   into the stopped task with `mach_vm_remap` and releases the local view and
+   file. The child receives an address without a native file descriptor.
+   Writable views, extra shared flags and shared views of store files stop the run.
    Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The shim does not
    catch libc-internal calls. See **What interception does not cover** below.
    The armed library also routes public `getcwd` and virtual shared `flock`

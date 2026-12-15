@@ -26,6 +26,7 @@ use umbra_core::*;
 use umbra_platform::{TraceBackend, TraceControl, TraceMemory};
 
 mod device;
+mod mapping;
 
 fn mach(code: i32, operation: &str) -> Result<()> {
     if code == 0 {
@@ -5982,6 +5983,13 @@ impl TraceBackend for MacosTraceBackend {
                 }
             }
         }
+    }
+    fn map_host(&mut self, task: TaskId, mapping: umbra_platform::HostMapping) -> Result<u64> {
+        let session = &self.sessions[self.task_index(task)?];
+        if !session.stopped || session.done {
+            return Err(error("mmap", "target is not stopped"));
+        }
+        mapping::place(&session.task, mapping)
     }
     fn read_memory(&mut self, task: TaskId, address: u64, out: &mut [u8]) -> Result<()> {
         let i = self.task_index(task)?;
