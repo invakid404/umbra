@@ -7761,7 +7761,7 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         .0;
     let symbols = [
         "open", "lseek", "pread", "mmap", "dup", "dup2", "read", "write", "getcwd", "flock",
-        "close", "fcntl",
+        "fchmod", "close", "fcntl",
     ];
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
@@ -10606,9 +10606,13 @@ fn slate_c10_10_fork_helper_refusal() {
     // e53de86c and 7553ed41.
     // Shared host mappings add mod mapping and map_host for #437. single_thread,
     // Delivery::Fork and WaitPlan::Park are byte-identical to 5ce26fad.
+    // Routed fchmod changes breakpoint dispatch. single_thread and the complete
+    // Delivery::Fork and WaitPlan::Park arms match 82428073 byte for byte.
+    // The routed refusal and writer reopen were observed again with the same
+    // runtime-witness limitation.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("9672e3550bdfcbdde3aa81b260d91c3ac31431e1cd1e644427e6383cb89f7092"),
+        Some("52494e875ae039c95cf0a7d272112008873ffad79daabac14e62804c7b8383e8"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
