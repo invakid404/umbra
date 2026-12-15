@@ -845,6 +845,7 @@ fn refusal_survives_register_error() {
     assert!(message.contains("diagnostic unavailable"));
 }
 
+#[cfg(feature = "test-park-order")]
 #[test]
 fn thread_reply_diagnostics() {
     use std::io::Write;
