@@ -6144,6 +6144,87 @@ fn check_position(case: &str) {
 }
 
 #[test]
+fn routed_app_start_fchmod() {
+    check_chmod("routed_app_start_fchmod", "chmod_new");
+}
+
+#[test]
+fn routed_fchmod_existing() {
+    check_chmod("routed_fchmod_existing", "chmod_existing");
+}
+
+#[test]
+fn routed_fchmod_entry() {
+    check_chmod("routed_fchmod_entry", "chmod");
+}
+
+#[test]
+fn routed_fchmod_mode_limits() {
+    check_chmod("routed_fchmod_mode_limits", "chmod_special");
+}
+
+fn check_chmod(name: &str, case: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if declared_probe().is_some() {
+        return;
+    }
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    assert_no_nfs_mount(&host, port, &[root], "before fchmod");
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let path = workspace.join("out.txt");
+    let seed = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let existing = case != "chmod_new";
+    if existing {
+        std::fs::write(&path, seed).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let binary = if case == "chmod" {
+        rust_fixture_binary(
+            root,
+            "umbra-userspace-descriptorstd",
+            "UMBRA_DESCRIPTORSTD_PATH",
+        )
+    } else {
+        fixture_binary(root, "umbra-userspace-descriptor", "UMBRA_DESCRIPTOR_PATH")
+    };
+    let run = launch_seeded(root, &host, port, &binary, &[case], &[]);
+    eprintln!("routed: {name} status {:?}: {}", run.status, run.stderr);
+    let shadow = shadow_path(&run);
+    let mode = attributes_through_client(&host, port, &shadow).and_then(|a| a.mode);
+    let stored = read_through_client(&host, port, &shadow);
+    let host_mode = path
+        .metadata()
+        .ok()
+        .map(|m| m.permissions().mode() & 0o7777);
+    let host_bytes = std::fs::read(&path).ok();
+    eprintln!("routed: {name} store mode={mode:?} bytes={stored:?} host mode={host_mode:?} bytes={host_bytes:?}");
+    if run.stderr.contains("finished: Some(Code(9))") && run.stderr.contains("fchmod fd=") {
+        eprintln!("routed: {name} base failure observed");
+    }
+    assert_no_nfs_mount(&host, port, &[root], "after fchmod");
+    assert_host_write_root_empty(&run);
+    assert_eq!(host_mode, existing.then_some(0o644));
+    assert_eq!(host_bytes.as_deref(), existing.then_some(seed.as_slice()));
+    assert_eq!(stored.as_deref(), Some(seed.as_slice()));
+    if case == "chmod_special" {
+        assert_eq!(run.status, Some(1));
+        assert!(run.stderr.contains("fchmod special bits"));
+        assert_eq!(mode, Some(0o744));
+    } else {
+        assert_eq!(run.child_exit(), 0);
+        assert_eq!(run.status, Some(0));
+        assert_eq!(mode, Some(if case == "chmod" { 0o755 } else { 0o644 }));
+        check_map_resume(&run);
+    }
+    eprintln!("routed: {name} verified");
+}
+
+#[test]
 fn routed_getlk_reports_unlocked() {
     check_position("getlk");
 }

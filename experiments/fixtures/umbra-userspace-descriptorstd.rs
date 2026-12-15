@@ -282,6 +282,27 @@ fn dispatch() -> i32 {
         return 140;
     }
     match case.to_str() {
+        Some("chmod") => {
+            use std::os::unix::fs::PermissionsExt;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(destination)
+                .unwrap();
+            for mode in [0o644, 0o600, 0o755] {
+                let result = file.set_permissions(std::fs::Permissions::from_mode(mode));
+                eprintln!(
+                    "routed: Rust fchmod fd={} request={mode:04o} {result:?}",
+                    file.as_raw_fd()
+                );
+                if let Err(e) = result {
+                    return e.raw_os_error().unwrap_or(151);
+                }
+                assert_eq!(file.metadata().unwrap().permissions().mode() & 0o7777, mode);
+            }
+            0
+        }
         Some(case @ ("seek" | "try_clone" | "set_len" | "sync_all" | "metadata")) => {
             run_case(&destination, case)
         }

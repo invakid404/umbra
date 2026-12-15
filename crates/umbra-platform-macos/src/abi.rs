@@ -1604,6 +1604,34 @@ mod tests {
     }
 
     #[test]
+    fn routed_descriptor_entry_modes() {
+        let mut memory = strings();
+        // The interposer owns this entry. No raw syscall site, even when
+        // the descriptor number happens to be in the routed range.
+        let raw = entry(124, [4096, 0o644, 0, 0, 0]);
+        let direct = DarwinArm64Abi.decode_entry(&raw, &mut memory);
+        let regs = entry(INTERPOSE_TRAP, [15, 4096, 0o644, 0, 0]);
+        let routed = DarwinArm64Abi.decode_entry(&regs, &mut memory);
+        eprintln!("routed: fchmod direct={direct:?} interposer={routed:?}");
+        if routed.is_err() {
+            eprintln!("routed: routed_descriptor_entry_modes base failure observed");
+        }
+        assert!(direct
+            .unwrap_err()
+            .context
+            .contains("unclassified Darwin syscall 124"));
+        assert_eq!(
+            routed.unwrap(),
+            Some(FsOp::Fchmod {
+                fd: TracedFd(4096),
+                mode: 0o644
+            })
+        );
+        assert_eq!(memory.reads, 0);
+        eprintln!("routed: routed_descriptor_entry_modes verified");
+    }
+
+    #[test]
     fn interpose_getfd_decodes_only_the_signed_descriptor() {
         let mut memory = strings();
         for fd in [4096i32, -1] {

@@ -191,6 +191,7 @@
 #include <sys/wait.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 /*
@@ -835,6 +836,42 @@ static int low_spawn(char *binary) {
     return 0;
 }
 
+static int chmod_case(const char *case_name, const char *path) {
+    const char seed[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    char buf[36];
+    struct stat st;
+    if (!strcmp(case_name, "chmod_new")) {
+        int create_fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        CHECK(create_fd >= 4096);
+        CHECK(write(create_fd, seed, 36) == 36 && !close(create_fd));
+    }
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    CHECK(fd >= 4096);
+    CHECK(!flock(fd, LOCK_SH) && !fstat(fd, &st));
+    CHECK(lseek(fd, 0, SEEK_CUR) == 0);
+    CHECK(read(fd, buf, 36) == 36 && !memcmp(buf, seed, 36));
+    CHECK(read(fd, buf, 32) == 0 && !fstat(fd, &st));
+    mode_t before = st.st_mode & 07777;
+    mode_t mode = !strcmp(case_name, "chmod_special") ? 04755 : 0644;
+    errno = 0;
+    int rc = fchmod(fd, mode), saved = errno;
+    CHECK(!fstat(fd, &st));
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    dprintf(2, "routed: fchmod fd=%d request=%04o rc=%d errno=%d mode=%04o->%04o pos=%lld\n",
+            fd, mode, rc, saved, before, st.st_mode & 07777, (long long)pos);
+    if (rc) return saved;
+    CHECK(pos == 36 && (st.st_mode & 07777) == mode);
+    int alias = dup(fd);
+    CHECK(alias >= 0 && !close(fd));
+    CHECK(fchmod(fd, 0600) == -1 && errno == EBADF);
+    CHECK(!fstat(alias, &st) && (st.st_mode & 07777) == mode);
+    CHECK(lseek(alias, 0, SEEK_CUR) == 36 && !close(alias));
+    fd = open(path, O_RDONLY);
+    CHECK(fd >= 4096 && !fstat(fd, &st) && (st.st_mode & 07777) == mode);
+    CHECK(!fchmod(fd, mode) && !close(fd));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "lowspawn"))
         return low_spawn(argv[2]);
@@ -859,6 +896,8 @@ int main(int argc, char **argv) {
         return 140;
     }
     const char *case_name = argv[1];
+    if (!strncmp(case_name, "chmod_", 6))
+        return chmod_case(case_name, argv[2]);
     if (!strcmp(case_name, "dev_random") || !strcmp(case_name, "dev_null") ||
         !strcmp(case_name, "dev_missing_parent"))
         return device_case(argv[2], case_name);

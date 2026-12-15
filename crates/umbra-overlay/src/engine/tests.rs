@@ -9293,6 +9293,82 @@ fn an_fstat_on_a_descriptor_umbra_never_issued_is_denied_rather_than_fatal() {
 /// caller reading it after the wrong operation would write a stale `struct stat`
 /// into a tracee that asked about something else entirely.
 #[test]
+fn routed_fchmod_authority() {
+    let mut f = Fixture::build(
+        &[(b"file", b"seed")],
+        Setup {
+            force_owner: Some((u32::MAX, 20)),
+            ..Setup::default()
+        },
+    );
+    let op = bind_chmod(&mut f);
+    let action = f.overlay.resolve(&f.process, &op);
+    eprintln!("routed: non-owner fchmod {action:?}");
+    if action.is_err() {
+        eprintln!("routed: routed_fchmod_authority base failure observed");
+    }
+    assert_eq!(action.unwrap(), ResolvedAction::Deny(Errno(1)));
+    assert!(f.log.lock().unwrap().records.is_empty());
+    assert!(!f.shadow_root.join("file").exists());
+    eprintln!("routed: routed_fchmod_authority verified");
+}
+
+fn bind_chmod(f: &mut Fixture) -> FsOp {
+    let fd = TracedFd(4096);
+    let (stat, _) = f.overlay.lookup(&root(b"file").unwrap()).unwrap();
+    f.process.fds.insert(
+        fd,
+        FdState {
+            filesystem: None,
+            object: stat.object_id,
+            logical_path: Some(bytes(b"file")),
+            directory: false,
+            flags: OpenFlags {
+                read: true,
+                ..Default::default()
+            },
+            offset: 4,
+        },
+    );
+    FsOp::Fchmod { fd, mode: 0o755 }
+}
+
+#[test]
+fn routed_fchmod_incomplete_prepare() {
+    let mut f = Fixture::new(&[(b"file", b"seed")]);
+    f.run(&open(
+        b"file",
+        OpenFlags {
+            write: true,
+            ..Default::default()
+        },
+    ));
+    let op = bind_chmod(&mut f);
+    let action = f.overlay.resolve(&f.process, &op);
+    eprintln!("routed: owner fchmod {action:?}");
+    if action.is_err() {
+        eprintln!("routed: routed_fchmod_incomplete_prepare base failure observed");
+    }
+    f.overlay
+        .prepare(OperationId(Uuid::new_v4()), &action.unwrap())
+        .unwrap();
+    let pending = inventory(&f.log.lock().unwrap().records);
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(
+        pending[0].intent,
+        JournalIntent::Chmod { mode: 0o755, .. }
+    ));
+    assert_poisoned_open(
+        reopen(|r| {
+            r.clean = false;
+            r.pending = pending;
+        }),
+        "interrupted fchmod",
+    );
+    eprintln!("routed: routed_fchmod_incomplete_prepare verified");
+}
+
+#[test]
 fn routed_stat_does_not_survive_into_the_next_resolution() {
     let mut f = Fixture::new(&[(b"seed.txt", b"seed\n")]);
     let fd = TracedFd(4096);
