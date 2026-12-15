@@ -440,6 +440,15 @@ The M1 mechanisms named in the tracker spec are all present:
    Writable views, extra shared flags and shared views of store files stop the run.
    Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The shim does not
    catch libc-internal calls. See **What interception does not cover** below.
+   The armed library routes public `fchmod` on virtual descriptors and low
+   aliases through its own trap. Both the main image and the interposer are
+   scanned for `svc` instructions. For `fchmod`, dispatch requires routing
+   and a breakpoint in the current session's armed interposer. At other
+   sites the reserved operation still stops the run as unknown.
+   `routed_fchmod_dispatch` checks that boundary with routing off and on.
+   `routed_descriptor_entry_modes` checks the
+   descriptor and mode decode and the refusal to decode raw syscall 124.
+   Kernel descriptors go to libc. The separate `fchmodat` limits are below.
    The armed library also routes public `getcwd` and virtual shared `flock`
    and unlock requests. A null cwd buffer asks for the verified allocation
    size first. Inactive calls delegate to libc.
@@ -778,11 +787,10 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
   decoding 466 and 468 narrows the unmediated surface without closing it.
 - **Ordinary-volume `linkat` and `fchmodat` decode but do not execute.** The overlay MVP
   answers `FsOp::Link` and `FsOp::Chmod` with
-  `operation requires descriptor or metadata support beyond MVP`; hard links
-  and mode changes need copy-up, identity and mode semantics that are not
-  built. `fchownat` is the neighbouring row that does execute: ownership is
-  the one metadata mutation the overlay carries through today, so the two
-  rows do not behave alike.
+  `operation requires descriptor or metadata support beyond MVP`. This
+  refusal covers the pathname operations. `fchownat` does execute. Public
+  `fchmod` on a routed regular file sets ordinary permission bits in the
+  run's store when the owner matches the supervisor's effective uid.
 
   `fchmodat` also refuses `AT_SYMLINK_NOFOLLOW_ANY` (0x800) before reading the
   path or constructing `Chmod`, including on paths without symlinks. Its flag

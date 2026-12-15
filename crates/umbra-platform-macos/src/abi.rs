@@ -14,11 +14,9 @@ pub const CPSR: usize = 33;
 /// syscall number and not a Mach trap (those are negative), so nothing the
 /// kernel implements can collide with it in either direction.
 ///
-/// It is reachable only from an instruction inside the interposer image: the
-/// backend scans that one extra image for `svc` sites and no other, so a trap
-/// number arriving from anywhere else was never breakpointed and never reaches
-/// this decoder. That containment is a property of where the breakpoints are
-/// planted, not of this constant, and `install_image` is where it lives.
+/// The main image is also scanned for svc instructions. The number alone
+/// does not establish the caller. Native dispatch checks the breakpoint's
+/// image for fchmod before this mode-independent decoder sees the request.
 pub use umbra_platform::INTERPOSE_TRAP;
 
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
@@ -29,6 +27,7 @@ const INTERPOSE_READ: u64 = 2;
 const INTERPOSE_WRITE: u64 = 3;
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
 const INTERPOSE_CLOSE: u64 = 4;
+pub(crate) const INTERPOSE_FCHMOD: u64 = 15;
 const INTERPOSE_GETFD: u64 = 5;
 const INTERPOSE_GETCWD: u64 = 6;
 
@@ -110,6 +109,10 @@ fn decode_interpose(regs: &RegisterSet, memory: &mut dyn TraceMemory) -> Result<
             fd: TracedFd(get(regs, 1)? as i32),
             length: transfer_length(get(regs, 3)?),
             offset: None,
+        },
+        INTERPOSE_FCHMOD => FsOp::Fchmod {
+            fd: TracedFd(get(regs, 1)? as i32),
+            mode: get(regs, 2)? as u32,
         },
         INTERPOSE_GETCWD => FsOp::GetCwd,
         INTERPOSE_GETFD => FsOp::GetDescriptorFlags {
@@ -1538,6 +1541,7 @@ mod tests {
             ("UMBRA_OP_READ", INTERPOSE_READ),
             ("UMBRA_OP_WRITE", INTERPOSE_WRITE),
             ("UMBRA_OP_CLOSE", INTERPOSE_CLOSE),
+            ("UMBRA_OP_FCHMOD", INTERPOSE_FCHMOD),
             ("UMBRA_OP_GETFD", INTERPOSE_GETFD),
             ("UMBRA_OP_GETCWD", INTERPOSE_GETCWD),
             ("UMBRA_OP_FLOCK", umbra_platform::INTERPOSE_FLOCK),
@@ -1601,6 +1605,34 @@ mod tests {
                 .errno,
             Some(Errno(14))
         );
+    }
+
+    #[test]
+    fn routed_descriptor_entry_modes() {
+        let mut memory = strings();
+        // The interposer owns this entry. No raw syscall site, even when
+        // the descriptor number happens to be in the routed range.
+        let raw = entry(124, [4096, 0o644, 0, 0, 0]);
+        let direct = DarwinArm64Abi.decode_entry(&raw, &mut memory);
+        let regs = entry(INTERPOSE_TRAP, [15, 4096, 0o644, 0, 0]);
+        let routed = DarwinArm64Abi.decode_entry(&regs, &mut memory);
+        eprintln!("routed: fchmod direct={direct:?} interposer={routed:?}");
+        if routed.is_err() {
+            eprintln!("routed: routed_descriptor_entry_modes base failure observed");
+        }
+        assert!(direct
+            .unwrap_err()
+            .context
+            .contains("unclassified Darwin syscall 124"));
+        assert_eq!(
+            routed.unwrap(),
+            Some(FsOp::Fchmod {
+                fd: TracedFd(4096),
+                mode: 0o644
+            })
+        );
+        assert_eq!(memory.reads, 0);
+        eprintln!("routed: routed_descriptor_entry_modes verified");
     }
 
     #[test]

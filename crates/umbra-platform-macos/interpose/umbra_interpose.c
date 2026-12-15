@@ -6,7 +6,7 @@
  * A dylib umbra loads into the tracee before its first instruction, via
  * DYLD_INSERT_LIBRARIES on the supervised launch. It replaces libc's `open`,
  * `read`, `write`, `close`, `lseek`, `pread`, `dup`, `dup2`, `mmap`, public
- * `fcntl` queries, `getcwd` and shared
+ * `fcntl` queries, `fchmod`, `getcwd` and shared
  * `flock` with functions that hand routed operations to umbra. It
  * exists so a run can be backed by storage with no kernel-visible path at all --
  * a userspace NFS client -- where rewriting a syscall's path operand has nothing
@@ -16,12 +16,12 @@
  *
  * HOW A REQUEST REACHES UMBRA
  * ---------------------------
- * One instruction: `svc #0x80` with UMBRA_TRAP_NUMBER in x16. umbra plants a
- * breakpoint on that instruction -- and only on instructions inside this image,
- * because that is the only extra image it scans for them -- so the trap is
- * honoured at these call sites and nowhere else. Arguments go in x0..x3 exactly
- * as a syscall's would, and umbra answers the way the kernel would: x0 carries
- * the result, and the carry flag distinguishes an errno from a return value.
+ * A request uses `svc #0x80` with UMBRA_TRAP_NUMBER in x16. Umbra scans both
+ * the main image and the interposer for `svc` instructions. The trap number
+ * alone does not identify the image. For `fchmod`, native dispatch also
+ * requires routing and a breakpoint in the current interposer.
+ * Arguments go in x0..x3 as for a syscall. Umbra answers like the kernel:
+ * x0 holds the result, and the carry flag distinguishes errno from a value.
  * Bytes for a read are written straight into the caller's buffer by umbra, while
  * the thread is stopped at the `svc`, before it steps past it.
  *
@@ -298,6 +298,7 @@
 #define UMBRA_OP_REFUSE_MAP 12
 #define UMBRA_OP_DUP 13
 #define UMBRA_OP_DUP2 14
+#define UMBRA_OP_FCHMOD 15
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -685,6 +686,18 @@ __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), in
         "1: b _fcntl\n\t");
 }
 
+extern int fchmod(int, mode_t);
+static int umbra_fchmod(int fd, mode_t mode) {
+    if (!umbra_owns(fd)) return fchmod(fd, mode);
+    int failed = 0;
+    long result = umbra_trap(UMBRA_OP_FCHMOD, fd, mode, 0, &failed);
+    if (failed) {
+        errno = (int)result;
+        return -1;
+    }
+    return 0;
+}
+
 extern int flock(int, int);
 static int umbra_flock(int fd, int operation) {
     /* Darwin LOCK_SH, LOCK_SH|LOCK_NB, LOCK_UN and LOCK_UN|LOCK_NB. */
@@ -750,6 +763,7 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_write, (const void *)write},
         {(const void *)umbra_getcwd, (const void *)getcwd},
         {(const void *)umbra_flock, (const void *)flock},
+        {(const void *)umbra_fchmod, (const void *)fchmod},
         {(const void *)umbra_close, (const void *)close},
         {(const void *)umbra_fcntl, (const void *)fcntl},
 };
