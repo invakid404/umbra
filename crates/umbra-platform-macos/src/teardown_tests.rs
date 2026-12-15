@@ -1871,6 +1871,66 @@ fn interrupt_handoff(queued: bool, late: bool, spent: bool) -> bool {
 
 #[cfg(feature = "test-park-order")]
 #[test]
+fn inherited_interrupt_before_k() {
+    for stopped in [true, false] {
+        let (mut child, mut backend, mut peer) = interrupted_wait();
+        let mut s = backend.sessions.pop().unwrap();
+        let pid = child.child.id() as i32;
+        let trap = "T05thread:1;";
+        packet(&mut peer, trap);
+        if stopped {
+            assert_eq!(
+                s.rsp.poll(Duration::from_secs(1)).unwrap().as_deref(),
+                Some(trap)
+            );
+            s.stopped = true;
+        }
+        let answer = "T11thread:1;";
+        packet(&mut peer, answer);
+        s.rsp.buffer_test_packets(if stopped { 1 } else { 2 });
+        assert!(s.rsp.interrupt_outstanding());
+        let worker = std::thread::spawn(move || {
+            let mut wire = [0; 5];
+            let read = peer.read_exact(&mut wire);
+            if read.is_ok() {
+                // SAFETY: this test owns the live ordinary child.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                packet(&mut peer, "X09");
+            }
+            wire
+        });
+        let report = s.ordered_teardown();
+        child.reaped = s.reaped;
+        let wire = worker.join().unwrap();
+        eprintln!("fork: stopped={stopped} report={report:?} wire={wire:?}");
+        let steps = &report.steps;
+        assert!(steps.contains(&TeardownStep::TracerReaped(true)));
+        assert!(steps.contains(&TeardownStep::TraceeReaped(true)));
+        assert_eq!(&wire, b"$k#6b");
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| **s == TeardownStep::KillSent)
+                .count(),
+            1
+        );
+        assert!(steps
+            .windows(2)
+            .any(|pair| pair == [TeardownStep::Reply(answer.into()), TeardownStep::KillSent]));
+        assert!(steps
+            .iter()
+            .any(|s| matches!(s, TeardownStep::Barrier(BarrierReading::Confirmed(_)))));
+        assert!(!steps.iter().any(|s| matches!(
+            s,
+            TeardownStep::Barrier(BarrierReading::Unconfirmed(_))
+                | TeardownStep::EmergencyTracer(_)
+        )));
+        assert!(!report.timed_out && !report.unconfirmed);
+    }
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
 fn teardown_interrupt_drains_late_stop() {
     let mut child = TestChild {
         child: std::process::Command::new("/bin/sleep")
