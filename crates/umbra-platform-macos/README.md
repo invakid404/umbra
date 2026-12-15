@@ -1677,10 +1677,13 @@ unset for ordinary runs. Production builds omit the test hooks.
 For the scripted peers, run `cargo test -p umbra-platform-macos --features
 test-park-order --lib -- --test-threads=1 --exact
 native::teardown_tests::parked_sigchld_register_reply
-native::teardown_tests::expired_wake_after_drain`. The first requires the
+native::teardown_tests::expired_wake_after_drain
+native::teardown_tests::teardown_interrupt_drains_late_stop`. The first requires the
 register value after a repeated SIGCHLD. The second expires the wake after
 poll or quiesce drains a reply. Cleanup must send only `k` after a stop,
-send nothing after exit and reap both processes.
+send nothing after exit and reap both processes. The third lets teardown send
+its own interrupt. After `T11` and `k`, one more stop must still allow independent
+exit confirmation before tracer termination and both processes must be reaped.
 
 ### The original multithreaded cases: what they measured
 
