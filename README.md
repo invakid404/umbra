@@ -232,8 +232,8 @@ The self-hosted routed job also exercises the deadline-capture instrument with
 explicit policy, blocked-I/O, sampler-custody and provider-deadline proofs before
 its ordinary workload tests. These prove the diagnostic instrument, not a cause
 for the historical stall.
-The routed job compares native and routed spawn groups and checks child
-cleanup. Dropping a stopped child's receipt must fail the count check even
+The routed job compares native and routed spawn groups and sessions. It checks
+child cleanup even when a child leaves the run’s session. Dropping a stopped child's receipt must fail the count check even
 when the program succeeds and the run drains cleanly.
 <!-- /memoria:section -->
 

@@ -439,11 +439,16 @@ does.
 
 `umbra-userspace-spawn` gains the mode `fix-205-fork-window`. The root forks a
 first child, which waits on a pipe, sleeps 1 s and then spawns the helper with
-`POSIX_SPAWN_SETSID`, and the root writes the pipe and forks a second child at
+the new-session flag (0x0400) plus 0x4000, and the root writes the pipe and forks a second child at
 once, which only exits. Natively it completes and records
-`fork-window spawn result=0 completed=2`. In a routed run the SETSID spawn is
+`fork-window spawn result=0 completed=2`. In a routed run that combination is
 refused, and a test probe keeps the second fork unenrolled
 across that refusal.
+
+`routed-session` compares native and routed starts with the new-session flag
+(0x0400), including group requests and the shell’s pipe and directory actions.
+It checks shared descriptors, writes, exec after parent exit, and teardown of a
+session leader with a spawned or forked child.
 
 `umbra-session-spawn` checks the local new-session flag (0x0400) against
 native answers. The child waits for the test to request a private file write

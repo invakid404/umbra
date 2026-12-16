@@ -19100,6 +19100,8 @@ fn routed_session_pair(mode: &str) {
     assert_eq!(r.object("seed.txt"), Some(b"vBCDEF".as_slice()));
     if failed {
         assert!(got.contains("ECHILD and later spawn ok"));
+        // Only the lifecycle provider records releases of packed spawn backing.
+        #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         assert_eq!(
             r.run
                 .stderr

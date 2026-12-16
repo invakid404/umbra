@@ -508,9 +508,11 @@ Stated, not closed here:
   debugserver (the verified `QSetDetachOnError:0`; platform README). That
   route was measured in the #193 design readings, where umbra already sent the
   packet; no test in this repository exercises it on the shipped binary.
-  A local child started with the new-session flag (0x0400) is also outside
-  the sweep. The platform tests cover ordered teardown; provider connection
-  loss while that child is alive remains untested.
+  A local or routed child started with the new-session flag (0x0400) is also
+  outside the sweep. Umbra ends it through its own debugger and checks its
+  exit before releasing that debugger. The routed tests cover an end request
+  during attach. Losing the provider’s link to the debugger while the child
+  is running remains untested.
 - **A rejected `QSetDetachOnError:0` fails the connection**, but no test injects
   a rejection: the suite has no scripted debugserver. The success path runs on
   every connection to the real one (every `umbra run`, and

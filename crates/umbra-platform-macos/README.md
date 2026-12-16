@@ -167,13 +167,22 @@ Cancellation before debugger attach can briefly leave a child under PID 1,
 with or without the flag. In that case shutdown was unconfirmed in the tests.
 This does not grant the parent permission to signal the child (see #403).
 
-The same local path passes the new-session flag (0x0400, SETSID) to the
-kernel. The child leads its own session and group. With SETPGROUP too, the
+Routed runs and local development without interposition pass the new-session
+flag (0x0400) to the kernel. The child leads its own session and group. With SETPGROUP too, the
 kernel returned EPERM for group zero and an unavailable group, and succeeded
 for the caller's own group in the measured cases. The run's checks follow the
 child and debugger by PID and start time through retirement or forced teardown.
-Routed, mounted and interposed launches still refuse SETSID. The routed Codex
-E8 request hits that refusal before its CHDIR action.
+Mounted runs and interposed local launches refuse the flag. Routed runs refuse
+its combination with 0x4000 before the group and file actions (#482). The E8
+request uses that combination. A starting directory and three pipe copies with
+0x0404, as in the shell launch, do not require 0x4000.
+
+A routed child in its own session and its descendants cannot rely on the
+run’s session sweep. While attaching, Umbra holds only that child out of the
+watchdog sweep. If attach fails, Umbra keeps the child’s reservation and any
+connection through teardown. It checks the two start observations before
+accepting exit evidence. Missing both or seeing a disagreement leaves the
+writer fenced.
 
 CHDIR is admitted in routed NFS runs and in local development without
 interposition. Mounted NFS and interposed local runs refuse it. The provider
@@ -590,7 +599,7 @@ The M1 mechanisms named in the tracker spec are all present:
     `lldb-2100.0.17.108` carries the same handler). umbra has sent the packet
     since M1; #193 added the check of its reply. This is what kills a tracee
     that left an isolated run's session with its own `setsid()` or started in
-    a new session with SETSID, which the
+    a new session with the new-session flag (0x0400), which the
     guardian's session sweep cannot reach
     ([umbra-isolation](../umbra-isolation/README.md)); if instead its tracer
     dies, the kernel kills it. debugserver's own `--kill-on-error` flag would
