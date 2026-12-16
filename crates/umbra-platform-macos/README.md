@@ -167,13 +167,34 @@ Cancellation before debugger attach can briefly leave a child under PID 1,
 with or without the flag. In that case shutdown was unconfirmed in the tests.
 This does not grant the parent permission to signal the child (see #403).
 
-The same local path passes the new-session flag (0x0400, SETSID) to the
-kernel. The child leads its own session and group. With SETPGROUP too, the
+Routed runs and local development without interposition pass the new-session
+flag (0x0400) to the kernel. The child leads its own session and group. With SETPGROUP too, the
 kernel returned EPERM for group zero and an unavailable group, and succeeded
 for the caller's own group in the measured cases. The run's checks follow the
 child and debugger by PID and start time through retirement or forced teardown.
-Routed, mounted and interposed launches still refuse SETSID. The routed Codex
-E8 request hits that refusal before its CHDIR action.
+Mounted runs and interposed local launches refuse the flag. Routed runs refuse
+its combination with 0x4000 before the group and file actions (#482). The E8
+request uses that combination. A starting directory and three pipe copies with
+0x0404, as in the shell launch, do not require 0x4000.
+
+A routed child in its own session and its descendants cannot rely on the
+run’s session sweep. While attaching, Umbra holds only that child out of the
+watchdog sweep. If attach fails, Umbra keeps the child’s reservation and any
+connection through teardown. A connection alone does not tell the debugger
+which child to end. Until the full attach request is written, Umbra can
+check the PID against the acquired task right if the process lookup fails.
+If the write completes but no stop arrives, Umbra retains debugger teardown.
+After collecting the debugger it can still use the right to identify and
+end a child the debugger never took on, within the same cleanup bound.
+Umbra checks the two start observations before accepting exit evidence.
+If both are missing or they disagree, exit stays unconfirmed and the writer
+stays fenced. Even then, Umbra can signal the unattached child by PID
+while the creator is stopped and the held task right still names that PID.
+The creator cannot collect the child and free its PID until it resumes.
+
+There is one earlier gap for these routed children. If Umbra cannot reserve
+or acquire the task right after the child starts stopped, no one owns cleanup.
+The run reports the obligation as unconfirmed and keeps the writer fenced.
 
 CHDIR is admitted in routed NFS runs and in local development without
 interposition. Mounted NFS and interposed local runs refuse it. The provider
@@ -543,8 +564,8 @@ The M1 mechanisms named in the tracker spec are all present:
       Unsolicited and duplicate buffered stops still fail before `k`.
     - It waits on a fail-closed barrier until the tracee has passed its exit
       accounting.
-    - Only then does it kill and reap debugserver (`Rsp::kill_tracer`,
-      `Rsp::reap_tracer`).
+    - It kills and reaps debugserver (`Rsp::kill_tracer`, `Rsp::reap_tracer`)
+      after confirmation or, if confirmation fails, with the warning below.
 
     The barrier accepts only these:
     - a zombie with the tracee's attach-time start identity;
@@ -590,7 +611,7 @@ The M1 mechanisms named in the tracker spec are all present:
     `lldb-2100.0.17.108` carries the same handler). umbra has sent the packet
     since M1; #193 added the check of its reply. This is what kills a tracee
     that left an isolated run's session with its own `setsid()` or started in
-    a new session with SETSID, which the
+    a new session with the new-session flag (0x0400), which the
     guardian's session sweep cannot reach
     ([umbra-isolation](../umbra-isolation/README.md)); if instead its tracer
     dies, the kernel kills it. debugserver's own `--kill-on-error` flag would
@@ -995,6 +1016,7 @@ phase selector defaults as listed when a probe socket is supplied:
 | Variable | Effect |
 |---|---|
 | `UMBRA_FIX_243_PROBE_SOCKET` | Unix socket for a phase record and one-byte acknowledgment; replies time out after 15 seconds. |
+| `UMBRA_SESSION_POINT` | Unset by default. Selects a routed session test at registration, attach, or a descendant start. `end-success` closes a test owner connection during a successful attach. The other cases force an error and check exit confirmation or loss of writer authority. |
 | `UMBRA_FIX_243_PROBE_PHASE` | Selects the rendezvous, defaulting to `task-acquired`. Completion phases include `inserted`, `policy-ready`, `caller-copyout`, `remote-free`, and `register-commit`; `unregistered` observes the earlier PID-read boundary. |
 | `UMBRA_FIX_243_PROBE_AFTER_FAILURE` | Also reports the selected phase's `-failed` observation before teardown. |
 | `UMBRA_FIX_243_PROBE_ROOT` | Enables the acquired-task rendezvous for the attached root comparison. |
@@ -1203,7 +1225,7 @@ Termination then tears each session down in order, children first (#186):
     pid stays hashed until the process is reaped, so either proves the tracee
     is past its accounting, with or without a debugserver exit report
     (`ReapedProven` / `TracerReportedExit`);
-- only then kill and reap debugserver.
+- kill and reap debugserver after confirmation, or use the failure path below.
 
 **Killing debugserver while it holds its tracee hands the tracee to launchd as a
 zombie nobody collects (#205).** A held tracee (at an intercepted call, or with a
@@ -1220,8 +1242,8 @@ accounting, which orphaned the run's process group with SIGHUP in launchd's
 session (#186); since #193 an `umbra run` there moves the whole run into a
 session of its own ([umbra-isolation](../umbra-isolation/README.md)).
 
-So only debugserver ends a held tracee, through `k`, and debugserver is ended
-only once the barrier confirms. Every umbra-owned sweep is debugger-last
+So only debugserver ends a held tracee, through `k`. On the normal path the
+barrier confirms exit before debugserver ends. Every umbra-owned sweep is debugger-last
 ([umbra-isolation](../umbra-isolation/README.md#cleanup-and-ownership)): it ends
 the supervisor first, drains until no debugserver and no traced member is live
 (capped at 3 s + 4 s per debugserver, recorded as `drain_exceeded` when
@@ -1271,8 +1293,10 @@ answering stop in that case. Signal delivery remains closed after an ambiguous
 send, so it cannot be retried. The scripted-peer test
 `completed_resume_error_accepts_answering_stop` checks full packet receipt,
 an injected send error, and confirmation after the answering T05.
-Unsolicited and duplicate stops fail closed, except for one ignored interrupt
-race reply after kill authorization. At most one interrupt and two `k` packets
+If a routed attach request was fully written but its stop is still pending,
+teardown accepts one answering stop before or after `k`. Unsolicited and
+duplicate stops fail closed, except for one ignored interrupt race reply
+after kill authorization. At most one interrupt and two `k` packets
 are permitted. Ordinary-work
 cancellation wakes a separate fd and hands the same RSP stream and incremental
 decoder to teardown; an incomplete outgoing frame fails closed.

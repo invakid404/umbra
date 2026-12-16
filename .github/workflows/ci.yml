@@ -1558,6 +1558,8 @@ jobs:
           mkdir -p "/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           echo "UMBRA_SLATE_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_TOY_PATH=$fixture_dir/umbra-userspace-toy" >> "$GITHUB_ENV"
+          clang -arch arm64 -O1 experiments/fixtures/routed-session.c -o "$fixture_dir/routed-session"
+          echo "UMBRA_ROUTED_SESSION_PATH=$fixture_dir/routed-session" >> "$GITHUB_ENV"
           clang -arch arm64 -O1 experiments/fixtures/umbra-fix-302-refusal.c \
             -o "$fixture_dir/umbra-fix-302-refusal"
           echo "UMBRA_FIX_302_PATH=$fixture_dir/umbra-fix-302-refusal" >> "$GITHUB_ENV"
@@ -2006,6 +2008,18 @@ jobs:
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
             --test userspace_run fix_243_acquired_ -- --nocapture --test-threads=1
+
+      - name: Routed new-session answers, lifetimes and attach failures
+        env:
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/routed-session
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo build -p umbra-platform-macos --features mutation-probe-spawn-lifecycle,shutdown-witness
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
+            --test userspace_run routed_session_ -- --nocapture --test-threads=1
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
+            --test userspace_run -- --exact fix_243_accepts_session fix_243_refuses_session_combination \
+            slate_c11_10_e8_pipe_refusal --nocapture --test-threads=1
 
       - name: Packed spawn -- group before registration and missing or conflicting births
         env:

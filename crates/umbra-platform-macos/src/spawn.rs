@@ -386,10 +386,8 @@ pub(crate) fn decode_for_mode(
         return Err(unsupported("spawn unsupported attribute field 2"));
     }
     let flags = u16::from_le_bytes(attributes[..2].try_into().unwrap());
-    let admitted_flags = if local {
+    let admitted_flags = if local || routed_group {
         0x0400 | 0x0002
-    } else if routed_group {
-        0x0002
     } else {
         0
     };
@@ -400,6 +398,9 @@ pub(crate) fn decode_for_mode(
         (0x0002, "SETPGROUP"),
         (0x0001, "RESETIDS"),
     ] {
+        if routed_group && bit == 0x0400 && flags & 0x4400 == 0x4400 {
+            return Err(unsupported("spawn unsupported combination 0x4000 with new-session flag (0x0400) before group and file actions"));
+        }
         if flags & bit & !admitted_flags != 0 {
             return Err(unsupported(format!("spawn unsupported attribute {name}")));
         }
@@ -472,12 +473,25 @@ mod tests {
         use umbra_core::PersistencePolicy::{LocalDevelopment as L, NfsClientFsync as N};
         let mut errors = Vec::new();
         for layout in [&LEGACY, &CURRENT] {
-            for (policy, routing, mask) in
-                [(N, false, 0), (L, true, 0), (L, false, 0x402), (N, true, 2)]
-            {
+            for (policy, routing, mask) in [
+                (N, false, 0),
+                (L, true, 0),
+                (L, false, 0x402),
+                (N, true, 0x402),
+            ] {
                 let local = local_development(policy, routing);
                 for (flags, field) in [
                     (2u16, None),
+                    (0x400, None),
+                    (0x404, None),
+                    (0x4004, None),
+                    (0x4400, None),
+                    (0x4404, None),
+                    (0x440e, None),
+                    (0x4440, None),
+                    (0x4480, None),
+                    (0x4401, None),
+                    (0x4400, Some(layout.kernel_prefix)),
                     (0x400e, None),
                     (0x402, None),
                     (0x42, None),
@@ -514,7 +528,9 @@ mod tests {
                         "START_SUSPENDED"
                     } else if flags & 1024 != 0 && mask & 1024 == 0 {
                         "SETSID"
-                    } else if mask == 0 {
+                    } else if routed_group(policy, routing) && flags & 0x4400 == 0x4400 {
+                        "unsupported combination 0x4000 with new-session flag (0x0400) before group and file actions"
+                    } else if mask == 0 && flags & 2 != 0 {
                         "SETPGROUP"
                     } else if flags & 1 != 0 {
                         "RESETIDS"
@@ -552,6 +568,16 @@ mod tests {
         group: i32,
         field: Option<usize>,
     ) -> Result<Snapshot> {
+        mode_request(false, layout, local, flags, group, field)
+    }
+    fn mode_request(
+        routed: bool,
+        layout: &'static Layout,
+        local: bool,
+        flags: u16,
+        group: i32,
+        field: Option<usize>,
+    ) -> Result<Snapshot> {
         let mut bytes = layout.baseline();
         bytes[..2].copy_from_slice(&flags.to_le_bytes());
         bytes[12..16].copy_from_slice(&group.to_le_bytes());
@@ -561,7 +587,7 @@ mod tests {
         let mut descriptor = [0; DESCRIPTOR_BYTES];
         descriptor[..8].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
         descriptor[8..16].copy_from_slice(&4096u64.to_le_bytes());
-        decode(local, layout, &descriptor, |address, out| {
+        decode_for_mode(local, routed, layout, &descriptor, |address, out| {
             assert_eq!(address, 4096);
             out.copy_from_slice(&bytes);
             Ok(())
@@ -586,13 +612,15 @@ mod tests {
         use umbra_core::PersistencePolicy::{LocalDevelopment, NfsClientFsync};
         for layout in [&LEGACY, &CURRENT] {
             for (policy, interpose, admitted) in [
-                (NfsClientFsync, true, false),
+                (NfsClientFsync, true, true),
                 (NfsClientFsync, false, false),
                 (LocalDevelopment, true, false),
                 (LocalDevelopment, false, true),
             ] {
                 for flags in [0x0400, 0x0404, 0x0402, 0x440e] {
-                    let result = group_request(
+                    let routed = routed_group(policy, interpose);
+                    let result = mode_request(
+                        routed,
                         layout,
                         local_development(policy, interpose),
                         flags,
@@ -600,10 +628,12 @@ mod tests {
                         None,
                     );
                     println!(
-                        "session: {policy:?} interpose={interpose} flags={flags:#06x} {:?}",
+                        "routed: {policy:?} interpose={interpose} flags={flags:#06x} {:?}",
                         result.as_ref().map(|_| ())
                     );
-                    if admitted {
+                    if routed && flags == 0x440e {
+                        assert!(result.unwrap_err().to_string().contains("unsupported combination 0x4000 with new-session flag (0x0400) before group and file actions"));
+                    } else if admitted {
                         let mut expected = layout.baseline();
                         expected[..2].copy_from_slice(&(flags | 0x0080).to_le_bytes());
                         expected[12..16].copy_from_slice(&123i32.to_le_bytes());
@@ -619,7 +649,7 @@ mod tests {
     #[test]
     fn session_refusal_order() {
         for layout in [&LEGACY, &CURRENT] {
-            for local in [false, true] {
+            for (local, routed) in [(false, false), (true, false), (false, true)] {
                 for (flags, field, answer) in [
                     (0x0402, Some(layout.kernel_prefix), "extension"),
                     (0x0440, None, "attribute SETEXEC"),
@@ -627,7 +657,7 @@ mod tests {
                     (
                         0x0403,
                         None,
-                        if local {
+                        if local || routed {
                             "attribute RESETIDS"
                         } else {
                             "attribute SETSID"
@@ -636,7 +666,7 @@ mod tests {
                     (
                         0x2400,
                         None,
-                        if local {
+                        if local || routed {
                             "attribute 0x2000"
                         } else {
                             "attribute SETSID"
@@ -645,16 +675,16 @@ mod tests {
                     (
                         0x0400,
                         Some(16),
-                        if local {
+                        if local || routed {
                             "attribute field 16"
                         } else {
                             "attribute SETSID"
                         },
                     ),
                 ] {
-                    let result = group_request(layout, local, flags, 123, field);
+                    let result = mode_request(routed, layout, local, flags, 123, field);
                     println!(
-                        "session: local={local} flags={flags:#06x} {:?}",
+                        "routed: local={local} routing={routed} flags={flags:#06x} {:?}",
                         result.as_ref().map(|_| ())
                     );
                     assert_eq!(
