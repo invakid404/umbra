@@ -94,9 +94,10 @@ touches the current attempt's evidence, so cleanup is never a way to obtain a
 fresh reading. The routed job also uploads its whole evidence root when a
 failure is detected before that upload step; a failure first seen at fixture
 teardown or the final census leaves it on the runner only.
-In the routed job, a failing Proof 1 test run does not stop the test steps
-after it, so one red reading does not hide their results; a later step then
-fails the job. A failed build or any other failed step still stops the job.
+In the routed job, Proof 1 defers a failing `userspace_run` exit until after
+the later tests if all required markers are present. A failed build, a failed
+supervisor test or a missing marker stops the step immediately. This includes
+the supervisor marker `routed: bound-before-stub checked=1`.
 Its jobs run in launchd's session,
 where `umbra run` moves the run into a session of its own
 ([umbra-isolation](crates/umbra-isolation/README.md), #193), so the same job also
@@ -145,7 +146,9 @@ its name with `unlinkat` needs no copy. From the first shared host mapping
 until run end, every host copy reads one checked handle and rechecks the
 name before recording a change. A conflicting
 copy, a shared mapping of a store file or a writable mapping stops the run. `F_GETPATH` returns the logical
-name and `F_GETLK` reports no record locks because none can be acquired. Selected devfs character devices open in the kernel; ordinary files still
+name and `F_GETLK` reports no record locks because none can be acquired. Selected devfs character devices and literal
+`/dev/fd/N` opens for descriptors outside the routed table go to the kernel.
+Ordinary files still
 use the overlay and the NFS client. Routed programs can query their logical working directory, iterate
 merged directory entries and hold shared and exclusive file locks within the run. `touch`, `cat`,
 `mkdir` and `ls` work over it too, routed through

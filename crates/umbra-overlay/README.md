@@ -27,10 +27,14 @@ between ordinary and special mounts. The longest mount point on a component
 boundary wins; the only production selection rule is filesystem type `devfs`.
 `LocalHost` carries the original operation and resolved operands to the supervisor
 without preparation, storage mutation or journaling. Resume captures new mount
-facts and has no delegated device work to replay. Routed runs select only opens of a single
-resolved devfs character device, excluding paths relative to a directory
-descriptor. The native operation uses the resolved name,
-so changing the original link cannot redirect it.
+facts and has no delegated device work to replay. Routed runs select a single resolved devfs
+character device, excluding paths relative to a directory descriptor. The native
+operation uses the resolved name, so changing the original link cannot redirect it.
+The other supported open is literal `/dev/fd/N` with `open` or
+`openat(AT_FDCWD, ...)`. N must be decimal without leading zeros (except `0`)
+and absent from the caller's routed table. Links such as `/dev/stdin`, relative
+spellings, real directory descriptors, high routed descriptors and low aliases
+cannot use this handoff.
 
 On routed regular files, seek and positional read check the open file against
 the current object. Copy-up records both IDs for that name so a reader opened

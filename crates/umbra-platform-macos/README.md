@@ -1120,10 +1120,13 @@ the descriptor and output range, and leaves kernel descriptors to libc.
 This adds no breakpoints for internal or direct system calls.
 
 Local operations selected for native devfs handling retain the kernel result.
-In routed runs, a selected character device opens through a temporary directory
-descriptor. The provider checks its device and inode, moves it to free the
-lowest descriptor, opens one leaf with no final link following, and closes the
-directory before returning the kernel result. Sibling threads remain stopped.
+In routed runs, a selected character device or literal `/dev/fd/N` opens through
+a temporary directory descriptor. For an unrouted N the provider pins `/dev/fd`;
+only the caller's kernel open interprets N. The provider checks the directory's
+device and inode and moves the pin to free the lowest descriptor. If that move
+took a closed N, it frees N instead so the kernel can return `EBADF`. It opens
+one leaf without following a final link and closes the directory before
+returning the kernel result. Sibling threads remain stopped.
 The directory needs a spare descriptor; failure to verify or release it stops
 the run. The profile does not grant writes by path prefix.
 

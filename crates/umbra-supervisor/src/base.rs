@@ -11,7 +11,7 @@
 //! preparation, or journaling. The platform captures mounts at preparation and
 //! again at local resume. Mount topology and devfs contents are assumed stable within
 //! a run; root-level changes during the run are outside this contract.
-//! Routed character device opens use the mount snapshot before conversion.
+//! Routed device and /dev/fd opens use the mount snapshot before conversion.
 //! Special entries on ordinary volumes retain the base refusals. In local development mode, native chdir and fchdir failure keeps
 //! the prior cwd state. Success publishes a verified logical cwd when available;
 //! otherwise it marks cwd unverified and later cwd-relative access stops

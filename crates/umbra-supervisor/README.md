@@ -585,6 +585,10 @@ single resolved devfs character device use a kernel descriptor below the fence.
 This handoff excludes relative paths from a directory descriptor.
 A public open delegates once to the matching native stub on the same thread.
 The supervisor compares the path and flags and uses the resolved operand.
+For literal `/dev/fd/N`, the overlay checks the caller's table. The supervisor
+checks again at the matching stub after the interposer resumes. A high routed
+binding or low alias stops the run. A direct `openat(AT_FDCWD, ...)` reaches
+the handoff in the same event as the overlay check.
 The device needs no virtual descriptor or journal operation. This does not
 provide general access to other special files or guarantee shell support.
 

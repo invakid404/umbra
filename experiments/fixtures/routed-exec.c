@@ -9,6 +9,41 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Keep the workspace file open while the kernel duplicates a pipe end.
+static int device(const char *mode, const char *path) {
+    int file = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (file < 0 || write(file, "A", 1) != 1) return 20;
+    int p[2];
+    if (pipe(p)) return 21;
+    char name[64];
+    if (!strcmp(mode, "closed")) {
+        // Free the two lowest slots. The second is where the directory pin
+        // normally moves, and must still look closed during the open.
+        snprintf(name, sizeof name, "/dev/fd/%d", p[1]);
+        if (close(p[0]) || close(p[1])) return 22;
+        if (open(name, O_RDONLY) != -1 || errno != EBADF) return 23;
+    } else {
+        if (dup2(p[0], 63) != 63 || close(p[0]) || write(p[1], "XY", 2) != 2 || close(p[1])) return 24;
+        int source = 63;
+        if (!strcmp(mode, "high")) source = file;
+        if (!strcmp(mode, "low") && dup2(file, source) != source) return 25;
+        snprintf(name, sizeof name, "/dev/fd/%d", source);
+        if (!strcmp(mode, "stdin")) strcpy(name, "/dev/stdin");
+        if (!strcmp(mode, "zeros")) strcpy(name, "/dev/fd/063");
+        if (!strcmp(mode, "dir")) {
+            int dir = open(".", O_RDONLY | O_DIRECTORY);
+            if (dir < 0) return 26;
+            openat(dir, name, O_RDONLY);
+            return 27;
+        }
+        int copy = !strcmp(mode, "cwd") ? openat(AT_FDCWD, name, O_RDONLY) : open(name, O_RDONLY);
+        char c;
+        if (copy < 0 || copy == source || read(copy, &c, 1) != 1 || c != 'X' || close(copy) ||
+            read(source, &c, 1) != 1 || c != 'Y' || close(source)) return 28;
+    }
+    return write(file, "B", 1) != 1 || close(file);
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     char path[PATH_MAX];
@@ -22,6 +57,11 @@ int main(int argc, char **argv) {
     }
     if (argc != 4) return 4;
     char *writer = argv[3];
+    if (!strcmp(mode, "substitution"))
+        execl("/usr/bin/env", "env", "-i", "/bin/bash", "-c",
+              "read -r x < <(echo sub) && test \"$x\" = sub && exec \"$1\" writer \"$2\"",
+              "bash", writer, argv[2], NULL);
+    if (!strncmp(mode, "fd-", 3)) return device(mode + 3, path);
     char *args[] = {writer, "writer", argv[2], NULL};
     char *empty[] = {NULL};
     if (!strcmp(mode, "deadline")) execve(writer, args, empty);
