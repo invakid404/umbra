@@ -1190,6 +1190,15 @@ Existing slate cases retain their successful-reopen assertions. The self-hosted
 routed job pairs this negative case with `fix_274_live_sibling_inheritance` and
 records Final-to-owned-exit timing through `shutdown-witness`.
 
+Proof 1 also runs `routed_exec_env_` with the live `UMBRA_NFS_RAW_FIXTURE`
+server and a fresh `UMBRA_SLATE_EVIDENCE` directory. Use the command below
+with that filter in place of `slate_`. Build the platform binary with
+`signal-witness,shutdown-witness` first. The deadline case uses the latter
+to spend the lookup budget without sleeping. The tests compile
+`experiments/fixtures/routed-exec.c` locally. Each `checked=1` line follows
+a native comparison, an independent store read and a host check. Successful
+writers leave one byte in the store; refusals leave no output object.
+
 The slate thread/fork/spawn tests also require `UMBRA_SLATE_EVIDENCE`, an absolute
 writable evidence directory, and so does
 `a_parent_and_its_spawned_child_writing_one_descriptor_at_once_lose_no_record`,
