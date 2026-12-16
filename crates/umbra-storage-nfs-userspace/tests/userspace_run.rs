@@ -7761,7 +7761,7 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         .0;
     let symbols = [
         "open", "lseek", "pread", "mmap", "dup", "dup2", "read", "write", "getcwd", "flock",
-        "fchmod", "close", "fcntl",
+        "fchmod", "close", "ioctl", "fcntl",
     ];
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
@@ -10751,9 +10751,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #480 single_thread and the complete Delivery::Fork and
     // WaitPlan::Park arms match 5f888e10 byte for byte. The runtime
     // refusal still does not identify the instruction that refused it.
+    // For #483, single_thread and both arms match b8e223a0 byte for byte.
+    // The added SETFD check applies only to interposer traps. The native
+    // helper still wrote and the routed run refused before the child wrote.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("7a8fb28f52e2082ce2274b41b29e6c92ee670545208f8b0df4d9367a263a9b1d"),
+        Some("019e00762f3b64b72053fdda6ff7c9f286b54b6c49065d94d6338670aa17445d"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
