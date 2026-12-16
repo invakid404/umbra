@@ -3425,6 +3425,70 @@ mod tests {
     }
 
     #[test]
+    fn low_alias_marked_action_collision() {
+        use SpawnAction::{Close, Dup2, Inherit};
+        for action in [
+            Close(255),
+            Dup2(255, 1),
+            Dup2(255, 255),
+            Dup2(1, 255),
+            Inherit(255),
+        ] {
+            let mut s = routed_spawn();
+            s.process_mut(task(1))
+                .unwrap()
+                .context
+                .fds
+                .insert(TracedFd(255), routed_file(true));
+            let (request, _) = directory_request(&s, 1, vec![action]);
+            assert!(s
+                .dispatch(request)
+                .unwrap_err()
+                .to_string()
+                .contains("spawn virtual descriptor action"));
+        }
+    }
+
+    #[test]
+    fn low_alias_child_rechecks_parent() {
+        let mut s = routed_spawn();
+        let (request, authorization) = directory_request(&s, 1, vec![]);
+        s.dispatch(request).unwrap();
+        s.process_mut(task(1))
+            .unwrap()
+            .context
+            .fds
+            .insert(TracedFd(255), routed_file(false));
+        let child = TraceEvent::SpawnChild {
+            authorization,
+            child: ProcessHandle(task(3)),
+        };
+        assert!(s
+            .dispatch(child)
+            .unwrap_err()
+            .to_string()
+            .contains("below the descriptor fence"));
+        assert!(s.process(task(3)).is_err());
+    }
+
+    #[test]
+    fn low_alias_marked_directory() {
+        let mut s = routed_spawn();
+        let mut file = routed_file(true);
+        file.directory = true;
+        s.process_mut(task(1))
+            .unwrap()
+            .context
+            .fds
+            .insert(TracedFd(255), file);
+        assert!(s
+            .check_image_aliases(task(1))
+            .unwrap_err()
+            .to_string()
+            .contains("below the descriptor fence"));
+    }
+
+    #[test]
     fn chdir_mixed_virtual_order() {
         use SpawnAction::{Chdir, Dup2};
         for actions in [
