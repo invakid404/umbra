@@ -394,8 +394,11 @@ The M1 mechanisms named in the tracker spec are all present:
    For an ordinary routed exec, the same deadline covers the twin lookup
    and installation of a missing loader setting. Umbra uses the published
    interposer even on a twin cache hit. It leaves one exact entry alone,
-   refuses conflicts, duplicates and insertion beyond `ARG_MAX`, and leaves
-   unreadable vectors to the kernel. A failed exec restores the saved
+   and refuses conflicts and duplicates. It leaves an unreadable environment
+   to the kernel. With a missing entry, even a nearly full environment passes
+   through unchanged if the original arguments already push the call over
+   `ARG_MAX`. Umbra refuses the call if adding the entry alone crosses that
+   limit. A failed exec restores the saved
    argument registers and releases the repair's scratch blocks.
 
    The `#!` line ends at LF or `#` in that window. Spaces and tabs split

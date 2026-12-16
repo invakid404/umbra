@@ -200,12 +200,10 @@ fn ensure_insert(
             }
         }
         if !found {
-            if budget < entry.len() + 9 {
-                return Err(unsupported(if ordinary {
-                    "exec interposer exceeds ARG_MAX"
-                } else {
-                    "interpreter environment exceeds ARG_MAX"
-                }));
+            // Ordinary exec still has to read argv. If the original vectors
+            // already exceed ARG_MAX, the caller must get the kernel's E2BIG.
+            if !ordinary && budget < entry.len() + 9 {
+                return Err(unsupported("interpreter environment exceeds ARG_MAX"));
             }
             vars.push(entry);
             let mut bytes = Vec::new();

@@ -165,9 +165,10 @@
 //       initial routed open, the `pipe`, or -- for `execenv` -- the helper path
 //       missing from this process's own environment. NOT the interposer
 //       variable: `case_execenv` tolerates its absence by design, because the
-//       unrouted host control runs with no inserted library at all, and the
-//       harness's byte assertion is what tells the preserve arm from the strip
-//       arm. Only `UMBRA_LIFECYCLE_HELPER` has a `None` arm that returns 171.
+//       unrouted host control runs with no inserted library at all. The byte
+//       check shows the write reached the store whether the caller preserved
+//       the setting or Umbra restored it. Only `UMBRA_LIFECYCLE_HELPER` has
+//       a `None` arm that returns 171.
 //  172  stage (a): the parent's first write failed
 //  173  stage (b): `fork` failed
 //  174  stage (c): the child's work failed -- its write on the inherited
