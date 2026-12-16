@@ -1839,6 +1839,7 @@ jobs:
           cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness,shutdown-witness
           cargo build -p umbra-cli --features probe-idle-renewal,probe-copy-swap
           cargo build -p umbra-storage-nfs-userspace --features transport-raw --bins
+          cargo test -p umbra-supervisor --lib routed_device_fd_bound_before_stub -- --nocapture
           status=0
           proof="$RUNNER_TEMP/routed-proof-1.log"
           {
