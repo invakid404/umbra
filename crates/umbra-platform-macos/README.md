@@ -564,8 +564,8 @@ The M1 mechanisms named in the tracker spec are all present:
       Unsolicited and duplicate buffered stops still fail before `k`.
     - It waits on a fail-closed barrier until the tracee has passed its exit
       accounting.
-    - Only then does it kill and reap debugserver (`Rsp::kill_tracer`,
-      `Rsp::reap_tracer`).
+    - It kills and reaps debugserver (`Rsp::kill_tracer`, `Rsp::reap_tracer`)
+      after confirmation or, if confirmation fails, with the warning below.
 
     The barrier accepts only these:
     - a zombie with the tracee's attach-time start identity;
@@ -1225,7 +1225,7 @@ Termination then tears each session down in order, children first (#186):
     pid stays hashed until the process is reaped, so either proves the tracee
     is past its accounting, with or without a debugserver exit report
     (`ReapedProven` / `TracerReportedExit`);
-- only then kill and reap debugserver.
+- kill and reap debugserver after confirmation, or use the failure path below.
 
 **Killing debugserver while it holds its tracee hands the tracee to launchd as a
 zombie nobody collects (#205).** A held tracee (at an intercepted call, or with a
@@ -1242,8 +1242,8 @@ accounting, which orphaned the run's process group with SIGHUP in launchd's
 session (#186); since #193 an `umbra run` there moves the whole run into a
 session of its own ([umbra-isolation](../umbra-isolation/README.md)).
 
-So only debugserver ends a held tracee, through `k`, and debugserver is ended
-only once the barrier confirms. Every umbra-owned sweep is debugger-last
+So only debugserver ends a held tracee, through `k`. On the normal path the
+barrier confirms exit before debugserver ends. Every umbra-owned sweep is debugger-last
 ([umbra-isolation](../umbra-isolation/README.md#cleanup-and-ownership)): it ends
 the supervisor first, drains until no debugserver and no traced member is live
 (capped at 3 s + 4 s per debugserver, recorded as `drain_exceeded` when
@@ -1293,8 +1293,10 @@ answering stop in that case. Signal delivery remains closed after an ambiguous
 send, so it cannot be retried. The scripted-peer test
 `completed_resume_error_accepts_answering_stop` checks full packet receipt,
 an injected send error, and confirmation after the answering T05.
-Unsolicited and duplicate stops fail closed, except for one ignored interrupt
-race reply after kill authorization. At most one interrupt and two `k` packets
+If a routed attach request was fully written but its stop is still pending,
+teardown accepts one answering stop before or after `k`. Unsolicited and
+duplicate stops fail closed, except for one ignored interrupt race reply
+after kill authorization. At most one interrupt and two `k` packets
 are permitted. Ordinary-work
 cancellation wakes a separate fd and hands the same RSP stream and incremental
 decoder to teardown; an incomplete outgoing frame fails closed.
