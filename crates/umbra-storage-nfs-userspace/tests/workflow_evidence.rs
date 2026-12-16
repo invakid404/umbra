@@ -17,6 +17,7 @@ const EXPECTED: &[(&str, &str)] = &[
     ("Packed spawn -- post-insertion completion failures", "UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-completion-${{ github.run_attempt }}"),
     ("Packed spawn -- inserted child teardown triggers", "UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-inserted-${{ github.run_attempt }}"),
     ("Packed spawn -- acquired child teardown triggers", "UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-acquired-${{ github.run_attempt }}"),
+    ("Routed new-session answers, lifetimes and attach failures", "UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/routed-session"),
     ("Packed spawn -- group before registration and missing or conflicting births", "UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-groups"),
     ("Packed spawn -- dropping a stopped birth must fail after clean drain", "UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-drop"),
     ("Packed spawn -- policy before Ready failure", "UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-policy-${{ github.run_attempt }}"),
