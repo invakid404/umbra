@@ -11031,7 +11031,13 @@ fn slate_spawn(case: &str) -> Option<SlateSpawn> {
     std::fs::create_dir_all(&evidence).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let group = case.starts_with("group-");
-    let program = if group {
+    let program = if case.starts_with("session-") {
+        fixture_binary(
+            scratch.path(),
+            "routed-session",
+            "UMBRA_ROUTED_SESSION_PATH",
+        )
+    } else if group {
         fixture_binary(scratch.path(), "routed-group", "UMBRA_ROUTED_GROUP_PATH")
     } else {
         fixture_binary(scratch.path(), "umbra-userspace-spawn", "UMBRA_SPAWN_PATH")
@@ -11076,6 +11082,16 @@ fn slate_spawn_native(spawn: &SlateSpawn, mode: &str) -> (PathBuf, SlateOutput) 
         &spawn.evidence.join("native"),
         matches!(mode, "c11-10" | "ledger-escape"),
     );
+    if spawn
+        .evidence
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("session-")
+    {
+        std::fs::create_dir(root.join("target")).unwrap();
+        std::fs::write(root.join("seed.txt"), b"ABCDEF").unwrap();
+    }
     let mut command = Command::new(&spawn.program);
     command.arg(mode).arg(&root).arg(&spawn.helper);
     if mode == "c11-10" {
@@ -11105,7 +11121,9 @@ fn slate_spawn_native(spawn: &SlateSpawn, mode: &str) -> (PathBuf, SlateOutput) 
     std::fs::create_dir_all(&kept).unwrap();
     for entry in std::fs::read_dir(&root).unwrap() {
         let entry = entry.unwrap();
-        std::fs::copy(entry.path(), kept.join(entry.file_name())).unwrap();
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), kept.join(entry.file_name())).unwrap();
+        }
     }
     (root, output)
 }
@@ -11177,6 +11195,15 @@ fn slate_spawn_with_tree(
     }
     std::fs::create_dir(&state).unwrap();
     let workspace = workspace.canonicalize().unwrap();
+    if spawn
+        .evidence
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("session-")
+    {
+        std::fs::create_dir(workspace.join("target")).unwrap();
+    }
     let registry = registry(spawn.scratch.path(), &host, port);
     if let Some(timeout_ms) = spawn.platform_timeout_ms {
         let mut config: serde_json::Value =
@@ -11346,7 +11373,19 @@ fn slate_spawn_reopen_tree(
     if let Some(tree) = tree {
         tree.verify();
     } else {
-        assert_workspace_pristine(&routed.run);
+        if spawn
+            .evidence
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("session-")
+        {
+            let root = &routed.run.workspace;
+            assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+            assert_eq!(std::fs::read_dir(root.join("target")).unwrap().count(), 0);
+        } else {
+            assert_workspace_pristine(&routed.run);
+        }
     }
     assert_host_write_root_empty(&routed.run);
     assert_eq!(
@@ -18952,4 +18991,487 @@ fn routed_writer_modes() {
 #[test]
 fn routed_writer_refusal() {
     writer_cases("refusal", &["blocking", "flags", "busy", "dir"])
+}
+
+#[test]
+fn routed_session_flag_alone() {
+    routed_session_pair("alone".into());
+}
+#[test]
+fn routed_session_caller_group() {
+    routed_session_pair("own".into());
+}
+#[test]
+fn routed_session_shell_pipes() {
+    routed_session_pair("shape".into());
+}
+#[test]
+fn routed_session_group_zero() {
+    routed_session_pair("zero".into());
+}
+#[test]
+fn routed_session_unavailable_group() {
+    routed_session_pair("absent".into());
+}
+
+fn routed_session_count() {
+    let z = Command::new("/bin/ps")
+        .args(["-axo", "stat="])
+        .output()
+        .unwrap();
+    assert!(z.status.success());
+    println!(
+        "routed: exited count {}",
+        String::from_utf8_lossy(&z.stdout)
+            .lines()
+            .filter(|l| l.trim().starts_with('Z'))
+            .count()
+    );
+}
+fn routed_session_pair(mode: String) {
+    routed_session_count();
+    let Some(mut sp) = slate_spawn(&format!("session-{mode}")) else {
+        return;
+    };
+    let dir = sp.evidence.join("births");
+    std::fs::create_dir(&dir).unwrap();
+    sp.provider_environment.extend([
+        ("UMBRA_GROUP_PHASE".into(), "normal".into()),
+        ("UMBRA_GROUP_DIR".into(), dir.display().to_string()),
+    ]);
+    sp.provider_environment
+        .push(("UMBRA_FIX_243_REGION_TRACE".into(), "1".into()));
+    sp.helper = sp.program.canonicalize().unwrap();
+    let (root, n) = slate_spawn_native(&sp, &mode);
+    let failed = matches!(mode.as_str(), "zero" | "absent");
+    let expected = if failed {
+        "caller errno=1 EPERM"
+    } else {
+        "status=0"
+    };
+    let native = String::from_utf8_lossy(&n.stdout);
+    println!("routed: native {native}");
+    assert!(n.status.success() && native.contains(expected));
+    assert_eq!(
+        std::fs::read(root.join("session-out")).ok(),
+        (!failed).then(|| b"X".to_vec())
+    );
+    let r = slate_spawn_routed(&sp, &mode, &["session-out", "seed.txt"]);
+    let got = String::from_utf8_lossy(&r.output.stdout);
+    routed_session_count();
+    println!("routed: caller {got}");
+    for line in r
+        .run
+        .stderr
+        .lines()
+        .filter(|l| l.contains("spawn unsupported"))
+    {
+        println!("routed: {line}");
+    }
+    assert_eq!(
+        std::fs::read(r.run.workspace.join("seed.txt")).unwrap(),
+        b"ABCDEF"
+    );
+    assert_eq!(
+        std::fs::read_dir(r.run.workspace.join("target"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!r.run.workspace.join("session-out").exists());
+    println!(
+        "routed: pristine host; independent client {:?}",
+        r.object("session-out")
+    );
+    slate_spawn_finish(&sp, &r);
+    slate_finish_cleanup();
+    assert!(!r.run.stderr.contains("spawn unsupported attribute SETSID"));
+    assert_eq!(r.run.status, Some(0));
+    let ids: Vec<(i32, (u64, u64))> =
+        serde_json::from_slice(&std::fs::read(dir.join("observed")).unwrap()).unwrap();
+    assert_eq!(ids.len(), 1);
+    assert!(!dir.join("handoff").exists());
+    let (pid, start) = ids[0];
+    assert!(slate_pidinfo_with_zombies(pid, true)
+        .unwrap()
+        .is_none_or(|p| p.start != start));
+    println!("routed: stopped {ids:?}, no handoff");
+    assert!(got.contains(expected));
+    assert_eq!(r.object("seed.txt"), Some(b"vBCDEF".as_slice()));
+    if failed {
+        assert!(got.contains("ECHILD and later spawn ok"));
+        assert_eq!(
+            r.run
+                .stderr
+                .lines()
+                .filter(|l| l.starts_with("spawn-mapping ") && l.contains("\"absent\":true"))
+                .count(),
+            2
+        );
+    }
+    assert_eq!(
+        r.object("session-out"),
+        (!failed).then_some(b"X".as_slice())
+    );
+    if !failed {
+        assert!(
+            got.contains("parent reopened X") && got.contains("child descriptors and write ok")
+        );
+    }
+}
+fn session_case(case: &str, phase: &str) {
+    routed_session_count();
+    let point = std::thread::current()
+        .name()
+        .unwrap()
+        .trim_start_matches("routed_session_fault_")
+        .replace('_', "-");
+    let Some(mut sp) = slate_spawn(&format!("session-{case}-{phase}-{point}")) else {
+        return;
+    };
+    let fenced = matches!(phase, "lost" | "conflict" | "setup-conflict");
+    sp.helper = PathBuf::from("routed");
+    let mode = if matches!(case, "force" | "plain" | "branch" | "split") {
+        "new"
+    } else {
+        case
+    };
+    let root = sp.scratch.path().join("native");
+    std::fs::create_dir(&root).unwrap();
+    let watch = SlateWatch::new(sp.scratch.path(), &sp.evidence.join("native"), false);
+    let n = slate_watched(
+        Command::new(&sp.program).arg(mode).arg(&root).arg("native"),
+        &sp.evidence.join("native"),
+        &watch,
+    );
+    let out = String::from_utf8_lossy(&n.stdout);
+    println!("routed: native {out}");
+    assert!(n.status.success(), "native {}", n.status);
+    let leave = matches!(case, "leave" | "exec");
+    let name = if leave { "after-exit" } else { "group-answer" };
+    if case != "absent" {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), b"child");
+    }
+    if leave {
+        assert!(out.contains("reader saw child") && out.contains("stored after parent exit"));
+    }
+    let dir = sp.scratch.path().join("births");
+    std::fs::create_dir(&dir).unwrap();
+    sp.provider_environment.extend([
+        ("UMBRA_TEARDOWN_LOG".into(), "1".into()),
+        ("UMBRA_GROUP_PHASE".into(), phase.into()),
+        ("UMBRA_GROUP_DIR".into(), dir.display().to_string()),
+    ]);
+    if phase == "acquired" {
+        sp.provider_environment
+            .push(("UMBRA_SESSION_POINT".into(), point.clone()));
+    }
+    let sock = dir.join("p");
+    let stage = match phase {
+        "acquired" => "task-acquired",
+        "unregistered" => "unregistered",
+        "inserted" => "inserted",
+        _ => "none",
+    };
+    if stage != "none" {
+        sp.provider_environment.extend([
+            (
+                "UMBRA_FIX_243_PROBE_SOCKET".into(),
+                sock.display().to_string(),
+            ),
+            ("UMBRA_FIX_243_PROBE_PHASE".into(), stage.into()),
+            ("UMBRA_FIX_243_PROBE_TRIGGER".into(), "terminate".into()),
+        ]);
+    }
+    let r = slate_spawn_routed(&sp, case, &["group-answer", "after-exit"]);
+    routed_session_count();
+    let err = &r.run.stderr;
+    let got = String::from_utf8_lossy(&r.output.stdout);
+    let ids: Vec<(i32, (u64, u64))> = if dir.join("observed").exists() {
+        serde_json::from_slice(&std::fs::read(dir.join("observed")).unwrap()).unwrap()
+    } else {
+        vec![]
+    };
+    println!(
+        "routed: {case}/{phase} status={:?} ids={ids:?} {got}",
+        r.run.status
+    );
+    for line in err.lines().filter(|l| l.contains("spawn unsupported")) {
+        println!("routed: {line}");
+    }
+    assert!(
+        !err.contains("spawn unsupported attribute SETPGROUP"),
+        "spawn unsupported attribute SETPGROUP"
+    );
+    println!("routed: handoff={}", dir.join("handoff").exists());
+    assert!(!dir.join("handoff").exists());
+    for &(pid, start) in &ids {
+        assert!(slate_pidinfo_with_zombies(pid, true)
+            .unwrap()
+            .is_none_or(|p| p.start != start));
+    }
+    if stage != "none" {
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("phase")).unwrap()).unwrap();
+        assert_eq!(data["phase"], stage);
+        assert_eq!(data["watchdog_registered"], !point.ends_with("-register"));
+        if phase != "acquired" {
+            assert_eq!(data["session_inserted"], phase == "inserted");
+        }
+        if phase == "inserted" {
+            for key in ["child_stopped", "parent_stopped", "region_owned"] {
+                assert_eq!(data[key], true);
+            }
+        }
+    }
+    if phase == "setup-conflict" {
+        assert_eq!(ids.len(), 1);
+        assert!(
+            err.contains("resolving the image this session now runs"),
+            "{err}"
+        );
+        assert!(!got.contains("running pid=") && r.object(name).is_none());
+    }
+    slate_spawn_finish_reopen(&sp, &r, fenced);
+    slate_finish_cleanup();
+    assert_eq!(err.contains("unconfirmed obligations"), fenced, "{err}");
+    if !fenced {
+        assert!(!err.contains("cleanup also failed"), "{err}");
+    }
+    assert!(!err.contains("spawn unsupported attribute SETSID"));
+    if phase != "normal" && phase != "drop" {
+        if phase == "acquired" {
+            assert!(!err.contains("no failure owner at attach"));
+            let (pid, start) = *ids.last().unwrap();
+            assert!(err.contains(&format!("forced fault point {point} pid={pid}")));
+            assert!(err.contains(&format!(
+                "tracee exit confirmed: pid={pid} identity=Some({start:?})"
+            )));
+        } else if !fenced {
+            let (pid, start) = ids[0];
+            let report = err
+                .lines()
+                .find(|l| {
+                    l.contains(&format!(
+                        "TeardownReport {{ pid: {pid}, identity: Some({start:?})"
+                    ))
+                })
+                .expect("child teardown");
+            assert!(report
+                .split_once("KillSent")
+                .unwrap()
+                .1
+                .split_once("Barrier(Confirmed(")
+                .unwrap()
+                .1
+                .contains("TracerReaped(true)"));
+            assert!(report.contains("unconfirmed: false"));
+        }
+
+        assert_ne!(r.run.status, Some(0));
+        assert_eq!(
+            ids.len(),
+            if matches!(case, "branch" | "split") {
+                2
+            } else {
+                1
+            }
+        );
+        if phase == "acquired" {
+            return;
+        }
+        assert!(
+            phase == "setup-conflict"
+                || err.contains(&format!("group fault {phase}"))
+                || err.contains(&format!("injected {phase} terminate failure")),
+            "{err}"
+        );
+        assert!(r.object(name).is_none() && !got.contains("running pid="));
+        assert!(r.object("after-exit").is_none());
+    } else {
+        if matches!(case, "branch" | "split") {
+            assert!(
+                got.contains("held peer=") && err.contains("spawn unsupported attribute RESETIDS")
+            );
+            assert_eq!(ids.len(), 2);
+            for (pid, start) in ids {
+                assert!(err.contains(&format!(
+                    "tracee exit confirmed: pid={pid} identity=Some({start:?})"
+                )));
+            }
+            return;
+        }
+        if case == "force" {
+            assert!(
+                got.contains("held peer=") && err.contains("spawn unsupported attribute RESETIDS"),
+                "{err}"
+            );
+        } else {
+            assert_eq!(r.run.status, Some(0), "{err}");
+        }
+        if case == "absent" {
+            assert!(r.object("after-exit").is_none() && r.object("group-answer").is_none());
+            for o in [&out, &got] {
+                assert!(
+                    o.contains("answer=1 pid=-1")
+                        && o.contains("absent wait=-1 status=-1 errno=10")
+                        && o.contains("next answer=0"),
+                    "{o}"
+                );
+            }
+        } else {
+            assert_eq!(r.object(name), Some(b"child".as_slice()));
+        }
+        if leave {
+            assert!(got.contains("reader saw child") && got.contains("stored after parent exit"));
+        }
+        if leave || case == "force" {
+            let pid = got
+                .split("leader=")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            let start = ids.iter().find(|(id, _)| id.to_string() == pid).unwrap().1;
+            let line = err
+                .lines()
+                .find(|l| {
+                    l.contains(&format!(
+                        "TeardownReport {{ pid: {pid}, identity: Some({start:?})"
+                    ))
+                })
+                .expect("teardown");
+            let action = if leave { "KillSkipped" } else { "KillSent" };
+            let confirmed = line
+                .split_once(action)
+                .unwrap()
+                .1
+                .split_once("Barrier(Confirmed(")
+                .unwrap()
+                .1
+                .split_once("TracerReaped(true)")
+                .unwrap()
+                .0;
+            assert!(
+                line.contains("unconfirmed: false") && (!leave || confirmed.contains("W00")),
+                "{line}"
+            );
+        }
+        let expected = match case {
+            "existing" => 3,
+            "force" | "absent" => 1,
+            _ => 2,
+        };
+        if phase == "drop" {
+            assert_eq!(ids.len(), expected - 1);
+            println!("routed: program succeeded and drain clean; testing dropped receipt");
+        }
+        assert_eq!(ids.len(), expected, "missing stopped receipt for {got}");
+
+        for line in got.lines().filter(|l| {
+            l.contains("running pid=") || l.contains("waited=") && !l.contains("waited=-1")
+        }) {
+            let pid: i32 = line
+                .split('=')
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(ids.iter().any(|id| id.0 == pid));
+        }
+    }
+}
+
+#[test]
+fn routed_session_ordinary_exit() {
+    session_case("new", "normal");
+}
+#[test]
+fn routed_session_parent_exits_first() {
+    session_case("leave", "normal");
+}
+#[test]
+fn routed_session_forced_teardown() {
+    session_case("force", "normal");
+}
+#[test]
+fn routed_session_spawned_descendant() {
+    session_case("branch", "normal");
+}
+#[test]
+fn routed_session_forked_descendant() {
+    session_case("split", "normal");
+}
+#[test]
+fn routed_session_fault_registered() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_lost_reply() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_unexpected() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_attached() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_deadline_register() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_end_register() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_deadline_attach() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_end_attach() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_forked() {
+    session_case("split", "acquired");
+}
+#[test]
+fn routed_session_fault_spawned() {
+    session_case("branch", "acquired");
+}
+
+#[test]
+fn routed_session_exec_after_parent_exit() {
+    session_case("exec", "normal");
+}
+#[test]
+fn routed_session_fault_bound() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_send() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_read() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_missing() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_disagree() {
+    session_case("new", "acquired");
+}
+#[test]
+fn routed_session_fault_end_success() {
+    session_case("new", "acquired");
 }
