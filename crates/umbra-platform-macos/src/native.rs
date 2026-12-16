@@ -2506,9 +2506,13 @@ impl Session {
         }
     }
 }
+fn terminate_on_drop(_outside: bool, torn_down: bool, done: bool, live: bool) -> bool {
+    !torn_down && !done && live
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
-        if !self.torn_down && !self.done && self.live.is_some() {
+        if terminate_on_drop(self.outside, self.torn_down, self.done, self.live.is_some()) {
             let _ = self.task.kill();
         }
         // Every backend path tears its sessions down in order first, children
@@ -7121,6 +7125,25 @@ fn termination_result(sessions: Vec<String>, unenrolled: Vec<String>) -> Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drop_after_ordered_teardown_with_live_task() {
+        use super::terminate_on_drop;
+
+        // Teardown marks entry even when it cannot confirm exit. The live
+        // body can still hold the task right in either case.
+        let torn_down = true;
+        let live = true;
+        let unfinished = |outside| terminate_on_drop(outside, torn_down, false, live);
+        let finished = |outside| terminate_on_drop(outside, torn_down, true, live);
+        assert!(!finished(false));
+        assert!(!finished(true));
+        assert!(!unfinished(true));
+        assert!(
+            unfinished(false),
+            "unconfirmed task lost its final termination attempt"
+        );
+    }
+
     #[test]
     fn routed_fchmod_dispatch() {
         use super::*;
