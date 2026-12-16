@@ -15663,6 +15663,7 @@ fn f214_native_mount_identity_preserved() {
         "UMBRA_FIX_214_STATFS_PATH",
     );
     let spawn = SlateSpawn {
+        session_fixture: false,
         evidence,
         scratch,
         helper: program.clone(),
@@ -15711,6 +15712,7 @@ fn f214_metadata_case(mode: &str) -> Option<RunId> {
         "UMBRA_FIX_214_STATFS_PATH",
     );
     let spawn = SlateSpawn {
+        session_fixture: false,
         evidence,
         scratch,
         helper: program.clone(),
