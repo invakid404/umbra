@@ -42,7 +42,7 @@ static int directory_child(char **args) {
     }
     int fd = open(args[4], O_CREAT|O_EXCL|O_WRONLY, 0600);
     if (fd < 0 || write(fd, "stored", 6) != 6 || close(fd)) return 38;
-    if (!strcmp(which, "relative_cleanup")) {
+    if (!strcmp(which, "relative_reopen")) {
         char tmp[256];
         snprintf(tmp, sizeof tmp, "%s.tmp", args[4]);
         fd = open(tmp, O_CREAT|O_EXCL|O_WRONLY, 0600);
@@ -51,11 +51,10 @@ static int directory_child(char **args) {
         dprintf(1, "routed: %s result=%d errno=%d\n", #call, rc, err); } while (0)
         OBSERVE(fd = open(tmp, O_RDONLY));
         if (fd < 0) return 40;
-        int n, closed, removed;
+        int n, closed;
         OBSERVE(n = read(fd, buf, 1));
         OBSERVE(closed = close(fd));
-        OBSERVE(removed = unlink(tmp));
-        if (n != 1 || *buf != 'x' || closed || removed || open(tmp, O_RDONLY) != -1 || errno != ENOENT) return 41;
+        if (n != 1 || *buf != 'x' || closed) return 41;
 #undef OBSERVE
     }
     return 0;

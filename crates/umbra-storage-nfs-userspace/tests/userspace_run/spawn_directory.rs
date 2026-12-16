@@ -238,6 +238,35 @@ fn routed_chdir_observation_errors() {
     }
 }
 
+// Bare removal is not routed (#158). Only the fixture removes this scratch file.
+fn remove_reopen_scratch(routed: &SlateRouted, path: &Path) {
+    use umbra_storage_nfs_userspace::transport::{Compound, Nfs4Op, OpReply};
+
+    let parts = directory_components(&routed.run, path);
+    let (leaf, parents) = parts.split_last().unwrap();
+    let mut config = RawTransportConfig::loopback(routed.port);
+    config.host.clone_from(&routed.host);
+    let deadline = Deadline { millis: 10_000 };
+    config.limits.default_deadline = deadline;
+    let mut client = LibnfsRawTransport::connect(config).unwrap();
+    let mut parent = client.root_filehandle(deadline).unwrap();
+    for part in parents {
+        let name = ComponentName::new(part.clone()).unwrap();
+        parent = client
+            .lookup(&parent, &name, AttrMask::STAT, deadline)
+            .unwrap()
+            .0;
+    }
+    let name = ComponentName::new(leaf.clone()).unwrap();
+    let call = Compound::new(
+        *b"cleanup",
+        vec![Nfs4Op::PutFh(parent), Nfs4Op::Remove { name }],
+    );
+    let reply = client.submit(call, deadline).unwrap();
+    assert!(matches!(reply.expect(1).unwrap(), OpReply::Remove(_)));
+    assert!(f302_shadow_is_absent(&routed.host, routed.port, &parts));
+}
+
 fn directory_case(case: &'static str) {
     let mode = format!("directory-{case}");
     let Some(spawn) = slate_spawn(&mode) else {
@@ -263,7 +292,10 @@ fn directory_case(case: &'static str) {
     );
     assert!(control.status.success());
     if let Some((target, wrong)) = native.targets() {
-        assert_eq!(std::fs::read(target).unwrap(), b"stored");
+        assert_eq!(std::fs::read(&target).unwrap(), b"stored");
+        if case == "relative_reopen" {
+            assert_eq!(std::fs::read(target.with_extension("tmp")).unwrap(), b"x");
+        }
         assert!(!wrong.try_exists().unwrap());
     }
     let tree = DirectoryTree::seed(&spawn, case, false);
@@ -299,11 +331,12 @@ fn directory_case(case: &'static str) {
         assert!(absent);
         if routed.output.status.success() {
             directory_stored(&routed, &target, b"stored");
-            if case == "relative_cleanup" {
+            if case == "relative_reopen" {
+                directory_stored(&routed, &target.with_extension("tmp"), b"x");
                 assert!(f302_shadow_is_absent(
                     &routed.host,
                     routed.port,
-                    &directory_components(&routed.run, &target.with_extension("tmp"))
+                    &directory_components(&routed.run, &wrong.with_extension("tmp"))
                 ));
             }
         }
@@ -314,6 +347,10 @@ fn directory_case(case: &'static str) {
         "{case}: {}",
         routed.run.stderr
     );
+    if case == "relative_reopen" {
+        let (target, _) = tree.targets().unwrap();
+        remove_reopen_scratch(&routed, &target.with_extension("tmp"));
+    }
     eprintln!("routed: directory-{case} verified");
 }
 
@@ -346,7 +383,7 @@ directory_cases!(
     routed_chdir_chain_bad_fd,
     routed_chdir_chain_reset,
     routed_chdir_relative_stat,
-    routed_chdir_relative_cleanup,
+    routed_chdir_relative_reopen,
     routed_chdir_warm_base,
     routed_chdir_no_search_copied,
     routed_chdir_no_search_created,
