@@ -7132,21 +7132,58 @@ fn termination_result(sessions: Vec<String>, unenrolled: Vec<String>) -> Result<
 mod tests {
     #[test]
     fn drop_after_ordered_teardown_with_live_task() {
-        use super::terminate_on_drop;
+        use super::*;
 
-        // Teardown marks entry even when it cannot confirm exit. The live
-        // body can still hold the task right in either case.
-        let torn_down = true;
-        let live = true;
-        let unfinished = |outside| terminate_on_drop(outside, torn_down, false, live);
-        let finished = |outside| terminate_on_drop(outside, torn_down, true, live);
-        assert!(!finished(false));
-        assert!(!finished(true));
-        assert!(!unfinished(true));
-        assert!(
-            unfinished(false),
-            "unconfirmed task lost its final termination attempt"
-        );
+        // A closed debugger connection forces the failure. The task has no
+        // send right; the PID is only for a lookup that cannot prove exit.
+        let pid = std::process::id();
+        for done in [true, false] {
+            let mut session = Session {
+                ownership: None,
+                id: TaskId(TaskIdentity {
+                    native_id: pid.into(),
+                    generation: 1,
+                }),
+                thread: tid(pid.into(), 1),
+                parent: Some(0),
+                stopped: false,
+                done,
+                reaped: done,
+                birth: None,
+                outside: false,
+                birth_untrusted: false,
+                torn_down: false,
+                exit_evidence: None,
+                exit_report: None,
+                exec_generation: 0,
+                #[cfg(feature = "signal-witness")]
+                signal_probe_fired: false,
+                signals: crate::signals::Delivery::default(),
+                policy_exec_generation: 0,
+                initial: false,
+                live: Some(Box::new(LiveSession::attached(
+                    pid as i32,
+                    Arc::new(Task(0, None, None)),
+                    Rsp::retirement_test(),
+                    PathBuf::new(),
+                    vec![],
+                    None,
+                ))),
+                retirement: None,
+                retirement_report: None,
+            };
+            let report = session.ordered_teardown();
+            assert_eq!(report.unconfirmed, !done);
+            assert!(session.torn_down && session.live.is_some());
+            let attempt =
+                |s: &Session| terminate_on_drop(s.outside, s.torn_down, s.done, s.live.is_some());
+            assert_eq!(attempt(&session), !done, "final termination after teardown");
+            session.outside = true;
+            assert!(!attempt(&session));
+            session.live.take();
+            session.outside = false;
+            assert!(!attempt(&session));
+        }
     }
 
     #[test]
