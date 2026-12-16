@@ -30,7 +30,7 @@
 //!   close-on-exec bit. The fcntl duplication commands are not served.
 use std::collections::{BTreeMap, BTreeSet};
 
-use umbra_core::{ObjectId, TaskId, TracedFd};
+use umbra_core::{ObjectId, OperationId, TaskId, TracedFd};
 
 /// One routed descriptor: a process and the number it holds.
 pub(crate) type Binding = (TaskId, TracedFd);
@@ -52,31 +52,100 @@ fn routed_shared_lock_lifetime() {
     let child = (task(2), parent.1);
     let second = (parent.0, TracedFd(4097));
     let mut table = OfdTable::default();
-    table.open(parent, 0).unwrap();
-    table.open(second, 0).unwrap();
-    table.shared_lock(parent, object, true).unwrap();
+    table.open(parent, 0, object, (object, None)).unwrap();
+    table.open(second, 0, object, (object, None)).unwrap();
+    assert!(table.flock(parent, 1).unwrap());
     table.share(parent, child).unwrap();
-    table.shared_lock(second, object, true).unwrap();
+    assert!(table.flock(second, 1).unwrap());
     table.release(parent).unwrap();
     eprintln!(
         "routed: shared owners after parent close {:?}",
-        table.readers
+        table.owners
     );
-    assert_eq!(table.readers[&object].len(), 2);
-    table.shared_lock(child, object, false).unwrap();
-    table.shared_lock(child, object, false).unwrap();
-    assert_eq!(table.readers[&object].len(), 1);
+    assert_eq!(table.owners[&object].len(), 2);
+    assert!(table.flock(child, 8).unwrap());
+    assert!(table.flock(child, 8).unwrap());
+    assert_eq!(table.owners[&object].len(), 1);
     table.release(second).unwrap();
-    assert!(table.readers.is_empty());
-    table.open(parent, 0).unwrap();
-    table.shared_lock(parent, object, true).unwrap();
+    assert!(table.owners.is_empty());
+    table.open(parent, 0, object, (object, None)).unwrap();
+    assert!(table.flock(parent, 1).unwrap());
     table.release_task(parent.0);
-    assert!(table.readers.is_empty());
+    assert!(table.owners.is_empty());
+}
+
+#[test]
+fn writer_identity_retirement() {
+    let task = TaskId(umbra_core::TaskIdentity {
+        native_id: 1,
+        generation: 1,
+    });
+    let mut table = OfdTable::default();
+    let original = ObjectId(uuid::Uuid::new_v4());
+    let copy = ObjectId(uuid::Uuid::new_v4());
+    let old = (task, TracedFd(4096));
+    let alias = (task, TracedFd(30));
+    let fresh = (task, TracedFd(4097));
+    table.open(old, 0, copy, (original, None)).unwrap();
+    table.share(old, alias).unwrap();
+    table.release(old).unwrap();
+    // Force recycling of the retired copy ID without relying on server timing.
+    table.open(fresh, 0, copy, (copy, None)).unwrap();
+    for binding in [alias, fresh] {
+        assert_eq!(
+            table.flock(binding, 6),
+            Err("ambiguous routed file identity")
+        );
+    }
+    assert!(table.owners.is_empty() && table.writers.is_empty());
+    table.release(alias).unwrap();
+    assert!(table.flock(fresh, 6).unwrap());
+    assert!(table.writers.contains_key(&copy));
+}
+
+#[test]
+fn writer_recycled_creation() {
+    let task = TaskId(umbra_core::TaskIdentity {
+        native_id: 1,
+        generation: 1,
+    });
+    let mut table = OfdTable::default();
+    let object = ObjectId(uuid::Uuid::new_v4());
+    let old = (task, TracedFd(4096));
+    let peer = (task, TracedFd(4097));
+    let alias = (task, TracedFd(30));
+    let creation = (object, Some(OperationId(uuid::Uuid::new_v4())));
+    table.open(old, 0, object, creation).unwrap();
+    table.share(old, alias).unwrap();
+    assert!(table.flock(old, 1).unwrap());
+    table.open(peer, 0, object, creation).unwrap();
+    assert!(!table.flock(peer, 6).unwrap());
+    table.release(peer).unwrap();
+    table.release(old).unwrap();
+    // The old name was removed. Its last alias still owns the shared lock.
+    let replacement = (object, Some(OperationId(uuid::Uuid::new_v4())));
+    table.open(peer, 0, object, replacement).unwrap();
+    for binding in [alias, peer] {
+        for op in [6, 5, 2] {
+            assert_eq!(
+                table.flock(binding, op),
+                Err("ambiguous routed file identity")
+            );
+        }
+    }
+    assert_eq!(table.owners[&object].len(), 1);
+    assert!(table.writers.is_empty());
+    table.release(alias).unwrap();
+    assert!(table.flock(peer, 6).unwrap());
 }
 
 #[derive(Clone, Debug)]
 struct Ofd {
-    shared_lock: Option<ObjectId>,
+    // Both identities live exactly as long as this open description.
+    object: ObjectId,
+    origin: ObjectId,
+    creation: Option<OperationId>,
+    locked: bool,
     /// Bytes from the start of the object, advanced by observed transfers.
     position: u64,
     /// Every descriptor that refers to this description. The last one released
@@ -87,52 +156,80 @@ struct Ofd {
 /// The run's open file descriptions and the descriptors bound to them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OfdTable {
-    readers: BTreeMap<ObjectId, BTreeSet<OfdId>>,
+    writers: BTreeMap<ObjectId, OfdId>,
+    owners: BTreeMap<ObjectId, BTreeSet<OfdId>>,
     next: u64,
     ofds: BTreeMap<OfdId, Ofd>,
     bindings: BTreeMap<Binding, OfdId>,
 }
 
 impl OfdTable {
-    /// Advisory locks in the run's logical namespace belong to descriptions,
-    /// not descriptor numbers. The writer lease isolates this namespace and
-    /// exclusive acquisitions are refused, so readers never have to wait.
-    pub(crate) fn shared_lock(
-        &mut self,
-        binding: Binding,
-        object: ObjectId,
-        acquire: bool,
-    ) -> Result<(), &'static str> {
+    /// All owners, including the writer, count against an upgrade. Check
+    /// conflicts before changing anything: a failed upgrade keeps its share.
+    pub(crate) fn flock(&mut self, binding: Binding, op: u64) -> Result<bool, &'static str> {
         let id = *self
             .bindings
             .get(&binding)
             .ok_or("lock without open description")?;
-        let ofd = self.ofds.get_mut(&id).ok_or("lock description missing")?;
-        if ofd.shared_lock.is_some_and(|held| held != object) {
-            return Err("lock object changed");
+        let ofd = &self.ofds[&id];
+        let origin = ofd.origin;
+        if matches!(op, 8 | 12) {
+            if ofd.locked {
+                self.release_lock(id, origin)?;
+            }
+            return Ok(true);
         }
-        if acquire {
-            self.readers.entry(object).or_default().insert(id);
-            ofd.shared_lock = Some(object);
-        } else if ofd.shared_lock.take().is_some() {
-            self.release_reader(id, object)?;
+        // A retired file's number can be observed again while an old
+        // description survives. Neither view can safely grant a new lock.
+        if self.ofds.values().any(|other| {
+            other.object == ofd.object && (other.origin != origin || other.creation != ofd.creation)
+        }) {
+            return Err("ambiguous routed file identity");
         }
-        Ok(())
+        let exclusive = matches!(op, 2 | 6);
+        if self
+            .writers
+            .get(&origin)
+            .is_some_and(|writer| *writer != id)
+            || (exclusive
+                && self
+                    .owners
+                    .get(&origin)
+                    .is_some_and(|owners| owners.iter().any(|owner| *owner != id)))
+        {
+            return Ok(false);
+        }
+        self.owners.entry(origin).or_default().insert(id);
+        self.ofds.get_mut(&id).unwrap().locked = true;
+        if exclusive {
+            self.writers.insert(origin, id);
+        } else {
+            self.writers.remove(&origin);
+        }
+        Ok(true)
     }
 
-    fn release_reader(&mut self, id: OfdId, object: ObjectId) -> Result<(), &'static str> {
-        let owners = self.readers.get_mut(&object).ok_or("missing shared lock")?;
+    fn release_lock(&mut self, id: OfdId, origin: ObjectId) -> Result<(), &'static str> {
+        let owners = self.owners.get_mut(&origin).ok_or("missing lock")?;
         if !owners.remove(&id) {
-            return Err("missing shared lock owner");
+            return Err("missing lock owner");
         }
         if owners.is_empty() {
-            self.readers.remove(&object);
+            self.owners.remove(&origin);
         }
+        self.writers.remove(&origin);
+        self.ofds.get_mut(&id).unwrap().locked = false;
         Ok(())
     }
 
     /// A routed `open` succeeded: a new description, referred to by `binding`.
-    pub(crate) fn open(&mut self, binding: Binding, position: u64) -> Result<(), &'static str> {
+    pub(crate) fn open(
+        &mut self,
+        binding: Binding,
+        position: u64,
+        object: ObjectId,
+        (origin, creation): (ObjectId, Option<OperationId>),
+    ) -> Result<(), &'static str> {
         if self.bindings.contains_key(&binding) {
             return Err(
                 "a routed open bound a descriptor that already has an open file description",
@@ -143,7 +240,10 @@ impl OfdTable {
         self.ofds.insert(
             id,
             Ofd {
-                shared_lock: None,
+                object,
+                origin,
+                creation,
+                locked: false,
                 position,
                 references: BTreeSet::from([binding]),
             },
@@ -182,8 +282,9 @@ impl OfdTable {
             .expect("a binding names a live description");
         ofd.references.remove(&binding);
         if ofd.references.is_empty() {
-            if let Some(object) = ofd.shared_lock {
-                self.release_reader(id, object)?;
+            if ofd.locked {
+                let origin = ofd.origin;
+                self.release_lock(id, origin)?;
             }
             self.ofds.remove(&id);
         }

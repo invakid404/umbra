@@ -147,7 +147,7 @@ name before recording a change. A conflicting
 copy, a shared mapping of a store file or a writable mapping stops the run. `F_GETPATH` returns the logical
 name and `F_GETLK` reports no record locks because none can be acquired. Selected devfs character devices open in the kernel; ordinary files still
 use the overlay and the NFS client. Routed programs can query their logical working directory, iterate
-merged directory entries and hold shared locks within the run. `touch`, `cat`,
+merged directory entries and hold shared and exclusive file locks within the run. `touch`, `cat`,
 `mkdir` and `ls` work over it too, routed through
 the tracer rather than the interposer. The userspace-routing CI job proves all of it against
 the same Ganesha container on the macOS runner: an end-to-end

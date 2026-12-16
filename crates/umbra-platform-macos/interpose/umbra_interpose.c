@@ -127,7 +127,7 @@
  *
  * LIMITS -- read these before assuming an operation is covered
  * ------------------------------------------------------------
- * 1. Public `getcwd` and shared `flock` join the file calls listed above.
+ * 1. Public `getcwd` and `flock` join the file calls listed above.
  *    F_GETFD, F_GETLK and F_GETPATH use the routed fcntl path;
  *    all other fcntl calls tail-branch to libc. Calls internal to libc are
  *    outside that shim's reach; no fcntl kernel stub is breakpointed. "Not
@@ -700,9 +700,8 @@ static int umbra_fchmod(int fd, mode_t mode) {
 
 extern int flock(int, int);
 static int umbra_flock(int fd, int operation) {
-    /* Darwin LOCK_SH, LOCK_SH|LOCK_NB, LOCK_UN and LOCK_UN|LOCK_NB. */
-    if (!umbra_owns(fd) || (operation != 1 && operation != 5 &&
-                            operation != 8 && operation != 12))
+    /* Only armed routed launches own numbers. Never lock a reservation pipe. */
+    if (!umbra_owns(fd))
         return flock(fd, operation);
     int failed = 0;
     long result = umbra_trap(UMBRA_OP_FLOCK, fd, operation, 0, &failed);

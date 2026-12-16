@@ -14597,7 +14597,7 @@ fn c13_report(bytes: &[u8], case: usize, mode: &str, nonce: &str, evidence: &Pat
         "missing keys must not become default null fields"
     );
     let native = mode == "native";
-    let positive = native || case == 5;
+    let positive = native || case <= 2 || case == 5;
     let fd = value["probe_fd"].clone();
     if case != 5 {
         assert!(fd.as_i64().unwrap() >= 0);
@@ -14666,7 +14666,7 @@ fn c13_report(bytes: &[u8], case: usize, mode: &str, nonce: &str, evidence: &Pat
         "pid":pid,"phase":"complete","probe_fd":fd,"seed_read_ok":if case!=5 {json!(true)} else {Value::Null},
         "operation":operation,"result":result,"error":if positive {Value::Null} else {json!(libc::EBADF)},
         "memory_check":if case>=4 && positive {json!(true)} else {Value::Null},
-        "unlock":if case<=3 && native {json!(0)} else {Value::Null},
+        "unlock":if case<=3 && positive {json!(0)} else {Value::Null},
         "unmap":if case>=4 && positive {json!(0)} else {Value::Null},
         "probe_close":if case!=5 {json!(0)} else {Value::Null},"pipe":pipe,
         "sentinel_written":true,"intended_exit":if positive {0} else {9}})
@@ -14818,10 +14818,16 @@ fn c13_case(case: usize) {
                         b"seed.txt".to_vec()
                     ]
                 );
-                assert_eq!(run.child_exit(), if case == 5 { 0 } else { 9 });
+                if case <= 2 {
+                    let report: serde_json::Value =
+                        serde_json::from_slice(&objects["c13-report.json"]).unwrap();
+                    eprintln!("routed: C13-{case} report={report}");
+                    assert!(report["error"].is_null(), "lock errno {}", report["error"]);
+                }
+                assert_eq!(run.child_exit(), if case <= 2 || case == 5 { 0 } else { 9 });
                 assert!(journal_records_completion(&run));
             }
-            assert_eq!(run.status, Some(if case == 5 { 0 } else { 1 }));
+            assert_eq!(run.status, Some(if case <= 2 || case == 5 { 0 } else { 1 }));
             assert_workspace_pristine(&run);
             assert_host_write_root_empty(&run);
             assert_eq!(std::fs::read(root.join("seed.txt")).unwrap(), seed);
@@ -14861,18 +14867,22 @@ fn c13_case(case: usize) {
         assert_eq!(objects["seed.txt"], expected);
         slate_finish_cleanup();
     }
+    if case <= 2 {
+        eprintln!("routed: C13-{case:02} verified");
+        return;
+    }
     eprintln!(
         "C13-{case:02} qualified; C13-06 paired control={}",
         case != 5 && case != 4
     );
 }
 #[test]
-/// Pin the routed Rust file-lock refusal against a successful native control.
+/// Compare Rust try_lock and unlock with native success.
 fn slate_c13_01_rust_lock() {
     c13_case(1);
 }
 #[test]
-/// Pin the routed flock refusal against a successful native control.
+/// Compare exclusive nonblocking flock and unlock with native success.
 fn slate_c13_02_flock() {
     c13_case(2);
 }
@@ -18805,4 +18815,141 @@ fn routed_readlink_file_answers_einval() {
     let scratch = tempfile::tempdir().unwrap();
     let run = routed_metadata(scratch.path(), &host, port, "readlink-file");
     assert_readlink_answer_completed(&run, &host, port, "readlink-file");
+}
+
+fn writer_cases(name: &str, cases: &[&str]) {
+    if declared_probe().is_some() {
+        return;
+    }
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    let mut bad = Vec::new();
+    for &case in cases {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let program = if case == "first" {
+            rust_fixture_binary(&root, "umbra-writer-first", "UMBRA_WRITER_FIRST_PATH")
+        } else {
+            fixture_binary(&root, "umbra-writer", "UMBRA_WRITER_PATH")
+        };
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let refusal = matches!(case, "blocking" | "flags" | "busy" | "dir");
+        if !refusal && case != "unlink" {
+            let seed = root.join("native-seed");
+            std::fs::write(&seed, b"seed\n").unwrap();
+            let (output, timeout) = c13_launch(
+                Command::new(&program)
+                    .arg(case)
+                    .arg(seed)
+                    .arg(&nonce)
+                    .arg(root.join("native-out")),
+                &root.join("native"),
+                std::time::Duration::from_secs(30),
+                None,
+            );
+            eprintln!(
+                "routed: native {case}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!timeout);
+            assert_eq!(output.status.code(), Some(0));
+            slate_finish_cleanup();
+        }
+        let ws = root.join("workspace");
+        std::fs::create_dir(&ws).unwrap();
+        let seed = ws.join("seed.txt");
+        std::fs::write(&seed, b"seed\n").unwrap();
+        assert!(!ws.join("out.txt").try_exists().unwrap());
+        let registry = registry(&root, &host, port);
+        let state = root.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let destination = ws.join("out.txt");
+        let (output, timeout) = c13_launch(
+            Command::new(binaries().join("umbra"))
+                .args(["run", "--registry"])
+                .arg(&registry)
+                .arg("--workspace")
+                .arg(&ws)
+                .arg("--state-dir")
+                .arg(&state)
+                .args(["--experimental", "--"])
+                .arg(program)
+                .arg(case)
+                .arg(&seed)
+                .arg(&nonce)
+                .arg(&destination),
+            &root.join("routed"),
+            std::time::Duration::from_secs(30),
+            None,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        eprintln!("routed: observed {case}\n{stderr}");
+        assert!(!timeout);
+        let id = stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("umbra: run ")?.strip_suffix(" prepared"))
+            .unwrap();
+        let run = Run {
+            run_id: RunId(uuid::Uuid::parse_str(id).unwrap()),
+            status: output.status.code(),
+            stderr,
+            destination,
+            state,
+            workspace: ws,
+            registry,
+        };
+        slate_finish_cleanup();
+        assert_eq!(std::fs::read(&seed).unwrap(), b"seed\n");
+        assert!(!run.destination.try_exists().unwrap());
+        assert_workspace_pristine(&run);
+        assert_host_write_root_empty(&run);
+        eprintln!("routed: {case} host out.txt absent before and after, seed intact, workspace pristine, write root empty");
+        if refusal {
+            if !run
+                .stderr
+                .contains(&format!("routed: mark=refusing {case}"))
+                || !run.stderr.contains("UnsupportedCapability during flock")
+                || run.stderr.contains("unexpected-return")
+                || run.status != Some(1)
+            {
+                bad.push(case);
+            }
+        } else {
+            if run.child_exit() != 0 || run.status != Some(0) {
+                bad.push(case);
+                continue;
+            }
+            if case == "first" {
+                let bytes = read_through_client(&host, port, &shadow_path(&run)).unwrap();
+                assert_eq!(bytes, nonce.as_bytes());
+                eprintln!(
+                    "routed: independent client read {nonce} in {} shadow",
+                    run.run_id.0
+                );
+            }
+        }
+    }
+    assert!(bad.is_empty(), "wrong lock answers {bad:?}");
+    eprintln!("routed: {name} verified");
+}
+#[test]
+fn routed_writer_first_try() {
+    writer_cases("first_try", &["first"])
+}
+#[test]
+fn routed_writer_alias_lifetime() {
+    writer_cases("alias_lifetime", &["alias"])
+}
+#[test]
+fn routed_writer_fork_lifetime() {
+    writer_cases("fork_lifetime", &["fork"])
+}
+#[test]
+fn routed_writer_modes() {
+    writer_cases("modes", &["copyr", "copyw", "modes", "errors", "readonly"])
+}
+#[test]
+fn routed_writer_refusal() {
+    writer_cases("refusal", &["blocking", "flags", "busy", "dir"])
 }

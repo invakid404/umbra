@@ -785,6 +785,9 @@ pub struct Overlay {
     // A read-only open may predate the first writable open of this name.
     // Only a completed copy of that exact object can bridge the two IDs.
     routed_copies: BTreeMap<Vec<u8>, (ObjectId, ObjectId)>,
+    // The server can recycle a file ID while an unlinked description survives.
+    // Reopens share the committed creation until the name is retired.
+    routed_creations: BTreeMap<Vec<u8>, OperationId>,
     resolved_local_destination: Option<Result<BytePath>>,
 }
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -1085,6 +1088,7 @@ impl Overlay {
             local_descriptors: false,
             local_directory_origins: BTreeMap::new(),
             routed_copies: BTreeMap::new(),
+            routed_creations: BTreeMap::new(),
             resolved_local_destination: None,
         }
     }
@@ -4303,6 +4307,22 @@ fn reconcilable_on_reopen(operation: &JournalPendingOperation) -> bool {
         )
 }
 impl NamespaceSession for Overlay {
+    fn lock_origin(&self, state: &FdState) -> (ObjectId, Option<OperationId>) {
+        let Some(path) = state
+            .logical_path
+            .as_ref()
+            .and_then(|path| path.as_bytes().strip_prefix(b"/"))
+        else {
+            return (state.object, None);
+        };
+        let origin = self
+            .routed_copies
+            .get(path)
+            .filter(|(_, copy)| *copy == state.object && !state.directory)
+            .map_or(state.object, |(base, _)| *base);
+        (origin, self.routed_creations.get(path).copied())
+    }
+
     fn register_host_mapping(
         &mut self,
         state: &FdState,
@@ -5441,6 +5461,10 @@ impl NamespaceSession for Overlay {
                 sequence: self.last_committed,
             });
         }
+        // Only a new file, not O_CREAT on an existing file or copy-up,
+        // queues a whiteout clear for a routed Open.
+        let creating =
+            self.routed_descriptor.is_some() && matches!(pending.plan.operation, FsOp::Open { .. });
         let whiteouts = pending.whiteouts.clone();
         let retired_index = pending.retired_index.clone();
         let destroy = pending.destroy.clone();
@@ -5461,6 +5485,12 @@ impl NamespaceSession for Overlay {
                 self.set_whiteout(&path, present)?;
                 // Unlink, creation and both sides of rename retire the old name.
                 self.routed_copies.remove(path.as_bytes());
+                if creating && !present {
+                    self.routed_creations
+                        .insert(path.as_bytes().to_vec(), operation);
+                } else {
+                    self.routed_creations.remove(path.as_bytes());
+                }
             }
             // After the markers and before the flush. A shadow object outranks
             // its own whiteout, so a destruction that fails here leaves the path
