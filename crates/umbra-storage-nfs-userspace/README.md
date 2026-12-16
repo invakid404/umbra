@@ -1015,6 +1015,12 @@ verified directory and one resolved leaf. The handoff excludes relative paths
 from a directory descriptor. The controls use absolute paths, including with
 `openat(AT_FDCWD, ...)`. The caller receives a native descriptor
 below 4096 or a kernel error. No device write enters the shadow or journal.
+A literal `/dev/fd/N` with `open` or `openat(AT_FDCWD, ...)` also uses the
+kernel when N is canonical decimal and outside the routed table. Proof 1 checks
+Bash process substitution, shared pipe reads and `EBADF` for a closed N. The
+test client checks the workspace writes in the run's store and the harness checks
+the host workspace. Routed bindings, `/dev/stdin`, leading zeros and a real
+`openat` directory descriptor stop the run for this shape.
 The tests read random bytes and use the null device for output, with ordinary
 file writes before and after. Mount topology and device contents must stay
 stable. This does not establish general shell redirection support.

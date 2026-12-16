@@ -145,7 +145,9 @@ its name with `unlinkat` needs no copy. From the first shared host mapping
 until run end, every host copy reads one checked handle and rechecks the
 name before recording a change. A conflicting
 copy, a shared mapping of a store file or a writable mapping stops the run. `F_GETPATH` returns the logical
-name and `F_GETLK` reports no record locks because none can be acquired. Selected devfs character devices open in the kernel; ordinary files still
+name and `F_GETLK` reports no record locks because none can be acquired. Selected devfs character devices and literal
+`/dev/fd/N` opens for descriptors outside the routed table go to the kernel.
+Ordinary files still
 use the overlay and the NFS client. Routed programs can query their logical working directory, iterate
 merged directory entries and hold shared and exclusive file locks within the run. `touch`, `cat`,
 `mkdir` and `ls` work over it too, routed through

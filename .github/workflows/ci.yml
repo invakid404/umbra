@@ -1849,6 +1849,12 @@ jobs:
           if [ "$status" -ne 0 ]; then
             echo "::error::Proof 1 tests failed (exit $status). The later test steps still run; 'Fail the job if Proof 1 tests failed' fails the job."
           fi
+          for mode in substitution pipe closed low high stdin zeros dir cwd; do
+            grep -Fq "test routed_device_fd_$mode ... " "$proof"
+            marker="fd-$mode"
+            if [ "$mode" = substitution ]; then marker=substitution; fi
+            grep -Fq "routed: $marker checked=1" "$proof"
+          done
           for mode in direct bash exact conflict duplicate limit oversize failed alias spawn deadline; do
             grep -Fq "test routed_exec_env_$mode ... " "$proof"
             test "$(grep -Fxc "routed: exec-env-$mode checked=1" "$proof")" -eq 1

@@ -1036,6 +1036,35 @@ impl Supervisor {
                     "device handoff mismatch",
                 ));
             }
+            // The interposer resumed between resolution and this stub. Check
+            // again here: no other event can change the table while we hand
+            // the open to the platform, which keeps sibling threads stopped.
+            if let FsOp::Open { path, .. } = &physical.operation {
+                if let Some(name) = path.as_bytes().strip_prefix(b"/dev/fd/") {
+                    let fd = std::str::from_utf8(name)
+                        .ok()
+                        .and_then(|n| n.parse::<i32>().ok())
+                        .ok_or_else(|| {
+                            error(
+                                ErrorKind::InvalidState,
+                                "device",
+                                "invalid descriptor handoff",
+                            )
+                        })?;
+                    if self
+                        .process(task)?
+                        .context
+                        .fds
+                        .contains_key(&umbra_core::TracedFd(fd))
+                    {
+                        return Err(error(
+                            ErrorKind::UnsupportedCapability,
+                            "device",
+                            "cannot open a routed descriptor binding through /dev/fd",
+                        ));
+                    }
+                }
+            }
             return self.native_operand(task, thread, registers, physical);
         }
         // `None` is a positively classified non-filesystem call, never an unknown

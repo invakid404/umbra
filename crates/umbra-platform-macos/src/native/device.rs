@@ -7,7 +7,7 @@ use umbra_core::special_mount::{is_special, mount_for_path, SPECIAL_RULES};
 enum Phase {
     Pin,
     MovePin(u64),
-    FreeLowest(u64),
+    ReleaseOther(u64),
     Acquire(u64),
     Release(RegisterSet),
 }
@@ -16,6 +16,7 @@ pub(super) struct Open {
     owner: ThreadId,
     floor: u64,
     directory: u64,
+    source: Option<u64>,
     leaf: u64,
     identity: (u32, u64),
     original: RegisterSet,
@@ -37,9 +38,19 @@ impl Open {
         let mount = mount_for_path(&mounts, bytes)
             .filter(|m| is_special(m, SPECIAL_RULES))
             .ok_or_else(|| unsupported("routed device mount changed"))?;
-        let leaf = bytes[mount.mount_point.len()..]
-            .strip_prefix(b"/")
-            .unwrap_or_default();
+        let (directory, leaf, source) = if let Some(name) = bytes.strip_prefix(b"/dev/fd/") {
+            let fd = std::str::from_utf8(name)
+                .ok()
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|n| name == n.to_string().as_bytes())
+                .ok_or_else(|| unsupported("invalid descriptor leaf"))?;
+            (b"/dev/fd".as_slice(), name, Some(u64::from(fd)))
+        } else {
+            let leaf = bytes[mount.mount_point.len()..]
+                .strip_prefix(b"/")
+                .unwrap_or_default();
+            (mount.mount_point.as_slice(), leaf, None)
+        };
         if s.device.is_some()
             || !matches!(plan.operation.operation, FsOp::Open { .. })
             || leaf.is_empty()
@@ -52,15 +63,25 @@ impl Open {
             std::fs::symlink_metadata(OsStr::from_bytes(name))
                 .map_err(|e| error("device metadata", e))
         };
-        let dir = stat(&mount.mount_point)?;
-        let target = stat(bytes)?;
-        if !dir.is_dir() || !target.file_type().is_char_device() || dir.dev() != target.dev() {
+        let dir = stat(directory)?;
+        // A numeric leaf names the caller's descriptor. Never inspect it in
+        // the provider, where the same number means something else.
+        let target = stat(if source.is_some() {
+            &mount.mount_point
+        } else {
+            bytes
+        })?;
+        if !dir.is_dir()
+            || (source.is_none() && !target.file_type().is_char_device())
+            || dir.dev() != target.dev()
+        {
             return Err(unsupported("expected a direct devfs character device"));
         }
         Ok(Self {
             owner: thread,
             floor: floor.into(),
-            directory: s.allocate(cstr(&mount.mount_point)?.as_bytes_with_nul())?,
+            source,
+            directory: s.allocate(cstr(directory)?.as_bytes_with_nul())?,
             leaf: s.allocate(cstr(leaf)?.as_bytes_with_nul())?,
             // MetadataExt sign-extends Darwin's dev_t; vnode_info uses u32.
             identity: (dir.dev() as u32, dir.ino()),
@@ -136,12 +157,19 @@ impl Open {
                     return Err(unsupported("invalid temporary device directory"));
                 }
                 set(&mut next, 16, 399)?;
-                set(&mut next, 0, lowest)?;
-                self.phase = Phase::FreeLowest(pin);
+                // If the copy took N, N was closed. Free it before openat
+                // so the kernel sees EBADF, not our temporary directory.
+                let (release, keep) = if self.source == Some(pin) {
+                    (pin, lowest)
+                } else {
+                    (lowest, pin)
+                };
+                set(&mut next, 0, release)?;
+                self.phase = Phase::ReleaseOther(keep);
             }
-            Phase::FreeLowest(fd) => {
+            Phase::ReleaseOther(fd) => {
                 if !matches!(outcome, OperationOutcome::Success { return_value: 0 }) {
-                    return Err(unsupported("cannot free original directory number"));
+                    return Err(unsupported("cannot release temporary directory number"));
                 }
                 let number = get(&self.original, 16)?;
                 let slot = abi::path_slot(number)?;

@@ -16,11 +16,16 @@ impl Overlay {
         context: &ProcessContext,
         operation: &FsOp,
     ) -> Result<Option<ResolvedAction>> {
-        let FsOp::Open { dir, path, .. } = operation else {
+        let FsOp::Open {
+            dir,
+            path: original,
+            ..
+        } = operation
+        else {
             return Ok(None);
         };
         let probe =
-            self.probe_operand_inner(context, *dir, path, Self::follow_final(operation), true)?;
+            self.probe_operand_inner(context, *dir, original, Self::follow_final(operation), true)?;
         if matches!(probe, Probe::MissingDevice) {
             return Ok(Some(ResolvedAction::Deny(Errno(2))));
         }
@@ -34,7 +39,25 @@ impl Overlay {
         let leaf = bytes[mount.mount_point.len()..]
             .strip_prefix(b"/")
             .unwrap_or_default();
-        if leaf.is_empty() || leaf.contains(&b'/') || matches!(leaf, b"." | b"..") {
+        if let Some(name) = bytes.strip_prefix(b"/dev/fd/") {
+            let refuse = |why| error(ErrorKind::UnsupportedCapability, why);
+            if original.as_bytes() != bytes {
+                return Err(refuse("routed descriptor open requires literal /dev/fd/N"));
+            }
+            if *dir != DirRef::Cwd {
+                return Err(refuse("routed descriptor openat requires AT_FDCWD"));
+            }
+            let fd = std::str::from_utf8(name)
+                .ok()
+                .and_then(|n| n.parse::<i32>().ok())
+                .filter(|n| *n >= 0 && name == n.to_string().as_bytes())
+                .ok_or_else(|| refuse("routed descriptor open requires canonical decimal"))?;
+            if context.fds.contains_key(&TracedFd(fd)) {
+                return Err(refuse(
+                    "cannot open a routed descriptor binding through /dev/fd",
+                ));
+            }
+        } else if leaf.is_empty() || leaf.contains(&b'/') || matches!(leaf, b"." | b"..") {
             return Err(error(
                 ErrorKind::UnsupportedCapability,
                 "routed device requires one leaf",
