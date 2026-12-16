@@ -19133,7 +19133,10 @@ fn session_case(case: &str, point: &str) {
     let Some(mut sp) = slate_spawn(&format!("session-{case}-{phase}-{point}")) else {
         return;
     };
-    let fenced = matches!(point, "missing" | "disagree" | "no-connection-missing");
+    let fenced = matches!(
+        point,
+        "missing" | "disagree" | "no-connection-missing" | "connected-missing" | "sent-disagree"
+    );
     sp.helper = PathBuf::from("routed");
     let mode = if matches!(case, "force" | "branch" | "split") {
         "new"
@@ -19234,7 +19237,7 @@ fn session_case(case: &str, point: &str) {
             }
         );
         let (pid, start) = *ids.last().unwrap();
-        if point == "no-connection-missing" {
+        if fenced {
             assert!(!err
                 .lines()
                 .any(|line| line.contains("tracee exit confirmed")
@@ -19371,6 +19374,31 @@ fn routed_session_fault_no_connection() {
 #[test]
 fn routed_session_fault_no_connection_missing_start() {
     session_case("new", "no-connection-missing");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_session_fault_connected_no_lookup() {
+    session_case("new", "connected-no-lookup");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_session_fault_connected_missing() {
+    session_case("new", "connected-missing");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_session_fault_attempt_no_lookup() {
+    session_case("new", "attempt-no-lookup");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_session_fault_sent_no_lookup() {
+    session_case("new", "sent-no-lookup");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_session_fault_sent_disagree() {
+    session_case("new", "sent-disagree");
 }
 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
 #[test]

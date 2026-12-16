@@ -1047,6 +1047,11 @@ impl Session {
             )?;
             let rsp = connection.insert(Rsp::connect_owned(options, deadline, tracer)?);
             watchdog.wakeups.add(rsp.wakeup());
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            {
+                fault("connected-no-lookup")?;
+                fault("connected-missing")?;
+            }
             let actions = rsp.request("vCont?")?;
             if !actions.split(';').any(|action| action == "C") {
                 return Err(unsupported(
@@ -1058,12 +1063,22 @@ impl Session {
             if moved_parent.is_some()
                 && matches!(
                     std::env::var("UMBRA_SESSION_POINT").as_deref(),
-                    Ok("deadline-attach" | "end-attach" | "read" | "send" | "bound")
+                    Ok("deadline-attach"
+                        | "end-attach"
+                        | "read"
+                        | "send"
+                        | "bound"
+                        | "attempt-no-lookup"
+                        | "sent-no-lookup"
+                        | "sent-disagree")
                 )
             {
                 // Fail the send before delivery, or the read after delivery.
                 fault("send")?;
+                fault("attempt-no-lookup")?;
                 rsp.send(&format!("vAttach;{pid:x}"))?;
+                fault("sent-no-lookup")?;
+                fault("sent-disagree")?;
                 fault("read")?;
                 // Force the attach cleanup window closed before any reply.
                 if std::env::var("UMBRA_SESSION_POINT").as_deref() == Ok("bound") {
@@ -1188,8 +1203,8 @@ impl Session {
             let guard = task.2;
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             let (guard, birth) = match std::env::var("UMBRA_SESSION_POINT").as_deref() {
-                Ok("missing" | "no-connection-missing") => (None, None),
-                Ok("disagree") => (guard.map(|(sec, us)| (sec, us ^ 1)), birth),
+                Ok("missing" | "no-connection-missing" | "connected-missing") => (None, None),
+                Ok("disagree" | "sent-disagree") => (guard.map(|(sec, us)| (sec, us ^ 1)), birth),
                 _ => (guard, birth),
             };
             session.birth = match (guard, birth) {
@@ -1217,7 +1232,11 @@ impl Session {
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             let unavailable = matches!(
                 std::env::var("UMBRA_SESSION_POINT").as_deref(),
-                Ok("no-connection" | "no-connection-missing")
+                Ok("no-connection"
+                    | "no-connection-missing"
+                    | "connected-no-lookup"
+                    | "attempt-no-lookup"
+                    | "sent-no-lookup")
             );
             if !received_stop {
                 let info = bsd_info(pid);
@@ -1275,26 +1294,30 @@ impl Session {
                     }
                     std::thread::yield_now();
                 }
-                // Rescue a still-stopped child before its parent is released
-                // on a failing probe. The test rejects this intervention.
-                #[cfg(feature = "mutation-probe-spawn-lifecycle")]
-                if unavailable
-                    && bsd_info(pid).is_some_and(|p| {
-                        p.pbi_status != SZOMB
-                            && p.pbi_flags & PROC_FLAG_TRACED == 0
-                            && task.2 == Some((p.pbi_start_tvsec, p.pbi_start_tvusec))
-                            && Some(p.pbi_ppid as i32) == moved_parent
-                    })
-                {
-                    eprintln!("routed: probe rescue pid={pid}");
-                    // SAFETY: the probe checked birth and stopped parent above.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
             } else {
                 // No resume was issued. A pending vAttach may still supply
                 // one stop, before or after k. Never interrupt a stopped child.
                 let report = session.ordered_teardown_inner(false, requested && !received_stop);
                 log_teardown(&report);
+            }
+            // Rescue a still-stopped child before its parent is released
+            // on a failing probe. The test rejects this intervention.
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            if (unavailable
+                || matches!(
+                    std::env::var("UMBRA_SESSION_POINT").as_deref(),
+                    Ok("connected-missing" | "sent-disagree")
+                ))
+                && bsd_info(pid).is_some_and(|p| {
+                    p.pbi_status != SZOMB
+                        && p.pbi_flags & PROC_FLAG_TRACED == 0
+                        && task.2 == Some((p.pbi_start_tvsec, p.pbi_start_tvusec))
+                        && Some(p.pbi_ppid as i32) == moved_parent
+                })
+            {
+                eprintln!("routed: probe rescue pid={pid}");
+                // SAFETY: the probe checked birth and stopped parent above.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
             }
             return Err(err);
         }
