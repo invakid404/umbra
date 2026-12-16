@@ -1839,7 +1839,11 @@ jobs:
           cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness,shutdown-witness
           cargo build -p umbra-cli --features probe-idle-renewal,probe-copy-swap
           cargo build -p umbra-storage-nfs-userspace --features transport-raw --bins
-          cargo test -p umbra-supervisor --lib routed_device_fd_bound_before_stub -- --nocapture
+          # Only the userspace test exit below is deferred. Supervisor failures
+          # and missing witnesses fail this step immediately.
+          binding="$RUNNER_TEMP/routed-bound-before-stub.log"
+          cargo test -p umbra-supervisor --lib routed_device_fd_bound_before_stub -- --nocapture 2>&1 | tee "$binding"
+          grep -Fq 'routed: bound-before-stub checked=1' "$binding"
           status=0
           proof="$RUNNER_TEMP/routed-proof-1.log"
           {
