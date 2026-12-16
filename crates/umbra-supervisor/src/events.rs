@@ -4972,6 +4972,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn writer_exec_last_reference() {
+        let mut s = supervisor();
+        let state = routed_file(true);
+
+        let a = (task(1), TracedFd(8));
+        let b = (task(1), TracedFd(9));
+        open_routed(&mut s, a.0, a.1, state.clone());
+        assert!(s.ofds.flock(a, 6).unwrap());
+        child_of(&mut s, task(1), task(2), ChildKind::Fork);
+        routed_outcome(
+            &mut s,
+            task(1),
+            RoutedEffect::Closed(a.1),
+            OperationOutcome::Success { return_value: 0 },
+        );
+        open_routed(&mut s, b.0, b.1, state);
+        assert!(!s.ofds.flock(b, 6).unwrap());
+        s.handle_event(TraceEvent::Exec {
+            task: task(2),
+            thread: ThreadId(task(2).0),
+            exec_generation: 1,
+        })
+        .unwrap();
+        assert!(s.ofds.flock(b, 6).unwrap());
+    }
+
     /// The exec sweep releases the swept descriptor's reference and leaves the
     /// parent's view where it was.
     #[test]

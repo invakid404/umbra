@@ -74,6 +74,35 @@ fn routed_shared_lock_lifetime() {
     assert!(table.owners.is_empty());
 }
 
+#[test]
+fn writer_identity_retirement() {
+    let task = TaskId(umbra_core::TaskIdentity {
+        native_id: 1,
+        generation: 1,
+    });
+    let mut table = OfdTable::default();
+    let original = ObjectId(uuid::Uuid::new_v4());
+    let copy = ObjectId(uuid::Uuid::new_v4());
+    let old = (task, TracedFd(4096));
+    let alias = (task, TracedFd(30));
+    let fresh = (task, TracedFd(4097));
+    table.open(old, 0, copy, original).unwrap();
+    table.share(old, alias).unwrap();
+    table.release(old).unwrap();
+    // Force recycling of the retired copy ID without relying on server timing.
+    table.open(fresh, 0, copy, copy).unwrap();
+    for binding in [alias, fresh] {
+        assert_eq!(
+            table.flock(binding, 6),
+            Err("ambiguous routed copy identity")
+        );
+    }
+    assert!(table.owners.is_empty() && table.writers.is_empty());
+    table.release(alias).unwrap();
+    assert!(table.flock(fresh, 6).unwrap());
+    assert!(table.writers.contains_key(&copy));
+}
+
 #[derive(Clone, Debug)]
 struct Ofd {
     // Both identities live exactly as long as this open description.
