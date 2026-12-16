@@ -184,6 +184,10 @@ connection through teardown. It checks the two start observations before
 accepting exit evidence. Missing both or seeing a disagreement leaves the
 writer fenced.
 
+There is a gap after the child starts stopped. If Umbra cannot obtain the
+task right or reserve the child, no one owns cleanup of that stopped child.
+The run reports the obligation as unconfirmed and keeps the writer fenced.
+
 CHDIR is admitted in routed NFS runs and in local development without
 interposition. Mounted NFS and interposed local runs refuse it. The provider
 and supervisor must agree. In a routed run the kernel gets `/` and the

@@ -2506,8 +2506,13 @@ impl Session {
         }
     }
 }
-fn terminate_on_drop(_outside: bool, torn_down: bool, done: bool, live: bool) -> bool {
-    !torn_down && !done && live
+fn terminate_on_drop(outside: bool, torn_down: bool, done: bool, live: bool) -> bool {
+    // Only routed children outside the run's session defer to the attach
+    // barrier. Elsewhere teardown may have started without confirming exit.
+    if outside && torn_down {
+        return false;
+    }
+    !done && live
 }
 
 impl Drop for Session {
