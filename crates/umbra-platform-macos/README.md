@@ -464,8 +464,9 @@ The M1 mechanisms named in the tracker spec are all present:
    `routed_descriptor_entry_modes` checks the
    descriptor and mode decode and the refusal to decode raw syscall 124.
    Kernel descriptors go to libc. The separate `fchmodat` limits are below.
-   The armed library also routes public `getcwd` and virtual shared `flock`
-   and unlock requests. A null cwd buffer asks for the verified allocation
+   The armed library also routes public `getcwd` and public `flock` on routed
+   descriptors, including low aliases. Shared and exclusive locks belong to
+   the open description within one run. A direct kernel call skips this wrapper. A null cwd buffer asks for the verified allocation
    size first. Inactive calls delegate to libc.
 10. **Inherited arming across `fork`**: a forked child of a routed tracee starts
     with the interposer already mapped *and* already armed, because `fork` copies

@@ -127,7 +127,7 @@
  *
  * LIMITS -- read these before assuming an operation is covered
  * ------------------------------------------------------------
- * 1. Public `getcwd` and shared `flock` join the file calls listed above.
+ * 1. Public `getcwd` and `flock` join the file calls listed above.
  *    F_GETFD, F_GETLK and F_GETPATH use the routed fcntl path;
  *    all other fcntl calls tail-branch to libc. Calls internal to libc are
  *    outside that shim's reach; no fcntl kernel stub is breakpointed. "Not

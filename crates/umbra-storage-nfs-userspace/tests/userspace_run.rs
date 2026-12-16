@@ -14877,12 +14877,12 @@ fn c13_case(case: usize) {
     );
 }
 #[test]
-/// Pin the routed Rust file-lock refusal against a successful native control.
+/// Compare Rust try_lock and unlock with native success.
 fn slate_c13_01_rust_lock() {
     c13_case(1);
 }
 #[test]
-/// Pin the routed flock refusal against a successful native control.
+/// Compare exclusive nonblocking flock and unlock with native success.
 fn slate_c13_02_flock() {
     c13_case(2);
 }

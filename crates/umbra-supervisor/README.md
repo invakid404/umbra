@@ -37,7 +37,7 @@ registry descriptors.
 Routed children inherit the directory identity captured at launch or a
 successful directory change. The supervisor uses checked copyout for `getcwd`
 before any transaction, so an invalid address leaves no pending operation.
-Shared `flock` owners are open descriptions in `ofd.rs`; inheritance shares
+Shared and exclusive `flock` owners are open descriptions in `ofd.rs`; inheritance shares
 the lock and the last close or an explicit unlock releases it. This state is
 local to the run and is not journaled.
 
