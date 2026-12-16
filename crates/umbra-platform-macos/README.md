@@ -180,9 +180,9 @@ interposition. Mounted NFS and interposed local runs refuse it. The provider
 and supervisor must agree. In a routed run the kernel gets `/` and the
 provider checks its device and inode while the child is stopped. The child
 uses the checked logical directory for `getcwd` and routed relative calls,
-even when the directory exists only in the run's store. This start is not
-qualified: bare `unlink` bypasses routing and resolves relative names from
-`/`. The cleanup control sees `ENOENT` after reading the file successfully.
+even when the directory exists only in the run's store. Bare `unlink` and `rmdir`
+are not routed (#158). Relative names in those calls resolve from the
+kernel directory `/`.
 
 In local development, `getcwd` or `pwd` may show a physical store path for a directory
 the run created. After a write, `getcwd` can also show the store copy of an
@@ -2144,5 +2144,5 @@ Library calls remain the supported interception boundary. Raw `__vfork` child
 enrollment and `__mac_execve` new-image mediation are existing limits; validating
 a descriptor does not enroll a child or prepare an executable twin. Per-thread
 cwd calls are not handled by the process-wide cwd model. Spawn FCHDIR stays
-refused. Spawn CHDIR is admitted in routed NFS runs (subject to the bare `unlink` limit)
+refused. Spawn CHDIR is admitted in routed NFS runs (subject to the bare removal limit)
 and local development without interposition.
