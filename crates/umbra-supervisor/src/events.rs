@@ -371,6 +371,7 @@ impl Supervisor {
                 child,
             } => {
                 let parent = authorization.token.parent;
+                self.check_stopped_image(parent, child.0)?;
                 let plan = self.spawns.plan(authorization)?.clone();
                 if self.state.processes.processes.contains_key(&child.0) {
                     return Err(ofd_error("spawn child already published"));
@@ -473,7 +474,7 @@ impl Supervisor {
                     // Plain posix_spawn has no preparation event. Its new image
                     // loses the interposer's low aliases just as exec does.
                     if kind == umbra_core::ChildKind::Spawn {
-                        self.check_image_aliases(parent)?;
+                        self.check_stopped_image(parent, child.0)?;
                     }
                     self.track_process(child.0, Some(parent));
                     self.inherit_descriptors(parent, child.0, kind)?;
@@ -497,7 +498,7 @@ impl Supervisor {
             } => {
                 self.retire_native_entries(task, None)?;
                 self.filesystem_queries.cancel_task(task);
-                self.check_image_aliases(task)?;
+                self.check_stopped_image(task, task)?;
                 let process = self.process_mut(task)?;
                 let previous = process.context.exec_generation;
                 process.context.exec_generation = exec_generation;
@@ -625,18 +626,43 @@ impl Supervisor {
         let Some(floor) = self.budget.as_ref().and_then(|b| b.descriptor_floor) else {
             return Ok(());
         };
-        if self
-            .process(task)?
-            .context
-            .fds
-            .keys()
-            .any(|fd| fd.0 < floor as i32)
-        {
-            return Err(error(
-                ErrorKind::UnsupportedCapability,
-                "dup2",
-                "exec or spawn with a routed alias below the descriptor fence",
-            ));
+        if self.process(task)?.context.fds.iter().any(|(fd, state)| {
+            fd.0 < floor as i32 && (state.directory || !state.flags.close_on_exec)
+        }) {
+            return Err(Self::alias_refusal());
+        }
+        Ok(())
+    }
+
+    fn alias_refusal() -> UmbraError {
+        error(
+            ErrorKind::UnsupportedCapability,
+            "dup2",
+            "exec or spawn with a routed alias below the descriptor fence",
+        )
+    }
+
+    // Check the previous table before sweeping it, but inspect the kernel
+    // descriptors of the actual new image, including a spawn child.
+    fn check_stopped_image(&mut self, previous: TaskId, image: TaskId) -> Result<()> {
+        self.check_image_aliases(previous)?;
+        let Some(floor) = self.budget.as_ref().and_then(|b| b.descriptor_floor) else {
+            return Ok(());
+        };
+        let fds = &self.process(previous)?.context.fds;
+        if !fds.keys().any(|fd| fd.0 < floor as i32) {
+            return Ok(());
+        }
+        let list = self
+            .platform
+            .control
+            .kernel_descriptors(image)
+            .map_err(|_| Self::alias_refusal())?;
+        let fds = &self.process(previous)?.context.fds;
+        if list.iter().any(|number| {
+            *number < floor as i32 && fds.contains_key(&umbra_core::TracedFd(*number))
+        }) {
+            return Err(Self::alias_refusal());
         }
         Ok(())
     }
@@ -802,7 +828,8 @@ impl Supervisor {
             && matches!(
                 darwin_word(&registers, 0),
                 Some(
-                    umbra_platform::INTERPOSE_SEEK
+                    umbra_platform::INTERPOSE_SETFD
+                        | umbra_platform::INTERPOSE_SEEK
                         | umbra_platform::INTERPOSE_PREAD
                         | umbra_platform::INTERPOSE_GETPATH
                         | umbra_platform::INTERPOSE_REFUSE_MAP
@@ -824,6 +851,25 @@ impl Supervisor {
                     "supervisor.routing",
                     "invalid reserved descriptor",
                 ));
+            }
+            if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_SETFD) {
+                let fd = umbra_core::TracedFd(raw as i32);
+                let mark = darwin_word(&registers, 2).unwrap();
+                if floor.is_none_or(|f| raw >= u64::from(f)) || mark > 1 {
+                    return Err(error(
+                        ErrorKind::UnsupportedCapability,
+                        "fcntl",
+                        "unsupported low alias flags",
+                    ));
+                }
+                self.process_mut(task)?
+                    .context
+                    .fds
+                    .get_mut(&fd)
+                    .unwrap()
+                    .flags
+                    .close_on_exec = mark != 0;
+                return self.descriptor_success(thread, &mut registers, 0);
             }
             if matches!(
                 darwin_word(&registers, 0),
@@ -3422,6 +3468,70 @@ mod tests {
         budget.routed_chdir = true;
         s.budget = Some(budget);
         s
+    }
+
+    #[test]
+    fn low_alias_marked_action_collision() {
+        use SpawnAction::{Close, Dup2, Inherit};
+        for action in [
+            Close(255),
+            Dup2(255, 1),
+            Dup2(255, 255),
+            Dup2(1, 255),
+            Inherit(255),
+        ] {
+            let mut s = routed_spawn();
+            s.process_mut(task(1))
+                .unwrap()
+                .context
+                .fds
+                .insert(TracedFd(255), routed_file(true));
+            let (request, _) = directory_request(&s, 1, vec![action]);
+            assert!(s
+                .dispatch(request)
+                .unwrap_err()
+                .to_string()
+                .contains("spawn virtual descriptor action"));
+        }
+    }
+
+    #[test]
+    fn low_alias_child_rechecks_parent() {
+        let mut s = routed_spawn();
+        let (request, authorization) = directory_request(&s, 1, vec![]);
+        s.dispatch(request).unwrap();
+        s.process_mut(task(1))
+            .unwrap()
+            .context
+            .fds
+            .insert(TracedFd(255), routed_file(false));
+        let child = TraceEvent::SpawnChild {
+            authorization,
+            child: ProcessHandle(task(3)),
+        };
+        assert!(s
+            .dispatch(child)
+            .unwrap_err()
+            .to_string()
+            .contains("below the descriptor fence"));
+        assert!(s.process(task(3)).is_err());
+    }
+
+    #[test]
+    fn low_alias_marked_directory() {
+        let mut s = routed_spawn();
+        let mut file = routed_file(true);
+        file.directory = true;
+        s.process_mut(task(1))
+            .unwrap()
+            .context
+            .fds
+            .insert(TracedFd(255), file);
+        assert!(s
+            .check_image_aliases(task(1))
+            .unwrap_err()
+            .to_string()
+            .contains("below the descriptor fence"));
     }
 
     #[test]

@@ -162,6 +162,8 @@ pub enum Request {
     EncodeStat(umbra_core::BlobStat),
     /// Encode logical filesystem metadata.
     EncodeFilesystemMetadata(umbra_core::FilesystemMetadata),
+    /// List kernel descriptor numbers in the stopped image.
+    KernelDescriptors(TaskId),
     /// Path-free identity inspection in the current stopped owner.
     InspectDescriptor {
         /// Current stopped thread.
@@ -218,6 +220,8 @@ pub enum Response {
     Prepared(PreparedRewrite),
     /// Path-free descriptor observation.
     DescriptorInspection(umbra_core::DescriptorInspection),
+    /// Kernel descriptor numbers.
+    KernelDescriptors(Vec<i32>),
     /// Address of the new view in the stopped task.
     HostAddr(u64),
 }
@@ -605,6 +609,13 @@ impl TraceBackend for Control {
     }
 }
 impl TraceControl for Control {
+    fn kernel_descriptors(&mut self, task: TaskId) -> Result<Vec<i32>> {
+        match call(&self.client, &Request::KernelDescriptors(task))? {
+            Response::KernelDescriptors(list) => Ok(list),
+            _ => Err(protocol_error("platform.kernel_descriptors response")),
+        }
+    }
+
     fn inspect_descriptor(
         &mut self,
         thread: ThreadId,
@@ -958,6 +969,9 @@ fn control_request(control: &mut dyn TraceControl, request: Request) -> Result<R
         Request::PrepareLocalHost { thread, operation } => control
             .prepare_local_host(thread, operation)
             .map(Response::Prepared),
+        Request::KernelDescriptors(task) => control
+            .kernel_descriptors(task)
+            .map(Response::KernelDescriptors),
         Request::InspectDescriptor { thread, descriptor } => control
             .inspect_descriptor(thread, descriptor)
             .map(Response::DescriptorInspection),

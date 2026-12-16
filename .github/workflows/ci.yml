@@ -2235,6 +2235,8 @@ jobs:
             stdio201::f201_spawn_failure_rollback \
             --exact --nocapture --test-threads=1
 
+      - name: Routed low alias supervisor checks
+        run: cargo test -p umbra-supervisor --lib low_alias_ -- --nocapture --test-threads=1
       - name: Fail the job if Proof 1 tests failed
         if: ${{ !cancelled() && steps.proof1.outputs.status != '' && steps.proof1.outputs.status != '0' }}
         run: |

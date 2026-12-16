@@ -7761,7 +7761,7 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         .0;
     let symbols = [
         "open", "lseek", "pread", "mmap", "dup", "dup2", "read", "write", "getcwd", "flock",
-        "fchmod", "close", "fcntl",
+        "fchmod", "close", "ioctl", "fcntl",
     ];
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
@@ -10751,9 +10751,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #480 single_thread and the complete Delivery::Fork and
     // WaitPlan::Park arms match 5f888e10 byte for byte. The runtime
     // refusal still does not identify the instruction that refused it.
+    // For #483, single_thread and both arms match b8e223a0 byte for byte.
+    // The added SETFD check applies only to interposer traps. The native
+    // helper still wrote and the routed run refused before the child wrote.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("7a8fb28f52e2082ce2274b41b29e6c92ee670545208f8b0df4d9367a263a9b1d"),
+        Some("019e00762f3b64b72053fdda6ff7c9f286b54b6c49065d94d6338670aa17445d"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -19503,4 +19506,152 @@ fn routed_session_fault_disagree() {
 #[test]
 fn routed_session_fault_end_success() {
     session_case("new", "end-success");
+}
+
+fn check_low_alias(case: &str, admit: bool) {
+    if declared_probe().is_some() {
+        return;
+    }
+    let Some((host, port)) = fixture() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("workspace");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("seed.txt"), b"abcd").unwrap();
+    let binary = fixture_binary(root.path(), "umbra-low-alias", "UMBRA_ALIAS_PROGRAM");
+    let run = if case == "failed_exec" {
+        let image = unexecutable_image(root.path());
+        let entry = format!("UMBRA_EDGE_NOEXEC={}", image.display());
+        launch_seeded(root.path(), &host, port, &binary, &[case], &[&entry])
+    } else {
+        launch_seeded(root.path(), &host, port, &binary, &[case], &[])
+    };
+    assert_workspace_pristine(&run);
+    assert_eq!(std::fs::read(work.join("seed.txt")).unwrap(), b"abcd");
+    if admit {
+        eprintln!(
+            "routed: {case} low alias refusals={}",
+            run.stderr
+                .matches("exec or spawn with a routed alias below the descriptor fence")
+                .count()
+        );
+        assert_eq!(run.status, Some(0));
+        assert!(run.stderr.contains("child 255=-1 254=-1"));
+        assert!(run.stderr.contains("reopened B255"));
+        assert_eq!(
+            read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+            b"B255"
+        );
+        eprintln!("routed: {case} NFS B255 host unchanged");
+        if case == "forked" {
+            assert!(run.stderr.contains("waited exit=0 parent=c offset=3"));
+        }
+        if matches!(case, "plain" | "packed") {
+            assert!(run.stderr.contains("waited exit=0 parent=b offset=2"));
+        }
+    } else if case == "clofork_word" {
+        assert_eq!(run.status, Some(1));
+        assert!(run
+            .stderr
+            .contains("UnsupportedCapability during fcntl: unsupported low alias flags"));
+    } else {
+        let refused = run.stderr.contains("UnsupportedCapability during dup2: exec or spawn with a routed alias below the descriptor fence");
+        eprintln!("routed: {case} low alias refusals={}", usize::from(refused));
+        assert_eq!(run.status, Some(1));
+        assert!(refused);
+    }
+    assert!(run.stderr.contains("marked get=1 pipe=1"));
+    match case {
+        "replace" | "clear" | "reuse" => {
+            assert!(run.stderr.contains(&format!("{case} get=0 pipe=0")))
+        }
+        "mismatch" => assert!(run.stderr.contains("mismatch get=1 pipe=0")),
+        "ioctl" => assert!(
+            run.stderr.contains("off get=0 pipe=0") && run.stderr.contains("on get=1 pipe=1")
+        ),
+        "failed_exec" => assert!(run.stderr.contains("after failure get=1 pipe=1")),
+        "packed_survivor" => assert!(run.stderr.contains("packed_survivor get=1 pipe=0")),
+        _ => (),
+    }
+}
+
+#[test]
+fn routed_low_alias_marked() {
+    check_low_alias("marked", true);
+}
+
+#[test]
+fn routed_low_alias_forked() {
+    check_low_alias("forked", true);
+}
+
+#[test]
+fn routed_low_alias_clear() {
+    check_low_alias("clear", false);
+}
+
+#[test]
+fn routed_low_alias_mixed() {
+    check_low_alias("mixed", false);
+}
+
+#[test]
+fn routed_low_alias_both() {
+    check_low_alias("both", true);
+}
+
+#[test]
+fn routed_low_alias_replace() {
+    check_low_alias("replace", false);
+}
+
+#[test]
+fn routed_low_alias_plain() {
+    check_low_alias("plain", true);
+}
+
+#[test]
+fn routed_low_alias_packed() {
+    check_low_alias("packed", true);
+}
+
+#[test]
+fn routed_low_alias_mismatch() {
+    check_low_alias("mismatch", false);
+}
+
+#[test]
+fn routed_low_alias_ioctl() {
+    check_low_alias("ioctl", true);
+}
+
+#[test]
+fn routed_low_alias_reuse() {
+    check_low_alias("reuse", true);
+}
+
+#[test]
+fn routed_low_alias_parent_exec() {
+    check_low_alias("parent_exec", true);
+}
+
+#[test]
+fn routed_low_alias_recycled_pipe() {
+    check_low_alias("recycled_pipe", true);
+}
+
+#[test]
+fn routed_low_alias_clofork_word() {
+    check_low_alias("clofork_word", false);
+}
+
+#[test]
+fn routed_low_alias_failed_exec() {
+    check_low_alias("failed_exec", true);
+}
+
+#[test]
+fn routed_low_alias_packed_survivor() {
+    check_low_alias("packed_survivor", false);
 }

@@ -451,9 +451,14 @@ onto itself leaves its flags intact. For a routed source and a target below
 4096, the interposer reserves the kernel slot with a pipe read end. The
 supervisor tracks the alias in the process descriptor table. Public close
 releases the binding and reservation and clears the routing bit. Either traced
-internal close stub stops the run on this alias before partial release. Exec and
-spawn (plain or packed) with an active low alias are refused because a new image loses the
-interposer's alias set. The public write and restore sequence is tested;
+internal close stub stops the run on this alias before partial release. Public `F_SETFD`, `FIOCLEX` and `FIONCLEX` keep the close-on-exec bit in
+the table and on the reservation. Other flag bits stop the run. Exec and plain
+or packed spawn require every low alias to be a file marked close-on-exec.
+Before resuming the new image, the supervisor checks its kernel descriptors.
+A failed listing or an open alias number stops the run. The check covers
+tracked numbers only. An untracked `F_DUPFD` copy can still carry a pipe
+into the new image (#487). After admission the sweep releases the bindings. A failed
+exec leaves the old image and its marks in place. The public write and restore sequence is tested;
 libc-internal writes and concurrent replacement are outside that result.
 
 **The ordering contract a shared position depends on.** A routed operation reads

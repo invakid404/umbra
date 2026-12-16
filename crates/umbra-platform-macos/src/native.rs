@@ -515,11 +515,13 @@ fn entry_delivery(
     let number = get(regs, 16)?;
     if number == abi::INTERPOSE_TRAP {
         let operation = get(regs, 0)?;
-        if operation == abi::INTERPOSE_FCHMOD
-            && !(routed
-                && sites
-                    .get(&get(regs, PC)?)
-                    .is_some_and(|site| site.interposer))
+        if matches!(
+            operation,
+            abi::INTERPOSE_FCHMOD | umbra_platform::INTERPOSE_SETFD
+        ) && !(routed
+            && sites
+                .get(&get(regs, PC)?)
+                .is_some_and(|site| site.interposer))
         {
             return Err(unsupported(format!(
                 "unknown umbra interposer operation {operation}"
@@ -6971,7 +6973,41 @@ impl TraceBackend for MacosTraceBackend {
         }
     }
 }
+
 impl TraceControl for MacosTraceBackend {
+    fn kernel_descriptors(&mut self, task: TaskId) -> Result<Vec<i32>> {
+        let session = &self.sessions[self.task_index(task)?];
+        let pid = task.0.native_id as i32;
+        if !session.stopped || !session.task.identifies(pid) {
+            return Err(error("dup2", "expected a stopped process"));
+        }
+        // Allow one extra slot beyond the routed descriptor fence. A full
+        // buffer could hide a survivor, so never accept a truncated list.
+        let mut list = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0
+            };
+            4097
+        ];
+        let size = std::mem::size_of_val(list.as_slice()) as i32;
+        // SAFETY: list has space for size bytes of proc_fdinfo records.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                list.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if n <= 0 || n >= size || n % libc::PROC_PIDLISTFD_SIZE != 0 {
+            return Err(error("dup2", "cannot list kernel descriptors"));
+        }
+        list.truncate((n / libc::PROC_PIDLISTFD_SIZE) as usize);
+        Ok(list.into_iter().map(|entry| entry.proc_fd).collect())
+    }
+
     fn inspect_descriptor(
         &mut self,
         thread: ThreadId,
