@@ -2434,9 +2434,8 @@ fn a_routed_descriptor_survives_a_fork_and_the_child_s_write_reaches_the_store()
 ///
 /// `exec` is not `fork`. `fork` copies the address space, so the interposer
 /// arrives in the child already armed and umbra must *not* re-arm it. `exec`
-/// replaces the address space: dyld re-loads the interposer, because
-/// `DYLD_INSERT_LIBRARIES` rides in `envp` and survives the exec, and it re-runs
-/// its constructor -- so the library arrives mapped and **inert**, with its
+/// replaces the address space. This caller passes the insertion setting;
+/// ordinary routed exec also restores a missing one. The library starts inert, with its
 /// `__DATA,__umbra_arm` control block back to zeroes. umbra has to arm it again,
 /// exactly as it arms the launch target's.
 ///
@@ -8462,7 +8461,7 @@ fn a_bare_forked_child_s_chdir_does_not_move_its_parent_s_cwd() {
 /// fixture's own, every inherited variable dropped, and `DYLD_INSERT_LIBRARIES`
 /// deliberately carried across.
 ///
-/// This is the PRESERVE arm, and it is the only arm. It differs from the shipped
+/// This case preserves the loader setting. It differs from the shipped
 /// `a_forked_child_that_execs_a_different_binary_is_mediated_in_the_new_image`
 /// in exactly one respect, which is the respect that matters: that case's child
 /// `exec`s with the environment it inherited, so it measures that umbra re-arms
@@ -8477,16 +8476,8 @@ fn a_bare_forked_child_s_chdir_does_not_move_its_parent_s_cwd() {
 /// debugger port rather than read from the environment. So a controlled rebuild
 /// that keeps `DYLD_INSERT_LIBRARIES` keeps everything mediation depends on.
 ///
-/// **Why the bytes and not the presence of the name.** A stripped environment
-/// does not fail loudly here, and that is the measured shape rather than a
-/// guess: the tracer re-plants every `TRACED_STUBS` breakpoint after an exec
-/// unconditionally, so the child's `open` would still route and still return a
-/// virtual descriptor, while `write` reaches umbra through the interposer and
-/// nowhere else -- so it would carry a number the kernel does not own and be
-/// refused `EBADF`, leaving `<path>.exec` **created and empty**. Presence alone
-/// would therefore pass against the very thing this case is about. The bytes
-/// are the discriminator, and they can only be there if the interposer was live
-/// in the rebuilt image.
+/// Check bytes because creating an object does not prove a write reached the
+/// store. The routed_exec_env cases separately check a missing setting.
 #[test]
 fn an_exec_with_a_rebuilt_environment_keeps_the_child_mediated() {
     if declared_probe().is_some() {
@@ -8521,10 +8512,7 @@ fn an_exec_with_a_rebuilt_environment_keeps_the_child_mediated() {
     assert_eq!(
         written.as_slice(),
         b"execenv",
-        "the exec'd image's write did not reach the store. An EMPTY object here \
-         is the strip-arm shape -- the interposer absent from the new image, its \
-         `write` refused `EBADF` by the kernel -- which would mean the rebuild \
-         dropped `DYLD_INSERT_LIBRARIES` after all: {:?}",
+        "the new image's write did not reach the store: {:?}",
         String::from_utf8_lossy(&written)
     );
 
@@ -10754,9 +10742,10 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #483, single_thread and both arms match b8e223a0 byte for byte.
     // The added SETFD check applies only to interposer traps. The native
     // helper still wrote and the routed run refused before the child wrote.
+    // For #490, single_thread and both complete arms match 46f62a11.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("019e00762f3b64b72053fdda6ff7c9f286b54b6c49065d94d6338670aa17445d"),
+        Some("cccfdc8f7cfb7899db3f9bf0294dc6cee392d095c8bc588f1e5e55487c74848a"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

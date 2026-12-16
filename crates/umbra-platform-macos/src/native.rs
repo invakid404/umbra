@@ -566,6 +566,7 @@ enum ReturnKind {
     /// `x16 = UMBRA_TRAP_NUMBER` that nothing covered, and the run died on an
     /// undecoded `SIGSYS`. That is the #116 shape, reached from a new direction.
     Exec {
+        scratch: Vec<u64>,
         restore: Option<[u64; 4]>,
         twin: PathBuf,
     },
@@ -860,9 +861,8 @@ struct LiveSession {
     /// **It used to be the launch target, assigned once and never reassigned,
     /// and that was the exec gap.** `exec` replaces the address space, so the
     /// interposer arrives in the new image mapped and inert -- dyld re-loads it,
-    /// because `DYLD_INSERT_LIBRARIES` rides in `envp` and survives the exec,
-    /// and re-runs its constructor, which leaves `__DATA,__umbra_arm` back at
-    /// zeroes. umbra must re-arm it. Comparing against a fixed launch target
+    /// using the entry the caller passed or routed exec restored. The new
+    /// control block starts at zero. Umbra must re-arm it. Comparing against a fixed launch target
     /// meant it re-armed only when the exec'd image *was* that target, so a
     /// child that exec'd anything else took the "this run routes nothing" arm
     /// below: no trap sites breakpointed, no control block written, and its
@@ -4347,9 +4347,14 @@ impl MacosTraceBackend {
             // `..`, so that a later edit adding a use for it has to decide what
             // a *failed* exec means for it rather than inheriting an answer.
             ReturnKind::Exec {
-                twin: _candidate, ..
+                twin: _candidate,
+                scratch,
+                ..
             } => {
-                self.sessions[index].continue_run()?;
+                for address in scratch {
+                    s.rsp.ok(&format!("_m{address:x}"))?;
+                }
+                s.continue_run()?;
             }
         }
         Ok(())
@@ -4490,7 +4495,7 @@ impl MacosTraceBackend {
                     Some(&self.ledger),
                     self.local_development,
                 )?;
-                self.start_twin(index, thread, regs, twin, None)?;
+                self.start_twin(index, thread, regs, twin, None, deadline)?;
             }
             // A breakpoint fired for a number no row in `abi::TRACED_STUBS`
             // issues, and that is umbra's own wiring fault rather than anything
@@ -4510,20 +4515,39 @@ impl MacosTraceBackend {
         mut regs: RegisterSet,
         twin: PathBuf,
         argv: Option<script::Vectors>,
+        deadline: Instant,
     ) -> Result<()> {
         let number = get(&regs, 16)?;
         let slot = abi::path_slot(number)?;
         if number == 244 && get(&regs, 2)? != 0 {
             return self.capture_spawn(index, thread, regs, twin, argv);
         }
-        let restore = if let Some(argv) = argv {
+        let ordinary = number != 244 && argv.is_none() && self.routed_group;
+        let s = &mut self.sessions[index];
+        let data = if ordinary {
+            let lib = &self
+                .interposer
+                .as_ref()
+                .ok_or_else(|| unsupported("missing routed interposer"))?
+                .0;
+            script::ordinary(&mut &*s.task, &regs, lib, deadline)?
+        } else {
+            None
+        };
+        // Keep the new environment and path in their own blocks. On an exec
+        // error the caller keeps its old scratch and we release only these.
+        let previous = data.as_ref().map(|_| std::mem::take(&mut *s.scratch));
+        let restore = if let Some(data) = data {
+            let saved = script::Vectors::save(&regs)?;
+            set(&mut regs, 2, script::install(s, &data)?)?;
+            Some(saved)
+        } else if let Some(argv) = argv {
             let saved = script::Vectors::save(&regs)?;
             argv.apply(&mut regs, if number == 244 { 3 } else { 1 })?;
             Some(saved)
         } else {
             None
         };
-        let s = &mut self.sessions[index];
         let mut bytes = twin.as_os_str().as_bytes().to_vec();
         bytes.push(0);
         set(&mut regs, slot, s.allocate(&bytes)?)?;
@@ -4553,8 +4577,26 @@ impl MacosTraceBackend {
             // Not `s.twin = twin` -- see `ReturnKind::Exec`. The image
             // this session runs may not move until an exec has actually
             // happened, and at this entry it has not.
+            let scratch = if let Some(previous) = previous {
+                std::mem::replace(&mut *s.scratch, previous)
+                    .into_iter()
+                    .map(|block| block.0)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if ordinary {
+                script::check_time(deadline)?;
+            }
             s.set_regs(thread, &regs)?;
-            s.return_stop(thread, ReturnKind::Exec { twin, restore })?;
+            s.return_stop(
+                thread,
+                ReturnKind::Exec {
+                    twin,
+                    restore,
+                    scratch,
+                },
+            )?;
         }
         Ok(())
     }

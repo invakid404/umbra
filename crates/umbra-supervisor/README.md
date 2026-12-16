@@ -461,6 +461,11 @@ into the new image (#487). After admission the sweep releases the bindings. A fa
 exec leaves the old image and its marks in place. The public write and restore sequence is tested;
 libc-internal writes and concurrent replacement are outside that result.
 
+For ordinary routed exec the platform restores a missing loader setting
+before the image changes. The supervisor still checks the run's view and
+accounts for children. Neither form of spawn gets this repair. If the new
+image lacks the interposer, the loaded-image check stops the run.
+
 **The ordering contract a shared position depends on.** A routed operation reads
 the position at its entry and advances it at its exit, after the outcome is
 observed, so nothing may be dispatched between the two. The macOS backend

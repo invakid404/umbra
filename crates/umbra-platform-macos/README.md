@@ -391,6 +391,13 @@ The M1 mechanisms named in the tracker spec are all present:
    through the run. The first program and sandbox bootstrap still need
    executable images.
 
+   For an ordinary routed exec, the same deadline covers the twin lookup
+   and installation of a missing loader setting. Umbra uses the published
+   interposer even on a twin cache hit. It leaves one exact entry alone,
+   refuses conflicts, duplicates and insertion beyond `ARG_MAX`, and leaves
+   unreadable vectors to the kernel. A failed exec restores the saved
+   argument registers and releases the repair's scratch blocks.
+
    The `#!` line ends at LF or `#` in that window. Spaces and tabs split
    the interpreter and arguments. Umbra passes those words, the requested
    path (even through a link), then the caller's arguments after `argv[0]`.
@@ -454,7 +461,9 @@ The M1 mechanisms named in the tracker spec are all present:
 9. **Userspace-routing interposer**: `interpose/umbra_interpose.c`, compiled
    universal (arm64 + arm64e) by `build.rs`, embedded in this binary and
    published into the twin cache at launch. `LaunchPolicy::interpose` loads it
-   into the target image through `DYLD_INSERT_LIBRARIES`;
+   into the target image through `DYLD_INSERT_LIBRARIES`. After a reset,
+   ordinary routed exec makes this setting visible again. Plain and packed
+   spawn still rely on the caller passing it. A missing mapping stops the run.
    `LaunchPolicy::descriptor_limit` fences `RLIMIT_NOFILE` soft *and* hard before
    the exec. The library ships **inert** and is switched on by
    `Session::arm_interposer`, which writes its `__DATA,__umbra_arm` control block

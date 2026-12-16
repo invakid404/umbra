@@ -44,7 +44,12 @@ int main(int argc, char **argv) {
             read(fd, &c, 1) != 1 || c != 'A') return 5;
         if (fd != 17) close(fd);
         execve(writer, args, empty);
-        if (strcmp(mode, "failed") || errno != EACCES ||
+        if (strcmp(mode, "failed") || errno != EACCES) return 6;
+        // A bad environment must reach the kernel unchanged. Use the executable
+        // caller for this check, not the image with execute permission removed.
+        char *bad[] = {(char *)1, NULL};
+        execve(argv[0], args, bad);
+        if (errno != EFAULT ||
             fcntl(17, F_GETFD) != FD_CLOEXEC || read(17, &c, 1) != 1 || c != 'B') return 6;
         argv[1] = "writer";
         return main(argc, argv);
