@@ -1861,6 +1861,10 @@ impl Session {
             eprintln!("fork: forced SIGCHLD inside window result={result}");
             assert_eq!(result, 0);
         }
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::pause(self, thread, &regs)? {
+            return Ok(());
+        }
         self.continue_thread(thread)
     }
     fn install(&mut self) -> Result<()> {
@@ -4090,6 +4094,10 @@ impl MacosTraceBackend {
             task: child.id,
             thread: child.thread,
         };
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::selected() {
+            eprintln!("routed: enrolled child={}", self.sessions.len());
+        }
         self.sessions.push(child);
         let child_index = self.sessions.len() - 1;
         #[cfg(feature = "shutdown-witness")]
@@ -4379,6 +4387,22 @@ impl MacosTraceBackend {
         // own sites. Installation must finish arming before dispatch resumes.
         let session = &self.sessions[index];
         let delivery = entry_delivery(&regs, session.interposer.is_some(), &session.breaks)?;
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::selected() && number == 0x554d4252 {
+            assert!(session.interposer.is_some());
+            eprintln!(
+                "routed: op={} task={} exec={} held={} fd={}",
+                get(&regs, 0)?,
+                index,
+                session.exec_generation,
+                self.sessions[0].parked.len(),
+                if get(&regs, 0)? == 1 {
+                    0
+                } else {
+                    get(&regs, 1)?
+                }
+            );
+        }
         match delivery {
             // Filesystem calls the caller decodes, rewrites and observes, plus
             // umbra's own routing trap.
@@ -4440,6 +4464,14 @@ impl MacosTraceBackend {
                 let ready = children.iter().any(|i| self.sessions[*i].done);
                 let plan = wait_plan(wanted, get(&regs, 2)?, !children.is_empty(), ready);
                 let s = &mut self.sessions[index];
+                #[cfg(all(test, feature = "test-park-order"))]
+                if self.routed_group && s.parked.contains_key(&thread) {
+                    assert_eq!(children, vec![1]);
+                    assert_eq!(s.parked[&thread].child, 1);
+                    assert_eq!(ready, s.parked[&thread].ready);
+                    eprintln!("routed: wrong dispatch case={:?} owner={} child={wanted} ready={ready} pending={} plan={}",std::thread::current().name(),thread.0.native_id,s.pending.len(),if matches!(plan,WaitPlan::Park){"Park"}else{"Native"});
+                    panic!("saved owner re-entered wait dispatch");
+                }
                 match plan {
                     WaitPlan::Unsupported => {
                         return Err(unsupported(
@@ -4466,6 +4498,17 @@ impl MacosTraceBackend {
                             wanted,
                             get(&regs, 2)? as u32
                         );
+                        #[cfg(feature = "test-park-order")]
+                        if park::fixture::selected() {
+                            assert!(self.routed_group && s.interposer.is_some());
+                            assert!(image_path(s.id.0.native_id as i32)?.ends_with("routed-park"));
+                            eprintln!(
+                                "routed: fixture={} caller={} child={wanted} options={}",
+                                std::env::var("UMBRA_PARK_TEST").unwrap(),
+                                thread.0.native_id,
+                                get(&regs, 2)?
+                            );
+                        }
                         if park::admits(self.local_development, number, wanted, get(&regs, 2)?) {
                             return s.park_wait(thread, &children, &regs);
                         }
@@ -4474,6 +4517,13 @@ impl MacosTraceBackend {
                             crate::ownership::Owned::new(children, s.id.0.native_id, "waiting");
                         #[cfg(feature = "signal-witness")]
                         s.signal_probe("park")?;
+                        #[cfg(feature = "test-park-order")]
+                        if park::fixture::selected() && park::test("single") {
+                            assert_eq!(&s.waiting[..], &[1]);
+                            eprintln!("routed: singleton waiting child={wanted}");
+                            // SAFETY: the direct fixture child blocks SIGUSR2 for sigwait.
+                            assert_eq!(unsafe { libc::kill(wanted, libc::SIGUSR2) }, 0);
+                        }
                     }
                     WaitPlan::Native => s.return_stop(thread, ReturnKind::Wait)?,
                 }
@@ -4660,6 +4710,10 @@ impl MacosTraceBackend {
             // tracee is still a zombie someone has yet to reap.
             let _ = s.barrier();
             if s.parent.is_some() {
+                #[cfg(feature = "test-park-order")]
+                if park::fixture::selected() {
+                    eprintln!("routed: retiring child={index}");
+                }
                 s.retirement = Some(crate::retirement::Retirement::new(crate::clock::now()));
             }
             if let Some(parent) = s.parent {
@@ -6732,6 +6786,10 @@ impl TraceBackend for MacosTraceBackend {
                         // No sibling could have overwritten this slot.
                         let parked = self.sessions[i].thread;
                         self.sessions[i].return_stop(parked, ReturnKind::Wait)?;
+                        #[cfg(feature = "test-park-order")]
+                        if park::fixture::selected() {
+                            eprintln!("routed: singleton cleared session wait");
+                        }
                     }
                     continue;
                 }
@@ -6993,7 +7051,23 @@ impl TraceBackend for MacosTraceBackend {
                     let pin = open.pin(command.thread, regs)?;
                     s.set_regs(command.thread, &pin)?;
                 }
-                s.return_stop(command.thread, ReturnKind::Syscall)
+                s.return_stop(command.thread, ReturnKind::Syscall)?;
+                #[cfg(feature = "test-park-order")]
+                if park::fixture::PAUSED.replace(false) {
+                    let a = *s.parked.keys().next().unwrap();
+                    let saved = s.parked[&a].call;
+                    eprintln!("routed: injecting T14 pending=1 ready=false");
+                    self.stop(i, format!("T14thread:{:x};", a.0.native_id), false)?;
+                    let s = &self.sessions[i];
+                    assert!(
+                        !s.stopped
+                            && s.pending.len() == 1
+                            && s.pending.contains_key(&command.thread)
+                    );
+                    assert_eq!(s.parked[&a].call, saved);
+                    eprintln!("routed: window continued with saved owner intact");
+                }
+                Ok(())
             } else {
                 // Attributed to the thread the caller is answering for, not to
                 // whoever stopped last, for the reason [`Pending::thread`]
@@ -8450,9 +8524,14 @@ mod tests {
             .starts_with("lets=&mutself.sessions[index];s.single_thread(number)?;letmutrestore="));
         let policy = parked.split_once("if park::admits").unwrap();
         assert!(!policy.0.contains("return "));
-        assert!(compact(policy.1).starts_with("(self.local_development,number,wanted,get(&regs,2)?){returns.park_wait(thread,&children,&regs);}s.single_thread(number)?;s.waiting="));
+        let branch = compact(policy.1);
+        eprintln!("routed: checking local Park, routed sibling proof and singleton fallback");
+        assert!(branch.starts_with("(self.local_development,number,wanted,get(&regs,2)?){returns.park_wait(thread,&children,&regs);}ifpark::admits(self.routed_group,number,wanted,get(&regs,2)?){ifs.routed_siblings(thread)?{returns.park_wait(thread,&children,&regs);}}else{s.single_thread(number)?;}s.waiting="));
+        let completion = compact(production());
+        assert!(completion.contains("self.sessions[i].waiting.clear();"));
+        assert!(completion.contains("letparked=self.sessions[i].thread;self.sessions[i].return_stop(parked,ReturnKind::Wait)?;"));
         assert_eq!(production().matches("s.single_thread(number)?;").count(), 2);
-        assert_eq!(production().matches("s.park_wait(").count(), 1);
+        assert_eq!(production().matches("s.park_wait(").count(), 2);
     }
 
     #[cfg(feature = "test-park-order")]
@@ -8474,11 +8553,20 @@ mod tests {
                                 eprintln!("fork: mode={mode:?} interpose={interpose} call={number} pid={pid} options={options} admitted={admitted}");
                             }
                             assert_eq!(admitted, expected);
+                            let routed = crate::spawn::routed_group(mode, interpose);
+                            assert_eq!(
+                                super::park::admits(routed, number, pid, options),
+                                matches!(
+                                    (mode, interpose, number, pid, options),
+                                    (NfsClientFsync, true, 7, 42, 0 | 4294967296)
+                                )
+                            );
                         }
                     }
                 }
             }
         }
+        super::teardown_tests::routed::admission();
     }
 
     /// `SIGCHLD` is absorbed at a stop and `SIGSYS` is not, and the return gate

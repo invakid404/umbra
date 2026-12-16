@@ -1361,6 +1361,14 @@ fn launch_seeded(
     if let ["copy_swap", _, source] | ["no_mapping", source] = leading {
         command.env("UMBRA_COPY_INPUT", source);
     }
+    #[cfg(feature = "test-routed-park")]
+    if let ["routed", case] = leading {
+        if program.ends_with("routed-park") {
+            command
+                .env("UMBRA_PARK_HELPER", "routed-park")
+                .env("UMBRA_PARK_TEST", case);
+        }
+    }
     let output =
         if matches!(leading, ["writer" | "before", _]) && program.ends_with("umbra-host-map") {
             mapping_barrier(command, Path::new(leading[1]))
@@ -19853,4 +19861,170 @@ fn routed_exec_env_spawn() {
 #[test]
 fn routed_exec_env_deadline() {
     routed_exec_pair("deadline");
+}
+
+#[cfg(feature = "test-routed-park")]
+fn park_pair(case: &str, refusal: Option<&str>) {
+    let (host, port) = fixture().expect("routed park needs the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-park", "UMBRA_ROUTED_PARK");
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(root.join("control"))
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    let files = matches!(case, "exec_reply" | "competing");
+    if files {
+        assert_eq!(std::fs::read(root.join("control")).unwrap(), b"ABCD");
+    }
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    assert_workspace_pristine(&run);
+    assert!(!run.destination.exists());
+    assert_host_write_root_empty(&run);
+    assert_eq!(
+        std::fs::read(run.workspace.join("seed.txt")).unwrap(),
+        b"seed\n"
+    );
+    assert!(log.contains(&format!("routed: fixture={case} ")));
+    if let Some(reason) = refusal {
+        assert_eq!(run.status, Some(1));
+        assert!(log.contains(reason));
+        assert!(!log.contains("routed: wanted="));
+        return;
+    }
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    for mark in [
+        "routed: enrolled child=1",
+        "routed: retiring child=1",
+        "routed: finished ECHILD",
+    ] {
+        assert_eq!(log.matches(mark).count(), 1, "{mark}");
+    }
+    let answer = control
+        .lines()
+        .find(|line| line.starts_with("routed: wins="))
+        .unwrap();
+    assert!(log.contains(answer));
+    let owners = match case {
+        "single" => 0,
+        "competing" => 2,
+        _ => 1,
+    };
+    assert_eq!(log.matches("routed: saved child=1").count(), owners);
+    assert_eq!(log.matches("fork: resume waiter tid=").count(), owners);
+    assert_eq!(
+        log.matches("routed: injecting T14").count(),
+        usize::from(case == "exec_reply")
+    );
+    assert!(!log.contains("forced SIGCHLD inside window"));
+    if case == "single" {
+        assert_eq!(log.matches("routed: singleton waiting child=").count(), 1);
+        assert_eq!(
+            log.matches("routed: singleton cleared session wait")
+                .count(),
+            1
+        );
+        assert!(!log.contains("routed: disposition"));
+    } else {
+        assert!(log.contains("routed: disposition"));
+    }
+    if case == "change" {
+        assert!(log.contains("routed: sibling changed"));
+    }
+    if files {
+        let mut rest = log.as_str();
+        let mut require = |mark: &str| {
+            rest = rest
+                .split_once(mark)
+                .unwrap_or_else(|| panic!("missing {mark}"))
+                .1;
+        };
+        require("routed: saved child=1");
+        require("handler sibling=1 count=1");
+        require(&format!("op=3 task=0 exec=0 held={owners} fd=4096"));
+        if case == "exec_reply" {
+            require("injecting T14 pending=1 ready=false");
+            require("window continued with saved owner intact");
+        }
+        require("pipe read end closed after AB");
+        for (op, task) in [
+            (3, 1),
+            (4, 1),
+            (3, 0),
+            (4, 0),
+            (2, 0),
+            (1, 0),
+            (2, 0),
+            (4, 0),
+            (1, 1),
+            (2, 1),
+            (4, 1),
+        ] {
+            require(&format!("op={op} task={task} exec={task} held={owners} "));
+        }
+        require("exec inherited C reopen ABCD");
+        assert!(log.contains("sibling AB D close EBADF reopen ABCD"));
+        assert_eq!(
+            read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+            b"ABCD"
+        );
+    }
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    assert!(journal_records_completion(&run));
+    let reopened = Command::new(binaries().join("umbra"))
+        .args(["resume", "--registry"])
+        .arg(&run.registry)
+        .arg("--workspace")
+        .arg(&run.workspace)
+        .arg("--state-dir")
+        .arg(&run.state)
+        .arg(run.run_id.0.to_string())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        reopened.status.success()
+            && String::from_utf8_lossy(&reopened.stderr).contains("requires no reconciliation")
+    );
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_single() {
+    park_pair("single", None);
+    eprintln!("\nrouted: routed_park_single verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_exec_reply() {
+    park_pair("exec_reply", None);
+    eprintln!("\nrouted: routed_park_exec_reply verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_competing() {
+    park_pair("competing", None);
+    eprintln!("\nrouted: routed_park_competing verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_disposition() {
+    for case in ["default", "caught", "change"] {
+        park_pair(case, None);
+    }
+    for case in ["ignored", "nocldwait"] {
+        park_pair(case, Some("park: SIGCHLD ignored or no-child-wait"));
+    }
+    park_pair("unavailable", Some("park: SIGCHLD action unavailable"));
+    eprintln!("\nrouted: routed_park_disposition verified");
 }

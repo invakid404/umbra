@@ -12,8 +12,8 @@ pub(super) fn admits(local: bool, number: u64, wanted: i32, options: u64) -> boo
 pub(super) struct Wait {
     pub(super) child: usize,
     pub(super) ready: bool,
-    exec: u64,
-    call: [u64; 6],
+    pub(super) exec: u64,
+    pub(super) call: [u64; 6],
 }
 
 fn call(regs: &RegisterSet) -> Result<[u64; 6]> {
@@ -66,6 +66,8 @@ impl Session {
         );
         #[cfg(feature = "signal-witness")]
         self.signal_probe("park")?;
+        #[cfg(feature = "test-park-order")]
+        fixture::saved(self, get(regs, 1)?, *child)?;
         self.continue_run()
     }
 
@@ -139,7 +141,7 @@ impl Session {
         Ok((cmd != "vCont").then_some(cmd))
     }
 
-    fn wake_waiter(&mut self, thread: ThreadId) -> Result<()> {
+    pub(super) fn wake_waiter(&mut self, thread: ThreadId) -> Result<()> {
         let wait = self
             .parked
             .remove(&thread)
@@ -239,4 +241,55 @@ impl MacosTraceBackend {
 pub(super) fn force_quiesce() -> bool {
     thread_local! { static FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     case("mt_park_quiesce_before_ready") && !FIRED.replace(true)
+}
+
+#[cfg(feature = "test-park-order")]
+pub(super) mod fixture {
+    use super::*;
+    thread_local! {
+        static PIPE: std::cell::Cell<Option<u64>> = const {std::cell::Cell::new(None)};
+        pub(crate) static PAUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    }
+    pub(crate) fn selected() -> bool {
+        case("routed-park")
+    }
+    pub(crate) fn saved(s: &mut Session, addr: u64, child: usize) -> Result<()> {
+        if !selected() {
+            return Ok(());
+        }
+        assert!(s.interposer.is_some());
+        let mut words = [0; 8];
+        s.task.read(addr + 4, &mut words)?;
+        assert_eq!(&words[..4], &[0; 4]);
+        if test("exec_reply") {
+            PIPE.set(Some(
+                u32::from_le_bytes(words[4..].try_into().unwrap()) as u64
+            ));
+        }
+        eprintln!("routed: saved child={child}");
+        s.write(addr + 4, &1i32.to_le_bytes())
+    }
+    pub(crate) fn pause(s: &Session, t: ThreadId, regs: &RegisterSet) -> Result<bool> {
+        if !selected()
+            || !test("exec_reply")
+            || PIPE.get().is_none()
+            || !matches!(get(regs, 16)?, 6 | 399)
+            || PIPE.get() != Some(get(regs, 0)?)
+        {
+            return Ok(false);
+        }
+        assert!(
+            s.interposer.is_some()
+                && s.stopped
+                && s.pending.len() == 1
+                && matches!(s.pending[&t].kind, ReturnKind::Syscall)
+        );
+        assert_eq!(s.parked.len(), 1);
+        assert!(!s.parked.contains_key(&t));
+        let w = s.parked.values().next().unwrap();
+        assert!(!w.ready && w.child == 1);
+        PIPE.set(None);
+        PAUSED.set(true);
+        Ok(true)
+    }
 }
