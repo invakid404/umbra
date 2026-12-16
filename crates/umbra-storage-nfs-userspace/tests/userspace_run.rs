@@ -19135,7 +19135,12 @@ fn session_case(case: &str, point: &str) {
     };
     let fenced = matches!(
         point,
-        "missing" | "disagree" | "no-connection-missing" | "connected-missing" | "sent-disagree"
+        "missing"
+            | "disagree"
+            | "no-connection-missing"
+            | "connected-missing"
+            | "sent-disagree"
+            | "sent-lost-missing"
     );
     sp.helper = PathBuf::from("routed");
     let mode = if matches!(case, "force" | "branch" | "split") {
@@ -19399,6 +19404,16 @@ fn routed_session_fault_sent_no_lookup() {
 #[test]
 fn routed_session_fault_sent_disagree() {
     session_case("new", "sent-disagree");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_session_fault_sent_lost() {
+    session_case("new", "sent-lost");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_session_fault_sent_lost_missing() {
+    session_case("new", "sent-lost-missing");
 }
 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
 #[test]

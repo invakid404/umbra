@@ -1060,6 +1060,31 @@ impl Session {
             }
             requested = true;
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            if moved_parent.is_some() {
+                if let Ok(point @ ("sent-lost" | "sent-lost-missing")) =
+                    std::env::var("UMBRA_SESSION_POINT").as_deref()
+                {
+                    // Complete the write, but lose the debugger before it
+                    // reads the child's PID. No attach stop can arrive.
+                    let tracer = rsp.tracer_pid();
+                    // SAFETY: our own unreaped debugger, no pointers.
+                    if unsafe { libc::kill(tracer, libc::SIGSTOP) } != 0 {
+                        return Err(error("probe", "cannot stop debugger"));
+                    }
+                    let limit = operation_deadline(deadline, Duration::from_secs(2));
+                    while !bsd_info(tracer).is_some_and(|p| p.pbi_status == libc::SSTOP) {
+                        if crate::clock::now() >= limit {
+                            return Err(error("probe", "debugger stop not observed"));
+                        }
+                        std::thread::yield_now();
+                    }
+                    rsp.send(&format!("vAttach;{pid:x}"))?;
+                    rsp.kill_tracer();
+                    fault(point)?;
+                    return Err(error("probe", "not triggered"));
+                }
+            }
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             if moved_parent.is_some()
                 && matches!(
                     std::env::var("UMBRA_SESSION_POINT").as_deref(),
@@ -1203,7 +1228,9 @@ impl Session {
             let guard = task.2;
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             let (guard, birth) = match std::env::var("UMBRA_SESSION_POINT").as_deref() {
-                Ok("missing" | "no-connection-missing" | "connected-missing") => (None, None),
+                Ok(
+                    "missing" | "no-connection-missing" | "connected-missing" | "sent-lost-missing",
+                ) => (None, None),
                 Ok("disagree" | "sent-disagree") => (guard.map(|(sec, us)| (sec, us ^ 1)), birth),
                 _ => (guard, birth),
             };
@@ -1236,6 +1263,8 @@ impl Session {
                     | "no-connection-missing"
                     | "connected-no-lookup"
                     | "attempt-no-lookup"
+                    | "sent-lost"
+                    | "sent-lost-missing"
                     | "sent-no-lookup")
             );
             if !received_stop {
