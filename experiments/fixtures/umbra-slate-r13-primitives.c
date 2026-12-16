@@ -107,9 +107,9 @@ int c13_main(int argc, const char **argv) {
     snprintf(fdtext,sizeof fdtext,"%d",fd);
   }
   if (result) snprintf(errtext,sizeof errtext,"%d",error);
-  int expected_exit=native||which==5?0:9;
-  int good=native||which==5 ? result==0 : result==-1 && error==EBADF;
-  if (native && which<=3 && unlocked!=0) good=0;
+  int expected_exit=native||which<=2||which==5?0:9;
+  int good=native||which<=2||which==5 ? result==0 : result==-1 && error==EBADF;
+  if (((native && which<=3)||which<=2) && unlocked!=0) good=0;
   if ((native && which==4)||which==5) if (unmapped!=0 || strcmp(memory,"true")) good=0;
   char sentinel[160], report[2048];
   snprintf(sentinel,sizeof sentinel,"C13-SENTINEL %s %s %s\n",id,mode,nonce);
