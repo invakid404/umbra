@@ -3,8 +3,11 @@
 Synchronous run composition and the debug-control event loop. Runtime
 dependencies include `umbra-core`, the five contracts, and, on macOS,
 `umbra-isolation` for managed process ownership. On macOS the supervisor
-uses `rustix` and `libc` to check long names in a local spawn's starting
-directory. It also uses `libc` for the open flags on a guarded host copy
+uses `rustix` and `libc` to check long names in a spawn's starting directory
+in local development without interposition and in routed NFS runs. The
+read-only lookup needs a host directory. If the directory exists only in
+the routed store, the walk refuses names longer than 255 bytes.
+The supervisor also uses `libc` for the open flags on a guarded host copy
 and `tempfile` to stage the bytes before recording intent.
 `umbra-storage-local` and `umbra-journal-file` are dev-dependencies: the
 integration tests bind a real overlay over real storage on tempdirs, and build a

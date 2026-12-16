@@ -93,7 +93,12 @@ Proof 1 runs the starting directory cases with the live NFS fixture and
 native comparison, independent NFS checks, host checks and writer reopen.
 
 The `routed_chdir_relative_reopen` child writes, closes and reads back its scratch file. The independent NFS client removes it after the writer reopens.
-On the NFS fixture, routed `unlinkat` of a run-created target stops the run after REMOVE because the server supplies no atomic change information.
+The removal experiment at `1ce29c54` routed bare `unlink` and `rmdir`.
+The fixture server removed the tested names but supplied no atomic change
+information, so the provider stopped the runs. We expect the same stop if
+`unlinkat` requires a pinned server REMOVE and the reply lacks that evidence.
+This follows from the shared storage check. The `unlinkat` control for #81
+refused a non-empty directory before REMOVE.
 
 Packed spawn uses the platform's exact reviewed layout contract: current
 26B131 plus the explicitly historical 25F80 exception, with all other profiles
