@@ -19235,8 +19235,10 @@ fn session_case(case: &str, point: &str) {
         );
         let (pid, start) = *ids.last().unwrap();
         if point == "no-connection-missing" {
-            assert!(!err.lines().any(|line| line.contains("tracee exit confirmed")
-                && line.contains(&format!("pid={pid} "))));
+            assert!(!err
+                .lines()
+                .any(|line| line.contains("tracee exit confirmed")
+                    && line.contains(&format!("pid={pid} "))));
         }
         assert!(!err.contains("no failure owner at attach"));
         if point == "end-success" {

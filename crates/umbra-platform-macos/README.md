@@ -180,8 +180,10 @@ request uses that combination. A starting directory and three pipe copies with
 A routed child in its own session and its descendants cannot rely on the
 run’s session sweep. While attaching, Umbra holds only that child out of the
 watchdog sweep. If attach fails, Umbra keeps the child’s reservation and any
-connection through teardown. It checks the two start observations before
-accepting exit evidence. Missing both or seeing a disagreement leaves the
+connection through teardown. If the process lookup fails before a debugger
+connects, Umbra checks the PID against the acquired task right before
+signalling the child. It checks the two start observations before accepting
+exit evidence. Missing both or seeing a disagreement leaves the
 writer fenced.
 
 There is one earlier gap for these routed children. If Umbra cannot reserve

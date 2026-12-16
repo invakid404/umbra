@@ -51,6 +51,15 @@ struct Task(
     Option<(u64, u64)>,
 );
 impl Task {
+    fn identifies(&self, pid: i32) -> bool {
+        unsafe extern "C" {
+            fn pid_for_task(task: u32, pid: *mut i32) -> i32;
+        }
+        let mut current = 0;
+        // SAFETY: this task owns the send right and current is writable.
+        unsafe { pid_for_task(self.0, &mut current) == 0 && current == pid }
+    }
+
     fn acquire_owned(pid: i32, slot: umbra_platform::shutdown::Reservation) -> Result<Self> {
         let mut task = match Self::acquire(pid) {
             Ok(task) => task,
@@ -1204,7 +1213,7 @@ impl Session {
         }
         if let Some(err) = failed {
             // Before vAttach there is no debugger to release the suspended
-            // child. Signal only the same birth under its stopped parent.
+            // child. The stopped creator cannot reap it and free its PID.
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             let unavailable = matches!(
                 std::env::var("UMBRA_SESSION_POINT").as_deref(),
@@ -1221,28 +1230,31 @@ impl Session {
                 } else {
                     info
                 };
-                if let (Some(start), Some(info)) = (session.birth, info) {
-                    let current = (info.pbi_start_tvsec, info.pbi_start_tvusec);
-                    if info.pbi_flags & PROC_FLAG_TRACED == 0
-                        && unenrolled_identity(
-                            moved_parent.unwrap(),
-                            Some(start),
-                            (info.pbi_ppid, current),
-                        )
-                        .is_ok()
-                    {
-                        // SAFETY: checked parent and birth above; no pointers.
-                        unsafe {
-                            // A successful signal replaces k for an unattached
-                            // child. The barrier still has to observe its exit.
-                            session.done = libc::kill(pid, libc::SIGKILL) == 0;
-                        }
+                let can_signal = match info {
+                    Some(info) => {
+                        info.pbi_flags & PROC_FLAG_TRACED == 0
+                            && (session.birth.is_some()
+                                || (session.live.is_none() && task.identifies(pid)))
+                            && unenrolled_identity(
+                                moved_parent.unwrap(),
+                                session.birth,
+                                (info.pbi_ppid, (info.pbi_start_tvsec, info.pbi_start_tvusec)),
+                            )
+                            .is_ok()
                     }
+                    // No debugger connection and no fresh process record:
+                    // check the PID against the right acquired at stopped start.
+                    None => session.live.is_none() && task.identifies(pid),
+                };
+                if can_signal {
+                    // SAFETY: checked task identity above; no pointers.
+                    session.done = unsafe { libc::kill(pid, libc::SIGKILL) == 0 };
                 }
             }
             if session.live.is_none() {
-                // No tracer was created. Keep the reservation through the
-                // same identity barrier and settlement used by Drop.
+                if !session.done {
+                    record_task_terminate(pid, task.kill());
+                }
                 session.torn_down = true;
                 let limit = crate::clock::now() + UNENROLLED_FORK_BOUND;
                 loop {
@@ -1250,7 +1262,13 @@ impl Session {
                         eprintln!("umbra-platform-macos: tracee exit confirmed: pid={pid} identity={:?} evidence={evidence:?}",session.birth);
                         break;
                     }
-                    if session.birth_untrusted
+                    // Let the child finish exiting under its original parent.
+                    // Without a trusted start this cannot settle the ledger.
+                    if (session.birth_untrusted
+                        && matches!(
+                            lookup(pid),
+                            Lookup::Absent | Lookup::Found { status: SZOMB, .. }
+                        ))
                         || crate::clock::now() >= session.cleanup_limit(limit)
                     {
                         break;
@@ -1260,9 +1278,17 @@ impl Session {
                 // Rescue a still-stopped child before its parent is released
                 // on a failing probe. The test rejects this intervention.
                 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
-                if unavailable && !session.done && bsd_info(pid).is_some_and(|p| p.pbi_status != SZOMB) {
+                if unavailable
+                    && bsd_info(pid).is_some_and(|p| {
+                        p.pbi_status != SZOMB
+                            && p.pbi_flags & PROC_FLAG_TRACED == 0
+                            && task.2 == Some((p.pbi_start_tvsec, p.pbi_start_tvusec))
+                            && Some(p.pbi_ppid as i32) == moved_parent
+                    })
+                {
                     eprintln!("routed: probe rescue pid={pid}");
-                    let _ = task.kill();
+                    // SAFETY: the probe checked birth and stopped parent above.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             } else {
                 // No resume was issued. A pending vAttach may still supply
