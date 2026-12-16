@@ -11038,7 +11038,9 @@ fn slate_spawn(case: &str) -> Option<SlateSpawn> {
     std::fs::create_dir_all(&evidence).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let group = case.starts_with("group-");
-    let program = if case.starts_with("session-") {
+    let program = if case.starts_with("exec-env-") {
+        fixture_binary(scratch.path(), "routed-exec", "UMBRA_ROUTED_EXEC_PATH")
+    } else if case.starts_with("session-") {
         fixture_binary(
             scratch.path(),
             "routed-session",
@@ -11069,7 +11071,7 @@ fn slate_spawn(case: &str) -> Option<SlateSpawn> {
     }
     std::fs::write(evidence.join("fixture-hashes.txt"), hashes).unwrap();
     Some(SlateSpawn {
-        session_fixture: case.starts_with("session-"),
+        session_fixture: case.starts_with("session-") || case.starts_with("exec-env-"),
         evidence,
         scratch,
         program,
@@ -19654,4 +19656,114 @@ fn routed_low_alias_failed_exec() {
 #[test]
 fn routed_low_alias_packed_survivor() {
     check_low_alias("packed_survivor", false);
+}
+
+fn routed_exec_pair(mode: &str) {
+    let Some(mut sp) = slate_spawn(&format!("exec-env-{mode}")) else {
+        return;
+    };
+    if mode == "deadline" {
+        sp.provider_environment
+            .push(("UMBRA_TEST_EXEC_LOOKUP_EXPIRED".into(), "1".into()));
+    }
+    sp.helper = if mode == "failed" {
+        unexecutable_image(sp.scratch.path())
+    } else {
+        sp.program.canonicalize().unwrap()
+    };
+    routed_session_count();
+    let (root, native) = slate_spawn_native(&sp, mode);
+    println!("routed: {mode} native exit {:?}", native.status.code());
+    assert!(native.status.success());
+    assert_eq!(std::fs::read(root.join("answer")).unwrap(), b"X");
+    let r = slate_spawn_routed(&sp, mode, &["answer"]);
+    routed_session_count();
+    let missing = r.run.stderr.contains("was never mapped into the tracee");
+    let image = if mode == "bash" { "Bash" } else { "writer" };
+    println!(
+        "routed: {mode} {image} missing interposer={} exit={:?} store={}",
+        u8::from(missing),
+        r.run.status,
+        u8::from(r.object("answer").is_some())
+    );
+    assert!(!r.run.workspace.join("answer").exists());
+    assert_eq!(
+        std::fs::read(r.run.workspace.join("seed.txt")).unwrap(),
+        b"ABCDEF"
+    );
+    assert_eq!(
+        std::fs::read_dir(r.run.workspace.join("target"))
+            .unwrap()
+            .count(),
+        0
+    );
+    slate_spawn_finish(&sp, &r);
+    slate_finish_cleanup();
+    let refusal = match mode {
+        "spawn" => Some("was never mapped into the tracee"),
+        "conflict" | "duplicate" => Some("conflicting exec interposer"),
+        "limit" => Some("exec interposer exceeds ARG_MAX"),
+        "deadline" => Some("script preparation timed out"),
+        _ => None,
+    };
+    if let Some(reason) = refusal {
+        assert_eq!(r.run.status, Some(1));
+        assert!(r.run.stderr.contains(reason), "expected {reason}");
+        assert_eq!(r.object("answer"), None);
+    } else {
+        assert_eq!(r.run.status, Some(0));
+        assert_eq!(r.object("answer"), Some(b"X".as_slice()));
+        assert!(String::from_utf8_lossy(&r.output.stdout).contains("insert=1"));
+    }
+    println!("routed: exec-env-{mode} checked=1");
+}
+
+#[test]
+fn routed_exec_env_direct() {
+    routed_exec_pair("direct");
+}
+
+#[test]
+fn routed_exec_env_bash() {
+    routed_exec_pair("bash");
+}
+
+#[test]
+fn routed_exec_env_exact() {
+    routed_exec_pair("exact");
+}
+
+#[test]
+fn routed_exec_env_conflict() {
+    routed_exec_pair("conflict");
+}
+
+#[test]
+fn routed_exec_env_duplicate() {
+    routed_exec_pair("duplicate");
+}
+
+#[test]
+fn routed_exec_env_limit() {
+    routed_exec_pair("limit");
+}
+
+#[test]
+fn routed_exec_env_failed() {
+    routed_exec_pair("failed");
+}
+
+#[test]
+fn routed_exec_env_alias() {
+    routed_exec_pair("alias");
+}
+
+#[test]
+fn routed_exec_env_spawn() {
+    routed_exec_pair("spawn");
+}
+
+#[test]
+fn routed_exec_env_deadline() {
+    routed_exec_pair("deadline");
 }

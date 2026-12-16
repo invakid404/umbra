@@ -357,6 +357,16 @@ impl MacosTraceBackend {
                 Some(&self.ledger),
                 self.local_development,
             )?;
+            // Proof 1 can spend the remaining lookup budget without a sleep.
+            #[cfg(feature = "shutdown-witness")]
+            let deadline = if self.routed_group
+                && std::env::var_os("UMBRA_TEST_EXEC_LOOKUP_EXPIRED").is_some()
+            {
+                Instant::now()
+            } else {
+                deadline
+            };
+            let _ = deadline;
             return self.start_twin(index, thread, regs, twin, None);
         }
         let line = match &file {

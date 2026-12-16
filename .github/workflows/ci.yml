@@ -1849,6 +1849,9 @@ jobs:
           if [ "$status" -ne 0 ]; then
             echo "::error::Proof 1 tests failed (exit $status). The later test steps still run; 'Fail the job if Proof 1 tests failed' fails the job."
           fi
+          for mode in direct bash exact conflict duplicate limit failed alias spawn deadline; do
+            grep -F "routed: exec-env-$mode checked=1" "$proof" || exit 1
+          done
           # A fixture guard can return without exercising a caller. Require
           # the markers printed only after the child and store checks.
           for case in first_try alias_lifetime fork_lifetime modes refusal C13-01 C13-02; do
