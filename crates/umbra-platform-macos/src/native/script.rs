@@ -92,7 +92,7 @@ struct Expansion {
     args: Vec<u8>,
     env: Option<Vec<u8>>,
 }
-fn install(s: &mut Session, data: &[u8]) -> Result<u64> {
+pub(super) fn install(s: &mut Session, data: &[u8]) -> Result<u64> {
     let address = s.allocate(data)?;
     let mut pointers = Vec::new();
     let mut offset = 0;
@@ -109,7 +109,7 @@ fn install(s: &mut Session, data: &[u8]) -> Result<u64> {
     s.allocate(&pointers)
 }
 
-fn check_time(deadline: Instant) -> Result<()> {
+pub(super) fn check_time(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
         return Err(error("watchdog", "script preparation timed out"));
     }
@@ -175,6 +175,87 @@ fn vector(
     }
 }
 
+fn ensure_insert(
+    mut vars: Vec<Vec<u8>>,
+    insert: Option<&Path>,
+    budget: usize,
+    ordinary: bool,
+) -> Result<Option<Vec<u8>>> {
+    let mut env_data = None;
+    if let Some(lib) = insert {
+        let prefix = format!("{}=", interpose::INSERT_VARIABLE);
+        let mut entry = prefix.as_bytes().to_vec();
+        entry.extend_from_slice(lib.as_os_str().as_bytes());
+        let mut found = false;
+        for var in &vars {
+            if var.starts_with(prefix.as_bytes()) {
+                if found || *var != entry {
+                    return Err(unsupported(if ordinary {
+                        "conflicting exec interposer"
+                    } else {
+                        "conflicting interpreter interposer"
+                    }));
+                }
+                found = true;
+            }
+        }
+        if !found {
+            // Ordinary exec still has to read argv. If the original vectors
+            // already exceed ARG_MAX, the caller must get the kernel's E2BIG.
+            if !ordinary && budget < entry.len() + 9 {
+                return Err(unsupported("interpreter environment exceeds ARG_MAX"));
+            }
+            vars.push(entry);
+            let mut bytes = Vec::new();
+            for var in vars {
+                bytes.extend(var);
+                bytes.push(0);
+            }
+            env_data = Some(bytes);
+        }
+    }
+    Ok(env_data)
+}
+
+// Only ordinary routed exec reaches here. Leave unreadable vectors to the
+// kernel; a spent lookup budget, however, must still stop the run.
+pub(super) fn ordinary(
+    memory: &mut dyn TraceMemory,
+    regs: &RegisterSet,
+    lib: &Path,
+    deadline: Instant,
+) -> Result<Option<Vec<u8>>> {
+    check_time(deadline)?;
+    // SAFETY: sysconf reads a scalar system limit without pointer arguments.
+    let mut budget = usize::try_from(unsafe { libc::sysconf(libc::_SC_ARG_MAX) })
+        .map_err(|_| unsupported("ARG_MAX unavailable"))?;
+    let env = get(regs, 2)?;
+    let vars = if env == 0 {
+        budget = budget
+            .checked_sub(8)
+            .ok_or_else(|| unsupported("environment exceeds ARG_MAX"))?;
+        vec![]
+    } else if let Ok(vars) = vector(memory, env, &mut budget, deadline) {
+        vars
+    } else {
+        check_time(deadline)?;
+        return Ok(None);
+    };
+    // An exact entry needs no argv read or scratch space.
+    let Some(data) = ensure_insert(vars, Some(lib), budget, true)? else {
+        return Ok(None);
+    };
+    if vector(memory, get(regs, 1)?, &mut budget, deadline).is_err() {
+        check_time(deadline)?;
+        return Ok(None);
+    }
+    if budget < lib.as_os_str().as_bytes().len() + interpose::INSERT_VARIABLE.len() + 10 {
+        return Err(unsupported("exec interposer exceeds ARG_MAX"));
+    }
+    check_time(deadline)?;
+    Ok(Some(data))
+}
+
 fn expand(
     memory: &mut dyn TraceMemory,
     argv: u64,
@@ -189,7 +270,7 @@ fn expand(
         .map_err(|_| unsupported("ARG_MAX unavailable"))?;
     let args = vector(memory, argv, &mut budget, deadline)?;
     let first = args.first().ok_or_else(|| unsupported("empty argv"))?;
-    let mut vars = if env != 0 {
+    let vars = if env != 0 {
         vector(memory, env, &mut budget, deadline)?
     } else {
         budget = budget
@@ -212,33 +293,7 @@ fn expand(
     }
     // A caller can supply a fresh environment. Only the run's published
     // interposer may be inserted into a routed interpreter.
-    let mut env_data = None;
-    if let Some(lib) = insert {
-        let prefix = format!("{}=", interpose::INSERT_VARIABLE);
-        let mut entry = prefix.as_bytes().to_vec();
-        entry.extend_from_slice(lib.as_os_str().as_bytes());
-        let mut found = false;
-        for var in &vars {
-            if var.starts_with(prefix.as_bytes()) {
-                if found || *var != entry {
-                    return Err(unsupported("conflicting interpreter interposer"));
-                }
-                found = true;
-            }
-        }
-        if !found {
-            if budget < entry.len() + 9 {
-                return Err(unsupported("interpreter environment exceeds ARG_MAX"));
-            }
-            vars.push(entry);
-            let mut bytes = Vec::new();
-            for var in vars {
-                bytes.extend(var);
-                bytes.push(0);
-            }
-            env_data = Some(bytes);
-        }
-    }
+    let env_data = ensure_insert(vars, insert, budget, false)?;
     Ok(Expansion {
         args: data,
         env: env_data,
@@ -357,7 +412,16 @@ impl MacosTraceBackend {
                 Some(&self.ledger),
                 self.local_development,
             )?;
-            return self.start_twin(index, thread, regs, twin, None);
+            // Proof 1 can spend the remaining lookup budget without a sleep.
+            #[cfg(feature = "shutdown-witness")]
+            let deadline = if self.routed_group
+                && std::env::var_os("UMBRA_TEST_EXEC_LOOKUP_EXPIRED").is_some()
+            {
+                Instant::now()
+            } else {
+                deadline
+            };
+            return self.start_twin(index, thread, regs, twin, None, deadline);
         }
         let line = match &file {
             File::Denied => return answer(&mut self.sessions[index], regs, libc::EACCES),
@@ -454,7 +518,7 @@ impl MacosTraceBackend {
                 .transpose()
                 .map_err(context)?,
         };
-        self.start_twin(index, thread, regs, twin, Some(argv))
+        self.start_twin(index, thread, regs, twin, Some(argv), deadline)
             .map_err(context)
     }
 }

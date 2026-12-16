@@ -107,17 +107,8 @@
 //       through the debugger port instead. So the preserved set is a set of one,
 //       and this case rebuilds everything else.
 //
-//       WHAT THIS CASE DOES NOT MEASURE. It does not strip the variable. The
-//       strip arm is a separate slice and is deliberately not built here; what
-//       a stripped environment does is already recorded, measured, in
-//       `a_forked_child_that_execs_a_different_binary_is_mediated_in_the_new_image`
-//       -- the tracer re-plants every `TRACED_STUBS` breakpoint after an exec
-//       unconditionally, so the child's `open` still routes and still returns a
-//       VIRTUAL descriptor, while `write` and `close` reach umbra through the
-//       interposer and nowhere else and so reach the kernel with a number it
-//       does not own, which answers `EBADF`. The object is created and left
-//       EMPTY and nothing reaches the host. That is fail-closed, and it is the
-//       reason this fixture has no strip case to add.
+//       The routed-exec fixture separately checks ordinary exec with no
+//       insertion setting. Umbra restores it before the new image starts.
 //
 // NO STDIO, DELIBERATELY, for `umbra-userspace-toy.c:21-27`'s reason: the verdict
 // travels in the exit status alone, plus the bytes the harness reads back out of
@@ -174,9 +165,10 @@
 //       initial routed open, the `pipe`, or -- for `execenv` -- the helper path
 //       missing from this process's own environment. NOT the interposer
 //       variable: `case_execenv` tolerates its absence by design, because the
-//       unrouted host control runs with no inserted library at all, and the
-//       harness's byte assertion is what tells the preserve arm from the strip
-//       arm. Only `UMBRA_LIFECYCLE_HELPER` has a `None` arm that returns 171.
+//       unrouted host control runs with no inserted library at all. The byte
+//       check shows the write reached the store whether the caller preserved
+//       the setting or Umbra restored it. Only `UMBRA_LIFECYCLE_HELPER` has
+//       a `None` arm that returns 171.
 //  172  stage (a): the parent's first write failed
 //  173  stage (b): `fork` failed
 //  174  stage (c): the child's work failed -- its write on the inherited
@@ -611,7 +603,7 @@ fn case_cwdsplit(destination: &Path) -> i32 {
 /// Case (VI): a forked child `exec`s with an environment it rebuilt from
 /// nothing, keeping only the variable mediation needs.
 ///
-/// The preserve arm, and the only arm; see WHAT THIS CASE DOES NOT MEASURE.
+/// Keep the insertion setting while rebuilding the rest of the environment.
 fn case_execenv(destination: &Path) -> i32 {
     if !write_file(&sentinel(destination, ".execenvlive"), b"execenv") {
         return 171;
@@ -625,14 +617,8 @@ fn case_execenv(destination: &Path) -> i32 {
     };
     // PRESERVED IF PRESENT, and absent without complaint if it is not -- which
     // is the host control's case, where nothing inserted a library at all.
-    // Requiring it here would fail the unrouted control for a reason that says
-    // nothing about umbra, and it would buy no safety: if the variable were
-    // missing in a ROUTED run the rebuild would preserve nothing, the exec'd
-    // image would carry no interposer, and its `write` would reach the kernel
-    // with a virtual descriptor number and be refused `EBADF` -- leaving
-    // `<path>.exec` created and EMPTY. So the harness's byte assertion already
-    // tells the preserve arm from the strip arm, and it does it on evidence
-    // rather than on a precondition this process asserted about itself.
+    // The byte check proves the write reached the store, not which process
+    // supplied the setting.
     let inserted = std::env::var_os(INSERT_VARIABLE);
     let produced = sentinel(destination, ".exec");
 

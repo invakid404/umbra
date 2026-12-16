@@ -2434,9 +2434,8 @@ fn a_routed_descriptor_survives_a_fork_and_the_child_s_write_reaches_the_store()
 ///
 /// `exec` is not `fork`. `fork` copies the address space, so the interposer
 /// arrives in the child already armed and umbra must *not* re-arm it. `exec`
-/// replaces the address space: dyld re-loads the interposer, because
-/// `DYLD_INSERT_LIBRARIES` rides in `envp` and survives the exec, and it re-runs
-/// its constructor -- so the library arrives mapped and **inert**, with its
+/// replaces the address space. This caller passes the insertion setting;
+/// ordinary routed exec also restores a missing one. The library starts inert, with its
 /// `__DATA,__umbra_arm` control block back to zeroes. umbra has to arm it again,
 /// exactly as it arms the launch target's.
 ///
@@ -8462,7 +8461,7 @@ fn a_bare_forked_child_s_chdir_does_not_move_its_parent_s_cwd() {
 /// fixture's own, every inherited variable dropped, and `DYLD_INSERT_LIBRARIES`
 /// deliberately carried across.
 ///
-/// This is the PRESERVE arm, and it is the only arm. It differs from the shipped
+/// This case preserves the loader setting. It differs from the shipped
 /// `a_forked_child_that_execs_a_different_binary_is_mediated_in_the_new_image`
 /// in exactly one respect, which is the respect that matters: that case's child
 /// `exec`s with the environment it inherited, so it measures that umbra re-arms
@@ -8477,16 +8476,8 @@ fn a_bare_forked_child_s_chdir_does_not_move_its_parent_s_cwd() {
 /// debugger port rather than read from the environment. So a controlled rebuild
 /// that keeps `DYLD_INSERT_LIBRARIES` keeps everything mediation depends on.
 ///
-/// **Why the bytes and not the presence of the name.** A stripped environment
-/// does not fail loudly here, and that is the measured shape rather than a
-/// guess: the tracer re-plants every `TRACED_STUBS` breakpoint after an exec
-/// unconditionally, so the child's `open` would still route and still return a
-/// virtual descriptor, while `write` reaches umbra through the interposer and
-/// nowhere else -- so it would carry a number the kernel does not own and be
-/// refused `EBADF`, leaving `<path>.exec` **created and empty**. Presence alone
-/// would therefore pass against the very thing this case is about. The bytes
-/// are the discriminator, and they can only be there if the interposer was live
-/// in the rebuilt image.
+/// Check bytes because creating an object does not prove a write reached the
+/// store. The routed_exec_env cases separately check a missing setting.
 #[test]
 fn an_exec_with_a_rebuilt_environment_keeps_the_child_mediated() {
     if declared_probe().is_some() {
@@ -8521,10 +8512,7 @@ fn an_exec_with_a_rebuilt_environment_keeps_the_child_mediated() {
     assert_eq!(
         written.as_slice(),
         b"execenv",
-        "the exec'd image's write did not reach the store. An EMPTY object here \
-         is the strip-arm shape -- the interposer absent from the new image, its \
-         `write` refused `EBADF` by the kernel -- which would mean the rebuild \
-         dropped `DYLD_INSERT_LIBRARIES` after all: {:?}",
+        "the new image's write did not reach the store: {:?}",
         String::from_utf8_lossy(&written)
     );
 
@@ -10754,9 +10742,10 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #483, single_thread and both arms match b8e223a0 byte for byte.
     // The added SETFD check applies only to interposer traps. The native
     // helper still wrote and the routed run refused before the child wrote.
+    // For #490, single_thread and both complete arms match 46f62a11.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("019e00762f3b64b72053fdda6ff7c9f286b54b6c49065d94d6338670aa17445d"),
+        Some("cccfdc8f7cfb7899db3f9bf0294dc6cee392d095c8bc588f1e5e55487c74848a"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -11038,7 +11027,9 @@ fn slate_spawn(case: &str) -> Option<SlateSpawn> {
     std::fs::create_dir_all(&evidence).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let group = case.starts_with("group-");
-    let program = if case.starts_with("session-") {
+    let program = if case.starts_with("exec-env-") {
+        fixture_binary(scratch.path(), "routed-exec", "UMBRA_ROUTED_EXEC_PATH")
+    } else if case.starts_with("session-") {
         fixture_binary(
             scratch.path(),
             "routed-session",
@@ -11069,7 +11060,7 @@ fn slate_spawn(case: &str) -> Option<SlateSpawn> {
     }
     std::fs::write(evidence.join("fixture-hashes.txt"), hashes).unwrap();
     Some(SlateSpawn {
-        session_fixture: case.starts_with("session-"),
+        session_fixture: case.starts_with("session-") || case.starts_with("exec-env-"),
         evidence,
         scratch,
         program,
@@ -19654,4 +19645,119 @@ fn routed_low_alias_failed_exec() {
 #[test]
 fn routed_low_alias_packed_survivor() {
     check_low_alias("packed_survivor", false);
+}
+
+fn routed_exec_pair(mode: &str) {
+    let Some(mut sp) = slate_spawn(&format!("exec-env-{mode}")) else {
+        return;
+    };
+    if mode == "deadline" {
+        sp.provider_environment
+            .push(("UMBRA_TEST_EXEC_LOOKUP_EXPIRED".into(), "1".into()));
+    }
+    sp.helper = if mode == "failed" {
+        unexecutable_image(sp.scratch.path())
+    } else {
+        sp.program.canonicalize().unwrap()
+    };
+    routed_session_count();
+    let (root, native) = slate_spawn_native(&sp, mode);
+    println!("routed: {mode} native exit {:?}", native.status.code());
+    assert!(native.status.success());
+    assert_eq!(std::fs::read(root.join("answer")).unwrap(), b"X");
+    let r = slate_spawn_routed(&sp, mode, &["answer"]);
+    routed_session_count();
+    let missing = r.run.stderr.contains("was never mapped into the tracee");
+    let image = if mode == "bash" { "Bash" } else { "writer" };
+    println!(
+        "routed: {mode} {image} missing interposer={} exit={:?} store={}",
+        u8::from(missing),
+        r.run.status,
+        u8::from(r.object("answer").is_some())
+    );
+    assert!(!r.run.workspace.join("answer").exists());
+    assert_eq!(
+        std::fs::read(r.run.workspace.join("seed.txt")).unwrap(),
+        b"ABCDEF"
+    );
+    assert_eq!(
+        std::fs::read_dir(r.run.workspace.join("target"))
+            .unwrap()
+            .count(),
+        0
+    );
+    slate_spawn_finish(&sp, &r);
+    slate_finish_cleanup();
+    let refusal = match mode {
+        "spawn" => Some("was never mapped into the tracee"),
+        "conflict" | "duplicate" => Some("conflicting exec interposer"),
+        "limit" => Some("exec interposer exceeds ARG_MAX"),
+        "deadline" => Some("script preparation timed out"),
+        _ => None,
+    };
+    if let Some(reason) = refusal {
+        assert_eq!(r.run.status, Some(1));
+        assert!(r.run.stderr.contains(reason), "expected {reason}");
+        assert_eq!(r.object("answer"), None);
+    } else {
+        assert_eq!(r.run.status, Some(0));
+        assert_eq!(r.object("answer"), Some(b"X".as_slice()));
+        assert!(String::from_utf8_lossy(&r.output.stdout).contains("insert=1"));
+    }
+    println!("routed: exec-env-{mode} checked=1");
+}
+
+#[test]
+fn routed_exec_env_direct() {
+    routed_exec_pair("direct");
+}
+
+#[test]
+fn routed_exec_env_bash() {
+    routed_exec_pair("bash");
+}
+
+#[test]
+fn routed_exec_env_exact() {
+    routed_exec_pair("exact");
+}
+
+#[test]
+fn routed_exec_env_conflict() {
+    routed_exec_pair("conflict");
+}
+
+#[test]
+fn routed_exec_env_duplicate() {
+    routed_exec_pair("duplicate");
+}
+
+#[test]
+fn routed_exec_env_limit() {
+    routed_exec_pair("limit");
+}
+
+#[test]
+fn routed_exec_env_oversize() {
+    routed_exec_pair("oversize");
+}
+
+#[test]
+fn routed_exec_env_failed() {
+    routed_exec_pair("failed");
+}
+
+#[test]
+fn routed_exec_env_alias() {
+    routed_exec_pair("alias");
+}
+
+#[test]
+fn routed_exec_env_spawn() {
+    routed_exec_pair("spawn");
+}
+
+#[test]
+fn routed_exec_env_deadline() {
+    routed_exec_pair("deadline");
 }

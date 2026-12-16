@@ -92,8 +92,8 @@
  *       This is the regression test for the exec half of the interposer's
  *       lifecycle, and it is a *different image* on purpose. `exec` resets the
  *       address space, so the interposer arrives in the new image mapped and
- *       **inert**: dyld re-loads it (DYLD_INSERT_LIBRARIES rides in `envp` and
- *       survives the exec) and its `__DATA,__umbra_arm` control block comes back
+ *       **inert**: this caller passes the insertion setting. Ordinary routed
+ *       exec also restores it if missing. The control block comes back
  *       zeroed. umbra has to re-arm it. It used to re-arm only when the exec'd
  *       image was the one image named at launch, so a child that exec'd anything
  *       else ran with an inert interposer, silently and with no diagnostic at
