@@ -1013,6 +1013,8 @@ impl Session {
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             {
                 before?;
+                fault("no-connection")?;
+                fault("no-connection-missing")?;
                 fault("registered")?;
                 fault("forked")?;
                 fault("spawned")?;
@@ -1177,7 +1179,7 @@ impl Session {
             let guard = task.2;
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             let (guard, birth) = match std::env::var("UMBRA_SESSION_POINT").as_deref() {
-                Ok("missing") => (None, None),
+                Ok("missing" | "no-connection-missing") => (None, None),
                 Ok("disagree") => (guard.map(|(sec, us)| (sec, us ^ 1)), birth),
                 _ => (guard, birth),
             };
@@ -1203,8 +1205,23 @@ impl Session {
         if let Some(err) = failed {
             // Before vAttach there is no debugger to release the suspended
             // child. Signal only the same birth under its stopped parent.
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            let unavailable = matches!(
+                std::env::var("UMBRA_SESSION_POINT").as_deref(),
+                Ok("no-connection" | "no-connection-missing")
+            );
             if !received_stop {
-                if let (Some(start), Some(info)) = (session.birth, bsd_info(pid)) {
+                let info = bsd_info(pid);
+                #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+                let info = if unavailable {
+                    if session.birth.is_some() {
+                        assert!(task.2.is_some() && task.2 == birth);
+                    }
+                    None
+                } else {
+                    info
+                };
+                if let (Some(start), Some(info)) = (session.birth, info) {
                     let current = (info.pbi_start_tvsec, info.pbi_start_tvusec);
                     if info.pbi_flags & PROC_FLAG_TRACED == 0
                         && unenrolled_identity(
@@ -1239,6 +1256,13 @@ impl Session {
                         break;
                     }
                     std::thread::yield_now();
+                }
+                // Rescue a still-stopped child before its parent is released
+                // on a failing probe. The test rejects this intervention.
+                #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+                if unavailable && !session.done && bsd_info(pid).is_some_and(|p| p.pbi_status != SZOMB) {
+                    eprintln!("routed: probe rescue pid={pid}");
+                    let _ = task.kill();
                 }
             } else {
                 // No resume was issued. A pending vAttach may still supply

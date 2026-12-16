@@ -19133,7 +19133,7 @@ fn session_case(case: &str, point: &str) {
     let Some(mut sp) = slate_spawn(&format!("session-{case}-{phase}-{point}")) else {
         return;
     };
-    let fenced = matches!(point, "missing" | "disagree");
+    let fenced = matches!(point, "missing" | "disagree" | "no-connection-missing");
     sp.helper = PathBuf::from("routed");
     let mode = if matches!(case, "force" | "branch" | "split") {
         "new"
@@ -19204,6 +19204,7 @@ fn session_case(case: &str, point: &str) {
         "spawn unsupported attribute SETPGROUP"
     );
     println!("routed: handoff={}", dir.join("handoff").exists());
+    assert!(!err.contains("probe rescue"), "stopped child needed rescue");
     assert!(!dir.join("handoff").exists());
     for &(pid, start) in &ids {
         assert!(slate_pidinfo_with_zombies(pid, true)
@@ -19233,6 +19234,10 @@ fn session_case(case: &str, point: &str) {
             }
         );
         let (pid, start) = *ids.last().unwrap();
+        if point == "no-connection-missing" {
+            assert!(!err.lines().any(|line| line.contains("tracee exit confirmed")
+                && line.contains(&format!("pid={pid} "))));
+        }
         assert!(!err.contains("no failure owner at attach"));
         if point == "end-success" {
             assert!(err.contains(&format!("end requested during successful attach pid={pid}")));
@@ -19354,6 +19359,16 @@ fn routed_session_forked_descendant() {
 #[test]
 fn routed_session_fault_registered() {
     session_case("new", "registered");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_session_fault_no_connection() {
+    session_case("new", "no-connection");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_session_fault_no_connection_missing_start() {
+    session_case("new", "no-connection-missing");
 }
 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
 #[test]
