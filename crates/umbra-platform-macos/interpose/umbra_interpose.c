@@ -128,7 +128,8 @@
  * LIMITS -- read these before assuming an operation is covered
  * ------------------------------------------------------------
  * 1. Public `getcwd` and `flock` join the file calls listed above.
- *    F_GETFD, F_GETLK and F_GETPATH use the routed fcntl path;
+ *    F_GETFD, F_GETLK and F_GETPATH use the routed fcntl path.
+ *    On low aliases F_SETFD, FIOCLEX and FIONCLEX also update the table;
  *    all other fcntl calls tail-branch to libc. Calls internal to libc are
  *    outside that shim's reach; no fcntl kernel stub is breakpointed. "Not
  *    interposed" is not the same as "not routed". umbra still breakpoints the
@@ -159,7 +160,8 @@
  *    `readv`, `writev`, the directory-reading calls entry 6 below does
  *    not claim. `openat` with a tracked virtual dirfd is routed through the
  *    tracer's path resolver. A virtual descriptor is not
- *    a kernel object, so these reach the kernel, which does not know the
+ *    a kernel object (a low alias instead has a reservation pipe).
+ *    On high numbers these reach the kernel, which does not know the
  *    number, and receive EBADF. That is a
  *    refusal, not a wrong answer, and it is why the descriptor fence above is
  *    load-bearing rather than tidy.
@@ -263,6 +265,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <stdarg.h>
@@ -299,6 +302,7 @@
 #define UMBRA_OP_DUP 13
 #define UMBRA_OP_DUP2 14
 #define UMBRA_OP_FCHMOD 15
+#define UMBRA_OP_SETFD 16
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -594,6 +598,11 @@ static int umbra_dup2(int fd, int target) {
     }
     int failed = 0;
     long value = umbra_trap(UMBRA_OP_DUP2, fd, target, 0, &failed);
+    if (!failed && !reserve && fd != target && (uint64_t)target < umbra_control.floor &&
+        fcntl(target, F_SETFD, 0) < 0) {
+        umbra_trap(UMBRA_OP_SETFD, target, -1, 0, &failed);
+        return -1;
+    }
     if (reserve) {
         if (failed) close(target);
         else umbra_aliases[target] = 1;
@@ -636,7 +645,35 @@ __attribute__((used, noinline)) static int umbra_getpath(int fd, char *path) {
     return (int)umbra_finish(value, failed);
 }
 
-_Static_assert(F_GETLK == 7 && F_GETFD == 1 && F_GETPATH == 50, "fcntl shim command numbers");
+__attribute__((used, noinline)) static int umbra_setfd(int fd, int flags) {
+    int failed = 0;
+    int mark = (flags & ~FD_CLOEXEC) ? -1 : flags;
+    /* Publish a mark last; withdraw it first. */
+    if (mark == FD_CLOEXEC && fcntl(fd, F_SETFD, flags) < 0) mark = -1;
+    long result = umbra_trap(UMBRA_OP_SETFD, fd, mark, 0, &failed);
+    if (!failed && !mark && fcntl(fd, F_SETFD, flags) < 0)
+        result = umbra_trap(UMBRA_OP_SETFD, fd, -1, 0, &failed);
+    return (int)umbra_finish(result, failed);
+}
+
+__attribute__((used, noinline)) static int umbra_clo_ioctl(int fd, unsigned long op) {
+    if (!umbra_owns(fd) || (uint64_t)fd >= umbra_control.floor) return ioctl(fd, op);
+    return umbra_setfd(fd, op == FIOCLEX ? FD_CLOEXEC : 0);
+}
+_Static_assert(FIOCLEX == 0x20006601 && FIONCLEX == 0x20006602, "ioctl");
+__attribute__((naked)) static int umbra_ioctl(int fd __attribute__((unused)), unsigned long op __attribute__((unused)), ...) {
+    __asm__ __volatile__(
+        "mov x9, #0x6601\n\t"
+        "movk x9, #0x2000, lsl #16\n\t"
+        "cmp x1, x9\n\t"
+        "b.eq 1f\n\t"
+        "add x9, x9, #1\n\t"
+        "cmp x1, x9\n\t"
+        "b.eq 1f\n\t"
+        "b _ioctl\n\t"
+        "1: b _umbra_clo_ioctl\n\t");
+}
+_Static_assert(F_SETFD == 2 && F_GETLK == 7 && F_GETFD == 1 && F_GETPATH == 50, "fcntl shim command numbers");
 _Static_assert(UMBRA_ARM_MAGIC == 0x554d425241524d31ULL,
                "fcntl shim immediates must match UMBRA_ARM_MAGIC");
 _Static_assert(offsetof(struct umbra_control, floor) == 8,
@@ -650,6 +687,8 @@ _Static_assert(offsetof(struct umbra_control, floor) == 8,
 __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), int command __attribute__((unused)), ...) {
     __asm__ __volatile__(
         "cmp w1, #1\n\t" /* F_GETFD */
+        "b.eq 2f\n\t"
+        "cmp w1, #2\n\t"
         "b.eq 2f\n\t"
         "cmp w1, #7\n\t" /* F_GETLK */
         "b.eq 2f\n\t"
@@ -668,12 +707,19 @@ __attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), in
         "ldr x10, [x9, #8]\n\t"
         "uxtw x11, w0\n\t"
         "cmp x11, x10\n\t"
-        "b.hs 5f\n\t"
-        "adrp x9, _umbra_aliases@PAGE\n\t"
+        "b.lo 6f\n\t"
+        "cmp w1, #2\n\t"
+        "b.eq 1f\n\t"
+        "b 5f\n\t"
+        "6: adrp x9, _umbra_aliases@PAGE\n\t"
         "add x9, x9, _umbra_aliases@PAGEOFF\n\t"
         "add x9, x9, x11\n\t"
         "ldarb w10, [x9]\n\t"
         "cbz w10, 1f\n\t"
+        "cmp w1, #2\n\t"
+        "b.ne 5f\n\t"
+        "ldr w1, [sp]\n\t"
+        "b _umbra_setfd\n\t"
         "5: cmp w1, #1\n\t"
         "b.ne 3f\n\t"
         "b _umbra_getfd\n\t"
@@ -764,5 +810,6 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_flock, (const void *)flock},
         {(const void *)umbra_fchmod, (const void *)fchmod},
         {(const void *)umbra_close, (const void *)close},
+        {(const void *)umbra_ioctl, (const void *)ioctl},
         {(const void *)umbra_fcntl, (const void *)fcntl},
 };

@@ -460,8 +460,11 @@ The M1 mechanisms named in the tracker spec are all present:
    `Session::arm_interposer`, which writes its `__DATA,__umbra_arm` control block
    after `install_image` has breakpointed its traps — it has no constructor and
    reads no environment. Its public `fcntl` shim selects `F_GETFD`, `F_GETPATH` and
-   `F_GETLK` on armed routed descriptors. It validates the descriptor and
-   only reads the stack argument for commands taking a pointer. Other commands
+   `F_GETLK` on armed routed descriptors. On low aliases it also reads the
+   integer argument for `F_SETFD`. Only the close-on-exec bit is supported.
+   This call and `FIOCLEX` and `FIONCLEX` update both the reservation and the
+   table. At exec or spawn, the platform lists the stopped image's kernel
+   descriptors and pipe handles so the supervisor can check for survivors. Other commands
    and ordinary kernel descriptors tail-branch to libc. Public `dup2` can bind
    a routed alias below the floor; a pipe read end reserves that kernel number.
    Public close releases the alias and its slot. Either traced internal close

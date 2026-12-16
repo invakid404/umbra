@@ -1003,8 +1003,9 @@ flags. A target below 4096 reserves a kernel slot with a pipe read end. Public
 close drops the binding, clears alias routing and frees the slot for reuse. A
 traced internal close of that alias stops the run before partial cleanup.
 The public stdout write and restore control passes, but
-shell `echo` can still report a write error. Exec and spawn with a
-live low alias stop the run, even without spawn attributes or file actions.
+shell `echo` can still report a write error. Exec and spawn require every low alias to be a
+file marked close-on-exec. The stopped image must have closed those numbers
+and every copy of the reservation pipes. A failed check ends the run.
 Fork keeps the aliases and their shared file position. The public wrappers cannot intercept every
 libc-internal operation. No concurrent replacement guarantee is qualified.
 
@@ -1944,9 +1945,10 @@ locks. This is independent of whole-file `flock`.
 The armed macOS interposer serves dyld-bound public `fcntl(F_GETFD)` on routed
 descriptors. A live descriptor returns its descriptor-local `FD_CLOEXEC` bit;
 a closed or never-issued virtual number returns `EBADF`. The query does not
-look up a path, move an OFD offset, or journal an intent. Other commands, including
-`F_GETFL`, `F_SETFD`, `F_DUPFD` and `F_DUPFD_CLOEXEC`, retain their kernel
-`EBADF` refusal on a virtual descriptor. libc-internal calls are outside this
+look up a path, move an OFD offset, or journal an intent. On low aliases `F_SETFD` accepts only zero or `FD_CLOEXEC`.
+Like `FIOCLEX` and `FIONCLEX`, it updates the table and the reservation.
+On high routed descriptors `F_GETFL`, `F_SETFD`, `F_DUPFD` and `F_DUPFD_CLOEXEC`
+retain their kernel `EBADF` refusal. libc-internal calls are outside this
 shim's reach, and no fcntl kernel stub is breakpointed.
 
 The `fix_227_` cases run disposable native controls before the routed cases and

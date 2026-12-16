@@ -1827,6 +1827,8 @@ jobs:
       # does not hide their results. Only the test run continues: a failed build
       # here, or any later step's failure, still stops the job as before. The step
       # 'Fail the job if Proof 1 tests failed' then fails the job.
+      - name: Routed low alias supervisor checks
+        run: cargo test -p umbra-supervisor --lib low_alias_ -- --nocapture --test-threads=1
       - name: Proof 1 -- end to end, the toy and the Rust I/O fixture must exit 0
         id: proof1
         run: |

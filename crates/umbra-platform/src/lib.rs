@@ -45,6 +45,8 @@ pub const INTERPOSE_REFUSE_MAP: u64 = 12;
 pub const INTERPOSE_DUP: u64 = 13;
 /// Replace a descriptor with another reference to a routed open description.
 pub const INTERPOSE_DUP2: u64 = 14;
+/// Change a routed low alias close-on-exec flag.
+pub const INTERPOSE_SETFD: u64 = 16;
 pub mod shutdown;
 
 pub use umbra_core::{
@@ -291,6 +293,19 @@ pub trait SyscallAbi {
 
 /// Process-tree lifecycle operations required for checkpointing and safe shutdown.
 pub trait TraceControl: TraceBackend {
+    /// Kernel numbers and pipe handles at a stopped image, or one reservation at dup2.
+    fn kernel_descriptors(
+        &mut self,
+        _task: TaskId,
+        _reservation: Option<i32>,
+    ) -> Result<Vec<(i32, Option<u64>)>> {
+        Err(umbra_core::UmbraError::new(
+            umbra_core::ErrorKind::UnsupportedCapability,
+            "platform.kernel_descriptors",
+            "backend cannot list kernel descriptors",
+        ))
+    }
+
     /// Inspect a descriptor while its owning thread and siblings remain stopped.
     /// The provider verifies ownership of the stop; no pathname is returned.
     fn inspect_descriptor(

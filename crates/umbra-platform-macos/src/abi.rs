@@ -1551,6 +1551,7 @@ mod tests {
             ("UMBRA_OP_REFUSE_MAP", umbra_platform::INTERPOSE_REFUSE_MAP),
             ("UMBRA_OP_DUP", umbra_platform::INTERPOSE_DUP),
             ("UMBRA_OP_DUP2", umbra_platform::INTERPOSE_DUP2),
+            ("UMBRA_OP_SETFD", umbra_platform::INTERPOSE_SETFD),
         ] {
             assert_eq!(
                 ours,

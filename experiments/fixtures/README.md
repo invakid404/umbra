@@ -284,6 +284,11 @@ must stop before reuse. Plain `MAP_PRIVATE` with `PROT_READ` checks snapshot
 bytes and cursor. Shared and writable cases require a
 named run end before the after-call sentinel.
 
+`umbra-low-alias.c` compares the routed close-on-exec bit with the reservation,
+then checks exec, plain spawn and packed spawn. The new image must see the low
+numbers closed and reopen the bytes it wrote to the run's store. Survivor
+cases require the refusal instead.
+
 The `umbra-fix-227-fdflags.c` fixture checks public F_GETFD, unchanged refusal
 commands, close/reuse, fork/exec I/O, and ordered cross-thread close. Build it
 with `clang -arch arm64 -O1 -Wall -Wextra -Werror` and set
