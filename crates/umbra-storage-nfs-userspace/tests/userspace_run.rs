@@ -19647,6 +19647,99 @@ fn routed_low_alias_packed_survivor() {
     check_low_alias("packed_survivor", false);
 }
 
+fn check_device_fd(mode: &str, refusal: Option<&str>) {
+    let Some(mut sp) = slate_spawn(&format!("exec-env-{mode}")) else {
+        return;
+    };
+    sp.helper = sp.program.canonicalize().unwrap();
+    routed_session_count();
+    let bytes: &[u8] = if mode == "substitution" { b"X" } else { b"AB" };
+    if refusal.is_none() {
+        let (root, native) = slate_spawn_native(&sp, mode);
+        routed_session_count();
+        assert!(
+            native.status.success(),
+            "{mode}: {:?}",
+            native.status.code()
+        );
+        assert_eq!(std::fs::read(root.join("answer")).unwrap(), bytes);
+    }
+    let r = slate_spawn_routed(&sp, mode, &["answer"]);
+    routed_session_count();
+    println!(
+        "routed: {mode} one_leaf={} reason={} store={}",
+        u8::from(r.run.stderr.contains("routed device requires one leaf")),
+        u8::from(refusal.is_some_and(|reason| r.run.stderr.contains(reason))),
+        u8::from(r.object("answer") == Some(bytes))
+    );
+    assert!(!r.run.workspace.join("answer").exists());
+    assert_eq!(
+        std::fs::read(r.run.workspace.join("seed.txt")).unwrap(),
+        b"ABCDEF"
+    );
+    assert_eq!(
+        std::fs::read_dir(r.run.workspace.join("target"))
+            .unwrap()
+            .count(),
+        0
+    );
+    slate_spawn_finish(&sp, &r);
+    slate_finish_cleanup();
+    if let Some(reason) = refusal {
+        assert_eq!(r.run.status, Some(1));
+        assert!(r.run.stderr.contains(reason), "expected {reason}");
+    } else {
+        assert_eq!(r.run.status, Some(0));
+        assert_eq!(r.object("answer"), Some(bytes));
+    }
+    println!("routed: {mode} checked=1");
+}
+
+#[test]
+fn routed_device_fd_substitution() {
+    check_device_fd("substitution", None);
+}
+
+#[test]
+fn routed_device_fd_pipe() {
+    check_device_fd("fd-pipe", None);
+}
+
+#[test]
+fn routed_device_fd_closed() {
+    check_device_fd("fd-closed", None);
+}
+
+#[test]
+fn routed_device_fd_low() {
+    check_device_fd("fd-low", Some("routed descriptor binding"));
+}
+
+#[test]
+fn routed_device_fd_high() {
+    check_device_fd("fd-high", Some("routed descriptor binding"));
+}
+
+#[test]
+fn routed_device_fd_stdin() {
+    check_device_fd("fd-stdin", Some("requires literal /dev/fd/N"));
+}
+
+#[test]
+fn routed_device_fd_zeros() {
+    check_device_fd("fd-zeros", Some("requires canonical decimal"));
+}
+
+#[test]
+fn routed_device_fd_dir() {
+    check_device_fd("fd-dir", Some("requires AT_FDCWD"));
+}
+
+#[test]
+fn routed_device_fd_cwd() {
+    check_device_fd("fd-cwd", None);
+}
+
 fn routed_exec_pair(mode: &str) {
     let Some(mut sp) = slate_spawn(&format!("exec-env-{mode}")) else {
         return;
