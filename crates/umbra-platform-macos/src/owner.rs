@@ -146,7 +146,7 @@ pub(crate) struct OwnerWatch {
     _stream: UnixStream,
 }
 impl OwnerWatch {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "mutation-probe-spawn-lifecycle"))]
     pub(crate) fn test_stream(stream: UnixStream) -> Result<Self> {
         let queue = queue()?;
         register(

@@ -235,6 +235,9 @@ impl TerminalCause {
 struct WatchedTasks<T = Arc<Task>> {
     wakeups: Arc<rsp::Wakeups>,
     tasks: Vec<T>,
+    // A stopped child outside the run session must keep its tracer until
+    // its exit is accounted for. The watchdog still sweeps all other tasks.
+    attaching: Option<T>,
     reason: Option<TerminalCause>,
 }
 impl<T> Default for WatchedTasks<T> {
@@ -242,6 +245,7 @@ impl<T> Default for WatchedTasks<T> {
         Self {
             wakeups: Arc::new(rsp::Wakeups::default()),
             tasks: Vec::new(),
+            attaching: None,
             reason: None,
         }
     }
@@ -713,6 +717,8 @@ struct Session {
     /// at attach while it is alive. The ordered teardown's SZOMB evidence only
     /// counts when a later lookup returns this same identity (#186).
     birth: Option<(u64, u64)>,
+    // This routed child or an ancestor started a new session.
+    outside: bool,
     /// An absent PID cannot resolve a missing or contradictory spawn identity.
     birth_untrusted: bool,
     /// Set once [`Session::ordered_teardown`] has run, so `Drop` does not
@@ -892,15 +898,99 @@ impl Session {
         watchdog: &Watchdog,
         interposer: Option<(PathBuf, PathBuf, u32)>,
         ownership: TraceOwnership,
+        moved_parent: Option<i32>,
     ) -> Result<Self> {
-        let right = ownership.ledger.reserve(
-            umbra_core::shutdown::ResourceKind::TaskRight,
-            Some(ownership.tracee.id()),
-            generation,
-            0,
-        )?;
-        let task = Arc::new(Task::acquire_owned(pid, right)?);
-        watchdog.add(task.clone());
+        let task = ownership
+            .ledger
+            .reserve(
+                umbra_core::shutdown::ResourceKind::TaskRight,
+                Some(ownership.tracee.id()),
+                generation,
+                0,
+            )
+            .and_then(|right| Task::acquire_owned(pid, right))
+            .inspect_err(|_| {
+                if moved_parent.is_some() {
+                    let _ = ownership.tracee.unconfirmed("could not acquire child task");
+                }
+            })?;
+        let task = Arc::new(task);
+        #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+        let fault = |point: &str| -> Result<()> {
+            if moved_parent.is_none()
+                || std::env::var("UMBRA_SESSION_POINT").as_deref() != Ok(point)
+            {
+                return Ok(());
+            }
+            if matches!(point, "forked" | "spawned") && generation < 3 {
+                return Ok(());
+            }
+            let registered = watchdog
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attaching
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(t, &task));
+            if crate::spawn_probe::rendezvous(
+                "task-acquired",
+                pid,
+                task.2,
+                serde_json::json!({"watchdog_registered":registered}),
+            )? {
+                if point == "end-success" {
+                    let (stream, peer) =
+                        std::os::unix::net::UnixStream::pair().map_err(|e| error("probe", e))?;
+                    let owner = Watchdog::new(
+                        None,
+                        Some(crate::owner::OwnerWatch::test_stream(stream)?),
+                        watchdog.tasks.clone(),
+                    )?;
+                    drop(peer);
+                    let limit = operation_deadline(deadline, Duration::from_secs(2));
+                    while owner.reason().is_none() && crate::clock::now() < limit {
+                        std::thread::yield_now();
+                    }
+                    if owner.reason() != Some(TerminalCause::OwnerGone) {
+                        return Err(error("probe", "owner loss not observed"));
+                    }
+                    drop(owner);
+                    eprintln!("routed: end requested during successful attach pid={pid}");
+                    return Ok(());
+                }
+                eprintln!("routed: forced fault point {point} pid={pid}");
+                if point.starts_with("deadline") || point.starts_with("end") {
+                    watchdog
+                        .tasks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .latch(if point.starts_with("deadline") {
+                            TerminalCause::Deadline
+                        } else {
+                            TerminalCause::OwnerGone
+                        });
+                }
+                return Err(error(
+                    "spawn probe",
+                    "injected attach failure after registration",
+                ));
+            }
+            Ok(())
+        };
+        #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+        let before = (|| {
+            fault("deadline-register")?;
+            fault("end-register")
+        })();
+        if moved_parent.is_some() {
+            watchdog
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attaching = Some(task.clone());
+        } else {
+            watchdog.add(task.clone());
+        }
         #[cfg(any(test, feature = "retirement-witness"))]
         crate::ownership::task(pid as u64, &task);
         let birth = bsd_info(pid).map(|info| (info.pbi_start_tvsec, info.pbi_start_tvusec));
@@ -915,77 +1005,139 @@ impl Session {
         } else {
             birth
         };
-        ownership.tracee.capture_birth(birth)?;
-        #[cfg(feature = "mutation-probe-spawn-lifecycle")]
-        if parent.is_some() {
-            let registered = watchdog
-                .tasks
-                .lock()
-                .unwrap()
-                .tasks
-                .iter()
-                .any(|owned| Arc::ptr_eq(owned, &task));
-            crate::spawn_probe::acquired(pid, birth, registered)?;
-        }
-        let tracer = ownership.ledger.reserve(
-            umbra_core::shutdown::ResourceKind::Tracer,
-            Some(ownership.tracee.id()),
-            generation,
-            0,
-        )?;
-        let mut rsp = Rsp::connect_owned(options, deadline, tracer)?;
-        watchdog.wakeups.add(rsp.wakeup());
-        let actions = rsp.request("vCont?")?;
-        if !actions.split(';').any(|action| action == "C") {
-            return Err(unsupported(
-                "signal-resume-capability: debugserver lacks vCont C",
-            ));
-        }
-        let stop = rsp.request(&format!("vAttach;{pid:x}"))?;
-        if !stop.starts_with('T') {
-            return Err(error("attach", stop));
-        }
-        #[cfg(feature = "mutation-probe-spawn-lifecycle")]
-        if parent.is_none() && std::env::var_os("UMBRA_FIX_243_PROBE_ROOT").is_some() {
-            // Plain-run comparison: root is acquired and debugger attached;
-            // no spawn request has executed.
-            crate::spawn_probe::acquired(pid, birth, true)?;
-        }
-        let fields = rsp::fields(&stop[3..]);
-        let thread = rsp::number(
-            fields
-                .get("thread")
-                .ok_or_else(|| error("attach", "no thread"))?,
-        )?;
-        let info = rsp.request("qProcessInfo")?;
-        if rsp::fields(&info).get("cputype") != Some(&"100000c") {
-            return Err(unsupported(format!("not native arm64: {info}")));
-        }
-        let mut registers = Vec::new();
-        for index in 0..34 {
-            let info = rsp.request(&format!("qRegisterInfo{index:x}"))?;
-            let fields = rsp::fields(&info);
-            let name = if index < 29 {
-                format!("x{index}")
-            } else {
-                ["fp", "lr", "sp", "pc", "cpsr"][index - 29].into()
-            };
-            if fields.get("name") != Some(&name.as_str()) {
-                return Err(unsupported(format!("unexpected register layout: {info}")));
+        let mut connection = None;
+        let mut requested = false;
+        let mut received_stop = false;
+        let setup = (|| -> Result<_> {
+            ownership.tracee.capture_birth(birth)?;
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            {
+                before?;
+                fault("registered")?;
+                fault("forked")?;
+                fault("spawned")?;
             }
-            let bits = fields
-                .get("bitsize")
-                .ok_or_else(|| error("register", "bitsize"))?
-                .parse::<usize>()
-                .map_err(|e| error("register", e))?;
-            let offset = fields
-                .get("offset")
-                .ok_or_else(|| error("register", "offset"))?
-                .parse::<usize>()
-                .map_err(|e| error("register", e))?;
-            registers.push((offset, bits / 8));
-        }
-        Ok(Self {
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            if parent.is_some() && std::env::var_os("UMBRA_SESSION_POINT").is_none() {
+                let registered = watchdog
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .tasks
+                    .iter()
+                    .any(|owned| Arc::ptr_eq(owned, &task));
+                crate::spawn_probe::acquired(pid, birth, registered)?;
+            }
+            let tracer = ownership.ledger.reserve(
+                umbra_core::shutdown::ResourceKind::Tracer,
+                Some(ownership.tracee.id()),
+                generation,
+                0,
+            )?;
+            let rsp = connection.insert(Rsp::connect_owned(options, deadline, tracer)?);
+            watchdog.wakeups.add(rsp.wakeup());
+            let actions = rsp.request("vCont?")?;
+            if !actions.split(';').any(|action| action == "C") {
+                return Err(unsupported(
+                    "signal-resume-capability: debugserver lacks vCont C",
+                ));
+            }
+            requested = true;
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            if moved_parent.is_some()
+                && matches!(
+                    std::env::var("UMBRA_SESSION_POINT").as_deref(),
+                    Ok("deadline-attach" | "end-attach" | "read" | "send" | "bound")
+                )
+            {
+                // Fail the send before delivery, or the read after delivery.
+                fault("send")?;
+                rsp.send(&format!("vAttach;{pid:x}"))?;
+                fault("read")?;
+                // Force the attach cleanup window closed before any reply.
+                if std::env::var("UMBRA_SESSION_POINT").as_deref() == Ok("bound") {
+                    let expired =
+                        crate::clock::cleanup_limit(crate::clock::now(), &ownership.ledger);
+                    if crate::clock::now() >= expired {
+                        fault("bound")?;
+                    }
+                }
+                fault("deadline-attach")?;
+                fault("end-attach")?;
+                return Err(error("probe", "not triggered"));
+            }
+            let stop = rsp.request(&format!("vAttach;{pid:x}"))?;
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            let stop = {
+                fault("lost-reply")?;
+                if fault("unexpected").is_err() {
+                    "E01".to_string()
+                } else {
+                    stop
+                }
+            };
+            received_stop = stop.starts_with('T');
+            if !received_stop {
+                return Err(error("attach", stop));
+            }
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            {
+                for point in ["attached", "missing", "disagree"] {
+                    fault(point)?;
+                }
+            }
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            if parent.is_none() && std::env::var_os("UMBRA_FIX_243_PROBE_ROOT").is_some() {
+                // Plain-run comparison: root is acquired and debugger attached;
+                // no spawn request has executed.
+                crate::spawn_probe::acquired(pid, birth, true)?;
+            }
+            let fields = rsp::fields(&stop[3..]);
+            let thread = rsp::number(
+                fields
+                    .get("thread")
+                    .ok_or_else(|| error("attach", "no thread"))?,
+            )?;
+            let info = rsp.request("qProcessInfo")?;
+            if rsp::fields(&info).get("cputype") != Some(&"100000c") {
+                return Err(unsupported(format!("not native arm64: {info}")));
+            }
+            let mut registers = Vec::new();
+            for index in 0..34 {
+                let info = rsp.request(&format!("qRegisterInfo{index:x}"))?;
+                let fields = rsp::fields(&info);
+                let name = if index < 29 {
+                    format!("x{index}")
+                } else {
+                    ["fp", "lr", "sp", "pc", "cpsr"][index - 29].into()
+                };
+                if fields.get("name") != Some(&name.as_str()) {
+                    return Err(unsupported(format!("unexpected register layout: {info}")));
+                }
+                let bits = fields
+                    .get("bitsize")
+                    .ok_or_else(|| error("register", "bitsize"))?
+                    .parse::<usize>()
+                    .map_err(|e| error("register", e))?;
+                let offset = fields
+                    .get("offset")
+                    .ok_or_else(|| error("register", "offset"))?
+                    .parse::<usize>()
+                    .map_err(|e| error("register", e))?;
+                registers.push((offset, bits / 8));
+            }
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            fault("end-success")?;
+            Ok((thread, registers))
+        })();
+        // Even incomplete register discovery leaves a teardown owner. No
+        // operation on the error path needs a thread id or register layout.
+        let (thread, registers, failed) = match setup {
+            Ok((thread, registers)) => (thread, registers, None),
+            Err(err) if moved_parent.is_some() => (0, Vec::new(), Some(err)),
+            Err(err) => return Err(err),
+        };
+        let mut session = Self {
             ownership: Some(ownership),
             id: TaskId(TaskIdentity {
                 native_id: pid as u64,
@@ -998,6 +1150,7 @@ impl Session {
             reaped: false,
             birth,
             torn_down: false,
+            outside: moved_parent.is_some(),
             birth_untrusted: false,
             exit_evidence: None,
             exit_report: None,
@@ -1009,10 +1162,93 @@ impl Session {
             initial: true,
             retirement: None,
             retirement_report: None,
-            live: Some(Box::new(LiveSession::attached(
-                pid, task, rsp, twin, registers, interposer,
-            ))),
-        })
+            live: connection.map(|rsp| {
+                Box::new(LiveSession::attached(
+                    pid,
+                    task.clone(),
+                    rsp,
+                    twin,
+                    registers,
+                    interposer,
+                ))
+            }),
+        };
+        if session.outside {
+            let guard = task.2;
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            let (guard, birth) = match std::env::var("UMBRA_SESSION_POINT").as_deref() {
+                Ok("missing") => (None, None),
+                Ok("disagree") => (guard.map(|(sec, us)| (sec, us ^ 1)), birth),
+                _ => (guard, birth),
+            };
+            session.birth = match (guard, birth) {
+                (Some(a), Some(b)) if a != b => None,
+                _ => birth.or(guard),
+            };
+            session.birth_untrusted = session.birth.is_none();
+            if birth.is_none() && session.birth.is_some() {
+                session
+                    .ownership
+                    .as_ref()
+                    .unwrap()
+                    .tracee
+                    .capture_birth(session.birth)?;
+            }
+            if failed.is_none() && (birth.is_none() || session.birth_untrusted) {
+                return Err(unsupported(
+                    "stopped child birth unavailable or inconsistent",
+                ));
+            }
+        }
+        if let Some(err) = failed {
+            // Before vAttach there is no debugger to release the suspended
+            // child. Signal only the same birth under its stopped parent.
+            if !received_stop {
+                if let (Some(start), Some(info)) = (session.birth, bsd_info(pid)) {
+                    let current = (info.pbi_start_tvsec, info.pbi_start_tvusec);
+                    if info.pbi_flags & PROC_FLAG_TRACED == 0
+                        && unenrolled_identity(
+                            moved_parent.unwrap(),
+                            Some(start),
+                            (info.pbi_ppid, current),
+                        )
+                        .is_ok()
+                    {
+                        // SAFETY: checked parent and birth above; no pointers.
+                        unsafe {
+                            // A successful signal replaces k for an unattached
+                            // child. The barrier still has to observe its exit.
+                            session.done = libc::kill(pid, libc::SIGKILL) == 0;
+                        }
+                    }
+                }
+            }
+            if session.live.is_none() {
+                // No tracer was created. Keep the reservation through the
+                // same identity barrier and settlement used by Drop.
+                session.torn_down = true;
+                let limit = crate::clock::now() + UNENROLLED_FORK_BOUND;
+                loop {
+                    if let BarrierReading::Confirmed(evidence) = session.barrier() {
+                        eprintln!("umbra-platform-macos: tracee exit confirmed: pid={pid} identity={:?} evidence={evidence:?}",session.birth);
+                        break;
+                    }
+                    if session.birth_untrusted
+                        || crate::clock::now() >= session.cleanup_limit(limit)
+                    {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            } else {
+                // No resume was issued. A pending vAttach may still supply
+                // one stop, before or after k. Never interrupt a stopped child.
+                let report = session.ordered_teardown_inner(false, requested && !received_stop);
+                log_teardown(&report);
+            }
+            return Err(err);
+        }
+        Ok(session)
     }
     /// Read one thread's registers.
     ///
@@ -2272,7 +2508,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        if !self.done && self.live.is_some() {
+        if !self.torn_down && !self.done && self.live.is_some() {
             let _ = self.task.kill();
         }
         // Every backend path tears its sessions down in order first, children
@@ -3278,6 +3514,7 @@ impl MacosTraceBackend {
                         ledger: self.ledger.clone(),
                         tracee: root_slot.clone(),
                     },
+                    None,
                 )
             });
         let session = match session {
@@ -3568,6 +3805,13 @@ impl MacosTraceBackend {
         // rewritten to name, which is a different binary whenever the tracee
         // asked for one.
         let image = twin.clone();
+        let leader = self.routed_group
+            && kind == ChildKind::Spawn
+            && self.sessions[parent]
+                .spawn
+                .as_ref()
+                .is_some_and(|s| s.snapshot.attributes[1] & 4 != 0);
+        let outside = leader || self.sessions[parent].outside;
         let child_result = Session::attach(
             pid,
             self.generation,
@@ -3578,7 +3822,29 @@ impl MacosTraceBackend {
             self.watchdog.as_ref().unwrap(),
             self.interposer.clone(),
             ownership,
+            outside.then(|| self.sessions[parent].id.0.native_id as i32),
         );
+        if outside {
+            let mut registry = self
+                .watchdog
+                .as_ref()
+                .unwrap()
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Publish under the latch lock. If termination already won, the
+            // stopped Session still owns the connection and the exit barrier.
+            if let Some(task) = registry.attaching.take() {
+                if child_result.is_ok() && registry.reason.is_none() {
+                    registry.add(task);
+                }
+            }
+            if let Some(reason) = registry.reason {
+                drop(registry);
+                drop(child_result);
+                return Err(error(reason.operation(), reason.message()));
+            }
+        }
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         if child_result.as_ref().err().is_some_and(|error| {
             error
@@ -3591,12 +3857,13 @@ impl MacosTraceBackend {
         let mut child = child_result?;
         // Any setup error from here drops the stopped session. Decide what
         // Drop may trust before even resolving the child's image.
-        let group = self.routed_group
-            && kind == ChildKind::Spawn
-            && self.sessions[parent]
-                .spawn
-                .as_ref()
-                .is_some_and(|spawn| spawn.snapshot.attributes[0] & 2 != 0);
+        let group = leader
+            || self.routed_group
+                && kind == ChildKind::Spawn
+                && self.sessions[parent]
+                    .spawn
+                    .as_ref()
+                    .is_some_and(|spawn| spawn.snapshot.attributes[0] & 2 != 0);
         let mut birth_fault = None;
         if group {
             let (guard, born) = (child.task.2, child.birth);
@@ -3721,8 +3988,13 @@ impl MacosTraceBackend {
                 #[cfg(feature = "shutdown-witness")]
                 {
                     let phase = std::env::var("UMBRA_GROUP_PHASE").unwrap_or_default();
-                    if !(matches!(phase.as_str(), "inserted" | "unregistered" | "acquired")
-                        || phase == "drop" && group)
+                    if (leader
+                        && matches!(
+                            std::env::var("UMBRA_SESSION_POINT").as_deref(),
+                            Ok("forked" | "spawned")
+                        ))
+                        || !(matches!(phase.as_str(), "inserted" | "unregistered" | "acquired")
+                            || phase == "drop" && group)
                     {
                         group_receipt(pid, self.sessions[child_index].birth, self.deadline)?;
                     }
@@ -5395,7 +5667,7 @@ impl Session {
         let Some(mut retained) = self.retirement_report.clone() else {
             return;
         };
-        let attempt = self.ordered_teardown_inner(true);
+        let attempt = self.ordered_teardown_inner(true, false);
         retained.steps.extend(attempt.steps);
         retained.unconfirmed |= attempt.unconfirmed;
         retained.timed_out |= attempt.timed_out;
@@ -5409,6 +5681,9 @@ impl Session {
     }
     /// Evaluate the barrier once. It never blocks: the `waitpid` is `WNOHANG`.
     fn barrier(&mut self) -> BarrierReading {
+        if self.outside && self.birth_untrusted {
+            return BarrierReading::Unconfirmed("stopped child birth not established".into());
+        }
         let reading = self.barrier_now();
         if let BarrierReading::Confirmed(evidence) = &reading {
             self.exit_evidence.get_or_insert(evidence.clone());
@@ -5456,9 +5731,13 @@ impl Session {
     /// platform's child again. Every wait is bounded. On a timeout, the warning
     /// goes to stderr **before** the tracer is killed (ruling R3.2).
     fn ordered_teardown(&mut self) -> TeardownReport {
-        self.ordered_teardown_inner(false)
+        self.ordered_teardown_inner(false, false)
     }
-    fn ordered_teardown_inner(&mut self, emergency_retirement: bool) -> TeardownReport {
+    fn ordered_teardown_inner(
+        &mut self,
+        emergency_retirement: bool,
+        mut pending_attach: bool,
+    ) -> TeardownReport {
         self.device = None;
         self.torn_down = true;
         let started = crate::clock::now();
@@ -5519,6 +5798,7 @@ impl Session {
                                 // inherited interrupt, leaving no allowance after k.
                                 interrupt_sent = false;
                             }
+                            Ok(TeardownReply::Stop(_)) if pending_attach => pending_attach = false,
                             Ok(TeardownReply::Stop(_)) => {
                                 failure = Some("unsolicited or duplicate stop".into());
                                 break;
@@ -5621,6 +5901,7 @@ impl Session {
                                 // One interrupt race reply is ignored, never a new authorization.
                                 extra_stop_drained = true;
                             }
+                            Ok(TeardownReply::Stop(_)) if pending_attach => pending_attach = false,
                             Ok(TeardownReply::Stop(_)) => {
                                 failure = Some("unsolicited or duplicate stop during kill".into());
                             }
@@ -7573,6 +7854,7 @@ mod tests {
                 reaped: true,
                 birth: None,
                 torn_down: true,
+                outside: false,
                 birth_untrusted: false,
                 exit_evidence: Some(BarrierEvidence::ReapedByPlatform),
                 exit_report: Some("W00".into()),
@@ -7625,6 +7907,7 @@ mod tests {
                 reaped: false,
                 birth: None,
                 torn_down: false,
+                outside: false,
                 birth_untrusted: false,
                 exit_evidence: Some(BarrierEvidence::ReapedByPlatform),
                 exit_report: Some("W00".into()),

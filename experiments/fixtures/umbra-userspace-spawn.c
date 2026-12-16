@@ -626,6 +626,8 @@ static int refused_plan(const char *mode, const char *root, const char *helper) 
         rc = add(&actions, port, 100);
     } else if (!strcmp(mode, "fix-243-refuse-setsid"))
         rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    else if (!strcmp(mode, "fix-243-refuse-combination"))
+        rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT);
     else if (!strcmp(mode, "fix-243-refuse-resetids"))
         rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_RESETIDS);
     else if (!strcmp(mode, "fix-243-refuse-open"))
@@ -825,7 +827,7 @@ static int overlap_parents(const char *root, const char *helper, int count) {
 
 /* #205: a refused spawn while a sibling fork is still unenrolled. The root
  * forks a first child, which waits on a pipe, sleeps 1 s, then spawns with
- * POSIX_SPAWN_SETSID (refused in routed runs; natively it runs).
+ * the new-session flag (0x0400) with 0x4000 (refused together in routed runs).
  * The root writes the pipe and forks a second child at once, which only
  * exits. Under umbra, the probe UMBRA_FIX_205_FORK_WINDOW_HOLD keeps the
  * second fork in its window until the first child's refusal tears the run
@@ -848,7 +850,7 @@ static int fork_window(const char *root, const char *helper) {
         while (nanosleep(&pause, &pause) < 0 && errno == EINTR) {
         }
         posix_spawnattr_t attr;
-        if (posix_spawnattr_init(&attr) || posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID))
+        if (posix_spawnattr_init(&attr) || posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
             _exit(143);
         char *args[] = {(char *)helper, "write-child", (char *)root, NULL};
         pid_t child;
