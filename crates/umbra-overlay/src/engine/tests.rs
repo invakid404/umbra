@@ -1212,6 +1212,57 @@ fn create_parents_exclusive_and_no_mutation_during_resolve() {
 }
 
 #[test]
+fn routed_writer_creation_retirement() {
+    fn open_file(f: &mut Fixture, name: &[u8], fd: i32) -> FdState {
+        f.overlay
+            .set_routed_request(RoutedRequest {
+                descriptor: Some(Ok(TracedFd(fd))),
+                ..Default::default()
+            })
+            .unwrap();
+        let prepared = f.prepare(&open(
+            name,
+            OpenFlags {
+                write: true,
+                create: true,
+                ..Default::default()
+            },
+        ));
+        let (_, state) = f.overlay.routed_descriptor().unwrap().unwrap();
+        f.overlay
+            .observe_result(
+                prepared.operation_id,
+                &OperationOutcome::Success {
+                    return_value: fd as u64,
+                },
+            )
+            .unwrap();
+        f.overlay.commit(prepared.operation_id).unwrap();
+        state
+    }
+    let mut f = Fixture::new(&[]);
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    let first = open_file(&mut f, b"old", 4096);
+    let held = f.overlay.lock_origin(&first);
+    let peer = open_file(&mut f, b"old", 4097);
+    assert_eq!(held, f.overlay.lock_origin(&peer));
+    f.run(&unlink(b"old"));
+    let mut replacement = open_file(&mut f, b"new", 4098);
+    // Force server ID reuse at the lock binding boundary, independent of
+    // whether the fixture filesystem actually recycles its inode numbers.
+    replacement.object = first.object;
+    let fresh = f.overlay.lock_origin(&replacement);
+    eprintln!("routed: retired {held:?}, fresh {fresh:?}");
+    assert_ne!(held, fresh);
+}
+
+#[test]
 fn base_and_shadow_unlinks_are_journaled_and_recreation_clears_whiteout() {
     let mut f = Fixture::new(&[(b"a", b"base"), (b"b", b"also base")]);
     fs::write(f.shadow_root.join("b"), b"shadow").unwrap();
