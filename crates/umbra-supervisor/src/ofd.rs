@@ -30,7 +30,7 @@
 //!   close-on-exec bit. The fcntl duplication commands are not served.
 use std::collections::{BTreeMap, BTreeSet};
 
-use umbra_core::{ObjectId, TaskId, TracedFd};
+use umbra_core::{ObjectId, OperationId, TaskId, TracedFd};
 
 /// One routed descriptor: a process and the number it holds.
 pub(crate) type Binding = (TaskId, TracedFd);
@@ -52,8 +52,8 @@ fn routed_shared_lock_lifetime() {
     let child = (task(2), parent.1);
     let second = (parent.0, TracedFd(4097));
     let mut table = OfdTable::default();
-    table.open(parent, 0, object, object).unwrap();
-    table.open(second, 0, object, object).unwrap();
+    table.open(parent, 0, object, (object, None)).unwrap();
+    table.open(second, 0, object, (object, None)).unwrap();
     assert!(table.flock(parent, 1).unwrap());
     table.share(parent, child).unwrap();
     assert!(table.flock(second, 1).unwrap());
@@ -68,7 +68,7 @@ fn routed_shared_lock_lifetime() {
     assert_eq!(table.owners[&object].len(), 1);
     table.release(second).unwrap();
     assert!(table.owners.is_empty());
-    table.open(parent, 0, object, object).unwrap();
+    table.open(parent, 0, object, (object, None)).unwrap();
     assert!(table.flock(parent, 1).unwrap());
     table.release_task(parent.0);
     assert!(table.owners.is_empty());
@@ -86,15 +86,15 @@ fn writer_identity_retirement() {
     let old = (task, TracedFd(4096));
     let alias = (task, TracedFd(30));
     let fresh = (task, TracedFd(4097));
-    table.open(old, 0, copy, original).unwrap();
+    table.open(old, 0, copy, (original, None)).unwrap();
     table.share(old, alias).unwrap();
     table.release(old).unwrap();
     // Force recycling of the retired copy ID without relying on server timing.
-    table.open(fresh, 0, copy, copy).unwrap();
+    table.open(fresh, 0, copy, (copy, None)).unwrap();
     for binding in [alias, fresh] {
         assert_eq!(
             table.flock(binding, 6),
-            Err("ambiguous routed copy identity")
+            Err("ambiguous routed file identity")
         );
     }
     assert!(table.owners.is_empty() && table.writers.is_empty());
@@ -103,11 +103,48 @@ fn writer_identity_retirement() {
     assert!(table.writers.contains_key(&copy));
 }
 
+#[test]
+fn writer_recycled_creation() {
+    let task = TaskId(umbra_core::TaskIdentity {
+        native_id: 1,
+        generation: 1,
+    });
+    let mut table = OfdTable::default();
+    let object = ObjectId(uuid::Uuid::new_v4());
+    let old = (task, TracedFd(4096));
+    let peer = (task, TracedFd(4097));
+    let alias = (task, TracedFd(30));
+    let creation = (object, Some(OperationId(uuid::Uuid::new_v4())));
+    table.open(old, 0, object, creation).unwrap();
+    table.share(old, alias).unwrap();
+    assert!(table.flock(old, 1).unwrap());
+    table.open(peer, 0, object, creation).unwrap();
+    assert!(!table.flock(peer, 6).unwrap());
+    table.release(peer).unwrap();
+    table.release(old).unwrap();
+    // The old name was removed. Its last alias still owns the shared lock.
+    let replacement = (object, Some(OperationId(uuid::Uuid::new_v4())));
+    table.open(peer, 0, object, replacement).unwrap();
+    for binding in [alias, peer] {
+        for op in [6, 5, 2] {
+            assert_eq!(
+                table.flock(binding, op),
+                Err("ambiguous routed file identity")
+            );
+        }
+    }
+    assert_eq!(table.owners[&object].len(), 1);
+    assert!(table.writers.is_empty());
+    table.release(alias).unwrap();
+    assert!(table.flock(peer, 6).unwrap());
+}
+
 #[derive(Clone, Debug)]
 struct Ofd {
     // Both identities live exactly as long as this open description.
     object: ObjectId,
     origin: ObjectId,
+    creation: Option<OperationId>,
     locked: bool,
     /// Bytes from the start of the object, advanced by observed transfers.
     position: u64,
@@ -142,14 +179,12 @@ impl OfdTable {
             }
             return Ok(true);
         }
-        // A retired copy's number can be observed again while an old
+        // A retired file's number can be observed again while an old
         // description survives. Neither view can safely grant a new lock.
-        if self
-            .ofds
-            .values()
-            .any(|other| other.object == ofd.object && other.origin != origin)
-        {
-            return Err("ambiguous routed copy identity");
+        if self.ofds.values().any(|other| {
+            other.object == ofd.object && (other.origin != origin || other.creation != ofd.creation)
+        }) {
+            return Err("ambiguous routed file identity");
         }
         let exclusive = matches!(op, 2 | 6);
         if self
@@ -193,7 +228,7 @@ impl OfdTable {
         binding: Binding,
         position: u64,
         object: ObjectId,
-        origin: ObjectId,
+        (origin, creation): (ObjectId, Option<OperationId>),
     ) -> Result<(), &'static str> {
         if self.bindings.contains_key(&binding) {
             return Err(
@@ -207,6 +242,7 @@ impl OfdTable {
             Ofd {
                 object,
                 origin,
+                creation,
                 locked: false,
                 position,
                 references: BTreeSet::from([binding]),

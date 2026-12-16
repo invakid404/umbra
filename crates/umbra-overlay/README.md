@@ -38,7 +38,9 @@ before a write can see the copied bytes. Removal or replacement ends the run
 if a later seek or positional read can no longer identify the open file. These
 checks do not provide general access to unlinked files. At open, the supervisor
 uses the same verified pair to bind a copy to the original for whole-file
-locks. That binding lasts through the last reference to the open description.
+locks. For a file created in the run, reopens share the ID of the creation
+operation until the name is retired. Each open description retains its own
+binding through the last reference, even if the server recycles the file ID.
 
 Cross-boundary rename/link operations validate the ordinary operand first and
 then answer `EXDEV`; they do not reproduce the host's competing special-operand

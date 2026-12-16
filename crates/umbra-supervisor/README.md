@@ -38,7 +38,10 @@ Routed children inherit the directory identity captured at launch or a
 successful directory change. The supervisor uses checked copyout for `getcwd`
 before any transaction, so an invalid address leaves no pending operation.
 Shared and exclusive `flock` owners are open descriptions in `ofd.rs`; inheritance shares
-the lock and the last close or an explicit unlock releases it. This state is
+the lock and the last close or an explicit unlock releases it. When live
+open descriptions have the same file ID but different copy origins or
+creation operations, new lock requests are refused until the ambiguity ends.
+This state is
 local to the run and is not journaled.
 
 `umbra_supervisor::run(spec)` retains the unarmed synchronous composition path.
