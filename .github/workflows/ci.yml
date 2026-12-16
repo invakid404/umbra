@@ -1843,6 +1843,18 @@ jobs:
           fi
           # A fixture guard can return without exercising a caller. Require
           # the markers printed only after the child and store checks.
+          for case in git absolute relative created parent_exec chain_link missing file no_search \
+              dup_before dup_after close_before close_after valid_orders_dup_first valid_orders_close_first \
+              parent_renamed chain_bad_fd chain_reset relative_stat relative_reopen warm_base \
+              no_search_copied no_search_created no_search_dotdot accepts accepts_late; do
+            name="routed_chdir_$case"
+            case "$case" in
+              accepts) name=fix_243_accepts_chdir ;;
+              accepts_late) name=fix_243_accepts_late_chdir ;;
+            esac
+            grep -Fq "test $name ... " "$proof"
+            test "$(grep -Fxc "routed: directory-$case verified" "$proof")" -eq 1
+          done
           for case in routed_app_start_fchmod routed_fchmod_existing routed_fchmod_entry routed_fchmod_mode_limits; do
             grep -Fq "test $case ... " "$proof"
             test "$(grep -Fxc "routed: $case verified" "$proof")" -eq 1

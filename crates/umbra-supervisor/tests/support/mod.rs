@@ -1115,6 +1115,7 @@ fn budget() -> RunBudget {
         // descriptor table, which is what `None` selects.
         descriptor_floor: None,
         local_descriptors: true,
+        routed_chdir: false,
         renew_after: Duration::from_secs(3600),
         cwd: BytePath::new(b"/".to_vec()).unwrap(),
         architecture: Architecture::Aarch64,

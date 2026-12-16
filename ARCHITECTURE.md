@@ -97,9 +97,12 @@ Ordinary dependency graphs exclude this recorder; it is not a backend.
   `umbra-cli` keeps `#![forbid(unsafe_code)]`.
   On macOS only, `umbra-supervisor` may use `libc::O_SEARCH` and the safe
   `rustix` APIs `open` and `statat` solely to check a long component of a
-  local spawn's starting directory. This check is read-only: it opens the
-  selected directory for search and looks up the bare name relative to it
-  without opening the entry or following a final symlink.
+  spawn's starting directory in local development without interposition or
+  in routed NFS runs. This read-only check requires a host directory. It
+  opens that directory for search and looks up the bare name relative to it
+  without opening the entry or following a final symlink. If the directory
+  exists only in the routed store, the walk refuses components longer than
+  255 bytes because it cannot verify that the filesystem accepts them.
   Shared DTOs belong in core, and per-trait protocols/factories in the trait crate.
 - Conformance helpers belong with contracts and use fakes or injected trait objects.
   Tests obey the same dependency boundaries as production code except for the
@@ -276,7 +279,8 @@ A completed journal and
 clean writer release do not imply application success. The platform README records
 the repaired `exec-write` path and current qualification boundaries. Remaining work includes
 multithreaded fork, raw vfork, spawn attributes/file actions beyond the qualified
-descriptor subset and local starting directories, broader
+descriptor subset and starting directories in local development without
+interposition and routed NFS runs, broader
 wait semantics, exec argv[0], native namespace/descriptor integration, hard links,
 Rosetta/JIT, real NFS durability and independent fail-closed sandbox composition.
 

@@ -175,10 +175,16 @@ child and debugger by PID and start time through retirement or forced teardown.
 Routed, mounted and interposed launches still refuse SETSID. The routed Codex
 E8 request hits that refusal before its CHDIR action.
 
-CHDIR is admitted only in local development without interposition, with both
-provider and supervisor agreement. Mounted NFS, routed runs and interposed
-local runs still refuse it. A child starts in the requested directory of the
-run's view. `getcwd` or `pwd` may show a physical store path for a directory
+CHDIR is admitted in routed NFS runs and in local development without
+interposition. Mounted NFS and interposed local runs refuse it. The provider
+and supervisor must agree. In a routed run the kernel gets `/` and the
+provider checks its device and inode while the child is stopped. The child
+uses the checked logical directory for `getcwd` and routed relative calls,
+even when the directory exists only in the run's store. Bare `unlink` and `rmdir`
+are not routed (#158). Relative names in those calls resolve from the
+kernel directory `/`.
+
+In local development, `getcwd` or `pwd` may show a physical store path for a directory
 the run created. After a write, `getcwd` can also show the store copy of an
 existing directory, even in a plain child whose kernel directory is still
 on the host. Relative file calls use the logical directory.
@@ -189,11 +195,12 @@ lookup occupies its original slot so an earlier bad descriptor can win.
 At the root, `..` stays there. Each directory requires search access even
 before `..` (`EACCES` on denial). Missing names return `ENOENT` and
 non-directories, including devices, return `ENOTDIR`. For a component over
-255 bytes, the host checks the name relative to the selected directory
+255 bytes under a host directory, the host checks the name relative to the selected directory
 before the store lookup. Only `ENAMETOOLONG` from that component check
 goes back to the caller. A path made too long by a store prefix still
 stops the run.
-A long replacement splits at component boundaries. If the result exceeds
+Routed lookups refuse an uncertain long component or unverified search access.
+A long local replacement splits at component boundaries. If the result exceeds
 `MAX_ACTIONS` (64) or the backing capacity, execution stops before launch.
 The run also stops on a relative start from an unverified directory, a
 binding replaced before release, or an unavailable namespace (including a
@@ -234,7 +241,7 @@ The legacy row deliberately keeps its original single-library admission rule;
 missing C-library evidence is not a wildcard in the current row. The shared decoder
 reject nondefault conclave memory limits. Current-profile alignment gaps remain
 zero-required; only source-established legacy padding is normalized. CLOSE,
-DUP2 and INHERIT are common to both modes. Local CHDIR needs a terminator
+DUP2 and INHERIT are common to both modes. CHDIR needs a terminator
 inside the path field, before the final record padding.
 
 Requalification after an update starts with refusal. Record the full host tuple,
@@ -2137,4 +2144,5 @@ Library calls remain the supported interception boundary. Raw `__vfork` child
 enrollment and `__mac_execve` new-image mediation are existing limits; validating
 a descriptor does not enroll a child or prepare an executable twin. Per-thread
 cwd calls are not handled by the process-wide cwd model. Spawn FCHDIR stays
-refused. Spawn CHDIR is admitted only in local development without interposition.
+refused. Spawn CHDIR is admitted in routed NFS runs (subject to the bare removal limit)
+and local development without interposition.

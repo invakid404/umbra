@@ -6385,7 +6385,7 @@ impl TraceBackend for MacosTraceBackend {
         let auth = message.authorization;
         let i = self.thread_index(auth.token.thread)?;
         let session = &mut self.sessions[i];
-        if !self.local_development || !session.stopped {
+        if !(self.local_development || self.routed_group) || !session.stopped {
             return Err(unsupported("spawn unsupported action CHDIR"));
         }
         let parent = session.id;
@@ -6397,6 +6397,14 @@ impl TraceBackend for MacosTraceBackend {
         pending.barrier().authorize(parent, generation, auth)?;
         if pending.directories.is_some() {
             return Err(error("spawn", "duplicate starting directory message"));
+        }
+        if self.routed_group
+            && message
+                .paths
+                .iter()
+                .any(|p| !p.target.is_empty() && p.target != b"/")
+        {
+            return Err(unsupported("routed spawn requires the root directory"));
         }
         let image = pending.snapshot.execution(&message)?;
         let digest = PreparedDirectories::digest(&message, &image)?;

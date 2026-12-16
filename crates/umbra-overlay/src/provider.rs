@@ -122,7 +122,7 @@ pub enum Request {
         /// Request.
         request: FailedRunRequest,
     },
-    /// Read-only lookup for a local starting directory.
+    /// Read-only lookup for a spawn starting directory.
     StartingDirectory(ProcessContext, BytePath),
     /// Read-only script lookup.
     BaseScript(ProcessContext, BytePath),
@@ -210,7 +210,17 @@ impl NamespaceResolver for Proxy {
         &mut self,
         context: &ProcessContext,
         path: &BytePath,
+        previous: Option<&crate::StartingDirectory>,
     ) -> Result<crate::StartLookup> {
+        // The wire carries cwd but not the routed directory identities. A relative
+        // lookup without them would use the parent's pin instead of the prior CHDIR.
+        if !path.is_absolute() && previous.is_some_and(|start| start.ancestors.is_some()) {
+            return Err(umbra_core::UmbraError::new(
+                umbra_core::ErrorKind::UnsupportedCapability,
+                "namespace.spawn",
+                "namespace proxy cannot resolve relative CHDIR after a routed CHDIR",
+            ));
+        }
         match self.call(&Request::StartingDirectory(context.clone(), path.clone()))? {
             Response::StartingDirectory(value) => Ok(value),
             _ => Err(protocol_error(
@@ -479,7 +489,7 @@ fn serve_session<B: NamespaceSession>(connection: Connection, mut backend: B) ->
             .base_script(&context, &path)
             .map(Response::BaseScript),
         Request::StartingDirectory(context, path) => backend
-            .starting_directory(&context, &path)
+            .starting_directory(&context, &path, None)
             .map(Response::StartingDirectory),
         Request::Resolve { context, operation } => {
             backend.resolve(&context, &operation).map(Response::Resolve)
@@ -504,7 +514,7 @@ fn serve_session<B: NamespaceSession>(connection: Connection, mut backend: B) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::os::unix::net::UnixStream;
@@ -645,7 +655,9 @@ mod tests {
     /// Run the real handshake and dispatcher over a socketpair, and hand back a
     /// `Proxy` speaking to them. `Proxy::connect` spawns a provider process and
     /// `Proxy.client` is private, so this construction only works in-module.
-    fn connected(backend: FakeBackend) -> (Proxy, JoinHandle<Result<()>>) {
+    pub(crate) fn connected(
+        backend: impl NamespaceSession + Send + 'static,
+    ) -> (Proxy, JoinHandle<Result<()>>) {
         let (client_side, server_side) = UnixStream::pair().expect("socketpair");
         let timeout = Duration::from_secs(5);
         let worker = std::thread::spawn(move || {
@@ -680,7 +692,7 @@ mod tests {
 
     /// The proxy closing its connection is how the server loop ends; every test
     /// drops the proxy and expects the loop to report the disconnect.
-    fn shut_down(proxy: Proxy, worker: JoinHandle<Result<()>>) {
+    pub(crate) fn shut_down(proxy: Proxy, worker: JoinHandle<Result<()>>) {
         drop(proxy);
         assert!(worker.join().expect("server thread").is_err());
     }

@@ -3,8 +3,11 @@
 Synchronous run composition and the debug-control event loop. Runtime
 dependencies include `umbra-core`, the five contracts, and, on macOS,
 `umbra-isolation` for managed process ownership. On macOS the supervisor
-uses `rustix` and `libc` to check long names in a local spawn's starting
-directory. It also uses `libc` for the open flags on a guarded host copy
+uses `rustix` and `libc` to check long names in a spawn's starting directory
+in local development without interposition and in routed NFS runs. The
+read-only lookup needs a host directory. If the directory exists only in
+the routed store, the walk refuses names longer than 255 bytes.
+The supervisor also uses `libc` for the open flags on a guarded host copy
 and `tempfile` to stage the bytes before recording intent.
 `umbra-storage-local` and `umbra-journal-file` are dev-dependencies: the
 integration tests bind a real overlay over real storage on tempdirs, and build a
@@ -542,7 +545,7 @@ is not implemented.
 
 `base::HostReadOnlyBase` serves the overlay's base layer as a read-only view of
 the host filesystem, mapping logical paths back to host paths. Directory pages
-skip unrepresentable special entries and advance past them. For a local
+skip unrepresentable special entries and advance past them. For a
 spawn's starting directory, `start_entry` identifies special entries as
 non-directories without opening them. `can_search` asks the kernel to
 traverse the selected directory with the caller's permissions.
@@ -653,11 +656,14 @@ the run, parent, thread, exec generation, request sequence and immutable plan.
 The supervisor checks actions in caller order: the first unsupported opcode or
 operand in the virtual descriptor table supplies the refusal. Structural and
 attribute validation still precede these checks in the platform.
-Only local development without interposition accepts CHDIR. The supervisor
+Routed NFS and local development without interposition accept CHDIR. The supervisor
 looks up the actions in order using a private copy of the parent's directory.
 It sends replacements before authorization and saves the final logical directory
 with the pending spawn. Before publishing the child it checks that the binding
-still matches. An absolute start can establish a verified directory even if the
+still matches. In a routed run, the first relative action uses the parent's
+verified directory. Later relative actions use the preceding result. The
+supervisor installs the checked directory and its ancestors in the stopped
+child in place of the inherited directory. An absolute start can establish a verified directory even if the
 parent's is uncertain. An abort discards the candidate; a plain child inherits
 both the parent's directory and its verification state.
 

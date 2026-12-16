@@ -254,13 +254,13 @@ pub trait Base: Send {
     }
     /// Inspect an anchored logical object, returning NotFound for absence.
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat>;
-    /// Inspect a base component only for a local starting directory.
+    /// Inspect a base component for a spawn starting directory.
     fn start_entry(&mut self, path: &StoragePath) -> Result<StartEntry> {
         self.stat(path).map(StartEntry::Stat)
     }
     /// Test search access to the selected directory before consuming `..`.
     fn can_search(&self, _directory: &PhysicalPath) -> Result<bool> {
-        Err(unsupported("base cannot check local search access"))
+        Err(unsupported("base cannot check search access"))
     }
     /// Does the selected directory reject this component for length?
     fn start_name_too_long(&self, _directory: &PhysicalPath, _name: &[u8]) -> Result<bool> {
@@ -711,6 +711,7 @@ pub struct Overlay {
     // Shared by all tasks. Close and unmap cannot establish that the last
     // inherited view disappeared, so keep each identity until run end.
     protected_maps: BTreeSet<ObjectId>,
+    routed_chdir: bool,
     routed_start: Option<DirectoryIdentity>,
     working_directories: BTreeMap<TaskId, DirectoryIdentity>,
     storage: Box<dyn Storage>,
@@ -1076,6 +1077,7 @@ impl Overlay {
             routed_descriptor: None,
             routed_stat: None,
             routed_cwd: None,
+            routed_chdir: false,
             routed_start: None,
             working_directories: BTreeMap::new(),
             whiteout_hit: false,
@@ -3098,6 +3100,51 @@ fn success() -> ResolvedAction {
 }
 
 impl Overlay {
+    // A materialized ancestor can have wider permissions than the caller
+    // requested. Only a committed mkdir supplies a mode for a new directory.
+    fn created_directory_search(&mut self, path: &StoragePath, stat: &BlobStat) -> Result<bool> {
+        let uid = rustix::process::geteuid().as_raw();
+        if uid == 0 || stat.uid != uid {
+            return Err(unsupported("unverified starting directory owner"));
+        }
+        let name = logical(path)?;
+        let mut mode = None;
+        let mut pending = None;
+        for record in self.journal.replay(Sequence(0))? {
+            let record = record?;
+            match record.payload {
+                JournalPayload::Prepare { intent } => {
+                    let change = match intent {
+                        JournalIntent::Create {
+                            path,
+                            directory: true,
+                            mode,
+                            ..
+                        } if path == name => Some(mode),
+                        JournalIntent::Unlink { path, .. } if path == name => None,
+                        JournalIntent::Rename { from, to, .. } if from == name || to == name => {
+                            None
+                        }
+                        _ => continue,
+                    };
+                    pending = Some((record.operation_id, change));
+                }
+                JournalPayload::Commit
+                    if pending.is_some_and(|(id, _)| id == record.operation_id) =>
+                {
+                    mode = pending.take().unwrap().1;
+                }
+                JournalPayload::Abort { .. } => pending = None,
+                _ => {}
+            }
+        }
+        let mode = mode.ok_or_else(|| unsupported("unverified starting directory origin"))?;
+        if (mode ^ stat.mode) & 0o100 != 0 {
+            return Err(unsupported("uncertain starting directory search access"));
+        }
+        Ok(mode & 0o100 != 0)
+    }
+
     // Unlike ordinary planning, stop at the first failed component, including
     // components before "..". Do not allocate a plan or bind an open request.
     fn walk_start(
@@ -3105,15 +3152,49 @@ impl Overlay {
         mut script: Option<&mut ScriptView>,
         context: &ProcessContext,
         name: &BytePath,
+        previous: Option<&crate::StartingDirectory>,
     ) -> Result<crate::StartLookup> {
         use crate::StartLookup::*;
         self.idle()?;
-        if script.is_none() && !self.local_descriptors {
-            return Err(unsupported("local starting directory required"));
+        let routed = script.is_none() && self.routed_chdir;
+        if script.is_none() && !self.local_descriptors && !routed {
+            return Err(unsupported("spawn unsupported action CHDIR"));
         }
         let boundary = absolute_components(&context.root)?;
+        let mut chain = Vec::new();
+        let neutral = if routed {
+            if self.local_descriptors
+                || !self.routed()?
+                || self.routed_start.is_none()
+                || !boundary.is_empty()
+            {
+                return Err(unsupported("unverified routed starting directory"));
+            }
+            let root = root(b"")?;
+            let stat = self.base().stat(&root)?;
+            if stat.kind != ObjectKind::Directory {
+                return Err(unsupported("invalid kernel root"));
+            }
+            Some(stat.object_id)
+        } else {
+            None
+        };
         let mut parts = if name.is_absolute() {
             boundary.clone()
+        } else if routed {
+            let pin = match previous {
+                Some(start) => DirectoryIdentity::from_start(start)?,
+                None => self
+                    .working_directories
+                    .get(&context.task)
+                    .cloned()
+                    .ok_or_else(|| unsupported("unverified routed parent"))?,
+            };
+            let path = self
+                .verified_directory(&pin)?
+                .ok_or_else(|| error(ErrorKind::StaleHandle, "deleted starting directory"))?;
+            chain = pin.chain();
+            absolute_components(&logical(&path)?)?
         } else {
             absolute_components(&context.cwd)?
         };
@@ -3218,36 +3299,55 @@ impl Overlay {
             if stat.kind != ObjectKind::Directory {
                 return Ok(NotDirectory);
             }
-            if script.is_some() {
-                // No physical directory binding for scripts (including routed runs).
-                match todo.pop_front().as_deref() {
-                    None => return Ok(NotDirectory),
-                    Some(b"" | b".") => (),
-                    Some(b"..") => {
-                        if parts.len() > boundary.len() {
-                            parts.pop();
-                        }
+            let mut object = stat.object_id;
+            let mut directory = None;
+            if script.is_none() {
+                let origin = if !shadow {
+                    Some(stat.object_id)
+                } else if let Some(id) = self.local_directory_origins.get(&stat.object_id).copied()
+                {
+                    let current = absent(self.base().stat(&path))?
+                        .filter(|base| base.kind == ObjectKind::Directory && base.object_id == id);
+                    if routed && current.is_none() {
+                        return Err(error(
+                            ErrorKind::StaleHandle,
+                            "starting directory origin changed",
+                        ));
                     }
-                    Some(part) => parts.push(part.to_vec()),
+                    current.map(|base| base.object_id)
+                } else {
+                    None
+                };
+                if let Some(id) = origin {
+                    object = id;
+                    directory = Some(self.base().physical_path(&path)?);
+                } else if !routed {
+                    directory = Some(physical(&self.config()?.binding.root, &path)?);
                 }
-                continue;
-            }
-            let origin = if !shadow {
-                Some(stat.object_id)
-            } else if let Some(id) = self.local_directory_origins.get(&stat.object_id).copied() {
-                absent(self.base().stat(&path))?
-                    .filter(|base| base.kind == ObjectKind::Directory && base.object_id == id)
-                    .map(|base| base.object_id)
-            } else {
-                None
-            };
-            let directory = if origin.is_some() {
-                self.base().physical_path(&path)?
-            } else {
-                physical(&self.config()?.binding.root, &path)?
-            };
-            if !self.base().can_search(&directory)? {
-                return Ok(Denied);
+                if let Some(dir) = &directory {
+                    if !self.base().can_search(dir)? {
+                        return Ok(Denied);
+                    }
+                } else if !parts.is_empty() {
+                    if !self.created_directory_search(&path, &stat)? {
+                        return Ok(Denied);
+                    }
+                } else {
+                    // The store root is infrastructure, not a caller mkdir.
+                    let root = self.base().physical_path(&path)?;
+                    if !self.base().can_search(&root)? {
+                        return Ok(Denied);
+                    }
+                    directory = Some(root);
+                }
+                if routed {
+                    chain.truncate(parts.len() + 1);
+                    if chain.len() == parts.len() {
+                        chain.push(object);
+                    } else if chain.last() != Some(&object) {
+                        return Err(error(ErrorKind::StaleHandle, "starting directory changed"));
+                    }
+                }
             }
             if let Some(component) = todo.pop_front() {
                 match component.as_slice() {
@@ -3257,18 +3357,35 @@ impl Overlay {
                             parts.pop();
                         }
                     }
-                    _ if self.base().start_name_too_long(&directory, &component)? => {
-                        return Ok(NameTooLong);
+                    _ => {
+                        if let Some(dir) = &directory {
+                            if self.base().start_name_too_long(dir, &component)? {
+                                return Ok(NameTooLong);
+                            }
+                        } else if routed && component.len() > 255 {
+                            return Err(unsupported("uncertain starting directory name length"));
+                        }
+                        parts.push(component);
                     }
-                    _ => parts.push(component),
                 }
                 continue;
             }
+            if script.is_some() {
+                return Ok(NotDirectory);
+            }
+            if routed {
+                chain.pop();
+            }
             return Ok(Found(crate::StartingDirectory {
                 logical: logical(&path)?,
-                object: stat.object_id,
-                physical: directory,
-                kernel_object: origin.unwrap_or(stat.object_id),
+                object: if routed { object } else { stat.object_id },
+                physical: if routed {
+                    PhysicalPath(BytePath::new(b"/".to_vec())?)
+                } else {
+                    directory.unwrap()
+                },
+                kernel_object: neutral.unwrap_or(object),
+                ancestors: routed.then_some(chain),
             }));
         }
     }
@@ -3281,7 +3398,7 @@ impl NamespaceResolver for Overlay {
         }
         let hit = self.whiteout_hit;
         let mut base = ScriptView::Unverified;
-        let result = self.walk_start(Some(&mut base), context, name);
+        let result = self.walk_start(Some(&mut base), context, name, None);
         self.whiteout_hit = hit;
         // An absent base path with no whiteout is unchanged too. The platform
         // preserves its original missing-path result in that case.
@@ -3292,9 +3409,10 @@ impl NamespaceResolver for Overlay {
         &mut self,
         context: &ProcessContext,
         name: &BytePath,
+        previous: Option<&crate::StartingDirectory>,
     ) -> Result<crate::StartLookup> {
         let hit = self.whiteout_hit;
-        let result = self.walk_start(None, context, name);
+        let result = self.walk_start(None, context, name, previous);
         self.whiteout_hit = hit;
         result
     }
@@ -4240,6 +4358,26 @@ impl NamespaceSession for Overlay {
         // Consume the null sizing query immediately so it cannot reach read(2).
         self.routed_request = Some(request);
         self.resolve(context, &FsOp::GetCwd)
+    }
+
+    fn set_routed_chdir(&mut self, enabled: bool) {
+        self.routed_chdir = enabled;
+    }
+
+    fn install_routed_directory(
+        &mut self,
+        task: TaskId,
+        start: &crate::StartingDirectory,
+    ) -> Result<()> {
+        self.idle()?;
+        if !self.routed_chdir || !self.routed()? || self.routed_start.is_none() {
+            return Err(unsupported("unverified routed starting directory"));
+        }
+        let pin = DirectoryIdentity::from_start(start)?;
+        self.verified_directory(&pin)?
+            .ok_or_else(|| error(ErrorKind::StaleHandle, "deleted starting directory"))?;
+        self.working_directories.insert(task, pin);
+        Ok(())
     }
 
     fn inherit_routed_directory(&mut self, task: TaskId, parent: Option<TaskId>) {

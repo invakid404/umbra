@@ -100,7 +100,7 @@ impl PendingSpawns {
                             "unverified relative starting directory",
                         ));
                     }
-                    namespace.starting_directory(&cursor, &name)?
+                    namespace.starting_directory(&cursor, &name, directory.as_deref())?
                 };
                 path.failure = match result {
                     StartLookup::Found(binding) => {

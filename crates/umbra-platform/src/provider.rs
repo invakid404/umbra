@@ -169,7 +169,8 @@ pub enum Request {
         /// Native descriptor number.
         descriptor: umbra_core::TracedFd,
     },
-    /// Local starting directories only; does not resume the caller.
+    /// Stage starting directories for local development without interposition
+    /// or routed NFS runs. The caller stays stopped.
     PrepareSpawnDirectories(umbra_core::SpawnDirectories),
     /// Share a checked read-only host view.
     MapHost(TaskId, super::HostMapping),

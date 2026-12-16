@@ -145,7 +145,8 @@ pub trait TraceBackend {
     /// Resume according to the requested disposition and signal policy.
     fn resume(&mut self, command: ResumeCommand) -> Result<()>;
 
-    /// Stage local starting directories while the issuing thread stays stopped.
+    /// Stage spawn starting directories while the issuing thread stays stopped.
+    /// Supports local development without interposition and routed NFS runs.
     fn prepare_spawn_directories(&mut self, _: umbra_core::SpawnDirectories) -> Result<()> {
         Err(umbra_core::UmbraError::new(
             umbra_core::ErrorKind::UnsupportedCapability,

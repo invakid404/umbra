@@ -366,7 +366,7 @@ pub(crate) fn decode_for_mode(
             let tag = i32_at(record, 0);
             let path = match tag {
                 0 => Some(&record[14..]),
-                5 if local => Some(&record[8..1032]),
+                5 if local || routed_group => Some(&record[8..1032]),
                 5 => Some(&record[8..]),
                 _ => None,
             };
@@ -434,7 +434,7 @@ pub(crate) fn decode_for_mode(
         {
             let tag = i32_at(record, 0);
             let fd = i32_at(record, 4);
-            if local && tag == 5 {
+            if (local || routed_group) && tag == 5 {
                 let end = 8 + record[8..1032]
                     .iter()
                     .position(|&b| b == 0)
@@ -986,10 +986,14 @@ mod tests {
     }
 
     fn mode_actions(local: bool, bytes: &[u8]) -> Result<Snapshot> {
+        policy_actions(local, false, bytes)
+    }
+
+    fn policy_actions(local: bool, routed: bool, bytes: &[u8]) -> Result<Snapshot> {
         let mut descriptor = [0; DESCRIPTOR_BYTES];
         descriptor[16..24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
         descriptor[24..32].copy_from_slice(&8192u64.to_le_bytes());
-        decode_for_mode(local, false, &LEGACY, &descriptor, |address, output| {
+        decode_for_mode(local, routed, &LEGACY, &descriptor, |address, output| {
             assert_eq!(address, 8192);
             output.copy_from_slice(bytes);
             Ok(())
@@ -1074,6 +1078,46 @@ mod tests {
             message.paths = vec![bad];
             assert!(snapshot.execution(&message).is_err());
         }
+    }
+
+    #[test]
+    fn chdir_mode_matrix() {
+        use umbra_core::PersistencePolicy::{LocalDevelopment, NfsClientFsync};
+        let mut bytes = action_plan(&[(5, 0, 0)]);
+        bytes[16..1039].fill(b'x');
+        for (policy, interpose, admitted) in [
+            (LocalDevelopment, false, true),
+            (LocalDevelopment, true, false),
+            (NfsClientFsync, false, false),
+            (NfsClientFsync, true, true),
+        ] {
+            let decoded = policy_actions(
+                local_development(policy, interpose),
+                routed_group(policy, interpose),
+                &bytes,
+            )
+            .unwrap();
+            assert_eq!(
+                decoded.actions,
+                [if admitted {
+                    Action::Chdir(vec![b'x'; 1023])
+                } else {
+                    Action::Unsupported(5)
+                }]
+            );
+        }
+        bytes[1039] = b'x';
+        assert!(policy_actions(false, true, &bytes).is_err());
+    }
+
+    #[test]
+    fn chdir_local_capacity() {
+        let bytes = action_plan(&[(5, 0, 120); MAX_ACTIONS]);
+        assert_eq!(
+            mode_actions(true, &bytes).unwrap().actions,
+            vec![Action::Chdir(b"x".to_vec()); MAX_ACTIONS]
+        );
+        assert!(mode_actions(true, &action_plan(&[(5, 0, 120); MAX_ACTIONS + 1])).is_err());
     }
 
     #[test]

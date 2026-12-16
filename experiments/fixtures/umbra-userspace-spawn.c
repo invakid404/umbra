@@ -874,9 +874,12 @@ static int fork_window(const char *root, const char *helper) {
     return 0;
 }
 
+#include "spawn-directory.h"
+
 int main(int argc, char **argv) {
     if (argc != 4) return 2;
     const char *mode = argv[1], *root = argv[2], *helper = argv[3];
+    if (!strncmp(mode, "directory-", 10)) return directory_parent(mode + 10, root, helper);
     if (!strcmp(mode, "fix-205-fork-window")) return fork_window(root, helper);
     if (!strcmp(mode, "fix-243-overlap")) return overlap_parents(root, helper, 2);
     if (!strcmp(mode, "fix-243-cap")) return overlap_parents(root, helper, 17);

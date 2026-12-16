@@ -383,7 +383,7 @@ mod shutdown_journal {
                     architecture: Architecture::Aarch64,
                     abi: "test".into(),
                     descriptor_floor: None,
-local_descriptors: true,
+local_descriptors: true, routed_chdir: false,
                 },
                 &mut observer,
             )

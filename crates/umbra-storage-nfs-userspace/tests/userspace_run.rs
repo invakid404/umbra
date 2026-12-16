@@ -9347,7 +9347,7 @@ fn slate_launch(
         )
         .unwrap();
     };
-    let ledgered = watch.is_some_and(|w| w.ledger);
+    let ledgered = watch.is_some_and(|w| w.ledger || w.directory_barrier.is_some());
     // The #284 command's pre_exec creates and verifies a fresh session.
     // Making it a group leader first would make that setsid fail with EPERM.
     if !command.get_envs().any(|(key, value)| {
@@ -9661,6 +9661,7 @@ fn slate_launch(
 //  - a birth-identity ledger for fixture children that leave the group.
 // Group census, deadline, grace and the L26 taxonomy are the r10 code above.
 struct SlateWatch {
+    directory_barrier: Option<Box<dyn Fn() -> Result<(), String>>>,
     receipts: Option<StoppedReceipts>,
     observer: Option<PathBuf>,
     signals: PathBuf,
@@ -9669,6 +9670,7 @@ struct SlateWatch {
 impl SlateWatch {
     fn new(scratch: &Path, evidence: &Path, ledger: bool) -> SlateWatch {
         SlateWatch {
+            directory_barrier: None,
             receipts: None,
             observer: Some(slate_observer(scratch)),
             signals: evidence.with_extension("signals"),
@@ -9824,6 +9826,16 @@ impl SlateWatchState {
         if delivered > self.delivered {
             self.delivered = delivered;
             self.snapshot(group, "signal-record");
+        }
+        if let Some(barrier) = &watch.directory_barrier {
+            if self.input.is_some() && stdout.ends_with(b"routed: barrier\n") {
+                barrier()?;
+                self.input
+                    .take()
+                    .unwrap()
+                    .write_all(b"G")
+                    .map_err(|e| e.to_string())?;
+            }
         }
         if !watch.ledger {
             return Ok(());
@@ -10734,9 +10746,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #460 including the early child birth check, single_thread and the
     // complete Delivery::Fork and WaitPlan::Park
     // arms match 9e33a773 byte for byte. The same witness limitation applies.
+    // For #471 only prepare_spawn_directories changed. single_thread and
+    // both complete guard arms are byte-identical to a79501b3.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("a6224c096f215d161a6ce400ff202345226df683ffc0f92e64646fa14c453a88"),
+        Some("71e43b8bcfdd0de77168051c401a1e5bb05f7f3608ac5451af1ac8fcca442d19"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -10999,7 +11013,7 @@ fn slate_tokio_records(bytes: &[u8], case: &str) {
 // ---------------------------------------------------------------------------
 
 /// The full E8 request is structurally valid but requests SETSID, which this
-/// slice refuses before its later CHDIR action or any child execution.
+/// routed runs refuse before processing file actions or starting the child.
 const SLATE_SPAWN_REFUSAL: &str = "spawn unsupported attribute SETSID";
 
 /// One case's built fixtures and its evidence directory.
@@ -11143,13 +11157,26 @@ fn slate_spawn_routed_for(
     names: &[&str],
     timeout: std::time::Duration,
 ) -> SlateRouted {
+    slate_spawn_with_tree(spawn, mode, names, timeout, None)
+}
+
+fn slate_spawn_with_tree(
+    spawn: &SlateSpawn,
+    mode: &str,
+    names: &[&str],
+    timeout: std::time::Duration,
+    tree: Option<&DirectoryTree>,
+) -> SlateRouted {
     let (host, port) = fixture().expect("live Ganesha required; no skipped qualification");
     let workspace = spawn.scratch.path().join("workspace");
     let state = spawn.scratch.path().join("state");
-    std::fs::create_dir(&workspace).unwrap();
+    let workspace = tree.map_or(workspace, |tree| tree.root.clone());
+    if tree.is_none() {
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("seed.txt"), b"ABCDEF").unwrap();
+    }
     std::fs::create_dir(&state).unwrap();
     let workspace = workspace.canonicalize().unwrap();
-    std::fs::write(workspace.join("seed.txt"), b"ABCDEF").unwrap();
     let registry = registry(spawn.scratch.path(), &host, port);
     if let Some(timeout_ms) = spawn.platform_timeout_ms {
         let mut config: serde_json::Value =
@@ -11162,6 +11189,9 @@ fn slate_spawn_routed_for(
     }
     assert_no_nfs_mount(&host, port, &[&workspace], "rank-11 before");
     let mut watch = SlateWatch::new(spawn.scratch.path(), &spawn.evidence.join("routed"), false);
+    if let Some(tree) = tree {
+        tree.arm(&mut watch);
+    }
     if let Some((_, dir)) = spawn
         .provider_environment
         .iter()
@@ -11265,6 +11295,15 @@ fn slate_spawn_finish(spawn: &SlateSpawn, routed: &SlateRouted) {
 }
 
 fn slate_spawn_finish_reopen(spawn: &SlateSpawn, routed: &SlateRouted, unconfirmed: bool) {
+    slate_spawn_reopen_tree(spawn, routed, unconfirmed, None);
+}
+
+fn slate_spawn_reopen_tree(
+    spawn: &SlateSpawn,
+    routed: &SlateRouted,
+    unconfirmed: bool,
+    tree: Option<&DirectoryTree>,
+) {
     let reopened = slate_bounded(
         Command::new(binaries().join("umbra"))
             .args(["resume", "--registry"])
@@ -11304,7 +11343,11 @@ fn slate_spawn_finish_reopen(spawn: &SlateSpawn, routed: &SlateRouted, unconfirm
     } else {
         assert!(reopened.status.success(), "writer authority reopen failed");
     }
-    assert_workspace_pristine(&routed.run);
+    if let Some(tree) = tree {
+        tree.verify();
+    } else {
+        assert_workspace_pristine(&routed.run);
+    }
     assert_host_write_root_empty(&routed.run);
     assert_eq!(
         std::fs::read(routed.run.workspace.join("seed.txt")).unwrap(),
@@ -11474,7 +11517,8 @@ fn slate_spawn_shape(mode: &str, admitted: bool) {
         slate_field(&child, "identity ", "pid")
     );
     let routed = slate_spawn_routed(&spawn, mode, &["child.txt", "parent.txt"]);
-    let refused = routed.run.stderr.contains(SLATE_SPAWN_REFUSAL);
+    let refused = routed.run.stderr.contains(SLATE_SPAWN_REFUSAL)
+        && !routed.run.stderr.contains("spawn unsupported action CHDIR");
     let correct = routed.run.status == Some(0)
         && routed.object("child.txt") == Some(b"CHILD".as_slice())
         && routed.object("parent.txt") == Some(b"PARENT".as_slice());
@@ -12472,16 +12516,14 @@ fn fix_243_refuses_open() {
     fix_243_refusal("fix-243-refuse-open", "spawn unsupported action OPEN");
 }
 #[test]
-fn fix_243_refuses_chdir() {
-    fix_243_refusal("fix-243-refuse-chdir", "spawn unsupported action CHDIR");
+fn fix_243_accepts_chdir() {
+    directory_case("accepts");
 }
 #[test]
-fn fix_243_refuses_late_chdir() {
-    fix_243_refusal(
-        "fix-243-refuse-late-chdir",
-        "spawn unsupported action CHDIR",
-    );
+fn fix_243_accepts_late_chdir() {
+    directory_case("accepts_late");
 }
+include!("userspace_run/spawn_directory.rs");
 #[test]
 fn fix_243_refuses_fchdir() {
     fix_243_refusal("fix-243-refuse-fchdir", "spawn unsupported action FCHDIR");
@@ -12497,7 +12539,7 @@ fn fix_243_refuses_virtual_before_chdir() {
 fn fix_243_refuses_chdir_before_virtual() {
     fix_243_refusal(
         "fix-243-refuse-chdir-before-virtual",
-        "spawn unsupported action CHDIR",
+        "spawn virtual descriptor action",
     );
 }
 #[test]
@@ -13402,7 +13444,7 @@ fn race_alternations(bytes: &[u8]) -> usize {
 
 /// C11-10: E8's full pipe launch in single-threaded C. Natively the whole
 /// composition must be exact; routed, SETSID is refused before authorization
-/// and before the later CHDIR action. A refusal qualifies that boundary only,
+/// even though CHDIR alone is admitted. A refusal qualifies that boundary only,
 /// never composition support.
 #[test]
 fn slate_c11_10_e8_pipe_refusal() {
@@ -13448,7 +13490,8 @@ fn slate_c11_10_e8_pipe_refusal() {
     let ledger = std::fs::read_to_string(spawn.evidence.join("native.ledger.json")).unwrap();
     assert!(ledger.contains(&format!("\"pid\": {pid}")), "{ledger}");
     let routed = slate_spawn_routed(&spawn, "c11-10", &["child.txt"]);
-    let refused = routed.run.stderr.contains(SLATE_SPAWN_REFUSAL);
+    let refused = routed.run.stderr.contains(SLATE_SPAWN_REFUSAL)
+        && !routed.run.stderr.contains("spawn unsupported action CHDIR");
     let exact = refused
         && routed.run.status != Some(0)
         && !routed.run.stderr.contains("finished:")
@@ -14693,6 +14736,7 @@ fn c13_case(case: usize) {
             .arg(mode)
             .arg(&nonce);
         let watch = SlateWatch {
+            directory_barrier: None,
             receipts: None,
             observer: None,
             signals: side.with_extension("signals"),

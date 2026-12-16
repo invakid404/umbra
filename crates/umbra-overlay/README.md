@@ -1216,13 +1216,17 @@ a directory. A whiteout on the original path still counts as a change.
 A path absent from both views is unchanged, so the platform can
 preserve a missing-path answer. The lookup binds no descriptor.
 
-`starting_directory` walks a local spawn path through links and whiteouts
-without preparing a mutation. It asks the base to check search access to
+`starting_directory` walks a spawn path through links and whiteouts
+without preparing a mutation. It checks search access to
 each selected directory before advancing, even for `..`. At the root, `..`
 stays there. The walk returns the logical directory and the kernel
-directory to use. For a materialized directory it selects the base only if
+directory to use. In local development, for a materialized directory it selects the base only if
 the recorded origin still matches the base object. Without that proof it
-uses the visible store copy. A pending operation or recovery state stops the
+uses the visible store copy. In routed runs the kernel directory is `/`.
+The walk keeps each logical ancestor identity. For a copied parent it checks
+the recorded base identity and asks the base for search access. For a new
+directory it checks the owner and the mode from the committed `mkdir`. An uncertain answer stops
+the run. A pending operation or recovery state stops the
 lookup; neither is a missing name.
 
 `local_cwd_path` supplies a candidate without preparing a mutation.
