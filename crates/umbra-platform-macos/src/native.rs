@@ -6973,45 +6973,13 @@ impl TraceBackend for MacosTraceBackend {
         }
     }
 }
-// Darwin's pipe_fdinfo: proc_fileinfo followed by pipe_info (sys/proc_info.h).
-#[repr(C)]
-struct PipeFdInfo {
-    file: [u64; 3],
-    stat: libc::vinfo_stat,
-    handle: u64,
-    peer: u64,
-    status: i32,
-    reserved: i32,
-}
-
-fn pipe_handle(pid: i32, fd: i32) -> Result<u64> {
-    let mut info = std::mem::MaybeUninit::<PipeFdInfo>::uninit();
-    let size = std::mem::size_of::<PipeFdInfo>() as i32;
-    // SAFETY: PROC_PIDFDPIPEINFO (6) writes at most size bytes into this record.
-    let bytes = unsafe { libc::proc_pidfdinfo(pid, fd, 6, info.as_mut_ptr().cast(), size) };
-    if bytes == size {
-        // SAFETY: the entire pipe record was returned.
-        let handle = unsafe { info.assume_init() }.handle;
-        if handle != 0 {
-            return Ok(handle);
-        }
-    }
-    Err(error("dup2", "cannot identify reservation pipe"))
-}
 
 impl TraceControl for MacosTraceBackend {
-    fn kernel_descriptors(
-        &mut self,
-        task: TaskId,
-        reservation: Option<i32>,
-    ) -> Result<Vec<(i32, Option<u64>)>> {
+    fn kernel_descriptors(&mut self, task: TaskId) -> Result<Vec<i32>> {
         let session = &self.sessions[self.task_index(task)?];
         let pid = task.0.native_id as i32;
         if !session.stopped || !session.task.identifies(pid) {
             return Err(error("dup2", "expected a stopped process"));
-        }
-        if let Some(fd) = reservation {
-            return Ok(vec![(fd, Some(pipe_handle(pid, fd)?))]);
         }
         // Allow one extra slot beyond the routed descriptor fence. A full
         // buffer could hide a survivor, so never accept a truncated list.
@@ -7037,14 +7005,7 @@ impl TraceControl for MacosTraceBackend {
             return Err(error("dup2", "cannot list kernel descriptors"));
         }
         list.truncate((n / libc::PROC_PIDLISTFD_SIZE) as usize);
-        list.into_iter()
-            .map(|entry| {
-                let pipe = (entry.proc_fdtype == libc::PROX_FDTYPE_PIPE as u32)
-                    .then(|| pipe_handle(pid, entry.proc_fd))
-                    .transpose()?;
-                Ok((entry.proc_fd, pipe))
-            })
-            .collect()
+        Ok(list.into_iter().map(|entry| entry.proc_fd).collect())
     }
 
     fn inspect_descriptor(

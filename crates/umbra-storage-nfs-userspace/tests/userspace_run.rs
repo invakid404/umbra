@@ -19634,8 +19634,8 @@ fn routed_low_alias_parent_exec() {
 }
 
 #[test]
-fn routed_low_alias_untracked_copy() {
-    check_low_alias("untracked_copy", false);
+fn routed_low_alias_recycled_pipe() {
+    check_low_alias("recycled_pipe", true);
 }
 
 #[test]

@@ -293,12 +293,8 @@ pub trait SyscallAbi {
 
 /// Process-tree lifecycle operations required for checkpointing and safe shutdown.
 pub trait TraceControl: TraceBackend {
-    /// Kernel numbers and pipe handles at a stopped image, or one reservation at dup2.
-    fn kernel_descriptors(
-        &mut self,
-        _task: TaskId,
-        _reservation: Option<i32>,
-    ) -> Result<Vec<(i32, Option<u64>)>> {
+    /// Kernel descriptor numbers in the stopped image.
+    fn kernel_descriptors(&mut self, _task: TaskId) -> Result<Vec<i32>> {
         Err(umbra_core::UmbraError::new(
             umbra_core::ErrorKind::UnsupportedCapability,
             "platform.kernel_descriptors",

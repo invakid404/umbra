@@ -66,7 +66,20 @@ int main(int argc, char **v) {
         OK(!rawfcntl(255, F_SETFD, 0));
         flags(mode);
     }
-    if (IS("untracked_copy")) OK(fcntl(255, F_DUPFD, 256) >= 256);
+    if (IS("recycled_pipe")) {
+        struct pipe_fdinfo before, after;
+        OK(proc_pidfdinfo(getpid(), 255, PROC_PIDFDPIPEINFO, &before, sizeof before) == sizeof before);
+        OK(!close(255));
+        int matches = 0;
+        for (int i = 0; i < 32; i++) {
+            int ends[2];
+            OK(!pipe(ends) && !close(ends[1]));
+            OK(ends[0] != 255 && ends[0] != 254);
+            OK(proc_pidfdinfo(getpid(), ends[0], PROC_PIDFDPIPEINFO, &after, sizeof after) == sizeof after);
+            matches += before.pipeinfo.pipe_handle == after.pipeinfo.pipe_handle;
+        }
+        OK(matches > 0);
+    }
     if (IS("clofork_word")) {
         fcntl(255, F_SETFD, 2);
         return 77;

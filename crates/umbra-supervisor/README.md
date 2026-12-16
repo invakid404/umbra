@@ -455,8 +455,9 @@ internal close stub stops the run on this alias before partial release. Public `
 the table and on the reservation. Other flag bits stop the run. Exec and plain
 or packed spawn require every low alias to be a file marked close-on-exec.
 Before resuming the new image, the supervisor checks its kernel descriptors.
-A failed listing, an open alias number or any copy of a reservation pipe stops
-the run. Only then can the close-on-exec sweep release the bindings. A failed
+A failed listing or an open alias number stops the run. The check covers
+tracked numbers only. An untracked `F_DUPFD` copy can still carry a pipe
+into the new image (#487). After admission the sweep releases the bindings. A failed
 exec leaves the old image and its marks in place. The public write and restore sequence is tested;
 libc-internal writes and concurrent replacement are outside that result.
 

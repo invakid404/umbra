@@ -362,8 +362,6 @@ pub struct Supervisor {
     agent: Option<Box<dyn Agent>>,
     state: SupervisorState,
     budget: Option<RunBudget>,
-    // A kernel copy can outlive the last tracked alias. Keep identities for the run.
-    reservation_pipes: BTreeSet<u64>,
     live: u64,
     exited: u64,
     root_status: Option<ExitStatus>,
@@ -528,7 +526,6 @@ impl Supervisor {
             root_status: None,
             renew_at: None,
             operations: BTreeMap::new(),
-            reservation_pipes: BTreeSet::new(),
             local_descriptors: BTreeMap::new(),
             local_open: BTreeMap::new(),
             local_cwd: BTreeMap::new(),

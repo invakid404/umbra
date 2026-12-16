@@ -328,7 +328,6 @@ without a path; unsupported controls return `UnsupportedCapability`. The RPC
 forwards this typed result and rejects an unexpected response variant. Logical
 provenance and agreement between records remain supervisor responsibilities.
 
-`TraceControl::kernel_descriptors` asks the platform for one reservation pipe
-at `dup2`, or for all kernel descriptor numbers and their pipe handles in a
-stopped image. The supervisor uses the handles to detect copies that survived
-exec or spawn. A failed query cannot establish that a reservation closed.
+`TraceControl::kernel_descriptors` lists the kernel descriptor numbers in a
+stopped image. The supervisor uses the list to check that marked low aliases
+closed at exec or spawn. A failed query cannot establish that they closed.

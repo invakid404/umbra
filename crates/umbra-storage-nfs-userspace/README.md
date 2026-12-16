@@ -1004,8 +1004,8 @@ close drops the binding, clears alias routing and frees the slot for reuse. A
 traced internal close of that alias stops the run before partial cleanup.
 The public stdout write and restore control passes, but
 shell `echo` can still report a write error. Exec and spawn require every low alias to be a
-file marked close-on-exec. The stopped image must have closed those numbers
-and every copy of the reservation pipes. A failed check ends the run.
+file marked close-on-exec. The stopped image must have closed those numbers.
+A failed check ends the run. Untracked `F_DUPFD` copies remain outside this check (#487).
 Fork keeps the aliases and their shared file position. The public wrappers cannot intercept every
 libc-internal operation. No concurrent replacement guarantee is qualified.
 

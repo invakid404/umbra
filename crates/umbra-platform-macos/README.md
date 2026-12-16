@@ -464,7 +464,7 @@ The M1 mechanisms named in the tracker spec are all present:
    integer argument for `F_SETFD`. Only the close-on-exec bit is supported.
    This call and `FIOCLEX` and `FIONCLEX` update both the reservation and the
    table. At exec or spawn, the platform lists the stopped image's kernel
-   descriptors and pipe handles so the supervisor can check for survivors. Other commands
+   descriptor numbers so the supervisor can check for survivors. Other commands
    and ordinary kernel descriptors tail-branch to libc. Public `dup2` can bind
    a routed alias below the floor; a pipe read end reserves that kernel number.
    Public close releases the alias and its slot. Either traced internal close

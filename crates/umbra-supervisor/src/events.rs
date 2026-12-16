@@ -650,18 +650,17 @@ impl Supervisor {
             return Ok(());
         };
         let fds = &self.process(previous)?.context.fds;
-        if self.reservation_pipes.is_empty() && !fds.keys().any(|fd| fd.0 < floor as i32) {
+        if !fds.keys().any(|fd| fd.0 < floor as i32) {
             return Ok(());
         }
         let list = self
             .platform
             .control
-            .kernel_descriptors(image, None)
+            .kernel_descriptors(image)
             .map_err(|_| Self::alias_refusal())?;
         let fds = &self.process(previous)?.context.fds;
-        if list.iter().any(|(number, pipe)| {
-            (*number < floor as i32 && fds.contains_key(&umbra_core::TracedFd(*number)))
-                || pipe.is_some_and(|handle| self.reservation_pipes.contains(&handle))
+        if list.iter().any(|number| {
+            *number < floor as i32 && fds.contains_key(&umbra_core::TracedFd(*number))
         }) {
             return Err(Self::alias_refusal());
         }
@@ -897,19 +896,6 @@ impl Supervisor {
                     }
                 };
                 let old = context.fds.get(&target).map(|state| state.directory);
-                if target.0 < floor.unwrap() as i32 && old.is_none() {
-                    let reservation = self
-                        .platform
-                        .control
-                        .kernel_descriptors(task, Some(target.0))?;
-                    let [(number, Some(handle))] = reservation.as_slice() else {
-                        return Err(Self::alias_refusal());
-                    };
-                    if *number != target.0 {
-                        return Err(Self::alias_refusal());
-                    }
-                    self.reservation_pipes.insert(*handle);
-                }
                 if view.directory || old == Some(true) {
                     self.namespace.duplicate_listing(
                         &self.state.processes.processes[&task].context,
