@@ -10748,9 +10748,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // arms match 9e33a773 byte for byte. The same witness limitation applies.
     // For #471 only prepare_spawn_directories changed. single_thread and
     // both complete guard arms are byte-identical to a79501b3.
+    // For #480 single_thread and the complete Delivery::Fork and
+    // WaitPlan::Park arms match 5f888e10 byte for byte. The runtime
+    // refusal still does not identify the instruction that refused it.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("71e43b8bcfdd0de77168051c401a1e5bb05f7f3608ac5451af1ac8fcca442d19"),
+        Some("7a8fb28f52e2082ce2274b41b29e6c92ee670545208f8b0df4d9367a263a9b1d"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
