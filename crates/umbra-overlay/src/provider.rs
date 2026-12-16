@@ -505,7 +505,7 @@ fn serve_session<B: NamespaceSession>(connection: Connection, mut backend: B) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::os::unix::net::UnixStream;
@@ -646,7 +646,9 @@ mod tests {
     /// Run the real handshake and dispatcher over a socketpair, and hand back a
     /// `Proxy` speaking to them. `Proxy::connect` spawns a provider process and
     /// `Proxy.client` is private, so this construction only works in-module.
-    fn connected(backend: FakeBackend) -> (Proxy, JoinHandle<Result<()>>) {
+    pub(crate) fn connected(
+        backend: impl NamespaceSession + Send + 'static,
+    ) -> (Proxy, JoinHandle<Result<()>>) {
         let (client_side, server_side) = UnixStream::pair().expect("socketpair");
         let timeout = Duration::from_secs(5);
         let worker = std::thread::spawn(move || {
@@ -681,7 +683,7 @@ mod tests {
 
     /// The proxy closing its connection is how the server loop ends; every test
     /// drops the proxy and expects the loop to report the disconnect.
-    fn shut_down(proxy: Proxy, worker: JoinHandle<Result<()>>) {
+    pub(crate) fn shut_down(proxy: Proxy, worker: JoinHandle<Result<()>>) {
         drop(proxy);
         assert!(worker.join().expect("server thread").is_err());
     }

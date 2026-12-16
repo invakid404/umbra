@@ -1805,6 +1805,25 @@ fn chdir_mode_matrix() {
 }
 
 #[test]
+#[cfg(unix)]
+fn chdir_proxy_refuses_unbound_relative_chain() {
+    let f = spawn_view();
+    let mut cursor = f.process;
+    let (mut proxy, worker) = crate::provider::tests::connected(f.overlay);
+    let crate::StartLookup::Found(first) = proxy
+        .starting_directory(&cursor, &bytes(b"/dir"), None)
+        .unwrap()
+    else {
+        panic!("expected /dir")
+    };
+    cursor.cwd = first.logical.clone();
+    // /dir/leaf exists, but /leaf does not. A lost binding gives a false ENOENT.
+    let result = proxy.starting_directory(&cursor, &bytes(b"leaf"), Some(&first));
+    crate::provider::tests::shut_down(proxy, worker);
+    assert_eq!(result.unwrap_err().kind, ErrorKind::UnsupportedCapability);
+}
+
+#[test]
 fn chdir_neutral_target() {
     let mut f = spawn_view();
     let checked = start(&mut f, b"/dir/leaf");
