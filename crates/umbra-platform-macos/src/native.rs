@@ -63,13 +63,7 @@ impl Task {
     // The creator is still stopped and cannot reap this child. Call only
     // before a complete attach write or after the debugger was collected.
     // Sending a signal never substitutes for the session's exit barrier.
-    fn end_unattached(
-        &self,
-        pid: i32,
-        parent: i32,
-        birth: Option<(u64, u64)>,
-        never_connected: bool,
-    ) -> bool {
+    fn end_unattached(&self, pid: i32, parent: i32, birth: Option<(u64, u64)>) -> bool {
         let info = bsd_info(pid);
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         let info = if matches!(
@@ -90,10 +84,9 @@ impl Task {
         } else {
             info
         };
-        // Keep the original task check before connection. Once connected,
-        // a missing or conflicting start permits only the task operation.
-        let can_signal = (never_connected || birth.is_some())
-            && self.identifies(pid)
+        // The stopped creator pins the PID even when the start observations
+        // cannot establish a trusted birth for the exit barrier.
+        let can_signal = self.identifies(pid)
             && info.is_none_or(|p| {
                 p.pbi_flags & PROC_FLAG_TRACED == 0
                     && p.pbi_status != SZOMB
@@ -1321,12 +1314,7 @@ impl Session {
                 .as_ref()
                 .is_some_and(|live| live.rsp.attach_sent);
             if !attach_sent {
-                session.done = task.end_unattached(
-                    pid,
-                    moved_parent.unwrap(),
-                    session.birth,
-                    session.live.is_none(),
-                );
+                session.done = task.end_unattached(pid, moved_parent.unwrap(), session.birth);
             }
             if session.live.is_none() {
                 session.torn_down = true;
@@ -6142,7 +6130,7 @@ impl Session {
                 // A complete write need not have reached the debugger. Only
                 // after collecting it can we safely end an unattached child.
                 if let Some(parent) = attaching_parent.take_if(|_| tracer_reaped) {
-                    self.task.end_unattached(pid, parent, self.birth, false);
+                    self.task.end_unattached(pid, parent, self.birth);
                 }
                 after_kill = Some(self.barrier());
             }

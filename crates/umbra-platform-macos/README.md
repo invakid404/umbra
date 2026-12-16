@@ -188,10 +188,9 @@ After collecting the debugger it can still use the right to identify and
 end a child the debugger never took on, within the same cleanup bound.
 Umbra checks the two start observations before accepting exit evidence.
 If both are missing or they disagree, exit stays unconfirmed and the writer
-stays fenced. Before connection, the stopped creator and the task right
-still allow a checked signal. After connection, Umbra cannot signal by PID
-in this case. If the debugger never took on the child, termination through
-the task right alone can leave it suspended.
+stays fenced. Even then, Umbra can signal the unattached child by PID
+while the creator is stopped and the held task right still names that PID.
+The creator cannot collect the child and free its PID until it resumes.
 
 There is one earlier gap for these routed children. If Umbra cannot reserve
 or acquire the task right after the child starts stopped, no one owns cleanup.
