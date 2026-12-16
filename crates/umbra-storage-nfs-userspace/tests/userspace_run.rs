@@ -19738,6 +19738,11 @@ fn routed_exec_env_limit() {
 }
 
 #[test]
+fn routed_exec_env_oversize() {
+    routed_exec_pair("oversize");
+}
+
+#[test]
 fn routed_exec_env_failed() {
     routed_exec_pair("failed");
 }

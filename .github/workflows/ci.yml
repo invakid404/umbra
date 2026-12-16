@@ -1849,7 +1849,7 @@ jobs:
           if [ "$status" -ne 0 ]; then
             echo "::error::Proof 1 tests failed (exit $status). The later test steps still run; 'Fail the job if Proof 1 tests failed' fails the job."
           fi
-          for mode in direct bash exact conflict duplicate limit failed alias spawn deadline; do
+          for mode in direct bash exact conflict duplicate limit oversize failed alias spawn deadline; do
             grep -Fq "test routed_exec_env_$mode ... " "$proof"
             test "$(grep -Fxc "routed: exec-env-$mode checked=1" "$proof")" -eq 1
           done

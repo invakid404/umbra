@@ -36,13 +36,31 @@ int main(int argc, char **argv) {
         return posix_spawn(&child, writer, NULL, NULL, args, empty) ||
             waitpid(child, &status, 0) != child || status != 0;
     }
-    if (!strcmp(mode, "alias") || !strcmp(mode, "failed")) {
+    if (!strcmp(mode, "alias") || !strcmp(mode, "failed") || !strcmp(mode, "oversize")) {
         snprintf(path, sizeof path, "%s/seed.txt", argv[2]);
         int fd = open(path, O_RDONLY);
         char c;
         if (fd < 0 || dup2(fd, 17) != 17 || fcntl(17, F_SETFD, FD_CLOEXEC) ||
             read(fd, &c, 1) != 1 || c != 'A') return 5;
         if (fd != 17) close(fd);
+        if (!strcmp(mode, "oversize")) {
+            // Leave room for the environment pointers but not the insertion.
+            // The original arguments already push the call past ARG_MAX.
+            size_t len = sysconf(_SC_ARG_MAX) - 24;
+            char *pad = malloc(len + 1);
+            if (!pad) return 6;
+            memset(pad, 'x', len);
+            pad[1] = '=';
+            pad[len] = 0;
+            char *vars[] = {pad, NULL};
+            char *large[] = {writer, pad, NULL};
+            execve(writer, large, vars);
+            if (errno != E2BIG || fcntl(17, F_GETFD) != FD_CLOEXEC ||
+                read(17, &c, 1) != 1 || c != 'B') return 6;
+            free(pad);
+            argv[1] = "writer";
+            return main(argc, argv);
+        }
         execve(writer, args, empty);
         if (strcmp(mode, "failed") || errno != EACCES) return 6;
         // A bad environment must reach the kernel unchanged. Use the executable
