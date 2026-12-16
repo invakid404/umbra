@@ -1549,6 +1549,12 @@ jobs:
           rustc --edition 2021 -O experiments/fixtures/umbra-slate-r13-lock.rs -C "link-arg=$fixture_dir/c13-bridge.o" -o "$fixture_dir/c13-rust-lock"
           echo "UMBRA_C13_C_PATH=$fixture_dir/c13-primitives" >> "$GITHUB_ENV"
           echo "UMBRA_C13_RUST_PATH=$fixture_dir/c13-rust-lock" >> "$GITHUB_ENV"
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          clang -arch arm64 -O1 experiments/fixtures/umbra-writer.c -o "$fixture_dir/writer"
+          echo "UMBRA_WRITER_PATH=$fixture_dir/writer" >> "$GITHUB_ENV"
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          rustc --edition 2021 -O experiments/fixtures/umbra-writer-first.rs -o "$fixture_dir/writer-first"
+          echo "UMBRA_WRITER_FIRST_PATH=$fixture_dir/writer-first" >> "$GITHUB_ENV"
           mkdir -p "/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           echo "UMBRA_SLATE_EVIDENCE=/tmp/slate-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
           echo "UMBRA_USERSPACE_TOY_PATH=$fixture_dir/umbra-userspace-toy" >> "$GITHUB_ENV"
@@ -1843,6 +1849,9 @@ jobs:
           fi
           # A fixture guard can return without exercising a caller. Require
           # the markers printed only after the child and store checks.
+          for case in first_try alias_lifetime fork_lifetime modes refusal C13-01 C13-02; do
+            grep -F "routed: $case verified" "$proof" || exit 1
+          done
           for case in git absolute relative created parent_exec chain_link missing file no_search \
               dup_before dup_after close_before close_after valid_orders_dup_first valid_orders_close_first \
               parent_renamed chain_bad_fd chain_reset relative_stat relative_reopen warm_base \
