@@ -36,7 +36,9 @@ On routed regular files, seek and positional read check the open file against
 the current object. Copy-up records both IDs for that name so a reader opened
 before a write can see the copied bytes. Removal or replacement ends the run
 if a later seek or positional read can no longer identify the open file. These
-checks do not provide general access to unlinked files.
+checks do not provide general access to unlinked files. At open, the supervisor
+uses the same verified pair to bind a copy to the original for whole-file
+locks. That binding lasts through the last reference to the open description.
 
 Cross-boundary rename/link operations validate the ordinary operand first and
 then answer `EXDEV`; they do not reproduce the host's competing special-operand

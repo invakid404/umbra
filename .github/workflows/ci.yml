@@ -1850,7 +1850,13 @@ jobs:
           # A fixture guard can return without exercising a caller. Require
           # the markers printed only after the child and store checks.
           for case in first_try alias_lifetime fork_lifetime modes refusal C13-01 C13-02; do
-            grep -F "routed: $case verified" "$proof" || exit 1
+            case "$case" in
+              C13-01) name=slate_c13_01_rust_lock ;;
+              C13-02) name=slate_c13_02_flock ;;
+              *) name="routed_writer_$case" ;;
+            esac
+            grep -Fq "test $name ... " "$proof"
+            test "$(grep -Fxc "routed: $case verified" "$proof")" -eq 1
           done
           for case in git absolute relative created parent_exec chain_link missing file no_search \
               dup_before dup_after close_before close_after valid_orders_dup_first valid_orders_close_first \
