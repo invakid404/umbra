@@ -1051,6 +1051,7 @@ impl Session {
             {
                 fault("connected-no-lookup")?;
                 fault("connected-missing")?;
+                fault("connected-disagree")?;
             }
             let actions = rsp.request("vCont?")?;
             if !actions.split(';').any(|action| action == "C") {
@@ -1231,7 +1232,9 @@ impl Session {
                 Ok(
                     "missing" | "no-connection-missing" | "connected-missing" | "sent-lost-missing",
                 ) => (None, None),
-                Ok("disagree" | "sent-disagree") => (guard.map(|(sec, us)| (sec, us ^ 1)), birth),
+                Ok("disagree" | "connected-disagree" | "sent-disagree") => {
+                    (guard.map(|(sec, us)| (sec, us ^ 1)), birth)
+                }
                 _ => (guard, birth),
             };
             session.birth = match (guard, birth) {
@@ -1262,6 +1265,7 @@ impl Session {
                 Ok("no-connection"
                     | "no-connection-missing"
                     | "connected-no-lookup"
+                    | "connected-disagree"
                     | "attempt-no-lookup"
                     | "sent-lost"
                     | "sent-lost-missing"

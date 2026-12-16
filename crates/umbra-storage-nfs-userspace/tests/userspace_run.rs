@@ -19139,6 +19139,7 @@ fn session_case(case: &str, point: &str) {
             | "disagree"
             | "no-connection-missing"
             | "connected-missing"
+            | "connected-disagree"
             | "sent-disagree"
             | "sent-lost-missing"
     );
@@ -19389,6 +19390,11 @@ fn routed_session_fault_connected_no_lookup() {
 #[test]
 fn routed_session_fault_connected_missing() {
     session_case("new", "connected-missing");
+}
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_session_fault_connected_disagree() {
+    session_case("new", "connected-disagree");
 }
 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
 #[test]
