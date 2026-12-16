@@ -210,8 +210,17 @@ impl NamespaceResolver for Proxy {
         &mut self,
         context: &ProcessContext,
         path: &BytePath,
-        _previous: Option<&crate::StartingDirectory>,
+        previous: Option<&crate::StartingDirectory>,
     ) -> Result<crate::StartLookup> {
+        // The wire carries cwd but not the routed directory identities. A relative
+        // lookup without them would use the parent's pin instead of the prior CHDIR.
+        if !path.is_absolute() && previous.is_some_and(|start| start.ancestors.is_some()) {
+            return Err(umbra_core::UmbraError::new(
+                umbra_core::ErrorKind::UnsupportedCapability,
+                "namespace.spawn",
+                "namespace proxy cannot resolve relative CHDIR after a routed CHDIR",
+            ));
+        }
         match self.call(&Request::StartingDirectory(context.clone(), path.clone()))? {
             Response::StartingDirectory(value) => Ok(value),
             _ => Err(protocol_error(
