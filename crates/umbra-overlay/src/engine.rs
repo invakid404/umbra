@@ -4303,6 +4303,16 @@ fn reconcilable_on_reopen(operation: &JournalPendingOperation) -> bool {
         )
 }
 impl NamespaceSession for Overlay {
+    fn lock_origin(&self, state: &FdState) -> ObjectId {
+        state
+            .logical_path
+            .as_ref()
+            .and_then(|path| path.as_bytes().strip_prefix(b"/"))
+            .and_then(|path| self.routed_copies.get(path))
+            .filter(|(_, copy)| *copy == state.object && !state.directory)
+            .map_or(state.object, |(base, _)| *base)
+    }
+
     fn register_host_mapping(
         &mut self,
         state: &FdState,

@@ -942,23 +942,29 @@ impl Supervisor {
             let fd = umbra_core::TracedFd(darwin_word(&registers, 1).unwrap() as i32);
             let floor = self.budget.as_ref().and_then(|b| b.descriptor_floor);
             let op = darwin_word(&registers, 2).unwrap();
-            if (!umbra_owns_descriptor(floor, fd)
-                && !self.process(task)?.context.fds.contains_key(&fd))
-                || !matches!(op, 1 | 5 | 8 | 12)
-            {
-                return Err(error(
-                    ErrorKind::UnsupportedCapability,
-                    "flock",
-                    "invalid routed shared lock request",
-                ));
-            }
+            let refuse = |reason: &str| error(ErrorKind::UnsupportedCapability, "flock", reason);
             let Some(state) = self.process(task)?.context.fds.get(&fd) else {
+                if !umbra_owns_descriptor(floor, fd) {
+                    return Err(refuse("unowned descriptor"));
+                }
                 return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
             };
-            let object = state.object;
-            self.ofds
-                .shared_lock((task, fd), object, matches!(op, 1 | 5))
-                .map_err(ofd_error)?;
+            if state.directory && matches!(op, 2 | 6) {
+                return Err(refuse("exclusive directory lock"));
+            }
+            match op {
+                0 | 4 | 16 | 32 => {
+                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9))
+                }
+                1 | 2 | 5 | 6 | 8 | 12 => (),
+                _ => return Err(refuse("unsupported lock flags")),
+            }
+            if !self.ofds.flock((task, fd), op).map_err(refuse)? {
+                if matches!(op, 1 | 2) {
+                    return Err(refuse("blocking lock would wait"));
+                }
+                return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(35));
+            }
             return self.descriptor_success(thread, &mut registers, 0);
         }
         let operation = {
@@ -2337,10 +2343,14 @@ impl Supervisor {
                     ));
                 }
                 let position = state.offset;
-                context.fds.insert(fd, state);
+                let object = state.object;
+                let origin = self.namespace.lock_origin(&state);
+                self.process_mut(task)?.context.fds.insert(fd, state);
                 // Every routed open is a new open file description: two opens of
                 // one object never share a position.
-                self.ofds.open((task, fd), position).map_err(ofd_error)?;
+                self.ofds
+                    .open((task, fd), position, object, origin)
+                    .map_err(ofd_error)?;
             }
             RoutedEffect::Advanced(fd) | RoutedEffect::Sought(fd) => {
                 if !context.fds.contains_key(&fd) {

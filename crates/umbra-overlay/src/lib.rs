@@ -99,6 +99,11 @@ pub trait NamespaceResolver {
 
 /// Transaction lifecycle; errors require retaining a stopped or recovery-required run.
 pub trait NamespaceSession: NamespaceResolver {
+    /// Capture the verified copy origin when opening a routed file.
+    fn lock_origin(&self, state: &FdState) -> umbra_core::ObjectId {
+        state.object
+    }
+
     /// Verify the open host binding and guard its identity until run end.
     /// A failed placement ends the run; no later operation can reuse the guard.
     fn register_host_mapping(
