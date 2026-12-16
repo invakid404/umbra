@@ -93,6 +93,8 @@ pub struct Rsp {
     wakeup: std::sync::Arc<Wakeup>,
     teardown: bool,
     aligned: bool,
+    /// A complete frame can reach the debugger even if no reply arrives.
+    pub(crate) attach_sent: bool,
     ownership: Option<umbra_platform::shutdown::Reservation>,
     /// Debug aid: distinguishes concurrent connections in UMBRA_RSP_LOG output.
     pub id: u32,
@@ -447,6 +449,7 @@ impl Rsp {
             wakeup: Wakeup::new().map_err(|e| error("rsp wakeup", e))?,
             teardown: false,
             aligned: true,
+            attach_sent: false,
             ownership,
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             stream,
@@ -692,6 +695,9 @@ impl Rsp {
         packet.extend(escaped);
         packet.extend(format!("#{sum:02x}").bytes());
         self.write_packet(&packet, self.limit(Duration::from_secs(2)))?;
+        if body.starts_with("vAttach;") {
+            self.attach_sent = true;
+        }
         if body == "c" || body.starts_with('C') || body.starts_with("vCont;") {
             self.interrupt = None;
         }
@@ -1109,6 +1115,7 @@ impl Rsp {
                 wakeup: Wakeup::new().unwrap(),
                 teardown: false,
                 aligned: true,
+                attach_sent: false,
                 ownership: None,
                 id: 0,
                 stream,
@@ -1932,6 +1939,7 @@ mod poll_bound_tests {
             wakeup: Wakeup::new().unwrap(),
             teardown: false,
             aligned: true,
+            attach_sent: false,
             ownership: None,
             id: 0,
             stream,
@@ -1993,6 +2001,7 @@ mod early_packet_test {
             wakeup: Wakeup::new().unwrap(),
             teardown: false,
             aligned: true,
+            attach_sent: false,
             ownership: None,
             id: 0,
             stream,

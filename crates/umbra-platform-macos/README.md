@@ -180,11 +180,18 @@ request uses that combination. A starting directory and three pipe copies with
 A routed child in its own session and its descendants cannot rely on the
 run’s session sweep. While attaching, Umbra holds only that child out of the
 watchdog sweep. If attach fails, Umbra keeps the child’s reservation and any
-connection through teardown. If the process lookup fails before a debugger
-connects, Umbra checks the PID against the acquired task right before
-signalling the child. It checks the two start observations before accepting
-exit evidence. Missing both or seeing a disagreement leaves the
-writer fenced.
+connection through teardown. A connection alone does not tell the debugger
+which child to end. Until the full attach request is written, Umbra can
+check the PID against the acquired task right if the process lookup fails.
+If the write completes but no stop arrives, Umbra retains debugger teardown.
+After collecting the debugger it can still use the right to identify and
+end a child the debugger never took on, within the same cleanup bound.
+Umbra checks the two start observations before accepting exit evidence.
+If both are missing or they disagree, exit stays unconfirmed and the writer
+stays fenced. Before connection, the stopped creator and the task right
+still allow a checked signal. After connection, Umbra cannot signal by PID
+in this case. If the debugger never took on the child, termination through
+the task right alone can leave it suspended.
 
 There is one earlier gap for these routed children. If Umbra cannot reserve
 or acquire the task right after the child starts stopped, no one owns cleanup.

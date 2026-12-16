@@ -60,6 +60,58 @@ impl Task {
         unsafe { pid_for_task(self.0, &mut current) == 0 && current == pid }
     }
 
+    // The creator is still stopped and cannot reap this child. Call only
+    // before a complete attach write or after the debugger was collected.
+    // Sending a signal never substitutes for the session's exit barrier.
+    fn end_unattached(
+        &self,
+        pid: i32,
+        parent: i32,
+        birth: Option<(u64, u64)>,
+        never_connected: bool,
+    ) -> bool {
+        let info = bsd_info(pid);
+        #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+        let info = if matches!(
+            std::env::var("UMBRA_SESSION_POINT").as_deref(),
+            Ok("no-connection"
+                | "no-connection-missing"
+                | "connected-no-lookup"
+                | "connected-disagree"
+                | "attempt-no-lookup"
+                | "sent-lost"
+                | "sent-lost-missing"
+                | "sent-no-lookup")
+        ) {
+            if birth.is_some() {
+                assert_eq!(self.2, birth);
+            }
+            None
+        } else {
+            info
+        };
+        // Keep the original task check before connection. Once connected,
+        // a missing or conflicting start permits only the task operation.
+        let can_signal = (never_connected || birth.is_some())
+            && self.identifies(pid)
+            && info.is_none_or(|p| {
+                p.pbi_flags & PROC_FLAG_TRACED == 0
+                    && p.pbi_status != SZOMB
+                    && unenrolled_identity(
+                        parent,
+                        birth,
+                        (p.pbi_ppid, (p.pbi_start_tvsec, p.pbi_start_tvusec)),
+                    )
+                    .is_ok()
+            });
+        // SAFETY: checked the child identity above; no pointers.
+        if can_signal && unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+            return true;
+        }
+        record_task_terminate(pid, self.kill());
+        false
+    }
+
     fn acquire_owned(pid: i32, slot: umbra_platform::shutdown::Reservation) -> Result<Self> {
         let mut task = match Self::acquire(pid) {
             Ok(task) => task,
@@ -1015,7 +1067,6 @@ impl Session {
             birth
         };
         let mut connection = None;
-        let mut requested = false;
         let mut received_stop = false;
         let setup = (|| -> Result<_> {
             ownership.tracee.capture_birth(birth)?;
@@ -1059,7 +1110,6 @@ impl Session {
                     "signal-resume-capability: debugserver lacks vCont C",
                 ));
             }
-            requested = true;
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             if moved_parent.is_some() {
                 if let Ok(point @ ("sent-lost" | "sent-lost-missing")) =
@@ -1226,6 +1276,13 @@ impl Session {
             }),
         };
         if session.outside {
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            if matches!(
+                std::env::var("UMBRA_SESSION_POINT").as_deref(),
+                Ok("connected-no-lookup" | "attempt-no-lookup" | "sent-no-lookup" | "sent-lost")
+            ) {
+                assert!(task.2.is_some() && task.2 == birth);
+            }
             let guard = task.2;
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             let (guard, birth) = match std::env::var("UMBRA_SESSION_POINT").as_deref() {
@@ -1257,56 +1314,21 @@ impl Session {
             }
         }
         if let Some(err) = failed {
-            // Before vAttach there is no debugger to release the suspended
-            // child. The stopped creator cannot reap it and free its PID.
-            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
-            let unavailable = matches!(
-                std::env::var("UMBRA_SESSION_POINT").as_deref(),
-                Ok("no-connection"
-                    | "no-connection-missing"
-                    | "connected-no-lookup"
-                    | "connected-disagree"
-                    | "attempt-no-lookup"
-                    | "sent-lost"
-                    | "sent-lost-missing"
-                    | "sent-no-lookup")
-            );
-            if !received_stop {
-                let info = bsd_info(pid);
-                #[cfg(feature = "mutation-probe-spawn-lifecycle")]
-                let info = if unavailable {
-                    if session.birth.is_some() {
-                        assert!(task.2.is_some() && task.2 == birth);
-                    }
-                    None
-                } else {
-                    info
-                };
-                let can_signal = match info {
-                    Some(info) => {
-                        info.pbi_flags & PROC_FLAG_TRACED == 0
-                            && (session.birth.is_some()
-                                || (session.live.is_none() && task.identifies(pid)))
-                            && unenrolled_identity(
-                                moved_parent.unwrap(),
-                                session.birth,
-                                (info.pbi_ppid, (info.pbi_start_tvsec, info.pbi_start_tvusec)),
-                            )
-                            .is_ok()
-                    }
-                    // No debugger connection and no fresh process record:
-                    // check the PID against the right acquired at stopped start.
-                    None => session.live.is_none() && task.identifies(pid),
-                };
-                if can_signal {
-                    // SAFETY: checked task identity above; no pointers.
-                    session.done = unsafe { libc::kill(pid, libc::SIGKILL) == 0 };
-                }
+            // The socket alone gives the debugger no child. Until a complete
+            // attach write, the stopped creator still pins the child's PID.
+            let attach_sent = session
+                .live
+                .as_ref()
+                .is_some_and(|live| live.rsp.attach_sent);
+            if !attach_sent {
+                session.done = task.end_unattached(
+                    pid,
+                    moved_parent.unwrap(),
+                    session.birth,
+                    session.live.is_none(),
+                );
             }
             if session.live.is_none() {
-                if !session.done {
-                    record_task_terminate(pid, task.kill());
-                }
                 session.torn_down = true;
                 let limit = crate::clock::now() + UNENROLLED_FORK_BOUND;
                 loop {
@@ -1330,24 +1352,33 @@ impl Session {
             } else {
                 // No resume was issued. A pending vAttach may still supply
                 // one stop, before or after k. Never interrupt a stopped child.
-                let report = session.ordered_teardown_inner(false, requested && !received_stop);
+                let report = session.ordered_teardown_inner(
+                    false,
+                    moved_parent.filter(|_| attach_sent && !received_stop),
+                );
                 log_teardown(&report);
             }
             // Rescue a still-stopped child before its parent is released
             // on a failing probe. The test rejects this intervention.
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
-            if (unavailable
-                || matches!(
-                    std::env::var("UMBRA_SESSION_POINT").as_deref(),
-                    Ok("connected-missing" | "sent-disagree")
-                ))
-                && bsd_info(pid).is_some_and(|p| {
-                    p.pbi_status != SZOMB
-                        && p.pbi_flags & PROC_FLAG_TRACED == 0
-                        && task.2 == Some((p.pbi_start_tvsec, p.pbi_start_tvusec))
-                        && Some(p.pbi_ppid as i32) == moved_parent
-                })
-            {
+            if matches!(
+                std::env::var("UMBRA_SESSION_POINT").as_deref(),
+                Ok("no-connection"
+                    | "no-connection-missing"
+                    | "connected-no-lookup"
+                    | "connected-disagree"
+                    | "connected-missing"
+                    | "attempt-no-lookup"
+                    | "sent-lost"
+                    | "sent-lost-missing"
+                    | "sent-no-lookup"
+                    | "sent-disagree")
+            ) && bsd_info(pid).is_some_and(|p| {
+                p.pbi_status != SZOMB
+                    && p.pbi_flags & PROC_FLAG_TRACED == 0
+                    && task.2 == Some((p.pbi_start_tvsec, p.pbi_start_tvusec))
+                    && Some(p.pbi_ppid as i32) == moved_parent
+            }) {
                 eprintln!("routed: probe rescue pid={pid}");
                 // SAFETY: the probe checked birth and stopped parent above.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -5782,7 +5813,7 @@ impl Session {
         let Some(mut retained) = self.retirement_report.clone() else {
             return;
         };
-        let attempt = self.ordered_teardown_inner(true, false);
+        let attempt = self.ordered_teardown_inner(true, None);
         retained.steps.extend(attempt.steps);
         retained.unconfirmed |= attempt.unconfirmed;
         retained.timed_out |= attempt.timed_out;
@@ -5846,13 +5877,14 @@ impl Session {
     /// platform's child again. Every wait is bounded. On a timeout, the warning
     /// goes to stderr **before** the tracer is killed (ruling R3.2).
     fn ordered_teardown(&mut self) -> TeardownReport {
-        self.ordered_teardown_inner(false, false)
+        self.ordered_teardown_inner(false, None)
     }
     fn ordered_teardown_inner(
         &mut self,
         emergency_retirement: bool,
-        mut pending_attach: bool,
+        mut attaching_parent: Option<i32>,
     ) -> TeardownReport {
+        let mut pending_attach = attaching_parent.is_some();
         self.device = None;
         self.torn_down = true;
         let started = crate::clock::now();
@@ -6107,6 +6139,11 @@ impl Session {
                 tracer_reaped = self.rsp.reap_tracer(Duration::ZERO);
             }
             if timed_out && !matches!(after_kill, Some(BarrierReading::Confirmed(_))) {
+                // A complete write need not have reached the debugger. Only
+                // after collecting it can we safely end an unattached child.
+                if let Some(parent) = attaching_parent.take_if(|_| tracer_reaped) {
+                    self.task.end_unattached(pid, parent, self.birth, false);
+                }
                 after_kill = Some(self.barrier());
             }
             let settled = !timed_out || matches!(after_kill, Some(BarrierReading::Confirmed(_)));
