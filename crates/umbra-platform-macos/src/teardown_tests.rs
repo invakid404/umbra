@@ -34,6 +34,7 @@ fn session(pid: i32, rsp: Rsp) -> Session {
         done: false,
         reaped: false,
         birth: bsd_info(pid).map(|i| (i.pbi_start_tvsec, i.pbi_start_tvusec)),
+        outside: false,
         birth_untrusted: false,
         torn_down: false,
         exit_evidence: None,

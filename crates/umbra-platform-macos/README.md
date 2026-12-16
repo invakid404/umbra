@@ -1004,6 +1004,7 @@ phase selector defaults as listed when a probe socket is supplied:
 | Variable | Effect |
 |---|---|
 | `UMBRA_FIX_243_PROBE_SOCKET` | Unix socket for a phase record and one-byte acknowledgment; replies time out after 15 seconds. |
+| `UMBRA_SESSION_POINT` | Unset by default. Selects a routed session test at registration, attach, or a descendant start. `end-success` closes a test owner connection during a successful attach. The other cases force an error and check exit confirmation or loss of writer authority. |
 | `UMBRA_FIX_243_PROBE_PHASE` | Selects the rendezvous, defaulting to `task-acquired`. Completion phases include `inserted`, `policy-ready`, `caller-copyout`, `remote-free`, and `register-commit`; `unregistered` observes the earlier PID-read boundary. |
 | `UMBRA_FIX_243_PROBE_AFTER_FAILURE` | Also reports the selected phase's `-failed` observation before teardown. |
 | `UMBRA_FIX_243_PROBE_ROOT` | Enables the acquired-task rendezvous for the attached root comparison. |
