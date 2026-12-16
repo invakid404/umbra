@@ -94,9 +94,10 @@ touches the current attempt's evidence, so cleanup is never a way to obtain a
 fresh reading. The routed job also uploads its whole evidence root when a
 failure is detected before that upload step; a failure first seen at fixture
 teardown or the final census leaves it on the runner only.
-In the routed job, a failing Proof 1 test run does not stop the test steps
-after it, so one red reading does not hide their results; a later step then
-fails the job. A failed build or any other failed step still stops the job.
+In the routed job, Proof 1 defers a failing `userspace_run` exit until after
+the later tests if all required markers are present. A failed build, a failed
+supervisor test or a missing marker stops the step immediately. This includes
+the supervisor marker `routed: bound-before-stub checked=1`.
 Its jobs run in launchd's session,
 where `umbra run` moves the run into a session of its own
 ([umbra-isolation](crates/umbra-isolation/README.md), #193), so the same job also
