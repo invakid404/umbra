@@ -2691,14 +2691,17 @@ pub(super) mod routed {
                             _ => "14",
                         };
                         if fault == "owner" {
-                            s.thread = tid(8, 1);
-                            s.wake_waiter(tid(8, 1)).unwrap_err()
+                            s.validate_park(
+                                tid(8, 1),
+                                &RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap(),
+                            )
+                            .unwrap_err()
                         } else {
                             b.stop(0, format!("T{signal}thread:7;"), fault != "unrequested")
                                 .unwrap_err()
                         }
                     } else if fault == "owner" {
-                        s.wake_waiter(tid(8, 1)).unwrap_err()
+                        s.wake_waiter(tid(8, 1), Some(true)).unwrap_err()
                     } else {
                         b.service_waiters(0).unwrap_err()
                     };

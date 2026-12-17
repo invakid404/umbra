@@ -10751,9 +10751,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // The added SETFD check applies only to interposer traps. The native
     // helper still wrote and the routed run refused before the child wrote.
     // For #490, single_thread and both complete arms match 46f62a11.
+    // For #469, single_thread and the complete Fork arm match d2bb84c2.
+    // Park adds a routed sibling check after local admission and test witnesses.
+    // The native helper wrote; the routed refusal still cannot name the instruction.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("cccfdc8f7cfb7899db3f9bf0294dc6cee392d095c8bc588f1e5e55487c74848a"),
+        Some("342992d18cda63947a070e4653f43b1fade0aee97a1c80aec0fb26c43baeb76c"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -19951,7 +19954,7 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         };
         require("routed: saved child=1");
         require("handler sibling=1 count=1");
-        require(&format!("op=3 task=0 exec=0 held={owners} fd=4096"));
+        require(&format!("op=3 task=0 exec=1 held={owners} fd=4096"));
         if case == "exec_reply" {
             require("injecting T14 pending=1 ready=false");
             require("window continued with saved owner intact");
@@ -19970,7 +19973,7 @@ fn park_pair(case: &str, refusal: Option<&str>) {
             (2, 1),
             (4, 1),
         ] {
-            require(&format!("op={op} task={task} exec={task} held={owners} "));
+            require(&format!("op={op} task={task} exec=1 held={owners} "));
         }
         require("exec inherited C reopen ABCD");
         assert!(log.contains("sibling AB D close EBADF reopen ABCD"));

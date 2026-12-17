@@ -1715,6 +1715,15 @@ impl Session {
     /// `svc` it is sitting on can run, plant the return gate at `pc + 4`, and
     /// resume that thread **alone**.
     fn return_stop(&mut self, thread: ThreadId, kind: ReturnKind) -> Result<()> {
+        self.return_with_signal(thread, kind, false)
+    }
+
+    fn return_with_signal(
+        &mut self,
+        thread: ThreadId,
+        kind: ReturnKind,
+        deliver_child: bool,
+    ) -> Result<()> {
         // **One intercepted syscall in flight per thread, asserted where it can
         // be violated rather than left implicit.**
         //
@@ -1864,6 +1873,13 @@ impl Session {
         #[cfg(feature = "test-park-order")]
         if park::fixture::pause(self, thread, &regs)? {
             return Ok(());
+        }
+        if deliver_child {
+            self.returned_syscall = None;
+            self.stopped = false;
+            return self
+                .rsp
+                .send(&format!("vCont;C14:{:x}", thread.0.native_id));
         }
         self.continue_thread(thread)
     }
@@ -4512,7 +4528,13 @@ impl MacosTraceBackend {
                         if park::admits(self.local_development, number, wanted, get(&regs, 2)?) {
                             return s.park_wait(thread, &children, &regs);
                         }
-                        s.single_thread(number)?;
+                        if park::admits(self.routed_group, number, wanted, get(&regs, 2)?) {
+                            if s.routed_siblings(thread)? {
+                                return s.park_wait(thread, &children, &regs);
+                            }
+                        } else {
+                            s.single_thread(number)?;
+                        }
                         s.waiting =
                             crate::ownership::Owned::new(children, s.id.0.native_id, "waiting");
                         #[cfg(feature = "signal-witness")]
@@ -4957,6 +4979,15 @@ impl MacosTraceBackend {
                 ));
             }
             return self.finish_return(index, thread, regs);
+        }
+        // A stopped parked owner is still at its armed entry. Dispatching it
+        // again would either insert a duplicate or start a second kernel wait.
+        if self.routed_group && s.parked.contains_key(&thread) {
+            if signal != libc::SIGCHLD && !(interrupted && signal == libc::SIGSTOP) {
+                return Err(unsupported(format!("park: unexpected owner stop {signal}")));
+            }
+            s.validate_park(thread, &regs)?;
+            return s.continue_absorbed();
         }
         if s.breaks.contains_key(&pc) {
             #[cfg(feature = "signal-witness")]
@@ -8527,7 +8558,7 @@ mod tests {
         let branch = compact(policy.1);
         eprintln!("routed: checking local Park, routed sibling proof and singleton fallback");
         assert!(branch.starts_with("(self.local_development,number,wanted,get(&regs,2)?){returns.park_wait(thread,&children,&regs);}ifpark::admits(self.routed_group,number,wanted,get(&regs,2)?){ifs.routed_siblings(thread)?{returns.park_wait(thread,&children,&regs);}}else{s.single_thread(number)?;}s.waiting="));
-        let completion = compact(production());
+        let completion = compact(NATIVE_RS.split_once("mod tests {").unwrap().0);
         assert!(completion.contains("self.sessions[i].waiting.clear();"));
         assert!(completion.contains("letparked=self.sessions[i].thread;self.sessions[i].return_stop(parked,ReturnKind::Wait)?;"));
         assert_eq!(production().matches("s.single_thread(number)?;").count(), 2);
