@@ -190,6 +190,7 @@ static void count_nested(int sig) {
 // fixture raises SIGCHLD just before or just after the close; routed, a test
 // check point sends it at that stop. Readiness is sigwait and pipe bytes: no
 // sleep and no retry.
+#define H_PREFIX "nest_"
 static const char *h_action;
 static char h_before[96], h_after[96], h_repeat[96];
 static int h_native, h_target = -1, h_file = -1, h_victim[2], h_pipe[2], h_feed[2] = {-1, -1}, h_ready[2];
@@ -291,11 +292,11 @@ static void handler_case(const char *mode, const char *name, const char *file) {
         size_t n = strlen(positions[i]);
         if (length > n && !strcmp(name + length - n, positions[i])) position = positions[i] + 1;
     }
-    CHECK(position && !strncmp(name, "nest_", 5));
+    CHECK(position && !strncmp(name, H_PREFIX, strlen(H_PREFIX)));
     static char action[64];
-    size_t n = length - 8 - strlen(position) - 1;
+    size_t n = length - strlen(H_PREFIX) - strlen(position) - 1;
     CHECK(n < sizeof action);
-    memcpy(action, name + 5, n);
+    memcpy(action, name + strlen(H_PREFIX), n);
     action[n] = 0;
     h_action = action;
     h_native = !strcmp(mode, "native");
@@ -548,7 +549,7 @@ static void nested(int f, int a, int r) {
 
 int main(int argc, char **v) {
     alarm(50);
-    if (!strncmp(v[2], "nest_", 5)) { handler_case(v[1], v[2], v[argc - 1]); return 0; }
+    if (!strncmp(v[2], H_PREFIX, strlen(H_PREFIX))) { handler_case(v[1], v[2], v[argc - 1]); return 0; }
     if (!strcmp(v[2],"ordinary_handler") || !strcmp(v[2],"seek") || !strcmp(v[2],"poll")) { ordinary_handler(!strcmp(v[2],"seek"),!strcmp(v[2],"poll"),v[argc-1]); return 0; }
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
