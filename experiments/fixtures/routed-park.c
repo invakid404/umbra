@@ -27,7 +27,7 @@ static atomic_int calls;
 static pid_t second;
 static int all_parked, overlap;
 static uint64_t ticks;
-static atomic_ullong first, finished;
+static atomic_ullong first, finished, last;
 static void *waiter(void *);
 static volatile sig_atomic_t close_in_handler;
 static _Thread_local volatile sig_atomic_t sibling, seen;
@@ -54,10 +54,10 @@ static void handler(int sig) {
     if (all_parked || overlap) {
         if (!atomic_fetch_add(&calls, 1)) {
             first = mach_absolute_time();
-            // Keep the first handler active across A's exit without a syscall.
+            // Keep the first handler active across the later exit without a syscall.
             if (overlap) while (mach_absolute_time() - first < ticks * 2500) {}
             finished = mach_absolute_time();
-        }
+        } else last = mach_absolute_time();
         return;
     }
     calls++;
@@ -172,8 +172,9 @@ int main(int argc, char **v) {
             CHECK(read(r, b, 1) == 1);
             if (b[0] == 'A' || b[0] == 'B') {
                 // The pair checks the actual order against the handler clock.
-                int race = !strcmp(v[5], "overlap");
-                unsigned ms = b[0] == 'A' ? (race ? 1200 : 3500) : (race ? 0 : 700);
+                int reverse = !strcmp(v[5], "reverse");
+                int race = reverse || !strcmp(v[5], "overlap");
+                unsigned ms = (b[0] == 'A') != reverse ? (race ? 1200 : 3500) : (race ? 0 : 700);
                 uint64_t start = mach_absolute_time();
                 while (mach_absolute_time() - start < ticks * ms) {}
                 fprintf(stderr, "routed: leaving %c %llu\n", b[0], mach_absolute_time());
@@ -196,7 +197,7 @@ int main(int argc, char **v) {
     int single = !strcmp(mode, "single");
     int ignored = !strcmp(mode, "ignored"), no_wait = !strcmp(mode, "nocldwait");
     all_parked = !strcmp(mode, "all_parked");
-    overlap = !strcmp(mode, "overlap");
+    overlap = !strcmp(mode, "overlap") || !strcmp(mode, "reverse");
     owners = (all_parked || !strcmp(mode, "competing")) ? 2 : 1;
     files = (owners == 2 && !all_parked) || !strcmp(mode, "exec_reply");
     if (single) CHECK(!pthread_sigmask(SIG_BLOCK, &set, NULL));
@@ -282,7 +283,7 @@ int main(int argc, char **v) {
         int status = 0;
         CHECK(wait_call(second, &status, 0, NULL) == second && status == 9472);
         CHECK(first && finished && calls >= 2);
-        fprintf(stderr, "routed: handler start %llu end %llu\n", first, finished);
+        fprintf(stderr, "routed: handler start %llu end %llu last %llu\n", first, finished, last);
     } else CHECK(calls == two + (files || caught || !strcmp(mode, "change") ||
                     !strcmp(mode, "interrupt")));
     CHECK(wait_call(child, NULL, 0, NULL) == -1 && errno == ECHILD);

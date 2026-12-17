@@ -2428,6 +2428,39 @@ pub(super) mod routed {
     }
     #[test]
     fn routed_park_signals() {
+        // A's handler is in flight when B retires. Even if another owner
+        // is ready on A, only the returning thread may run B's handler.
+        for (pc, another) in [(8192, false), (4100, false), (4100, true)] {
+            peer_case(|b, p| {
+                let thread = tid(7, 1);
+                let s = &mut b.sessions[0];
+                let mut a = s.parked.remove(&thread).unwrap();
+                if another {
+                    a.child = 2;
+                    a.ready = true;
+                    a.handled = true;
+                    s.parked.insert(tid(8, 1), a);
+                }
+                let entry_breakpoint = s.breaks.remove(&4096).unwrap();
+                s.pending.insert(
+                    thread,
+                    Pending {
+                        thread,
+                        creation: None,
+                        entry: 4096,
+                        gate: 4100,
+                        entry_breakpoint,
+                        kind: ReturnKind::WaitAfterSignal,
+                        hardware: false,
+                    },
+                );
+                b.stop(1, "W25".into(), false).unwrap();
+                packet(p, &context(pc));
+                b.stop(0, "T14thread:7;".into(), false).unwrap();
+                wire(p, "g;thread:7; vCont;C14:7");
+                assert!(!b.sessions[0].can_wake());
+            });
+        }
         // A completion before the targeted send reaches its gate must not
         // finish the window or resume siblings. The handler is still ahead.
         for (stage, pc) in [(0, 4096), (0, 4100), (1, 4096), (1, 4100), (2, 4096)] {

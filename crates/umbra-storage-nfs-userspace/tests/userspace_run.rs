@@ -19928,7 +19928,7 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         .lines()
         .find(|line| line.starts_with("routed: wins="))
         .unwrap();
-    if matches!(case, "all_parked" | "overlap") {
+    if matches!(case, "all_parked" | "overlap" | "reverse") {
         for trace in [control.as_ref(), log.as_str()] {
             let tick = |label: &str| -> u64 {
                 trace
@@ -19943,7 +19943,13 @@ fn park_pair(case: &str, refusal: Option<&str>) {
             };
             let a = tick("routed: leaving A ");
             let start = tick("routed: handler start ");
-            assert!(tick("routed: leaving B ") < start && start < a);
+            let b = tick("routed: leaving B ");
+            if case == "reverse" {
+                assert!(a < start && start < b && b < tick(" end "));
+                assert!(b < tick(" last "));
+                continue;
+            }
+            assert!(b < start && start < a);
             if case == "overlap" {
                 assert!(a < tick(" end "));
             }
@@ -20062,6 +20068,13 @@ fn routed_park_all_parked() {
     park_pair("all_parked", None);
     eprintln!("\nrouted: routed_park_all_parked verified");
 }
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_reverse() {
+    park_pair("reverse", None);
+    eprintln!("\nrouted: routed_park_reverse verified");
+}
+
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_overlap() {
