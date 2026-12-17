@@ -4947,6 +4947,17 @@ impl MacosTraceBackend {
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
         if signal == libc::SIGCHLD {
+            // The selected wait has left `parked`, but its owner still
+            // holds the gate. Forward a further notification on that
+            // thread, even at the gate: only the trap finishes the wait.
+            if s.pending
+                .get(&thread)
+                .is_some_and(|p| matches!(p.kind, ReturnKind::WaitAfterSignal))
+            {
+                s.returned_syscall = None;
+                s.stopped = false;
+                return s.rsp.send(&format!("vCont;C14:{:x}", thread.0.native_id));
+            }
             // Another child can finish while the owner queries the action
             // or port, sends the signal, or returns through the handler.
             // A signal stop is neither an entry trap nor a completed send.
