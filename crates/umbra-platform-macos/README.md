@@ -998,9 +998,9 @@ asks the waiting thread for its own Mach port and uses `__pthread_kill` to
 send `SIGCHLD` to that thread. A process signal can land on a held sibling.
 At the signal stop the backend releases the port reference, restores the
 wait registers and forwards the signal once. If the signal stop is missing,
-the run stops before giving the program an answer. If the handler enters
-another traced call, the platform refuses it before dispatch. The waiting
-thread still owns the wait entry breakpoint and return gate.
+the run stops before giving the program an answer. If the handler hits
+another syscall entry breakpoint while the wait is pending, the platform
+refuses before dispatch. The waiter still owns its breakpoint and return gate.
 The check cannot detect a change reversed between stops.
 
 `WNOHANG` is mask value 1 — the least significant bit, not `1 << 1`. The
