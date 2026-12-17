@@ -10757,9 +10757,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // After the SIGCHLD and fixture changes, single_thread and Fork match
     // 5b8a0c9e. Only the child release comment changed in Park. The paired
     // helper again wrote natively and refused when routed.
+    // The handler reentry guard leaves single_thread, Fork and Park identical
+    // to 612feb4c. The native write and routed refusal still hold.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("af080e17cd66d2b946ca8f4025bf1a9b6ef3928d70d701c8e52fccdd92745c72"),
+        Some("958498de790c97f6538c380611a4b288c71d0fea95aaae93a30a5ac1f537418f"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
