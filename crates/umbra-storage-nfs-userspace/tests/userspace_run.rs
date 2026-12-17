@@ -20029,6 +20029,12 @@ fn routed_park_competing() {
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
+fn routed_park_two_children() {
+    park_pair("two", None);
+    eprintln!("\nrouted: routed_park_two_children verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
 fn routed_park_siginfo() {
     park_pair("siginfo", Some("park: caught SIGCHLD with SA_SIGINFO"));
     eprintln!("\nrouted: routed_park_siginfo verified");

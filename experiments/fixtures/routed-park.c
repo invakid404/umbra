@@ -22,7 +22,8 @@
 extern char **environ;
 static int gate[2], ack[2], fd;
 static const char *path, *mode;
-static volatile sig_atomic_t calls;
+static atomic_int calls;
+static pid_t second;
 static volatile sig_atomic_t close_in_handler;
 static _Thread_local volatile sig_atomic_t sibling, seen;
 static pid_t child, (*wait_call)(pid_t, int *, int, struct rusage *);
@@ -63,6 +64,16 @@ static void *worker(void *arg) {
             if (info.run_state == TH_STATE_WAITING) break;
             CHECK(clock_gettime_nsec_np(CLOCK_MONOTONIC) - start < 1000000000);
         }
+    }
+    if (second) {
+        CHECK(write(ack[1], "!", 1) == 1);
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        while (!calls && clock_gettime_nsec_np(CLOCK_MONOTONIC) - start < 2000000000ULL) {}
+        int status = 0;
+        pid_t got = wait_call(second, &status, WNOHANG, NULL);
+        fprintf(stderr, "routed: before A release B=%d got=%d status=%d calls=%d\n",
+                second, got, status, calls);
+        CHECK(got == second && status == 9472 && calls == 1);
     }
     if (!strcmp(mode, "change")) {
         CHECK(signal(SIGCHLD, handler) != SIG_ERR);
@@ -159,7 +170,8 @@ int main(int argc, char **v) {
     int off_main = !strcmp(mode, "worker") || !strcmp(mode, "worker_close");
     // The disposition cases do not use the acknowledgement pipe.
     close_in_handler = !strcmp(mode, "caught_close") || !strcmp(mode, "worker_close");
-    int caught = off_main || !strcmp(mode, "caught") || close_in_handler;
+    int two = !strcmp(mode, "two");
+    int caught = two || off_main || !strcmp(mode, "caught") || close_in_handler;
     CHECK(signal(SIGCHLD, ignored ? SIG_IGN : caught ? handler : SIG_DFL) != SIG_ERR);
     if (!strcmp(mode, "siginfo")) {
         struct sigaction action = {0};
@@ -188,7 +200,7 @@ int main(int argc, char **v) {
     CHECK(!files || fd >= 0);
     pthread_t t, other;
     for (int i = 0; i < owners; i++) slots[i].pipe_fd = gate[0];
-    if (!single) CHECK(!pthread_create(&t, NULL, worker, NULL));
+    if (!single && !two) CHECK(!pthread_create(&t, NULL, worker, NULL));
     if (!strcmp(mode, "interrupt")) {
         sigset_t mask;
         sigemptyset(&mask);
@@ -201,6 +213,12 @@ int main(int argc, char **v) {
     CHECK(!posix_spawn(&child, v[0], NULL, NULL, args, environ));
     wait_call = dlsym(RTLD_DEFAULT, "__wait4");
     CHECK(wait_call);
+    if (two) {
+        // B waits on the unused acknowledgement pipe, independently of A.
+        sprintf(r, "%d", ack[0]);
+        CHECK(!posix_spawn(&second, v[0], NULL, NULL, args, environ));
+        CHECK(!pthread_create(&t, NULL, worker, NULL));
+    }
     if (owners == 2) CHECK(!pthread_create(&other, NULL, waiter, &slots[1]));
     fprintf(stderr, "routed: waiting child=%d fd=%d\n", child, fd);
     if (!strcmp(v[1], "native")) {
@@ -222,7 +240,7 @@ int main(int argc, char **v) {
         CHECK(sender == child && event == CLD_EXITED && exit_status == 37 && calls == 1);
     }
     CHECK(wins == !(ignored || no_wait) && losses == owners - wins);
-    CHECK(calls == (files || caught || !strcmp(mode, "change") ||
+    CHECK(calls == two + (files || caught || !strcmp(mode, "change") ||
                     !strcmp(mode, "interrupt")));
     CHECK(wait_call(child, NULL, 0, NULL) == -1 && errno == ECHILD);
     fprintf(stderr, "routed: finished ECHILD\n");
