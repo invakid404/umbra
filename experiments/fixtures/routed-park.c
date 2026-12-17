@@ -33,6 +33,16 @@ static struct slot slots[2];
 static int owners, files;
 static mach_port_t native_owner;
 
+static volatile sig_atomic_t sender, event, exit_status;
+
+static void record_child(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    sender = info->si_pid;
+    event = info->si_code;
+    exit_status = info->si_status;
+    calls += sig == SIGCHLD;
+}
+
 static void handler(int sig) {
     if (sig == SIGCHLD && close_in_handler && close(ack[1])) _exit(43);
     calls++;
@@ -89,6 +99,13 @@ static void *waiter(void *arg) {
     int err = errno;
     fprintf(stderr, "routed: wanted=%d wait=%d status=%d errno=%d\n",
             child, got, slot->status, err);
+    if (!strcmp(mode, "siginfo")) {
+        struct sigaction action = {0};
+        action.sa_flags = SA_SIGINFO | SA_RESTART;
+        action.sa_sigaction = record_child;
+        CHECK(!sigaction(SIGCHLD, &action, NULL));
+        caught = 1;
+    }
     if (!strcmp(mode, "interrupt")) {
         CHECK(got == -1 && err == EINTR && slot->status == 0 && calls == 1);
         fprintf(stderr, "routed: first=-1 errno=EINTR status=0 handler=1\n");
@@ -199,6 +216,11 @@ int main(int argc, char **v) {
     if (owners == 2) CHECK(!pthread_join(other, NULL));
     if (!single) CHECK(!pthread_join(t, NULL));
     fprintf(stderr, "routed: wins=%d losses=%d handler=%d\n", wins, losses, calls);
+    if (!strcmp(mode, "siginfo")) {
+        fprintf(stderr, "routed: info child=%d pid=%d code=%d status=%d\n",
+                child, sender, event, exit_status);
+        CHECK(sender == child && event == CLD_EXITED && exit_status == 37 && calls == 1);
+    }
     CHECK(wins == !(ignored || no_wait) && losses == owners - wins);
     CHECK(calls == (files || caught || !strcmp(mode, "change") ||
                     !strcmp(mode, "interrupt")));
