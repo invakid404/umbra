@@ -134,7 +134,9 @@ int main(int argc, char **v) {
     files = owners == 2 || !strcmp(mode, "exec_reply");
     if (single) CHECK(!pthread_sigmask(SIG_BLOCK, &set, NULL));
     CHECK(signal(SIGUSR1, handler) != SIG_ERR);
-    CHECK(signal(SIGCHLD, ignored ? SIG_IGN : !strcmp(mode, "caught") ? handler : SIG_DFL) != SIG_ERR);
+    int off_main = !strcmp(mode, "worker");
+    int caught = off_main || !strcmp(mode, "caught");
+    CHECK(signal(SIGCHLD, ignored ? SIG_IGN : caught ? handler : SIG_DFL) != SIG_ERR);
     if (!strcmp(mode, "interrupt")) {
         struct sigaction action = {0};
         action.sa_handler = handler;
@@ -174,12 +176,17 @@ int main(int argc, char **v) {
         if (single) CHECK(!kill(child, SIGUSR2));
         for (int i = 0; i < owners; i++) atomic_store(&slots[i].release, 1);
     }
-    waiter(&slots[0]);
+    if (off_main) {
+        CHECK(!pthread_create(&other, NULL, waiter, &slots[0]));
+        CHECK(!pthread_join(other, NULL));
+    } else {
+        waiter(&slots[0]);
+    }
     if (owners == 2) CHECK(!pthread_join(other, NULL));
     if (!single) CHECK(!pthread_join(t, NULL));
     fprintf(stderr, "routed: wins=%d losses=%d handler=%d\n", wins, losses, calls);
     CHECK(wins == !(ignored || no_wait) && losses == owners - wins);
-    CHECK(calls == (files || !strcmp(mode, "caught") || !strcmp(mode, "change") ||
+    CHECK(calls == (files || caught || !strcmp(mode, "change") ||
                     !strcmp(mode, "interrupt")));
     CHECK(wait_call(child, NULL, 0, NULL) == -1 && errno == ECHILD);
     fprintf(stderr, "routed: finished ECHILD\n");

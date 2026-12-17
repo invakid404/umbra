@@ -20027,7 +20027,7 @@ fn routed_park_competing() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_disposition() {
-    for case in ["default", "caught", "change"] {
+    for case in ["default", "caught", "worker", "change"] {
         park_pair(case, None);
     }
     for case in ["ignored", "nocldwait"] {
