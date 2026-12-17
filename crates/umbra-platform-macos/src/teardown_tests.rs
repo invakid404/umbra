@@ -2428,6 +2428,62 @@ pub(super) mod routed {
     }
     #[test]
     fn routed_park_signals() {
+        // A completion before the targeted send reaches its gate must not
+        // finish the window or resume siblings. The handler is still ahead.
+        for (stage, pc) in [(0, 4096), (0, 4100), (1, 4096), (1, 4100), (2, 4096)] {
+            peer_case(|b, p| {
+                let thread = tid(7, 1);
+                let s = &mut b.sessions[0];
+                let original =
+                    RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
+                        .unwrap();
+                let kind = match stage {
+                    0 => ReturnKind::ChildAction {
+                        original,
+                        address: 0,
+                    },
+                    1 => ReturnKind::WaiterPort { original },
+                    _ => ReturnKind::AwaitChildSignal { original, port: 1 },
+                };
+                let entry_breakpoint = s.breaks.remove(&4096).unwrap();
+                s.pending.insert(
+                    thread,
+                    Pending {
+                        thread,
+                        creation: None,
+                        entry: 4096,
+                        gate: 4100,
+                        entry_breakpoint,
+                        kind,
+                        hardware: false,
+                    },
+                );
+                s.parked.get_mut(&thread).unwrap().ready = true;
+                packet(p, &context(pc));
+                b.stop(0, "T14thread:7;".into(), false).unwrap();
+                wire(p, "g;thread:7; vCont;c:7");
+                assert!(b.sessions[0].pending.contains_key(&thread));
+                assert!(!b.sessions[0].can_wake());
+            });
+        }
+        // During the handler the selected exit has its own wake. Without
+        // that wake, retain the notification until the armed entry trap.
+        for ready in [true, false] {
+            peer_case(|b, p| {
+                let thread = tid(7, 1);
+                let s = &mut b.sessions[0];
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                let w = s.parked.get_mut(&thread).unwrap();
+                w.handler_sp = Some(64);
+                w.ready = ready;
+                packet(p, &context(8192));
+                b.stop(0, "T14thread:7;".into(), false).unwrap();
+                wire(p, "g;thread:7; vCont;c:7");
+                let w = &b.sessions[0].parked[&thread];
+                assert_eq!(w.handler_sp, Some(64));
+                assert_eq!(w.notify, !ready);
+            });
+        }
         // Other child's signal on the sibling, both before and at its gate.
         // Only the window owner can resume until the entry is armed again.
         for pc in [8192, 8196] {
