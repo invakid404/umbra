@@ -1938,7 +1938,9 @@ assertion beside it covers the different property the absorbed-stop resume leans
 on: that at most one window is open *process-wide*. Neither assertion establishes
 that property. **The freeze does** — while a window is open only its owner runs, so
 no sibling is left to reach `return_stop` and open a second — and the assertions
-are tripwires over that reasoning. An earlier revision of this section credited the
+are tripwires over that reasoning. A delivered `SIGCHLD` handler's own call
+(#508) keeps the property: the owner's window is set aside in `handler_call`
+before that call opens its own, and comes back only after the call returns. An earlier revision of this section credited the
 per-thread assertion with pinning the process-wide property; it does not, because
 two windows on two different threads pass it untouched.
 A release build compiles that assertion out, so on the tree that measurement was
