@@ -533,14 +533,24 @@ The M1 mechanisms named in the tracker spec are all present:
     asserts the POSIX bytes in place of the characterization that pinned the
     copy.
 11. **Transient signals at a return gate**: a stop whose PC equals a pending
-    return gate is a syscall return only when a breakpoint trap produced it, and
-    a non-`SIGTRAP` stop there is either noise or the `SIGSYS` of an
-    unintercepted routing trap. The two are separated by one list,
-    `TRANSIENT_SIGNALS`, shared with the general stop path: `SIGCHLD` and the
-    other attach/notification signals are continued over without being
-    forwarded, and everything else — `SIGSYS` first — fails the run loudly.
-    A routed wait expecting a caught `SIGCHLD` handles its waiter's signal
-    stop before this general check and forwards it once.
+    return gate is a syscall return only when a breakpoint trap produced it.
+    Before the shared `TRANSIENT_SIGNALS` check, a routed run can forward
+    the original `SIGCHLD` on its thread. During a pending return it protects
+    the entry, gate, PC and stack pointer and holds siblings until the matching
+    continuation. A wrong continuation or a different handler context during
+    protection stops the run. Parked wait delivery is handled separately.
+
+    On master, Umbra swallowed the child-exit notice at the return gate, so
+    the handler never ran and a shell could wait indefinitely (#499). Umbra
+    now delivers the notice. If the handler makes its own routed call before
+    the interrupted call resumes, Umbra stops the run with a clear refusal.
+    Routed Codex reaches this refusal (#508).
+
+    The fallback still absorbs `SIGCHLD`, so notifications can be lost during
+    ambiguous interrupts, internal work, unresolved entries, exec, teardown,
+    pending signals, incomplete thread or return information and device work.
+    A successful delegated open marks a device handoff on its thread until
+    the next namespace entry or exec. A seek to 4 GiB does not.
     Absorbing `SIGSYS` here is the exact defect the gate exists to refuse;
     failing on `SIGCHLD` took `fork`/`wait4` runs out over an ordinary event.
 
@@ -934,6 +944,12 @@ so it has a truth table for a test. That test —
 `native.rs::tests::wait_plan_decides_from_the_callee_visible_arguments` —
 needs no debugger, fixture or environment variable.
 
+Before answering zero or parking in a routed run, the platform checks for
+an available exit report from a matching child. If it finds one, the kernel
+answers the wait. This lets a handler reap on its first poll even when the
+parent stopped before the platform processed the child’s exit. The check
+does not wait for a report that has yet to arrive.
+
 - `Poll` — `WNOHANG` over children that are live but unfinished. The tracer
   writes `x0 = 0`, clears the CPSR carry bit, steps past the `svc` and resumes.
   The syscall never runs, `status`/`rusage` are not touched, and no child is
@@ -1008,9 +1024,12 @@ stops the run before the answer. Default needs no delivery.
 
 For a caught action the backend queries `sigaction` in the waiting thread's
 return window while siblings remain stopped. Without `SA_RESTART` it refuses
-before answering: a native wait can return `EINTR` in this case. It also
-refuses `SA_SIGINFO` before delivery because the handler can see
-`CLD_CONTINUED` for a child that exited. Otherwise it
+before answering: a native wait can return `EINTR` in this case. With
+restart it also delivers to an `SA_SIGINFO` handler.
+Both runs reaped exit 37, but `si_code` was `CLD_EXITED` (1) natively and
+`CLD_CONTINUED` (6) in the routed run. A routed handler that checks
+`si_code` can mistake an exit for a continuation and skip reaping the child.
+Programs must tolerate extra notifications and coalescing. The backend
 asks the waiting thread for its own Mach port and uses `__pthread_kill` to
 send `SIGCHLD` to that thread. A process signal can land on a held sibling.
 At the signal stop the backend releases the port reference, restores the

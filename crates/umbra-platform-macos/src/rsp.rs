@@ -752,9 +752,19 @@ impl Rsp {
     /// own bound, because the session deadline may already have expired (the
     /// watchdog path) and a teardown still has to read the tracer's reply.
     fn poll_until(&mut self, limit: Instant) -> Result<Option<String>> {
-        self.poll_packets(limit, false)
+        self.poll_packets(limit, false, false)
     }
-    fn poll_packets(&mut self, limit: Instant, nonblocking: bool) -> Result<Option<String>> {
+    /// A parent is about to wait. Leave any other stop intact for normal
+    /// dispatch, including its interrupt bookkeeping.
+    pub(crate) fn poll_exit(&mut self) -> Result<Option<String>> {
+        self.poll_packets(self.limit(Duration::from_millis(2)), true, true)
+    }
+    fn poll_packets(
+        &mut self,
+        limit: Instant,
+        nonblocking: bool,
+        exit_only: bool,
+    ) -> Result<Option<String>> {
         loop {
             if let Some(start) = self.buffer.iter().position(|b| *b == b'$') {
                 if let Some(end) = self.buffer[start + 1..]
@@ -763,6 +773,9 @@ impl Rsp {
                     .map(|i| i + start + 1)
                 {
                     if self.buffer.len() >= end + 3 {
+                        if exit_only && !matches!(self.buffer[start + 1], b'W' | b'X') {
+                            return Ok(None);
+                        }
                         let sum = self.buffer[start + 1..end]
                             .iter()
                             .fold(0u8, |a, b| a.wrapping_add(*b));
@@ -1000,7 +1013,7 @@ impl Rsp {
         if let Some(packet) = self.teardown_packet.take() {
             return TeardownRead::Packet(packet);
         }
-        match self.poll_packets(crate::clock::now() + Duration::from_millis(1), true) {
+        match self.poll_packets(crate::clock::now() + Duration::from_millis(1), true, false) {
             Ok(Some(packet)) => TeardownRead::Packet(packet),
             Ok(None) => TeardownRead::Quiet,
             Err(e) => TeardownRead::Closed(e.to_string()),

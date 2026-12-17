@@ -631,6 +631,9 @@ fn wait_plan(wanted: i32, x2: u64, children: bool, ready: bool) -> WaitPlan {
 /// debugserver `Z0` is process-wide. `thread` is who is inside that window; every
 /// sibling is held stopped until `finish_return` re-arms the entry.
 struct Pending {
+    // Ordinary SIGCHLD only. This guard belongs to the original call and
+    // never participates in parked-owner overlap or action selection.
+    forwarded: Option<(u64, u64, u64, u64)>, // entry, gate, stopped pc, sp
     creation: Option<TraceOwnership>,
     /// The thread that trapped at `entry`, recorded when the window opened.
     ///
@@ -1845,6 +1848,7 @@ impl Session {
         self.pending.insert(
             thread,
             Pending {
+                forwarded: None,
                 creation,
                 thread,
                 entry: pc,
@@ -1882,6 +1886,14 @@ impl Session {
             let result = unsafe { libc::kill(self.id.0.native_id as i32, libc::SIGCHLD) };
             eprintln!("fork: forced SIGCHLD inside window result={result}");
             assert_eq!(result, 0);
+        }
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::selected()
+            && park::test("spawn_entry")
+            && matches!(self.pending[&thread].kind, ReturnKind::PackedSpawn)
+        {
+            // arm_spawn dispatches the stop before the first continue.
+            return Ok(());
         }
         #[cfg(feature = "test-park-order")]
         if park::fixture::pause(self, thread, &regs)? {
@@ -3070,7 +3082,13 @@ impl MacosTraceBackend {
             }
             return Ok(());
         }
-        self.sessions[index].return_stop(authorization.token.thread, ReturnKind::PackedSpawn)
+        let thread = authorization.token.thread;
+        self.sessions[index].return_stop(thread, ReturnKind::PackedSpawn)?;
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::selected() && park::test("spawn_entry") {
+            return self.stop(index, format!("T14thread:{:x};", thread.0.native_id), false);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -4459,6 +4477,14 @@ impl MacosTraceBackend {
                     }
                 }
                 let s = &mut self.sessions[index];
+                s.signals.device_handoffs.remove(&thread);
+                // The emulated result replaces x0, including for a 4 GiB seek.
+                if self.routed_group
+                    && number == abi::INTERPOSE_TRAP
+                    && get(&regs, 0)? == abi::INTERPOSE_OPEN
+                {
+                    s.signals.open_entries.insert(thread);
+                }
                 s.entry.insert(thread, pc);
                 self.events.push_back(TraceEvent::SyscallEntry {
                     task: s.id,
@@ -4504,8 +4530,42 @@ impl MacosTraceBackend {
                     })
                     .map(|(i, _)| i)
                     .collect::<Vec<_>>();
-                let ready = children.iter().any(|i| self.sessions[*i].done);
-                let plan = wait_plan(wanted, get(&regs, 2)?, !children.is_empty(), ready);
+                let options = get(&regs, 2)?;
+                let mut ready = children.iter().any(|i| self.sessions[*i].done);
+                let initial = wait_plan(wanted, options, !children.is_empty(), ready);
+                // The parent's wait can beat the next turn of the child's
+                // event loop. Consume an available exit before answering zero
+                // or parking, without waiting for a packet to arrive.
+                if self.routed_group && matches!(initial, WaitPlan::Poll | WaitPlan::Park) {
+                    for &i in &children {
+                        let child = &mut self.sessions[i];
+                        if child.stopped || child.wake_deadline.is_some() {
+                            continue;
+                        }
+                        #[cfg(feature = "test-park-order")]
+                        let deferred = (i == 1).then(|| park::fixture::EXIT.take()).flatten();
+                        #[cfg(not(feature = "test-park-order"))]
+                        let deferred = None;
+                        let report = match deferred {
+                            Some(reply) => Some(reply),
+                            None => child.rsp.poll_exit()?,
+                        };
+                        if let Some(reply) = report {
+                            self.stop(i, reply, false)?;
+                            ready = true;
+                            break;
+                        }
+                    }
+                }
+                let plan = wait_plan(wanted, options, !children.is_empty(), ready);
+                #[cfg(feature = "test-park-order")]
+                if park::fixture::selected() && park::test("poll") {
+                    eprintln!(
+                        "routed: handler poll ready={ready} zero={}",
+                        matches!(plan, WaitPlan::Poll)
+                    );
+                    park::fixture::POLLED.set(true);
+                }
                 let s = &mut self.sessions[index];
                 #[cfg(all(test, feature = "test-park-order"))]
                 if self.routed_group && s.parked.contains_key(&thread) {
@@ -4898,6 +4958,8 @@ impl MacosTraceBackend {
             }
             s.scratch.clear();
             s.device = None;
+            s.signals.device_handoffs.clear();
+            s.signals.open_entries.clear();
             s.entry.clear();
             s.returned_syscall = None;
             s.parked.clear();
@@ -4963,6 +5025,19 @@ impl MacosTraceBackend {
         let regs = s.regs(thread)?;
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
+        // Force the notice at the real return gate, only on its first hit.
+        #[cfg(feature = "test-park-order")]
+        let signal = if signal == libc::SIGTRAP
+            && s.pending.get(&thread).is_some_and(|p| {
+                matches!(p.kind, ReturnKind::PackedSpawn) && pc == p.gate && p.forwarded.is_none()
+            })
+            && park::fixture::selected()
+            && park::test("spawn_gate")
+        {
+            libc::SIGCHLD
+        } else {
+            signal
+        };
         if signal == libc::SIGCHLD {
             // The process signal can stop a sibling while the owner runs
             // the handler, including at the owner's return gate.
@@ -5032,7 +5107,53 @@ impl MacosTraceBackend {
                 return s.continue_absorbed();
             }
         }
-        if deliverable_signal(signal) {
+        let child = self.routed_group && signal == libc::SIGCHLD && s.parked.is_empty();
+        let mut guard = None;
+        let mut forward_child = false;
+        if child && !s.torn_down && !s.signals.closed() {
+            let sp = get(&regs, 31).ok();
+            if s.pending.values().any(|p| {
+                p.forwarded.is_some()
+                    && (p.thread != thread || sp.map(|sp| (p.entry, p.gate, pc, sp)) != p.forwarded)
+            }) {
+                return Err(unsupported("different stop during SIGCHLD handler"));
+            }
+            // Preserve master's transient handling unless this thread owns
+            // the complete continuation, or there is no return window.
+            if !interrupted
+                && !s.initial
+                && s.entry.is_empty()
+                && !s.signals.pending()
+                && s.device.is_none()
+                && !s.signals.device_handoffs.contains(&thread)
+                && thread.0.native_id != 0
+            {
+                if s.pending.is_empty() {
+                    forward_child = s.spawn.is_none();
+                } else if s.pending.len() == 1 {
+                    if let (Some(p), Some(sp)) = (s.pending.get(&thread), sp) {
+                        if p.thread == thread
+                            && (pc == p.entry || pc == p.gate)
+                            && (p.forwarded.is_some() || !s.breaks.contains_key(&p.entry))
+                            && (s.spawn.is_none() || matches!(p.kind, ReturnKind::PackedSpawn))
+                            && matches!(
+                                p.kind,
+                                ReturnKind::Syscall
+                                    | ReturnKind::Wait
+                                    | ReturnKind::Fork { .. }
+                                    | ReturnKind::Spawn { .. }
+                                    | ReturnKind::PackedSpawn
+                            )
+                        {
+                            guard = Some((p.entry, p.gate, pc, sp));
+                            forward_child = true;
+                        }
+                    }
+                }
+            }
+        }
+        if deliverable_signal(signal) || forward_child {
+            let gate_child = guard.is_some();
             let refusal = if s.torn_down || s.signals.closed() {
                 Some("signal-during-teardown")
             } else if interrupted {
@@ -5043,11 +5164,14 @@ impl MacosTraceBackend {
                 .any(|p| matches!(p.kind, ReturnKind::Exec { .. }))
             {
                 Some("signal-exec-transition")
-            } else if !s.pending.is_empty() {
+            } else if !s.pending.is_empty() && !gate_child {
                 Some("signal-during-return-window")
-            } else if s.breaks.contains_key(&pc) || !s.entry.is_empty() {
+            } else if (s.breaks.contains_key(&pc) && !forward_child) || !s.entry.is_empty() {
                 Some("signal-at-syscall-entry")
-            } else if s.spawn.is_some() || s.initial {
+            } else if (s.spawn.is_some()
+                && !(gate_child && matches!(s.pending[&thread].kind, ReturnKind::PackedSpawn)))
+                || s.initial
+            {
                 Some("signal-during-internal-operation")
             } else if s.signals.pending() || thread.0.native_id == 0 {
                 Some("signal-stop-identity")
@@ -5059,6 +5183,26 @@ impl MacosTraceBackend {
                     "{reason}: signal={signal} stop={reply}"
                 )));
             }
+            if let Some(guard) = guard {
+                let p = &s.pending[&thread];
+                #[cfg(feature = "test-park-order")]
+                eprintln!(
+                    "routed: forward kind={} position={} repeat={}",
+                    match p.kind {
+                        ReturnKind::Wait => "wait",
+                        ReturnKind::Syscall => "call",
+                        ReturnKind::Fork { .. } => "fork",
+                        ReturnKind::Spawn { .. } => "spawn",
+                        _ => "packed",
+                    },
+                    if pc == p.entry { "entry" } else { "gate" },
+                    p.forwarded.is_some()
+                );
+                if p.forwarded.is_none() {
+                    s.install_breakpoint(p.entry, p.entry_breakpoint.clone())?;
+                    s.pending.get_mut(&thread).unwrap().forwarded = Some(guard);
+                }
+            }
             let token = s.signals.issue(s.id, thread, s.exec_generation, signal)?;
             self.events.push_back(TraceEvent::Signal {
                 task: s.id,
@@ -5067,6 +5211,27 @@ impl MacosTraceBackend {
                 token,
             });
             return Ok(());
+        }
+        if let Some(p) = s
+            .pending
+            .values()
+            .find(|p| signal == libc::SIGTRAP && p.forwarded.is_some())
+        {
+            let (entry, gate, expected, sp) = p.forwarded.unwrap();
+            if thread != p.thread
+                || (entry, gate) != (p.entry, p.gate)
+                || pc != expected
+                || get(&regs, 31)? != sp
+            {
+                return Err(unsupported(
+                    "traced call or wrong return during SIGCHLD handler",
+                ));
+            }
+            s.remove_breakpoint(entry)?;
+            s.pending.get_mut(&thread).unwrap().forwarded = None;
+            if pc == entry {
+                return s.continue_thread(thread);
+            }
         }
         if let Some(Pending {
             entry,
@@ -5090,7 +5255,11 @@ impl MacosTraceBackend {
                 return s.continue_thread(thread);
             }
         }
-        if s.pending.get(&thread).is_some_and(|p| p.gate == pc) {
+        // Non-traps during forwarding have the same hold and refusal rules
+        // as non-traps at the gate. Never dispatch them as entries.
+        let guarded_stop =
+            signal != libc::SIGTRAP && s.pending.values().any(|p| p.forwarded.is_some());
+        if guarded_stop || s.pending.get(&thread).is_some_and(|p| p.gate == pc) {
             // A stop *at* the return gate is only a return when the breakpoint
             // planted there is what produced it. Accepting any signal here ate
             // one: a resumed umbra routing trap reaches Darwin's `nosys`, which
@@ -5204,7 +5373,8 @@ fn deliverable_signal(signal: i32) -> bool {
     )
 }
 
-/// Signals a supervised stop absorbs rather than forwards or fails on.
+/// Fallback for stops left after signal delivery and parked-wait handling.
+/// Ordinary routed SIGCHLD can be forwarded before this check.
 ///
 /// Attach transients (`SIGSTOP`, `SIGTRAP`, `SIGCONT`), terminal and I/O
 /// notifications the tracee did not ask to be stopped for, and `SIGCHLD` --
@@ -6947,6 +7117,18 @@ impl TraceBackend for MacosTraceBackend {
                 if self.sessions[i].done {
                     continue;
                 }
+                #[cfg(feature = "test-park-order")]
+                if i == 1 && park::fixture::EXIT.with(|e| e.borrow().is_some()) {
+                    if park::fixture::POLLED.get() || self.sessions[0].done {
+                        eprintln!(
+                            "routed: consume exit after poll={}",
+                            park::fixture::POLLED.get()
+                        );
+                        self.stop(i, park::fixture::EXIT.take().unwrap(), false)?;
+                        break;
+                    }
+                    continue;
+                }
                 if !self.sessions[i].parked.is_empty() {
                     #[cfg(feature = "test-park-order")]
                     if self.sessions[i].ready_waiter().is_none() {
@@ -7022,6 +7204,17 @@ impl TraceBackend for MacosTraceBackend {
                 if let Some(reply) = reply {
                     let interrupted =
                         !reply.starts_with('O') && session.wake_deadline.take().is_some();
+                    #[cfg(feature = "test-park-order")]
+                    if park::fixture::selected() && park::test("poll") {
+                        if i == 1 && reply.starts_with('W') && !park::fixture::POLLED.get() {
+                            eprintln!("routed: defer {reply}");
+                            park::fixture::EXIT.replace(Some(reply));
+                            continue;
+                        }
+                        if i == 0 && reply.starts_with("T14") {
+                            eprintln!("routed: ordinary T14 pending={}", session.pending.len());
+                        }
+                    }
                     self.stop(i, reply, interrupted)?;
                 }
                 if !self.events.is_empty() {
@@ -7170,14 +7363,33 @@ impl TraceBackend for MacosTraceBackend {
                 _ => {}
             }
         }
-        if self.sessions[i].spawn.is_some()
-            || matches!(
-                command.mode,
-                ResumeMode::SpawnAuthorize(_)
-                    | ResumeMode::SpawnChildReady(_)
-                    | ResumeMode::SpawnAbortReady(_)
-            )
-        {
+        let s = &mut self.sessions[i];
+        let child = self.routed_group
+            && matches!(command.mode, ResumeMode::Signal(token) if token.signal == libc::SIGCHLD)
+            && s.parked.is_empty();
+        let gate_child = child
+            && s.pending.len() == 1
+            && s.pending.get(&command.thread).is_some_and(|p| {
+                p.thread == command.thread
+                    && p.forwarded.is_some_and(|(entry, gate, pc, _)| {
+                        (entry, gate) == (p.entry, p.gate)
+                            && (pc == entry || pc == gate)
+                            && s.breaks.contains_key(&entry)
+                    })
+            });
+        // A protected child notice resumes only the spawning thread. The
+        // snapshot stays live until the normal completion handshake.
+        if s.spawn.as_ref().is_some_and(|spawn| {
+            !(gate_child
+                && spawn.token.thread == command.thread
+                && spawn.authorization.is_some()
+                && matches!(s.pending[&command.thread].kind, ReturnKind::PackedSpawn))
+        }) || matches!(
+            command.mode,
+            ResumeMode::SpawnAuthorize(_)
+                | ResumeMode::SpawnChildReady(_)
+                | ResumeMode::SpawnAbortReady(_)
+        ) {
             return Err(error("spawn", "resume before commit barrier"));
         }
         if self.quiesced_stops.iter().any(|(index, _)| *index == i) {
@@ -7186,7 +7398,6 @@ impl TraceBackend for MacosTraceBackend {
                 "consume quiesced stop with next_event first",
             ));
         }
-        let s = &mut self.sessions[i];
         if s.signals.closed() {
             return Err(unsupported(
                 "signal-delivery-closed: no resume after ambiguous send or teardown",
@@ -7198,14 +7409,15 @@ impl TraceBackend for MacosTraceBackend {
         if let ResumeMode::Signal(token) = command.mode {
             if s.torn_down
                 || s.done
-                || !deliverable_signal(token.signal)
-                || !s.pending.is_empty()
+                || (!deliverable_signal(token.signal) && !child)
+                || (!s.pending.is_empty() && !gate_child)
                 || !s.entry.is_empty()
-                || s.spawn.is_some()
             {
                 return Err(unsupported("signal-stop-identity: unsafe delivery state"));
             }
-            let specific = if s.parked.is_empty() {
+            let specific = if gate_child {
+                Some(format!("vCont;C14:{:x}", command.thread.0.native_id))
+            } else if s.parked.is_empty() {
                 None
             } else {
                 Some(
@@ -7240,6 +7452,7 @@ impl TraceBackend for MacosTraceBackend {
             return Err(unsupported("external single stepping"));
         }
         if let Some(pc) = s.entry.remove(&command.thread) {
+            let interposed_open = s.signals.open_entries.remove(&command.thread);
             let regs = s.regs(command.thread)?;
             if get(&regs, PC)? == pc {
                 if let Some(open) = s.device.as_ref() {
@@ -7264,6 +7477,18 @@ impl TraceBackend for MacosTraceBackend {
                 }
                 Ok(())
             } else {
+                // The supervisor's emulated device delegation reply leaves
+                // this thread between the interposer and its matching open.
+                if interposed_open
+                    && matches!(
+                        abi::outcome(&regs)?,
+                        OperationOutcome::Success {
+                            return_value: 0x1_0000_0000
+                        }
+                    )
+                {
+                    s.signals.device_handoffs.insert(command.thread);
+                }
                 // Attributed to the thread the caller is answering for, not to
                 // whoever stopped last, for the reason [`Pending::thread`]
                 // records: the caller keys its in-flight operation by this
@@ -8771,7 +8996,7 @@ mod tests {
         super::teardown_tests::routed::admission();
     }
 
-    /// `SIGCHLD` is absorbed at a stop and `SIGSYS` is not, and the return gate
+    /// The fallback absorbs `SIGCHLD` but not `SIGSYS`, and the return gate
     /// reads the same list the general stop path does.
     ///
     /// **What this pins and what it does not.** It pins the *decision*: the two

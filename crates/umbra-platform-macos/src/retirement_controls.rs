@@ -117,6 +117,7 @@ fn signal_window_stop(owner_stopped: bool) {
     session.pending.insert(
         sibling,
         Pending {
+            forwarded: None,
             thread: sibling,
             entry: 0,
             entry_breakpoint: Breakpoint {
@@ -331,6 +332,7 @@ fn retirement_release_owns_all_resources() {
     retiring.pending.insert(
         thread,
         Pending {
+            forwarded: None,
             creation: None,
             thread,
             entry: 1,

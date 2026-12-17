@@ -2437,6 +2437,7 @@ pub(super) mod routed {
         s.pending.insert(
             thread,
             Pending {
+                forwarded: None,
                 thread,
                 creation: None,
                 entry: 4096,
@@ -2597,6 +2598,7 @@ pub(super) mod routed {
                 s.pending.insert(
                     thread,
                     Pending {
+                        forwarded: None,
                         thread,
                         creation: None,
                         entry: 4096,
@@ -2637,6 +2639,7 @@ pub(super) mod routed {
                 s.pending.insert(
                     thread,
                     Pending {
+                        forwarded: None,
                         thread,
                         creation: None,
                         entry: 8192,
@@ -2711,6 +2714,392 @@ pub(super) mod routed {
     }
 
     #[test]
+    fn routed_park_device_reply() {
+        for op in [umbra_platform::INTERPOSE_SEEK, 1] {
+            peer_case(|b, p| {
+                let thread = tid(7, 1);
+                let s = &mut b.sessions[0];
+                s.parked.clear();
+                s.stopped = true;
+                s.thread = thread;
+                s.interposer = Some((Default::default(), Default::default(), 0));
+                s.breaks.get_mut(&4096).unwrap().interposer = true;
+                let call = |b: &mut MacosTraceBackend,
+                            p: &mut std::net::TcpStream,
+                            n,
+                            operation,
+                            value| {
+                    let mut a = [0u64; 34];
+                    a[PC] = 4096;
+                    a[16] = n;
+                    a[0] = operation;
+                    let encode = |a: [u64; 34]| {
+                        rsp::hex(&a.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+                    };
+                    let regs =
+                        RegisterSet::new(Architecture::Aarch64, rsp::unhex(&encode(a)).unwrap())
+                            .unwrap();
+                    b.sessions[0].stopped = true;
+                    b.intercept(0, thread, regs).unwrap();
+                    assert!(matches!(
+                        b.events.pop_front(),
+                        Some(TraceEvent::SyscallEntry { .. })
+                    ));
+                    a[PC] += 4;
+                    a[0] = value;
+                    packet(p, &encode(a));
+                    let resume = || ResumeCommand {
+                        thread,
+                        signal: None,
+                        mode: ResumeMode::Continue,
+                    };
+                    b.resume(resume()).unwrap();
+                    assert!(
+                        matches!(b.events.pop_front(),Some(TraceEvent::SyscallExit{outcome:OperationOutcome::Success{return_value},..}) if return_value==value)
+                    );
+                    b.resume(resume()).unwrap();
+                    wire(p, "g;thread:7; c");
+                };
+                call(b, p, abi::INTERPOSE_TRAP, op, 1 << 32);
+                if op == 1 {
+                    packet(p, &context(8192));
+                    b.stop(0, "T14thread:7;".into(), false).unwrap();
+                    assert!(b.events.is_empty());
+                    wire(p, "g;thread:7; c");
+                    call(b, p, 5, 0, 3);
+                }
+                packet(p, &context(8192));
+                b.stop(0, "T14thread:7;".into(), false).unwrap();
+                let Some(TraceEvent::Signal {
+                    signal: 20, token, ..
+                }) = b.events.pop_front()
+                else {
+                    panic!("lost notification after op {op}")
+                };
+                b.resume(ResumeCommand {
+                    thread,
+                    signal: Some(20),
+                    mode: ResumeMode::Signal(token),
+                })
+                .unwrap();
+                wire(p, "g;thread:7; vCont;C14:7;c");
+            });
+        }
+        eprintln!("\nrouted: routed_park_device_reply verified");
+    }
+    #[test]
+    fn routed_park_nested_signal_order() {
+        let t = tid(7, 1);
+
+        for case in [
+            "outside",
+            "second-context",
+            "repeat-entry",
+            "repeat-gate",
+            "close-entry",
+            "close-gate",
+            "entry-live",
+            "entry-done",
+            "early",
+            "gate",
+            "after-rearm",
+            "wrong-stack",
+            "premature",
+            "other-stub",
+            "wrong-thread",
+            "wrong-gate-stack",
+            "interrupted",
+            "teardown",
+            "armed",
+        ] {
+            peer_case(|b, p| {
+                returning(b);
+                b.sessions[0].pending.get_mut(&t).unwrap().kind = ReturnKind::Wait;
+                let (r, _other) = Rsp::retirement_test_pair();
+                let mut c = session(42, r);
+                c.parent = Some(0);
+                c.torn_down = true;
+                c.stopped = true;
+                b.sessions.push(c);
+                let exit = |b: &mut MacosTraceBackend, i| {
+                    b.stop(i, "W25".into(), false).unwrap();
+                    assert!(matches!(
+                        b.events.pop_front(),
+                        Some(TraceEvent::Exit { .. })
+                    ));
+                };
+                if case != "early" {
+                    exit(b, 2);
+                }
+                if case == "entry-done" {
+                    exit(b, 1);
+                }
+                let s = &mut b.sessions[0];
+                s.pending.get_mut(&t).unwrap().kind =
+                    if case == "after-rearm" || case.starts_with("close") {
+                        ReturnKind::Syscall
+                    } else {
+                        ReturnKind::Wait
+                    };
+                if case == "other-stub" {
+                    let stub = s.breaks[&4100].clone();
+                    s.breaks.insert(8192, stub);
+                }
+                if case == "after-rearm" {
+                    packet(p, &context(4100));
+                    packet(p, "OK");
+                    packet(p, "OK");
+                    b.stop(0, "T05thread:7;".into(), false).unwrap();
+                    wire(p, "g;thread:7; z0,1004,4 Z0,1000,4");
+                    assert!(
+                        matches!(b.events.pop_front(),Some(TraceEvent::SyscallExit{thread,..}) if thread==t)
+                    );
+                }
+                let gate = matches!(
+                    case,
+                    "gate" | "wrong-gate-stack" | "repeat-gate" | "close-gate"
+                );
+                let pc = if gate {
+                    4100
+                } else if matches!(case, "outside") {
+                    8192
+                } else {
+                    4096
+                };
+                if case == "armed" {
+                    let s = &mut b.sessions[0];
+                    let call = s.pending.remove(&t).unwrap();
+                    s.breaks.clear();
+                    s.breaks.insert(4096, call.entry_breakpoint);
+                }
+                packet(p, &context(pc));
+                let open = !b.sessions[0].pending.is_empty();
+                if open {
+                    packet(p, "OK");
+                }
+                b.sessions[0].torn_down = case == "teardown";
+                let result = b.stop(
+                    0,
+                    if case == "wrong-thread" {
+                        "T14thread:8;"
+                    } else {
+                        "T14thread:7;"
+                    }
+                    .into(),
+                    case == "interrupted",
+                );
+                eprintln!(
+                    "\nrouted: {case} stop={result:?} signal={} stopped={}",
+                    matches!(b.events.front(), Some(TraceEvent::Signal { .. })),
+                    b.sessions[0].stopped
+                );
+                if matches!(
+                    case,
+                    "teardown" | "interrupted" | "wrong-thread" | "outside"
+                ) {
+                    result.unwrap();
+                    assert!(b.events.is_empty() && !b.sessions[0].stopped);
+                    wire(
+                        p,
+                        if case == "wrong-thread" {
+                            "g;thread:8; vCont;c:7"
+                        } else {
+                            "g;thread:7; vCont;c:7"
+                        },
+                    );
+                    return;
+                }
+
+                assert!(!b.events.is_empty(), "lost {case}: {result:?}");
+                result.unwrap();
+                let Some(TraceEvent::Signal {
+                    thread,
+                    signal,
+                    token,
+                    ..
+                }) = b.events.pop_front()
+                else {
+                    panic!("lost {case}")
+                };
+                assert_eq!((thread, signal), (t, 20));
+                b.resume(ResumeCommand {
+                    thread,
+                    signal: Some(signal),
+                    mode: ResumeMode::Signal(token),
+                })
+                .unwrap();
+                if !open {
+                    wire(p, "g;thread:7; vCont;C14:7;c");
+                    return;
+                }
+                wire(p, "g;thread:7; Z0,1000,4 vCont;C14:7");
+                if case == "second-context" {
+                    packet(p, &context(8192));
+                    let err = b.stop(0, "T14thread:7;".into(), false).unwrap_err();
+                    assert!(err
+                        .to_string()
+                        .contains("different stop during SIGCHLD handler"));
+                    assert!(b.events.is_empty() && !b.sessions[2].reaped);
+                    return;
+                }
+                if case == "early" {
+                    exit(b, 2);
+                    exit(b, 1);
+                }
+                if case.starts_with("repeat") {
+                    exit(b, 1);
+                    packet(p, &context(pc));
+                    b.stop(0, "T11thread:7;".into(), false).unwrap();
+                    wire(p, "g;thread:7; vCont;c:7");
+                    packet(p, &context(pc));
+                    b.stop(0, "T14thread:7;".into(), false).unwrap();
+                    let Some(TraceEvent::Signal {
+                        thread,
+                        signal,
+                        token,
+                        ..
+                    }) = b.events.pop_front()
+                    else {
+                        panic!("lost second stop")
+                    };
+                    assert_eq!((thread, signal), (t, 20));
+                    b.resume(ResumeCommand {
+                        thread,
+                        signal: Some(signal),
+                        mode: ResumeMode::Signal(token),
+                    })
+                    .unwrap();
+                    wire(p, "g;thread:7; vCont;C14:7");
+                }
+                if matches!(
+                    case,
+                    "wrong-stack" | "premature" | "other-stub" | "wrong-gate-stack"
+                ) {
+                    let mut regs = rsp::unhex(&context(match case {
+                        "other-stub" => 8192,
+                        "wrong-stack" => 4096,
+                        _ => 4100,
+                    }))
+                    .unwrap();
+                    if case != "premature" {
+                        regs[31 * 8] = 64;
+                    }
+                    packet(p, &rsp::hex(&regs));
+                    let err = b.stop(0, "T05thread:7;".into(), false).unwrap_err();
+                    assert!(err.to_string().contains("SIGCHLD"), "{err}");
+                    assert!(b.events.is_empty() && !b.sessions[2].reaped);
+                    return;
+                }
+                if !gate {
+                    packet(p, &context(4096));
+                    packet(p, "OK");
+                    b.stop(0, "T05thread:7;".into(), false).unwrap();
+                    wire(p, "g;thread:7; z0,1000,4 vCont;c:7");
+                    assert!(!b.sessions[2].reaped);
+                }
+                packet(p, &context(4100));
+                if gate {
+                    packet(p, "OK");
+                }
+                packet(p, "OK");
+                packet(p, "OK");
+                b.stop(0, "T05thread:7;".into(), false).unwrap();
+                if case.starts_with("close") {
+                    wire(
+                        p,
+                        if gate {
+                            "g;thread:7; z0,1000,4 z0,1004,4 Z0,1000,4"
+                        } else {
+                            "g;thread:7; z0,1004,4 Z0,1000,4"
+                        },
+                    );
+                    assert!(
+                        matches!(b.events.pop_front(),Some(TraceEvent::SyscallExit{thread,..}) if thread==t)
+                    );
+                    assert!(b.events.is_empty() && b.sessions[0].pending.is_empty());
+                    return;
+                }
+                wire(
+                    p,
+                    if gate {
+                        "g;thread:7; z0,1000,4 z0,1004,4 Z0,1000,4 c"
+                    } else {
+                        "g;thread:7; z0,1004,4 Z0,1000,4 c"
+                    },
+                );
+                assert!(
+                    b.sessions[2].reaped
+                        && !b.sessions[1].reaped
+                        && b.sessions[0].pending.is_empty()
+                );
+                assert!(
+                    b.sessions[0].breaks.contains_key(&4096)
+                        && !b.sessions[0].breaks.contains_key(&4100)
+                );
+                if case == "entry-live" {
+                    exit(b, 1);
+                }
+                eprintln!("\nrouted: completed {case}");
+            });
+        }
+        for last in ["m8", "m9"] {
+            peer_case(|b, p| {
+                packet(p, "m7");
+                packet(p, last);
+                packet(p, "l");
+                let result = b.sessions[0].sibling_actions(Some((tid(8, 1), libc::SIGUSR1)));
+                wire(p, "qfThreadInfo qsThreadInfo qsThreadInfo");
+                if last == "m8" {
+                    assert_eq!(result.unwrap().unwrap(), "vCont;C1e:8");
+                } else {
+                    assert!(result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("missing signal owner"));
+                }
+            });
+        }
+
+        eprintln!("\nrouted: routed_park_nested_signal_order verified");
+    }
+    #[test]
+    fn routed_park_unrelated_caller() {
+        peer_case(|b, p| {
+            returning(b);
+            b.sessions[0].pending.clear();
+            b.sessions[0].breaks.clear();
+            b.stop(1, "W25".into(), false).unwrap();
+            b.events.pop_front();
+            let mut a = [0u64; 34];
+            a[PC] = 8196;
+            a[16] = 6;
+            packet(
+                p,
+                &rsp::hex(&a.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()),
+            );
+            b.stop(0, "T14thread:8;".into(), false).unwrap();
+            let Some(TraceEvent::Signal {
+                thread,
+                signal,
+                token,
+                ..
+            }) = b.events.pop_front()
+            else {
+                panic!("lost unrelated notification")
+            };
+            assert_eq!(thread, tid(8, 1));
+            assert_eq!(signal, 20);
+            b.resume(ResumeCommand {
+                thread,
+                signal: Some(signal),
+                mode: ResumeMode::Signal(token),
+            })
+            .unwrap();
+            wire(p, "g;thread:8; vCont;C14:8;c");
+        });
+        eprintln!("\nrouted: routed_park_unrelated_caller verified");
+    }
+    #[test]
     fn routed_park_window() {
         peer_case(|b, p| {
             let site = [0xd4001001u32, 0];
@@ -2734,6 +3123,7 @@ pub(super) mod routed {
             s.pending.insert(
                 t,
                 Pending {
+                    forwarded: None,
                     thread: t,
                     creation: None,
                     entry: 8192,

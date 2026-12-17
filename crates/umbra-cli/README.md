@@ -155,7 +155,9 @@ Local devfs pathname operations receive native handling. `pty_t1_local_terminal_
 local `/dev/tty`, polls successfully and reads the harness's six input bytes;
 it requires the same qualified macOS host as the other `isolation` pty cases.
 Terminal-mode changes are not newly qualified. Existing
-SIGWINCH, SIGCONT and SIGCHLD absorption remains a limitation.
+SIGWINCH and SIGCONT absorption remains a limitation. Routed runs forward
+ordinary SIGCHLD at safe stops. At other stops a routed run can still lose
+the child notification (#506). Other modes can also lose notifications.
 
 At safe stops, SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM use the
 tracee's kernel disposition. A default SIGPIPE confirms a signal-13 exit;
@@ -177,8 +179,9 @@ whole parent, a signal can be delayed until child exit and refused at the
 return window. In local development without interposition and in routed runs,
 a blocking `wait4` (syscall 7, positive direct child PID, zero options) can
 leave siblings running. For a routed wait with siblings, explicit `SIGCHLD`
-ignore, no-child-wait, an unknown action, `SA_SIGINFO` or a handler
-without `SA_RESTART` stops the run before the answer. An admitted handler
+ignore, no-child-wait, an unknown action or a handler without `SA_RESTART`
+stops the run before the answer. A handler with `SA_SIGINFO` and restart
+can run, but signal details can differ from native. An admitted handler
 requires a signal stop on the waiting thread before its wait can return.
 A caught signal for another child can run the handler while the selected
 child is still running. The wait stays parked afterward.

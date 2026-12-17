@@ -1850,10 +1850,10 @@ jobs:
           for name in native::tests::park_admission_matrix native::tests::fork_and_unqualified_park_still_refuse native::teardown_tests::expired_wake_after_drain; do
             qualify "$name" -p umbra-platform-macos --features test-park-order --lib
           done
-          for case_name in routed_park_owner_before_ready routed_park_owner_after_ready routed_park_quiesce routed_park_mismatch routed_park_second_owner routed_park_sibling_first routed_park_signals routed_park_window routed_park_closure routed_park_closed_only routed_park_handler_stop routed_park_nested_wait; do
+          for case_name in routed_park_owner_before_ready routed_park_owner_after_ready routed_park_quiesce routed_park_mismatch routed_park_second_owner routed_park_sibling_first routed_park_signals routed_park_window routed_park_closure routed_park_closed_only routed_park_handler_stop routed_park_nested_wait routed_park_nested_signal_order routed_park_unrelated_caller routed_park_device_reply; do
             qualify "native::teardown_tests::routed::$case_name" -p umbra-platform-macos --features test-park-order --lib
           done
-          for name in routed_park_single routed_park_exec_reply routed_park_competing routed_park_disposition routed_park_caught_close routed_park_worker_close routed_park_siginfo routed_park_handler_ack routed_park_two_children routed_park_all_parked routed_park_overlap routed_park_reverse; do
+          for name in routed_park_single routed_park_exec_reply routed_park_competing routed_park_disposition routed_park_caught_close routed_park_worker_close routed_park_siginfo routed_park_handler_ack routed_park_two_children routed_park_all_parked routed_park_overlap routed_park_reverse routed_park_nested_suspend routed_park_ordinary_handler routed_park_ordinary_seek routed_park_ordinary_poll routed_park_spawn_entry routed_park_spawn_gate; do
             qualify "$name" -p umbra-storage-nfs-userspace --features transport-raw,test-routed-park --test userspace_run
           done
           restore

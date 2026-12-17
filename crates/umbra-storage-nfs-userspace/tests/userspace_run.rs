@@ -10767,9 +10767,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // routed_siblings, after the local branch and outside the fork path.
     // The handler entry and sibling resume guards leave all three
     // byte-identical to b07963ec.
+    // Ordinary SIGCHLD forwarding and checking for a child exit before
+    // a routed wait leave all three identical to 1ffef630.
+    // Protected packed spawn resumes leave all three identical to feabf496.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("6e4462dc9ddf77df56b826bd9a2bb02ec572ed016debc9521014b7a2b3873fb4"),
+        Some("417a7aa06fe1e753e4d458f1787ae963a778c2efb62621fdd75af1a561220ef6"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -19896,7 +19899,7 @@ fn park_pair(case: &str, refusal: Option<&str>) {
     if case == "interrupt" {
         assert!(control.contains("routed: first=-1 errno=EINTR status=0 handler=1"));
     }
-    let files = matches!(case, "exec_reply" | "competing");
+    let files = matches!(case, "exec_reply" | "competing" | "nested");
     if files {
         assert_eq!(std::fs::read(root.join("control")).unwrap(), b"ABCD");
     }
@@ -19913,6 +19916,28 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         std::fs::read(run.workspace.join("seed.txt")).unwrap(),
         b"seed\n"
     );
+    if matches!(case, "ordinary_handler" | "seek" | "poll") {
+        if case == "poll" {
+            let (_, deferred) = log.split_once("routed: defer W25").unwrap();
+            let (_, forwarded) = deferred
+                .split_once("routed: ordinary T14 pending=0")
+                .unwrap();
+            assert!(forwarded.contains("routed: handler poll ready="));
+        }
+        for stream in [control.as_ref(), log.as_str()] {
+            // The handler reaps the child. The fixture checks ECHILD on its next poll.
+            let mark =
+                "routed: handler WNOHANG matched status=37 close=0 EBADF ECHILD mask restored";
+            assert_eq!(stream.matches(mark).count(), 1, "{mark}");
+        }
+        assert_park_completion(&run, &host, port, root);
+        return;
+    }
+    if let Some(position) = case.strip_prefix("spawn_") {
+        let mark = format!("routed: forward kind=packed position={position} repeat=false");
+        assert_eq!(log.matches(&mark).count(), 1);
+        assert_eq!(run.status, Some(0), "spawn did not complete");
+    }
     assert!(log.contains(&format!("routed: fixture={case} ")));
     if let Some(reason) = refusal {
         assert_eq!(run.status, Some(1));
@@ -19920,14 +19945,34 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         assert!(!log.contains("routed: wanted="));
         return;
     }
-    assert_eq!(run.status, Some(0));
-    assert_eq!(run.child_exit(), 0);
-    for mark in [
-        "routed: enrolled child=1",
-        "routed: retiring child=1",
-        "routed: finished ECHILD",
-    ] {
-        assert_eq!(log.matches(mark).count(), 1, "{mark}");
+    if case == "nested" {
+        for mark in [
+            "inner inherited C closed EBADF reopened ABC fd=4096",
+            "middle inherited closed EBADF reopened ABCD fd=4096",
+            "sibling AB D close EBADF reopen ABCD fd=4096",
+            "routed: enrolled child=2",
+            "routed: retiring child=2",
+            "routed: enrolled child=1",
+            "routed: retiring child=1",
+        ] {
+            assert_eq!(log.matches(mark).count(), 1, "{mark}");
+        }
+        assert_eq!(
+            read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+            b"ABCD"
+        );
+        assert_eq!(log.matches("fork: resume waiter tid=").count(), 1);
+        assert_eq!(log.matches("routed: saved child=1").count(), 1);
+        for stream in [control.as_ref(), log.as_str()] {
+            assert!(
+                stream
+                    .lines()
+                    .any(|l| l.split_once("nested calls=").is_some_and(|(_, v)| v
+                        .split_once(" alarm=0 rc=-1 errno=4 restored=1")
+                        .is_some_and(|(n, _)| n.parse::<u32>().unwrap_or(0) > 0))),
+                "lost nested notification or mask"
+            );
+        }
     }
     let answer = control
         .lines()
@@ -19936,6 +19981,12 @@ fn park_pair(case: &str, refusal: Option<&str>) {
     if case == "handler_ack" {
         assert_eq!(answer, "routed: wins=0 losses=1 handler=1");
         assert!(log.contains("routed: wins=1 losses=0 handler=1"));
+    } else if case == "siginfo" {
+        for stream in [control.as_ref(), log.as_str()] {
+            assert!(stream.lines().any(|l| l
+                .split_once("wins=1 losses=0 handler=")
+                .is_some_and(|(_, n)| n.parse::<u32>().unwrap_or(0) > 0)));
+        }
     } else {
         assert!(log.contains(answer));
     }
@@ -19972,35 +20023,73 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         require("routed: saved child=1");
         require("handler sibling=1 count=1");
         require(&format!("op=3 task=0 exec=1 held={owners} fd=4096"));
-        if case == "exec_reply" {
-            require("injecting T14 pending=1 ready=false");
-            require("window continued with saved owner intact");
+        if case == "nested" {
+            for (op, task, fd) in [
+                (3, 2, 4096),
+                (4, 2, 4096),
+                (2, 2, 4096),
+                (1, 2, 0),
+                (2, 2, 4096),
+                (4, 2, 4096),
+                (4, 1, 4096),
+                (2, 1, 4096),
+                (3, 0, 4096),
+                (4, 0, 4096),
+                (2, 0, 4096),
+                (1, 0, 0),
+                (2, 0, 4096),
+                (4, 0, 4096),
+                (1, 1, 0),
+                (2, 1, 4096),
+                (4, 1, 4096),
+            ] {
+                require(&format!(
+                    "op={op} task={task} exec={} held=1 fd={fd}",
+                    usize::from(task == 0)
+                ));
+            }
+        } else {
+            if case == "exec_reply" {
+                require("injecting T14 pending=1 ready=false");
+                require("window continued with saved owner intact");
+            }
+            require("pipe read end closed after AB");
+            for (op, task) in [
+                (3, 1),
+                (4, 1),
+                (3, 0),
+                (4, 0),
+                (2, 0),
+                (1, 0),
+                (2, 0),
+                (4, 0),
+                (1, 1),
+                (2, 1),
+                (4, 1),
+            ] {
+                require(&format!("op={op} task={task} exec=1 held={owners} "));
+            }
+            require("exec inherited C reopen ABCD");
         }
-        require("pipe read end closed after AB");
-        for (op, task) in [
-            (3, 1),
-            (4, 1),
-            (3, 0),
-            (4, 0),
-            (2, 0),
-            (1, 0),
-            (2, 0),
-            (4, 0),
-            (1, 1),
-            (2, 1),
-            (4, 1),
-        ] {
-            require(&format!("op={op} task={task} exec=1 held={owners} "));
-        }
-        require("exec inherited C reopen ABCD");
         assert!(log.contains("sibling AB D close EBADF reopen ABCD"));
         assert_eq!(
             read_through_client(&host, port, &shadow_path(&run)).unwrap(),
             b"ABCD"
         );
     }
-    assert_no_nfs_mount(&host, port, &[root], "after");
-    assert!(journal_records_completion(&run));
+    assert_eq!(log.matches("routed: finished ECHILD").count(), 1);
+    assert_park_completion(&run, &host, port, root);
+}
+
+#[cfg(feature = "test-routed-park")]
+fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    for mark in ["routed: enrolled child=1", "routed: retiring child=1"] {
+        assert_eq!(run.stderr.matches(mark).count(), 1, "{mark}");
+    }
+    assert_no_nfs_mount(host, port, &[root], "after");
+    assert!(journal_records_completion(run));
     let reopened = Command::new(binaries().join("umbra"))
         .args(["resume", "--registry"])
         .arg(&run.registry)
@@ -20073,7 +20162,7 @@ fn routed_park_two_children() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_siginfo() {
-    park_pair("siginfo", Some("park: caught SIGCHLD with SA_SIGINFO"));
+    park_pair("siginfo", None);
     eprintln!("\nrouted: routed_park_siginfo verified");
 }
 #[cfg(feature = "test-routed-park")]
@@ -20106,4 +20195,45 @@ fn routed_park_disposition() {
     park_pair("unavailable", Some("park: SIGCHLD action unavailable"));
     park_pair("interrupt", Some("park: caught SIGCHLD without SA_RESTART"));
     eprintln!("\nrouted: routed_park_disposition verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_nested_suspend() {
+    park_pair("nested", None);
+    eprintln!("\nrouted: routed_park_nested_suspend verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_spawn_entry() {
+    park_pair("spawn_entry", None);
+    eprintln!("\nrouted: routed_park_spawn_entry verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_spawn_gate() {
+    park_pair("spawn_gate", None);
+    eprintln!("\nrouted: routed_park_spawn_gate verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_ordinary_handler() {
+    park_pair("ordinary_handler", None);
+    eprintln!("\nrouted: routed_park_ordinary_handler verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_ordinary_seek() {
+    park_pair("seek", None);
+    eprintln!("\nrouted: routed_park_ordinary_seek verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_ordinary_poll() {
+    park_pair("poll", None);
+    eprintln!("\nrouted: routed_park_ordinary_poll verified");
 }

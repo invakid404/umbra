@@ -206,9 +206,9 @@ selected child's `SIGCHLD` when a saved waiter wakes or a sibling waits
 first. While the wait for A is parked and A is unfinished, a caught signal
 for B can run on a parked thread after an open return window closes. The
 handler returns to the saved entry with A still parked. The platform
-delivers a caught signal with `SA_RESTART` and no `SA_SIGINFO` on that
-continuation without a supervisor signal token. The platform refuses before
-answering if the handler requests signal details, restart is off or the
+delivers a caught signal with `SA_RESTART`, including `SA_SIGINFO`, on that
+continuation without a supervisor signal token. Signal details can differ
+from native. The platform refuses before answering if restart is off or the
 handler makes a traced call, including a nested call to the same `wait4`
 stub. A signal for a sibling cannot resume only siblings while the
 parked owner is in the handler. The platform refuses that resume.
