@@ -19929,8 +19929,7 @@ fn park_pair(case: &str, refusal: Option<&str>) {
                 "routed: handler WNOHANG matched status=37 close=0 EBADF ECHILD mask restored"
             ));
         }
-        assert_eq!(run.status, Some(0));
-        assert_eq!(run.child_exit(), 0);
+        assert_park_completion(&run, &host, port, root);
         return;
     }
     if let Some(position) = case.strip_prefix("spawn_") {
@@ -19973,15 +19972,6 @@ fn park_pair(case: &str, refusal: Option<&str>) {
                 "lost nested notification or mask"
             );
         }
-    }
-    assert_eq!(run.status, Some(0));
-    assert_eq!(run.child_exit(), 0);
-    for mark in [
-        "routed: enrolled child=1",
-        "routed: retiring child=1",
-        "routed: finished ECHILD",
-    ] {
-        assert_eq!(log.matches(mark).count(), 1, "{mark}");
     }
     let answer = control
         .lines()
@@ -20086,8 +20076,22 @@ fn park_pair(case: &str, refusal: Option<&str>) {
             b"ABCD"
         );
     }
-    assert_no_nfs_mount(&host, port, &[root], "after");
-    assert!(journal_records_completion(&run));
+    assert_park_completion(&run, &host, port, root);
+}
+
+#[cfg(feature = "test-routed-park")]
+fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    for mark in [
+        "routed: enrolled child=1",
+        "routed: retiring child=1",
+        "routed: finished ECHILD",
+    ] {
+        assert_eq!(run.stderr.matches(mark).count(), 1, "{mark}");
+    }
+    assert_no_nfs_mount(host, port, &[root], "after");
+    assert!(journal_records_completion(run));
     let reopened = Command::new(binaries().join("umbra"))
         .args(["resume", "--registry"])
         .arg(&run.registry)

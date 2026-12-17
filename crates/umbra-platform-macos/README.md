@@ -539,6 +539,13 @@ The M1 mechanisms named in the tracker spec are all present:
     the entry, gate, PC and stack pointer and holds siblings until the matching
     continuation. A wrong continuation or a different handler context during
     protection stops the run. Parked wait delivery is handled separately.
+
+    On master, Umbra swallowed the child-exit notice at the return gate, so
+    the handler never ran and a shell could wait indefinitely (#499). Umbra
+    now delivers the notice. If the handler makes its own routed call before
+    the interrupted call resumes, Umbra stops the run with a clear refusal.
+    Routed Codex reaches this refusal (#508).
+
     The fallback still absorbs `SIGCHLD`, so notifications can be lost during
     ambiguous interrupts, internal work, unresolved entries, exec, teardown,
     pending signals, incomplete thread or return information and device work.
@@ -1018,9 +1025,10 @@ stops the run before the answer. Default needs no delivery.
 For a caught action the backend queries `sigaction` in the waiting thread's
 return window while siblings remain stopped. Without `SA_RESTART` it refuses
 before answering: a native wait can return `EINTR` in this case. With
-restart it also delivers to an `SA_SIGINFO` handler. Signal details can
-vary: both runs reaped exit 37, but `si_code` was 1 natively and 6 routed.
-A handler relying on `si_code` can mistake a continued child for an exit.
+restart it also delivers to an `SA_SIGINFO` handler.
+Both runs reaped exit 37, but `si_code` was `CLD_EXITED` (1) natively and
+`CLD_CONTINUED` (6) in the routed run. A routed handler that checks
+`si_code` can mistake an exit for a continuation and skip reaping the child.
 Programs must tolerate extra notifications and coalescing. The backend
 asks the waiting thread for its own Mach port and uses `__pthread_kill` to
 send `SIGCHLD` to that thread. A process signal can land on a held sibling.
