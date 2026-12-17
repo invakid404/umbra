@@ -1850,7 +1850,7 @@ jobs:
           for name in native::tests::park_admission_matrix native::tests::fork_and_unqualified_park_still_refuse native::teardown_tests::expired_wake_after_drain; do
             qualify "$name" -p umbra-platform-macos --features test-park-order --lib
           done
-          for case_name in routed_park_owner_before_ready routed_park_owner_after_ready routed_park_quiesce routed_park_mismatch routed_park_other_ready routed_park_signals routed_park_window routed_park_closure routed_park_closed_only; do
+          for case_name in routed_park_owner_before_ready routed_park_owner_after_ready routed_park_quiesce routed_park_mismatch routed_park_other_ready routed_park_sibling_first routed_park_signals routed_park_window routed_park_closure routed_park_closed_only; do
             qualify "native::teardown_tests::routed::$case_name" -p umbra-platform-macos --features test-park-order --lib
           done
           for name in routed_park_single routed_park_exec_reply routed_park_competing routed_park_disposition; do

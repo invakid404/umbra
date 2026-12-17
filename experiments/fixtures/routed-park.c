@@ -3,6 +3,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <time.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -28,6 +30,7 @@ static atomic_int wins, losses;
 struct slot { int status; atomic_int release; int pipe_fd; };
 static struct slot slots[2];
 static int owners, files;
+static mach_port_t native_owner;
 
 static void handler(int sig) {
     calls++;
@@ -38,6 +41,17 @@ static void *worker(void *arg) {
     sibling = 1;
     for (int i = 0; i < owners; i++)
         while (!atomic_load(&slots[i].release)) {}
+    if (native_owner) {
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        for (;;) {
+            thread_basic_info_data_t info;
+            mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+            CHECK(thread_info(native_owner, THREAD_BASIC_INFO,
+                              (thread_info_t)&info, &count) == KERN_SUCCESS);
+            if (info.run_state == TH_STATE_WAITING) break;
+            CHECK(clock_gettime_nsec_np(CLOCK_MONOTONIC) - start < 1000000000);
+        }
+    }
     if (!strcmp(mode, "change")) {
         CHECK(signal(SIGCHLD, handler) != SIG_ERR);
         fprintf(stderr, "routed: sibling changed\n");
@@ -73,6 +87,11 @@ static void *waiter(void *arg) {
     int err = errno;
     fprintf(stderr, "routed: wanted=%d wait=%d status=%d errno=%d\n",
             child, got, slot->status, err);
+    if (!strcmp(mode, "interrupt")) {
+        CHECK(got == -1 && err == EINTR && slot->status == 0 && calls == 1);
+        fprintf(stderr, "routed: first=-1 errno=EINTR status=0 handler=1\n");
+        got = wait_call(child, &slot->status, WNOHANG, NULL);
+    }
     if (got == child && slot->status == 9472) wins++;
     else if (got == -1 && err == ECHILD) losses++;
     else CHECK(0);
@@ -116,6 +135,16 @@ int main(int argc, char **v) {
     if (single) CHECK(!pthread_sigmask(SIG_BLOCK, &set, NULL));
     CHECK(signal(SIGUSR1, handler) != SIG_ERR);
     CHECK(signal(SIGCHLD, ignored ? SIG_IGN : !strcmp(mode, "caught") ? handler : SIG_DFL) != SIG_ERR);
+    if (!strcmp(mode, "interrupt")) {
+        struct sigaction action = {0};
+        action.sa_handler = handler;
+        CHECK(!sigaction(SIGCHLD, &action, NULL));
+        if (!strcmp(v[1], "native")) native_owner = pthread_mach_thread_np(pthread_self());
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGCHLD);
+        CHECK(!pthread_sigmask(SIG_BLOCK, &mask, NULL));
+    }
     if (no_wait) {
         struct sigaction action = {0};
         action.sa_flags = SA_NOCLDWAIT;
@@ -127,6 +156,12 @@ int main(int argc, char **v) {
     pthread_t t, other;
     for (int i = 0; i < owners; i++) slots[i].pipe_fd = gate[0];
     if (!single) CHECK(!pthread_create(&t, NULL, worker, NULL));
+    if (!strcmp(mode, "interrupt")) {
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGCHLD);
+        CHECK(!pthread_sigmask(SIG_UNBLOCK, &mask, NULL));
+    }
     char r[16], a[16], f[16];
     sprintf(r, "%d", gate[0]); sprintf(a, "%d", ack[1]); sprintf(f, "%d", fd);
     char *args[] = {v[0], single ? "single" : "spawn", r, a, f, "child", (char *)path, NULL};
@@ -144,7 +179,8 @@ int main(int argc, char **v) {
     if (!single) CHECK(!pthread_join(t, NULL));
     fprintf(stderr, "routed: wins=%d losses=%d handler=%d\n", wins, losses, calls);
     CHECK(wins == !(ignored || no_wait) && losses == owners - wins);
-    CHECK(calls == (files || !strcmp(mode, "caught") || !strcmp(mode, "change")));
+    CHECK(calls == (files || !strcmp(mode, "caught") || !strcmp(mode, "change") ||
+                    !strcmp(mode, "interrupt")));
     CHECK(wait_call(child, NULL, 0, NULL) == -1 && errno == ECHILD);
     fprintf(stderr, "routed: finished ECHILD\n");
     return 0;

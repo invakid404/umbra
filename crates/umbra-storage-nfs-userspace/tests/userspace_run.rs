@@ -19880,6 +19880,9 @@ fn park_pair(case: &str, refusal: Option<&str>) {
     let control = String::from_utf8_lossy(&native.stderr);
     eprintln!("\nrouted: native {case}\n{control}");
     assert!(native.status.success());
+    if case == "interrupt" {
+        assert!(control.contains("routed: first=-1 errno=EINTR status=0 handler=1"));
+    }
     let files = matches!(case, "exec_reply" | "competing");
     if files {
         assert_eq!(std::fs::read(root.join("control")).unwrap(), b"ABCD");
@@ -20029,5 +20032,6 @@ fn routed_park_disposition() {
         park_pair(case, Some("park: SIGCHLD ignored or no-child-wait"));
     }
     park_pair("unavailable", Some("park: SIGCHLD action unavailable"));
+    park_pair("interrupt", Some("park: caught SIGCHLD without SA_RESTART"));
     eprintln!("\nrouted: routed_park_disposition verified");
 }

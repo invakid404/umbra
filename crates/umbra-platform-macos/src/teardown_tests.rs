@@ -2405,6 +2405,28 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_quiesce verified");
     }
     #[test]
+    fn routed_park_sibling_first() {
+        peer_case(|b, p| {
+            wake(b, p, "T11thread:7;");
+            // A sibling's wait trap wins dispatch before the saved owner.
+            // No process has this PID, so the action read must refuse before
+            // the sibling can start a kernel wait, even for WNOHANG.
+            b.sessions[0].id.0.native_id = (i32::MAX - 1) as u64;
+            let mut regs =
+                RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
+                    .unwrap();
+            set(&mut regs, 2, libc::WNOHANG as u64).unwrap();
+            packet(p, &context(4096));
+            let err = b.intercept(0, tid(8, 1), regs).unwrap_err();
+            assert!(
+                err.to_string().contains("SIGCHLD action unavailable"),
+                "{err}"
+            );
+            assert!(b.sessions[0].pending.is_empty() && b.sessions[0].stopped);
+        });
+        eprintln!("\nrouted: routed_park_sibling_first verified");
+    }
+    #[test]
     fn routed_park_signals() {
         peer_case(|b, p| {
             packet(p, &context(8192));
