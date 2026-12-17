@@ -10783,9 +10783,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // #508's SIGCHLD handler calls, merged with #510, add Session methods and
     // a would-park check before the wait plan's match; single_thread and the
     // Fork and Park arms stay byte-identical to 1e50d5b7.
+    // Refusing every signal stop during a handler call changes only the
+    // stop path; all three remain identical to 1e50d5b7.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("847179cd4769c50b99428e36643da77fb675f68e20ef7b2110c80f58efbd93ba"),
+        Some("c35735b4a8cb0ae8383936deb1e84b1e5a166b991bd53f4664500642cc576e90"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
