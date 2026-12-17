@@ -49,9 +49,13 @@ pub(super) fn test(name: &str) -> bool {
 #[cfg(feature = "test-park-order")]
 pub(super) mod handler_notice {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::Mutex;
 
     static OWNER: AtomicBool = AtomicBool::new(false);
-    static GATE: AtomicBool = AtomicBool::new(false);
+    /// The process and thread whose close of 174 or 176 armed the gate
+    /// notice. One platform process traces the fixture and its children, so
+    /// a child's own close gate must not take the notice.
+    static GATE: Mutex<Option<(i32, u64)>> = Mutex::new(None);
     static SECOND: AtomicBool = AtomicBool::new(false);
 
     fn case() -> Option<String> {
@@ -60,7 +64,7 @@ pub(super) mod handler_notice {
     }
 
     /// At a resumed passthrough entry: whether to send the notice now.
-    pub(in crate::native) fn at_entry(number: u64, fd: u64) -> bool {
+    pub(in crate::native) fn at_entry(pid: i32, thread: u64, number: u64, fd: u64) -> bool {
         let Some(case) = case() else { return false };
         if number != 6 {
             return false;
@@ -75,7 +79,7 @@ pub(super) mod handler_notice {
             && !OWNER.swap(true, SeqCst)
         {
             if fd == 174 || fd == 176 {
-                GATE.store(true, SeqCst);
+                *GATE.lock().unwrap() = Some((pid, thread));
                 return false;
             }
             eprintln!("routed: check point notice position=entry");
@@ -85,8 +89,13 @@ pub(super) mod handler_notice {
     }
 
     /// At the marked close's return gate: whether to send the notice now.
-    pub(in crate::native) fn at_gate() -> bool {
-        if case().is_some() && GATE.swap(false, SeqCst) {
+    pub(in crate::native) fn at_gate(pid: i32, thread: u64) -> bool {
+        let mut gate = GATE.lock().unwrap();
+        if case().is_some() && gate.is_some_and(|armed| armed != (pid, thread)) {
+            eprintln!("routed: check point gate of another task or thread left alone");
+        }
+        if case().is_some() && *gate == Some((pid, thread)) {
+            *gate = None;
             eprintln!("routed: check point notice position=gate");
             return true;
         }

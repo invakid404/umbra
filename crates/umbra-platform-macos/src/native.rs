@@ -5249,7 +5249,7 @@ impl MacosTraceBackend {
             && s.pending.get(&thread).is_some_and(|p| {
                 matches!(p.kind, ReturnKind::Syscall) && pc == p.gate && p.forwarded.is_none()
             })
-            && park::handler_notice::at_gate()
+            && park::handler_notice::at_gate(s.id.0.native_id as i32, thread.0.native_id)
         {
             // SAFETY: signals only the stopped fixture.
             assert_eq!(
@@ -7707,7 +7707,12 @@ impl TraceBackend for MacosTraceBackend {
             let regs = s.regs(command.thread)?;
             if get(&regs, PC)? == pc {
                 #[cfg(feature = "test-park-order")]
-                if park::handler_notice::at_entry(get(&regs, 16)?, get(&regs, 0)?) {
+                if park::handler_notice::at_entry(
+                    s.id.0.native_id as i32,
+                    command.thread.0.native_id,
+                    get(&regs, 16)?,
+                    get(&regs, 0)?,
+                ) {
                     // SAFETY: signals only the stopped fixture.
                     assert_eq!(
                         unsafe { libc::kill(s.id.0.native_id as i32, libc::SIGCHLD) },
