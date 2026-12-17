@@ -2448,6 +2448,81 @@ pub(super) mod routed {
         );
     }
     #[test]
+    fn routed_park_handler_stop() {
+        peer_case(|b, p| {
+            b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+            packet(p, &context(8192));
+            actions(p);
+            let err = b.stop(0, "T05thread:8;".into(), false).unwrap_err();
+            assert!(
+                err.to_string().contains("sibling resume during SIGCHLD"),
+                "{err}"
+            );
+        });
+        eprintln!("\nrouted: routed_park_handler_stop verified");
+    }
+
+    #[test]
+    fn routed_park_nested_wait() {
+        for nested in [true, false] {
+            peer_case(|b, p| {
+                returning(b);
+                let thread = tid(7, 1);
+                let s = &mut b.sessions[0];
+                // SAFETY: take two extra send references, one for Task and
+                // one for the targeted delivery's deallocation.
+                let port = unsafe {
+                    let port = mach_task_self();
+                    assert_eq!(
+                        mach2::mach_port::mach_port_mod_refs(
+                            port,
+                            port,
+                            mach2::port::MACH_PORT_RIGHT_SEND,
+                            2
+                        ),
+                        0
+                    );
+                    port
+                };
+                s.task = Arc::new(Task(port, None, None));
+                let original =
+                    RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
+                        .unwrap();
+                s.pending.get_mut(&thread).unwrap().kind =
+                    ReturnKind::AwaitChildSignal { original, port };
+                let mut sent = rsp::unhex(&context(4100)).unwrap();
+                sent[..8].fill(0);
+                packet(p, &rsp::hex(&sent));
+                packet(p, &context(4096));
+                packet(p, "OK");
+                b.stop(0, "T14thread:7;".into(), false).unwrap();
+                assert!(
+                    b.sessions[0].breaks.contains_key(&4096),
+                    "handler can enter wait4 untraced"
+                );
+                wire(p, "g;thread:7; g;thread:7; Z0,1000,4 vCont;C14:7");
+                let mut call = rsp::unhex(&context(4096)).unwrap();
+                if nested {
+                    call[31 * 8] = 64;
+                }
+                packet(p, &rsp::hex(&call));
+                packet(p, "OK");
+                let result = b.stop(0, "T05thread:7;".into(), false);
+                if nested {
+                    assert!(result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("traced call during SIGCHLD"));
+                } else {
+                    result.unwrap();
+                    wire(p, "g;thread:7; z0,1000,4 vCont;c:7");
+                }
+            });
+        }
+        eprintln!("\nrouted: routed_park_nested_wait verified");
+    }
+
+    #[test]
     fn routed_park_signals() {
         // The last sibling can exit after the park. With only the owner
         // left, B's exit report must trigger the action check by itself.
