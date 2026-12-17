@@ -438,6 +438,8 @@ pub(super) fn force_quiesce() -> bool {
 pub(super) mod fixture {
     use super::*;
     thread_local! {
+        pub(crate) static EXIT: std::cell::RefCell<Option<String>> = const {std::cell::RefCell::new(None)};
+        pub(crate) static POLLED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
         static PIPE: std::cell::Cell<Option<u64>> = const {std::cell::Cell::new(None)};
         pub(crate) static PAUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     }

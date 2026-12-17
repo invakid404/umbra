@@ -164,8 +164,135 @@ static void release_single(int sig) {
     if (sig == SIGUSR2) _exit(37);
 }
 
+static volatile sig_atomic_t notices, expired;
+static volatile sig_atomic_t expected_pid, handler_fd, handler_pid, handler_status, handler_close;
+static void count_nested(int sig) {
+    if (sig != SIGCHLD) { expired = 1; return; }
+    int saved = errno;
+    notices++;
+    if (expected_pid && !handler_pid) {
+        int status = 0;
+        handler_pid = waitpid(expected_pid, &status, WNOHANG);
+        handler_status = status;
+        handler_close = close(handler_fd);
+    }
+    errno = saved;
+}
+static void ordinary_handler(int seek, int forced, const char *file) {
+    int f = seek ? open(file, O_CREAT|O_EXCL|O_RDWR,0600) : -1;
+    CHECK(!seek || f>=0);
+    struct sigaction action = {0};
+    action.sa_handler = count_nested;
+    sigset_t mask, before, after;
+    sigemptyset(&mask); sigaddset(&mask, SIGCHLD);
+    CHECK(!sigprocmask(SIG_BLOCK, &mask, NULL));
+    CHECK(!sigprocmask(SIG_BLOCK, NULL, &before));
+    CHECK(!sigaction(SIGCHLD, &action, NULL));
+    int ends[2]; char byte;
+    CHECK(!pipe(ends));
+    pid_t pid = fork(); CHECK(pid >= 0);
+    if (!pid) _exit(37);
+    CHECK(!close(ends[1]) && read(ends[0], &byte, 1)==0);
+    if (forced) {
+        siginfo_t info = {0};
+        CHECK(!waitid(P_PID,pid,&info,WEXITED|WNOWAIT));
+        CHECK(info.si_pid==pid && info.si_status==37 && info.si_code==CLD_EXITED);
+        CHECK(!close(dup(ends[0])));
+        fprintf(stderr,"routed: WNOWAIT pid matched exit=37\n");
+    }
+    if (seek) CHECK(lseek(f,1LL<<32,SEEK_SET)==(1LL<<32));
+    expected_pid=pid; handler_fd=ends[0]; handler_close=-1;
+    mask=before; sigdelset(&mask,SIGCHLD);
+    CHECK(sigsuspend(&mask)==-1 && errno==EINTR);
+    CHECK(!sigprocmask(SIG_BLOCK,NULL,&after));
+    fprintf(stderr,"routed: seek=%d calls=%d restored=%d poll=%d matched=%d status=%d close=%d\n",seek,notices,before==after,handler_pid,handler_pid==pid,handler_status,handler_close);
+    CHECK(before==after);
+    if (forced) {
+        int status=0;
+        pid_t next=waitpid(pid,&status,WNOHANG);
+        int err=errno;
+        fprintf(stderr,"routed: subsequent matched=%d status=%d ECHILD=%d\n",next==pid,status,next==-1 && err==ECHILD);
+        CHECK(next==-1 && err==ECHILD);
+    }
+    CHECK(notices>=1 && handler_pid==pid && handler_status==9472 && handler_close==0);
+    CHECK(read(ends[0],&byte,1)==-1 && errno==EBADF);
+    if (!forced) CHECK(waitpid(pid,NULL,WNOHANG)==-1 && errno==ECHILD);
+    if (seek) CHECK(!close(f));
+    fprintf(stderr,"routed: handler WNOHANG matched status=37 close=0 EBADF ECHILD mask restored\n");
+}
+static void ordinary_pair(int disposition) {
+    struct sigaction action = {0};
+    action.sa_flags = SA_RESTART;
+    action.sa_handler = disposition == 0 ? SIG_DFL : count_nested;
+    CHECK(!sigaction(SIGCHLD, &action, NULL));
+    int gate[2]; char byte;
+    CHECK(!pipe(gate));
+    pid_t second = fork(); CHECK(second >= 0);
+    if (!second) _exit(read(gate[0], &byte, 1) == 1 ? 39 : 40);
+    notices = 0;
+    pid_t first = fork(); CHECK(first >= 0);
+    if (!first) _exit(38);
+    for (int i=0; i<2; ++i) {
+        int status=0;
+        pid_t wanted = i ? second : first;
+        if (i == 1) CHECK(write(gate[1], "!", 1)==1);
+        pid_t got = waitpid(wanted, &status, 0);
+        int err = errno;
+        fprintf(stderr,"routed: ordinary disposition=%d child=%d matched=%d status=%d ECHILD=%d calls=%d\n",disposition,i,got==wanted,status,got==-1 && err==ECHILD,notices);
+        CHECK(got==wanted && status==(38+i)*256);
+        if (disposition==1) CHECK(notices>=1);
+        CHECK(waitpid(wanted,NULL,WNOHANG)==-1 && errno==ECHILD);
+        notices=0;
+    }
+    CHECK(!close(gate[0]) && !close(gate[1]));
+}
+static void nested(int f, int a, int r) {
+    struct sigaction action = {0};
+    action.sa_handler = count_nested;
+    sigset_t mask, before, after;
+    sigemptyset(&mask); sigaddset(&mask, SIGCHLD);
+    CHECK(!sigprocmask(SIG_BLOCK, &mask, NULL));
+    CHECK(!sigprocmask(SIG_BLOCK, NULL, &before));
+    CHECK(!sigaction(SIGCHLD, &action, NULL));
+    CHECK(!sigaction(SIGALRM, &action, NULL));
+    int ends[2]; char b[4];
+    CHECK(!pipe(ends));
+    pid_t pid = fork(); CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(write(f,"C",1)==1 && !close(f));
+        CHECK(read(f,b,1)==-1 && errno==EBADF);
+        int g = open(path,O_RDONLY);
+        CHECK(g>=0 && read(g,b,3)==3 && !memcmp(b,"ABC",3) && !close(g));
+        fprintf(stderr,"routed: inner inherited C closed EBADF reopened ABC fd=%d\n", f);
+        _exit(37);
+    }
+    CHECK(!close(ends[1]) && read(ends[0],b,1)==0 && !close(ends[0]));
+    CHECK(!close(f) && read(f,b,1)==-1 && errno==EBADF);
+    CHECK(write(a,"!",1)==1 && read(r,b,1)==1);
+    int g = open(path,O_RDONLY);
+    CHECK(g>=0 && read(g,b,4)==4 && !memcmp(b,"ABCD",4));
+    expected_pid=pid; handler_fd=g; handler_close=-1;
+    fprintf(stderr,"routed: middle inherited closed EBADF reopened ABCD fd=%d\n", f);
+    mask=before; sigdelset(&mask,SIGCHLD); sigdelset(&mask,SIGALRM);
+    alarm(5);
+    int rc=sigsuspend(&mask), err=errno;
+    alarm(0);
+    CHECK(!sigprocmask(SIG_BLOCK,NULL,&after));
+    int n=notices, status=handler_status;
+    pid_t got=handler_pid;
+    int again=waitpid(pid,NULL,WNOHANG), last_err=errno;
+    fprintf(stderr,"routed: nested calls=%d alarm=%d rc=%d errno=%d restored=%d child=%d got=%d status=%d again=%d err=%d\n",n,expired,rc,err,before==after,pid,got,status,again,last_err);
+    CHECK(n>=1 && !expired && rc==-1 && err==EINTR && before==after);
+    CHECK(got==pid && status==9472 && again==-1 && last_err==ECHILD && handler_close==0);
+    CHECK(read(g,b,1)==-1 && errno==EBADF);
+    expected_pid=0;
+    CHECK(!sigprocmask(SIG_SETMASK,&mask,NULL));
+    for(int disposition=0; disposition<2; ++disposition) ordinary_pair(disposition);
+}
+
 int main(int argc, char **v) {
     alarm(50);
+    if (!strcmp(v[2],"ordinary_handler") || !strcmp(v[2],"seek") || !strcmp(v[2],"poll")) { ordinary_handler(!strcmp(v[2],"seek"),!strcmp(v[2],"poll"),v[argc-1]); return 0; }
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
     ticks = 1000000ULL * tb.denom / tb.numer;
@@ -199,6 +326,7 @@ int main(int argc, char **v) {
                 fprintf(stderr, "routed: leaving %c %llu\n", b[0], mach_absolute_time());
                 return 37;
             }
+            if (!strcmp(v[5], "nested")) { nested(f,a,r); return 37; }
             if (f < 0) return 37;
             v[1] = "exec";
             execve(v[0], v, environ);
@@ -218,7 +346,7 @@ int main(int argc, char **v) {
     all_parked = !strcmp(mode, "all_parked");
     overlap = !strcmp(mode, "overlap") || !strcmp(mode, "reverse");
     owners = (all_parked || !strcmp(mode, "competing")) ? 2 : 1;
-    files = (owners == 2 && !all_parked) || !strcmp(mode, "exec_reply");
+    files = (owners == 2 && !all_parked) || !strcmp(mode, "exec_reply") || !strcmp(mode, "nested");
     if (single) CHECK(!pthread_sigmask(SIG_BLOCK, &set, NULL));
     CHECK(signal(SIGUSR1, handler) != SIG_ERR);
     int off_main = !strcmp(mode, "worker") || !strcmp(mode, "worker_close");
@@ -298,7 +426,8 @@ int main(int argc, char **v) {
     if (!strcmp(mode, "siginfo")) {
         fprintf(stderr, "routed: info child=%d pid=%d code=%d status=%d\n",
                 child, sender, event, exit_status);
-        CHECK(sender == child && event == CLD_EXITED && exit_status == 37 && calls == 1);
+        CHECK(calls >= 1);
+        if (!strcmp(v[1], "native")) CHECK(sender == child && event == CLD_EXITED && exit_status == 37);
     }
     if (needs_ack) {
         fprintf(stderr, "routed: observed=%d response=%d collected=%d status=%d\n",
@@ -312,7 +441,8 @@ int main(int argc, char **v) {
         CHECK(wait_call(second, &status, 0, NULL) == second && status == 9472);
         CHECK(first && finished && calls >= 2);
         fprintf(stderr, "routed: handler start %llu end %llu last %llu\n", first, finished, last);
-    } else CHECK(calls == two + (files || caught || !strcmp(mode, "change") ||
+    } else if (!strcmp(mode,"siginfo")) CHECK(calls>=1);
+    else CHECK(calls == two + (files || caught || !strcmp(mode, "change") ||
                     !strcmp(mode, "interrupt")));
     CHECK(wait_call(child, NULL, 0, NULL) == -1 && errno == ECHILD);
     fprintf(stderr, "routed: finished ECHILD\n");

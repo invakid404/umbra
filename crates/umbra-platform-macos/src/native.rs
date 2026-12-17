@@ -4506,6 +4506,11 @@ impl MacosTraceBackend {
                     .collect::<Vec<_>>();
                 let ready = children.iter().any(|i| self.sessions[*i].done);
                 let plan = wait_plan(wanted, get(&regs, 2)?, !children.is_empty(), ready);
+                #[cfg(feature = "test-park-order")]
+                if park::fixture::selected() && park::test("poll") {
+                    eprintln!("routed: handler poll ready={ready} zero={}",matches!(plan,WaitPlan::Poll));
+                    park::fixture::POLLED.set(true);
+                }
                 let s = &mut self.sessions[index];
                 #[cfg(all(test, feature = "test-park-order"))]
                 if self.routed_group && s.parked.contains_key(&thread) {
@@ -6947,6 +6952,15 @@ impl TraceBackend for MacosTraceBackend {
                 if self.sessions[i].done {
                     continue;
                 }
+                #[cfg(feature = "test-park-order")]
+                if i==1 && park::fixture::EXIT.with(|e|e.borrow().is_some()) {
+                    if park::fixture::POLLED.get() || self.sessions[0].done {
+                        eprintln!("routed: consume exit after poll={}",park::fixture::POLLED.get());
+                        self.stop(i,park::fixture::EXIT.take().unwrap(),false)?;
+                        break;
+                    }
+                    continue;
+                }
                 if !self.sessions[i].parked.is_empty() {
                     #[cfg(feature = "test-park-order")]
                     if self.sessions[i].ready_waiter().is_none() {
@@ -7022,6 +7036,15 @@ impl TraceBackend for MacosTraceBackend {
                 if let Some(reply) = reply {
                     let interrupted =
                         !reply.starts_with('O') && session.wake_deadline.take().is_some();
+                    #[cfg(feature = "test-park-order")]
+                    if park::fixture::selected() && park::test("poll") {
+                        if i==1 && reply.starts_with('W') && !park::fixture::POLLED.get() {
+                            eprintln!("routed: defer {reply}");
+                            park::fixture::EXIT.replace(Some(reply));
+                            continue;
+                        }
+                        if i==0 && reply.starts_with("T14") {eprintln!("routed: ordinary T14 pending={}",session.pending.len());}
+                    }
                     self.stop(i, reply, interrupted)?;
                 }
                 if !self.events.is_empty() {
