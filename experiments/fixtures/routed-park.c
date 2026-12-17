@@ -183,7 +183,7 @@ static void count_nested(int sig) {
     errno = saved;
 }
 // A SIGCHLD handler that makes its own calls while a passthrough close (or a
-// wait4) is interrupted (#508). Case names are handler_<action>_<position>.
+// wait4) is interrupted (#508). Case names are nest_<action>_<position>.
 // Positions: entry and gate (an open descriptor, the notice before the close
 // runs or while it returns), entry_err and gate_err (a descriptor that is not
 // open, so the close answers EBADF), free (no call in flight). Natively the
@@ -291,11 +291,11 @@ static void handler_case(const char *mode, const char *name, const char *file) {
         size_t n = strlen(positions[i]);
         if (length > n && !strcmp(name + length - n, positions[i])) position = positions[i] + 1;
     }
-    CHECK(position && !strncmp(name, "handler_", 8));
+    CHECK(position && !strncmp(name, "nest_", 5));
     static char action[64];
     size_t n = length - 8 - strlen(position) - 1;
     CHECK(n < sizeof action);
-    memcpy(action, name + 8, n);
+    memcpy(action, name + 5, n);
     action[n] = 0;
     h_action = action;
     h_native = !strcmp(mode, "native");
@@ -548,7 +548,7 @@ static void nested(int f, int a, int r) {
 
 int main(int argc, char **v) {
     alarm(50);
-    if (!strncmp(v[2], "handler_", 8)) { handler_case(v[1], v[2], v[argc - 1]); return 0; }
+    if (!strncmp(v[2], "nest_", 5)) { handler_case(v[1], v[2], v[argc - 1]); return 0; }
     if (!strcmp(v[2],"ordinary_handler") || !strcmp(v[2],"seek") || !strcmp(v[2],"poll")) { ordinary_handler(!strcmp(v[2],"seek"),!strcmp(v[2],"poll"),v[argc-1]); return 0; }
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);

@@ -20108,7 +20108,7 @@ fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
 }
 
 /// A SIGCHLD handler that makes its own calls while a passthrough close (or,
-/// for `handler_wait_owner_*`, a wait4) is interrupted (#508). The routed run
+/// for `nest_wait_owner_*`, a wait4) is interrupted (#508). The routed run
 /// must print the native run's answer line exactly, or end with `refusal`
 /// before the handler or the interrupted call answers.
 #[cfg(feature = "test-routed-park")]
@@ -20144,7 +20144,7 @@ fn handler_pair(case: &str, refusal: Option<&str>) {
     // The notice reached the run once, at the named position.
     let position = if case.ends_with("_free") {
         None
-    } else if case.starts_with("handler_wait_owner") {
+    } else if case.starts_with("nest_wait_owner") {
         Some("wait")
     } else if case.contains("_gate") {
         Some("gate")
@@ -20169,7 +20169,7 @@ fn handler_pair(case: &str, refusal: Option<&str>) {
         assert!(!log.contains(&ok));
         assert!(!log.contains(&format!("routed: handler case={case} after")));
         assert_eq!(read_through_client(&host, port, &open), None);
-        if case.starts_with("handler_dup2_") {
+        if case.starts_with("nest_dup2_") {
             assert_eq!(
                 read_through_client(&host, port, &shadow_path(&run)).unwrap(),
                 b""
@@ -20183,24 +20183,24 @@ fn handler_pair(case: &str, refusal: Option<&str>) {
     assert_eq!(log.matches(&ok).count(), 1, "{ok}");
     let routed_answer = log.lines().find(|l| l.starts_with(&ok)).unwrap();
     assert_eq!(routed_answer, native_answer);
-    if case.starts_with("handler_sibling_") {
+    if case.starts_with("nest_sibling_") {
         assert!(log.contains(&format!("routed: handler case={case} sibling advanced=0")));
     }
-    if case.starts_with("handler_repeat_") {
+    if case.starts_with("nest_repeat_") {
         assert_eq!(
             log.matches(&format!("routed: handler case={case} repeat"))
                 .count(),
             1
         );
     }
-    if case.starts_with("handler_io_") {
+    if case.starts_with("nest_io_") {
         assert_eq!(std::fs::read(root.join("control")).unwrap(), b"AB");
         assert_eq!(
             read_through_client(&host, port, &shadow_path(&run)).unwrap(),
             b"AB"
         );
     }
-    if case.starts_with("handler_open_") {
+    if case.starts_with("nest_open_") {
         assert_eq!(read_through_client(&host, port, &open).unwrap(), b"");
     }
     assert_no_nfs_mount(&host, port, &[root], "after");
@@ -20222,33 +20222,33 @@ macro_rules! handler_tests {
 const WRONG_RETURN: &str = "traced call or wrong return during SIGCHLD handler";
 
 handler_tests! {
-    routed_park_handler_close_entry: "handler_close_entry", None;
-    routed_park_handler_close_gate: "handler_close_gate", None;
-    routed_park_handler_close_gate_err: "handler_close_gate_err", None;
-    routed_park_handler_same_entry: "handler_same_entry", None;
-    routed_park_handler_same_gate: "handler_same_gate", None;
-    routed_park_handler_socket_entry: "handler_socket_entry", None;
-    routed_park_handler_wait_entry: "handler_wait_entry", None;
-    routed_park_handler_wait_gate: "handler_wait_gate", None;
-    routed_park_handler_poll_gate: "handler_poll_gate", None;
-    routed_park_handler_nochild_gate: "handler_nochild_gate", None;
-    routed_park_handler_io_entry: "handler_io_entry", None;
-    routed_park_handler_io_gate: "handler_io_gate", None;
-    routed_park_handler_sibling_gate: "handler_sibling_gate", None;
-    routed_park_handler_repeat_gate: "handler_repeat_gate", None;
-    routed_park_handler_live_gate: "handler_live_gate", None;
-    routed_park_handler_park_gate: "handler_park_gate", Some("handler wait would park");
-    routed_park_handler_nested_gate: "handler_nested_gate", Some("signal stop during SIGCHLD handler call");
-    routed_park_handler_open_gate: "handler_open_gate", Some("handler call outside the served set");
-    routed_park_handler_dup2_entry: "handler_dup2_entry", Some("handler call outside the served set");
-    routed_park_handler_wait_owner_entry: "handler_wait_owner_entry", Some("handler call during a protected wait or creation");
-    routed_park_handler_spawn_gate: "handler_spawn_gate", Some(WRONG_RETURN);
-    routed_park_handler_wrong_return_entry: "handler_wrong_return_entry", Some(WRONG_RETURN);
-    routed_park_handler_helper_entry: "handler_helper_entry", Some(WRONG_RETURN);
-    routed_park_handler_write_gate: "handler_write_gate", None;
-    routed_park_handler_close_free: "handler_close_free", None;
-    routed_park_handler_wait_free: "handler_wait_free", None;
-    routed_park_handler_open_free: "handler_open_free", None;
+    routed_park_nest_close_entry: "nest_close_entry", None;
+    routed_park_nest_close_gate: "nest_close_gate", None;
+    routed_park_nest_close_gate_err: "nest_close_gate_err", None;
+    routed_park_nest_same_entry: "nest_same_entry", None;
+    routed_park_nest_same_gate: "nest_same_gate", None;
+    routed_park_nest_socket_entry: "nest_socket_entry", None;
+    routed_park_nest_wait_entry: "nest_wait_entry", None;
+    routed_park_nest_wait_gate: "nest_wait_gate", None;
+    routed_park_nest_poll_gate: "nest_poll_gate", None;
+    routed_park_nest_nochild_gate: "nest_nochild_gate", None;
+    routed_park_nest_io_entry: "nest_io_entry", None;
+    routed_park_nest_io_gate: "nest_io_gate", None;
+    routed_park_nest_sibling_gate: "nest_sibling_gate", None;
+    routed_park_nest_repeat_gate: "nest_repeat_gate", None;
+    routed_park_nest_live_gate: "nest_live_gate", None;
+    routed_park_nest_park_gate: "nest_park_gate", Some("handler wait would park");
+    routed_park_nest_nested_gate: "nest_nested_gate", Some("signal stop during SIGCHLD handler call");
+    routed_park_nest_open_gate: "nest_open_gate", Some("handler call outside the served set");
+    routed_park_nest_dup2_entry: "nest_dup2_entry", Some("handler call outside the served set");
+    routed_park_nest_wait_owner_entry: "nest_wait_owner_entry", Some("handler call during a protected wait or creation");
+    routed_park_nest_spawn_gate: "nest_spawn_gate", Some(WRONG_RETURN);
+    routed_park_nest_wrong_return_entry: "nest_wrong_return_entry", Some(WRONG_RETURN);
+    routed_park_nest_helper_entry: "nest_helper_entry", Some(WRONG_RETURN);
+    routed_park_nest_write_gate: "nest_write_gate", None;
+    routed_park_nest_close_free: "nest_close_free", None;
+    routed_park_nest_wait_free: "nest_wait_free", None;
+    routed_park_nest_open_free: "nest_open_free", None;
 }
 
 #[cfg(feature = "test-routed-park")]
