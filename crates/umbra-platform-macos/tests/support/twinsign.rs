@@ -323,7 +323,7 @@ pub fn compare(kind: &str, case: &str, routed: bool) {
     }));
 }
 
-fn supervised(
+pub(super) fn supervised(
     bin: &Path,
     root: &Path,
     work: &Path,
