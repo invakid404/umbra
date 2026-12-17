@@ -209,7 +209,9 @@ handler returns to the saved entry with A still parked. The platform
 delivers a caught signal with `SA_RESTART` and no `SA_SIGINFO` on that
 continuation without a supervisor signal token. The platform refuses before
 answering if the handler requests signal details, restart is off or the
-handler hits another syscall entry breakpoint while the wait is pending.
+handler makes a traced call, including a nested call to the same `wait4`
+stub. A signal for a sibling cannot resume only siblings while the
+parked owner is in the handler. The platform refuses that resume.
 It also refuses a second parked owner or another `SIGCHLD` stop during
 the handler. At the caught wait's return gate, another unfinished direct
 child can mean a delayed exit report, so the platform refuses there too.

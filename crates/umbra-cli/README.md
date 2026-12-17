@@ -182,8 +182,9 @@ without `SA_RESTART` stops the run before the answer. An admitted handler
 requires a signal stop on the waiting thread before its wait can return.
 A caught signal for another child can run the handler while the selected
 child is still running. The wait stays parked afterward.
-If the handler hits another syscall entry breakpoint while the wait is
-pending, the run stops before the wait answer.
+If the handler makes a traced call, even to the same `wait4` stub, the
+run stops before the wait answer. It also stops if a sibling stop would
+leave the parked handler stopped while only siblings resume.
 These are temporary limitations tracked by #284
 and its signal-progress follow-ups, not full native signal parity. Ctrl-C role
 protection and foreground SIGINT delivery remain slice 2 of #284; SIGINT keeps
