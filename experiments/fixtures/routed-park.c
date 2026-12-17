@@ -23,7 +23,8 @@
 extern char **environ;
 static int gate[2], ack[2], fd;
 static const char *path, *mode;
-static atomic_int calls;
+static atomic_int calls, needs_ack, request, response, observed, collected, collected_status;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "handler needs lock-free atomics");
 static pid_t second;
 static int all_parked, overlap;
 static uint64_t ticks;
@@ -50,6 +51,18 @@ static void record_child(int sig, siginfo_t *info, void *context) {
 }
 
 static void handler(int sig) {
+    if (sig == SIGCHLD && needs_ack) {
+        request = 1;
+        // Routed siblings cannot respond until we return. Never spin indefinitely.
+        uint64_t start = mach_absolute_time();
+        while (!response && mach_absolute_time() - start < ticks * 500) {}
+        observed = response;
+        if (observed) {
+            int status = 0;
+            collected = waitpid(-1, &status, WNOHANG);
+            collected_status = status;
+        }
+    }
     if (sig == SIGCHLD && close_in_handler && close(ack[1])) _exit(43);
     if (all_parked || overlap) {
         if (!atomic_fetch_add(&calls, 1)) {
@@ -119,6 +132,12 @@ static void *worker(void *arg) {
         CHECK(!close(f));
         fprintf(stderr, "routed: sibling AB D close EBADF reopen ABCD fd=%d\n", fd);
         CHECK(write(gate[1], "!", 1) == 1);
+    }
+    if (needs_ack) {
+        uint64_t start = mach_absolute_time();
+        while (!request && mach_absolute_time() - start < ticks * 30000) {}
+        CHECK(request);
+        response = 1;
     }
     return arg;
 }
@@ -206,7 +225,8 @@ int main(int argc, char **v) {
     // The disposition cases do not use the acknowledgement pipe.
     close_in_handler = !strcmp(mode, "caught_close") || !strcmp(mode, "worker_close");
     int two = all_parked || overlap || !strcmp(mode, "two");
-    int caught = two || off_main || !strcmp(mode, "caught") || close_in_handler;
+    needs_ack = !strcmp(mode, "handler_ack");
+    int caught = needs_ack || two || off_main || !strcmp(mode, "caught") || close_in_handler;
     CHECK(signal(SIGCHLD, ignored ? SIG_IGN : caught ? handler : SIG_DFL) != SIG_ERR);
     if (!strcmp(mode, "siginfo")) {
         struct sigaction action = {0};
@@ -219,6 +239,8 @@ int main(int argc, char **v) {
         struct sigaction action = {0};
         action.sa_handler = handler;
         CHECK(!sigaction(SIGCHLD, &action, NULL));
+    }
+    if (needs_ack || !strcmp(mode, "interrupt")) {
         if (!strcmp(v[1], "native")) native_owner = pthread_mach_thread_np(pthread_self());
         sigset_t mask;
         sigemptyset(&mask);
@@ -236,7 +258,7 @@ int main(int argc, char **v) {
     pthread_t t, other;
     for (int i = 0; i < owners; i++) slots[i].pipe_fd = gate[0];
     if (!single && !two) CHECK(!pthread_create(&t, NULL, worker, NULL));
-    if (!strcmp(mode, "interrupt")) {
+    if (needs_ack || !strcmp(mode, "interrupt")) {
         sigset_t mask;
         sigemptyset(&mask);
         sigaddset(&mask, SIGCHLD);
@@ -278,7 +300,13 @@ int main(int argc, char **v) {
                 child, sender, event, exit_status);
         CHECK(sender == child && event == CLD_EXITED && exit_status == 37 && calls == 1);
     }
-    CHECK(wins == !(ignored || no_wait) && losses == owners - wins);
+    if (needs_ack) {
+        fprintf(stderr, "routed: observed=%d response=%d collected=%d status=%d\n",
+                observed, response, collected, collected_status);
+        CHECK(response && calls == 1);
+        if (native_owner) CHECK(observed && collected == child && collected_status == 9472 && losses == 1);
+        else CHECK(!observed && !collected && wins == 1);
+    } else CHECK(wins == !(ignored || no_wait) && losses == owners - wins);
     if (all_parked || overlap) {
         int status = 0;
         CHECK(wait_call(second, &status, 0, NULL) == second && status == 9472);

@@ -19931,7 +19931,12 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         .lines()
         .find(|line| line.starts_with("routed: wins="))
         .unwrap();
-    assert!(log.contains(answer));
+    if case == "handler_ack" {
+        assert_eq!(answer, "routed: wins=0 losses=1 handler=1");
+        assert!(log.contains("routed: wins=1 losses=0 handler=1"));
+    } else {
+        assert!(log.contains(answer));
+    }
     let owners = usize::from(case != "single");
     assert_eq!(log.matches("routed: saved child=1").count(), owners);
     assert_eq!(log.matches("fork: resume waiter tid=").count(), owners);
@@ -20048,6 +20053,15 @@ fn routed_park_overlap() {
     park_pair("overlap", Some("overlapping SIGCHLD"));
     eprintln!("\nrouted: routed_park_overlap verified");
 }
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_handler_ack() {
+    park_pair("handler_ack", None);
+    eprintln!(
+        "\nrouted: routed_park_handler_ack verified: sibling held during SIGCHLD; outer wait reaps instead of handler (#242)"
+    );
+}
+
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_two_children() {
