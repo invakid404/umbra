@@ -10767,10 +10767,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // routed_siblings, after the local branch and outside the fork path.
     // The handler entry and sibling resume guards leave all three
     // byte-identical to b07963ec.
-    // Ordinary SIGCHLD forwarding leaves all three identical to 1ffef630.
+    // Ordinary SIGCHLD forwarding and checking for a child exit before
+    // a routed wait leave all three identical to 1ffef630.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("5151a030a544b4970b96f68b42c00835463b1c6685ff24f08ef0ebe35fde3a76"),
+        Some("f04dabe8a60d86682bc1f06484bb06db568c030033ecd758bb5464ddeb64359c"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -19917,7 +19918,9 @@ fn park_pair(case: &str, refusal: Option<&str>) {
     if matches!(case, "ordinary_handler" | "seek" | "poll") {
         if case == "poll" {
             let (_, deferred) = log.split_once("routed: defer W25").unwrap();
-            let (_, forwarded) = deferred.split_once("routed: ordinary T14 pending=0").unwrap();
+            let (_, forwarded) = deferred
+                .split_once("routed: ordinary T14 pending=0")
+                .unwrap();
             assert!(forwarded.contains("routed: handler poll ready="));
         }
         for stream in [control.as_ref(), log.as_str()] {

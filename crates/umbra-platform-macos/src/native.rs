@@ -4516,8 +4516,34 @@ impl MacosTraceBackend {
                     })
                     .map(|(i, _)| i)
                     .collect::<Vec<_>>();
-                let ready = children.iter().any(|i| self.sessions[*i].done);
-                let plan = wait_plan(wanted, get(&regs, 2)?, !children.is_empty(), ready);
+                let options = get(&regs, 2)?;
+                let mut ready = children.iter().any(|i| self.sessions[*i].done);
+                let initial = wait_plan(wanted, options, !children.is_empty(), ready);
+                // The parent's wait can beat the next turn of the child's
+                // event loop. Consume an available exit before answering zero
+                // or parking, without waiting for a packet to arrive.
+                if self.routed_group && matches!(initial, WaitPlan::Poll | WaitPlan::Park) {
+                    for &i in &children {
+                        let child = &mut self.sessions[i];
+                        if child.stopped || child.wake_deadline.is_some() {
+                            continue;
+                        }
+                        #[cfg(feature = "test-park-order")]
+                        let deferred = (i == 1).then(|| park::fixture::EXIT.take()).flatten();
+                        #[cfg(not(feature = "test-park-order"))]
+                        let deferred = None;
+                        let report = match deferred {
+                            Some(reply) => Some(reply),
+                            None => child.rsp.poll_exit()?,
+                        };
+                        if let Some(reply) = report {
+                            self.stop(i, reply, false)?;
+                            ready = true;
+                            break;
+                        }
+                    }
+                }
+                let plan = wait_plan(wanted, options, !children.is_empty(), ready);
                 #[cfg(feature = "test-park-order")]
                 if park::fixture::selected() && park::test("poll") {
                     eprintln!(
