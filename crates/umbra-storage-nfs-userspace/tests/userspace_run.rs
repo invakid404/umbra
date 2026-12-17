@@ -10767,9 +10767,10 @@ fn slate_c10_10_fork_helper_refusal() {
     // routed_siblings, after the local branch and outside the fork path.
     // The handler entry and sibling resume guards leave all three
     // byte-identical to b07963ec.
+    // Ordinary SIGCHLD forwarding leaves all three identical to 1ffef630.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("6e4462dc9ddf77df56b826bd9a2bb02ec572ed016debc9521014b7a2b3873fb4"),
+        Some("5151a030a544b4970b96f68b42c00835463b1c6685ff24f08ef0ebe35fde3a76"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -19913,12 +19914,14 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         std::fs::read(run.workspace.join("seed.txt")).unwrap(),
         b"seed\n"
     );
-    if matches!(case,"ordinary_handler"|"seek"|"poll") {
-        for stream in [control.as_ref(),log.as_str()] {
-            assert!(stream.contains("routed: handler WNOHANG matched status=37 close=0 EBADF ECHILD mask restored"));
+    if matches!(case, "ordinary_handler" | "seek" | "poll") {
+        for stream in [control.as_ref(), log.as_str()] {
+            assert!(stream.contains(
+                "routed: handler WNOHANG matched status=37 close=0 EBADF ECHILD mask restored"
+            ));
         }
-        assert_eq!(run.status,Some(0));
-        assert_eq!(run.child_exit(),0);
+        assert_eq!(run.status, Some(0));
+        assert_eq!(run.child_exit(), 0);
         return;
     }
     assert!(log.contains(&format!("routed: fixture={case} ")));
@@ -19929,18 +19932,32 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         return;
     }
     if case == "nested" {
-        for mark in ["inner inherited C closed EBADF reopened ABC fd=4096",
-                     "middle inherited closed EBADF reopened ABCD fd=4096",
-                     "sibling AB D close EBADF reopen ABCD fd=4096",
-                     "routed: enrolled child=2", "routed: retiring child=2",
-                     "routed: enrolled child=1", "routed: retiring child=1"] {
-            assert_eq!(log.matches(mark).count(),1,"{mark}");
+        for mark in [
+            "inner inherited C closed EBADF reopened ABC fd=4096",
+            "middle inherited closed EBADF reopened ABCD fd=4096",
+            "sibling AB D close EBADF reopen ABCD fd=4096",
+            "routed: enrolled child=2",
+            "routed: retiring child=2",
+            "routed: enrolled child=1",
+            "routed: retiring child=1",
+        ] {
+            assert_eq!(log.matches(mark).count(), 1, "{mark}");
         }
-        assert_eq!(read_through_client(&host,port,&shadow_path(&run)).unwrap(),b"ABCD");
-        assert_eq!(log.matches("fork: resume waiter tid=").count(),1);
-        assert_eq!(log.matches("routed: saved child=1").count(),1);
+        assert_eq!(
+            read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+            b"ABCD"
+        );
+        assert_eq!(log.matches("fork: resume waiter tid=").count(), 1);
+        assert_eq!(log.matches("routed: saved child=1").count(), 1);
         for stream in [control.as_ref(), log.as_str()] {
-            assert!(stream.lines().any(|l| l.split_once("nested calls=").is_some_and(|(_,v)| v.split_once(" alarm=0 rc=-1 errno=4 restored=1").is_some_and(|(n,_)| n.parse::<u32>().unwrap_or(0)>0))),"lost nested notification or mask");
+            assert!(
+                stream
+                    .lines()
+                    .any(|l| l.split_once("nested calls=").is_some_and(|(_, v)| v
+                        .split_once(" alarm=0 rc=-1 errno=4 restored=1")
+                        .is_some_and(|(n, _)| n.parse::<u32>().unwrap_or(0) > 0))),
+                "lost nested notification or mask"
+            );
         }
     }
     assert_eq!(run.status, Some(0));
@@ -19959,8 +19976,12 @@ fn park_pair(case: &str, refusal: Option<&str>) {
     if case == "handler_ack" {
         assert_eq!(answer, "routed: wins=0 losses=1 handler=1");
         assert!(log.contains("routed: wins=1 losses=0 handler=1"));
-    } else if case=="siginfo" {
-        for stream in [control.as_ref(),log.as_str()] {assert!(stream.lines().any(|l| l.split_once("wins=1 losses=0 handler=").is_some_and(|(_,n)| n.parse::<u32>().unwrap_or(0)>0)));}
+    } else if case == "siginfo" {
+        for stream in [control.as_ref(), log.as_str()] {
+            assert!(stream.lines().any(|l| l
+                .split_once("wins=1 losses=0 handler=")
+                .is_some_and(|(_, n)| n.parse::<u32>().unwrap_or(0) > 0)));
+        }
     } else {
         assert!(log.contains(answer));
     }
@@ -19998,33 +20019,52 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         require("handler sibling=1 count=1");
         require(&format!("op=3 task=0 exec=1 held={owners} fd=4096"));
         if case == "nested" {
-            for (op,task,fd) in [(3,2,4096),(4,2,4096),(2,2,4096),(1,2,0),(2,2,4096),(4,2,4096),
-                                 (4,1,4096),(2,1,4096),(3,0,4096),(4,0,4096),(2,0,4096),(1,0,0),(2,0,4096),(4,0,4096),
-                                 (1,1,0),(2,1,4096),(4,1,4096)] {
-                require(&format!("op={op} task={task} exec={} held=1 fd={fd}", usize::from(task==0)));
+            for (op, task, fd) in [
+                (3, 2, 4096),
+                (4, 2, 4096),
+                (2, 2, 4096),
+                (1, 2, 0),
+                (2, 2, 4096),
+                (4, 2, 4096),
+                (4, 1, 4096),
+                (2, 1, 4096),
+                (3, 0, 4096),
+                (4, 0, 4096),
+                (2, 0, 4096),
+                (1, 0, 0),
+                (2, 0, 4096),
+                (4, 0, 4096),
+                (1, 1, 0),
+                (2, 1, 4096),
+                (4, 1, 4096),
+            ] {
+                require(&format!(
+                    "op={op} task={task} exec={} held=1 fd={fd}",
+                    usize::from(task == 0)
+                ));
             }
         } else {
-        if case == "exec_reply" {
-            require("injecting T14 pending=1 ready=false");
-            require("window continued with saved owner intact");
-        }
-        require("pipe read end closed after AB");
-        for (op, task) in [
-            (3, 1),
-            (4, 1),
-            (3, 0),
-            (4, 0),
-            (2, 0),
-            (1, 0),
-            (2, 0),
-            (4, 0),
-            (1, 1),
-            (2, 1),
-            (4, 1),
-        ] {
-            require(&format!("op={op} task={task} exec=1 held={owners} "));
-        }
-        require("exec inherited C reopen ABCD");
+            if case == "exec_reply" {
+                require("injecting T14 pending=1 ready=false");
+                require("window continued with saved owner intact");
+            }
+            require("pipe read end closed after AB");
+            for (op, task) in [
+                (3, 1),
+                (4, 1),
+                (3, 0),
+                (4, 0),
+                (2, 0),
+                (1, 0),
+                (2, 0),
+                (4, 0),
+                (1, 1),
+                (2, 1),
+                (4, 1),
+            ] {
+                require(&format!("op={op} task={task} exec=1 held={owners} "));
+            }
+            require("exec inherited C reopen ABCD");
         }
         assert!(log.contains("sibling AB D close EBADF reopen ABCD"));
         assert_eq!(
@@ -20144,26 +20184,26 @@ fn routed_park_disposition() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_nested_suspend() {
-    park_pair("nested",None);
+    park_pair("nested", None);
     eprintln!("\nrouted: routed_park_nested_suspend verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_ordinary_handler() {
-    park_pair("ordinary_handler",None);
+    park_pair("ordinary_handler", None);
     eprintln!("\nrouted: routed_park_ordinary_handler verified");
 }
 
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_ordinary_seek() {
-    park_pair("seek",None);
+    park_pair("seek", None);
     eprintln!("\nrouted: routed_park_ordinary_seek verified");
 }
 
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_ordinary_poll() {
-    park_pair("poll",None);
+    park_pair("poll", None);
     eprintln!("\nrouted: routed_park_ordinary_poll verified");
 }

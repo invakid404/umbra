@@ -3,6 +3,9 @@ use umbra_core::{ErrorKind, Result, SignalToken, TaskId, ThreadId, UmbraError};
 
 #[derive(Default)]
 pub(crate) struct Delivery {
+    pub(crate) open_entries: std::collections::HashSet<ThreadId>,
+    // Suppress ordinary child stops until the authorized device stub enters.
+    pub(crate) device_handoffs: std::collections::HashSet<ThreadId>,
     sequence: u64,
     token: Option<SignalToken>,
     closed: bool,

@@ -328,11 +328,6 @@ impl Session {
         if flags & libc::SA_RESTART == 0 {
             return Err(unsupported("park: caught SIGCHLD without SA_RESTART"));
         }
-        // The handler can see CLD_CONTINUED instead of CLD_EXITED even
-        // when the PID and status match. Stop before requesting delivery.
-        if flags & libc::SA_SIGINFO != 0 {
-            return Err(unsupported("park: caught SIGCHLD with SA_SIGINFO"));
-        }
         // A process signal can land on a held sibling. Obtain the waiter's
         // own port name in the parent (Darwin thread_self_trap).
         let mut query = original.clone();
