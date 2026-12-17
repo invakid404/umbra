@@ -1594,7 +1594,13 @@ jobs:
           clang -arch arm64 -Wall -Wextra -Werror experiments/fixtures/twinsign.c -o target/debug/twinsign
           install -m 755 experiments/fixtures/twinsign.sh target/debug/twinsign.sh
           test -x target/debug/twinsign && test -x target/debug/twinsign.sh
-          cargo test -p umbra-platform-macos --test twinsign_routed twinsign_routed_ -- --nocapture --test-threads=1
+          set -o pipefail
+          launches="$RUNNER_TEMP/routed-launches.log"
+          cargo test -p umbra-platform-macos --test twinsign_routed twinsign_routed_ -- --nocapture --test-threads=1 | tee "$launches"
+          for case_name in path_{spawnp,execvp} missing_{spawn,exec,workspace,control,parent_spawnp,dangling_spawnp} \
+                           created_{searchable,refused}_{spawn,exec,spawnp,execvp}; do
+            grep -Fx "routed: twinsign_routed_${case_name} verified" "$launches"
+          done
       - name: Readlink routed answers
         run: cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run routed_readlink -- --test-threads=1 --nocapture
 

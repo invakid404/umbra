@@ -408,10 +408,16 @@ The M1 mechanisms named in the tracker spec are all present:
    its published interposer to a fresh interpreter environment if absent.
    A conflicting insert variable stops the run.
 
-   In local development, if an absolute `execve` or `posix_spawn` path is
-   absent from both views, the kernel receives an empty path.
-   The caller gets `ENOENT` and can continue a PATH search. This includes
-   unchanged dangling links. If a program exists only in the run, Umbra
+   When a child launch names an absolute path missing on the host and
+   lookup in the run's view confirms unchanged absence, `posix_spawn`
+   returns `ENOENT` and `execve` returns -1 with `errno` set to `ENOENT`.
+   This lets `posix_spawnp` and `execvp` continue a PATH search past
+   missing parents and unchanged dangling links. Local development passes
+   an empty path to the kernel. Routed runs answer before building a twin,
+   including when lookup finds no program under a searchable directory
+   created in the run. If NFS denies lookup, the run ends.
+
+   If a program exists only in the run, Umbra
    follows links to check for `#!`. A script stops the run by name in both
    modes. For a non-script, the local caller gets `ENOENT` and can continue.
    In routed mode the run ends with `twin source: No such file or directory`.
@@ -1627,6 +1633,9 @@ local caller continue. A run-only link to a script must stop the run by name.
 The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. The four script
 cases check native output and exit status: direct and linked exec exit 37;
 spawn with or without file actions waits for 37 and exits zero.
+The routed missing program cases check direct errors, PATH continuation
+and process exit counts. Under a directory created in the run, they
+distinguish a missing name from a lookup refused by the NFS fixture.
 The run-only binary or directory must end the run
 with the missing `twin source` error. Both suites check that an unchanged
 host binary runs and a replacement is refused. With the same script,

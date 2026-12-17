@@ -2,15 +2,74 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+extern char **environ;
+
+// A failed spawn may briefly have a child in the process of exiting.
+static int no_child(void) {
+    int status;
+    alarm(5);
+    int rc = waitpid(-1, &status, 0);
+    int error = errno;
+    alarm(0);
+    return rc == -1 && error == ECHILD;
+}
+
+static int launch(const char *call, const char *dir, const char *setup) {
+    char path[8192], leaf[8192], *args[] = {"true", NULL};
+    if (snprintf(path, sizeof(path), "%s:/usr/bin", dir) >= (int)sizeof(path) ||
+        snprintf(leaf, sizeof(leaf), "%s/true", dir) >= (int)sizeof(leaf) ||
+        setenv("PATH", path, 1)) return 10;
+    if (!strcmp(setup, "searchable") || !strcmp(setup, "refused")) {
+        mode_t mode = !strcmp(setup, "searchable") ? 0700 : 0600;
+        struct stat st;
+        if (mkdir(dir, mode)) return 11;
+        int fd = open(dir, O_RDONLY | O_DIRECTORY);
+        if (fd < 0 || fstat(fd, &st) || close(fd) || !S_ISDIR(st.st_mode) ||
+            (st.st_mode & 0777) != mode) return 12;
+    }
+    fprintf(stderr, "routed: launch %s %s\n", setup, call);
+    if (!strcmp(call, "spawn") || !strcmp(call, "spawnp")) {
+        pid_t pid;
+        int status, rc;
+        if (!strcmp(call, "spawn")) {
+            rc = posix_spawn(&pid, leaf, NULL, NULL, args, environ);
+            fprintf(stderr, "routed: spawn returned %d\n", rc);
+            if (rc != ENOENT || !no_child()) return 13;
+            rc = posix_spawn(&pid, "/usr/bin/true", NULL, NULL, args, environ);
+        } else {
+            rc = posix_spawnp(&pid, "true", NULL, NULL, args, environ);
+        }
+        fprintf(stderr, "routed: true spawn returned %d\n", rc);
+        alarm(5);
+        if (rc || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+            WEXITSTATUS(status) || !no_child()) return 14;
+        fprintf(stderr, "routed: true reaped 0, ECHILD\n");
+        return 0;
+    }
+    if (!strcmp(call, "exec")) {
+        pid_t original = getpid();
+        int rc = execve(leaf, args, environ);
+        int error = errno;
+        fprintf(stderr, "routed: exec returned %d errno %d\n", rc, error);
+        if (rc != -1 || error != ENOENT || original != getpid()) return 15;
+    }
+    if (!strcmp(call, "execvp")) execvp("true", args);
+    else if (!strcmp(call, "exec") || !strcmp(call, "control")) execve("/usr/bin/true", args, environ);
+    fprintf(stderr, "routed: true exec returned\n");
+    return 16;
+}
+
 int main(int argc, char **argv) {
     char cwd[4096] = "EXPECT=";
     if (argc != 4 || strlen(argv[3]) >= sizeof(cwd) - 7)
         return 80;
+    if (!strncmp(argv[1], "launch-", 7)) return launch(argv[1] + 7, argv[2], argv[3]);
     strcpy(cwd + 7, argv[3]);
     char *args[] = {"discard", argv[1], "two words", "end", NULL};
     char *env[] = {cwd, "TOKEN=twin", "PATH=/bin", NULL};

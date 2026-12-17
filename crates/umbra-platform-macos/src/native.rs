@@ -8191,6 +8191,8 @@ mod tests {
 
     #[test]
     fn twin_routed_missing_source_is_fatal() {
+        // Strict preparation still needs a source. Routed descendant misses
+        // confirmed absent in both views are answered before this step.
         use super::*;
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("missing");
@@ -8202,6 +8204,10 @@ mod tests {
         let result = cache::launch_path(&missing, &options, deadline, None, false);
         println!("twin: routed source {result:?}");
         let error = result.unwrap_err().to_string();
+        assert!(error.contains("twin source") && error.contains("os error 2"));
+        let error = cache::resign(&missing, &options, deadline, None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("twin source") && error.contains("os error 2"));
         let local = cache::launch_path(&missing, &options, deadline, None, true).unwrap();
         println!(

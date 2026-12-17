@@ -10770,9 +10770,14 @@ fn slate_c10_10_fork_helper_refusal() {
     // Ordinary SIGCHLD forwarding and checking for a child exit before
     // a routed wait leave all three identical to 1ffef630.
     // Protected packed spawn resumes leave all three identical to feabf496.
+    // 2026-12-18: #510 changes only twin_routed_missing_source_is_fatal.
+    // single_thread and the Fork and Park arms match b03b00eb byte for byte.
+    // #508's SIGCHLD handler calls, merged with #510, add Session methods and
+    // a would-park check before the wait plan's match; single_thread and the
+    // Fork and Park arms stay byte-identical to 1e50d5b7.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("417a7aa06fe1e753e4d458f1787ae963a778c2efb62621fdd75af1a561220ef6"),
+        Some("847179cd4769c50b99428e36643da77fb675f68e20ef7b2110c80f58efbd93ba"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
