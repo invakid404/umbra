@@ -1637,8 +1637,9 @@ impl Session {
     /// goes to the window's owner instead and every other thread stays where
     /// debugserver stopped it.
     ///
-    /// With no window open, `continue_run` excludes parked waiters and holds
-    /// for an eligible wake. Without parked waiters it sends a bare `c`.
+    /// With no window open, `continue_run` first services a pending caught
+    /// child notification. Otherwise it holds for an eligible wake or resumes
+    /// only unparked siblings. Without parked waiters it sends a bare `c`.
     ///
     /// **`values().next()` is well-defined because at most one window is open,
     /// and it is the freeze that makes that true.** A window freezes every
@@ -4767,8 +4768,23 @@ impl MacosTraceBackend {
             if let Some(parent) = s.parent {
                 let parent = &mut self.sessions[parent];
                 if !parent.done {
+                    let mut selected = false;
                     for wait in parent.parked.values_mut().filter(|w| w.child == index) {
                         wait.ready = true;
+                        selected = true;
+                    }
+                    // With every thread parked there is no resume packet to
+                    // produce a signal stop. Use the recorded exit instead.
+                    if self.routed_group
+                        && !selected
+                        && parent.stopped
+                        && !parent.parked.is_empty()
+                        && parent.can_wake()
+                        && parent.sibling_actions(None)?.is_none()
+                        && park::child_action(parent.id.0.native_id as i32)?
+                    {
+                        let owner = *parent.parked.keys().next().unwrap();
+                        parent.notify_parked(owner)?;
                     }
                 }
             }
@@ -4931,6 +4947,22 @@ impl MacosTraceBackend {
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
         if signal == libc::SIGCHLD {
+            // Another child can finish while the owner queries the action
+            // or port, sends the signal, or returns through the handler.
+            // A signal stop is neither an entry trap nor a completed send.
+            // Keep only this owner running; wake still checks the saved call.
+            if s.parked
+                .get(&thread)
+                .is_some_and(|w| w.handler_sp.is_some())
+                || s.pending.get(&thread).is_some_and(|p| {
+                    matches!(
+                        p.kind,
+                        ReturnKind::ChildAction { .. } | ReturnKind::WaiterPort { .. }
+                    ) || (matches!(p.kind, ReturnKind::AwaitChildSignal { .. }) && pc == p.entry)
+                })
+            {
+                return s.continue_thread(thread);
+            }
             if let Some(Pending {
                 gate,
                 kind: ReturnKind::AwaitChildSignal { original, port },
@@ -4955,10 +4987,7 @@ impl MacosTraceBackend {
                 if s.parked.contains_key(&thread) {
                     // Return to the armed entry after the handler, without
                     // executing wait4 while the sibling is held. ARM64 x31 is SP.
-                    let pending = s.pending.remove(&thread).unwrap();
-                    s.remove_breakpoint(pending.gate)?;
-                    s.install_breakpoint(pending.entry, pending.entry_breakpoint)?;
-                    s.parked.get_mut(&thread).unwrap().handler_sp = Some(get(&wait, 31)?);
+                    s.arm_handler_return(thread, &wait)?;
                 } else {
                     s.pending.get_mut(&thread).unwrap().kind = ReturnKind::WaitAfterSignal;
                 }

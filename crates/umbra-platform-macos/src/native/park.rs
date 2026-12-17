@@ -260,6 +260,20 @@ impl Session {
         self.query_child_action(thread)
     }
 
+    // Only the targeted send closes here. Exec drains the whole map because
+    // its stopping thread need not have opened the window.
+    pub(super) fn arm_handler_return(
+        &mut self,
+        thread: ThreadId,
+        wait: &RegisterSet,
+    ) -> Result<()> {
+        let pending = self.pending.remove(&thread).unwrap();
+        self.remove_breakpoint(pending.gate)?;
+        self.install_breakpoint(pending.entry, pending.entry_breakpoint)?;
+        self.parked.get_mut(&thread).unwrap().handler_sp = Some(get(wait, 31)?);
+        Ok(())
+    }
+
     fn query_child_action(&mut self, thread: ThreadId) -> Result<()> {
         // KERN_PROC_PID lacks the handler flags. Use the same single-thread
         // return window to query sigaction(SIGCHLD, NULL, &old) in the

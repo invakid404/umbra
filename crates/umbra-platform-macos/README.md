@@ -85,9 +85,10 @@ shutdown and completion; a refused or lost tracee cannot complete. The backend
 refuses signals during exposed return windows (including another thread's),
 at armed entry PCs, during bootstrap/internal operations or exec, and when stop
 identity or interrupt context is ambiguous. Diagnostics retain the stop packet.
-A parked thread stays stopped. If the whole parent is stopped, a pending
-signal can surface only after the child exits, possibly at an unsafe return
-window. With a local or routed wait that permits sibling progress, the backend can deliver
+Ordinary sibling resumes leave parked threads stopped. A routed waiter can
+run to deliver another child's caught `SIGCHLD` before wake. Other signals
+can surface only after a fully stopped parent resumes, possibly at an unsafe
+return window. With a local or routed wait that permits sibling progress, the backend can deliver
 a signal to a running sibling without releasing any parked thread.
 
 SIGINT remains unchanged, including the internal interrupted-stop absorption;
@@ -988,7 +989,10 @@ at a return gate can report another child. For a caught action the backend
 finishes any open return window first, then uses the delivery sequence below
 on a parked thread. It arms the entry again before running the handler and
 checks the stack pointer and saved call on return. The wait stays parked.
-The default action needs no handler.
+If all threads are parked, the recorded exit of an unselected child starts
+this delivery without waiting for a signal stop. A `SIGCHLD` during the
+queries or handler resumes only the owner. A traced call from the handler
+still ends the run. The default action needs no handler.
 
 When a saved owner wakes or a sibling waits first for the completed child,
 the backend reads the parent's `KERN_PROC_PID` record. It handles completion
