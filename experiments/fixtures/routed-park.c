@@ -396,7 +396,15 @@ int main(int argc, char **v) {
     char r[16], a[16], f[16];
     sprintf(r, "%d", gate[0]); sprintf(a, "%d", ack[1]); sprintf(f, "%d", fd);
     char *args[] = {v[0], single ? "single" : "spawn", r, a, f, (char *)mode, (char *)path, NULL};
-    CHECK(!posix_spawn(&child, v[0], NULL, NULL, args, environ));
+    if (!strcmp(mode, "spawn_entry") || !strcmp(mode, "spawn_gate")) {
+        posix_spawnattr_t attr;
+        CHECK(!posix_spawnattr_init(&attr));
+        CHECK(!posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF));
+        CHECK(!posix_spawn(&child, v[0], NULL, &attr, args, environ));
+        CHECK(!posix_spawnattr_destroy(&attr));
+    } else {
+        CHECK(!posix_spawn(&child, v[0], NULL, NULL, args, environ));
+    }
     wait_call = dlsym(RTLD_DEFAULT, "__wait4");
     CHECK(wait_call);
     if (two) {

@@ -19932,6 +19932,11 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         assert_eq!(run.child_exit(), 0);
         return;
     }
+    if let Some(position) = case.strip_prefix("spawn_") {
+        let mark = format!("routed: forward kind=packed position={position} repeat=false");
+        assert_eq!(log.matches(&mark).count(), 1);
+        assert_eq!(run.status, Some(0), "spawn did not complete");
+    }
     assert!(log.contains(&format!("routed: fixture={case} ")));
     if let Some(reason) = refusal {
         assert_eq!(run.status, Some(1));
@@ -20195,6 +20200,20 @@ fn routed_park_nested_suspend() {
     park_pair("nested", None);
     eprintln!("\nrouted: routed_park_nested_suspend verified");
 }
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_spawn_entry() {
+    park_pair("spawn_entry", None);
+    eprintln!("\nrouted: routed_park_spawn_entry verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_spawn_gate() {
+    park_pair("spawn_gate", None);
+    eprintln!("\nrouted: routed_park_spawn_gate verified");
+}
+
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_ordinary_handler() {

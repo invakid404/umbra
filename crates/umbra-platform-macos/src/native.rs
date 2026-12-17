@@ -1888,6 +1888,14 @@ impl Session {
             assert_eq!(result, 0);
         }
         #[cfg(feature = "test-park-order")]
+        if park::fixture::selected()
+            && park::test("spawn_entry")
+            && matches!(self.pending[&thread].kind, ReturnKind::PackedSpawn)
+        {
+            // arm_spawn dispatches the stop before the first continue.
+            return Ok(());
+        }
+        #[cfg(feature = "test-park-order")]
         if park::fixture::pause(self, thread, &regs)? {
             return Ok(());
         }
@@ -3074,7 +3082,13 @@ impl MacosTraceBackend {
             }
             return Ok(());
         }
-        self.sessions[index].return_stop(authorization.token.thread, ReturnKind::PackedSpawn)
+        let thread = authorization.token.thread;
+        self.sessions[index].return_stop(thread, ReturnKind::PackedSpawn)?;
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::selected() && park::test("spawn_entry") {
+            return self.stop(index, format!("T14thread:{:x};", thread.0.native_id), false);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -5011,6 +5025,19 @@ impl MacosTraceBackend {
         let regs = s.regs(thread)?;
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
+        // Force the notice at the real return gate, only on its first hit.
+        #[cfg(feature = "test-park-order")]
+        let signal = if signal == libc::SIGTRAP
+            && s.pending.get(&thread).is_some_and(|p| {
+                matches!(p.kind, ReturnKind::PackedSpawn) && pc == p.gate && p.forwarded.is_none()
+            })
+            && park::fixture::selected()
+            && park::test("spawn_gate")
+        {
+            libc::SIGCHLD
+        } else {
+            signal
+        };
         if signal == libc::SIGCHLD {
             // The process signal can stop a sibling while the owner runs
             // the handler, including at the owner's return gate.
