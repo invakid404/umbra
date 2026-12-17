@@ -533,14 +533,17 @@ The M1 mechanisms named in the tracker spec are all present:
     asserts the POSIX bytes in place of the characterization that pinned the
     copy.
 11. **Transient signals at a return gate**: a stop whose PC equals a pending
-    return gate is a syscall return only when a breakpoint trap produced it, and
-    a non-`SIGTRAP` stop there is either noise or the `SIGSYS` of an
-    unintercepted routing trap. The two are separated by one list,
-    `TRANSIENT_SIGNALS`, shared with the general stop path: `SIGCHLD` and the
-    other attach/notification signals are continued over without being
-    forwarded, and everything else — `SIGSYS` first — fails the run loudly.
-    A routed wait expecting a caught `SIGCHLD` handles its waiter's signal
-    stop before this general check and forwards it once.
+    return gate is a syscall return only when a breakpoint trap produced it.
+    Before the shared `TRANSIENT_SIGNALS` check, a routed run can forward
+    the original `SIGCHLD` on its thread. During a pending return it protects
+    the entry, gate, PC and stack pointer and holds siblings until the matching
+    continuation. A wrong continuation or a different handler context during
+    protection stops the run. Parked wait delivery is handled separately.
+    The fallback still absorbs `SIGCHLD`, so notifications can be lost during
+    ambiguous interrupts, internal work, unresolved entries, exec, teardown,
+    pending signals, incomplete thread or return information and device work.
+    A successful delegated open marks a device handoff on its thread until
+    the next namespace entry or exec. A seek to 4 GiB does not.
     Absorbing `SIGSYS` here is the exact defect the gate exists to refuse;
     failing on `SIGCHLD` took `fork`/`wait4` runs out over an ordinary event.
 
@@ -1008,9 +1011,11 @@ stops the run before the answer. Default needs no delivery.
 
 For a caught action the backend queries `sigaction` in the waiting thread's
 return window while siblings remain stopped. Without `SA_RESTART` it refuses
-before answering: a native wait can return `EINTR` in this case. It also
-refuses `SA_SIGINFO` before delivery because the handler can see
-`CLD_CONTINUED` for a child that exited. Otherwise it
+before answering: a native wait can return `EINTR` in this case. With
+restart it also delivers to an `SA_SIGINFO` handler. Signal details can
+vary: both runs reaped exit 37, but `si_code` was 1 natively and 6 routed.
+A handler relying on `si_code` can mistake a continued child for an exit.
+Programs must tolerate extra notifications and coalescing. The backend
 asks the waiting thread for its own Mach port and uses `__pthread_kill` to
 send `SIGCHLD` to that thread. A process signal can land on a held sibling.
 At the signal stop the backend releases the port reference, restores the
