@@ -538,6 +538,8 @@ The M1 mechanisms named in the tracker spec are all present:
     `TRANSIENT_SIGNALS`, shared with the general stop path: `SIGCHLD` and the
     other attach/notification signals are continued over without being
     forwarded, and everything else — `SIGSYS` first — fails the run loudly.
+    A routed wait expecting a caught `SIGCHLD` handles its waiter's signal
+    stop before this general check and forwards it once.
     Absorbing `SIGSYS` here is the exact defect the gate exists to refuse;
     failing on `SIGCHLD` took `fork`/`wait4` runs out over an ordinary event.
 
