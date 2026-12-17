@@ -98,6 +98,10 @@ static void *waiter(void *arg) {
     return NULL;
 }
 
+static void release_single(int sig) {
+    if (sig == SIGUSR2) _exit(37);
+}
+
 int main(int argc, char **v) {
     alarm(50);
     path = v[argc - 1];
@@ -108,9 +112,15 @@ int main(int argc, char **v) {
         char b[4];
         int r = atoi(v[2]), a = atoi(v[3]), f = atoi(v[4]);
         if (!strcmp(v[1], "single")) {
-            int sig;
-            CHECK(!sigwait(&set, &sig) && sig == SIGUSR2);
-            return 37;
+            // SIGUSR2 was blocked before spawn. Only its handler can release
+            // us, even if a debugger stop interrupts the suspension first.
+            struct sigaction action = {0};
+            action.sa_handler = release_single;
+            CHECK(!sigaction(SIGUSR2, &action, NULL));
+            sigset_t mask;
+            CHECK(!pthread_sigmask(SIG_BLOCK, NULL, &mask));
+            sigdelset(&mask, SIGUSR2);
+            for (;;) CHECK(sigsuspend(&mask) == -1 && errno == EINTR);
         }
         if (!strcmp(v[1], "spawn")) {
             CHECK(read(r, b, 1) == 1);

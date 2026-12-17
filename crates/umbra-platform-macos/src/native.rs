@@ -4547,7 +4547,7 @@ impl MacosTraceBackend {
                         if park::fixture::selected() && park::test("single") {
                             assert_eq!(&s.waiting[..], &[1]);
                             eprintln!("routed: singleton waiting child={wanted}");
-                            // SAFETY: the direct fixture child blocks SIGUSR2 for sigwait.
+                            // SAFETY: the direct fixture child blocks SIGUSR2 until armed.
                             assert_eq!(unsafe { libc::kill(wanted, libc::SIGUSR2) }, 0);
                         }
                     }

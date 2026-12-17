@@ -10754,11 +10754,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #469, single_thread and the complete Fork arm match d2bb84c2.
     // Park adds a routed sibling check after local admission and test witnesses.
     // The native helper wrote; the routed refusal still cannot name the instruction.
-    // After the SIGCHLD change, single_thread, Fork and Park still match
-    // 5b8a0c9e. The paired helper again wrote natively and refused when routed.
+    // After the SIGCHLD and fixture changes, single_thread and Fork match
+    // 5b8a0c9e. Only the child release comment changed in Park. The paired
+    // helper again wrote natively and refused when routed.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("b95fcc590f9f35952b71104214bf7d4739e0d75e4d477da6fbc40770a12b87d8"),
+        Some("af080e17cd66d2b946ca8f4025bf1a9b6ef3928d70d701c8e52fccdd92745c72"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
