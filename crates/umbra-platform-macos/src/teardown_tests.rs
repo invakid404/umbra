@@ -2442,7 +2442,7 @@ pub(super) mod routed {
                 entry: 4096,
                 gate: 4100,
                 entry_breakpoint,
-                kind: ReturnKind::WaitAfterSignal,
+                kind: ReturnKind::WaitAfterSignal { handler_sp: None },
                 hardware: false,
             },
         );

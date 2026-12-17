@@ -10765,9 +10765,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // wait return leaves all three byte-identical to f44b8626.
     // All three still match b94d5441. The second-owner check is inside
     // routed_siblings, after the local branch and outside the fork path.
+    // The handler entry and sibling resume guards leave all three
+    // byte-identical to b07963ec.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("66e9b6fabdb57d14aa8f94018f79dc52a451d735328e46958c06e58ce5f63db2"),
+        Some("6e4462dc9ddf77df56b826bd9a2bb02ec572ed016debc9521014b7a2b3873fb4"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

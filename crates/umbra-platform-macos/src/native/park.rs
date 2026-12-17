@@ -88,7 +88,7 @@ impl Session {
             || self
                 .pending
                 .values()
-                .any(|p| matches!(p.kind, ReturnKind::WaitAfterSignal))
+                .any(|p| matches!(p.kind, ReturnKind::WaitAfterSignal { .. }))
     }
 
     pub(super) fn can_wake(&self) -> bool {
@@ -160,6 +160,11 @@ impl Session {
         &mut self,
         signal: Option<(ThreadId, i32)>,
     ) -> Result<Option<String>> {
+        // A sibling stop also stopped the handler. Resuming only siblings
+        // would strand the parked owner before its return trap.
+        if self.parked.values().any(|w| w.handler_sp.is_some()) {
+            return Err(unsupported("park: sibling resume during SIGCHLD handler"));
+        }
         let mut ids = self.park_threads(false)?;
         for waiter in self.parked.keys() {
             if !ids.remove(waiter) {

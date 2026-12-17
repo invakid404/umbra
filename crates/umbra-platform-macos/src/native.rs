@@ -537,8 +537,11 @@ enum ReturnKind {
     /// A filesystem syscall whose result the caller observes as a SyscallExit.
     Syscall,
     Wait,
-    /// The routed waiter owns the return gate while its SIGCHLD handler runs.
-    WaitAfterSignal,
+    /// Keep the wait entry armed until the handler returns to its saved stack.
+    /// The return gate remains owned until the subsequent kernel wait finishes.
+    WaitAfterSignal {
+        handler_sp: Option<u64>,
+    },
     WaiterPort {
         original: RegisterSet,
     },
@@ -4206,7 +4209,7 @@ impl MacosTraceBackend {
         }
         // The parent's trap can overtake another child's exit report.
         // Its SIGCHLD may be held on a sibling until after this gate.
-        if matches!(s.pending[&thread].kind, ReturnKind::WaitAfterSignal)
+        if matches!(s.pending[&thread].kind, ReturnKind::WaitAfterSignal { .. })
             && self
                 .sessions
                 .iter()
@@ -4308,7 +4311,7 @@ impl MacosTraceBackend {
             ReturnKind::AwaitChildSignal { .. } => {
                 return Err(unsupported("park: no SIGCHLD stop before wait answer"));
             }
-            ReturnKind::Wait | ReturnKind::WaitAfterSignal => {
+            ReturnKind::Wait | ReturnKind::WaitAfterSignal { .. } => {
                 #[cfg(feature = "test-park-order")]
                 eprintln!(
                     "fork: return rearmed tid={} outcome={:?}",
@@ -5000,7 +5003,11 @@ impl MacosTraceBackend {
                     // executing wait4 while the sibling is held. ARM64 x31 is SP.
                     s.arm_handler_return(thread, &wait)?;
                 } else {
-                    s.pending.get_mut(&thread).unwrap().kind = ReturnKind::WaitAfterSignal;
+                    let pending = &s.pending[&thread];
+                    s.install_breakpoint(pending.entry, pending.entry_breakpoint.clone())?;
+                    s.pending.get_mut(&thread).unwrap().kind = ReturnKind::WaitAfterSignal {
+                        handler_sp: Some(get(&wait, 31)?),
+                    };
                 }
                 s.returned_syscall = None;
                 s.stopped = false;
@@ -5060,6 +5067,28 @@ impl MacosTraceBackend {
                 token,
             });
             return Ok(());
+        }
+        if let Some(Pending {
+            entry,
+            gate,
+            kind: ReturnKind::WaitAfterSignal {
+                handler_sp: Some(sp),
+            },
+            ..
+        }) = s.pending.get(&thread)
+        {
+            if pc == *gate {
+                return Err(unsupported("park: wait gate before SIGCHLD handler return"));
+            }
+            if pc == *entry {
+                if signal != libc::SIGTRAP || get(&regs, 31)? != *sp {
+                    return Err(unsupported("park: traced call during SIGCHLD handler"));
+                }
+                s.remove_breakpoint(pc)?;
+                s.pending.get_mut(&thread).unwrap().kind =
+                    ReturnKind::WaitAfterSignal { handler_sp: None };
+                return s.continue_thread(thread);
+            }
         }
         if s.pending.get(&thread).is_some_and(|p| p.gate == pc) {
             // A stop *at* the return gate is only a return when the breakpoint
@@ -5121,7 +5150,7 @@ impl MacosTraceBackend {
             // gate, even for an ordinary close. Refuse before dispatch.
             if s.pending
                 .get(&thread)
-                .is_some_and(|p| matches!(p.kind, ReturnKind::WaitAfterSignal))
+                .is_some_and(|p| matches!(p.kind, ReturnKind::WaitAfterSignal { .. }))
             {
                 return Err(unsupported("park: traced call during SIGCHLD handler"));
             }

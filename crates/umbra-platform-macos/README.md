@@ -990,6 +990,10 @@ at a return gate can report another child. For a caught action the backend
 finishes any open return window first, then uses the delivery sequence below
 on a parked thread. It arms the entry again before running the handler and
 checks the stack pointer and saved call on return. The wait stays parked.
+If a sibling stop would resume only siblings during this handler, the run
+ends before the parked owner can be left stopped. A signal stop can also
+precede the selected child's exit report. If that report arrives during
+the handler, the overlap check refuses even with just one child.
 If all threads are parked, the recorded exit of an unselected child starts
 this delivery without waiting for a signal stop. During the queries only the
 owner resumes. A traced call from the handler still ends the run. The default
@@ -1012,8 +1016,10 @@ send `SIGCHLD` to that thread. A process signal can land on a held sibling.
 At the signal stop the backend releases the port reference, restores the
 wait registers and forwards the requested signal. If the signal stop is missing,
 the run stops before giving the program an answer. If the handler hits
-another syscall entry breakpoint while the wait is pending, the platform
-refuses before dispatch. The waiter still owns its breakpoint and return gate.
+a syscall entry breakpoint while the wait is pending, the platform
+refuses before dispatch. This includes a nested call to the same `wait4`
+stub. Only a trap at the saved entry with the original stack pointer
+lets the outer wait proceed to its return gate.
 Another `SIGCHLD` stop on any thread during the handler ends the run.
 If the platform records B’s exit before the return trap while A’s handler
 runs, it refuses at the exit report. If the trap arrives first, the platform
