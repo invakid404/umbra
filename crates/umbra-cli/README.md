@@ -156,7 +156,8 @@ local `/dev/tty`, polls successfully and reads the harness's six input bytes;
 it requires the same qualified macOS host as the other `isolation` pty cases.
 Terminal-mode changes are not newly qualified. Existing
 SIGWINCH and SIGCONT absorption remains a limitation. Routed runs forward
-ordinary SIGCHLD; other modes can still lose child notifications.
+ordinary SIGCHLD at safe stops. At other stops a routed run can still lose
+the child notification (#506). Other modes can also lose notifications.
 
 At safe stops, SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM use the
 tracee's kernel disposition. A default SIGPIPE confirms a signal-13 exit;
