@@ -180,6 +180,8 @@ leave siblings running. For a routed wait with siblings, explicit `SIGCHLD`
 ignore, no-child-wait, an unknown action, `SA_SIGINFO` or a handler
 without `SA_RESTART` stops the run before the answer. An admitted handler
 requires a signal stop on the waiting thread before its wait can return.
+A caught signal for another child can run the handler while the selected
+child is still running. The wait stays parked afterward.
 If the handler hits another syscall entry breakpoint while the wait is
 pending, the run stops before the wait answer.
 These are temporary limitations tracked by #284

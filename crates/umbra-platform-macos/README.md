@@ -983,6 +983,13 @@ thread and image generation, PC, syscall and all four arguments against the
 saved wait. It checks again at wake. An unexpected owner stop or stale call
 ends the run. A pending return still runs only its own thread.
 
+Before the selected child finishes, a `SIGCHLD` on the owner, a sibling or
+at a return gate can report another child. For a caught action the backend
+finishes any open return window first, then uses the delivery sequence below
+on a parked thread. It arms the entry again before running the handler and
+checks the stack pointer and saved call on return. The wait stays parked.
+The default action needs no handler.
+
 When a saved owner wakes or a sibling waits first for the completed child,
 the backend reads the parent's `KERN_PROC_PID` record. It handles completion
 once, even if the first wait fails. A wait matching multiple pending
@@ -1217,7 +1224,8 @@ and dispatch. For an in-process socketpair, use `serve_provider_on(connection,
 wake interrupt, and waits for stopped acknowledgements. It returns the root
 and live task IDs with stops queued for `NextEvent`. Consume them before
 resuming the thread. When a transient stop is dispatched before child exit,
-the backend resumes eligible siblings and keeps parked threads stopped.
+the backend resumes eligible siblings and keeps parked threads stopped,
+except during delivery of a caught child signal as described above.
 If the first interrupted `T05` repeats byte for byte during the next
 `g;thread:` request, the connection consumes that repeat once and reads the
 register reply under the original deadline. The same rule applies to `T14`
