@@ -2077,8 +2077,10 @@ fn interrupted_wait() -> (TestChild, MacosTraceBackend, std::net::TcpStream) {
     // Quiesce can terminate the task on error. Use the synthetic null
     // right, never the test process's own right from the session helper.
     s.task = Arc::new(Task(0, None, None));
-    let mut wait = park::Wait::default();
-    wait.ready = true;
+    let wait = park::Wait {
+        ready: true,
+        ..Default::default()
+    };
     s.parked.insert(tid(7, 1), wait);
     let mut backend = MacosTraceBackend::default();
     backend.sessions.push(s);
