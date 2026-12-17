@@ -20107,6 +20107,150 @@ fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
     );
 }
 
+/// A SIGCHLD handler that makes its own calls while a passthrough close (or,
+/// for `handler_wait_owner_*`, a wait4) is interrupted (#508). The routed run
+/// must print the native run's answer line exactly, or end with `refusal`
+/// before the handler or the interrupted call answers.
+#[cfg(feature = "test-routed-park")]
+fn handler_pair(case: &str, refusal: Option<&str>) {
+    let (host, port) = fixture().expect("routed handler needs the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-park", "UMBRA_ROUTED_PARK");
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(root.join("control"))
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    let ok = format!("routed: handler case={case} ok ");
+    assert_eq!(control.matches(&ok).count(), 1, "{ok}");
+    let native_answer = control.lines().find(|l| l.starts_with(&ok)).unwrap();
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    assert_workspace_pristine(&run);
+    assert!(!run.destination.exists());
+    assert_host_write_root_empty(&run);
+    assert_eq!(
+        std::fs::read(run.workspace.join("seed.txt")).unwrap(),
+        b"seed\n"
+    );
+    // The notice reached the run once, at the named position.
+    let position = if case.ends_with("_free") {
+        None
+    } else if case.starts_with("handler_wait_owner") {
+        Some("wait")
+    } else if case.contains("_gate") {
+        Some("gate")
+    } else {
+        Some("entry")
+    };
+    let marks = log.matches("routed: check point notice position=").count();
+    assert_eq!(marks, usize::from(position.is_some()));
+    if let Some(position) = position {
+        assert!(log.contains(&format!("routed: check point notice position={position}")));
+    }
+    let open = {
+        let mut path = shadow_path(&run);
+        *path.last_mut().unwrap() = b"handler-open.txt".to_vec();
+        path
+    };
+    if let Some(reason) = refusal {
+        assert_eq!(run.status, Some(1));
+        assert!(log.contains(reason), "{reason}");
+        // Nothing answered after the refusal: neither the rest of the
+        // handler nor the interrupted call.
+        assert!(!log.contains(&ok));
+        assert!(!log.contains(&format!("routed: handler case={case} after")));
+        assert_eq!(read_through_client(&host, port, &open), None);
+        if case.starts_with("handler_dup2_") {
+            assert_eq!(
+                read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+                b""
+            );
+        }
+        assert_no_nfs_mount(&host, port, &[root], "after");
+        return;
+    }
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    assert_eq!(log.matches(&ok).count(), 1, "{ok}");
+    let routed_answer = log.lines().find(|l| l.starts_with(&ok)).unwrap();
+    assert_eq!(routed_answer, native_answer);
+    if case.starts_with("handler_sibling_") {
+        assert!(log.contains(&format!("routed: handler case={case} sibling advanced=0")));
+    }
+    if case.starts_with("handler_repeat_") {
+        assert_eq!(
+            log.matches(&format!("routed: handler case={case} repeat"))
+                .count(),
+            1
+        );
+    }
+    if case.starts_with("handler_io_") {
+        assert_eq!(std::fs::read(root.join("control")).unwrap(), b"AB");
+        assert_eq!(
+            read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+            b"AB"
+        );
+    }
+    if case.starts_with("handler_open_") {
+        assert_eq!(read_through_client(&host, port, &open).unwrap(), b"");
+    }
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    assert!(journal_records_completion(&run));
+}
+
+macro_rules! handler_tests {
+    ($($name:ident: $case:literal, $refusal:expr;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            handler_pair($case, $refusal);
+            eprintln!(concat!("\nrouted: ", stringify!($name), " verified"));
+        }
+    )*};
+}
+
+#[cfg(feature = "test-routed-park")]
+const WRONG_RETURN: &str = "traced call or wrong return during SIGCHLD handler";
+
+handler_tests! {
+    routed_park_handler_close_entry: "handler_close_entry", None;
+    routed_park_handler_close_gate: "handler_close_gate", None;
+    routed_park_handler_close_gate_err: "handler_close_gate_err", None;
+    routed_park_handler_same_entry: "handler_same_entry", None;
+    routed_park_handler_same_gate: "handler_same_gate", None;
+    routed_park_handler_socket_entry: "handler_socket_entry", None;
+    routed_park_handler_wait_entry: "handler_wait_entry", None;
+    routed_park_handler_wait_gate: "handler_wait_gate", None;
+    routed_park_handler_poll_gate: "handler_poll_gate", None;
+    routed_park_handler_nochild_gate: "handler_nochild_gate", None;
+    routed_park_handler_io_entry: "handler_io_entry", None;
+    routed_park_handler_io_gate: "handler_io_gate", None;
+    routed_park_handler_sibling_gate: "handler_sibling_gate", None;
+    routed_park_handler_repeat_gate: "handler_repeat_gate", None;
+    routed_park_handler_live_gate: "handler_live_gate", None;
+    routed_park_handler_park_gate: "handler_park_gate", Some("handler wait would park");
+    routed_park_handler_nested_gate: "handler_nested_gate", Some("signal stop during SIGCHLD handler call");
+    routed_park_handler_open_gate: "handler_open_gate", Some("handler call outside the served set");
+    routed_park_handler_dup2_entry: "handler_dup2_entry", Some("handler call outside the served set");
+    routed_park_handler_wait_owner_entry: "handler_wait_owner_entry", Some("handler call during a protected wait or creation");
+    routed_park_handler_spawn_gate: "handler_spawn_gate", Some(WRONG_RETURN);
+    routed_park_handler_wrong_return_entry: "handler_wrong_return_entry", Some(WRONG_RETURN);
+    routed_park_handler_helper_entry: "handler_helper_entry", Some(WRONG_RETURN);
+    routed_park_handler_write_gate: "handler_write_gate", None;
+    routed_park_handler_close_free: "handler_close_free", None;
+    routed_park_handler_wait_free: "handler_wait_free", None;
+    routed_park_handler_open_free: "handler_open_free", None;
+}
+
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_single() {

@@ -4646,6 +4646,14 @@ impl MacosTraceBackend {
                             }
                         }
                         s.return_stop(thread, ReturnKind::Wait)?;
+                        #[cfg(feature = "test-park-order")]
+                        if park::handler_notice::in_wait(get(&regs, 3)?) {
+                            // SAFETY: signals only the stopped fixture.
+                            assert_eq!(
+                                unsafe { libc::kill(s.id.0.native_id as i32, libc::SIGCHLD) },
+                                0
+                            );
+                        }
                     }
                 }
             }
@@ -5025,6 +5033,20 @@ impl MacosTraceBackend {
         let regs = s.regs(thread)?;
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
+        #[cfg(feature = "test-park-order")]
+        if signal == libc::SIGTRAP
+            && s.pending.get(&thread).is_some_and(|p| {
+                matches!(p.kind, ReturnKind::Syscall) && pc == p.gate && p.forwarded.is_none()
+            })
+            && park::handler_notice::at_gate()
+        {
+            // SAFETY: signals only the stopped fixture.
+            assert_eq!(
+                unsafe { libc::kill(s.id.0.native_id as i32, libc::SIGCHLD) },
+                0
+            );
+            return s.continue_thread(thread);
+        }
         // Force the notice at the real return gate, only on its first hit.
         #[cfg(feature = "test-park-order")]
         let signal = if signal == libc::SIGTRAP
@@ -7455,6 +7477,14 @@ impl TraceBackend for MacosTraceBackend {
             let interposed_open = s.signals.open_entries.remove(&command.thread);
             let regs = s.regs(command.thread)?;
             if get(&regs, PC)? == pc {
+                #[cfg(feature = "test-park-order")]
+                if park::handler_notice::at_entry(get(&regs, 16)?, get(&regs, 0)?) {
+                    // SAFETY: signals only the stopped fixture.
+                    assert_eq!(
+                        unsafe { libc::kill(s.id.0.native_id as i32, libc::SIGCHLD) },
+                        0
+                    );
+                }
                 if let Some(open) = s.device.as_ref() {
                     let pin = open.pin(command.thread, regs)?;
                     s.set_regs(command.thread, &pin)?;

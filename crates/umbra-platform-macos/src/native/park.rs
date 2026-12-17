@@ -40,6 +40,70 @@ pub(super) fn test(name: &str) -> bool {
     std::env::var("UMBRA_PARK_TEST").as_deref() == Ok(name)
 }
 
+/// Test check points for the routed-park fixture's `handler_*` cases (#508).
+/// Each places one real SIGCHLD where native code would see it: before a
+/// passthrough close of descriptor 173 or 175 runs, while a close of 174 or
+/// 176 returns, inside a protected wait4 given a rusage pointer, or at the
+/// entry of the handler's own close of 178 (a second notice). Each fires once
+/// per process.
+#[cfg(feature = "test-park-order")]
+pub(super) mod handler_notice {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    static OWNER: AtomicBool = AtomicBool::new(false);
+    static GATE: AtomicBool = AtomicBool::new(false);
+    static SECOND: AtomicBool = AtomicBool::new(false);
+
+    fn case() -> Option<String> {
+        let case = std::env::var("UMBRA_PARK_TEST").ok()?;
+        (super::fixture::selected() && case.starts_with("handler_")).then_some(case)
+    }
+
+    /// At a resumed passthrough entry: whether to send the notice now.
+    pub(in crate::native) fn at_entry(number: u64, fd: u64) -> bool {
+        let Some(case) = case() else { return false };
+        if number != 6 {
+            return false;
+        }
+        let second = case.starts_with("handler_repeat_") || case.starts_with("handler_nested_");
+        if fd == 178 && second && !SECOND.swap(true, SeqCst) {
+            eprintln!("routed: check point notice at the handler's close");
+            return true;
+        }
+        if (173..=176).contains(&fd)
+            && !case.starts_with("handler_wait_owner")
+            && !OWNER.swap(true, SeqCst)
+        {
+            if fd == 174 || fd == 176 {
+                GATE.store(true, SeqCst);
+                return false;
+            }
+            eprintln!("routed: check point notice position=entry");
+            return true;
+        }
+        false
+    }
+
+    /// At the marked close's return gate: whether to send the notice now.
+    pub(in crate::native) fn at_gate() -> bool {
+        if case().is_some() && GATE.swap(false, SeqCst) {
+            eprintln!("routed: check point notice position=gate");
+            return true;
+        }
+        false
+    }
+
+    /// Inside a protected wait4 given a rusage pointer.
+    pub(in crate::native) fn in_wait(rusage: u64) -> bool {
+        let owner = case().is_some_and(|c| c.starts_with("handler_wait_owner"));
+        if owner && rusage != 0 && !OWNER.swap(true, SeqCst) {
+            eprintln!("routed: check point notice position=wait");
+            return true;
+        }
+        false
+    }
+}
+
 impl Session {
     pub(super) fn park_wait(
         &mut self,
