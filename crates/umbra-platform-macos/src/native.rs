@@ -7363,16 +7363,33 @@ impl TraceBackend for MacosTraceBackend {
                 _ => {}
             }
         }
-        // A signal resume must still pass the protected packed return and
-        // delivery-token checks below. It never commits the spawn.
-        if (self.sessions[i].spawn.is_some() && !matches!(command.mode, ResumeMode::Signal(_)))
-            || matches!(
-                command.mode,
-                ResumeMode::SpawnAuthorize(_)
-                    | ResumeMode::SpawnChildReady(_)
-                    | ResumeMode::SpawnAbortReady(_)
-            )
-        {
+        let s = &mut self.sessions[i];
+        let child = self.routed_group
+            && matches!(command.mode, ResumeMode::Signal(token) if token.signal == libc::SIGCHLD)
+            && s.parked.is_empty();
+        let gate_child = child
+            && s.pending.len() == 1
+            && s.pending.get(&command.thread).is_some_and(|p| {
+                p.thread == command.thread
+                    && p.forwarded.is_some_and(|(entry, gate, pc, _)| {
+                        (entry, gate) == (p.entry, p.gate)
+                            && (pc == entry || pc == gate)
+                            && s.breaks.contains_key(&entry)
+                    })
+            });
+        // A protected child notice resumes only the spawning thread. The
+        // snapshot stays live until the normal completion handshake.
+        if s.spawn.as_ref().is_some_and(|spawn| {
+            !(gate_child
+                && spawn.token.thread == command.thread
+                && spawn.authorization.is_some()
+                && matches!(s.pending[&command.thread].kind, ReturnKind::PackedSpawn))
+        }) || matches!(
+            command.mode,
+            ResumeMode::SpawnAuthorize(_)
+                | ResumeMode::SpawnChildReady(_)
+                | ResumeMode::SpawnAbortReady(_)
+        ) {
             return Err(error("spawn", "resume before commit barrier"));
         }
         if self.quiesced_stops.iter().any(|(index, _)| *index == i) {
@@ -7381,7 +7398,6 @@ impl TraceBackend for MacosTraceBackend {
                 "consume quiesced stop with next_event first",
             ));
         }
-        let s = &mut self.sessions[i];
         if s.signals.closed() {
             return Err(unsupported(
                 "signal-delivery-closed: no resume after ambiguous send or teardown",
@@ -7391,28 +7407,11 @@ impl TraceBackend for MacosTraceBackend {
             return Err(error("resume", "not externally stopped"));
         }
         if let ResumeMode::Signal(token) = command.mode {
-            let child = self.routed_group && token.signal == libc::SIGCHLD && s.parked.is_empty();
-            let gate_child = child
-                && s.pending.len() == 1
-                && s.pending.get(&command.thread).is_some_and(|p| {
-                    p.thread == command.thread
-                        && p.forwarded.is_some_and(|(entry, gate, pc, _)| {
-                            (entry, gate) == (p.entry, p.gate)
-                                && (pc == entry || pc == gate)
-                                && s.breaks.contains_key(&entry)
-                        })
-                });
             if s.torn_down
                 || s.done
                 || (!deliverable_signal(token.signal) && !child)
                 || (!s.pending.is_empty() && !gate_child)
                 || !s.entry.is_empty()
-                || s.spawn.as_ref().is_some_and(|spawn| {
-                    !(gate_child
-                        && spawn.token.thread == command.thread
-                        && spawn.authorization.is_some()
-                        && matches!(s.pending[&command.thread].kind, ReturnKind::PackedSpawn))
-                })
             {
                 return Err(unsupported("signal-stop-identity: unsafe delivery state"));
             }

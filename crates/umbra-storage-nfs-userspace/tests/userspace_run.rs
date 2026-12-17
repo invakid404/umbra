@@ -10769,9 +10769,10 @@ fn slate_c10_10_fork_helper_refusal() {
     // byte-identical to b07963ec.
     // Ordinary SIGCHLD forwarding and checking for a child exit before
     // a routed wait leave all three identical to 1ffef630.
+    // Protected packed spawn resumes leave all three identical to feabf496.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("f04dabe8a60d86682bc1f06484bb06db568c030033ecd758bb5464ddeb64359c"),
+        Some("417a7aa06fe1e753e4d458f1787ae963a778c2efb62621fdd75af1a561220ef6"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
