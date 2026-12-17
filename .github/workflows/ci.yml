@@ -1822,6 +1822,43 @@ jobs:
         if: always()
         run: env -u UMBRA_BUILD_DEADLINE_CAPTURE python3 experiments/fixtures/umbra-slate-r12-build.py
 
+      - name: Qualify routed parked waits
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${UMBRA_NFS_RAW_FIXTURE:?}" "${UMBRA_NFS_FIXTURE_CONTAINER:?}" "${UMBRA_LIBNFS_SRC:?}"
+          test "$UMBRA_INTEGRATION_REQUIRED" = 1
+          test -z "${UMBRA_MUTATION_PROBE:-}"
+          cargo build --workspace --bins
+          platform() { cargo build -p umbra-platform-macos --bin umbra-platform-macos --features "$1"; }
+          restore() { platform signal-witness && platform signal-witness,shutdown-witness; }
+          cargo build -p umbra-cli --features probe-idle-renewal,probe-copy-swap
+          cargo build -p umbra-storage-nfs-userspace --features transport-raw --bins
+          trap restore EXIT
+          platform signal-witness,shutdown-witness,test-park-order
+          qualify() {
+            local name=$1 log="$RUNNER_TEMP/$1.log"
+            shift
+            cargo test "$@" -- --exact --nocapture --test-threads=1 "$name" 2>&1 | tee "$log"
+            grep -Fq "test $name ..." "$log"
+            grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+            case "$name" in
+              native::tests::*|native::teardown_tests::expired_wake_after_drain) ;;
+              *) grep -Fq "routed: ${name##*::} verified" "$log" ;;
+            esac
+          }
+          for name in native::tests::park_admission_matrix native::tests::fork_and_unqualified_park_still_refuse native::teardown_tests::expired_wake_after_drain; do
+            qualify "$name" -p umbra-platform-macos --features test-park-order --lib
+          done
+          for case_name in routed_park_owner_before_ready routed_park_owner_after_ready routed_park_quiesce routed_park_mismatch routed_park_other_ready routed_park_signals routed_park_window routed_park_closure routed_park_closed_only; do
+            qualify "native::teardown_tests::routed::$case_name" -p umbra-platform-macos --features test-park-order --lib
+          done
+          for name in routed_park_single routed_park_exec_reply routed_park_competing routed_park_disposition; do
+            qualify "$name" -p umbra-storage-nfs-userspace --features transport-raw,test-routed-park --test userspace_run
+          done
+          restore
+          trap - EXIT
+
       # A failing Proof 1 test run does not stop the later test steps, so one red
       # reading (for example slate_r17_02 during a host file-event stall, #432)
       # does not hide their results. Only the test run continues: a failed build
