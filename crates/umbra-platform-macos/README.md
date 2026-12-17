@@ -991,7 +991,8 @@ on a parked thread. It arms the entry again before running the handler and
 checks the stack pointer and saved call on return. The wait stays parked.
 If all threads are parked, the recorded exit of an unselected child starts
 this delivery without waiting for a signal stop. A `SIGCHLD` during the
-queries or handler resumes only the owner. A traced call from the handler
+queries or handler resumes only the owner. During the handler, a caught
+notification with no selected exit waits for the entry trap. A traced call from the handler
 still ends the run. The default action needs no handler.
 
 When a saved owner wakes or a sibling waits first for the completed child,

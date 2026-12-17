@@ -4951,16 +4951,20 @@ impl MacosTraceBackend {
             // or port, sends the signal, or returns through the handler.
             // A signal stop is neither an entry trap nor a completed send.
             // Keep only this owner running; wake still checks the saved call.
-            if s.parked
-                .get(&thread)
-                .is_some_and(|w| w.handler_sp.is_some())
-                || s.pending.get(&thread).is_some_and(|p| {
-                    matches!(
-                        p.kind,
-                        ReturnKind::ChildAction { .. } | ReturnKind::WaiterPort { .. }
-                    ) || (matches!(p.kind, ReturnKind::AwaitChildSignal { .. }) && pc == p.entry)
-                })
-            {
+            if let Some(w) = s.parked.get(&thread).filter(|w| w.handler_sp.is_some()) {
+                // The selected exit gets a handler at wake. Otherwise defer
+                // this notification until the current handler returns.
+                if !w.ready && park::child_action(s.id.0.native_id as i32)? {
+                    s.parked.get_mut(&thread).unwrap().notify = true;
+                }
+                return s.continue_thread(thread);
+            }
+            if s.pending.get(&thread).is_some_and(|p| {
+                matches!(
+                    p.kind,
+                    ReturnKind::ChildAction { .. } | ReturnKind::WaiterPort { .. }
+                ) || (matches!(p.kind, ReturnKind::AwaitChildSignal { .. }) && pc == p.entry)
+            }) {
                 return s.continue_thread(thread);
             }
             if let Some(Pending {
