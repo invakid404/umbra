@@ -222,6 +222,8 @@ static __attribute__((noinline)) int h_helper_close(int fd) {
     return r;
 }
 
+static void h_usr1(int sig) { (void)sig; }
+
 static void h_handler(int sig, siginfo_t *info, void *ctx) {
     (void)info; (void)ctx;
     int saved = errno;
@@ -288,10 +290,10 @@ static void h_handler(int sig, siginfo_t *info, void *ctx) {
 }
 
 static void handler_case(const char *mode, const char *name, const char *file) {
-    static const char *positions[] = {"_entry_err", "_gate_err", "_entry", "_gate", "_free"};
+    static const char *positions[] = {"_entry_err", "_gate_err", "_gate_sig", "_entry", "_gate", "_free"};
     const char *position = NULL;
     size_t length = strlen(name);
-    for (unsigned i = 0; i < 5 && !position; i++) {
+    for (unsigned i = 0; i < 6 && !position; i++) {
         size_t n = strlen(positions[i]);
         if (length > n && !strcmp(name + length - n, positions[i])) position = positions[i] + 1;
     }
@@ -323,6 +325,9 @@ static void handler_case(const char *mode, const char *name, const char *file) {
     sa.sa_flags = SA_SIGINFO | SA_RESTART | (h_is("nested") ? SA_NODEFER : 0) | (h_is("park") ? SA_NOCLDSTOP : 0);
     sigemptyset(&sa.sa_mask);
     CHECK(!sigaction(SIGCHLD, &sa, NULL));
+    // gate_sig: routed, the platform's check point sends SIGUSR1 at the
+    // step off the owner's gate; natively nothing sends it.
+    if (!strcmp(position, "gate_sig")) CHECK(signal(SIGUSR1, h_usr1) != SIG_ERR);
     char *argv[] = {"/usr/bin/true", NULL};
     CHECK(!posix_spawn(&h_child, "/usr/bin/true", NULL, NULL, argv, environ));
     int got = 0;

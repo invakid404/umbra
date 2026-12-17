@@ -57,6 +57,7 @@ pub(super) mod handler_notice {
     /// a child's own close gate must not take the notice.
     static GATE: Mutex<Option<(i32, u64)>> = Mutex::new(None);
     static SECOND: AtomicBool = AtomicBool::new(false);
+    static STEP: AtomicBool = AtomicBool::new(false);
 
     fn case() -> Option<String> {
         let case = std::env::var("UMBRA_PARK_TEST").ok()?;
@@ -88,6 +89,15 @@ pub(super) mod handler_notice {
         false
     }
 
+    /// Before the step off the owner's gate after a handler call: whether to
+    /// send SIGUSR1 to the stopped fixture first (the `_gate_sig` cases).
+    pub(in crate::native) fn at_step() -> bool {
+        if !case().is_some_and(|c| c.ends_with("_gate_sig")) || STEP.swap(true, SeqCst) {
+            return false;
+        }
+        eprintln!("routed: check point SIGUSR1 at the handler step");
+        true
+    }
     /// At the marked close's return gate: whether to send the notice now.
     pub(in crate::native) fn at_gate(pid: i32, thread: u64) -> bool {
         let mut gate = GATE.lock().unwrap();

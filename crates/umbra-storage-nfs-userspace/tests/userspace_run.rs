@@ -1453,9 +1453,17 @@ fn read_through_client(host: &str, port: u16, components: &[Vec<u8>]) -> Option<
     let mut attributes = None;
     for component in components {
         let name = ComponentName::new(component.clone()).expect("component");
-        let (next, found) = transport
-            .lookup(&handle, &name, AttrMask::STAT, deadline)
-            .ok()?;
+        // Only an explicit not-found means absent; any other error fails.
+        let (next, found) = match transport.lookup(&handle, &name, AttrMask::STAT, deadline) {
+            Ok(found) => found,
+            Err(umbra_storage_nfs_userspace::error::FacadeError::Protocol(error))
+                if error.status == umbra_storage_nfs_userspace::error::Nfs4Status::NOENT
+                    && error.op == umbra_storage_nfs_userspace::transport::OpCode::Lookup =>
+            {
+                return None;
+            }
+            Err(error) => panic!("LOOKUP through the client failed: {error:?}"),
+        };
         handle = next;
         attributes = Some(found);
     }
@@ -20161,9 +20169,19 @@ fn handler_pair(case: &str, refusal: Option<&str>) {
     if let Some(position) = position {
         assert!(log.contains(&format!("routed: check point notice position={position}")));
     }
-    // The notice reached the owner inside its protected wait, not after it.
-    if case.starts_with("nest_wait_owner") {
-        assert!(log.contains("routed: forward kind=wait position=entry"));
+    // The notice was forwarded to the owner at that position: inside its
+    // protected wait, or in the close's return window.
+    if let Some(position) = position {
+        let kind = if case.starts_with("nest_wait_owner") {
+            "wait"
+        } else {
+            "call"
+        };
+        let forward = format!("routed: forward kind={kind} position={position}");
+        assert!(log.contains(&forward), "{forward}");
+    }
+    if case.ends_with("_gate_sig") {
+        assert!(log.contains("routed: check point SIGUSR1 at the handler step"));
     }
     // The helper's own close returns natively; routed, the run ends first.
     if case.starts_with("nest_helper_") {
@@ -20242,6 +20260,7 @@ handler_tests! {
     routed_park_nest_close_gate_err: "nest_close_gate_err", None;
     routed_park_nest_same_entry: "nest_same_entry", None;
     routed_park_nest_same_gate: "nest_same_gate", None;
+    routed_park_nest_same_gate_sig: "nest_same_gate_sig", Some("signal stop during SIGCHLD handler call");
     routed_park_nest_socket_entry: "nest_socket_entry", None;
     routed_park_nest_wait_entry: "nest_wait_entry", None;
     routed_park_nest_wait_gate: "nest_wait_gate", None;

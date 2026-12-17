@@ -1737,6 +1737,14 @@ impl Session {
             // A call of the same stub returned onto the owner's gate
             // address; planting the gate there would trap where it stands.
             self.handler_call.as_mut().unwrap().stepping = true;
+            #[cfg(feature = "test-park-order")]
+            if park::handler_notice::at_step() {
+                // SAFETY: signals only the stopped fixture.
+                assert_eq!(
+                    unsafe { libc::kill(self.id.0.native_id as i32, libc::SIGUSR1) },
+                    0
+                );
+            }
             self.returned_syscall = None;
             self.stopped = false;
             return self.rsp.send(&format!("vCont;s:{:x}", thread.0.native_id));
