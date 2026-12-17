@@ -1021,6 +1021,12 @@ refuses before releasing A’s answer when another direct child still appears
 unfinished. The report could be late even if B has already exited.
 The check cannot detect a change reversed between stops.
 
+During a caught `SIGCHLD` handler on a routed parked wait, the platform
+holds the other threads. If the handler waits for a sibling’s acknowledgment
+before reaping, the acknowledgment cannot arrive in time. In the bounded
+test the outer wait reaps the child. A handler that waits without a bound
+would hang the run (see #242).
+
 `WNOHANG` is mask value 1 — the least significant bit, not `1 << 1`. The
 option register `x2` is truncated to 32 bits before it is read: arm64 leaves
 the upper half of a register holding an `int` argument unspecified and the
