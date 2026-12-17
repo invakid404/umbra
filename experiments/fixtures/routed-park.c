@@ -99,13 +99,6 @@ static void *waiter(void *arg) {
     int err = errno;
     fprintf(stderr, "routed: wanted=%d wait=%d status=%d errno=%d\n",
             child, got, slot->status, err);
-    if (!strcmp(mode, "siginfo")) {
-        struct sigaction action = {0};
-        action.sa_flags = SA_SIGINFO | SA_RESTART;
-        action.sa_sigaction = record_child;
-        CHECK(!sigaction(SIGCHLD, &action, NULL));
-        caught = 1;
-    }
     if (!strcmp(mode, "interrupt")) {
         CHECK(got == -1 && err == EINTR && slot->status == 0 && calls == 1);
         fprintf(stderr, "routed: first=-1 errno=EINTR status=0 handler=1\n");
@@ -168,6 +161,13 @@ int main(int argc, char **v) {
     close_in_handler = !strcmp(mode, "caught_close") || !strcmp(mode, "worker_close");
     int caught = off_main || !strcmp(mode, "caught") || close_in_handler;
     CHECK(signal(SIGCHLD, ignored ? SIG_IGN : caught ? handler : SIG_DFL) != SIG_ERR);
+    if (!strcmp(mode, "siginfo")) {
+        struct sigaction action = {0};
+        action.sa_flags = SA_SIGINFO | SA_RESTART;
+        action.sa_sigaction = record_child;
+        CHECK(!sigaction(SIGCHLD, &action, NULL));
+        caught = 1;
+    }
     if (!strcmp(mode, "interrupt")) {
         struct sigaction action = {0};
         action.sa_handler = handler;
