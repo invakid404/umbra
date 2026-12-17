@@ -553,24 +553,24 @@ The M1 mechanisms named in the tracker spec are all present:
     window aside, answers the handler's call, restores the window and
     resumes only that thread. Answered this way: native `close`; a `wait4`
     that reaps an exited child, a `WNOHANG` wait on a live child (0) and a
-    wait with no children (`ECHILD`); and an interposed `write` and `lseek`
-    on a run file or its low alias. Every other traced call from the
-    handler ends the run before it is answered: opens, dups, process
-    creation, other interposed calls and a wait that would park. A traced
+    wait with no children (`ECHILD`); an interposed `write` on a run file
+    or its low alias; and an interposed `lseek` on the run file. Every
+    other traced call from the handler ends the run before it is
+    answered: opens, dups, process creation, other interposed calls and a
+    wait that would park. A traced
     call while the interrupted call is a protected `wait4` or a creation
     also ends the run, and so does another `SIGCHLD` during the handler's
     call. Untraced calls, such as a `write` to a host pipe, are not seen
-    and get their native answer. A call made after a long jump out of the
-    handler, a call from a helper of the interrupted frame, and a return to
-    the interrupted frame with different registers end the run with the
-    #507 refusal.
+    and get their native answer. A traced call that fails the frame check
+    and does not match the saved continuation (the interrupted call's pc,
+    stack pointer, x0-x7 and x16) ends the run with the #507 refusal. The
+    tests measure this for a call after a long jump out of the handler and
+    for a call from a helper of the interrupted frame.
 
-    Measured cases are the `routed_park_nest_*` tests. Not covered (Class
-    B, refused rather than answered where they apply): a handler call the
-    frame walk cannot place, such as one through code without frame
-    records or one on an alternate signal stack (`sigaltstack`), and
-    notice orderings no test forces, such as a notice on another thread or
-    during the handler call's own return.
+    The measured cases are the `routed_park_nest_*` tests. Not measured
+    (Class B): handler calls on an alternate signal stack (`sigaltstack`)
+    or through code without frame records, and the notice orderings no
+    test forces.
 
     The fallback still absorbs `SIGCHLD`, so notifications can be lost during
     ambiguous interrupts, internal work, unresolved entries, exec, teardown,
