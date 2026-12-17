@@ -4856,7 +4856,8 @@ impl MacosTraceBackend {
                                 return s.complete_child(thread, child);
                             }
                         }
-                        s.return_stop(thread, ReturnKind::Wait)?;
+                        // The notice goes while the owner is still stopped, so it
+                        // is pending when `return_stop` first resumes the wait.
                         #[cfg(feature = "test-park-order")]
                         if park::handler_notice::in_wait(get(&regs, 3)?) {
                             // SAFETY: signals only the stopped fixture.
@@ -4865,6 +4866,7 @@ impl MacosTraceBackend {
                                 0
                             );
                         }
+                        s.return_stop(thread, ReturnKind::Wait)?;
                     }
                 }
             }

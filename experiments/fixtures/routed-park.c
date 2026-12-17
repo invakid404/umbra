@@ -192,7 +192,7 @@ static void count_nested(int sig) {
 // sleep and no retry.
 #define H_PREFIX "nest_"
 static const char *h_action;
-static char h_before[96], h_after[96], h_repeat[96];
+static char h_before[96], h_after[96], h_repeat[96], h_helper_mark[96];
 static int h_native, h_target = -1, h_file = -1, h_victim[2], h_pipe[2], h_feed[2] = {-1, -1}, h_ready[2];
 static volatile sig_atomic_t h_ran, h_status, h_seen = -1, h_same = 99, h_same_errno;
 static volatile ssize_t h_w1, h_w2;
@@ -218,6 +218,7 @@ static volatile int h_helper_calls;
 static __attribute__((noinline)) int h_helper_close(int fd) {
     int r = close(fd);
     h_helper_calls++;
+    h_mark(h_helper_mark);  // the helper's own close returned
     return r;
 }
 
@@ -233,6 +234,8 @@ static void h_handler(int sig, siginfo_t *info, void *ctx) {
         if (write(h_pipe[1], "!", 1) != 1) h_status = 41;
     } else if (h_is("close") || h_is("socket") || h_is("wait_owner")) {
         if (close(h_victim[1])) h_status = 42;
+    } else if (h_is("wait_owner_wait")) {
+        h_polled = waitpid(h_live, NULL, WNOHANG);
     } else if (h_is("wait")) {
         int st = -1;
         h_reaped = waitpid(-1, &st, WNOHANG);
@@ -301,10 +304,11 @@ static void handler_case(const char *mode, const char *name, const char *file) {
     h_action = action;
     h_native = !strcmp(mode, "native");
     int gate = !strncmp(position, "gate", 4), err = strstr(position, "_err") != NULL;
-    int free_ = !strcmp(position, "free"), wait_owner = h_is("wait_owner");
+    int free_ = !strcmp(position, "free"), wait_owner = h_is("wait_owner") || h_is("wait_owner_wait");
     snprintf(h_before, sizeof h_before, "routed: handler case=%s before\n", name);
     snprintf(h_after, sizeof h_after, "routed: handler case=%s after\n", name);
     snprintf(h_repeat, sizeof h_repeat, "routed: handler case=%s repeat\n", name);
+    snprintf(h_helper_mark, sizeof h_helper_mark, "routed: handler case=%s helper closed\n", name);
     const char *slash = strrchr(file, '/');
     CHECK(slash && (size_t)(slash - file) + 20 < sizeof h_open_path);
     snprintf(h_open_path, sizeof h_open_path, "%.*s/handler-open.txt", (int)(slash - file), file);
@@ -328,7 +332,7 @@ static void handler_case(const char *mode, const char *name, const char *file) {
         CHECK(waitpid(h_child, &st, 0) == h_child && WIFEXITED(st) && !WEXITSTATUS(st));
         h_child = -1;
     }
-    if (h_is("poll") || h_is("park") || h_is("live")) {
+    if (h_is("poll") || h_is("park") || h_is("live") || h_is("wait_owner_wait")) {
         CHECK(!pipe(h_feed));
         posix_spawn_file_actions_t fa;
         CHECK(!posix_spawn_file_actions_init(&fa) && !posix_spawn_file_actions_adddup2(&fa, h_feed[0], 0)
@@ -415,8 +419,8 @@ static void handler_case(const char *mode, const char *name, const char *file) {
     if (h_is("dup2")) CHECK(!close(h_file));
     int st = -1;
     if (h_is("nochild")) CHECK(h_reaped == -1 && h_rerrno == ECHILD);
-    if (h_is("poll") || h_is("live")) {
-        if (h_is("poll")) CHECK(h_polled == 0);
+    if (h_is("poll") || h_is("live") || h_is("wait_owner_wait")) {
+        if (h_is("poll") || h_is("wait_owner_wait")) CHECK(h_polled == 0);
         CHECK(!sigprocmask(SIG_BLOCK, &chld, NULL) && !close(h_feed[1]));
         CHECK(waitpid(h_live, &st, 0) == h_live && WIFEXITED(st) && !WEXITSTATUS(st));
     }

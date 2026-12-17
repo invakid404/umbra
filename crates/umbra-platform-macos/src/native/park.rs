@@ -102,7 +102,8 @@ pub(super) mod handler_notice {
         false
     }
 
-    /// Inside a protected wait4 given a rusage pointer.
+    /// At the entry of a protected wait4 given a rusage pointer, before its
+    /// window opens and the owner first resumes.
     pub(in crate::native) fn in_wait(rusage: u64) -> bool {
         let owner = case().is_some_and(|c| c.starts_with("nest_wait_owner"));
         if owner && rusage != 0 && !OWNER.swap(true, SeqCst) {

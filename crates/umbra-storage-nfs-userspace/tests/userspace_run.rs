@@ -20156,6 +20156,16 @@ fn handler_pair(case: &str, refusal: Option<&str>) {
     if let Some(position) = position {
         assert!(log.contains(&format!("routed: check point notice position={position}")));
     }
+    // The notice reached the owner inside its protected wait, not after it.
+    if case.starts_with("nest_wait_owner") {
+        assert!(log.contains("routed: forward kind=wait position=entry"));
+    }
+    // The helper's own close returns natively; routed, the run ends first.
+    if case.starts_with("nest_helper_") {
+        let mark = format!("routed: handler case={case} helper closed");
+        assert_eq!(control.matches(&mark).count(), 1, "{mark}");
+        assert!(!log.contains(&mark), "{mark}");
+    }
     let open = {
         let mut path = shadow_path(&run);
         *path.last_mut().unwrap() = b"handler-open.txt".to_vec();
@@ -20242,6 +20252,7 @@ handler_tests! {
     routed_park_nest_open_gate: "nest_open_gate", Some("handler call outside the served set");
     routed_park_nest_dup2_entry: "nest_dup2_entry", Some("handler call outside the served set");
     routed_park_nest_wait_owner_entry: "nest_wait_owner_entry", Some("handler call during a protected wait or creation");
+    routed_park_nest_wait_owner_wait_entry: "nest_wait_owner_wait_entry", Some("handler call during a protected wait or creation");
     routed_park_nest_spawn_gate: "nest_spawn_gate", Some("handler call outside the served set");
     routed_park_nest_wrong_return_entry: "nest_wrong_return_entry", Some(WRONG_RETURN);
     routed_park_nest_helper_entry: "nest_helper_entry", Some(WRONG_RETURN);
