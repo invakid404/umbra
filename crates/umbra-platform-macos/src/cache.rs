@@ -262,7 +262,8 @@ pub(crate) fn launch_path(
 ) -> Result<PathBuf> {
     let source = match fs::canonicalize(source) {
         Ok(source) => source,
-        // Let the kernel return ENOENT through normal spawn/exec completion.
+        // Local callers let the kernel return ENOENT. Routed launches
+        // answer unchanged misses in script lookup, before preparation.
         // Never retry the original name or translate a later cache error.
         Err(e) if local_caller && e.raw_os_error() == Some(libc::ENOENT) => {
             return Ok(PathBuf::new());
