@@ -87,7 +87,7 @@ at armed entry PCs, during bootstrap/internal operations or exec, and when stop
 identity or interrupt context is ambiguous. Diagnostics retain the stop packet.
 A parked thread stays stopped. If the whole parent is stopped, a pending
 signal can surface only after the child exits, possibly at an unsafe return
-window. With a local wait that permits sibling progress, the backend can deliver
+window. With a local or routed wait that permits sibling progress, the backend can deliver
 a signal to a running sibling without releasing any parked thread.
 
 SIGINT remains unchanged, including the internal interrupted-stop absorption;
@@ -303,12 +303,9 @@ must not be repeated before #303 is fixed.
 Guardian-isolated entry retains its existing session sweep and zombie caveat.
 Later child-initiated group/session changes remain outside this guarantee.
 
-Spawning from a secondary thread is supported. A blocking wait for an
-unfinished child still requires a single thread in routed runs
-([#135](https://github.com/invakid404/umbra/issues/135)). The routed
-thread-association fixtures reap after joining the spawning threads.
-Local development without interposition has an exception for `wait4`
-(see **Wait decisions**).
+Spawning from a secondary thread is supported. The routed thread-association
+fixtures reap after joining the spawning threads. A routed `wait4` can also
+park while siblings run (see **Wait decisions**).
 
 Lifecycle probes are compiled only with `mutation-probe-spawn-lifecycle`.
 Fault tests cover the selected ownership, completion and cleanup boundaries;
@@ -945,8 +942,13 @@ needs no debugger, fixture or environment variable.
 - `Unsupported` — with tracked matches, process-group selectors (`pid` 0 or
   negative other than -1) and option bits outside `WNOHANG` are refused.
 
-**Which waits let siblings run?** Only `Park` on syscall 7 in local development
-without interposition, with a positive child PID and zero low 32 option bits.
+**Which waits let siblings run?** Only `Park` on syscall 7 for one unfinished
+direct child, with a positive PID and zero low 32 option bits. This applies in
+local development without interposition and in routed runs (`NfsClientFsync`
+with interposition). A routed first packet with one valid ID keeps the
+session wait: child exit clears `waiting` and the session thread runs the
+kernel wait. With multiple IDs the backend must first read the complete list
+and find the caller and a sibling.
 All other `Park` calls and every `fork` still require one thread. The refusal
 reports the caller, syscall and first thread packet's count or an unexpected
 shape. The count need not cover every thread. When registers are available it
@@ -972,6 +974,20 @@ windows and outstanding replies, checks the saved call, then runs just that
 waiter to its return gate. The entry is armed again before another caller runs.
 Two waiters for the same child can therefore receive one PID and one `ECHILD`
 from the kernel. Successful exec and exit discard the old waits.
+
+In a routed run, `SIGCHLD` or an interrupted `SIGSTOP` on a parked caller
+can leave it at the armed entry. Before continuing, the backend checks the
+thread and image generation, PC, syscall and all four arguments against the
+saved wait. It checks again at wake. An unexpected owner stop or stale call
+ends the run. A pending return still runs only its own thread.
+
+At the first wake for an unreaped child the backend reads the parent's
+`KERN_PROC_PID` record. Darwin marks even default `SIGCHLD` as ignored.
+`P_NOCLDWAIT` distinguishes explicit ignore or no-child-wait; either setting,
+an ambiguous action or an unavailable record stops the run before the answer.
+For a caught action the backend delivers `SIGCHLD` on the waiter's continuation
+into the kernel wait. Default needs no delivery. The check observes the action
+at wake; it cannot detect a change reversed between stops.
 
 `WNOHANG` is mask value 1 — the least significant bit, not `1 << 1`. The
 option register `x2` is truncated to 32 bits before it is read: arm64 leaves
@@ -1709,6 +1725,15 @@ is the barrier's decision table. It is a pure unit test that needs no
 debugger, fixture or environment variable.
 
 ### Parked wait qualification
+
+For routed runs use **Qualify routed parked waits** in the self-hosted
+`native-userspace-routing` job. It pairs the `test-park-order` platform with
+`transport-raw,test-routed-park` and the NFS fixture. The `routed-park.c`
+helper waits for the platform to save each owner before releasing a sibling.
+The exec case inserts a stop during the sibling's pipe close. The peer tests
+check the resume packets, queued stops and shutdown. Each named case must run
+once and emit its `routed:` verification line. The single-thread control uses
+`SIGUSR2` to release the child after the session wait is set.
 
 On macOS ARM64 with debugger permission, use the self-hosted **Qualify
 multithreaded parked waits** step in `.github/workflows/ci.yml` for the exact

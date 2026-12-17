@@ -174,8 +174,10 @@ interrupt/stop identity is refused with a named capability error. Such refusals
 never record successful command completion. Cleanup custody may reach Complete
 independently while the command remains failed. When a parked wait stops the
 whole parent, a signal can be delayed until child exit and refused at the
-return window. In local development without interposition, a blocking `wait4`
-(syscall 7, positive child PID, zero options) can leave siblings running.
+return window. In local development without interposition and in routed runs,
+a blocking `wait4` (syscall 7, positive direct child PID, zero options) can
+leave siblings running. For a routed wait with siblings, explicit `SIGCHLD`
+ignore, no-child-wait or an unknown action stops the run before the answer.
 These are temporary limitations tracked by #284
 and its signal-progress follow-ups, not full native signal parity. Ctrl-C role
 protection and foreground SIGINT delivery remain slice 2 of #284; SIGINT keeps

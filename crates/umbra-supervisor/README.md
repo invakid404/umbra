@@ -199,6 +199,12 @@ failures. The CLI mirrors that status after collecting the guardian; a library
 caller receives an error and remains alive. A guardian sharing a terminal
 session has no authority to sweep it.
 
+During a routed parked wait, a signal to a running sibling still goes
+through the supervisor. The platform keeps parked callers out of the resume,
+queues stops during quiesce and closes delivery at shutdown. It handles the
+child's `SIGCHLD` at the waiter's wake, including delivery for a caught
+action. That continuation does not issue a supervisor signal token.
+
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use
 the ordinary event/namespace path. Signal stops themselves are not journaled;
