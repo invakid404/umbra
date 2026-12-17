@@ -542,9 +542,24 @@ The M1 mechanisms named in the tracker spec are all present:
 
     On master, Umbra swallowed the child-exit notice at the return gate, so
     the handler never ran and a shell could wait indefinitely (#499). Umbra
-    now delivers the notice. If the handler makes its own routed call before
-    the interrupted call resumes, Umbra stops the run with a clear refusal.
-    Routed Codex reaches this refusal (#508).
+    now delivers the notice.
+
+    The handler may make some calls of its own while a passthrough `close`
+    is interrupted (#508). A call is the handler's own only while the
+    handler runs: its frame chain reaches the kernel's signal trampoline
+    below the interrupted call's stack position. Umbra then sets the
+    interrupted call's window aside, answers the handler's call, restores
+    the window and resumes only that thread. These calls are answered:
+    `close`, a `wait4` that reaps an exited child, a `WNOHANG` wait on a
+    live child (0), a wait with no children (`ECHILD`), a host pipe
+    `write`, and an interposed `write` and `lseek` on a run file or its low
+    alias. Every other call ends the run before it is answered: opens, dups
+    and process creation, other interposed calls, a wait that would park,
+    any call while a `wait4` or a creation is interrupted, and another
+    `SIGCHLD` during the handler's call. A call made after a long jump out
+    of the handler, a call from a helper of the interrupted frame, and a
+    return to the interrupted frame with different registers still end the
+    run with the #507 refusal.
 
     The fallback still absorbs `SIGCHLD`, so notifications can be lost during
     ambiguous interrupts, internal work, unresolved entries, exec, teardown,
