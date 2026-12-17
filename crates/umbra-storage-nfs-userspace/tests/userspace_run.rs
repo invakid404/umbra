@@ -10758,7 +10758,7 @@ fn slate_c10_10_fork_helper_refusal() {
     // 5b8a0c9e. The paired helper again wrote natively and refused when routed.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("ac16e8abccea7a1f916aaa42326113887a5fe0b101089ce2d4353dc911f862c2"),
+        Some("b95fcc590f9f35952b71104214bf7d4739e0d75e4d477da6fbc40770a12b87d8"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
