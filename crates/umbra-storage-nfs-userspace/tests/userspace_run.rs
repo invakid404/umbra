@@ -19925,9 +19925,10 @@ fn park_pair(case: &str, refusal: Option<&str>) {
             assert!(forwarded.contains("routed: handler poll ready="));
         }
         for stream in [control.as_ref(), log.as_str()] {
-            assert!(stream.contains(
-                "routed: handler WNOHANG matched status=37 close=0 EBADF ECHILD mask restored"
-            ));
+            // The handler reaps the child. The fixture checks ECHILD on its next poll.
+            let mark =
+                "routed: handler WNOHANG matched status=37 close=0 EBADF ECHILD mask restored";
+            assert_eq!(stream.matches(mark).count(), 1, "{mark}");
         }
         assert_park_completion(&run, &host, port, root);
         return;
@@ -20076,6 +20077,7 @@ fn park_pair(case: &str, refusal: Option<&str>) {
             b"ABCD"
         );
     }
+    assert_eq!(log.matches("routed: finished ECHILD").count(), 1);
     assert_park_completion(&run, &host, port, root);
 }
 
@@ -20083,11 +20085,7 @@ fn park_pair(case: &str, refusal: Option<&str>) {
 fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
     assert_eq!(run.status, Some(0));
     assert_eq!(run.child_exit(), 0);
-    for mark in [
-        "routed: enrolled child=1",
-        "routed: retiring child=1",
-        "routed: finished ECHILD",
-    ] {
+    for mark in ["routed: enrolled child=1", "routed: retiring child=1"] {
         assert_eq!(run.stderr.matches(mark).count(), 1, "{mark}");
     }
     assert_no_nfs_mount(host, port, &[root], "after");
