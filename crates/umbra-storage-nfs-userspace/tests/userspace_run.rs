@@ -19915,6 +19915,11 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         b"seed\n"
     );
     if matches!(case, "ordinary_handler" | "seek" | "poll") {
+        if case == "poll" {
+            let (_, deferred) = log.split_once("routed: defer W25").unwrap();
+            let (_, forwarded) = deferred.split_once("routed: ordinary T14 pending=0").unwrap();
+            assert!(forwarded.contains("routed: handler poll ready="));
+        }
         for stream in [control.as_ref(), log.as_str()] {
             assert!(stream.contains(
                 "routed: handler WNOHANG matched status=37 close=0 EBADF ECHILD mask restored"

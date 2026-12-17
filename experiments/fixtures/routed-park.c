@@ -170,7 +170,8 @@ static void count_nested(int sig) {
     if (sig != SIGCHLD) { expired = 1; return; }
     int saved = errno;
     notices++;
-    if (expected_pid && !handler_pid) {
+    // A second notification must not hide a zero from the first poll.
+    if (expected_pid && notices == 1) {
         int status = 0;
         handler_pid = waitpid(expected_pid, &status, WNOHANG);
         handler_status = status;
