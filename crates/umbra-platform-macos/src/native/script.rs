@@ -383,8 +383,8 @@ impl MacosTraceBackend {
             match view {
                 ScriptView::Base => (),
                 ScriptView::ShadowNonScript if matches!(file, File::Missing) => {
-                    // Fall through to launch_path: only local development turns
-                    // a missing host path into ENOENT for the child.
+                    // A run-only non-script still requires strict preparation
+                    // in routed mode. Only local development returns ENOENT here.
                 }
                 ScriptView::Unverified => return Err(refusal("cannot verify launch path")),
                 ScriptView::Modified | ScriptView::ShadowNonScript => {
@@ -404,6 +404,9 @@ impl MacosTraceBackend {
             s.continue_run()
         };
         let source = Path::new(OsStr::from_bytes(path.as_bytes()));
+        if self.routed_group && view == ScriptView::Base && matches!(file, File::Missing) {
+            return answer(&mut self.sessions[index], regs, libc::ENOENT);
+        }
         if matches!(file, File::Missing | File::Image) {
             let twin = cache::launch_path(
                 source,
