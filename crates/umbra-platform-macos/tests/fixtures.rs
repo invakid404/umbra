@@ -501,8 +501,8 @@ fn argv0_check() {
 // ---------------------------------------------------------------------------
 // Multithreaded cases, on the dispatch paths `single_thread()` does not gate.
 //
-// Fork always checks for one thread. Park checks unless `park::admits`
-// permits a local wait. Neither kind of park opens a window until wake.
+// Fork always checks for one thread. Park can admit local waits or routed
+// waits with a verified sibling list. Neither opens a window until wake.
 //
 //   | arm            | gated | `Session::entry` | `Session::pending`          |
 //   |----------------|-------|------------------|-----------------------------|
