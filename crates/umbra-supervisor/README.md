@@ -203,10 +203,10 @@ During a routed parked wait, a signal to a running sibling still goes
 through the supervisor. The platform keeps parked callers out of the resume,
 queues stops during quiesce and closes delivery at shutdown. It handles the
 child's `SIGCHLD` when a saved waiter wakes or a sibling waits first. It
-delivers a caught signal with `SA_RESTART` on that continuation without a
-supervisor signal token. The platform refuses before answering if restart
-is off or the handler hits another syscall entry breakpoint while the wait
-is pending.
+delivers a caught signal with `SA_RESTART` and no `SA_SIGINFO` on that
+continuation without a supervisor signal token. The platform refuses before
+answering if the handler requests signal details, restart is off or the
+handler hits another syscall entry breakpoint while the wait is pending.
 
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use

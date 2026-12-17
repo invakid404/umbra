@@ -177,11 +177,11 @@ whole parent, a signal can be delayed until child exit and refused at the
 return window. In local development without interposition and in routed runs,
 a blocking `wait4` (syscall 7, positive direct child PID, zero options) can
 leave siblings running. For a routed wait with siblings, explicit `SIGCHLD`
-ignore, no-child-wait, an unknown action or a handler without `SA_RESTART`
-stops the run before the answer. A restarting handler requires a signal stop
-on the waiting thread before its wait can return. If the handler hits another
-syscall entry breakpoint while the wait is pending, the run stops before
-the wait answer.
+ignore, no-child-wait, an unknown action, `SA_SIGINFO` or a handler
+without `SA_RESTART` stops the run before the answer. An admitted handler
+requires a signal stop on the waiting thread before its wait can return.
+If the handler hits another syscall entry breakpoint while the wait is
+pending, the run stops before the wait answer.
 These are temporary limitations tracked by #284
 and its signal-progress follow-ups, not full native signal parity. Ctrl-C role
 protection and foreground SIGINT delivery remain slice 2 of #284; SIGINT keeps

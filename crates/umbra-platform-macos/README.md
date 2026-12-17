@@ -993,7 +993,9 @@ stops the run before the answer. Default needs no delivery.
 
 For a caught action the backend queries `sigaction` in the waiting thread's
 return window while siblings remain stopped. Without `SA_RESTART` it refuses
-before answering: a native wait can return `EINTR` in this case. Otherwise it
+before answering: a native wait can return `EINTR` in this case. It also
+refuses `SA_SIGINFO` before delivery because the handler can see
+`CLD_CONTINUED` for a child that exited. Otherwise it
 asks the waiting thread for its own Mach port and uses `__pthread_kill` to
 send `SIGCHLD` to that thread. A process signal can land on a held sibling.
 At the signal stop the backend releases the port reference, restores the

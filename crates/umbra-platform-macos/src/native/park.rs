@@ -240,7 +240,7 @@ impl Session {
         if !caught {
             return self.return_stop(thread, ReturnKind::Wait);
         }
-        // KERN_PROC_PID has no restart flag. Use the same single-thread
+        // KERN_PROC_PID lacks the handler flags. Use the same single-thread
         // return window to query sigaction(SIGCHLD, NULL, &old) in the
         // parent before executing the wait. Darwin SYS_sigaction is 46.
         let original = self.regs(thread)?;
@@ -272,8 +272,14 @@ impl Session {
             address + std::mem::offset_of!(libc::sigaction, sa_flags) as u64,
             &mut flags,
         )?;
-        if i32::from_ne_bytes(flags) & libc::SA_RESTART == 0 {
+        let flags = i32::from_ne_bytes(flags);
+        if flags & libc::SA_RESTART == 0 {
             return Err(unsupported("park: caught SIGCHLD without SA_RESTART"));
+        }
+        // The handler can see CLD_CONTINUED instead of CLD_EXITED even
+        // when the PID and status match. Stop before requesting delivery.
+        if flags & libc::SA_SIGINFO != 0 {
+            return Err(unsupported("park: caught SIGCHLD with SA_SIGINFO"));
         }
         // A process signal can land on a held sibling. Obtain the waiter's
         // own port name in the parent (Darwin thread_self_trap).
