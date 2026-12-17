@@ -2447,6 +2447,30 @@ pub(super) mod routed {
     }
     #[test]
     fn routed_park_signals() {
+        peer_case(|b, _| {
+            returning(b);
+            let err = b.stop(1, "W25".into(), false).unwrap_err();
+            assert!(err.to_string().contains("overlapping SIGCHLD"), "{err}");
+        });
+        // B's exit packet can trail A's return trap, with B's signal
+        // held on a sibling. Refuse before releasing A's answer.
+        peer_case(|b, p| {
+            returning(b);
+            packet(p, &context(4100));
+            packet(p, "OK");
+            packet(p, "OK");
+            match b.stop(0, "T05thread:7;".into(), false) {
+                Err(err) => assert!(err.to_string().contains("overlapping SIGCHLD"), "{err}"),
+                Ok(()) => {
+                    wire(p, "g;thread:7; z0,1004,4 Z0,1000,4 c");
+                    b.stop(1, "W25".into(), false).unwrap();
+                    packet(p, &context(8192));
+                    b.stop(0, "T14thread:8;".into(), false).unwrap();
+                    wire(p, "g;thread:8; c");
+                    panic!("released A before B's exit report and absorbed B's signal");
+                }
+            }
+        });
         // A's handler is in flight. B can stop either thread.
         for (pc, reporter) in [(8192, 7), (4100, 7), (8192, 8)] {
             peer_case(|b, p| {
