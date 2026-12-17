@@ -204,7 +204,8 @@ through the supervisor. The platform keeps parked callers out of the resume,
 queues stops during quiesce and closes delivery at shutdown. It handles the
 child's `SIGCHLD` when a saved waiter wakes or a sibling waits first. It
 delivers a caught signal with `SA_RESTART` on that continuation without a
-supervisor signal token. Without restart it refuses before answering.
+supervisor signal token. Without restart or if the handler enters another
+traced call, the platform refuses before answering the wait.
 
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use

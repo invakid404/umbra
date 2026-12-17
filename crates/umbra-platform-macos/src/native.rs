@@ -537,6 +537,8 @@ enum ReturnKind {
     /// A filesystem syscall whose result the caller observes as a SyscallExit.
     Syscall,
     Wait,
+    /// The routed waiter owns the return gate while its SIGCHLD handler runs.
+    WaitAfterSignal,
     WaiterPort {
         original: RegisterSet,
     },
@@ -1761,7 +1763,9 @@ impl Session {
         // untouched, and that is exactly the state that would make the pick
         // ambiguous. What establishes it is the **freeze**: the thread resumed at
         // the end of this function is the only one running, so nothing is left to
-        // reach `return_stop` and open a second window.
+        // reach `return_stop` and open a second window. The owner itself
+        // can run a SIGCHLD handler; the stop path rejects its reentry
+        // before dispatching another intercepted call.
         //
         // So the property is structural, and the assertion below is a tripwire
         // over that structure rather than its source. It is additive on purpose:
@@ -4288,7 +4292,7 @@ impl MacosTraceBackend {
             ReturnKind::AwaitChildSignal { .. } => {
                 return Err(unsupported("park: no SIGCHLD stop before wait answer"));
             }
-            ReturnKind::Wait => {
+            ReturnKind::Wait | ReturnKind::WaitAfterSignal => {
                 #[cfg(feature = "test-park-order")]
                 eprintln!(
                     "fork: return rearmed tid={} outcome={:?}",
@@ -4945,7 +4949,7 @@ impl MacosTraceBackend {
                 }
                 let wait = original.clone();
                 s.set_regs(thread, &wait)?;
-                s.pending.get_mut(&thread).unwrap().kind = ReturnKind::Wait;
+                s.pending.get_mut(&thread).unwrap().kind = ReturnKind::WaitAfterSignal;
                 s.returned_syscall = None;
                 s.stopped = false;
                 return s.rsp.send(&format!("vCont;C14:{:x}", thread.0.native_id));
@@ -5037,6 +5041,15 @@ impl MacosTraceBackend {
             return s.continue_absorbed();
         }
         if s.breaks.contains_key(&pc) {
+            // The wait's own gate was handled above. A handler entering
+            // another stub would replace the wait's saved breakpoint and
+            // gate, even for an ordinary close. Refuse before dispatch.
+            if s.pending
+                .get(&thread)
+                .is_some_and(|p| matches!(p.kind, ReturnKind::WaitAfterSignal))
+            {
+                return Err(unsupported("park: traced call during SIGCHLD handler"));
+            }
             #[cfg(feature = "signal-witness")]
             if !s.initial {
                 let phase = std::env::var("UMBRA_FIX284_PHASE").unwrap_or_default();
