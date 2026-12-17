@@ -537,7 +537,13 @@ enum ReturnKind {
     /// A filesystem syscall whose result the caller observes as a SyscallExit.
     Syscall,
     Wait,
-    AwaitChildSignal,
+    WaiterPort {
+        original: RegisterSet,
+    },
+    AwaitChildSignal {
+        original: RegisterSet,
+        port: u32,
+    },
     ChildAction {
         original: RegisterSet,
         address: u64,
@@ -4276,7 +4282,10 @@ impl MacosTraceBackend {
                     outcome: abi::outcome(&regs)?,
                 });
             }
-            ReturnKind::AwaitChildSignal => {
+            ReturnKind::WaiterPort { original } => {
+                return s.signal_waiter(thread, original, &regs);
+            }
+            ReturnKind::AwaitChildSignal { .. } => {
                 return Err(unsupported("park: no SIGCHLD stop before wait answer"));
             }
             ReturnKind::Wait => {
@@ -4915,13 +4924,31 @@ impl MacosTraceBackend {
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
         if signal == libc::SIGCHLD {
-            if let Some(window) = s.pending.get_mut(&thread) {
-                if matches!(window.kind, ReturnKind::AwaitChildSignal) {
-                    window.kind = ReturnKind::Wait;
-                    s.returned_syscall = None;
-                    s.stopped = false;
-                    return s.rsp.send(&format!("vCont;C14:{:x}", thread.0.native_id));
+            if let Some(Pending {
+                gate,
+                kind: ReturnKind::AwaitChildSignal { original, port },
+                ..
+            }) = s.pending.get(&thread)
+            {
+                if *gate != pc
+                    || !matches!(
+                        abi::outcome(&regs)?,
+                        OperationOutcome::Success { return_value: 0 }
+                    )
+                {
+                    return Err(unsupported("park: unexpected SIGCHLD during delivery"));
                 }
+                // SAFETY: release exactly the send right acquired in this
+                // stopped task by the waiter's thread_self_trap.
+                if unsafe { mach2::mach_port::mach_port_deallocate(s.task.0, *port) } != 0 {
+                    return Err(unsupported("park: could not release waiter port"));
+                }
+                let wait = original.clone();
+                s.set_regs(thread, &wait)?;
+                s.pending.get_mut(&thread).unwrap().kind = ReturnKind::Wait;
+                s.returned_syscall = None;
+                s.stopped = false;
+                return s.rsp.send(&format!("vCont;C14:{:x}", thread.0.native_id));
             }
         }
         if deliverable_signal(signal) {

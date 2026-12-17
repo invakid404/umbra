@@ -994,9 +994,11 @@ stops the run before the answer. Default needs no delivery.
 For a caught action the backend queries `sigaction` in the waiting thread's
 return window while siblings remain stopped. Without `SA_RESTART` it refuses
 before answering: a native wait can return `EINTR` in this case. Otherwise it
-restores the wait registers and sends `SIGCHLD` to the parent. Only the waiter
-runs. The backend forwards the signal once at that thread's signal stop. If
-the wait returns first, the run stops before giving the program an answer.
+asks the waiting thread for its own Mach port and uses `__pthread_kill` to
+send `SIGCHLD` to that thread. A process signal can land on a held sibling.
+At the signal stop the backend releases the port reference, restores the
+wait registers and forwards the signal once. If the signal stop is missing,
+the run stops before giving the program an answer.
 The check cannot detect a change reversed between stops.
 
 `WNOHANG` is mask value 1 — the least significant bit, not `1 << 1`. The

@@ -275,14 +275,38 @@ impl Session {
         if i32::from_ne_bytes(flags) & libc::SA_RESTART == 0 {
             return Err(unsupported("park: caught SIGCHLD without SA_RESTART"));
         }
-        self.set_regs(thread, &original)?;
-        // The query ended on a breakpoint, where a C14 continuation can
-        // lose the signal. Require a signal stop on the running waiter.
-        // SAFETY: the parent is stopped at its own query return gate.
-        if unsafe { libc::kill(self.id.0.native_id as i32, libc::SIGCHLD) } != 0 {
-            return Err(unsupported("park: could not send SIGCHLD"));
+        // A process signal can land on a held sibling. Obtain the waiter's
+        // own port name in the parent (Darwin thread_self_trap).
+        let mut query = original.clone();
+        set(&mut query, 16, (-27i64) as u64)?;
+        self.set_regs(thread, &query)?;
+        self.return_stop(thread, ReturnKind::WaiterPort { original })
+    }
+
+    pub(super) fn signal_waiter(
+        &mut self,
+        thread: ThreadId,
+        original: RegisterSet,
+        regs: &RegisterSet,
+    ) -> Result<()> {
+        let port = get(regs, 0)?;
+        if port == 0 || port >= u32::MAX as u64 {
+            return Err(unsupported("park: invalid waiter port"));
         }
-        self.return_stop(thread, ReturnKind::AwaitChildSignal)
+        // Darwin SYS___pthread_kill. Require the signal stop before the
+        // breakpoint so that the handler sees the restored wait registers.
+        let mut send = original.clone();
+        set(&mut send, 16, 328)?;
+        set(&mut send, 0, port)?;
+        set(&mut send, 1, libc::SIGCHLD as u64)?;
+        self.set_regs(thread, &send)?;
+        self.return_stop(
+            thread,
+            ReturnKind::AwaitChildSignal {
+                original,
+                port: port as u32,
+            },
+        )
     }
 }
 
