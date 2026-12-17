@@ -20027,6 +20027,18 @@ fn routed_park_competing() {
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
+fn routed_park_caught_close() {
+    park_pair("caught_close", Some("park: traced call during SIGCHLD handler"));
+    eprintln!("\nrouted: routed_park_caught_close verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_worker_close() {
+    park_pair("worker_close", Some("park: traced call during SIGCHLD handler"));
+    eprintln!("\nrouted: routed_park_worker_close verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
 fn routed_park_disposition() {
     for case in ["default", "caught", "worker", "change"] {
         park_pair(case, None);

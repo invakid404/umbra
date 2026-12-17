@@ -23,6 +23,7 @@ extern char **environ;
 static int gate[2], ack[2], fd;
 static const char *path, *mode;
 static volatile sig_atomic_t calls;
+static volatile sig_atomic_t close_in_handler;
 static _Thread_local volatile sig_atomic_t sibling, seen;
 static pid_t child, (*wait_call)(pid_t, int *, int, struct rusage *);
 static atomic_int wins, losses;
@@ -33,6 +34,7 @@ static int owners, files;
 static mach_port_t native_owner;
 
 static void handler(int sig) {
+    if (sig == SIGCHLD && close_in_handler && close(ack[1])) _exit(43);
     calls++;
     if (sig == SIGUSR1) seen = sibling;
 }
@@ -144,8 +146,10 @@ int main(int argc, char **v) {
     files = owners == 2 || !strcmp(mode, "exec_reply");
     if (single) CHECK(!pthread_sigmask(SIG_BLOCK, &set, NULL));
     CHECK(signal(SIGUSR1, handler) != SIG_ERR);
-    int off_main = !strcmp(mode, "worker");
-    int caught = off_main || !strcmp(mode, "caught");
+    int off_main = !strcmp(mode, "worker") || !strcmp(mode, "worker_close");
+    // The disposition cases do not use the acknowledgement pipe.
+    close_in_handler = !strcmp(mode, "caught_close") || !strcmp(mode, "worker_close");
+    int caught = off_main || !strcmp(mode, "caught") || close_in_handler;
     CHECK(signal(SIGCHLD, ignored ? SIG_IGN : caught ? handler : SIG_DFL) != SIG_ERR);
     if (!strcmp(mode, "interrupt")) {
         struct sigaction action = {0};
