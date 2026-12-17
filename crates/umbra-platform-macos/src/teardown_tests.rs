@@ -2427,6 +2427,8 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_sibling_first verified");
     }
     fn returning(b: &mut MacosTraceBackend) {
+        // The return register holds A (42); the remaining session is B.
+        b.sessions[1].id.0.native_id = 43;
         let thread = tid(7, 1);
         let s = &mut b.sessions[0];
         s.parked.remove(&thread).unwrap();

@@ -4204,6 +4204,18 @@ impl MacosTraceBackend {
                 None => return Ok(()),
             }
         }
+        // The parent's trap can overtake another child's exit report.
+        // Its SIGCHLD may be held on a sibling until after this gate.
+        if matches!(s.pending[&thread].kind, ReturnKind::WaitAfterSignal)
+            && self
+                .sessions
+                .iter()
+                .any(|child| child.parent == Some(index) && !child.done && !child.reaped)
+        {
+            return Err(unsupported(
+                "park: overlapping SIGCHLD cannot be excluded at wait return",
+            ));
+        }
         let pending = self.sessions[index].pending.remove(&thread).unwrap();
         let creation = pending.creation;
         let s = &mut self.sessions[index];
