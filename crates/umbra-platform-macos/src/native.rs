@@ -538,9 +538,7 @@ enum ReturnKind {
     Syscall,
     Wait,
     /// The routed waiter owns the return gate while its SIGCHLD handler runs.
-    WaitAfterSignal {
-        notify: bool,
-    },
+    WaitAfterSignal,
     WaiterPort {
         original: RegisterSet,
     },
@@ -4298,15 +4296,7 @@ impl MacosTraceBackend {
             ReturnKind::AwaitChildSignal { .. } => {
                 return Err(unsupported("park: no SIGCHLD stop before wait answer"));
             }
-            ReturnKind::WaitAfterSignal { notify: true }
-                if park::child_action(s.id.0.native_id as i32)? =>
-            {
-                // No owner signal stop. Run the checked delivery from the
-                // entry stub, then restore the answer at the gate, never
-                // executing the kernel wait a second time.
-                return s.query_child_action(thread, Some(pending.entry));
-            }
-            ReturnKind::Wait | ReturnKind::WaitAfterSignal { .. } => {
+            ReturnKind::Wait | ReturnKind::WaitAfterSignal => {
                 #[cfg(feature = "test-park-order")]
                 eprintln!(
                     "fork: return rearmed tid={} outcome={:?}",
@@ -4571,15 +4561,12 @@ impl MacosTraceBackend {
                     }
                     WaitPlan::Native => {
                         if self.routed_group && ready {
-                            let mut completions = children.iter().filter(|&&child| {
+                            let completion = children.iter().find(|&&child| {
                                 s.parked
                                     .values()
                                     .any(|w| w.child == child && w.ready && !w.handled)
                             });
-                            if let Some(&child) = completions.next() {
-                                if completions.next().is_some() {
-                                    return Err(unsupported("park: ambiguous child completion"));
-                                }
+                            if let Some(&child) = completion {
                                 return s.complete_child(thread, child);
                             }
                         }
@@ -4783,14 +4770,10 @@ impl MacosTraceBackend {
                         wait.ready = true;
                         selected = true;
                     }
-                    // A held sibling may own the process signal. Keep the
-                    // exit on the returning wait until delivery or its gate.
-                    if self.routed_group && !selected {
-                        for pending in parent.pending.values_mut() {
-                            if let ReturnKind::WaitAfterSignal { notify } = &mut pending.kind {
-                                *notify = true;
-                            }
-                        }
+                    if self.routed_group && parent.in_child_handler() {
+                        return Err(unsupported(
+                            "park: overlapping SIGCHLD: child exited during handler",
+                        ));
                     }
                     // With every thread parked there is no resume packet to
                     // produce a signal stop. Use the recorded exit instead.
@@ -4966,30 +4949,10 @@ impl MacosTraceBackend {
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
         if signal == libc::SIGCHLD {
-            // The selected wait has left `parked`, but its owner still
-            // holds the gate. Forward a further notification on that
-            // thread, even at the gate: only the trap finishes the wait.
-            if let Some(Pending {
-                kind: ReturnKind::WaitAfterSignal { notify },
-                ..
-            }) = s.pending.get_mut(&thread)
-            {
-                *notify = false;
-                s.returned_syscall = None;
-                s.stopped = false;
-                return s.rsp.send(&format!("vCont;C14:{:x}", thread.0.native_id));
-            }
-            // Another child can finish while the owner queries the action
-            // or port, sends the signal, or returns through the handler.
-            // A signal stop is neither an entry trap nor a completed send.
-            // Keep only this owner running; wake still checks the saved call.
-            if let Some(w) = s.parked.get(&thread).filter(|w| w.handler_sp.is_some()) {
-                // The selected exit gets a handler at wake. Otherwise defer
-                // this notification until the current handler returns.
-                if !w.ready && park::child_action(s.id.0.native_id as i32)? {
-                    s.parked.get_mut(&thread).unwrap().notify = true;
-                }
-                return s.continue_thread(thread);
+            // The process signal can stop a sibling while the owner runs
+            // the handler, including at the owner's return gate.
+            if self.routed_group && s.in_child_handler() {
+                return Err(unsupported("park: overlapping SIGCHLD during handler"));
             }
             if s.pending.get(&thread).is_some_and(|p| {
                 matches!(
@@ -5025,8 +4988,7 @@ impl MacosTraceBackend {
                     // executing wait4 while the sibling is held. ARM64 x31 is SP.
                     s.arm_handler_return(thread, &wait)?;
                 } else {
-                    s.pending.get_mut(&thread).unwrap().kind =
-                        ReturnKind::WaitAfterSignal { notify: false };
+                    s.pending.get_mut(&thread).unwrap().kind = ReturnKind::WaitAfterSignal;
                 }
                 s.returned_syscall = None;
                 s.stopped = false;
@@ -5035,12 +4997,7 @@ impl MacosTraceBackend {
             // Before the selected child exits, a SIGCHLD on any thread
             // belongs to another child. Defer delivery across a disarmed
             // return window, including a signal stop at the gate itself.
-            if self.routed_group
-                && !s.parked.is_empty()
-                && s.parked
-                    .get(&thread)
-                    .map_or_else(|| s.ready_waiter().is_none(), |w| !w.ready)
-            {
+            if self.routed_group && !s.parked.is_empty() && s.ready_waiter().is_none() {
                 if s.parked.contains_key(&thread) && !s.pending.contains_key(&thread) {
                     s.validate_park(thread, &regs)?;
                 }
@@ -5051,12 +5008,7 @@ impl MacosTraceBackend {
                     !s.pending.is_empty()
                 );
                 if park::child_action(s.id.0.native_id as i32)? {
-                    let owner = if s.parked.contains_key(&thread) {
-                        thread
-                    } else {
-                        *s.parked.keys().next().unwrap()
-                    };
-                    s.parked.get_mut(&owner).unwrap().notify = true;
+                    s.parked.values_mut().next().unwrap().notify = true;
                 }
                 return s.continue_absorbed();
             }
@@ -5157,7 +5109,7 @@ impl MacosTraceBackend {
             // gate, even for an ordinary close. Refuse before dispatch.
             if s.pending
                 .get(&thread)
-                .is_some_and(|p| matches!(p.kind, ReturnKind::WaitAfterSignal { .. }))
+                .is_some_and(|p| matches!(p.kind, ReturnKind::WaitAfterSignal))
             {
                 return Err(unsupported("park: traced call during SIGCHLD handler"));
             }

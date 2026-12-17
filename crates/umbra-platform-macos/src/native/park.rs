@@ -83,6 +83,14 @@ impl Session {
             .find_map(|(&thread, wait)| wait.ready.then_some(thread))
     }
 
+    pub(super) fn in_child_handler(&self) -> bool {
+        self.parked.values().any(|w| w.handler_sp.is_some())
+            || self
+                .pending
+                .values()
+                .any(|p| matches!(p.kind, ReturnKind::WaitAfterSignal))
+    }
+
     pub(super) fn can_wake(&self) -> bool {
         self.pending.is_empty()
             && self
@@ -98,6 +106,9 @@ impl Session {
     }
 
     pub(super) fn routed_siblings(&mut self, thread: ThreadId) -> Result<bool> {
+        if !self.parked.is_empty() {
+            return Err(unsupported("park: second parked owner"));
+        }
         let ids = self.park_threads(true)?;
         if ids.len() == 1 {
             return Ok(false);
@@ -248,7 +259,7 @@ impl Session {
         if !caught {
             return self.return_stop(thread, ReturnKind::Wait);
         }
-        self.query_child_action(thread, None)
+        self.query_child_action(thread)
     }
 
     // A different child exited. Use the same disposition checks and targeted
@@ -257,7 +268,7 @@ impl Session {
         let regs = self.regs(thread)?;
         self.validate_park(thread, &regs)?;
         self.parked.get_mut(&thread).unwrap().notify = false;
-        self.query_child_action(thread, None)
+        self.query_child_action(thread)
     }
 
     // Only the targeted send closes here. Exec drains the whole map because
@@ -274,20 +285,13 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn query_child_action(
-        &mut self,
-        thread: ThreadId,
-        entry: Option<u64>,
-    ) -> Result<()> {
+    fn query_child_action(&mut self, thread: ThreadId) -> Result<()> {
         // KERN_PROC_PID lacks the handler flags. Use the same single-thread
         // return window to query sigaction(SIGCHLD, NULL, &old) in the
         // parent without changing the saved wait or its answer. Darwin SYS_sigaction is 46.
         let original = self.regs(thread)?;
         let address = self.allocate(&[0; std::mem::size_of::<libc::sigaction>()])?;
         let mut query = original.clone();
-        if let Some(pc) = entry {
-            set(&mut query, PC, pc)?;
-        }
         set(&mut query, 16, 46)?;
         set(&mut query, 0, libc::SIGCHLD as u64)?;
         set(&mut query, 1, 0)?;

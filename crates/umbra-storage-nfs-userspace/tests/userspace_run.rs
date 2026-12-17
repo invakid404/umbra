@@ -19929,44 +19929,8 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         .lines()
         .find(|line| line.starts_with("routed: wins="))
         .unwrap();
-    if matches!(case, "all_parked" | "overlap" | "reverse") {
-        for trace in [control.as_ref(), log.as_str()] {
-            let tick = |label: &str| -> u64 {
-                trace
-                    .split_once(label)
-                    .unwrap()
-                    .1
-                    .split_whitespace()
-                    .next()
-                    .unwrap()
-                    .parse()
-                    .unwrap()
-            };
-            let a = tick("routed: leaving A ");
-            let start = tick("routed: handler start ");
-            let b = tick("routed: leaving B ");
-            if case == "reverse" {
-                assert!(a < start && start < b && b < tick(" end "));
-                assert!(b < tick(" last "));
-                continue;
-            }
-            assert!(b < start && start < a);
-            if case == "overlap" {
-                assert!(a < tick(" end "));
-            }
-        }
-        assert!(
-            log.rfind("routed: saved child=1").unwrap()
-                < log.find("routed: retiring child=2").unwrap()
-        );
-    } else {
-        assert!(log.contains(answer));
-    }
-    let owners = match case {
-        "single" => 0,
-        "competing" | "all_parked" => 2,
-        _ => 1,
-    };
+    assert!(log.contains(answer));
+    let owners = usize::from(case != "single");
     assert_eq!(log.matches("routed: saved child=1").count(), owners);
     assert_eq!(log.matches("fork: resume waiter tid=").count(), owners);
     assert_eq!(
@@ -20060,26 +20024,26 @@ fn routed_park_exec_reply() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_competing() {
-    park_pair("competing", None);
+    park_pair("competing", Some("second parked owner"));
     eprintln!("\nrouted: routed_park_competing verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_all_parked() {
-    park_pair("all_parked", None);
+    park_pair("all_parked", Some("second parked owner"));
     eprintln!("\nrouted: routed_park_all_parked verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_reverse() {
-    park_pair("reverse", None);
+    park_pair("reverse", Some("overlapping SIGCHLD"));
     eprintln!("\nrouted: routed_park_reverse verified");
 }
 
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_overlap() {
-    park_pair("overlap", None);
+    park_pair("overlap", Some("overlapping SIGCHLD"));
     eprintln!("\nrouted: routed_park_overlap verified");
 }
 #[cfg(feature = "test-routed-park")]
