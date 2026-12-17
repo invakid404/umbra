@@ -19927,10 +19927,36 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         .lines()
         .find(|line| line.starts_with("routed: wins="))
         .unwrap();
-    assert!(log.contains(answer));
+    if matches!(case, "all_parked" | "overlap") {
+        for trace in [control.as_ref(), log.as_str()] {
+            let tick = |label: &str| -> u64 {
+                trace
+                    .split_once(label)
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            let a = tick("routed: leaving A ");
+            let start = tick("routed: handler start ");
+            assert!(tick("routed: leaving B ") < start && start < a);
+            if case == "overlap" {
+                assert!(a < tick(" end "));
+            }
+        }
+        assert!(
+            log.rfind("routed: saved child=1").unwrap()
+                < log.find("routed: retiring child=2").unwrap()
+        );
+    } else {
+        assert!(log.contains(answer));
+    }
     let owners = match case {
         "single" => 0,
-        "competing" => 2,
+        "competing" | "all_parked" => 2,
         _ => 1,
     };
     assert_eq!(log.matches("routed: saved child=1").count(), owners);
@@ -20028,6 +20054,18 @@ fn routed_park_exec_reply() {
 fn routed_park_competing() {
     park_pair("competing", None);
     eprintln!("\nrouted: routed_park_competing verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_all_parked() {
+    park_pair("all_parked", None);
+    eprintln!("\nrouted: routed_park_all_parked verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_overlap() {
+    park_pair("overlap", None);
+    eprintln!("\nrouted: routed_park_overlap verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]

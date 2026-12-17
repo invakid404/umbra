@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <time.h>
 #include <pthread.h>
 #include <signal.h>
@@ -24,6 +25,10 @@ static int gate[2], ack[2], fd;
 static const char *path, *mode;
 static atomic_int calls;
 static pid_t second;
+static int all_parked, overlap;
+static uint64_t ticks;
+static atomic_ullong first, finished;
+static void *waiter(void *);
 static volatile sig_atomic_t close_in_handler;
 static _Thread_local volatile sig_atomic_t sibling, seen;
 static pid_t child, (*wait_call)(pid_t, int *, int, struct rusage *);
@@ -46,13 +51,22 @@ static void record_child(int sig, siginfo_t *info, void *context) {
 
 static void handler(int sig) {
     if (sig == SIGCHLD && close_in_handler && close(ack[1])) _exit(43);
+    if (all_parked || overlap) {
+        if (!atomic_fetch_add(&calls, 1)) {
+            first = mach_absolute_time();
+            // Keep the first handler active across A's exit without a syscall.
+            if (overlap) while (mach_absolute_time() - first < ticks * 2500) {}
+            finished = mach_absolute_time();
+        }
+        return;
+    }
     calls++;
     if (sig == SIGUSR1) seen = sibling;
 }
 
 static void *worker(void *arg) {
     sibling = 1;
-    for (int i = 0; i < owners; i++)
+    for (int i = 0; i < (all_parked ? 1 : owners); i++)
         while (!atomic_load(&slots[i].release)) {}
     if (native_owner) {
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -64,6 +78,12 @@ static void *worker(void *arg) {
             if (info.run_state == TH_STATE_WAITING) break;
             CHECK(clock_gettime_nsec_np(CLOCK_MONOTONIC) - start < 1000000000);
         }
+    }
+    if (all_parked || overlap) {
+        CHECK(write(gate[1], "A", 1) == 1 && write(ack[1], "B", 1) == 1);
+        if (all_parked) return waiter(&slots[1]);
+        while (!finished) {}
+        return NULL;
     }
     if (second) {
         CHECK(write(ack[1], "!", 1) == 1);
@@ -127,6 +147,9 @@ static void release_single(int sig) {
 
 int main(int argc, char **v) {
     alarm(50);
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    ticks = 1000000ULL * tb.denom / tb.numer;
     path = v[argc - 1];
     sigset_t set;
     sigemptyset(&set);
@@ -147,6 +170,15 @@ int main(int argc, char **v) {
         }
         if (!strcmp(v[1], "spawn")) {
             CHECK(read(r, b, 1) == 1);
+            if (b[0] == 'A' || b[0] == 'B') {
+                // The pair checks the actual order against the handler clock.
+                int race = !strcmp(v[5], "overlap");
+                unsigned ms = b[0] == 'A' ? (race ? 1200 : 3500) : (race ? 0 : 700);
+                uint64_t start = mach_absolute_time();
+                while (mach_absolute_time() - start < ticks * ms) {}
+                fprintf(stderr, "routed: leaving %c %llu\n", b[0], mach_absolute_time());
+                return 37;
+            }
             if (f < 0) return 37;
             v[1] = "exec";
             execve(v[0], v, environ);
@@ -163,14 +195,16 @@ int main(int argc, char **v) {
     mode = v[2];
     int single = !strcmp(mode, "single");
     int ignored = !strcmp(mode, "ignored"), no_wait = !strcmp(mode, "nocldwait");
-    owners = !strcmp(mode, "competing") ? 2 : 1;
-    files = owners == 2 || !strcmp(mode, "exec_reply");
+    all_parked = !strcmp(mode, "all_parked");
+    overlap = !strcmp(mode, "overlap");
+    owners = (all_parked || !strcmp(mode, "competing")) ? 2 : 1;
+    files = (owners == 2 && !all_parked) || !strcmp(mode, "exec_reply");
     if (single) CHECK(!pthread_sigmask(SIG_BLOCK, &set, NULL));
     CHECK(signal(SIGUSR1, handler) != SIG_ERR);
     int off_main = !strcmp(mode, "worker") || !strcmp(mode, "worker_close");
     // The disposition cases do not use the acknowledgement pipe.
     close_in_handler = !strcmp(mode, "caught_close") || !strcmp(mode, "worker_close");
-    int two = !strcmp(mode, "two");
+    int two = all_parked || overlap || !strcmp(mode, "two");
     int caught = two || off_main || !strcmp(mode, "caught") || close_in_handler;
     CHECK(signal(SIGCHLD, ignored ? SIG_IGN : caught ? handler : SIG_DFL) != SIG_ERR);
     if (!strcmp(mode, "siginfo")) {
@@ -209,7 +243,7 @@ int main(int argc, char **v) {
     }
     char r[16], a[16], f[16];
     sprintf(r, "%d", gate[0]); sprintf(a, "%d", ack[1]); sprintf(f, "%d", fd);
-    char *args[] = {v[0], single ? "single" : "spawn", r, a, f, "child", (char *)path, NULL};
+    char *args[] = {v[0], single ? "single" : "spawn", r, a, f, (char *)mode, (char *)path, NULL};
     CHECK(!posix_spawn(&child, v[0], NULL, NULL, args, environ));
     wait_call = dlsym(RTLD_DEFAULT, "__wait4");
     CHECK(wait_call);
@@ -217,9 +251,13 @@ int main(int argc, char **v) {
         // B waits on the unused acknowledgement pipe, independently of A.
         sprintf(r, "%d", ack[0]);
         CHECK(!posix_spawn(&second, v[0], NULL, NULL, args, environ));
+        sigemptyset(&set);
+        sigaddset(&set, SIGCHLD);
+        if (overlap) CHECK(!pthread_sigmask(SIG_BLOCK, &set, NULL));
         CHECK(!pthread_create(&t, NULL, worker, NULL));
+        if (overlap) CHECK(!pthread_sigmask(SIG_UNBLOCK, &set, NULL));
     }
-    if (owners == 2) CHECK(!pthread_create(&other, NULL, waiter, &slots[1]));
+    if (owners == 2 && !all_parked) CHECK(!pthread_create(&other, NULL, waiter, &slots[1]));
     fprintf(stderr, "routed: waiting child=%d fd=%d\n", child, fd);
     if (!strcmp(v[1], "native")) {
         if (single) CHECK(!kill(child, SIGUSR2));
@@ -231,7 +269,7 @@ int main(int argc, char **v) {
     } else {
         waiter(&slots[0]);
     }
-    if (owners == 2) CHECK(!pthread_join(other, NULL));
+    if (owners == 2 && !all_parked) CHECK(!pthread_join(other, NULL));
     if (!single) CHECK(!pthread_join(t, NULL));
     fprintf(stderr, "routed: wins=%d losses=%d handler=%d\n", wins, losses, calls);
     if (!strcmp(mode, "siginfo")) {
@@ -240,7 +278,12 @@ int main(int argc, char **v) {
         CHECK(sender == child && event == CLD_EXITED && exit_status == 37 && calls == 1);
     }
     CHECK(wins == !(ignored || no_wait) && losses == owners - wins);
-    CHECK(calls == two + (files || caught || !strcmp(mode, "change") ||
+    if (all_parked || overlap) {
+        int status = 0;
+        CHECK(wait_call(second, &status, 0, NULL) == second && status == 9472);
+        CHECK(first && finished && calls >= 2);
+        fprintf(stderr, "routed: handler start %llu end %llu\n", first, finished);
+    } else CHECK(calls == two + (files || caught || !strcmp(mode, "change") ||
                     !strcmp(mode, "interrupt")));
     CHECK(wait_call(child, NULL, 0, NULL) == -1 && errno == ECHILD);
     fprintf(stderr, "routed: finished ECHILD\n");
