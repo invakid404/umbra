@@ -5350,7 +5350,13 @@ impl MacosTraceBackend {
                 return s.continue_absorbed();
             }
         }
-        if signal == libc::SIGCHLD && s.handler_call.is_some() {
+        // While a handler call is set aside, only its own traps run: a
+        // SIGCHLD, or any other signal the tracee raised (not the
+        // platform's own interrupt), would be delivered outside the
+        // owner's window.
+        if s.handler_call.is_some()
+            && (signal == libc::SIGCHLD || (signal != libc::SIGTRAP && !interrupted))
+        {
             return Err(unsupported("signal stop during SIGCHLD handler call"));
         }
         let child = self.routed_group && signal == libc::SIGCHLD && s.parked.is_empty();
