@@ -1572,6 +1572,9 @@ impl Session {
             if !self.pending.is_empty() {
                 return Err(unsupported("park: return window busy"));
             }
+            if let Some((&owner, _)) = self.parked.iter().find(|(_, w)| w.notify) {
+                return self.notify_parked(owner);
+            }
             if self.ready_waiter().is_some() && self.can_wake() {
                 return Ok(());
             }
@@ -4949,10 +4952,47 @@ impl MacosTraceBackend {
                 }
                 let wait = original.clone();
                 s.set_regs(thread, &wait)?;
-                s.pending.get_mut(&thread).unwrap().kind = ReturnKind::WaitAfterSignal;
+                if s.parked.contains_key(&thread) {
+                    // Return to the armed entry after the handler, without
+                    // executing wait4 while the sibling is held. ARM64 x31 is SP.
+                    let pending = s.pending.remove(&thread).unwrap();
+                    s.remove_breakpoint(pending.gate)?;
+                    s.install_breakpoint(pending.entry, pending.entry_breakpoint)?;
+                    s.parked.get_mut(&thread).unwrap().handler_sp = Some(get(&wait, 31)?);
+                } else {
+                    s.pending.get_mut(&thread).unwrap().kind = ReturnKind::WaitAfterSignal;
+                }
                 s.returned_syscall = None;
                 s.stopped = false;
                 return s.rsp.send(&format!("vCont;C14:{:x}", thread.0.native_id));
+            }
+            // Before the selected child exits, a SIGCHLD on any thread
+            // belongs to another child. Defer delivery across a disarmed
+            // return window, including a signal stop at the gate itself.
+            if self.routed_group
+                && !s.parked.is_empty()
+                && s.parked
+                    .get(&thread)
+                    .map_or_else(|| s.ready_waiter().is_none(), |w| !w.ready)
+            {
+                if s.parked.contains_key(&thread) && !s.pending.contains_key(&thread) {
+                    s.validate_park(thread, &regs)?;
+                }
+                #[cfg(feature = "test-park-order")]
+                eprintln!(
+                    "routed: other SIGCHLD owner={} window={}",
+                    s.parked.contains_key(&thread),
+                    !s.pending.is_empty()
+                );
+                if park::child_action(s.id.0.native_id as i32)? {
+                    let owner = if s.parked.contains_key(&thread) {
+                        thread
+                    } else {
+                        *s.parked.keys().next().unwrap()
+                    };
+                    s.parked.get_mut(&owner).unwrap().notify = true;
+                }
+                return s.continue_absorbed();
             }
         }
         if deliverable_signal(signal) {
@@ -5034,7 +5074,12 @@ impl MacosTraceBackend {
         // A stopped parked owner is still at its armed entry. Dispatching it
         // again would either insert a duplicate or start a second kernel wait.
         if self.routed_group && s.parked.contains_key(&thread) {
-            if signal != libc::SIGCHLD && !(interrupted && signal == libc::SIGSTOP) {
+            if let Some(sp) = s.parked[&thread].handler_sp {
+                if signal != libc::SIGTRAP || get(&regs, 31)? != sp {
+                    return Err(unsupported("park: traced call during SIGCHLD handler"));
+                }
+                s.parked.get_mut(&thread).unwrap().handler_sp = None;
+            } else if signal != libc::SIGCHLD && !(interrupted && signal == libc::SIGSTOP) {
                 return Err(unsupported(format!("park: unexpected owner stop {signal}")));
             }
             s.validate_park(thread, &regs)?;
@@ -8543,17 +8588,18 @@ mod tests {
              this crate catches."
         );
         let body = body_of("fn stop(&mut self");
-        let (gate, rest) = body
+        let (notification, rest) = body.split_once("if deliverable_signal(signal)").unwrap();
+        let (gate, rest) = rest
             .split_once("if self.routed_group && s.parked.contains_key(&thread)")
             .unwrap();
         let (owner, other) = rest.split_once("if s.breaks.contains_key(&pc)").unwrap();
-        for path in [gate, owner, other] {
+        for path in [notification, gate, owner, other] {
             assert_eq!(path.matches("continue_absorbed()").count(), 1);
         }
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            3,
-            "gate, parked owner and other stops must resume through `continue_absorbed`, which \
+            4,
+            "notification, gate, parked owner and other stops must resume through `continue_absorbed`, which \
              keeps an open window's freeze"
         );
         assert_eq!(

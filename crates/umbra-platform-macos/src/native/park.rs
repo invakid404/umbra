@@ -13,6 +13,8 @@ pub(super) struct Wait {
     pub(super) child: usize,
     pub(super) ready: bool,
     pub(super) handled: bool,
+    pub(super) notify: bool,
+    pub(super) handler_sp: Option<u64>,
     pub(super) exec: u64,
     pub(super) call: [u64; 6],
 }
@@ -52,6 +54,8 @@ impl Session {
             child: *child,
             ready: false,
             handled: false,
+            notify: false,
+            handler_sp: None,
             exec: self.exec_generation,
             call: call(regs)?,
         };
@@ -81,6 +85,10 @@ impl Session {
 
     pub(super) fn can_wake(&self) -> bool {
         self.pending.is_empty()
+            && self
+                .parked
+                .values()
+                .all(|w| !w.notify && w.handler_sp.is_none())
             && self.returned_syscall.is_none()
             && self.entry.is_empty()
             && !self.signals.pending()
@@ -240,6 +248,19 @@ impl Session {
         if !caught {
             return self.return_stop(thread, ReturnKind::Wait);
         }
+        self.query_child_action(thread)
+    }
+
+    // A different child exited. Use the same disposition checks and targeted
+    // delivery, but keep the wait parked when its handler returns.
+    pub(super) fn notify_parked(&mut self, thread: ThreadId) -> Result<()> {
+        let regs = self.regs(thread)?;
+        self.validate_park(thread, &regs)?;
+        self.parked.get_mut(&thread).unwrap().notify = false;
+        self.query_child_action(thread)
+    }
+
+    fn query_child_action(&mut self, thread: ThreadId) -> Result<()> {
         // KERN_PROC_PID lacks the handler flags. Use the same single-thread
         // return window to query sigaction(SIGCHLD, NULL, &old) in the
         // parent before executing the wait. Darwin SYS_sigaction is 46.
@@ -433,10 +454,11 @@ pub(super) mod fixture {
 // Darwin arm64 SDK kinfo_proc (libc has no Apple definition). The kernel
 // sets p_sigignore for default SIGCHLD too. Explicit ignore and SA_NOCLDWAIT
 // set P_NOCLDWAIT, which removes the status needed for a native answer.
-fn child_action(pid: i32) -> Result<bool> {
+pub(super) fn child_action(pid: i32) -> Result<bool> {
     #[cfg(all(test, feature = "test-park-order"))]
-    if pid == i32::MAX {
-        return Ok(false);
+    if pid == i32::MAX || pid == i32::MAX - 2 {
+        // The peer uses synthetic PIDs for default and caught actions.
+        return Ok(pid == i32::MAX - 2);
     }
     #[cfg(feature = "test-park-order")]
     if fixture::selected() {

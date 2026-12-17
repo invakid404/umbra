@@ -2428,6 +2428,34 @@ pub(super) mod routed {
     }
     #[test]
     fn routed_park_signals() {
+        // Other child's signal on the sibling, both before and at its gate.
+        // Only the window owner can resume until the entry is armed again.
+        for pc in [8192, 8196] {
+            peer_case(|b, p| {
+                let s = &mut b.sessions[0];
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                let thread = tid(8, 1);
+                let entry_breakpoint = s.breaks[&4096].clone();
+                s.pending.insert(
+                    thread,
+                    Pending {
+                        thread,
+                        creation: None,
+                        entry: 8192,
+                        gate: 8196,
+                        entry_breakpoint,
+                        kind: ReturnKind::Syscall,
+                        hardware: false,
+                    },
+                );
+                packet(p, &context(pc));
+                b.stop(0, "T14thread:8;".into(), false).unwrap();
+                wire(p, "g;thread:8; vCont;c:8");
+                assert!(b.sessions[0].parked[&tid(7, 1)].notify);
+                assert!(b.sessions[0].pending.contains_key(&thread));
+                assert!(b.events.is_empty());
+            });
+        }
         peer_case(|b, p| {
             packet(p, &context(8192));
             b.stop(0, "T1ethread:8;".into(), false).unwrap();
