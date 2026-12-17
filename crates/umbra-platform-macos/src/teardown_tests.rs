@@ -50,6 +50,8 @@ fn session(pid: i32, rsp: Rsp) -> Session {
         live: Some(Box::new(LiveSession {
             script: None,
             returned_syscall: None,
+            delivered: None,
+            handler_call: None,
             device: None,
             _witness: crate::ownership::Witness::new(later_id.0.native_id, "body"),
             task,

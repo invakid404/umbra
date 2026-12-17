@@ -24,7 +24,7 @@ pub(crate) const INTERPOSE_OPEN: u64 = 1;
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
 const INTERPOSE_READ: u64 = 2;
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
-const INTERPOSE_WRITE: u64 = 3;
+pub(crate) const INTERPOSE_WRITE: u64 = 3;
 /// Operation code in x0 of an [`INTERPOSE_TRAP`]. Mirrors the C header.
 const INTERPOSE_CLOSE: u64 = 4;
 pub(crate) const INTERPOSE_FCHMOD: u64 = 15;

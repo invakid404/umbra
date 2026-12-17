@@ -20242,7 +20242,7 @@ handler_tests! {
     routed_park_nest_open_gate: "nest_open_gate", Some("handler call outside the served set");
     routed_park_nest_dup2_entry: "nest_dup2_entry", Some("handler call outside the served set");
     routed_park_nest_wait_owner_entry: "nest_wait_owner_entry", Some("handler call during a protected wait or creation");
-    routed_park_nest_spawn_gate: "nest_spawn_gate", Some(WRONG_RETURN);
+    routed_park_nest_spawn_gate: "nest_spawn_gate", Some("handler call outside the served set");
     routed_park_nest_wrong_return_entry: "nest_wrong_return_entry", Some(WRONG_RETURN);
     routed_park_nest_helper_entry: "nest_helper_entry", Some(WRONG_RETURN);
     routed_park_nest_write_gate: "nest_write_gate", None;
