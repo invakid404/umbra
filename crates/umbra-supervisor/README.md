@@ -202,8 +202,9 @@ session has no authority to sweep it.
 During a routed parked wait, a signal to a running sibling still goes
 through the supervisor. The platform keeps parked callers out of the resume,
 queues stops during quiesce and closes delivery at shutdown. It handles the
-child's `SIGCHLD` at the waiter's wake, including delivery for a caught
-action. That continuation does not issue a supervisor signal token.
+child's `SIGCHLD` when a saved waiter wakes or a sibling waits first. It
+delivers a caught signal with `SA_RESTART` on that continuation without a
+supervisor signal token. Without restart it refuses before answering.
 
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use

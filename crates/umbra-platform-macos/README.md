@@ -981,13 +981,21 @@ thread and image generation, PC, syscall and all four arguments against the
 saved wait. It checks again at wake. An unexpected owner stop or stale call
 ends the run. A pending return still runs only its own thread.
 
-At the first wake for an unreaped child the backend reads the parent's
-`KERN_PROC_PID` record. Darwin marks even default `SIGCHLD` as ignored.
-`P_NOCLDWAIT` distinguishes explicit ignore or no-child-wait; either setting,
-an ambiguous action or an unavailable record stops the run before the answer.
-For a caught action the backend delivers `SIGCHLD` on the waiter's continuation
-into the kernel wait. Default needs no delivery. The check observes the action
-at wake; it cannot detect a change reversed between stops.
+When a saved owner wakes or a sibling waits first for the completed child,
+the backend reads the parent's `KERN_PROC_PID` record. It handles completion
+once, even if the first wait fails. A wait matching multiple pending
+completions stops with an ambiguous child refusal. Darwin marks even default
+`SIGCHLD` as ignored. `P_NOCLDWAIT` distinguishes explicit ignore or
+no-child-wait; either setting, an ambiguous action or an unavailable record
+stops the run before the answer. Default needs no delivery.
+
+For a caught action the backend queries `sigaction` in the waiting thread's
+return window while siblings remain stopped. Without `SA_RESTART` it refuses
+before answering: a native wait can return `EINTR` in this case. Otherwise it
+restores the wait registers and sends `SIGCHLD` to the parent. Only the waiter
+runs. The backend forwards the signal once at that thread's signal stop. If
+the wait returns first, the run stops before giving the program an answer.
+The check cannot detect a change reversed between stops.
 
 `WNOHANG` is mask value 1 — the least significant bit, not `1 << 1`. The
 option register `x2` is truncated to 32 bits before it is read: arm64 leaves

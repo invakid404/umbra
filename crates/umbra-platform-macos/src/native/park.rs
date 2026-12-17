@@ -12,6 +12,7 @@ pub(super) fn admits(local: bool, number: u64, wanted: i32, options: u64) -> boo
 pub(super) struct Wait {
     pub(super) child: usize,
     pub(super) ready: bool,
+    pub(super) handled: bool,
     pub(super) exec: u64,
     pub(super) call: [u64; 6],
 }
@@ -50,6 +51,7 @@ impl Session {
         let wait = Wait {
             child: *child,
             ready: false,
+            handled: false,
             exec: self.exec_generation,
             call: call(regs)?,
         };
@@ -215,16 +217,72 @@ impl Session {
             {
                 return Err(unsupported("park: stale owner or disarmed entry"));
             }
-            // Competing waiters share one completion. The first successful
-            // kernel wait marks the child reaped before another owner runs.
-            let deliver = first && child_action(self.id.0.native_id as i32)?;
-            self.return_with_signal(selected, ReturnKind::Wait, deliver)?;
+            if first {
+                self.complete_child(selected, wait.child)?;
+            } else {
+                self.return_stop(selected, ReturnKind::Wait)?;
+            }
         } else {
             self.return_stop(selected, ReturnKind::Wait)?;
         }
         #[cfg(feature = "test-park-order")]
         eprintln!("fork: resume waiter tid={}", thread.0.native_id);
         Ok(())
+    }
+
+    // A sibling may reach the kernel before a saved owner. Handle the
+    // completion once, independently of which wait (if any) reaps the child.
+    pub(super) fn complete_child(&mut self, thread: ThreadId, child: usize) -> Result<()> {
+        let caught = child_action(self.id.0.native_id as i32)?;
+        for wait in self.parked.values_mut().filter(|w| w.child == child) {
+            wait.handled = true;
+        }
+        if !caught {
+            return self.return_stop(thread, ReturnKind::Wait);
+        }
+        // KERN_PROC_PID has no restart flag. Use the same single-thread
+        // return window to query sigaction(SIGCHLD, NULL, &old) in the
+        // parent before executing the wait. Darwin SYS_sigaction is 46.
+        let original = self.regs(thread)?;
+        let address = self.allocate(&[0; std::mem::size_of::<libc::sigaction>()])?;
+        let mut query = original.clone();
+        set(&mut query, 16, 46)?;
+        set(&mut query, 0, libc::SIGCHLD as u64)?;
+        set(&mut query, 1, 0)?;
+        set(&mut query, 2, address)?;
+        self.set_regs(thread, &query)?;
+        self.return_stop(thread, ReturnKind::ChildAction { original, address })
+    }
+
+    pub(super) fn finish_child_action(
+        &mut self,
+        thread: ThreadId,
+        original: RegisterSet,
+        address: u64,
+        regs: &RegisterSet,
+    ) -> Result<()> {
+        if !matches!(
+            abi::outcome(regs)?,
+            OperationOutcome::Success { return_value: 0 }
+        ) {
+            return Err(unsupported("park: SIGCHLD action unavailable"));
+        }
+        let mut flags = [0; 4];
+        self.task.read(
+            address + std::mem::offset_of!(libc::sigaction, sa_flags) as u64,
+            &mut flags,
+        )?;
+        if i32::from_ne_bytes(flags) & libc::SA_RESTART == 0 {
+            return Err(unsupported("park: caught SIGCHLD without SA_RESTART"));
+        }
+        self.set_regs(thread, &original)?;
+        // The query ended on a breakpoint, where a C14 continuation can
+        // lose the signal. Require a signal stop on the running waiter.
+        // SAFETY: the parent is stopped at its own query return gate.
+        if unsafe { libc::kill(self.id.0.native_id as i32, libc::SIGCHLD) } != 0 {
+            return Err(unsupported("park: could not send SIGCHLD"));
+        }
+        self.return_stop(thread, ReturnKind::AwaitChildSignal)
     }
 }
 
@@ -255,8 +313,7 @@ impl MacosTraceBackend {
             return Ok(false);
         }
         if s.stopped {
-            let child = s.parked[&thread].child;
-            let routed = self.routed_group.then(|| !self.sessions[child].reaped);
+            let routed = self.routed_group.then(|| !s.parked[&thread].handled);
             self.sessions[index].wake_waiter(thread, routed)?;
             return Ok(true);
         }

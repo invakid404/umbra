@@ -537,6 +537,11 @@ enum ReturnKind {
     /// A filesystem syscall whose result the caller observes as a SyscallExit.
     Syscall,
     Wait,
+    AwaitChildSignal,
+    ChildAction {
+        original: RegisterSet,
+        address: u64,
+    },
     Fork {
         restore: BTreeMap<u64, [u8; 4]>,
     },
@@ -1715,15 +1720,6 @@ impl Session {
     /// `svc` it is sitting on can run, plant the return gate at `pc + 4`, and
     /// resume that thread **alone**.
     fn return_stop(&mut self, thread: ThreadId, kind: ReturnKind) -> Result<()> {
-        self.return_with_signal(thread, kind, false)
-    }
-
-    fn return_with_signal(
-        &mut self,
-        thread: ThreadId,
-        kind: ReturnKind,
-        deliver_child: bool,
-    ) -> Result<()> {
         // **One intercepted syscall in flight per thread, asserted where it can
         // be violated rather than left implicit.**
         //
@@ -1873,13 +1869,6 @@ impl Session {
         #[cfg(feature = "test-park-order")]
         if park::fixture::pause(self, thread, &regs)? {
             return Ok(());
-        }
-        if deliver_child {
-            self.returned_syscall = None;
-            self.stopped = false;
-            return self
-                .rsp
-                .send(&format!("vCont;C14:{:x}", thread.0.native_id));
         }
         self.continue_thread(thread)
     }
@@ -4227,6 +4216,9 @@ impl MacosTraceBackend {
             s.set_regs(thread, &returned)?;
         }
         match pending.kind {
+            ReturnKind::ChildAction { original, address } => {
+                return s.finish_child_action(thread, original, address, &regs);
+            }
             ReturnKind::PackedSpawn => {
                 let outcome = abi::outcome(&regs)?;
                 let live = s.live.as_mut().expect("armed session resources");
@@ -4283,6 +4275,9 @@ impl MacosTraceBackend {
                     thread: pending.thread,
                     outcome: abi::outcome(&regs)?,
                 });
+            }
+            ReturnKind::AwaitChildSignal => {
+                return Err(unsupported("park: no SIGCHLD stop before wait answer"));
             }
             ReturnKind::Wait => {
                 #[cfg(feature = "test-park-order")]
@@ -4547,7 +4542,22 @@ impl MacosTraceBackend {
                             assert_eq!(unsafe { libc::kill(wanted, libc::SIGUSR2) }, 0);
                         }
                     }
-                    WaitPlan::Native => s.return_stop(thread, ReturnKind::Wait)?,
+                    WaitPlan::Native => {
+                        if self.routed_group && ready {
+                            let mut completions = children.iter().filter(|&&child| {
+                                s.parked
+                                    .values()
+                                    .any(|w| w.child == child && w.ready && !w.handled)
+                            });
+                            if let Some(&child) = completions.next() {
+                                if completions.next().is_some() {
+                                    return Err(unsupported("park: ambiguous child completion"));
+                                }
+                                return s.complete_child(thread, child);
+                            }
+                        }
+                        s.return_stop(thread, ReturnKind::Wait)?;
+                    }
                 }
             }
             Some(abi::Delivery::Exec) => {
@@ -4904,6 +4914,16 @@ impl MacosTraceBackend {
         let regs = s.regs(thread)?;
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
+        if signal == libc::SIGCHLD {
+            if let Some(window) = s.pending.get_mut(&thread) {
+                if matches!(window.kind, ReturnKind::AwaitChildSignal) {
+                    window.kind = ReturnKind::Wait;
+                    s.returned_syscall = None;
+                    s.stopped = false;
+                    return s.rsp.send(&format!("vCont;C14:{:x}", thread.0.native_id));
+                }
+            }
+        }
         if deliverable_signal(signal) {
             let refusal = if s.torn_down || s.signals.closed() {
                 Some("signal-during-teardown")
@@ -8445,16 +8465,16 @@ mod tests {
     /// Between `return_stop`'s `z0` and `finish_return`'s re-arm, the entry stub
     /// carries no breakpoint for the whole process, and a sibling that reaches it
     /// there walks straight through unmediated -- the `mt-write` escape. `stop`
-    /// absorbs two kinds of stop without opening a transaction: a transient
-    /// signal at the return gate, and a transient or attach signal anywhere else.
-    /// Both resume, and a bare `c` from either is that escape.
+    /// absorbs a transient at the return gate, a validated parked owner stop,
+    /// or a transient or attach signal elsewhere. A bare `c` at any of the
+    /// three sites is that escape.
     ///
     /// Like `the_gate_absorbs_sigchld_and_never_absorbs_sigsys`, this pins the
     /// decision and not the wiring, for the same reason: reaching the gate arm
     /// needs an asynchronous signal delivered at one exact PC, and nothing can
     /// make that happen on demand. `mt_write` covers the resume that *is*
     /// schedulable -- reverting `return_stop` to a bare `c` fails it -- but
-    /// neither absorb path is reachable from a test.
+    /// the two asynchronous paths still need this guard.
     ///
     /// **Both halves are asserted, because the call sites alone were not enough.**
     /// An earlier revision of this test checked only that `stop` routes through
@@ -8483,11 +8503,17 @@ mod tests {
              this crate catches."
         );
         let body = body_of("fn stop(&mut self");
+        let (gate, rest) = body
+            .split_once("if self.routed_group && s.parked.contains_key(&thread)")
+            .unwrap();
+        let (owner, other) = rest.split_once("if s.breaks.contains_key(&pc)").unwrap();
+        for path in [gate, owner, other] {
+            assert_eq!(path.matches("continue_absorbed()").count(), 1);
+        }
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            2,
-            "`stop` absorbs a transient signal at the return gate and one away \
-             from it, and both must resume through `continue_absorbed`, which \
+            3,
+            "gate, parked owner and other stops must resume through `continue_absorbed`, which \
              keeps an open window's freeze"
         );
         assert_eq!(
