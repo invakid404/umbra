@@ -2077,8 +2077,10 @@ fn interrupted_wait() -> (TestChild, MacosTraceBackend, std::net::TcpStream) {
     // Quiesce can terminate the task on error. Use the synthetic null
     // right, never the test process's own right from the session helper.
     s.task = Arc::new(Task(0, None, None));
-    let mut wait = park::Wait::default();
-    wait.ready = true;
+    let wait = park::Wait {
+        ready: true,
+        ..Default::default()
+    };
     s.parked.insert(tid(7, 1), wait);
     let mut backend = MacosTraceBackend::default();
     backend.sessions.push(s);
@@ -2225,4 +2227,754 @@ fn expired_wake_after_drain() {
         }
     }
     assert!(passed, "fork: cleanup lost a decoded reply");
+}
+
+#[cfg(feature = "test-park-order")]
+pub(super) mod routed {
+    use super::*;
+
+    pub(in crate::native) fn admission() {
+        for (pages, path) in [
+            ("m7", "single"),
+            ("m7,8 l", "siblings"),
+            ("m8,9 m7 l", "siblings"),
+            ("m7,0", "refuse"),
+            ("m7,7", "refuse"),
+            ("m7,8 m8", "refuse"),
+            ("m8,9 l", "refuse"),
+            ("m7,8 E01", "refuse"),
+            ("m7,?", "refuse"),
+            ("l", "refuse"),
+            ("m7,8 m0", "refuse"),
+            ("m7,8 m?", "refuse"),
+            ("incomplete", "refuse"),
+        ] {
+            peer_case(|b, p| {
+                let t = tid(7, 1);
+                let s = &mut b.sessions[0];
+                s.parked.clear();
+                s.thread = t;
+                s.stopped = true;
+                if pages == "incomplete" {
+                    packet(p, "m7,8");
+                    for id in 9..=72 {
+                        packet(p, &format!("m{id:x}"));
+                    }
+                } else {
+                    for page in pages.split_whitespace() {
+                        packet(p, page);
+                    }
+                }
+                if path == "siblings" {
+                    actions(p);
+                }
+                // Base reads registers again for its one-thread diagnostic.
+                packet(p, &context(4096));
+                let regs =
+                    RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
+                        .unwrap();
+                let result = b.intercept(0, t, regs);
+                let s = &b.sessions[0];
+                eprintln!(
+                    "routed: pages={pages} expected={path} result={result:?} saved={} waiting={}",
+                    s.parked.len(),
+                    s.waiting.len()
+                );
+                assert_eq!(s.waiting.len(), usize::from(path == "single"));
+                assert_eq!(s.parked.len(), usize::from(path == "siblings"));
+                assert_eq!(s.stopped, path != "siblings");
+                assert!(s.pending.is_empty());
+                assert_eq!(result.is_err(), path == "refuse");
+            });
+        }
+    }
+
+    fn context(pc: u64) -> String {
+        let mut a = [0u64; 34];
+        a[PC] = pc;
+        a[16] = 7;
+        a[0] = 42;
+        rsp::hex(&a.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+    }
+    fn peer_case(f: impl FnOnce(&mut MacosTraceBackend, &mut std::net::TcpStream)) {
+        let (rsp, mut p) = Rsp::retirement_test_pair();
+        p.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut b = MacosTraceBackend::default();
+        b.routed_group = true;
+        let mut s = session(i32::MAX, rsp);
+        s.task = Arc::new(Task(0, None, None));
+        s.registers.extend((0..34).map(|i| (i * 8, 8)));
+        s.breaks.insert(
+            4096,
+            Breakpoint {
+                original: [1, 16, 0, 212],
+                interposer: false,
+            },
+        );
+        let w = park::Wait {
+            child: 1,
+            call: [4096, 7, 42, 0, 0, 0],
+            ..Default::default()
+        };
+        s.parked.insert(tid(7, 1), w);
+        b.sessions.push(s);
+        let (r, _peer) = Rsp::retirement_test_pair();
+        let mut c = session(42, r);
+        c.parent = Some(0);
+        c.stopped = true;
+        c.torn_down = true;
+        b.sessions.push(c);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut b, &mut p)));
+        for s in &mut b.sessions {
+            s.torn_down = true;
+        }
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+    }
+    fn actions(p: &mut std::net::TcpStream) {
+        packet(p, "m7,8");
+        packet(p, "l");
+    }
+    fn wire(p: &mut std::net::TcpStream, expected: &str) {
+        let mut bytes = Vec::new();
+        for body in expected.split(' ') {
+            if body == "!" {
+                bytes.push(3);
+                continue;
+            }
+            let sum = body.bytes().fold(0u8, u8::wrapping_add);
+            write!(bytes, "${body}#{sum:02x}").unwrap();
+        }
+        let mut got = vec![0; bytes.len()];
+        p.read_exact(&mut got).unwrap();
+        assert_eq!(got, bytes);
+        eprintln!("routed: wire {expected}");
+    }
+    fn wake(b: &mut MacosTraceBackend, p: &mut std::net::TcpStream, stop: &str) {
+        b.sessions[1].done = true;
+        b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().ready = true;
+        assert!(!b.service_waiters(0).unwrap());
+        assert!(!b.service_waiters(0).unwrap());
+        wire(p, "!");
+        packet(p, stop);
+        if stop.starts_with("T14") {
+            packet(p, stop);
+        }
+        packet(p, &context(4096));
+        let s = &mut b.sessions[0];
+        let reply = s.rsp.poll(Duration::from_secs(1)).unwrap().unwrap();
+        assert!(s.wake_deadline.take().is_some());
+        b.stop(0, reply, true).unwrap();
+        wire(p, "g;thread:7;");
+        assert!(
+            b.sessions[0].stopped
+                && b.sessions[0].parked.len() == 1
+                && b.sessions[0].pending.is_empty()
+        );
+    }
+    #[test]
+    fn routed_park_owner_before_ready() {
+        peer_case(|b, p| {
+            packet(p, &context(4096));
+            actions(p);
+            b.stop(0, "T14thread:7;".into(), false).unwrap();
+            wire(p, "g;thread:7; qfThreadInfo qsThreadInfo vCont;c:8");
+            wake(b, p, "T11thread:7;");
+        });
+        eprintln!("\nrouted: routed_park_owner_before_ready verified");
+    }
+    #[test]
+    fn routed_park_owner_after_ready() {
+        peer_case(|b, p| wake(b, p, "T14thread:7;"));
+        eprintln!("\nrouted: routed_park_owner_after_ready verified");
+    }
+    #[test]
+    fn routed_park_quiesce() {
+        peer_case(|b, p| {
+            packet(p, "T11thread:7;");
+            b.quiesce(ProcessHandle(b.sessions[0].id)).unwrap();
+            wire(p, "!");
+            let (i, r) = b.quiesced_stops.pop_front().unwrap();
+            packet(p, &context(4096));
+            actions(p);
+            b.stop(i, r, true).unwrap();
+            wire(p, "g;thread:7; qfThreadInfo qsThreadInfo vCont;c:8");
+            wake(b, p, "T11thread:7;");
+        });
+        eprintln!("\nrouted: routed_park_quiesce verified");
+    }
+    #[test]
+    fn routed_park_sibling_first() {
+        peer_case(|b, p| {
+            wake(b, p, "T11thread:7;");
+            // A sibling's wait trap wins dispatch before the saved owner.
+            // No process has this PID, so the action read must refuse before
+            // the sibling can start a kernel wait, even for WNOHANG.
+            b.sessions[0].id.0.native_id = (i32::MAX - 1) as u64;
+            let mut regs =
+                RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
+                    .unwrap();
+            set(&mut regs, 2, libc::WNOHANG as u64).unwrap();
+            packet(p, &context(4096));
+            let err = b.intercept(0, tid(8, 1), regs).unwrap_err();
+            assert!(
+                err.to_string().contains("SIGCHLD action unavailable"),
+                "{err}"
+            );
+            assert!(b.sessions[0].pending.is_empty() && b.sessions[0].stopped);
+        });
+        eprintln!("\nrouted: routed_park_sibling_first verified");
+    }
+    fn returning(b: &mut MacosTraceBackend) {
+        // The return register holds A (42); the remaining session is B.
+        b.sessions[1].id.0.native_id = 43;
+        let thread = tid(7, 1);
+        let s = &mut b.sessions[0];
+        s.parked.remove(&thread).unwrap();
+        let entry_breakpoint = s.breaks.remove(&4096).unwrap();
+        s.breaks.insert(4100, entry_breakpoint.clone());
+        s.pending.insert(
+            thread,
+            Pending {
+                thread,
+                creation: None,
+                entry: 4096,
+                gate: 4100,
+                entry_breakpoint,
+                kind: ReturnKind::WaitAfterSignal { handler_sp: None },
+                hardware: false,
+            },
+        );
+    }
+    #[test]
+    fn routed_park_handler_stop() {
+        peer_case(|b, p| {
+            b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+            packet(p, &context(8192));
+            actions(p);
+            let err = b.stop(0, "T05thread:8;".into(), false).unwrap_err();
+            assert!(
+                err.to_string().contains("sibling resume during SIGCHLD"),
+                "{err}"
+            );
+        });
+        eprintln!("\nrouted: routed_park_handler_stop verified");
+    }
+
+    #[test]
+    fn routed_park_nested_wait() {
+        for nested in [true, false] {
+            peer_case(|b, p| {
+                returning(b);
+                let thread = tid(7, 1);
+                let s = &mut b.sessions[0];
+                // SAFETY: take two extra send references, one for Task and
+                // one for the targeted delivery's deallocation.
+                let port = unsafe {
+                    let port = mach_task_self();
+                    assert_eq!(
+                        mach2::mach_port::mach_port_mod_refs(
+                            port,
+                            port,
+                            mach2::port::MACH_PORT_RIGHT_SEND,
+                            2
+                        ),
+                        0
+                    );
+                    port
+                };
+                s.task = Arc::new(Task(port, None, None));
+                let original =
+                    RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
+                        .unwrap();
+                s.pending.get_mut(&thread).unwrap().kind =
+                    ReturnKind::AwaitChildSignal { original, port };
+                let mut sent = rsp::unhex(&context(4100)).unwrap();
+                sent[..8].fill(0);
+                packet(p, &rsp::hex(&sent));
+                packet(p, &context(4096));
+                packet(p, "OK");
+                b.stop(0, "T14thread:7;".into(), false).unwrap();
+                assert!(
+                    b.sessions[0].breaks.contains_key(&4096),
+                    "handler can enter wait4 untraced"
+                );
+                wire(p, "g;thread:7; g;thread:7; Z0,1000,4 vCont;C14:7");
+                let mut call = rsp::unhex(&context(4096)).unwrap();
+                if nested {
+                    call[31 * 8] = 64;
+                }
+                packet(p, &rsp::hex(&call));
+                packet(p, "OK");
+                let result = b.stop(0, "T05thread:7;".into(), false);
+                if nested {
+                    assert!(result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("traced call during SIGCHLD"));
+                } else {
+                    result.unwrap();
+                    wire(p, "g;thread:7; z0,1000,4 vCont;c:7");
+                }
+            });
+        }
+        eprintln!("\nrouted: routed_park_nested_wait verified");
+    }
+
+    #[test]
+    fn routed_park_signals() {
+        // The last sibling can exit after the park. With only the owner
+        // left, B's exit report must trigger the action check by itself.
+        peer_case(|b, p| {
+            let s = &mut b.sessions[0];
+            s.stopped = true;
+            s.parked.get_mut(&tid(7, 1)).unwrap().child = 2;
+            s.id.0.native_id = (i32::MAX - 1) as u64;
+            packet(p, "m7");
+            packet(p, "l");
+            let err = b.stop(1, "W25".into(), false).unwrap_err();
+            assert!(
+                err.to_string().contains("SIGCHLD action unavailable"),
+                "{err}"
+            );
+            wire(p, "qfThreadInfo qsThreadInfo");
+        });
+        peer_case(|b, _| {
+            returning(b);
+            let err = b.stop(1, "W25".into(), false).unwrap_err();
+            assert!(err.to_string().contains("overlapping SIGCHLD"), "{err}");
+        });
+        // B's exit packet can trail A's return trap, with B's signal
+        // held on a sibling. Refuse before releasing A's answer.
+        peer_case(|b, p| {
+            returning(b);
+            packet(p, &context(4100));
+            packet(p, "OK");
+            packet(p, "OK");
+            match b.stop(0, "T05thread:7;".into(), false) {
+                Err(err) => assert!(err.to_string().contains("overlapping SIGCHLD"), "{err}"),
+                Ok(()) => {
+                    wire(p, "g;thread:7; z0,1004,4 Z0,1000,4 c");
+                    b.stop(1, "W25".into(), false).unwrap();
+                    packet(p, &context(8192));
+                    b.stop(0, "T14thread:8;".into(), false).unwrap();
+                    wire(p, "g;thread:8; c");
+                    panic!("released A before B's exit report and absorbed B's signal");
+                }
+            }
+        });
+        // A's handler is in flight. B can stop either thread.
+        for (pc, reporter) in [(8192, 7), (4100, 7), (8192, 8)] {
+            peer_case(|b, p| {
+                returning(b);
+                packet(p, &context(pc));
+                let err = b
+                    .stop(0, format!("T14thread:{reporter};"), false)
+                    .unwrap_err();
+                assert!(err.to_string().contains("overlapping SIGCHLD"), "{err}");
+                assert!(!b.sessions[0].pending.is_empty());
+            });
+        }
+        // A completion before the targeted send reaches its gate must not
+        // finish the window or resume siblings. The handler is still ahead.
+        for (stage, pc) in [(0, 4096), (0, 4100), (1, 4096), (1, 4100), (2, 4096)] {
+            peer_case(|b, p| {
+                let thread = tid(7, 1);
+                let s = &mut b.sessions[0];
+                let original =
+                    RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
+                        .unwrap();
+                let kind = match stage {
+                    0 => ReturnKind::ChildAction {
+                        original,
+                        address: 0,
+                    },
+                    1 => ReturnKind::WaiterPort { original },
+                    _ => ReturnKind::AwaitChildSignal { original, port: 1 },
+                };
+                let entry_breakpoint = s.breaks.remove(&4096).unwrap();
+                s.pending.insert(
+                    thread,
+                    Pending {
+                        thread,
+                        creation: None,
+                        entry: 4096,
+                        gate: 4100,
+                        entry_breakpoint,
+                        kind,
+                        hardware: false,
+                    },
+                );
+                s.parked.get_mut(&thread).unwrap().ready = true;
+                packet(p, &context(pc));
+                b.stop(0, "T14thread:7;".into(), false).unwrap();
+                wire(p, "g;thread:7; vCont;c:7");
+                assert!(b.sessions[0].pending.contains_key(&thread));
+                assert!(!b.sessions[0].can_wake());
+            });
+        }
+        // A different child's handler returns to the parked entry.
+        for reporter in [7, 8] {
+            peer_case(|b, p| {
+                let w = b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap();
+                w.handler_sp = Some(64);
+                packet(p, &context(8192));
+                let err = b
+                    .stop(0, format!("T14thread:{reporter};"), false)
+                    .unwrap_err();
+                assert!(err.to_string().contains("overlapping SIGCHLD"), "{err}");
+            });
+        }
+        // Other child's signal on the sibling, both before and at its gate.
+        // Only the window owner can resume until the entry is armed again.
+        for pc in [8192, 8196] {
+            peer_case(|b, p| {
+                let s = &mut b.sessions[0];
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                let thread = tid(8, 1);
+                let entry_breakpoint = s.breaks[&4096].clone();
+                s.pending.insert(
+                    thread,
+                    Pending {
+                        thread,
+                        creation: None,
+                        entry: 8192,
+                        gate: 8196,
+                        entry_breakpoint,
+                        kind: ReturnKind::Syscall,
+                        hardware: false,
+                    },
+                );
+                packet(p, &context(pc));
+                b.stop(0, "T14thread:8;".into(), false).unwrap();
+                wire(p, "g;thread:8; vCont;c:8");
+                assert!(b.sessions[0].parked[&tid(7, 1)].notify);
+                assert!(b.sessions[0].pending.contains_key(&thread));
+                assert!(b.events.is_empty());
+            });
+        }
+        peer_case(|b, p| {
+            packet(p, &context(8192));
+            b.stop(0, "T1ethread:8;".into(), false).unwrap();
+            let Some(TraceEvent::Signal {
+                thread,
+                signal,
+                token,
+                ..
+            }) = b.events.pop_front()
+            else {
+                panic!()
+            };
+            b.sessions[1].done = true;
+            b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().ready = true;
+            assert!(!b.service_waiters(0).unwrap());
+            actions(p);
+            b.resume(ResumeCommand {
+                thread,
+                signal: Some(signal),
+                mode: ResumeMode::Signal(token),
+            })
+            .unwrap();
+            wire(p, "g;thread:8; qfThreadInfo qsThreadInfo vCont;C1e:8");
+            wake(b, p, "T11thread:7;");
+        });
+        for mode in ["wake", "quiesce", "entry"] {
+            peer_case(|b, p| {
+                let mut r = "T1ethread:7;".to_string();
+                if mode == "wake" {
+                    b.sessions[1].done = true;
+                    b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().ready = true;
+                    b.service_waiters(0).unwrap();
+                    packet(p, &r);
+                    let s = &mut b.sessions[0];
+                    r = s.rsp.poll(Duration::from_secs(1)).unwrap().unwrap();
+                    assert!(s.wake_deadline.take().is_some());
+                }
+                if mode == "quiesce" {
+                    packet(p, &r);
+                    b.quiesce(ProcessHandle(b.sessions[0].id)).unwrap();
+                    r = b.quiesced_stops.pop_front().unwrap().1;
+                }
+                packet(p, &context(4096));
+                let err = b.stop(0, r, mode != "entry").unwrap_err();
+                assert!(err.to_string().contains(if mode == "entry" {
+                    "signal-at-syscall-entry"
+                } else {
+                    "ambiguous-interrupt-signal"
+                }));
+                assert!(b.events.is_empty() && !b.sessions[0].signals.pending());
+                eprintln!("routed: {mode} {err} zero delivery");
+            });
+        }
+        eprintln!("\nrouted: routed_park_signals verified");
+    }
+
+    #[test]
+    fn routed_park_window() {
+        peer_case(|b, p| {
+            let site = [0xd4001001u32, 0];
+            let pc = site.as_ptr() as u64;
+            let a = tid(7, 1);
+            let t = tid(8, 1);
+            let bp = Breakpoint {
+                original: [1, 16, 0, 212],
+                interposer: false,
+            };
+            b.sessions[1].done = true;
+            let s = &mut b.sessions[0];
+            s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            s.breaks.remove(&4096);
+            s.breaks.insert(pc, bp.clone());
+            s.breaks.insert(8196, bp.clone());
+            let w = s.parked.get_mut(&a).unwrap();
+            w.ready = true;
+            w.call[0] = pc;
+            let saved = w.call;
+            s.pending.insert(
+                t,
+                Pending {
+                    thread: t,
+                    creation: None,
+                    entry: 8192,
+                    gate: 8196,
+                    entry_breakpoint: bp,
+                    kind: ReturnKind::Syscall,
+                    hardware: false,
+                },
+            );
+            let mut file = std::io::Cursor::new(Vec::new());
+            file.write_all(b"AB").unwrap();
+            packet(p, &context(pc));
+            b.stop(0, "T14thread:7;".into(), false).unwrap();
+            wire(p, "g;thread:7; vCont;c:8");
+            assert_eq!(b.sessions[0].parked[&a].call, saved);
+            assert_eq!(b.sessions[0].pending[&t].thread, t);
+            assert!(!b.service_waiters(0).unwrap());
+            let mut ret = context(8196);
+            ret.replace_range(0..2, "01");
+            packet(p, &ret);
+            packet(p, "OK");
+            packet(p, "OK");
+            b.stop(0, "T05thread:8;".into(), false).unwrap();
+            wire(p, "g;thread:8; z0,2004,4 Z0,2000,4");
+            let Some(TraceEvent::SyscallExit {
+                thread,
+                outcome: OperationOutcome::Success { return_value },
+                ..
+            }) = b.events.pop_front()
+            else {
+                panic!()
+            };
+            assert_eq!(thread, t);
+            assert_eq!(return_value, 1);
+            assert!(b.events.is_empty());
+            assert!(!b.service_waiters(0).unwrap());
+            file.write_all(&b"C"[..return_value as usize]).unwrap();
+            assert_eq!(file.position(), 3);
+            assert_eq!(file.get_ref(), b"ABC");
+            b.resume(ResumeCommand {
+                thread: t,
+                signal: None,
+                mode: ResumeMode::Continue,
+            })
+            .unwrap();
+            assert!(b.sessions[0].stopped);
+            for _ in 0..2 {
+                packet(p, &context(pc));
+            }
+            packet(p, "OK");
+            packet(p, "OK");
+            assert!(b.service_waiters(0).unwrap());
+            assert!(!b.service_waiters(0).unwrap());
+            wire(
+                p,
+                &format!(
+                    "g;thread:7; g;thread:7; z0,{pc:x},4 Z0,{:x},4 vCont;c:7",
+                    pc + 4
+                ),
+            );
+            assert!(b.sessions[0].parked.is_empty());
+            assert_eq!(b.sessions[0].pending.len(), 1);
+            assert_eq!(b.sessions[0].pending[&a].thread, a);
+            std::hint::black_box(site);
+            eprintln!("routed: window reply=8 count=1 model=ABC offset=3 wake=7 once");
+        });
+        eprintln!("\nrouted: routed_park_window verified");
+    }
+    #[test]
+    fn routed_park_closure() {
+        let (mut child, mut b, mut p) = interrupted_wait();
+        b.routed_group = true;
+        let s = &mut b.sessions[0];
+        packet(&mut p, "T11thread:7;");
+        let _ = s.rsp.poll(Duration::from_secs(1)).unwrap().unwrap();
+        s.wake_deadline.take();
+        s.stopped = true;
+        s.thread = tid(8, 1);
+        let thread = s.thread;
+        let signal = libc::SIGUSR1;
+        let token = s
+            .signals
+            .issue(s.id, thread, s.exec_generation, signal)
+            .unwrap();
+        assert!(s.signals.pending());
+        b.begin_shutdown(Default::default()).unwrap();
+        assert!(b.sessions[0].signals.closed() && !b.sessions[0].signals.pending());
+        let err = b
+            .resume(ResumeCommand {
+                thread,
+                signal: Some(signal),
+                mode: ResumeMode::Signal(token),
+            })
+            .unwrap_err();
+        eprintln!("routed: late delivery {err}");
+        assert!(err.to_string().contains("operation after closure"));
+        assert!(!b.service_waiters(0).unwrap());
+        let mut s = b.sessions.pop().unwrap();
+        child.child.kill().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut buf = [0; 5];
+            p.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"$k#6b");
+            packet(&mut p, "X09");
+            let mut rest = Vec::new();
+            p.read_to_end(&mut rest).unwrap();
+            assert!(rest.is_empty());
+        });
+        let r = s.ordered_teardown();
+        child.reaped = s.reaped;
+        drop(s);
+        worker.join().unwrap();
+        eprintln!("routed: closed wire=k {:?}", r.steps);
+        assert!(!r.unconfirmed && !r.timed_out);
+        assert!(
+            r.steps
+                .iter()
+                .position(|v| *v == TeardownStep::TracerReaped(true))
+                .unwrap()
+                < r.steps
+                    .iter()
+                    .position(|v| *v == TeardownStep::TraceeReaped(true))
+                    .unwrap()
+        );
+        eprintln!("\nrouted: routed_park_closure verified");
+    }
+
+    #[test]
+    fn routed_park_closed_only() {
+        peer_case(|b, p| {
+            packet(p, &context(8192));
+            b.stop(0, "T1ethread:8;".into(), false).unwrap();
+            wire(p, "g;thread:8;");
+            let Some(TraceEvent::Signal {
+                thread,
+                signal,
+                token,
+                ..
+            }) = b.events.pop_front()
+            else {
+                panic!()
+            };
+            b.sessions[0].signals.close();
+            let err = b
+                .resume(ResumeCommand {
+                    thread,
+                    signal: Some(signal),
+                    mode: ResumeMode::Signal(token),
+                })
+                .unwrap_err();
+            assert!(err.to_string().contains("signal-delivery-closed"));
+            eprintln!("routed: {err}");
+            packet(p, &context(8192));
+            let err = b.stop(0, "T1ethread:8;".into(), false).unwrap_err();
+            assert!(err.to_string().contains("signal-during-teardown"));
+            wire(p, "g;thread:8;");
+            assert!(b.events.is_empty() && !b.sessions[0].signals.pending());
+            eprintln!("routed: {err}");
+        });
+        eprintln!("\nrouted: routed_park_closed_only verified");
+    }
+    #[test]
+    fn routed_park_mismatch() {
+        for fault in [
+            "pc",
+            "syscall",
+            "arg0",
+            "arg1",
+            "arg2",
+            "arg3",
+            "generation",
+            "site",
+            "owner",
+            "trap",
+            "signal",
+            "unrequested",
+        ] {
+            for phase in ["stop", "wake"] {
+                if phase == "wake" && matches!(fault, "trap" | "signal" | "unrequested") {
+                    continue;
+                }
+                peer_case(|b, p| {
+                    b.sessions[1].done = true;
+                    let s = &mut b.sessions[0];
+                    s.stopped = true;
+                    let w = s.parked.get_mut(&tid(7, 1)).unwrap();
+                    w.ready = true;
+                    match fault {
+                        "pc" => w.call[0] += 4,
+                        "syscall" => w.call[1] = 400,
+                        "generation" => w.exec += 1,
+                        "site" => s.breaks.clear(),
+                        "owner" => {}
+                        x if x.starts_with("arg") => {
+                            w.call[2 + x[3..].parse::<usize>().unwrap()] += 1
+                        }
+                        _ => (),
+                    }
+                    packet(p, &context(4096));
+                    let err = if phase == "stop" {
+                        let signal = match fault {
+                            "trap" => "05",
+                            "signal" => "0b",
+                            "unrequested" => "11",
+                            _ => "14",
+                        };
+                        if fault == "owner" {
+                            s.validate_park(
+                                tid(8, 1),
+                                &RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap(),
+                            )
+                            .unwrap_err()
+                        } else {
+                            b.stop(0, format!("T{signal}thread:7;"), fault != "unrequested")
+                                .unwrap_err()
+                        }
+                    } else if fault == "owner" {
+                        s.wake_waiter(tid(8, 1), Some(true)).unwrap_err()
+                    } else {
+                        b.service_waiters(0).unwrap_err()
+                    };
+                    assert!(err.to_string().contains("park:"));
+                    assert!(b.sessions[0].pending.is_empty() && b.sessions[0].stopped);
+                    eprintln!("routed: {phase} {fault} {err}");
+                });
+            }
+        }
+        eprintln!("\nrouted: routed_park_mismatch verified");
+    }
+    #[test]
+    fn routed_park_second_owner() {
+        peer_case(|b, p| {
+            // C10: refuse the second owner on A before B or C can exit.
+            let regs = RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
+                .unwrap();
+            actions(p);
+            actions(p);
+            let err = b.intercept(0, tid(8, 1), regs).unwrap_err();
+            assert!(err.to_string().contains("second parked owner"), "{err}");
+            assert_eq!(b.sessions[0].parked.len(), 1);
+        });
+        eprintln!("\nrouted: routed_park_second_owner verified");
+    }
 }

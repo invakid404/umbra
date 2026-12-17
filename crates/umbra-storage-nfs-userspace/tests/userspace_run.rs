@@ -1361,6 +1361,14 @@ fn launch_seeded(
     if let ["copy_swap", _, source] | ["no_mapping", source] = leading {
         command.env("UMBRA_COPY_INPUT", source);
     }
+    #[cfg(feature = "test-routed-park")]
+    if let ["routed", case] = leading {
+        if program.ends_with("routed-park") {
+            command
+                .env("UMBRA_PARK_HELPER", "routed-park")
+                .env("UMBRA_PARK_TEST", case);
+        }
+    }
     let output =
         if matches!(leading, ["writer" | "before", _]) && program.ends_with("umbra-host-map") {
             mapping_barrier(command, Path::new(leading[1]))
@@ -10743,9 +10751,25 @@ fn slate_c10_10_fork_helper_refusal() {
     // The added SETFD check applies only to interposer traps. The native
     // helper still wrote and the routed run refused before the child wrote.
     // For #490, single_thread and both complete arms match 46f62a11.
+    // For #469, single_thread and the complete Fork arm match d2bb84c2.
+    // Park adds a routed sibling check after local admission and test witnesses.
+    // The native helper wrote; the routed refusal still cannot name the instruction.
+    // After the SIGCHLD and fixture changes, single_thread and Fork match
+    // 5b8a0c9e. Only the child release comment changed in Park. The paired
+    // helper again wrote natively and refused when routed.
+    // The handler reentry guard leaves single_thread, Fork and Park identical
+    // to 612feb4c. The native write and routed refusal still hold.
+    // Delivery for another child leaves single_thread and the complete Fork
+    // and Park arms identical to 307a2784. The overlapping exit changes
+    // leave all three identical to 0051d37e. Delivery during the final
+    // wait return leaves all three byte-identical to f44b8626.
+    // All three still match b94d5441. The second-owner check is inside
+    // routed_siblings, after the local branch and outside the fork path.
+    // The handler entry and sibling resume guards leave all three
+    // byte-identical to b07963ec.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("cccfdc8f7cfb7899db3f9bf0294dc6cee392d095c8bc588f1e5e55487c74848a"),
+        Some("6e4462dc9ddf77df56b826bd9a2bb02ec572ed016debc9521014b7a2b3873fb4"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -19853,4 +19877,233 @@ fn routed_exec_env_spawn() {
 #[test]
 fn routed_exec_env_deadline() {
     routed_exec_pair("deadline");
+}
+
+#[cfg(feature = "test-routed-park")]
+fn park_pair(case: &str, refusal: Option<&str>) {
+    let (host, port) = fixture().expect("routed park needs the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-park", "UMBRA_ROUTED_PARK");
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(root.join("control"))
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    if case == "interrupt" {
+        assert!(control.contains("routed: first=-1 errno=EINTR status=0 handler=1"));
+    }
+    let files = matches!(case, "exec_reply" | "competing");
+    if files {
+        assert_eq!(std::fs::read(root.join("control")).unwrap(), b"ABCD");
+    }
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    assert_workspace_pristine(&run);
+    assert!(!run.destination.exists());
+    assert_host_write_root_empty(&run);
+    assert_eq!(
+        std::fs::read(run.workspace.join("seed.txt")).unwrap(),
+        b"seed\n"
+    );
+    assert!(log.contains(&format!("routed: fixture={case} ")));
+    if let Some(reason) = refusal {
+        assert_eq!(run.status, Some(1));
+        assert!(log.contains(reason));
+        assert!(!log.contains("routed: wanted="));
+        return;
+    }
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    for mark in [
+        "routed: enrolled child=1",
+        "routed: retiring child=1",
+        "routed: finished ECHILD",
+    ] {
+        assert_eq!(log.matches(mark).count(), 1, "{mark}");
+    }
+    let answer = control
+        .lines()
+        .find(|line| line.starts_with("routed: wins="))
+        .unwrap();
+    if case == "handler_ack" {
+        assert_eq!(answer, "routed: wins=0 losses=1 handler=1");
+        assert!(log.contains("routed: wins=1 losses=0 handler=1"));
+    } else {
+        assert!(log.contains(answer));
+    }
+    let owners = usize::from(case != "single");
+    assert_eq!(log.matches("routed: saved child=1").count(), owners);
+    assert_eq!(log.matches("fork: resume waiter tid=").count(), owners);
+    assert_eq!(
+        log.matches("routed: injecting T14").count(),
+        usize::from(case == "exec_reply")
+    );
+    assert!(!log.contains("forced SIGCHLD inside window"));
+    if case == "single" {
+        assert_eq!(log.matches("routed: singleton waiting child=").count(), 1);
+        assert_eq!(
+            log.matches("routed: singleton cleared session wait")
+                .count(),
+            1
+        );
+        assert!(!log.contains("routed: disposition"));
+    } else {
+        assert!(log.contains("routed: disposition"));
+    }
+    if case == "change" {
+        assert!(log.contains("routed: sibling changed"));
+    }
+    if files {
+        let mut rest = log.as_str();
+        let mut require = |mark: &str| {
+            rest = rest
+                .split_once(mark)
+                .unwrap_or_else(|| panic!("missing {mark}"))
+                .1;
+        };
+        require("routed: saved child=1");
+        require("handler sibling=1 count=1");
+        require(&format!("op=3 task=0 exec=1 held={owners} fd=4096"));
+        if case == "exec_reply" {
+            require("injecting T14 pending=1 ready=false");
+            require("window continued with saved owner intact");
+        }
+        require("pipe read end closed after AB");
+        for (op, task) in [
+            (3, 1),
+            (4, 1),
+            (3, 0),
+            (4, 0),
+            (2, 0),
+            (1, 0),
+            (2, 0),
+            (4, 0),
+            (1, 1),
+            (2, 1),
+            (4, 1),
+        ] {
+            require(&format!("op={op} task={task} exec=1 held={owners} "));
+        }
+        require("exec inherited C reopen ABCD");
+        assert!(log.contains("sibling AB D close EBADF reopen ABCD"));
+        assert_eq!(
+            read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+            b"ABCD"
+        );
+    }
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    assert!(journal_records_completion(&run));
+    let reopened = Command::new(binaries().join("umbra"))
+        .args(["resume", "--registry"])
+        .arg(&run.registry)
+        .arg("--workspace")
+        .arg(&run.workspace)
+        .arg("--state-dir")
+        .arg(&run.state)
+        .arg(run.run_id.0.to_string())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        reopened.status.success()
+            && String::from_utf8_lossy(&reopened.stderr).contains("requires no reconciliation")
+    );
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_single() {
+    park_pair("single", None);
+    eprintln!("\nrouted: routed_park_single verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_exec_reply() {
+    park_pair("exec_reply", None);
+    eprintln!("\nrouted: routed_park_exec_reply verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_competing() {
+    park_pair("competing", Some("second parked owner"));
+    eprintln!("\nrouted: routed_park_competing verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_all_parked() {
+    park_pair("all_parked", Some("second parked owner"));
+    eprintln!("\nrouted: routed_park_all_parked verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_reverse() {
+    park_pair("reverse", Some("overlapping SIGCHLD"));
+    eprintln!("\nrouted: routed_park_reverse verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_overlap() {
+    park_pair("overlap", Some("overlapping SIGCHLD"));
+    eprintln!("\nrouted: routed_park_overlap verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_handler_ack() {
+    park_pair("handler_ack", None);
+    eprintln!(
+        "\nrouted: routed_park_handler_ack verified: sibling held during SIGCHLD; outer wait reaps instead of handler (#242)"
+    );
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_two_children() {
+    park_pair("two", None);
+    eprintln!("\nrouted: routed_park_two_children verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_siginfo() {
+    park_pair("siginfo", Some("park: caught SIGCHLD with SA_SIGINFO"));
+    eprintln!("\nrouted: routed_park_siginfo verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_caught_close() {
+    park_pair(
+        "caught_close",
+        Some("park: traced call during SIGCHLD handler"),
+    );
+    eprintln!("\nrouted: routed_park_caught_close verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_worker_close() {
+    park_pair(
+        "worker_close",
+        Some("park: traced call during SIGCHLD handler"),
+    );
+    eprintln!("\nrouted: routed_park_worker_close verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_disposition() {
+    for case in ["default", "caught", "worker", "change"] {
+        park_pair(case, None);
+    }
+    for case in ["ignored", "nocldwait"] {
+        park_pair(case, Some("park: SIGCHLD ignored or no-child-wait"));
+    }
+    park_pair("unavailable", Some("park: SIGCHLD action unavailable"));
+    park_pair("interrupt", Some("park: caught SIGCHLD without SA_RESTART"));
+    eprintln!("\nrouted: routed_park_disposition verified");
 }

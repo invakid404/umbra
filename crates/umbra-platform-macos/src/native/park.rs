@@ -12,8 +12,11 @@ pub(super) fn admits(local: bool, number: u64, wanted: i32, options: u64) -> boo
 pub(super) struct Wait {
     pub(super) child: usize,
     pub(super) ready: bool,
-    exec: u64,
-    call: [u64; 6],
+    pub(super) handled: bool,
+    pub(super) notify: bool,
+    pub(super) handler_sp: Option<u64>,
+    pub(super) exec: u64,
+    pub(super) call: [u64; 6],
 }
 
 fn call(regs: &RegisterSet) -> Result<[u64; 6]> {
@@ -50,6 +53,9 @@ impl Session {
         let wait = Wait {
             child: *child,
             ready: false,
+            handled: false,
+            notify: false,
+            handler_sp: None,
             exec: self.exec_generation,
             call: call(regs)?,
         };
@@ -66,6 +72,8 @@ impl Session {
         );
         #[cfg(feature = "signal-witness")]
         self.signal_probe("park")?;
+        #[cfg(feature = "test-park-order")]
+        fixture::saved(self, get(regs, 1)?, *child)?;
         self.continue_run()
     }
 
@@ -75,8 +83,20 @@ impl Session {
             .find_map(|(&thread, wait)| wait.ready.then_some(thread))
     }
 
+    pub(super) fn in_child_handler(&self) -> bool {
+        self.parked.values().any(|w| w.handler_sp.is_some())
+            || self
+                .pending
+                .values()
+                .any(|p| matches!(p.kind, ReturnKind::WaitAfterSignal { .. }))
+    }
+
     pub(super) fn can_wake(&self) -> bool {
         self.pending.is_empty()
+            && self
+                .parked
+                .values()
+                .all(|w| !w.notify && w.handler_sp.is_none())
             && self.returned_syscall.is_none()
             && self.entry.is_empty()
             && !self.signals.pending()
@@ -85,12 +105,21 @@ impl Session {
             && self.script.is_none()
     }
 
-    // No default action: the list must be complete, unambiguous and fit a
-    // single send. Never split the resume or fall back to a general continue.
-    pub(super) fn sibling_actions(
-        &mut self,
-        signal: Option<(ThreadId, i32)>,
-    ) -> Result<Option<String>> {
+    pub(super) fn routed_siblings(&mut self, thread: ThreadId) -> Result<bool> {
+        if !self.parked.is_empty() {
+            return Err(unsupported("park: second parked owner"));
+        }
+        let ids = self.park_threads(true)?;
+        if ids.len() == 1 {
+            return Ok(false);
+        }
+        if !ids.contains(&thread) {
+            return Err(unsupported("park: waiter missing"));
+        }
+        Ok(true)
+    }
+
+    fn park_threads(&mut self, first_single: bool) -> Result<std::collections::BTreeSet<ThreadId>> {
         let mut ids = std::collections::BTreeSet::new();
         for page in 0..=64 {
             let raw = self.rsp.request(if page == 0 {
@@ -98,7 +127,7 @@ impl Session {
             } else {
                 "qsThreadInfo"
             })?;
-            if raw == "l" {
+            if raw == "l" && (!first_single || page != 0) {
                 break;
             }
             if page == 64 {
@@ -117,7 +146,26 @@ impl Session {
                     return Err(unsupported("park: invalid thread list"));
                 }
             }
+            // Master accepts a valid one-ID first page without a continuation.
+            if first_single && page == 0 && ids.len() == 1 {
+                break;
+            }
         }
+        Ok(ids)
+    }
+
+    // No default action: the list must be complete, unambiguous and fit a
+    // single send. Never split the resume or fall back to a general continue.
+    pub(super) fn sibling_actions(
+        &mut self,
+        signal: Option<(ThreadId, i32)>,
+    ) -> Result<Option<String>> {
+        // A sibling stop also stopped the handler. Resuming only siblings
+        // would strand the parked owner before its return trap.
+        if self.parked.values().any(|w| w.handler_sp.is_some()) {
+            return Err(unsupported("park: sibling resume during SIGCHLD handler"));
+        }
+        let mut ids = self.park_threads(false)?;
         for waiter in self.parked.keys() {
             if !ids.remove(waiter) {
                 return Err(unsupported("park: waiter missing"));
@@ -139,7 +187,22 @@ impl Session {
         Ok((cmd != "vCont").then_some(cmd))
     }
 
-    fn wake_waiter(&mut self, thread: ThreadId) -> Result<()> {
+    pub(super) fn validate_park(&self, thread: ThreadId, regs: &RegisterSet) -> Result<()> {
+        let wait = self
+            .parked
+            .get(&thread)
+            .ok_or_else(|| unsupported("park: missing owner"))?;
+        if thread.0.generation != self.id.0.generation
+            || wait.exec != self.exec_generation
+            || !self.breaks.contains_key(&wait.call[0])
+            || wait.call != call(regs)?
+        {
+            return Err(unsupported("park: stale owner or changed saved entry"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn wake_waiter(&mut self, thread: ThreadId, routed: Option<bool>) -> Result<()> {
         let wait = self
             .parked
             .remove(&thread)
@@ -172,10 +235,139 @@ impl Session {
                 "park: wrong owner before edits or parked call changed",
             ));
         }
-        self.return_stop(selected, ReturnKind::Wait)?;
+        if let Some(first) = routed {
+            if thread.0.generation != self.id.0.generation
+                || !self.breaks.contains_key(&wait.call[0])
+            {
+                return Err(unsupported("park: stale owner or disarmed entry"));
+            }
+            if first {
+                self.complete_child(selected, wait.child)?;
+            } else {
+                self.return_stop(selected, ReturnKind::Wait)?;
+            }
+        } else {
+            self.return_stop(selected, ReturnKind::Wait)?;
+        }
         #[cfg(feature = "test-park-order")]
         eprintln!("fork: resume waiter tid={}", thread.0.native_id);
         Ok(())
+    }
+
+    // A sibling may reach the kernel before a saved owner. Handle the
+    // completion once, independently of which wait (if any) reaps the child.
+    pub(super) fn complete_child(&mut self, thread: ThreadId, child: usize) -> Result<()> {
+        let caught = child_action(self.id.0.native_id as i32)?;
+        for wait in self.parked.values_mut().filter(|w| w.child == child) {
+            wait.handled = true;
+        }
+        if !caught {
+            return self.return_stop(thread, ReturnKind::Wait);
+        }
+        self.query_child_action(thread)
+    }
+
+    // A different child exited. Use the same disposition checks and targeted
+    // delivery, but keep the wait parked when its handler returns.
+    pub(super) fn notify_parked(&mut self, thread: ThreadId) -> Result<()> {
+        let regs = self.regs(thread)?;
+        self.validate_park(thread, &regs)?;
+        self.parked.get_mut(&thread).unwrap().notify = false;
+        self.query_child_action(thread)
+    }
+
+    // Only the targeted send closes here. Exec drains the whole map because
+    // its stopping thread need not have opened the window.
+    pub(super) fn arm_handler_return(
+        &mut self,
+        thread: ThreadId,
+        wait: &RegisterSet,
+    ) -> Result<()> {
+        let pending = self.pending.remove(&thread).unwrap();
+        self.remove_breakpoint(pending.gate)?;
+        self.install_breakpoint(pending.entry, pending.entry_breakpoint)?;
+        self.parked.get_mut(&thread).unwrap().handler_sp = Some(get(wait, 31)?);
+        Ok(())
+    }
+
+    fn query_child_action(&mut self, thread: ThreadId) -> Result<()> {
+        // KERN_PROC_PID lacks the handler flags. Use the same single-thread
+        // return window to query sigaction(SIGCHLD, NULL, &old) in the
+        // parent without changing the saved wait or its answer. Darwin SYS_sigaction is 46.
+        let original = self.regs(thread)?;
+        let address = self.allocate(&[0; std::mem::size_of::<libc::sigaction>()])?;
+        let mut query = original.clone();
+        set(&mut query, 16, 46)?;
+        set(&mut query, 0, libc::SIGCHLD as u64)?;
+        set(&mut query, 1, 0)?;
+        set(&mut query, 2, address)?;
+        self.set_regs(thread, &query)?;
+        self.return_stop(thread, ReturnKind::ChildAction { original, address })
+    }
+
+    pub(super) fn finish_child_action(
+        &mut self,
+        thread: ThreadId,
+        entry: u64,
+        original: RegisterSet,
+        address: u64,
+        regs: &RegisterSet,
+    ) -> Result<()> {
+        if !matches!(
+            abi::outcome(regs)?,
+            OperationOutcome::Success { return_value: 0 }
+        ) {
+            return Err(unsupported("park: SIGCHLD action unavailable"));
+        }
+        let mut flags = [0; 4];
+        self.task.read(
+            address + std::mem::offset_of!(libc::sigaction, sa_flags) as u64,
+            &mut flags,
+        )?;
+        let flags = i32::from_ne_bytes(flags);
+        if flags & libc::SA_RESTART == 0 {
+            return Err(unsupported("park: caught SIGCHLD without SA_RESTART"));
+        }
+        // The handler can see CLD_CONTINUED instead of CLD_EXITED even
+        // when the PID and status match. Stop before requesting delivery.
+        if flags & libc::SA_SIGINFO != 0 {
+            return Err(unsupported("park: caught SIGCHLD with SA_SIGINFO"));
+        }
+        // A process signal can land on a held sibling. Obtain the waiter's
+        // own port name in the parent (Darwin thread_self_trap).
+        let mut query = original.clone();
+        set(&mut query, PC, entry)?;
+        set(&mut query, 16, (-27i64) as u64)?;
+        self.set_regs(thread, &query)?;
+        self.return_stop(thread, ReturnKind::WaiterPort { original })
+    }
+
+    pub(super) fn signal_waiter(
+        &mut self,
+        thread: ThreadId,
+        entry: u64,
+        original: RegisterSet,
+        regs: &RegisterSet,
+    ) -> Result<()> {
+        let port = get(regs, 0)?;
+        if port == 0 || port >= u32::MAX as u64 {
+            return Err(unsupported("park: invalid waiter port"));
+        }
+        // Darwin SYS___pthread_kill. Require the signal stop before the
+        // breakpoint so that the handler sees the restored wait registers.
+        let mut send = original.clone();
+        set(&mut send, PC, entry)?;
+        set(&mut send, 16, 328)?;
+        set(&mut send, 0, port)?;
+        set(&mut send, 1, libc::SIGCHLD as u64)?;
+        self.set_regs(thread, &send)?;
+        self.return_stop(
+            thread,
+            ReturnKind::AwaitChildSignal {
+                original,
+                port: port as u32,
+            },
+        )
     }
 }
 
@@ -206,7 +398,8 @@ impl MacosTraceBackend {
             return Ok(false);
         }
         if s.stopped {
-            s.wake_waiter(thread)?;
+            let routed = self.routed_group.then(|| !s.parked[&thread].handled);
+            self.sessions[index].wake_waiter(thread, routed)?;
             return Ok(true);
         }
         #[cfg(feature = "test-park-order")]
@@ -239,4 +432,99 @@ impl MacosTraceBackend {
 pub(super) fn force_quiesce() -> bool {
     thread_local! { static FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     case("mt_park_quiesce_before_ready") && !FIRED.replace(true)
+}
+
+#[cfg(feature = "test-park-order")]
+pub(super) mod fixture {
+    use super::*;
+    thread_local! {
+        static PIPE: std::cell::Cell<Option<u64>> = const {std::cell::Cell::new(None)};
+        pub(crate) static PAUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    }
+    pub(crate) fn selected() -> bool {
+        case("routed-park")
+    }
+    pub(crate) fn saved(s: &mut Session, addr: u64, child: usize) -> Result<()> {
+        if !selected() {
+            return Ok(());
+        }
+        assert!(s.interposer.is_some());
+        let mut words = [0; 8];
+        s.task.read(addr + 4, &mut words)?;
+        assert_eq!(&words[..4], &[0; 4]);
+        if test("exec_reply") {
+            PIPE.set(Some(
+                u32::from_le_bytes(words[4..].try_into().unwrap()) as u64
+            ));
+        }
+        eprintln!("routed: saved child={child}");
+        s.write(addr + 4, &1i32.to_le_bytes())
+    }
+    pub(crate) fn pause(s: &Session, t: ThreadId, regs: &RegisterSet) -> Result<bool> {
+        if !selected()
+            || !test("exec_reply")
+            || PIPE.get().is_none()
+            || !matches!(get(regs, 16)?, 6 | 399)
+            || PIPE.get() != Some(get(regs, 0)?)
+        {
+            return Ok(false);
+        }
+        assert!(
+            s.interposer.is_some()
+                && s.stopped
+                && s.pending.len() == 1
+                && matches!(s.pending[&t].kind, ReturnKind::Syscall)
+        );
+        assert_eq!(s.parked.len(), 1);
+        assert!(!s.parked.contains_key(&t));
+        let w = s.parked.values().next().unwrap();
+        assert!(!w.ready && w.child == 1);
+        PIPE.set(None);
+        PAUSED.set(true);
+        Ok(true)
+    }
+}
+
+// Darwin arm64 SDK kinfo_proc (libc has no Apple definition). The kernel
+// sets p_sigignore for default SIGCHLD too. Explicit ignore and SA_NOCLDWAIT
+// set P_NOCLDWAIT, which removes the status needed for a native answer.
+pub(super) fn child_action(pid: i32) -> Result<bool> {
+    #[cfg(all(test, feature = "test-park-order"))]
+    if pid == i32::MAX || pid == i32::MAX - 2 {
+        // The peer uses synthetic PIDs for default and caught actions.
+        return Ok(pid == i32::MAX - 2);
+    }
+    #[cfg(feature = "test-park-order")]
+    if fixture::selected() {
+        eprintln!("routed: disposition pid={pid}");
+        if test("unavailable") {
+            return Err(unsupported("park: SIGCHLD action unavailable"));
+        }
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut record = [0u32; 162];
+    let mut len = std::mem::size_of_val(&record);
+    // SAFETY: four MIB components, writable record with its exact byte length.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            record.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len != std::mem::size_of_val(&record) || record[40 / 4] != pid as u32 {
+        return Err(unsupported("park: SIGCHLD action unavailable"));
+    }
+    if record[32 / 4] & 0x40000000 != 0 {
+        return Err(unsupported("park: SIGCHLD ignored or no-child-wait"));
+    }
+    let mask = 1 << (libc::SIGCHLD - 1);
+    let caught = record[236 / 4] & mask != 0;
+    if caught && record[232 / 4] & mask != 0 {
+        return Err(unsupported("park: ambiguous SIGCHLD action"));
+    }
+    Ok(caught)
 }

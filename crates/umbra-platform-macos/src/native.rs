@@ -537,6 +537,22 @@ enum ReturnKind {
     /// A filesystem syscall whose result the caller observes as a SyscallExit.
     Syscall,
     Wait,
+    /// Keep the wait entry armed until the handler returns to its saved stack.
+    /// The return gate remains owned until the subsequent kernel wait finishes.
+    WaitAfterSignal {
+        handler_sp: Option<u64>,
+    },
+    WaiterPort {
+        original: RegisterSet,
+    },
+    AwaitChildSignal {
+        original: RegisterSet,
+        port: u32,
+    },
+    ChildAction {
+        original: RegisterSet,
+        address: u64,
+    },
     Fork {
         restore: BTreeMap<u64, [u8; 4]>,
     },
@@ -1559,6 +1575,9 @@ impl Session {
             if !self.pending.is_empty() {
                 return Err(unsupported("park: return window busy"));
             }
+            if let Some((&owner, _)) = self.parked.iter().find(|(_, w)| w.notify) {
+                return self.notify_parked(owner);
+            }
             if self.ready_waiter().is_some() && self.can_wake() {
                 return Ok(());
             }
@@ -1621,8 +1640,9 @@ impl Session {
     /// goes to the window's owner instead and every other thread stays where
     /// debugserver stopped it.
     ///
-    /// With no window open, `continue_run` excludes parked waiters and holds
-    /// for an eligible wake. Without parked waiters it sends a bare `c`.
+    /// With no window open, `continue_run` first services a pending caught
+    /// child notification. Otherwise it holds for an eligible wake or resumes
+    /// only unparked siblings. Without parked waiters it sends a bare `c`.
     ///
     /// **`values().next()` is well-defined because at most one window is open,
     /// and it is the freeze that makes that true.** A window freezes every
@@ -1750,7 +1770,9 @@ impl Session {
         // untouched, and that is exactly the state that would make the pick
         // ambiguous. What establishes it is the **freeze**: the thread resumed at
         // the end of this function is the only one running, so nothing is left to
-        // reach `return_stop` and open a second window.
+        // reach `return_stop` and open a second window. The owner itself
+        // can run a SIGCHLD handler; the stop path rejects its reentry
+        // before dispatching another intercepted call.
         //
         // So the property is structural, and the assertion below is a tripwire
         // over that structure rather than its source. It is additive on purpose:
@@ -1860,6 +1882,10 @@ impl Session {
             let result = unsafe { libc::kill(self.id.0.native_id as i32, libc::SIGCHLD) };
             eprintln!("fork: forced SIGCHLD inside window result={result}");
             assert_eq!(result, 0);
+        }
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::pause(self, thread, &regs)? {
+            return Ok(());
         }
         self.continue_thread(thread)
     }
@@ -4090,6 +4116,10 @@ impl MacosTraceBackend {
             task: child.id,
             thread: child.thread,
         };
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::selected() {
+            eprintln!("routed: enrolled child={}", self.sessions.len());
+        }
         self.sessions.push(child);
         let child_index = self.sessions.len() - 1;
         #[cfg(feature = "shutdown-witness")]
@@ -4177,6 +4207,18 @@ impl MacosTraceBackend {
                 None => return Ok(()),
             }
         }
+        // The parent's trap can overtake another child's exit report.
+        // Its SIGCHLD may be held on a sibling until after this gate.
+        if matches!(s.pending[&thread].kind, ReturnKind::WaitAfterSignal { .. })
+            && self
+                .sessions
+                .iter()
+                .any(|child| child.parent == Some(index) && !child.done && !child.reaped)
+        {
+            return Err(unsupported(
+                "park: overlapping SIGCHLD cannot be excluded at wait return",
+            ));
+        }
         let pending = self.sessions[index].pending.remove(&thread).unwrap();
         let creation = pending.creation;
         let s = &mut self.sessions[index];
@@ -4203,6 +4245,9 @@ impl MacosTraceBackend {
             s.set_regs(thread, &returned)?;
         }
         match pending.kind {
+            ReturnKind::ChildAction { original, address } => {
+                return s.finish_child_action(thread, pending.entry, original, address, &regs);
+            }
             ReturnKind::PackedSpawn => {
                 let outcome = abi::outcome(&regs)?;
                 let live = s.live.as_mut().expect("armed session resources");
@@ -4260,7 +4305,13 @@ impl MacosTraceBackend {
                     outcome: abi::outcome(&regs)?,
                 });
             }
-            ReturnKind::Wait => {
+            ReturnKind::WaiterPort { original } => {
+                return s.signal_waiter(thread, pending.entry, original, &regs);
+            }
+            ReturnKind::AwaitChildSignal { .. } => {
+                return Err(unsupported("park: no SIGCHLD stop before wait answer"));
+            }
+            ReturnKind::Wait | ReturnKind::WaitAfterSignal { .. } => {
                 #[cfg(feature = "test-park-order")]
                 eprintln!(
                     "fork: return rearmed tid={} outcome={:?}",
@@ -4379,6 +4430,22 @@ impl MacosTraceBackend {
         // own sites. Installation must finish arming before dispatch resumes.
         let session = &self.sessions[index];
         let delivery = entry_delivery(&regs, session.interposer.is_some(), &session.breaks)?;
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::selected() && number == 0x554d4252 {
+            assert!(session.interposer.is_some());
+            eprintln!(
+                "routed: op={} task={} exec={} held={} fd={}",
+                get(&regs, 0)?,
+                index,
+                session.exec_generation,
+                self.sessions[0].parked.len(),
+                if get(&regs, 0)? == 1 {
+                    0
+                } else {
+                    get(&regs, 1)?
+                }
+            );
+        }
         match delivery {
             // Filesystem calls the caller decodes, rewrites and observes, plus
             // umbra's own routing trap.
@@ -4440,6 +4507,14 @@ impl MacosTraceBackend {
                 let ready = children.iter().any(|i| self.sessions[*i].done);
                 let plan = wait_plan(wanted, get(&regs, 2)?, !children.is_empty(), ready);
                 let s = &mut self.sessions[index];
+                #[cfg(all(test, feature = "test-park-order"))]
+                if self.routed_group && s.parked.contains_key(&thread) {
+                    assert_eq!(children, vec![1]);
+                    assert_eq!(s.parked[&thread].child, 1);
+                    assert_eq!(ready, s.parked[&thread].ready);
+                    eprintln!("routed: wrong dispatch case={:?} owner={} child={wanted} ready={ready} pending={} plan={}",std::thread::current().name(),thread.0.native_id,s.pending.len(),if matches!(plan,WaitPlan::Park){"Park"}else{"Native"});
+                    panic!("saved owner re-entered wait dispatch");
+                }
                 match plan {
                     WaitPlan::Unsupported => {
                         return Err(unsupported(
@@ -4466,16 +4541,52 @@ impl MacosTraceBackend {
                             wanted,
                             get(&regs, 2)? as u32
                         );
+                        #[cfg(feature = "test-park-order")]
+                        if park::fixture::selected() {
+                            assert!(self.routed_group && s.interposer.is_some());
+                            assert!(image_path(s.id.0.native_id as i32)?.ends_with("routed-park"));
+                            eprintln!(
+                                "routed: fixture={} caller={} child={wanted} options={}",
+                                std::env::var("UMBRA_PARK_TEST").unwrap(),
+                                thread.0.native_id,
+                                get(&regs, 2)?
+                            );
+                        }
                         if park::admits(self.local_development, number, wanted, get(&regs, 2)?) {
                             return s.park_wait(thread, &children, &regs);
                         }
-                        s.single_thread(number)?;
+                        if park::admits(self.routed_group, number, wanted, get(&regs, 2)?) {
+                            if s.routed_siblings(thread)? {
+                                return s.park_wait(thread, &children, &regs);
+                            }
+                        } else {
+                            s.single_thread(number)?;
+                        }
                         s.waiting =
                             crate::ownership::Owned::new(children, s.id.0.native_id, "waiting");
                         #[cfg(feature = "signal-witness")]
                         s.signal_probe("park")?;
+                        #[cfg(feature = "test-park-order")]
+                        if park::fixture::selected() && park::test("single") {
+                            assert_eq!(&s.waiting[..], &[1]);
+                            eprintln!("routed: singleton waiting child={wanted}");
+                            // SAFETY: the direct fixture child blocks SIGUSR2 until armed.
+                            assert_eq!(unsafe { libc::kill(wanted, libc::SIGUSR2) }, 0);
+                        }
                     }
-                    WaitPlan::Native => s.return_stop(thread, ReturnKind::Wait)?,
+                    WaitPlan::Native => {
+                        if self.routed_group && ready {
+                            let completion = children.iter().find(|&&child| {
+                                s.parked
+                                    .values()
+                                    .any(|w| w.child == child && w.ready && !w.handled)
+                            });
+                            if let Some(&child) = completion {
+                                return s.complete_child(thread, child);
+                            }
+                        }
+                        s.return_stop(thread, ReturnKind::Wait)?;
+                    }
                 }
             }
             Some(abi::Delivery::Exec) => {
@@ -4660,13 +4771,37 @@ impl MacosTraceBackend {
             // tracee is still a zombie someone has yet to reap.
             let _ = s.barrier();
             if s.parent.is_some() {
+                #[cfg(feature = "test-park-order")]
+                if park::fixture::selected() {
+                    eprintln!("routed: retiring child={index}");
+                }
                 s.retirement = Some(crate::retirement::Retirement::new(crate::clock::now()));
             }
             if let Some(parent) = s.parent {
                 let parent = &mut self.sessions[parent];
                 if !parent.done {
+                    let mut selected = false;
                     for wait in parent.parked.values_mut().filter(|w| w.child == index) {
                         wait.ready = true;
+                        selected = true;
+                    }
+                    if self.routed_group && parent.in_child_handler() {
+                        return Err(unsupported(
+                            "park: overlapping SIGCHLD: child exited during handler",
+                        ));
+                    }
+                    // With every thread parked there is no resume packet to
+                    // produce a signal stop. Use the recorded exit instead.
+                    if self.routed_group
+                        && !selected
+                        && parent.stopped
+                        && !parent.parked.is_empty()
+                        && parent.can_wake()
+                        && parent.sibling_actions(None)?.is_none()
+                        && park::child_action(parent.id.0.native_id as i32)?
+                    {
+                        let owner = *parent.parked.keys().next().unwrap();
+                        parent.notify_parked(owner)?;
                     }
                 }
             }
@@ -4828,6 +4963,75 @@ impl MacosTraceBackend {
         let regs = s.regs(thread)?;
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
+        if signal == libc::SIGCHLD {
+            // The process signal can stop a sibling while the owner runs
+            // the handler, including at the owner's return gate.
+            if self.routed_group && s.in_child_handler() {
+                return Err(unsupported("park: overlapping SIGCHLD during handler"));
+            }
+            if s.pending.get(&thread).is_some_and(|p| {
+                matches!(
+                    p.kind,
+                    ReturnKind::ChildAction { .. } | ReturnKind::WaiterPort { .. }
+                ) || (matches!(p.kind, ReturnKind::AwaitChildSignal { .. }) && pc == p.entry)
+            }) {
+                return s.continue_thread(thread);
+            }
+            if let Some(Pending {
+                gate,
+                kind: ReturnKind::AwaitChildSignal { original, port },
+                ..
+            }) = s.pending.get(&thread)
+            {
+                if *gate != pc
+                    || !matches!(
+                        abi::outcome(&regs)?,
+                        OperationOutcome::Success { return_value: 0 }
+                    )
+                {
+                    return Err(unsupported("park: unexpected SIGCHLD during delivery"));
+                }
+                // SAFETY: release exactly the send right acquired in this
+                // stopped task by the waiter's thread_self_trap.
+                if unsafe { mach2::mach_port::mach_port_deallocate(s.task.0, *port) } != 0 {
+                    return Err(unsupported("park: could not release waiter port"));
+                }
+                let wait = original.clone();
+                s.set_regs(thread, &wait)?;
+                if s.parked.contains_key(&thread) {
+                    // Return to the armed entry after the handler, without
+                    // executing wait4 while the sibling is held. ARM64 x31 is SP.
+                    s.arm_handler_return(thread, &wait)?;
+                } else {
+                    let pending = &s.pending[&thread];
+                    s.install_breakpoint(pending.entry, pending.entry_breakpoint.clone())?;
+                    s.pending.get_mut(&thread).unwrap().kind = ReturnKind::WaitAfterSignal {
+                        handler_sp: Some(get(&wait, 31)?),
+                    };
+                }
+                s.returned_syscall = None;
+                s.stopped = false;
+                return s.rsp.send(&format!("vCont;C14:{:x}", thread.0.native_id));
+            }
+            // Before the selected child exits, a SIGCHLD on any thread
+            // belongs to another child. Defer delivery across a disarmed
+            // return window, including a signal stop at the gate itself.
+            if self.routed_group && !s.parked.is_empty() && s.ready_waiter().is_none() {
+                if s.parked.contains_key(&thread) && !s.pending.contains_key(&thread) {
+                    s.validate_park(thread, &regs)?;
+                }
+                #[cfg(feature = "test-park-order")]
+                eprintln!(
+                    "routed: other SIGCHLD owner={} window={}",
+                    s.parked.contains_key(&thread),
+                    !s.pending.is_empty()
+                );
+                if park::child_action(s.id.0.native_id as i32)? {
+                    s.parked.values_mut().next().unwrap().notify = true;
+                }
+                return s.continue_absorbed();
+            }
+        }
         if deliverable_signal(signal) {
             let refusal = if s.torn_down || s.signals.closed() {
                 Some("signal-during-teardown")
@@ -4863,6 +5067,28 @@ impl MacosTraceBackend {
                 token,
             });
             return Ok(());
+        }
+        if let Some(Pending {
+            entry,
+            gate,
+            kind: ReturnKind::WaitAfterSignal {
+                handler_sp: Some(sp),
+            },
+            ..
+        }) = s.pending.get(&thread)
+        {
+            if pc == *gate {
+                return Err(unsupported("park: wait gate before SIGCHLD handler return"));
+            }
+            if pc == *entry {
+                if signal != libc::SIGTRAP || get(&regs, 31)? != *sp {
+                    return Err(unsupported("park: traced call during SIGCHLD handler"));
+                }
+                s.remove_breakpoint(pc)?;
+                s.pending.get_mut(&thread).unwrap().kind =
+                    ReturnKind::WaitAfterSignal { handler_sp: None };
+                return s.continue_thread(thread);
+            }
         }
         if s.pending.get(&thread).is_some_and(|p| p.gate == pc) {
             // A stop *at* the return gate is only a return when the breakpoint
@@ -4904,7 +5130,30 @@ impl MacosTraceBackend {
             }
             return self.finish_return(index, thread, regs);
         }
+        // A stopped parked owner is still at its armed entry. Dispatching it
+        // again would either insert a duplicate or start a second kernel wait.
+        if self.routed_group && s.parked.contains_key(&thread) {
+            if let Some(sp) = s.parked[&thread].handler_sp {
+                if signal != libc::SIGTRAP || get(&regs, 31)? != sp {
+                    return Err(unsupported("park: traced call during SIGCHLD handler"));
+                }
+                s.parked.get_mut(&thread).unwrap().handler_sp = None;
+            } else if signal != libc::SIGCHLD && !(interrupted && signal == libc::SIGSTOP) {
+                return Err(unsupported(format!("park: unexpected owner stop {signal}")));
+            }
+            s.validate_park(thread, &regs)?;
+            return s.continue_absorbed();
+        }
         if s.breaks.contains_key(&pc) {
+            // The wait's own gate was handled above. A handler entering
+            // another stub would replace the wait's saved breakpoint and
+            // gate, even for an ordinary close. Refuse before dispatch.
+            if s.pending
+                .get(&thread)
+                .is_some_and(|p| matches!(p.kind, ReturnKind::WaitAfterSignal { .. }))
+            {
+                return Err(unsupported("park: traced call during SIGCHLD handler"));
+            }
             #[cfg(feature = "signal-witness")]
             if !s.initial {
                 let phase = std::env::var("UMBRA_FIX284_PHASE").unwrap_or_default();
@@ -6732,6 +6981,10 @@ impl TraceBackend for MacosTraceBackend {
                         // No sibling could have overwritten this slot.
                         let parked = self.sessions[i].thread;
                         self.sessions[i].return_stop(parked, ReturnKind::Wait)?;
+                        #[cfg(feature = "test-park-order")]
+                        if park::fixture::selected() {
+                            eprintln!("routed: singleton cleared session wait");
+                        }
                     }
                     continue;
                 }
@@ -6993,7 +7246,23 @@ impl TraceBackend for MacosTraceBackend {
                     let pin = open.pin(command.thread, regs)?;
                     s.set_regs(command.thread, &pin)?;
                 }
-                s.return_stop(command.thread, ReturnKind::Syscall)
+                s.return_stop(command.thread, ReturnKind::Syscall)?;
+                #[cfg(feature = "test-park-order")]
+                if park::fixture::PAUSED.replace(false) {
+                    let a = *s.parked.keys().next().unwrap();
+                    let saved = s.parked[&a].call;
+                    eprintln!("routed: injecting T14 pending=1 ready=false");
+                    self.stop(i, format!("T14thread:{:x};", a.0.native_id), false)?;
+                    let s = &self.sessions[i];
+                    assert!(
+                        !s.stopped
+                            && s.pending.len() == 1
+                            && s.pending.contains_key(&command.thread)
+                    );
+                    assert_eq!(s.parked[&a].call, saved);
+                    eprintln!("routed: window continued with saved owner intact");
+                }
+                Ok(())
             } else {
                 // Attributed to the thread the caller is answering for, not to
                 // whoever stopped last, for the reason [`Pending::thread`]
@@ -8340,16 +8609,16 @@ mod tests {
     /// Between `return_stop`'s `z0` and `finish_return`'s re-arm, the entry stub
     /// carries no breakpoint for the whole process, and a sibling that reaches it
     /// there walks straight through unmediated -- the `mt-write` escape. `stop`
-    /// absorbs two kinds of stop without opening a transaction: a transient
-    /// signal at the return gate, and a transient or attach signal anywhere else.
-    /// Both resume, and a bare `c` from either is that escape.
+    /// absorbs a transient at the return gate, a validated parked owner stop,
+    /// or a transient or attach signal elsewhere. A bare `c` at any of the
+    /// three sites is that escape.
     ///
     /// Like `the_gate_absorbs_sigchld_and_never_absorbs_sigsys`, this pins the
     /// decision and not the wiring, for the same reason: reaching the gate arm
     /// needs an asynchronous signal delivered at one exact PC, and nothing can
     /// make that happen on demand. `mt_write` covers the resume that *is*
     /// schedulable -- reverting `return_stop` to a bare `c` fails it -- but
-    /// neither absorb path is reachable from a test.
+    /// the two asynchronous paths still need this guard.
     ///
     /// **Both halves are asserted, because the call sites alone were not enough.**
     /// An earlier revision of this test checked only that `stop` routes through
@@ -8378,11 +8647,18 @@ mod tests {
              this crate catches."
         );
         let body = body_of("fn stop(&mut self");
+        let (notification, rest) = body.split_once("if deliverable_signal(signal)").unwrap();
+        let (gate, rest) = rest
+            .split_once("if self.routed_group && s.parked.contains_key(&thread)")
+            .unwrap();
+        let (owner, other) = rest.split_once("if s.breaks.contains_key(&pc)").unwrap();
+        for path in [notification, gate, owner, other] {
+            assert_eq!(path.matches("continue_absorbed()").count(), 1);
+        }
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            2,
-            "`stop` absorbs a transient signal at the return gate and one away \
-             from it, and both must resume through `continue_absorbed`, which \
+            4,
+            "notification, gate, parked owner and other stops must resume through `continue_absorbed`, which \
              keeps an open window's freeze"
         );
         assert_eq!(
@@ -8450,9 +8726,14 @@ mod tests {
             .starts_with("lets=&mutself.sessions[index];s.single_thread(number)?;letmutrestore="));
         let policy = parked.split_once("if park::admits").unwrap();
         assert!(!policy.0.contains("return "));
-        assert!(compact(policy.1).starts_with("(self.local_development,number,wanted,get(&regs,2)?){returns.park_wait(thread,&children,&regs);}s.single_thread(number)?;s.waiting="));
+        let branch = compact(policy.1);
+        eprintln!("routed: checking local Park, routed sibling proof and singleton fallback");
+        assert!(branch.starts_with("(self.local_development,number,wanted,get(&regs,2)?){returns.park_wait(thread,&children,&regs);}ifpark::admits(self.routed_group,number,wanted,get(&regs,2)?){ifs.routed_siblings(thread)?{returns.park_wait(thread,&children,&regs);}}else{s.single_thread(number)?;}s.waiting="));
+        let completion = compact(NATIVE_RS.split_once("mod tests {").unwrap().0);
+        assert!(completion.contains("self.sessions[i].waiting.clear();"));
+        assert!(completion.contains("letparked=self.sessions[i].thread;self.sessions[i].return_stop(parked,ReturnKind::Wait)?;"));
         assert_eq!(production().matches("s.single_thread(number)?;").count(), 2);
-        assert_eq!(production().matches("s.park_wait(").count(), 1);
+        assert_eq!(production().matches("s.park_wait(").count(), 2);
     }
 
     #[cfg(feature = "test-park-order")]
@@ -8474,11 +8755,20 @@ mod tests {
                                 eprintln!("fork: mode={mode:?} interpose={interpose} call={number} pid={pid} options={options} admitted={admitted}");
                             }
                             assert_eq!(admitted, expected);
+                            let routed = crate::spawn::routed_group(mode, interpose);
+                            assert_eq!(
+                                super::park::admits(routed, number, pid, options),
+                                matches!(
+                                    (mode, interpose, number, pid, options),
+                                    (NfsClientFsync, true, 7, 42, 0 | 4294967296)
+                                )
+                            );
                         }
                     }
                 }
             }
         }
+        super::teardown_tests::routed::admission();
     }
 
     /// `SIGCHLD` is absorbed at a stop and `SIGSYS` is not, and the return gate

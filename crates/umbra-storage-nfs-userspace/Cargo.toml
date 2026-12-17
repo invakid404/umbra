@@ -7,6 +7,7 @@ edition.workspace = true
 publish = false
 
 [features]
+test-routed-park = []
 # Raw-RPC libnfs transport (`raw_rpc`). Off by default, so a default workspace
 # build needs no native toolchain: enabling it builds the pinned libnfs from
 # `third_party/libnfs` and generates the allowlisted raw FFI.

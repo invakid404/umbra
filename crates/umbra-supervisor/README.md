@@ -199,6 +199,23 @@ failures. The CLI mirrors that status after collecting the guardian; a library
 caller receives an error and remains alive. A guardian sharing a terminal
 session has no authority to sweep it.
 
+During a routed parked wait, a signal to a running sibling still goes
+through the supervisor. The platform keeps parked callers out of the resume,
+queues stops during quiesce and closes delivery at shutdown. It handles the
+selected child's `SIGCHLD` when a saved waiter wakes or a sibling waits
+first. While the wait for A is parked and A is unfinished, a caught signal
+for B can run on a parked thread after an open return window closes. The
+handler returns to the saved entry with A still parked. The platform
+delivers a caught signal with `SA_RESTART` and no `SA_SIGINFO` on that
+continuation without a supervisor signal token. The platform refuses before
+answering if the handler requests signal details, restart is off or the
+handler makes a traced call, including a nested call to the same `wait4`
+stub. A signal for a sibling cannot resume only siblings while the
+parked owner is in the handler. The platform refuses that resume.
+It also refuses a second parked owner or another `SIGCHLD` stop during
+the handler. At the caught wait's return gate, another unfinished direct
+child can mean a delayed exit report, so the platform refuses there too.
+
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use
 the ordinary event/namespace path. Signal stops themselves are not journaled;
