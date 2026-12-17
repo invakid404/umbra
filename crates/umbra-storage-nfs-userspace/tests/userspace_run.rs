@@ -10760,10 +10760,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // The handler reentry guard leaves single_thread, Fork and Park identical
     // to 612feb4c. The native write and routed refusal still hold.
     // Delivery for another child leaves single_thread and the complete Fork
-    // and Park arms identical to 307a2784.
+    // and Park arms identical to 307a2784. The overlapping exit changes
+    // leave all three identical to 0051d37e.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("9b797f6a388b4e8d16e49a408e722712db488ad8640025ed7781ed7294fcf188"),
+        Some("70a1ab42edbb142164c311762df3c4e94ca8d9a07cc69cce7bd63d1e7babeabb"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
