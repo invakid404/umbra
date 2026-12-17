@@ -2449,6 +2449,22 @@ pub(super) mod routed {
     }
     #[test]
     fn routed_park_signals() {
+        // The last sibling can exit after the park. With only the owner
+        // left, B's exit report must trigger the action check by itself.
+        peer_case(|b, p| {
+            let s = &mut b.sessions[0];
+            s.stopped = true;
+            s.parked.get_mut(&tid(7, 1)).unwrap().child = 2;
+            s.id.0.native_id = (i32::MAX - 1) as u64;
+            packet(p, "m7");
+            packet(p, "l");
+            let err = b.stop(1, "W25".into(), false).unwrap_err();
+            assert!(
+                err.to_string().contains("SIGCHLD action unavailable"),
+                "{err}"
+            );
+            wire(p, "qfThreadInfo qsThreadInfo");
+        });
         peer_case(|b, _| {
             returning(b);
             let err = b.stop(1, "W25".into(), false).unwrap_err();

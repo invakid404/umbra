@@ -975,8 +975,9 @@ resume. This budget does not limit how long the child can run.
 The backend waits for open return
 windows and outstanding replies, checks the saved call, then runs just that
 waiter to its return gate. The entry is armed again before another caller runs.
-Two waiters for the same child can therefore receive one PID and one `ECHILD`
-from the kernel. Successful exec and exit discard the old waits.
+In local development two waiters for the same child can receive one PID and
+one `ECHILD` from the kernel. A routed process can have only one parked
+owner. A second wait that would park ends the run before either answer. Successful exec and exit discard the old waits.
 
 In a routed run, `SIGCHLD` or an interrupted `SIGSTOP` on a parked caller
 can leave it at the armed entry. Before continuing, the backend checks the
@@ -990,15 +991,13 @@ finishes any open return window first, then uses the delivery sequence below
 on a parked thread. It arms the entry again before running the handler and
 checks the stack pointer and saved call on return. The wait stays parked.
 If all threads are parked, the recorded exit of an unselected child starts
-this delivery without waiting for a signal stop. A `SIGCHLD` during the
-queries or handler resumes only the owner. During the handler, a caught
-notification with no selected exit waits for the entry trap. A traced call from the handler
-still ends the run. The default action needs no handler.
+this delivery without waiting for a signal stop. During the queries only the
+owner resumes. A traced call from the handler still ends the run. The default
+action needs no handler.
 
 When a saved owner wakes or a sibling waits first for the completed child,
-the backend reads the parent's `KERN_PROC_PID` record. It handles completion
-once, even if the first wait fails. A wait matching multiple pending
-completions stops with an ambiguous child refusal. Darwin marks even default
+the backend reads the parent's `KERN_PROC_PID` record. It marks the selected child’s completion handled for the saved waiters, even if a sibling waits first.
+Darwin marks even default
 `SIGCHLD` as ignored. `P_NOCLDWAIT` distinguishes explicit ignore or
 no-child-wait; either setting, an ambiguous action or an unavailable record
 stops the run before the answer. Default needs no delivery.
@@ -1015,12 +1014,11 @@ wait registers and forwards the requested signal. If the signal stop is missing,
 the run stops before giving the program an answer. If the handler hits
 another syscall entry breakpoint while the wait is pending, the platform
 refuses before dispatch. The waiter still owns its breakpoint and return gate.
-If B exits during A’s handler, the waiter still owns the return gate even
-when no wait remains parked. A further `SIGCHLD` stop on that thread forwards
-the signal without releasing siblings. The platform also records B’s exit
-on the pending wait. If the owner saw no signal stop after that exit, the
-gate checks the action and uses the same targeted delivery for a caught
-signal. It restores A’s answer at the gate without executing `wait4` again.
+Another `SIGCHLD` stop on any thread during the handler ends the run.
+If the platform records B’s exit before the return trap while A’s handler
+runs, it refuses at the exit report. If the trap arrives first, the platform
+refuses before releasing A’s answer when another direct child still appears
+unfinished. The report could be late even if B has already exited.
 The check cannot detect a change reversed between stops.
 
 `WNOHANG` is mask value 1 — the least significant bit, not `1 << 1`. The

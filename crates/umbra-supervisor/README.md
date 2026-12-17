@@ -210,6 +210,9 @@ delivers a caught signal with `SA_RESTART` and no `SA_SIGINFO` on that
 continuation without a supervisor signal token. The platform refuses before
 answering if the handler requests signal details, restart is off or the
 handler hits another syscall entry breakpoint while the wait is pending.
+It also refuses a second parked owner or another `SIGCHLD` stop during
+the handler. At the caught wait's return gate, another unfinished direct
+child can mean a delayed exit report, so the platform refuses there too.
 
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use
