@@ -2430,7 +2430,7 @@ pub(super) mod routed {
     fn routed_park_signals() {
         // A's handler is in flight when B retires. Even if another owner
         // is ready on A, only the returning thread may run B's handler.
-        for (pc, another) in [(8192, false), (4100, false), (4100, true)] {
+        for (pc, another) in [(8192, false), (4100, false), (4100, true), (0, false)] {
             peer_case(|b, p| {
                 let thread = tid(7, 1);
                 let s = &mut b.sessions[0];
@@ -2442,6 +2442,7 @@ pub(super) mod routed {
                     s.parked.insert(tid(8, 1), a);
                 }
                 let entry_breakpoint = s.breaks.remove(&4096).unwrap();
+                s.breaks.insert(4100, entry_breakpoint.clone());
                 s.pending.insert(
                     thread,
                     Pending {
@@ -2455,10 +2456,33 @@ pub(super) mod routed {
                     },
                 );
                 b.stop(1, "W25".into(), false).unwrap();
+                if pc == 0 {
+                    // B's signal can be held on a sibling until after the
+                    // gate. Its exit alone must require the action check.
+                    b.sessions[0].id.0.native_id = (i32::MAX - 1) as u64;
+                    packet(p, &context(4100));
+                    packet(p, "OK");
+                    packet(p, "OK");
+                    let err = b.stop(0, "T05thread:7;".into(), false).unwrap_err();
+                    assert!(err.to_string().contains("SIGCHLD action unavailable"));
+                    return;
+                }
                 packet(p, &context(pc));
                 b.stop(0, "T14thread:7;".into(), false).unwrap();
                 wire(p, "g;thread:7; vCont;C14:7");
                 assert!(!b.sessions[0].can_wake());
+                packet(p, &context(4100));
+                packet(p, "OK");
+                packet(p, "OK");
+                b.stop(0, "T05thread:7;".into(), false).unwrap();
+                wire(p, "g;thread:7; z0,1004,4 Z0,1000,4");
+                assert!(b.sessions[0].pending.is_empty());
+                assert!(b.sessions[0].breaks.contains_key(&4096));
+                if another {
+                    assert!(b.sessions[0].can_wake());
+                } else {
+                    wire(p, "c");
+                }
             });
         }
         // A completion before the targeted send reaches its gate must not
