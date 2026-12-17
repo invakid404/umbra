@@ -7363,7 +7363,9 @@ impl TraceBackend for MacosTraceBackend {
                 _ => {}
             }
         }
-        if self.sessions[i].spawn.is_some()
+        // A signal resume must still pass the protected packed return and
+        // delivery-token checks below. It never commits the spawn.
+        if (self.sessions[i].spawn.is_some() && !matches!(command.mode, ResumeMode::Signal(_)))
             || matches!(
                 command.mode,
                 ResumeMode::SpawnAuthorize(_)
@@ -7405,9 +7407,12 @@ impl TraceBackend for MacosTraceBackend {
                 || (!deliverable_signal(token.signal) && !child)
                 || (!s.pending.is_empty() && !gate_child)
                 || !s.entry.is_empty()
-                || (s.spawn.is_some()
-                    && !(gate_child
-                        && matches!(s.pending[&command.thread].kind, ReturnKind::PackedSpawn)))
+                || s.spawn.as_ref().is_some_and(|spawn| {
+                    !(gate_child
+                        && spawn.token.thread == command.thread
+                        && spawn.authorization.is_some()
+                        && matches!(s.pending[&command.thread].kind, ReturnKind::PackedSpawn))
+                })
             {
                 return Err(unsupported("signal-stop-identity: unsafe delivery state"));
             }
