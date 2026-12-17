@@ -538,7 +538,9 @@ enum ReturnKind {
     Syscall,
     Wait,
     /// The routed waiter owns the return gate while its SIGCHLD handler runs.
-    WaitAfterSignal,
+    WaitAfterSignal {
+        notify: bool,
+    },
     WaiterPort {
         original: RegisterSet,
     },
@@ -4231,7 +4233,7 @@ impl MacosTraceBackend {
         }
         match pending.kind {
             ReturnKind::ChildAction { original, address } => {
-                return s.finish_child_action(thread, original, address, &regs);
+                return s.finish_child_action(thread, pending.entry, original, address, &regs);
             }
             ReturnKind::PackedSpawn => {
                 let outcome = abi::outcome(&regs)?;
@@ -4291,12 +4293,20 @@ impl MacosTraceBackend {
                 });
             }
             ReturnKind::WaiterPort { original } => {
-                return s.signal_waiter(thread, original, &regs);
+                return s.signal_waiter(thread, pending.entry, original, &regs);
             }
             ReturnKind::AwaitChildSignal { .. } => {
                 return Err(unsupported("park: no SIGCHLD stop before wait answer"));
             }
-            ReturnKind::Wait | ReturnKind::WaitAfterSignal => {
+            ReturnKind::WaitAfterSignal { notify: true }
+                if park::child_action(s.id.0.native_id as i32)? =>
+            {
+                // No owner signal stop. Run the checked delivery from the
+                // entry stub, then restore the answer at the gate, never
+                // executing the kernel wait a second time.
+                return s.query_child_action(thread, Some(pending.entry));
+            }
+            ReturnKind::Wait | ReturnKind::WaitAfterSignal { .. } => {
                 #[cfg(feature = "test-park-order")]
                 eprintln!(
                     "fork: return rearmed tid={} outcome={:?}",
@@ -4773,6 +4783,15 @@ impl MacosTraceBackend {
                         wait.ready = true;
                         selected = true;
                     }
+                    // A held sibling may own the process signal. Keep the
+                    // exit on the returning wait until delivery or its gate.
+                    if self.routed_group && !selected {
+                        for pending in parent.pending.values_mut() {
+                            if let ReturnKind::WaitAfterSignal { notify } = &mut pending.kind {
+                                *notify = true;
+                            }
+                        }
+                    }
                     // With every thread parked there is no resume packet to
                     // produce a signal stop. Use the recorded exit instead.
                     if self.routed_group
@@ -4950,10 +4969,12 @@ impl MacosTraceBackend {
             // The selected wait has left `parked`, but its owner still
             // holds the gate. Forward a further notification on that
             // thread, even at the gate: only the trap finishes the wait.
-            if s.pending
-                .get(&thread)
-                .is_some_and(|p| matches!(p.kind, ReturnKind::WaitAfterSignal))
+            if let Some(Pending {
+                kind: ReturnKind::WaitAfterSignal { notify },
+                ..
+            }) = s.pending.get_mut(&thread)
             {
+                *notify = false;
                 s.returned_syscall = None;
                 s.stopped = false;
                 return s.rsp.send(&format!("vCont;C14:{:x}", thread.0.native_id));
@@ -5004,7 +5025,8 @@ impl MacosTraceBackend {
                     // executing wait4 while the sibling is held. ARM64 x31 is SP.
                     s.arm_handler_return(thread, &wait)?;
                 } else {
-                    s.pending.get_mut(&thread).unwrap().kind = ReturnKind::WaitAfterSignal;
+                    s.pending.get_mut(&thread).unwrap().kind =
+                        ReturnKind::WaitAfterSignal { notify: false };
                 }
                 s.returned_syscall = None;
                 s.stopped = false;
@@ -5135,7 +5157,7 @@ impl MacosTraceBackend {
             // gate, even for an ordinary close. Refuse before dispatch.
             if s.pending
                 .get(&thread)
-                .is_some_and(|p| matches!(p.kind, ReturnKind::WaitAfterSignal))
+                .is_some_and(|p| matches!(p.kind, ReturnKind::WaitAfterSignal { .. }))
             {
                 return Err(unsupported("park: traced call during SIGCHLD handler"));
             }

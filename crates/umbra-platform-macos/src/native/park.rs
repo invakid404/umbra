@@ -248,7 +248,7 @@ impl Session {
         if !caught {
             return self.return_stop(thread, ReturnKind::Wait);
         }
-        self.query_child_action(thread)
+        self.query_child_action(thread, None)
     }
 
     // A different child exited. Use the same disposition checks and targeted
@@ -257,7 +257,7 @@ impl Session {
         let regs = self.regs(thread)?;
         self.validate_park(thread, &regs)?;
         self.parked.get_mut(&thread).unwrap().notify = false;
-        self.query_child_action(thread)
+        self.query_child_action(thread, None)
     }
 
     // Only the targeted send closes here. Exec drains the whole map because
@@ -274,13 +274,20 @@ impl Session {
         Ok(())
     }
 
-    fn query_child_action(&mut self, thread: ThreadId) -> Result<()> {
+    pub(super) fn query_child_action(
+        &mut self,
+        thread: ThreadId,
+        entry: Option<u64>,
+    ) -> Result<()> {
         // KERN_PROC_PID lacks the handler flags. Use the same single-thread
         // return window to query sigaction(SIGCHLD, NULL, &old) in the
-        // parent before executing the wait. Darwin SYS_sigaction is 46.
+        // parent without changing the saved wait or its answer. Darwin SYS_sigaction is 46.
         let original = self.regs(thread)?;
         let address = self.allocate(&[0; std::mem::size_of::<libc::sigaction>()])?;
         let mut query = original.clone();
+        if let Some(pc) = entry {
+            set(&mut query, PC, pc)?;
+        }
         set(&mut query, 16, 46)?;
         set(&mut query, 0, libc::SIGCHLD as u64)?;
         set(&mut query, 1, 0)?;
@@ -292,6 +299,7 @@ impl Session {
     pub(super) fn finish_child_action(
         &mut self,
         thread: ThreadId,
+        entry: u64,
         original: RegisterSet,
         address: u64,
         regs: &RegisterSet,
@@ -319,6 +327,7 @@ impl Session {
         // A process signal can land on a held sibling. Obtain the waiter's
         // own port name in the parent (Darwin thread_self_trap).
         let mut query = original.clone();
+        set(&mut query, PC, entry)?;
         set(&mut query, 16, (-27i64) as u64)?;
         self.set_regs(thread, &query)?;
         self.return_stop(thread, ReturnKind::WaiterPort { original })
@@ -327,6 +336,7 @@ impl Session {
     pub(super) fn signal_waiter(
         &mut self,
         thread: ThreadId,
+        entry: u64,
         original: RegisterSet,
         regs: &RegisterSet,
     ) -> Result<()> {
@@ -337,6 +347,7 @@ impl Session {
         // Darwin SYS___pthread_kill. Require the signal stop before the
         // breakpoint so that the handler sees the restored wait registers.
         let mut send = original.clone();
+        set(&mut send, PC, entry)?;
         set(&mut send, 16, 328)?;
         set(&mut send, 0, port)?;
         set(&mut send, 1, libc::SIGCHLD as u64)?;
