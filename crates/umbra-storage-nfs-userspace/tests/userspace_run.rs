@@ -10761,10 +10761,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // to 612feb4c. The native write and routed refusal still hold.
     // Delivery for another child leaves single_thread and the complete Fork
     // and Park arms identical to 307a2784. The overlapping exit changes
-    // leave all three identical to 0051d37e.
+    // leave all three identical to 0051d37e. Delivery during the final
+    // wait return leaves all three byte-identical to f44b8626.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("d4a0877c8663fcd73daee92c48ee65759f8b378080e62fbc9a57fd6a653a89a5"),
+        Some("f773d82daa9dc9716d86b311a1aba644a2215b48e4a1eb3cd02f1b009e408aa9"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
