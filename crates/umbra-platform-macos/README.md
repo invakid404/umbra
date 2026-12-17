@@ -565,8 +565,10 @@ The M1 mechanisms named in the tracker spec are all present:
     answered: opens, dups, process creation, other interposed calls and a
     wait that would park. A traced
     call while the interrupted call is a protected `wait4` or a creation
-    also ends the run, and so does another `SIGCHLD` during the handler's
-    call. Untraced calls, such as a `write` to a host pipe, are not seen
+    also ends the run, and so does a signal stop while the handler's call
+    is set aside: the tests measure another `SIGCHLD` during the handler's
+    call and a `SIGUSR1` at the step off the interrupted call's gate.
+    Untraced calls, such as a `write` to a host pipe, are not seen
     and get their native answer. A traced call that fails the frame check
     and does not match the saved continuation (the interrupted call's pc,
     stack pointer, x0-x7 and x16) ends the run with the #507 refusal. The
