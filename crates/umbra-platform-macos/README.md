@@ -1011,10 +1011,16 @@ refuses `SA_SIGINFO` before delivery because the handler can see
 asks the waiting thread for its own Mach port and uses `__pthread_kill` to
 send `SIGCHLD` to that thread. A process signal can land on a held sibling.
 At the signal stop the backend releases the port reference, restores the
-wait registers and forwards the signal once. If the signal stop is missing,
+wait registers and forwards the requested signal. If the signal stop is missing,
 the run stops before giving the program an answer. If the handler hits
 another syscall entry breakpoint while the wait is pending, the platform
 refuses before dispatch. The waiter still owns its breakpoint and return gate.
+If B exits during A’s handler, the waiter still owns the return gate even
+when no wait remains parked. A further `SIGCHLD` stop on that thread forwards
+the signal without releasing siblings. The platform also records B’s exit
+on the pending wait. If the owner saw no signal stop after that exit, the
+gate checks the action and uses the same targeted delivery for a caught
+signal. It restores A’s answer at the gate without executing `wait4` again.
 The check cannot detect a change reversed between stops.
 
 `WNOHANG` is mask value 1 — the least significant bit, not `1 << 1`. The
