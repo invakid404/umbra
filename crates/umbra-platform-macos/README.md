@@ -937,6 +937,12 @@ so it has a truth table for a test. That test —
 `native.rs::tests::wait_plan_decides_from_the_callee_visible_arguments` —
 needs no debugger, fixture or environment variable.
 
+Before answering zero or parking in a routed run, the platform checks for
+an available exit report from a matching child. If it finds one, the kernel
+answers the wait. This lets a handler reap on its first poll even when the
+parent stopped before the platform processed the child’s exit. The check
+does not wait for a report that has yet to arrive.
+
 - `Poll` — `WNOHANG` over children that are live but unfinished. The tracer
   writes `x0 = 0`, clears the CPSR carry bit, steps past the `svc` and resumes.
   The syscall never runs, `status`/`rusage` are not touched, and no child is
