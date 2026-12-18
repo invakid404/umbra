@@ -36,6 +36,43 @@ struct TaskMemory<'a> {
     interval: Option<Duration>,
 }
 
+/// A second process's path stat held at the overlay binding while another
+/// process's rewritten path stat still waits for its kernel return (#520).
+/// Its handling resumes from that binding, once, after the first stat's
+/// matching return has been handled.
+pub(super) struct HeldStat {
+    task: TaskId,
+    thread: ThreadId,
+    registers: umbra_core::RegisterSet,
+    operation: FsOp,
+    context: ProcessContext,
+    routing: umbra_core::RoutedRequest,
+    mutation: bool,
+    stat_buffer: Option<umbra_core::RoutedInput<umbra_core::IoBuffer>>,
+    /// The bound of the poll that delivered the held entry, never extended.
+    /// It limits only how long the hold waits to accept the matching return;
+    /// handling that return and the held call afterwards is not timed by it.
+    end: Instant,
+}
+
+/// A call's number for refusal messages; a call through the interposer's trap
+/// is named by its interposer operation.
+fn call_name(registers: &umbra_core::RegisterSet) -> String {
+    match (darwin_word(registers, 16), darwin_word(registers, 0)) {
+        (Some(0x554d_4252), Some(operation)) => format!("interposer operation {operation}"),
+        (Some(number), _) => number.to_string(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn held_refusal(reason: &str) -> UmbraError {
+    error(
+        ErrorKind::InvalidState,
+        "pending stat",
+        format!("{reason} while a path stat waits for another process's stat return"),
+    )
+}
+
 fn renew_due(
     namespace: &mut dyn umbra_overlay::NamespaceSession,
     renew_at: &mut Option<Instant>,
@@ -220,18 +257,35 @@ impl Supervisor {
                 "run is poisoned; no further events may be serviced",
             ));
         }
+        let result = self.poll_once();
+        // A held stat never answered: any failure while one is held ends the
+        // run exactly as a failed event does.
+        if result.is_err() && self.held_stat.take().is_some() && !self.poisoned {
+            self.fail_event();
+        }
+        result
+    }
+
+    fn poll_once(&mut self) -> Result<()> {
         self.service_renewal()?;
-        let max_wait = self
+        let mut max_wait = self
             .renew_at
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_millis(100))
             .min(Duration::from_millis(100));
+        if let Some(held) = &self.held_stat {
+            max_wait = max_wait.min(held.end.saturating_duration_since(Instant::now()));
+            if max_wait.as_micros() == 0 {
+                return Err(held_refusal("bound expired"));
+            }
+        }
         if max_wait.as_micros() == 0 {
             if !max_wait.is_zero() {
                 std::thread::sleep(max_wait);
             }
             return self.service_renewal();
         }
+        self.poll_end = Some(Instant::now() + max_wait);
         let event = self
             .platform
             .control
@@ -247,21 +301,136 @@ impl Supervisor {
             })?;
         match event {
             umbra_platform::EventPoll::Event(event) => self.handle_event(event),
+            umbra_platform::EventPoll::Idle if self.held_stat.is_some() => {
+                self.service_renewal()?;
+                Err(held_refusal("idle"))
+            }
             umbra_platform::EventPoll::Idle => self.service_renewal(),
         }
     }
 
-    /// Dispatch one event and issue at most one resume for it.
+    /// Dispatch one event and issue at most one resume for it, except that the
+    /// matching return of a held stat's owner also resumes the held stat.
     pub fn handle_event(&mut self, event: TraceEvent) -> Result<()> {
-        let result = self.service_renewal().and_then(|()| self.dispatch(event));
+        let result = self.service_renewal().and_then(|()| self.ordered(event));
         if result.is_err() {
-            self.filesystem_queries.clear();
-            self.native_admission.slot = crate::native_admission::Slot::Closing;
-            self.native_admission.held.clear();
-            self.poisoned = true;
-            self.state.lifecycle = RunLifecycle::RecoveryRequired;
+            self.fail_event();
         }
         result
+    }
+
+    fn fail_event(&mut self) {
+        self.filesystem_queries.clear();
+        self.native_admission.slot = crate::native_admission::Slot::Closing;
+        self.native_admission.held.clear();
+        self.poisoned = true;
+        self.state.lifecycle = RunLifecycle::RecoveryRequired;
+    }
+
+    /// When the overlay refuses a routed entry because another operation is
+    /// still pending, name both calls and whether they come from different
+    /// processes (#520). The refusal itself is unchanged.
+    fn name_pending_pair(
+        &self,
+        mut refusal: UmbraError,
+        task: TaskId,
+        registers: &umbra_core::RegisterSet,
+    ) -> UmbraError {
+        let Some((owner, owner_thread, id, call)) = &self.pending_call else {
+            return refusal;
+        };
+        if refusal.kind == ErrorKind::InvalidState && self.operations.get(owner_thread) == Some(id)
+        {
+            let processes = if *owner == task {
+                "same process"
+            } else {
+                "different processes"
+            };
+            refusal.context = format!(
+                "{}; pending call {call}, new entry call {}, {processes}",
+                refusal.context,
+                call_name(registers)
+            );
+        }
+        refusal
+    }
+
+    /// The one call shape either side of a hold may have (#520):
+    /// fstatat64(AT_FDCWD, path, buf, 0), not a mutation, in a run with
+    /// routed storage and NFS persistence. Local development with
+    /// interposition also has a descriptor floor, so the floor alone is not
+    /// enough.
+    fn measured_stat(
+        &self,
+        mutation: bool,
+        operation: &FsOp,
+        registers: &umbra_core::RegisterSet,
+    ) -> bool {
+        self.budget.as_ref().is_some_and(|b| b.routed_chdir)
+            && !mutation
+            && matches!(
+                operation,
+                FsOp::Stat {
+                    dir: umbra_core::DirRef::Cwd,
+                    ..
+                }
+            )
+            && darwin_word(registers, 16) == Some(470)
+            && darwin_word(registers, 3) == Some(0)
+    }
+
+    /// Dispatch `event`. While a path stat is held, accept only the matching
+    /// return of the stat it waits for, then resume the held stat's handling
+    /// once; anything else ends the run before either call answers.
+    fn ordered(&mut self, event: TraceEvent) -> Result<()> {
+        let Some(held) = self.held_stat.take() else {
+            if let (Some(owner), TraceEvent::SyscallExit { task, thread, .. }) =
+                (self.stat_owner, &event)
+            {
+                if (owner.0, owner.1) == (*task, *thread) {
+                    self.stat_owner = None;
+                }
+            }
+            return self.dispatch(event);
+        };
+        let (task, thread, id) = self
+            .stat_owner
+            .take()
+            .ok_or_else(|| held_refusal("missing owner"))?;
+        match &event {
+            TraceEvent::SyscallExit {
+                task: t, thread: u, ..
+            } if (*t, *u) == (task, thread) && self.operations.get(&thread) == Some(&id) => {}
+            TraceEvent::SyscallExit { .. } => return Err(held_refusal("wrong return")),
+            TraceEvent::SyscallEntry { .. } => return Err(held_refusal("third entry")),
+            TraceEvent::Signal { .. } => return Err(held_refusal("signal")),
+            _ => return Err(held_refusal("other event")),
+        }
+        if Instant::now() >= held.end {
+            return Err(held_refusal("bound expired"));
+        }
+        let still_stopped = self
+            .process(held.task)?
+            .threads
+            .get(&held.thread)
+            .and_then(|record| record.stop_reason)
+            == Some(StopReason::SyscallEntry);
+        if !still_stopped || self.platform.control.registers(held.thread)? != held.registers {
+            return Err(held_refusal("changed stop"));
+        }
+        self.dispatch(event)?;
+        self.service_renewal()?;
+        self.namespace.set_routed_request(held.routing)?;
+        self.finish_entry(
+            held.task,
+            held.thread,
+            held.registers,
+            held.operation,
+            held.context,
+            held.mutation,
+            true,
+            held.stat_buffer,
+        )
     }
 
     /// Refuse any event that would interleave with a routed operation in flight.
@@ -1445,8 +1614,61 @@ impl Supervisor {
                 self.platform.control.set_registers(thread, &registers)?;
                 return self.resume_thread(thread);
             }
-            self.namespace.set_routed_request(routing)?;
+            // Another process's rewritten path stat still waits for its kernel
+            // return, so the binding below would be refused. Hold a measured
+            // stat until that return instead (#520); everything else meets the
+            // binding's refusal as before.
+            if let (Some((owner, owner_thread, id)), Some(end)) = (self.stat_owner, self.poll_end) {
+                if owner != task
+                    && self.operations.get(&owner_thread) == Some(&id)
+                    && self.routed.is_empty()
+                    && self.measured_stat(mutation, &operation, &registers)
+                {
+                    if Instant::now() >= end {
+                        return Err(held_refusal("bound expired"));
+                    }
+                    self.held_stat = Some(HeldStat {
+                        task,
+                        thread,
+                        registers,
+                        operation,
+                        context,
+                        routing,
+                        mutation,
+                        stat_buffer,
+                        end,
+                    });
+                    return Ok(());
+                }
+            }
+            self.namespace
+                .set_routed_request(routing)
+                .map_err(|refusal| self.name_pending_pair(refusal, task, &registers))?;
         }
+        self.finish_entry(
+            task,
+            thread,
+            registers,
+            operation,
+            context,
+            mutation,
+            routed,
+            stat_buffer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_entry(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        mut registers: umbra_core::RegisterSet,
+        operation: FsOp,
+        context: ProcessContext,
+        mutation: bool,
+        routed: bool,
+        stat_buffer: Option<umbra_core::RoutedInput<umbra_core::IoBuffer>>,
+    ) -> Result<()> {
         if matches!(operation, FsOp::ReadLink { .. }) {
             if let Some(buffer) = self.platform.abi.io_buffer(&registers)? {
                 // Leave wrapping ranges unbound so native routes, absence and
@@ -1614,6 +1836,7 @@ impl Supervisor {
         self.service_renewal()?;
         let prepared = self.namespace.prepare(id, &action)?;
         self.operations.insert(thread, id);
+        self.pending_call = Some((task, thread, id, call_name(&registers)));
         if let Some(provenance) = prepared.local_open {
             let FsOp::Open { flags, .. } = &operation else {
                 return Err(error(
@@ -1655,6 +1878,14 @@ impl Supervisor {
                 "native operation reached namespace preparation",
             )),
             ResolvedAction::Rewrite(physical) => {
+                // Only a measured stat with no descriptor effect can own a
+                // held stat; the kernel answers it.
+                if routed
+                    && self.routed.is_empty()
+                    && self.measured_stat(mutation, &operation, &registers)
+                {
+                    self.stat_owner = Some((task, thread, id));
+                }
                 self.apply_rewrite(task, thread, &mut registers, physical, &operation)?;
                 self.resume_thread(thread)
             }
@@ -3183,6 +3414,193 @@ mod tests {
         s.live = 1;
         s.state.lifecycle = RunLifecycle::Running;
         s
+    }
+
+    /// A platform whose only working calls are register reads, returning a
+    /// fixed set, and resumes. Polls stay unreachable.
+    struct ReadsRegisters(RegisterSet);
+    impl TraceBackend for ReadsRegisters {
+        fn prepare_spawn_directories(&mut self, _: umbra_core::SpawnDirectories) -> Result<()> {
+            unreachable!()
+        }
+        fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
+            unreachable!()
+        }
+        fn next_event(&mut self) -> Result<TraceEvent> {
+            unreachable!()
+        }
+        fn poll_event(&mut self, _: std::time::Duration) -> Result<umbra_platform::EventPoll> {
+            unreachable!()
+        }
+        fn read_memory(&mut self, _: TaskId, _: u64, _: &mut [u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn write_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn copyout_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn registers(&mut self, _: ThreadId) -> Result<RegisterSet> {
+            Ok(self.0.clone())
+        }
+        fn set_registers(&mut self, _: ThreadId, _: &RegisterSet) -> Result<()> {
+            unreachable!()
+        }
+        fn resume(&mut self, _: ResumeCommand) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl TraceControl for ReadsRegisters {
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities::default()
+        }
+        fn quiesce(&mut self, _: ProcessHandle) -> Result<QuiescedTree> {
+            unreachable!()
+        }
+        fn terminate(&mut self, _: ProcessHandle, _: TerminationPolicy) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stat_registers(number: u64, flags: u64) -> RegisterSet {
+        let mut bytes = vec![0; 272];
+        bytes[16 * 8..17 * 8].copy_from_slice(&number.to_le_bytes());
+        bytes[3 * 8..4 * 8].copy_from_slice(&flags.to_le_bytes());
+        RegisterSet::new(Architecture::Aarch64, bytes).unwrap()
+    }
+
+    fn stat_at(dir: DirRef) -> FsOp {
+        FsOp::Stat {
+            dir,
+            path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
+            follow: true,
+        }
+    }
+
+    /// Task 1's thread owns a pending stat; task 2's thread is held behind it
+    /// with `end` as its bound and stopped at a call entry.
+    fn held_stat(end: Instant) -> (Supervisor, ThreadId, OperationId) {
+        let mut s = supervisor();
+        s.track_process(task(2), Some(task(1)));
+        let (owner, held) = (ThreadId(task(1).0), ThreadId(task(2).0));
+        s.process_mut(task(2)).unwrap().threads.insert(
+            held,
+            ThreadState {
+                thread: held,
+                stop_reason: Some(StopReason::SyscallEntry),
+                current_syscall: None,
+                scratch: None,
+                saved_instruction: None,
+                saved_registers: None,
+            },
+        );
+        let id = OperationId(Uuid::new_v4());
+        s.operations.insert(owner, id);
+        s.stat_owner = Some((task(1), owner, id));
+        let context = s.process(task(2)).unwrap().context.clone();
+        s.held_stat = Some(HeldStat {
+            task: task(2),
+            thread: held,
+            registers: stat_registers(470, 0),
+            operation: stat_at(DirRef::Cwd),
+            context,
+            routing: RoutedRequest::default(),
+            mutation: false,
+            stat_buffer: None,
+            end,
+        });
+        (s, owner, id)
+    }
+
+    fn owner_return(owner: ThreadId) -> TraceEvent {
+        TraceEvent::SyscallExit {
+            task: task(1),
+            thread: owner,
+            outcome: OperationOutcome::Success { return_value: 0 },
+        }
+    }
+
+    fn assert_held_refusal(s: &Supervisor, result: Result<()>, reason: &str) {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("pending stat: {reason}")),
+            "{error}"
+        );
+        assert!(s.poisoned && s.held_stat.is_none());
+    }
+
+    #[test]
+    fn held_stat_owner_needs_routed_nfs_persistence() {
+        let mut s = supervisor();
+        let registers = stat_registers(470, 0);
+        // The four run modes from `run_budget`: only interposition with NFS
+        // persistence may hold. Local development with interposition has a
+        // descriptor floor too, and must still answer as master does.
+        for (floor, nfs, holds) in [
+            (None, false, false),
+            (Some(100), false, false),
+            (None, true, false),
+            (Some(100), true, true),
+        ] {
+            let mut budget = routed_budget(100);
+            budget.descriptor_floor = floor;
+            budget.routed_chdir = floor.is_some() && nfs;
+            budget.local_descriptors = floor.is_none() && !nfs;
+            s.budget = Some(budget);
+            assert_eq!(
+                s.measured_stat(false, &stat_at(DirRef::Cwd), &registers),
+                holds
+            );
+        }
+        // Within that mode, every other call shape stays outside.
+        assert!(!s.measured_stat(true, &stat_at(DirRef::Cwd), &registers));
+        assert!(!s.measured_stat(false, &stat_at(DirRef::Fd(TracedFd(3))), &registers));
+        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(469, 0)));
+        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x20)));
+    }
+
+    #[test]
+    fn held_stat_bound_expired_before_poll() {
+        // Fake's poll is unreachable: the step must refuse without polling.
+        let (mut s, _, _) = held_stat(Instant::now() - Duration::from_millis(1));
+        let result = s.step();
+        assert_held_refusal(&s, result, "bound expired");
+    }
+
+    #[test]
+    fn held_stat_bound_expired_at_matching_return() {
+        // Fake's register read is unreachable: the refusal comes first, and
+        // the owner's return is not handled (its operation stays recorded).
+        let (mut s, owner, id) = held_stat(Instant::now() - Duration::from_millis(1));
+        let result = s.handle_event(owner_return(owner));
+        assert_held_refusal(&s, result, "bound expired");
+        assert_eq!(s.operations.get(&owner), Some(&id));
+    }
+
+    #[test]
+    fn held_stat_changed_registers_are_refused() {
+        let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
+        s.platform.control = Box::new(ReadsRegisters(stat_registers(470, 0x20)));
+        let result = s.handle_event(owner_return(owner));
+        assert_held_refusal(&s, result, "changed stop");
+        assert_eq!(s.operations.get(&owner), Some(&id));
+    }
+
+    #[test]
+    fn held_stat_changed_stop_reason_is_refused() {
+        let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
+        s.platform.control = Box::new(ReadsRegisters(stat_registers(470, 0)));
+        let held = ThreadId(task(2).0);
+        s.process_mut(task(2))
+            .unwrap()
+            .threads
+            .get_mut(&held)
+            .unwrap()
+            .stop_reason = None;
+        let result = s.handle_event(owner_return(owner));
+        assert_held_refusal(&s, result, "changed stop");
+        assert_eq!(s.operations.get(&owner), Some(&id));
     }
 
     #[test]

@@ -20356,7 +20356,7 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
         .any(|l| l.starts_with(&format!("InvalidState during overlay: {PENDING}")));
     assert_eq!(
         base_refusal,
-        refusal == Some(PENDING),
+        refusal.is_some_and(|r| r.starts_with(PENDING)),
         "the parent's call met the pending stat refusal"
     );
     // The forced order was reached, once each and in this order. Without the
@@ -20373,7 +20373,7 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
         parent,
         "routed: check point child return",
     ];
-    if refusal == Some(PENDING) {
+    if refusal.is_some_and(|r| r.starts_with(PENDING)) {
         assert!(!log.contains(marks.pop().unwrap()));
     }
     let at: Vec<usize> = marks
@@ -20462,7 +20462,10 @@ stat_order_tests! {
     routed_stat_order_dir: "stat_order_dir", None;
     routed_stat_order_free: "stat_order_free", None;
     routed_stat_order_nofollow: "stat_order_nofollow", Some("transaction pending or recovery required");
-    routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", Some("transaction pending or recovery required");
+    routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", Some(
+        // The refusal names both calls and the processes (#520).
+        "transaction pending or recovery required; pending call 470, new entry call 470, different processes"
+    );
     routed_stat_order_wrong: "stat_order_wrong", Some("pending stat: wrong return");
     routed_stat_order_task: "stat_order_task", Some("pending stat: wrong return");
     routed_stat_order_third: "stat_order_third", Some("pending stat: third entry");
