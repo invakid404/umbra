@@ -1857,7 +1857,8 @@ once and emit its `routed:` verification line. The single-thread control uses
 `SIGUSR2` to release the child after the session wait is set.
 
 The same step runs the `routed_stat_order*` cases (#520). For them the
-`test-park-order` platform holds the parent's entry until the child's
+`test-park-order` platform holds the parent's entry (a stat, a descriptor
+path query, or a direct `close` or `close_nocancel`) until the child's
 `fstatat64` entry is delivered, then holds the child's return until the
 parent's entry is delivered. It prints a `routed: check point` line for each
 step and for each release the supervisor asks for: the child from its return

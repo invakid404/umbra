@@ -501,10 +501,12 @@ violation is refused, never tolerated.
 A rewritten stat has no descriptor effect, and its exit comes from the
 kernel, not synchronously, so another process can stop at entry first. When
 that entry would meet the overlay's pending-operation refusal, the supervisor
-holds it for one measured pair only (#520). The run is routed with NFS
-persistence, both calls are `fstatat64` (470) on `AT_FDCWD` with flags 0,
-neither is a mutation or has a descriptor effect, and they come from
-different processes. The held entry keeps the bound of the poll that
+holds it in one measured case only (#520). The run is routed with NFS
+persistence. The pending call is `fstatat64` (470) on `AT_FDCWD` with flags
+0, not a mutation and with no descriptor effect. The new entry comes from a
+different process and is either the same kind of stat, or a direct `close`
+(6) or `close_nocancel` (399) of a routed descriptor. A close through the
+interposer's trap is not held. The held entry keeps the bound of the poll that
 delivered it; that bound limits only accepting the owner's matching return.
 The held thread is checked (still stopped, same registers), the owner's
 return is handled once, renewal runs, and the held call is bound and handled
