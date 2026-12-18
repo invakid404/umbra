@@ -20477,11 +20477,15 @@ stat_order_tests! {
     // directory read on the traced stub, a read through the interposer.
     routed_stat_order_getdirentries: "stat_order_getdirentries", None;
     routed_stat_order_read: "stat_order_read", None;
-    routed_stat_order_nofollow: "stat_order_nofollow", Some("transaction pending or recovery required");
-    routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", Some(
-        // The refusal names both calls and the processes (#520).
+    // The child's no-follow stat is outside the measured case, so the
+    // parent's stat meets the refusal, which names both calls and the
+    // processes (#520).
+    routed_stat_order_nofollow: "stat_order_nofollow", Some(
         "transaction pending or recovery required; pending call 470, new entry call 470, different processes"
     );
+    // The parent's call shape does not matter while the child's measured
+    // stat is pending.
+    routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", None;
     routed_stat_order_wrong: "stat_order_wrong", Some("pending stat: wrong return");
     routed_stat_order_task: "stat_order_task", Some("pending stat: wrong return");
     routed_stat_order_third: "stat_order_third", Some("pending stat: third entry");

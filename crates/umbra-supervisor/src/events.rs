@@ -36,7 +36,7 @@ struct TaskMemory<'a> {
     interval: Option<Duration>,
 }
 
-/// A second process's path stat or direct close held at the overlay binding
+/// A second process's routed entry, of any call, held at the overlay binding
 /// while another process's rewritten path stat still waits for its kernel
 /// return (#520).
 /// Its handling resumes from that binding, once, after the first stat's
@@ -380,21 +380,16 @@ impl Supervisor {
             && darwin_word(registers, 3) == Some(0)
     }
 
-    /// The entries another process may have held while a measured stat waits
-    /// for its return (#520): the same stat shape, or a direct close (6) or
-    /// close_nocancel (399) of a routed descriptor, not a mutation, in the
-    /// same run mode. A close through the interposer's trap is not one.
-    fn held_entry(
-        &self,
-        mutation: bool,
-        operation: &FsOp,
-        registers: &umbra_core::RegisterSet,
-    ) -> bool {
-        self.measured_stat(mutation, operation, registers)
-            || (self.budget.as_ref().is_some_and(|b| b.routed_chdir)
-                && !mutation
-                && matches!(operation, FsOp::Close { .. })
-                && matches!(darwin_word(registers, 16), Some(6 | 399)))
+    /// The bound to hold an entry from `task` to (#520), if it is held:
+    /// another process's measured stat still waits for its kernel return,
+    /// with no routed descriptor effect in flight. The entry's call does not
+    /// matter; it would otherwise meet the overlay's pending-operation
+    /// refusal at the binding.
+    fn hold_end(&self, task: TaskId) -> Option<Instant> {
+        let (owner, owner_thread, id) = self.stat_owner?;
+        let end = self.poll_end?;
+        (owner != task && self.operations.get(&owner_thread) == Some(&id) && self.routed.is_empty())
+            .then_some(end)
     }
 
     /// Dispatch `event`. While a call is held, accept only the matching
@@ -1633,31 +1628,25 @@ impl Supervisor {
                 return self.resume_thread(thread);
             }
             // Another process's rewritten path stat still waits for its kernel
-            // return, so the binding below would be refused. Hold a measured
-            // stat or a direct close until that return instead (#520);
-            // everything else meets the binding's refusal as before.
-            if let (Some((owner, owner_thread, id)), Some(end)) = (self.stat_owner, self.poll_end) {
-                if owner != task
-                    && self.operations.get(&owner_thread) == Some(&id)
-                    && self.routed.is_empty()
-                    && self.held_entry(mutation, &operation, &registers)
-                {
-                    if Instant::now() >= end {
-                        return Err(held_refusal("bound expired"));
-                    }
-                    self.held_stat = Some(HeldStat {
-                        task,
-                        thread,
-                        registers,
-                        operation,
-                        context,
-                        routing,
-                        mutation,
-                        stat_buffer,
-                        end,
-                    });
-                    return Ok(());
+            // return, so the binding below would be refused. Hold this entry,
+            // whatever its call, until that return instead (#520); any other
+            // pending operation meets the binding's refusal as before.
+            if let Some(end) = self.hold_end(task) {
+                if Instant::now() >= end {
+                    return Err(held_refusal("bound expired"));
                 }
+                self.held_stat = Some(HeldStat {
+                    task,
+                    thread,
+                    registers,
+                    operation,
+                    context,
+                    routing,
+                    mutation,
+                    stat_buffer,
+                    end,
+                });
+                return Ok(());
             }
             self.namespace
                 .set_routed_request(routing)
@@ -3579,44 +3568,62 @@ mod tests {
     }
 
     #[test]
-    fn held_stat_close_shape() {
-        let mut s = supervisor();
-        let close = FsOp::Close { fd: TracedFd(4096) };
-        // A direct close or close_nocancel may be held, with any fourth
-        // argument, in the same mode as the stat; a stat shape still may.
-        for (floor, nfs, holds) in [
-            (None, false, false),
-            (Some(100), false, false),
-            (None, true, false),
-            (Some(100), true, true),
+    fn held_stat_any_call_from_another_process() {
+        let end = Instant::now() + Duration::from_secs(60);
+        let (mut s, owner, id) = held_stat(end);
+        s.held_stat = None;
+        s.poll_end = Some(end);
+        // Whatever the entry's call, another process is held to the bound;
+        // the stat's own process is not.
+        assert_eq!(s.hold_end(task(2)), Some(end));
+        assert_eq!(s.hold_end(task(1)), None);
+        // Not with a routed descriptor effect in flight.
+        s.routed
+            .insert(ThreadId(task(2).0), RoutedEffect::Closed(TracedFd(4096)));
+        assert_eq!(s.hold_end(task(2)), None);
+        s.routed.clear();
+        // Not without a poll bound, and not once the stat's operation is gone.
+        s.poll_end = None;
+        assert_eq!(s.hold_end(task(2)), None);
+        s.poll_end = Some(end);
+        s.operations.remove(&owner);
+        assert_eq!(s.hold_end(task(2)), None);
+        s.operations.insert(owner, id);
+        // Not when the pending operation is not a measured stat.
+        s.stat_owner = None;
+        assert_eq!(s.hold_end(task(2)), None);
+    }
+
+    #[test]
+    fn held_stat_directory_read_refusals() {
+        // A held entry of another call keeps the same refusals.
+        for (event, reason) in [
+            (None, "wrong return"),
+            (
+                Some(TraceEvent::SyscallEntry {
+                    task: task(1),
+                    thread: ThreadId(task(1).0),
+                    registers: stat_registers(3, 0),
+                }),
+                "third entry",
+            ),
         ] {
-            let mut budget = routed_budget(100);
-            budget.descriptor_floor = floor;
-            budget.routed_chdir = floor.is_some() && nfs;
-            budget.local_descriptors = floor.is_none() && !nfs;
-            s.budget = Some(budget);
-            for number in [6, 399] {
-                assert_eq!(
-                    s.held_entry(false, &close, &stat_registers(number, 7)),
-                    holds
-                );
-            }
-            assert_eq!(
-                s.held_entry(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0)),
-                holds
-            );
+            let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
+            let held = s.held_stat.as_mut().unwrap();
+            held.registers = stat_registers(344, 0);
+            held.operation = FsOp::ReadDir {
+                fd: TracedFd(4096),
+                max_bytes: 8192,
+            };
+            let event = event.unwrap_or(TraceEvent::SyscallExit {
+                task: task(1),
+                thread: ThreadId(task(8).0),
+                outcome: OperationOutcome::Success { return_value: 0 },
+            });
+            let result = s.handle_event(event);
+            assert_held_refusal(&s, result, reason);
+            assert_eq!(s.operations.get(&owner), Some(&id));
         }
-        // A close through the interposer's trap, a close under another
-        // number, a mutation, and any other call stay outside.
-        assert!(!s.held_entry(false, &close, &stat_registers(0x554d_4252, 0)));
-        assert!(!s.held_entry(false, &close, &stat_registers(470, 0)));
-        assert!(!s.held_entry(true, &close, &stat_registers(6, 0)));
-        assert!(!s.held_entry(
-            false,
-            &FsOp::Fstat { fd: TracedFd(4096) },
-            &stat_registers(6, 0)
-        ));
-        assert!(!s.held_entry(false, &stat_at(DirRef::Cwd), &stat_registers(6, 0)));
     }
 
     #[test]

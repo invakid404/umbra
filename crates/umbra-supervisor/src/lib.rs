@@ -367,7 +367,7 @@ pub struct Supervisor {
     root_status: Option<ExitStatus>,
     renew_at: Option<Instant>,
     /// The rewritten path stat awaiting its kernel return that a second
-    /// process's path stat or direct close may be held behind (#520).
+    /// process's routed entry, of any call, may be held behind (#520).
     stat_owner: Option<(TaskId, ThreadId, OperationId)>,
     held_stat: Option<events::HeldStat>,
     /// The newest pending operation's task, thread, id and call, so the
