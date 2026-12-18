@@ -546,11 +546,39 @@ The M1 mechanisms named in the tracker spec are all present:
     continuation. A wrong continuation or a different handler context during
     protection stops the run. Parked wait delivery is handled separately.
 
-    On master, Umbra swallowed the child-exit notice at the return gate, so
+    Before #507, Umbra swallowed the child-exit notice at the return gate, so
     the handler never ran and a shell could wait indefinitely (#499). Umbra
-    now delivers the notice. If the handler makes its own routed call before
-    the interrupted call resumes, Umbra stops the run with a clear refusal.
-    Routed Codex reaches this refusal (#508).
+    now delivers the notice.
+
+    Only an interrupted passthrough `close` (the direct-resume close of an
+    unowned, unaliased descriptor) lends its window to the handler (#508).
+    A handler call counts as the handler's own only while the handler
+    runs: on the interrupted thread, below its stack position, with a
+    return chain (x30, then frame records) that reaches the kernel's signal
+    trampoline below that position. Umbra then sets the interrupted call's
+    window aside, answers the handler's call, restores the window and
+    resumes only that thread. Answered this way: native `close`; a `wait4`
+    that reaps an exited child, a `WNOHANG` wait on a live child (0) and a
+    wait with no children (`ECHILD`); an interposed `write` on a run file
+    or its low alias; and an interposed `lseek` on the run file. Every
+    other traced call from the handler ends the run before it is
+    answered: opens, dups, process creation, other interposed calls and a
+    wait that would park. A traced
+    call while the interrupted call is a protected `wait4` or a creation
+    also ends the run, and so does a signal stop while the handler's call
+    is set aside: the tests measure another `SIGCHLD` during the handler's
+    call and a `SIGUSR1` at the step off the interrupted call's gate.
+    Untraced calls, such as a `write` to a host pipe, are not seen
+    and get their native answer. A traced call that fails the frame check
+    and does not match the saved continuation (the interrupted call's pc,
+    stack pointer, x0-x7 and x16) ends the run with the #507 refusal. The
+    tests measure this for a call after a long jump out of the handler and
+    for a call from a helper of the interrupted frame.
+
+    The measured cases are the `routed_park_nest_*` tests. Not measured
+    (Class B): handler calls on an alternate signal stack (`sigaltstack`)
+    or through code without frame records, and the notice orderings no
+    test forces.
 
     The fallback still absorbs `SIGCHLD`, so notifications can be lost during
     ambiguous interrupts, internal work, unresolved entries, exec, teardown,
@@ -1932,7 +1960,9 @@ assertion beside it covers the different property the absorbed-stop resume leans
 on: that at most one window is open *process-wide*. Neither assertion establishes
 that property. **The freeze does** — while a window is open only its owner runs, so
 no sibling is left to reach `return_stop` and open a second — and the assertions
-are tripwires over that reasoning. An earlier revision of this section credited the
+are tripwires over that reasoning. A delivered `SIGCHLD` handler's own call
+(#508) keeps the property: the owner's window is set aside in `handler_call`
+before that call opens its own, and comes back only after the call returns. An earlier revision of this section credited the
 per-thread assertion with pinning the process-wide property; it does not, because
 two windows on two different threads pass it untouched.
 A release build compiles that assertion out, so on the tree that measurement was

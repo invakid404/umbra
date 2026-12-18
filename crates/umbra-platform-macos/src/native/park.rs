@@ -40,6 +40,90 @@ pub(super) fn test(name: &str) -> bool {
     std::env::var("UMBRA_PARK_TEST").as_deref() == Ok(name)
 }
 
+/// Test check points for the routed-park fixture's `nest_*` cases (#508).
+/// Each places one real SIGCHLD where native code would see it: before a
+/// passthrough close of descriptor 173 or 175 runs, while a close of 174 or
+/// 176 returns, inside a protected wait4 given a rusage pointer, or at the
+/// entry of the handler's own close of 178 (a second notice). Each fires once
+/// per process.
+#[cfg(feature = "test-park-order")]
+pub(super) mod handler_notice {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::Mutex;
+
+    static OWNER: AtomicBool = AtomicBool::new(false);
+    /// The process and thread whose close of 174 or 176 armed the gate
+    /// notice. One platform process traces the fixture and its children, so
+    /// a child's own close gate must not take the notice.
+    static GATE: Mutex<Option<(i32, u64)>> = Mutex::new(None);
+    static SECOND: AtomicBool = AtomicBool::new(false);
+    static STEP: AtomicBool = AtomicBool::new(false);
+
+    fn case() -> Option<String> {
+        let case = std::env::var("UMBRA_PARK_TEST").ok()?;
+        (super::fixture::selected() && case.starts_with("nest_")).then_some(case)
+    }
+
+    /// At a resumed passthrough entry: whether to send the notice now.
+    pub(in crate::native) fn at_entry(pid: i32, thread: u64, number: u64, fd: u64) -> bool {
+        let Some(case) = case() else { return false };
+        if number != 6 {
+            return false;
+        }
+        let second = case.starts_with("nest_repeat_") || case.starts_with("nest_nested_");
+        if fd == 178 && second && !SECOND.swap(true, SeqCst) {
+            eprintln!("routed: check point notice at the handler's close");
+            return true;
+        }
+        if (173..=176).contains(&fd)
+            && !case.starts_with("nest_wait_owner")
+            && !OWNER.swap(true, SeqCst)
+        {
+            if fd == 174 || fd == 176 {
+                *GATE.lock().unwrap() = Some((pid, thread));
+                return false;
+            }
+            eprintln!("routed: check point notice position=entry");
+            return true;
+        }
+        false
+    }
+
+    /// Before the step off the owner's gate after a handler call: whether to
+    /// send SIGUSR1 to the stopped fixture first (the `_gate_sig` cases).
+    pub(in crate::native) fn at_step() -> bool {
+        if !case().is_some_and(|c| c.ends_with("_gate_sig")) || STEP.swap(true, SeqCst) {
+            return false;
+        }
+        eprintln!("routed: check point SIGUSR1 at the handler step");
+        true
+    }
+    /// At the marked close's return gate: whether to send the notice now.
+    pub(in crate::native) fn at_gate(pid: i32, thread: u64) -> bool {
+        let mut gate = GATE.lock().unwrap();
+        if case().is_some() && gate.is_some_and(|armed| armed != (pid, thread)) {
+            eprintln!("routed: check point gate of another task or thread left alone");
+        }
+        if case().is_some() && *gate == Some((pid, thread)) {
+            *gate = None;
+            eprintln!("routed: check point notice position=gate");
+            return true;
+        }
+        false
+    }
+
+    /// At the entry of a protected wait4 given a rusage pointer, before its
+    /// window opens and the owner first resumes.
+    pub(in crate::native) fn in_wait(rusage: u64) -> bool {
+        let owner = case().is_some_and(|c| c.starts_with("nest_wait_owner"));
+        if owner && rusage != 0 && !OWNER.swap(true, SeqCst) {
+            eprintln!("routed: check point notice position=wait");
+            return true;
+        }
+        false
+    }
+}
+
 impl Session {
     pub(super) fn park_wait(
         &mut self,

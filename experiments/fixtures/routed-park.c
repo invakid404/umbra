@@ -7,12 +7,15 @@
 #include <mach/mach_time.h>
 #include <time.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -179,6 +182,268 @@ static void count_nested(int sig) {
     }
     errno = saved;
 }
+// A SIGCHLD handler that makes its own calls while a passthrough close (or a
+// wait4) is interrupted (#508). Case names are nest_<action>_<position>.
+// Positions: entry and gate (an open descriptor, the notice before the close
+// runs or while it returns), entry_err and gate_err (a descriptor that is not
+// open, so the close answers EBADF), free (no call in flight). Natively the
+// fixture raises SIGCHLD just before or just after the close; routed, a test
+// check point sends it at that stop. Readiness is sigwait and pipe bytes: no
+// sleep and no retry.
+#define H_PREFIX "nest_"
+static const char *h_action;
+static char h_before[96], h_after[96], h_repeat[96], h_helper_mark[96];
+static int h_native, h_target = -1, h_file = -1, h_victim[2], h_pipe[2], h_feed[2] = {-1, -1}, h_ready[2];
+static volatile sig_atomic_t h_ran, h_status, h_seen = -1, h_same = 99, h_same_errno;
+static volatile ssize_t h_w1, h_w2;
+static volatile off_t h_off = -1;
+static volatile pid_t h_reaped = -9, h_polled = -9, h_spawned = -1;
+static volatile int h_rstatus = -1, h_rerrno;
+static pid_t h_child, h_live = -1;
+static sigjmp_buf h_jump;
+static _Atomic unsigned long h_spins;
+static volatile long h_advanced = -1;
+static char h_open_path[1024];
+
+static int h_is(const char *a) { return !strcmp(h_action, a); }
+static void h_mark(const char *s) { (void)write(2, s, strlen(s)); }
+static void *h_spin(void *x) {
+    (void)x;
+    (void)write(h_ready[1], "r", 1);
+    for (;;) atomic_fetch_add(&h_spins, 1);
+    return NULL;
+}
+static volatile int h_helper_calls;
+// Not a tail call: the close runs one frame below the interrupted frame.
+static __attribute__((noinline)) int h_helper_close(int fd) {
+    int r = close(fd);
+    h_helper_calls++;
+    h_mark(h_helper_mark);  // the helper's own close returned
+    return r;
+}
+
+static void h_usr1(int sig) { (void)sig; }
+
+static void h_handler(int sig, siginfo_t *info, void *ctx) {
+    (void)info; (void)ctx;
+    int saved = errno;
+    if (sig != SIGCHLD) _exit(40);
+    if (h_ran++) { h_mark(h_repeat); errno = saved; return; }
+    if (h_target >= 0) h_seen = fcntl(h_target, F_GETFD) != -1;
+    h_mark(h_before);
+    if ((h_is("wrong_return") || h_is("helper")) && h_target >= 0) siglongjmp(h_jump, 1);
+    if (h_is("write")) {
+        if (write(h_pipe[1], "!", 1) != 1) h_status = 41;
+    } else if (h_is("close") || h_is("socket") || h_is("wait_owner")) {
+        if (close(h_victim[1])) h_status = 42;
+    } else if (h_is("wait_owner_wait")) {
+        h_polled = waitpid(h_live, NULL, WNOHANG);
+    } else if (h_is("wait")) {
+        int st = -1;
+        h_reaped = waitpid(-1, &st, WNOHANG);
+        h_rstatus = st;
+    } else if (h_is("poll")) {
+        h_polled = waitpid(h_live, NULL, WNOHANG);
+    } else if (h_is("nochild")) {
+        h_reaped = waitpid(-1, NULL, WNOHANG);
+        h_rerrno = errno;
+    } else if (h_is("same")) {
+        h_same = close(h_target);
+        h_same_errno = errno;
+    } else if (h_is("io")) {
+        h_w1 = write(h_file, "A", 1);
+        h_w2 = write(20, "B", 1);
+        h_off = lseek(h_file, 0, SEEK_CUR);
+        if (write(h_pipe[1], "!", 1) != 1) h_status = 43;
+    } else if (h_is("sibling")) {
+        unsigned long before = atomic_load(&h_spins);
+        if (close(h_victim[1])) h_status = 45;
+        int st = -1;
+        h_reaped = waitpid(-1, &st, WNOHANG);
+        h_rstatus = st;
+        h_advanced = (long)(atomic_load(&h_spins) - before);
+    } else if (h_is("repeat") || h_is("nested")) {
+        if (h_native) raise(SIGCHLD);  // repeat: masked, so it queues; nested: SA_NODEFER
+        if (close(178) != -1 || errno != EBADF) h_status = 46;
+    } else if (h_is("open")) {
+        int f = open(h_open_path, O_CREAT | O_RDWR, 0600);
+        if (f < 0 || close(f)) h_status = 47;
+    } else if (h_is("dup2")) {
+        h_same = dup2(h_file, h_target);
+    } else if (h_is("spawn")) {
+        pid_t q = -1;
+        char *argv[] = {"/usr/bin/true", NULL};
+        if (posix_spawn(&q, "/usr/bin/true", NULL, NULL, argv, environ)) h_status = 48;
+        h_spawned = q;
+    } else if (h_is("park")) {
+        // The poll answers 0. Natively the live child then exits once its
+        // input closes, and the blocking wait collects it. Routed, the input
+        // stays open, so the blocking wait meets a live child: a parked wait.
+        h_polled = waitpid(h_live, NULL, WNOHANG);
+        if (h_native && close(h_feed[1])) h_status = 49;
+        int st = -1;
+        h_reaped = waitpid(h_live, &st, 0);
+        h_rstatus = st;
+    }
+    h_mark(h_after);
+    errno = saved;
+}
+
+static void handler_case(const char *mode, const char *name, const char *file) {
+    static const char *positions[] = {"_entry_err", "_gate_err", "_gate_sig", "_entry", "_gate", "_free"};
+    const char *position = NULL;
+    size_t length = strlen(name);
+    for (unsigned i = 0; i < 6 && !position; i++) {
+        size_t n = strlen(positions[i]);
+        if (length > n && !strcmp(name + length - n, positions[i])) position = positions[i] + 1;
+    }
+    CHECK(position && !strncmp(name, H_PREFIX, strlen(H_PREFIX)));
+    static char action[64];
+    size_t n = length - strlen(H_PREFIX) - strlen(position) - 1;
+    CHECK(n < sizeof action);
+    memcpy(action, name + strlen(H_PREFIX), n);
+    action[n] = 0;
+    h_action = action;
+    h_native = !strcmp(mode, "native");
+    int gate = !strncmp(position, "gate", 4), err = strstr(position, "_err") != NULL;
+    int free_ = !strcmp(position, "free"), wait_owner = h_is("wait_owner") || h_is("wait_owner_wait");
+    snprintf(h_before, sizeof h_before, "routed: handler case=%s before\n", name);
+    snprintf(h_after, sizeof h_after, "routed: handler case=%s after\n", name);
+    snprintf(h_repeat, sizeof h_repeat, "routed: handler case=%s repeat\n", name);
+    snprintf(h_helper_mark, sizeof h_helper_mark, "routed: handler case=%s helper closed\n", name);
+    const char *slash = strrchr(file, '/');
+    CHECK(slash && (size_t)(slash - file) + 20 < sizeof h_open_path);
+    snprintf(h_open_path, sizeof h_open_path, "%.*s/handler-open.txt", (int)(slash - file), file);
+    CHECK(!pipe(h_pipe) && !pipe(h_victim) && !pipe(h_ready));
+    sigset_t chld, none;
+    sigemptyset(&chld); sigaddset(&chld, SIGCHLD); sigemptyset(&none);
+    CHECK(!sigprocmask(SIG_BLOCK, &chld, NULL));
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = h_handler;
+    // Codex's flags: SA_SIGINFO|SA_RESTART.
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | (h_is("nested") ? SA_NODEFER : 0) | (h_is("park") ? SA_NOCLDSTOP : 0);
+    sigemptyset(&sa.sa_mask);
+    CHECK(!sigaction(SIGCHLD, &sa, NULL));
+    // gate_sig: routed, the platform's check point sends SIGUSR1 at the
+    // step off the owner's gate; natively nothing sends it.
+    if (!strcmp(position, "gate_sig")) CHECK(signal(SIGUSR1, h_usr1) != SIG_ERR);
+    char *argv[] = {"/usr/bin/true", NULL};
+    CHECK(!posix_spawn(&h_child, "/usr/bin/true", NULL, NULL, argv, environ));
+    int got = 0;
+    CHECK(!sigwait(&chld, &got) && got == SIGCHLD);  // the child has exited
+    if (h_is("nochild")) {
+        int st = -1;
+        CHECK(waitpid(h_child, &st, 0) == h_child && WIFEXITED(st) && !WEXITSTATUS(st));
+        h_child = -1;
+    }
+    if (h_is("poll") || h_is("park") || h_is("live") || h_is("wait_owner_wait")) {
+        CHECK(!pipe(h_feed));
+        posix_spawn_file_actions_t fa;
+        CHECK(!posix_spawn_file_actions_init(&fa) && !posix_spawn_file_actions_adddup2(&fa, h_feed[0], 0)
+              && !posix_spawn_file_actions_addclose(&fa, h_feed[1]));
+        char *cat[] = {"/bin/cat", NULL};
+        CHECK(!posix_spawn(&h_live, "/bin/cat", &fa, NULL, cat, environ));
+        CHECK(!close(h_feed[0]));
+    }
+    if (h_is("sibling")) {
+        pthread_t thread;
+        char r;
+        CHECK(!pthread_create(&thread, NULL, h_spin, NULL));  // inherits the blocked mask
+        CHECK(read(h_ready[0], &r, 1) == 1);
+    }
+    if (h_is("io") || h_is("dup2")) {
+        h_file = open(file, O_CREAT | O_EXCL | O_RDWR, 0600);
+        CHECK(h_file >= 0);
+        if (h_is("io")) CHECK(dup2(h_file, 20) == 20);
+    }
+    int sv[2] = {-1, -1};
+    if (h_is("socket")) CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+    CHECK(!sigprocmask(SIG_SETMASK, &none, NULL));
+    int r = 0, e = 0;
+    if (free_) {
+        CHECK(!raise(SIGCHLD));
+    } else if (wait_owner) {
+        // The interrupted call is a wait4 given a rusage pointer.
+        struct rusage ru;
+        int st = -1;
+        if (h_native) CHECK(!raise(SIGCHLD));
+        r = wait4(h_child, &st, WNOHANG, &ru);
+        e = errno;
+        CHECK(r == h_child && WIFEXITED(st));
+        h_child = -1;
+    } else {
+        h_target = err ? (gate ? 176 : 175) : (gate ? 174 : 173);
+        if (!err) CHECK(dup2(h_is("socket") ? sv[0] : h_pipe[0], h_target) == h_target);
+        if ((h_is("wrong_return") || h_is("helper")) && sigsetjmp(h_jump, 1)) {
+            // The handler left by a long jump; the same stub is called again.
+            if (h_is("wrong_return")) CHECK(close(177) == -1 && errno == EBADF);
+            else CHECK(!h_helper_close(h_victim[1]));
+            if (!err) CHECK((close(h_target) == 0) == !gate);
+            int st = -1;
+            CHECK(waitpid(h_child, &st, 0) == h_child && WIFEXITED(st) && !WEXITSTATUS(st));
+            CHECK(waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+            fprintf(stderr, "routed: handler case=%s ok left the handler seen=%d\n", name, (int)h_seen);
+            return;
+        }
+        if (h_native && !gate) CHECK(!raise(SIGCHLD));
+        errno = 0;
+        r = close(h_target);  // the interrupted call
+        e = errno;
+        if (h_native && gate) CHECK(!raise(SIGCHLD));
+        CHECK(errno == e);
+    }
+    int expect = h_is("repeat") || h_is("nested") || h_is("park") ? 2 : 1;
+    CHECK(h_ran == expect && !h_status);
+    if (!free_ && !wait_owner) {
+        // Order is claimed only where the descriptor was open before the call.
+        if (!err) CHECK(h_seen == !gate);
+        int first = (h_is("same") || h_is("dup2")) && !gate && !err;
+        if (h_is("dup2") && !gate) CHECK(r == 0);
+        else if (err || first) CHECK(r == -1 && e == EBADF);
+        else CHECK(r == 0);
+        if (h_is("same")) CHECK(h_same == -1 ? h_same_errno == EBADF && (gate || err) : (!gate && !err));
+        if (h_is("dup2")) CHECK(h_same == h_target);
+        if (h_is("dup2") && gate) CHECK(!close(h_target));
+        CHECK(fcntl(h_target, F_GETFD) == -1 && errno == EBADF);
+    }
+    char b[4] = {0};
+    if (h_is("write")) CHECK(read(h_pipe[0], b, 2) == 1 && b[0] == '!');
+    if (h_is("close") || h_is("socket") || h_is("wait_owner")) CHECK(close(h_victim[1]) == -1 && errno == EBADF);
+    if (h_is("socket")) CHECK(!close(sv[0]) && !close(sv[1]));
+    if (h_is("io")) {
+        CHECK(h_w1 == 1 && h_w2 == 1 && h_off == 2);
+        CHECK(read(h_pipe[0], b, 2) == 1 && b[0] == '!');
+        CHECK(lseek(h_file, 0, SEEK_CUR) == 2);
+        CHECK(!close(20) && !close(h_file));
+        CHECK(fcntl(20, F_GETFD) == -1 && errno == EBADF);
+        CHECK(dup2(h_pipe[0], 20) == 20 && !close(20));  // the number can be used again
+        int again = open(file, O_RDONLY);
+        CHECK(again >= 0 && read(again, b, 4) == 2 && !memcmp(b, "AB", 2) && !close(again));
+    }
+    if (h_is("dup2")) CHECK(!close(h_file));
+    int st = -1;
+    if (h_is("nochild")) CHECK(h_reaped == -1 && h_rerrno == ECHILD);
+    if (h_is("poll") || h_is("live") || h_is("wait_owner_wait")) {
+        if (h_is("poll") || h_is("wait_owner_wait")) CHECK(h_polled == 0);
+        CHECK(!sigprocmask(SIG_BLOCK, &chld, NULL) && !close(h_feed[1]));
+        CHECK(waitpid(h_live, &st, 0) == h_live && WIFEXITED(st) && !WEXITSTATUS(st));
+    }
+    if (h_is("park")) CHECK(h_polled == 0 && h_reaped == h_live && WIFEXITED(h_rstatus) && !WEXITSTATUS(h_rstatus));
+    if (h_is("spawn")) CHECK(h_spawned > 0 && waitpid(h_spawned, &st, 0) == h_spawned && WIFEXITED(st) && !WEXITSTATUS(st));
+    if (h_is("sibling")) {
+        CHECK(close(h_victim[1]) == -1 && errno == EBADF);
+        fprintf(stderr, "routed: handler case=%s sibling advanced=%ld\n", name, h_advanced);
+    }
+    if (h_is("wait") || h_is("sibling")) {
+        CHECK(h_reaped == h_child && WIFEXITED(h_rstatus) && !WEXITSTATUS(h_rstatus));
+    } else if (h_child > 0) {
+        CHECK(waitpid(h_child, &st, 0) == h_child && WIFEXITED(st) && !WEXITSTATUS(st));
+    }
+    CHECK(waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+    fprintf(stderr, "routed: handler case=%s ok seen=%d answer=%d errno=%d ran=%d\n", name, (int)h_seen, r, e, (int)h_ran);
+}
+
 static void ordinary_handler(int seek, int forced, const char *file) {
     int f = seek ? open(file, O_CREAT|O_EXCL|O_RDWR,0600) : -1;
     CHECK(!seek || f>=0);
@@ -293,6 +558,7 @@ static void nested(int f, int a, int r) {
 
 int main(int argc, char **v) {
     alarm(50);
+    if (!strncmp(v[2], H_PREFIX, strlen(H_PREFIX))) { handler_case(v[1], v[2], v[argc - 1]); return 0; }
     if (!strcmp(v[2],"ordinary_handler") || !strcmp(v[2],"seek") || !strcmp(v[2],"poll")) { ordinary_handler(!strcmp(v[2],"seek"),!strcmp(v[2],"poll"),v[argc-1]); return 0; }
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);

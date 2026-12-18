@@ -1453,9 +1453,17 @@ fn read_through_client(host: &str, port: u16, components: &[Vec<u8>]) -> Option<
     let mut attributes = None;
     for component in components {
         let name = ComponentName::new(component.clone()).expect("component");
-        let (next, found) = transport
-            .lookup(&handle, &name, AttrMask::STAT, deadline)
-            .ok()?;
+        // Only an explicit not-found means absent; any other error fails.
+        let (next, found) = match transport.lookup(&handle, &name, AttrMask::STAT, deadline) {
+            Ok(found) => found,
+            Err(umbra_storage_nfs_userspace::error::FacadeError::Protocol(error))
+                if error.status == umbra_storage_nfs_userspace::error::Nfs4Status::NOENT
+                    && error.op == umbra_storage_nfs_userspace::transport::OpCode::Lookup =>
+            {
+                return None;
+            }
+            Err(error) => panic!("LOOKUP through the client failed: {error:?}"),
+        };
         handle = next;
         attributes = Some(found);
     }
@@ -10772,9 +10780,14 @@ fn slate_c10_10_fork_helper_refusal() {
     // Protected packed spawn resumes leave all three identical to feabf496.
     // 2026-12-18: #510 changes only twin_routed_missing_source_is_fatal.
     // single_thread and the Fork and Park arms match b03b00eb byte for byte.
+    // #508's SIGCHLD handler calls, merged with #510, add Session methods and
+    // a would-park check before the wait plan's match; single_thread and the
+    // Fork and Park arms stay byte-identical to 1e50d5b7.
+    // Refusing every signal stop during a handler call changes only the
+    // stop path; all three remain identical to 1e50d5b7.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("d270d0a39fdcbfb039b6ed6bdf58ba758993b206bf427459fbca90259fe84d76"),
+        Some("c35735b4a8cb0ae8383936deb1e84b1e5a166b991bd53f4664500642cc576e90"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20107,6 +20120,172 @@ fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
         reopened.status.success()
             && String::from_utf8_lossy(&reopened.stderr).contains("requires no reconciliation")
     );
+}
+
+/// A SIGCHLD handler that makes its own calls while a passthrough close (or,
+/// for `nest_wait_owner_*`, a wait4) is interrupted (#508). The routed run
+/// must print the native run's answer line exactly, or end with `refusal`
+/// before the handler or the interrupted call answers.
+#[cfg(feature = "test-routed-park")]
+fn handler_pair(case: &str, refusal: Option<&str>) {
+    let (host, port) = fixture().expect("routed handler needs the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-park", "UMBRA_ROUTED_PARK");
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(root.join("control"))
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    let ok = format!("routed: handler case={case} ok ");
+    assert_eq!(control.matches(&ok).count(), 1, "{ok}");
+    let native_answer = control.lines().find(|l| l.starts_with(&ok)).unwrap();
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    assert_workspace_pristine(&run);
+    assert!(!run.destination.exists());
+    assert_host_write_root_empty(&run);
+    assert_eq!(
+        std::fs::read(run.workspace.join("seed.txt")).unwrap(),
+        b"seed\n"
+    );
+    // The notice reached the run once, at the named position.
+    let position = if case.ends_with("_free") {
+        None
+    } else if case.starts_with("nest_wait_owner") {
+        Some("wait")
+    } else if case.contains("_gate") {
+        Some("gate")
+    } else {
+        Some("entry")
+    };
+    let marks = log.matches("routed: check point notice position=").count();
+    assert_eq!(marks, usize::from(position.is_some()));
+    if let Some(position) = position {
+        assert!(log.contains(&format!("routed: check point notice position={position}")));
+    }
+    // The notice was forwarded to the owner: at the protected wait's entry,
+    // or at the close's entry or gate where it was sent.
+    if let Some(position) = position {
+        let (kind, position) = if case.starts_with("nest_wait_owner") {
+            ("wait", "entry")
+        } else {
+            ("call", position)
+        };
+        let forward = format!("routed: forward kind={kind} position={position}");
+        assert!(log.contains(&forward), "{forward}");
+    }
+    if case.ends_with("_gate_sig") {
+        assert!(log.contains("routed: check point SIGUSR1 at the handler step"));
+    }
+    // The helper's own close returns natively; routed, the run ends first.
+    if case.starts_with("nest_helper_") {
+        let mark = format!("routed: handler case={case} helper closed");
+        assert_eq!(control.matches(&mark).count(), 1, "{mark}");
+        assert!(!log.contains(&mark), "{mark}");
+    }
+    let open = {
+        let mut path = shadow_path(&run);
+        *path.last_mut().unwrap() = b"handler-open.txt".to_vec();
+        path
+    };
+    if let Some(reason) = refusal {
+        assert_eq!(run.status, Some(1));
+        assert!(log.contains(reason), "{reason}");
+        // Nothing answered after the refusal: neither the rest of the
+        // handler nor the interrupted call.
+        assert!(!log.contains(&ok));
+        assert!(!log.contains(&format!("routed: handler case={case} after")));
+        assert_eq!(read_through_client(&host, port, &open), None);
+        if case.starts_with("nest_dup2_") {
+            assert_eq!(
+                read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+                b""
+            );
+        }
+        assert_no_nfs_mount(&host, port, &[root], "after");
+        return;
+    }
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    assert_eq!(log.matches(&ok).count(), 1, "{ok}");
+    let routed_answer = log.lines().find(|l| l.starts_with(&ok)).unwrap();
+    assert_eq!(routed_answer, native_answer);
+    if case.starts_with("nest_sibling_") {
+        assert!(log.contains(&format!("routed: handler case={case} sibling advanced=0")));
+    }
+    if case.starts_with("nest_repeat_") {
+        assert_eq!(
+            log.matches(&format!("routed: handler case={case} repeat"))
+                .count(),
+            1
+        );
+    }
+    if case.starts_with("nest_io_") {
+        assert_eq!(std::fs::read(root.join("control")).unwrap(), b"AB");
+        assert_eq!(
+            read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+            b"AB"
+        );
+    }
+    if case.starts_with("nest_open_") {
+        assert_eq!(read_through_client(&host, port, &open).unwrap(), b"");
+    }
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    assert!(journal_records_completion(&run));
+}
+
+macro_rules! handler_tests {
+    ($($name:ident: $case:literal, $refusal:expr;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            handler_pair($case, $refusal);
+            eprintln!(concat!("\nrouted: ", stringify!($name), " verified"));
+        }
+    )*};
+}
+
+#[cfg(feature = "test-routed-park")]
+const WRONG_RETURN: &str = "traced call or wrong return during SIGCHLD handler";
+
+handler_tests! {
+    routed_park_nest_close_entry: "nest_close_entry", None;
+    routed_park_nest_close_gate: "nest_close_gate", None;
+    routed_park_nest_close_gate_err: "nest_close_gate_err", None;
+    routed_park_nest_same_entry: "nest_same_entry", None;
+    routed_park_nest_same_gate: "nest_same_gate", None;
+    routed_park_nest_same_gate_sig: "nest_same_gate_sig", Some("signal stop during SIGCHLD handler call");
+    routed_park_nest_socket_entry: "nest_socket_entry", None;
+    routed_park_nest_wait_entry: "nest_wait_entry", None;
+    routed_park_nest_wait_gate: "nest_wait_gate", None;
+    routed_park_nest_poll_gate: "nest_poll_gate", None;
+    routed_park_nest_nochild_gate: "nest_nochild_gate", None;
+    routed_park_nest_io_entry: "nest_io_entry", None;
+    routed_park_nest_io_gate: "nest_io_gate", None;
+    routed_park_nest_sibling_gate: "nest_sibling_gate", None;
+    routed_park_nest_repeat_gate: "nest_repeat_gate", None;
+    routed_park_nest_live_gate: "nest_live_gate", None;
+    routed_park_nest_park_gate: "nest_park_gate", Some("handler wait would park");
+    routed_park_nest_nested_gate: "nest_nested_gate", Some("signal stop during SIGCHLD handler call");
+    routed_park_nest_open_gate: "nest_open_gate", Some("handler call outside the served set");
+    routed_park_nest_dup2_entry: "nest_dup2_entry", Some("handler call outside the served set");
+    routed_park_nest_wait_owner_entry: "nest_wait_owner_entry", Some("handler call during a protected wait or creation");
+    routed_park_nest_wait_owner_wait_entry: "nest_wait_owner_wait_entry", Some("handler call during a protected wait or creation");
+    routed_park_nest_spawn_gate: "nest_spawn_gate", Some("handler call outside the served set");
+    routed_park_nest_wrong_return_entry: "nest_wrong_return_entry", Some(WRONG_RETURN);
+    routed_park_nest_helper_entry: "nest_helper_entry", Some(WRONG_RETURN);
+    routed_park_nest_write_gate: "nest_write_gate", None;
+    routed_park_nest_close_free: "nest_close_free", None;
+    routed_park_nest_wait_free: "nest_wait_free", None;
+    routed_park_nest_open_free: "nest_open_free", None;
 }
 
 #[cfg(feature = "test-routed-park")]

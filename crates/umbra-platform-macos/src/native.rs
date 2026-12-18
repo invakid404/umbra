@@ -590,6 +590,56 @@ enum ReturnKind {
 /// SDK `sys/wait.h` spells `WNOHANG` as mask value 1 — the least significant
 /// bit, bit index 0 — not `1 << 1`.
 const WNOHANG: u32 = libc::WNOHANG as u32;
+/// The interrupted call when #507 delivered a SIGCHLD into its window (#508).
+struct Delivered {
+    /// The interrupted call is a passthrough `close`, the one kind of call
+    /// whose window the delivered handler's own calls may borrow.
+    close: bool,
+    /// x0-x7 and x16. The handler's return through sigreturn restores them
+    /// exactly; a new call from the interrupted frame carries its own.
+    registers: [u64; 9],
+}
+
+impl Delivered {
+    fn read(regs: &RegisterSet) -> Result<Self> {
+        let mut registers = [0; 9];
+        for (i, slot) in registers.iter_mut().enumerate() {
+            *slot = get(regs, if i == 8 { 16 } else { i })?;
+        }
+        Ok(Self {
+            close: matches!(registers[8], 6 | 399),
+            registers,
+        })
+    }
+}
+
+/// One of the delivered handler's own calls has the thread (#508). The
+/// interrupted call's window and its gate's instruction wait here; the gate
+/// address belongs to the handler's call until the window is restored.
+struct HandlerCall {
+    owner: Pending,
+    gate: Breakpoint,
+    /// The thread is stepping off the owner's gate address, where a call of
+    /// the same stub returned.
+    stepping: bool,
+}
+
+/// Whether `address` lies in the kernel's signal trampoline, which calls
+/// every signal handler and returns from it through sigreturn. The shared
+/// library cache sits at the same address in every process, as for the
+/// traced stubs.
+fn in_signal_trampoline(address: u64) -> bool {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: dladdr only reads this process's loaded image list.
+    if unsafe { libc::dladdr(address as *const libc::c_void, &mut info) } == 0
+        || info.dli_sname.is_null()
+    {
+        return false;
+    }
+    // SAFETY: dladdr returned a NUL-terminated symbol name.
+    unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_bytes() == b"_sigtramp"
+}
+
 /// What an intercepted `wait4`/`wait4_nocancel` should do, decided from the
 /// tracee's arguments and the tracer's view of the caller's children alone.
 #[derive(Debug, PartialEq, Eq)]
@@ -865,6 +915,12 @@ struct LiveSession {
     /// `Session::thread` names whoever stopped last.
     entry: crate::ownership::Owned<BTreeMap<ThreadId, u64>>,
     returned_syscall: Option<ThreadId>,
+    /// #508: what the interrupted call looked like when #507 delivered the
+    /// notice, while its guard is set.
+    delivered: Option<Delivered>,
+    /// #508: the interrupted call's window, held while one of the delivered
+    /// handler's own calls has the thread.
+    handler_call: Option<HandlerCall>,
     device: Option<device::Open>,
     registers: crate::ownership::Owned<Vec<(usize, usize)>>,
     scratch: crate::ownership::Owned<Vec<(u64, usize, usize)>>,
@@ -946,6 +1002,8 @@ impl LiveSession {
             wake_deadline: None,
             waiting: crate::ownership::Owned::new(vec![], pid as u64, "waiting"),
             returned_syscall: None,
+            delivered: None,
+            handler_call: None,
             device: None,
             entry: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "entry"),
             registers: crate::ownership::Owned::new(registers, pid as u64, "registers"),
@@ -1570,8 +1628,162 @@ impl Session {
         }
         Ok(true)
     }
+    /// Whether a SIGTRAP while #507's guard is set is the delivered handler's
+    /// own call, served while the interrupted call waits (#508). It is only
+    /// while the handler is running: the stop's frame chain reaches the
+    /// signal trampoline below the interrupted call's stack position. A
+    /// return to the interrupted frame, or a call made after leaving the
+    /// handler (a long jump), has no such frame and stays with #507's exact
+    /// check. Every refusal comes before the call is dispatched.
+    fn admit_handler_call(
+        &mut self,
+        thread: ThreadId,
+        pc: u64,
+        regs: &RegisterSet,
+    ) -> Result<bool> {
+        let Some(p) = self.pending.values().find(|p| p.forwarded.is_some()) else {
+            return Ok(false);
+        };
+        let (entry, gate, _, sp) = p.forwarded.unwrap();
+        if thread != p.thread
+            || (entry, gate) != (p.entry, p.gate)
+            || pc == p.gate
+            || !self.breaks.contains_key(&pc)
+            || get(regs, 31)? >= sp
+            || !self.handler_frame_below(regs, sp)
+        {
+            return Ok(false);
+        }
+        let number = get(regs, 16)?;
+        let served = matches!(number, 6 | 399 | 7 | 400)
+            || number == abi::INTERPOSE_TRAP
+                && matches!(
+                    get(regs, 0)?,
+                    abi::INTERPOSE_WRITE | umbra_platform::INTERPOSE_SEEK
+                );
+        if !served {
+            return Err(unsupported("handler call outside the served set"));
+        }
+        if !matches!(p.kind, ReturnKind::Syscall)
+            || !self.delivered.as_ref().is_some_and(|d| d.close)
+        {
+            return Err(unsupported(
+                "handler call during a protected wait or creation",
+            ));
+        }
+        if self.handler_call.is_some()
+            || self.device.is_some()
+            || self.signals.device_handoffs.contains(&thread)
+        {
+            return Err(unsupported("handler call: second level or device work"));
+        }
+        // The gate goes first, so a failure leaves the window where it was.
+        let gate = self.remove_breakpoint(gate)?;
+        let owner = self.pending.remove(&thread).unwrap();
+        self.handler_call = Some(HandlerCall {
+            owner,
+            gate,
+            stepping: false,
+        });
+        Ok(true)
+    }
+
+    /// Whether the frame-pointer chain from this stop reaches a frame that
+    /// the signal trampoline called, below the stack position `below`.
+    fn handler_frame_below(&self, regs: &RegisterSet, below: u64) -> bool {
+        // Return addresses may carry pointer-authentication bits.
+        const ADDRESS: u64 = (1 << 47) - 1;
+        // A stub is a leaf: its caller's return address is still in x30.
+        if get(regs, 30).is_ok_and(|lr| in_signal_trampoline(lr & ADDRESS)) {
+            return true;
+        }
+        let Ok(mut fp) = get(regs, 29) else {
+            return false;
+        };
+        for _ in 0..512 {
+            if fp == 0 || fp % 8 != 0 || fp >= below {
+                return false;
+            }
+            let mut record = [0u8; 16];
+            if (&mut &*self.task as &mut dyn TraceMemory)
+                .read(fp, &mut record)
+                .is_err()
+            {
+                return false;
+            }
+            let next = u64::from_le_bytes(record[..8].try_into().unwrap());
+            let ret = u64::from_le_bytes(record[8..].try_into().unwrap()) & ADDRESS;
+            if in_signal_trampoline(ret) {
+                return true;
+            }
+            if next <= fp {
+                return false;
+            }
+            fp = next;
+        }
+        false
+    }
+
+    /// The handler's call is answered: put the interrupted call's window back
+    /// and run only its thread, so siblings stay held (#508). Nothing moves
+    /// until every fallible step has succeeded.
+    fn restore_handler_owner(&mut self) -> Result<()> {
+        let call = self.handler_call.as_ref().unwrap();
+        let (thread, gate, saved) = (call.owner.thread, call.owner.gate, call.gate.clone());
+        if !self.pending.is_empty() || !self.entry.is_empty() {
+            return Err(unsupported("handler call: window busy at restore"));
+        }
+        if get(&self.regs(thread)?, PC)? == gate {
+            // A call of the same stub returned onto the owner's gate
+            // address; planting the gate there would trap where it stands.
+            self.handler_call.as_mut().unwrap().stepping = true;
+            #[cfg(feature = "test-park-order")]
+            if park::handler_notice::at_step() {
+                // SAFETY: signals only the stopped fixture.
+                assert_eq!(
+                    unsafe { libc::kill(self.id.0.native_id as i32, libc::SIGUSR1) },
+                    0
+                );
+            }
+            self.returned_syscall = None;
+            self.stopped = false;
+            return self.rsp.send(&format!("vCont;s:{:x}", thread.0.native_id));
+        }
+        self.install_breakpoint(gate, saved)?;
+        let call = self.handler_call.take().unwrap();
+        self.pending.insert(thread, call.owner);
+        self.continue_thread(thread)
+    }
+
+    /// The step off the owner's gate address is done only on the owner's
+    /// thread at the instruction after the gate, or at the target of the
+    /// gate's conditional branch.
+    fn finish_handler_step(&mut self, thread: ThreadId, pc: u64) -> Result<()> {
+        let call = self.handler_call.as_ref().unwrap();
+        let (owner, gate, saved) = (call.owner.thread, call.owner.gate, call.gate.clone());
+        let mut word = [0u8; 4];
+        (&mut &*self.task as &mut dyn TraceMemory).read(gate, &mut word)?;
+        let word = u32::from_le_bytes(word);
+        let target = (word & 0xff00_0010 == 0x5400_0000).then(|| {
+            let offset = (((word >> 5) & 0x7ffff) as i32)
+                .wrapping_shl(13)
+                .wrapping_shr(11);
+            gate.wrapping_add(offset as i64 as u64)
+        });
+        if thread != owner || pc != gate + 4 && Some(pc) != target {
+            return Err(unsupported("handler call: step off the owner's gate"));
+        }
+        self.install_breakpoint(gate, saved)?;
+        let call = self.handler_call.take().unwrap();
+        self.pending.insert(owner, call.owner);
+        self.continue_thread(owner)
+    }
+
     /// Resume runnable threads when no return window is open.
     fn continue_run(&mut self) -> Result<()> {
+        if self.handler_call.is_some() {
+            return self.restore_handler_owner();
+        }
         let packet = if self.parked.is_empty() {
             None
         } else {
@@ -1774,8 +1986,10 @@ impl Session {
         // ambiguous. What establishes it is the **freeze**: the thread resumed at
         // the end of this function is the only one running, so nothing is left to
         // reach `return_stop` and open a second window. The owner itself
-        // can run a SIGCHLD handler; the stop path rejects its reentry
-        // before dispatching another intercepted call.
+        // can run a SIGCHLD handler. The stop path either refuses that
+        // handler's own call before dispatching it, or first takes the
+        // owner's window aside into `handler_call`, so this one stays the
+        // only open window (#508).
         //
         // So the property is structural, and the assertion below is a tripwire
         // over that structure rather than its source. It is additive on purpose:
@@ -4575,6 +4789,11 @@ impl MacosTraceBackend {
                     eprintln!("routed: wrong dispatch case={:?} owner={} child={wanted} ready={ready} pending={} plan={}",std::thread::current().name(),thread.0.native_id,s.pending.len(),if matches!(plan,WaitPlan::Park){"Park"}else{"Native"});
                     panic!("saved owner re-entered wait dispatch");
                 }
+                // A SIGCHLD handler's own wait is served only when it need
+                // not park: a parked wait would hold the interrupted call (#508).
+                if s.handler_call.is_some() && matches!(plan, WaitPlan::Park) {
+                    return Err(unsupported("handler wait would park"));
+                }
                 match plan {
                     WaitPlan::Unsupported => {
                         return Err(unsupported(
@@ -4644,6 +4863,16 @@ impl MacosTraceBackend {
                             if let Some(&child) = completion {
                                 return s.complete_child(thread, child);
                             }
+                        }
+                        // The notice goes while the owner is still stopped, so it
+                        // is pending when `return_stop` first resumes the wait.
+                        #[cfg(feature = "test-park-order")]
+                        if park::handler_notice::in_wait(get(&regs, 3)?) {
+                            // SAFETY: signals only the stopped fixture.
+                            assert_eq!(
+                                unsafe { libc::kill(s.id.0.native_id as i32, libc::SIGCHLD) },
+                                0
+                            );
                         }
                         s.return_stop(thread, ReturnKind::Wait)?;
                     }
@@ -5025,6 +5254,20 @@ impl MacosTraceBackend {
         let regs = s.regs(thread)?;
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
+        #[cfg(feature = "test-park-order")]
+        if signal == libc::SIGTRAP
+            && s.pending.get(&thread).is_some_and(|p| {
+                matches!(p.kind, ReturnKind::Syscall) && pc == p.gate && p.forwarded.is_none()
+            })
+            && park::handler_notice::at_gate(s.id.0.native_id as i32, thread.0.native_id)
+        {
+            // SAFETY: signals only the stopped fixture.
+            assert_eq!(
+                unsafe { libc::kill(s.id.0.native_id as i32, libc::SIGCHLD) },
+                0
+            );
+            return s.continue_thread(thread);
+        }
         // Force the notice at the real return gate, only on its first hit.
         #[cfg(feature = "test-park-order")]
         let signal = if signal == libc::SIGTRAP
@@ -5106,6 +5349,15 @@ impl MacosTraceBackend {
                 }
                 return s.continue_absorbed();
             }
+        }
+        // While a handler call is set aside, only its own traps run: a
+        // SIGCHLD, or any other signal the tracee raised (not the
+        // platform's own interrupt), would be delivered outside the
+        // owner's window.
+        if s.handler_call.is_some()
+            && (signal == libc::SIGCHLD || (signal != libc::SIGTRAP && !interrupted))
+        {
+            return Err(unsupported("signal stop during SIGCHLD handler call"));
         }
         let child = self.routed_group && signal == libc::SIGCHLD && s.parked.is_empty();
         let mut guard = None;
@@ -5201,6 +5453,7 @@ impl MacosTraceBackend {
                 if p.forwarded.is_none() {
                     s.install_breakpoint(p.entry, p.entry_breakpoint.clone())?;
                     s.pending.get_mut(&thread).unwrap().forwarded = Some(guard);
+                    s.delivered = Some(Delivered::read(&regs)?);
                 }
             }
             let token = s.signals.issue(s.id, thread, s.exec_generation, signal)?;
@@ -5212,6 +5465,18 @@ impl MacosTraceBackend {
             });
             return Ok(());
         }
+        if signal == libc::SIGTRAP {
+            if s.handler_call.as_ref().is_some_and(|c| c.stepping) {
+                return s.finish_handler_step(thread, pc);
+            }
+            // The delivered handler's own call takes the window aside and is
+            // then dispatched below as an ordinary traced entry (#508).
+            s.admit_handler_call(thread, pc, &regs)?;
+        }
+        let restored = match &s.delivered {
+            Some(d) => Delivered::read(&regs)?.registers == d.registers,
+            None => true,
+        };
         if let Some(p) = s
             .pending
             .values()
@@ -5222,6 +5487,7 @@ impl MacosTraceBackend {
                 || (entry, gate) != (p.entry, p.gate)
                 || pc != expected
                 || get(&regs, 31)? != sp
+                || !restored
             {
                 return Err(unsupported(
                     "traced call or wrong return during SIGCHLD handler",
@@ -5229,6 +5495,7 @@ impl MacosTraceBackend {
             }
             s.remove_breakpoint(entry)?;
             s.pending.get_mut(&thread).unwrap().forwarded = None;
+            s.delivered = None;
             if pc == entry {
                 return s.continue_thread(thread);
             }
@@ -7455,6 +7722,19 @@ impl TraceBackend for MacosTraceBackend {
             let interposed_open = s.signals.open_entries.remove(&command.thread);
             let regs = s.regs(command.thread)?;
             if get(&regs, PC)? == pc {
+                #[cfg(feature = "test-park-order")]
+                if park::handler_notice::at_entry(
+                    s.id.0.native_id as i32,
+                    command.thread.0.native_id,
+                    get(&regs, 16)?,
+                    get(&regs, 0)?,
+                ) {
+                    // SAFETY: signals only the stopped fixture.
+                    assert_eq!(
+                        unsafe { libc::kill(s.id.0.native_id as i32, libc::SIGCHLD) },
+                        0
+                    );
+                }
                 if let Some(open) = s.device.as_ref() {
                     let pin = open.pin(command.thread, regs)?;
                     s.set_regs(command.thread, &pin)?;
@@ -8715,6 +8995,8 @@ mod tests {
                     wake_deadline: None,
                     waiting: crate::ownership::Owned::new(vec![], later_id.0.native_id, "waiting"),
                     returned_syscall: None,
+                    delivered: None,
+                    handler_call: None,
                     device: None,
                     entry: crate::ownership::Owned::new(
                         BTreeMap::new(),
