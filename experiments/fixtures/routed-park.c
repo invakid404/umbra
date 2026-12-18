@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach-o/loader.h>
 #include <time.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -710,8 +711,36 @@ static void selection(const char *name, const char *file, int native) {
 // stats `seed.txt` beside the destination (or that directory, or with a bad
 // buffer, or without following links); the parent then stats the same file
 // (without following links for `_parent_nofollow`), or with `_free` only asks
-// an open descriptor for its path. Each answer is printed the moment its call
+// an open descriptor for its path, or with `_close` closes that descriptor
+// through the close stub (6), or with `_close_nocancel` through
+// `__close_nocancel` (399), neither through the interposer. Each answer is printed the moment its call
 // returns; then one reap and the ECHILD after it, for comparison with native.
+// libsystem_kernel's own `close`: the stub (`movz x16, #6; svc #0x80`) that
+// dladdr, which is not interposed, names `close`. Under the tracer either
+// word may hold a breakpoint (`brk`) instead.
+static int (*close_stub(void))(int) {
+    Dl_info info;
+    CHECK(dladdr(dlsym(RTLD_DEFAULT, "__close_nocancel"), &info));
+    const struct mach_header_64 *header = info.dli_fbase;
+    const struct load_command *command = (const void *)(header + 1);
+    uint64_t text = 0;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct segment_command_64 *segment = (const void *)command;
+        if (command->cmd == LC_SEGMENT_64 && !strcmp(segment->segname, "__TEXT")) text = segment->vmsize;
+        command = (const void *)((const char *)command + command->cmdsize);
+    }
+    const uint32_t *code = (const void *)header;
+    for (uint64_t i = 0; i + 1 < text / 4; i++) {
+        int brk0 = (code[i] & 0xffe0001f) == 0xd4200000, brk1 = (code[i + 1] & 0xffe0001f) == 0xd4200000;
+        if (!((code[i] == 0xd28000d0 || brk0) && (code[i + 1] == 0xd4001001 || brk1))) continue;
+        Dl_info at;
+        if (dladdr(&code[i], &at) && at.dli_saddr == &code[i] && at.dli_sname &&
+            !strcmp(at.dli_sname, "close"))
+            return (int (*)(int))(void *)&code[i];
+    }
+    return NULL;
+}
+
 static void stat_order(const char *c, const char *dest) {
     char dir[1024], file[1100], name[1024];
     CHECK(strlcpy(dir, dest, sizeof dir) < sizeof dir);
@@ -722,8 +751,10 @@ static void stat_order(const char *c, const char *dest) {
     int isdir = !!strstr(c, "_dir"), fault = !!strstr(c, "_fault");
     int nofollow = !strcmp(c, "stat_order_nofollow"), free_case = !!strstr(c, "_free");
     int parent_nofollow = !strcmp(c, "stat_order_parent_nofollow");
+    int close_case = !!strstr(c, "_close"), nocancel = !!strstr(c, "_nocancel");
     int g = -1, p[2], status = -1;
-    if (free_case) CHECK((g = open(file, O_RDONLY)) >= 0);
+    if (close_case) alarm(50);
+    if (free_case || close_case) CHECK((g = open(file, O_RDONLY)) >= 0);
     CHECK(!pipe(p));
     pid_t k = fork();
     CHECK(k >= 0);
@@ -739,7 +770,16 @@ static void stat_order(const char *c, const char *dest) {
     }
     char b;
     CHECK(read(p[0], &b, 1) == 1);
-    if (free_case) {
+    if (close_case) {
+        // Straight to the stub the platform traces, not the interposer's
+        // `close`: dlsym answers `close` with the interposer's.
+        int (*stub)(int) = nocancel ? (int (*)(int))dlsym(RTLD_DEFAULT, "__close_nocancel")
+                                    : close_stub();
+        CHECK(stub);
+        int rc = stub(g), e = rc ? errno : 0;
+        fprintf(stderr, "routed: stat_order parent close rc=%d errno=%d\n", rc, e);
+        CHECK(!rc);
+    } else if (free_case) {
         int rc = fcntl(g, F_GETPATH, name), e = rc ? errno : 0;
         fprintf(stderr, "routed: stat_order parent getpath rc=%d errno=%d\n", rc, e);
         CHECK(!rc && strstr(name, "seed.txt"));

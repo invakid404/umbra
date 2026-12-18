@@ -20353,24 +20353,29 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
     // overlay's words may then follow in its cleanup clause.
     let base_refusal = log
         .lines()
-        .any(|l| l.starts_with(&format!("InvalidState during overlay: {PENDING}")));
+        .find(|l| l.starts_with(&format!("InvalidState during overlay: {PENDING}")));
     assert_eq!(
-        base_refusal,
+        base_refusal.is_some(),
         refusal.is_some_and(|r| r.starts_with(PENDING)),
-        "the parent's call met the pending stat refusal"
+        "the parent's call met the pending stat refusal: {base_refusal:?}"
     );
     // The forced order was reached, once each and in this order. Without the
     // hold the run ends at the parent's entry, before the child's return.
     // The parent's entry is the call the case names: a descriptor path query
-    // for `_free`, otherwise a direct stat.
-    let parent = if case.ends_with("_free") {
-        "routed: check point parent entry call=getpath"
-    } else {
-        "routed: check point parent entry call=470"
-    };
+    // for `_free`, a direct close or close_nocancel for the close cases,
+    // otherwise a direct stat.
+    let parent = format!(
+        "routed: check point parent entry call={}",
+        match case {
+            c if c.ends_with("_free") => "getpath",
+            c if c.ends_with("_close_nocancel") => "399",
+            c if c.ends_with("_close") => "6",
+            _ => "470",
+        }
+    );
     let mut marks = vec![
         "routed: check point child stat entry",
-        parent,
+        &parent,
         "routed: check point child return",
     ];
     if refusal.is_some_and(|r| r.starts_with(PENDING)) {
@@ -20461,6 +20466,10 @@ stat_order_tests! {
     routed_stat_order_fault: "stat_order_fault", None;
     routed_stat_order_dir: "stat_order_dir", None;
     routed_stat_order_free: "stat_order_free", None;
+    // Another process closes a routed descriptor while the child's stat
+    // waits for its return; the close is held like a stat (#520).
+    routed_stat_order_close: "stat_order_close", None;
+    routed_stat_order_close_nocancel: "stat_order_close_nocancel", None;
     routed_stat_order_nofollow: "stat_order_nofollow", Some("transaction pending or recovery required");
     routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", Some(
         // The refusal names both calls and the processes (#520).
