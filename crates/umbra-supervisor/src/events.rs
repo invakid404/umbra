@@ -36,8 +36,9 @@ struct TaskMemory<'a> {
     interval: Option<Duration>,
 }
 
-/// A second process's path stat held at the overlay binding while another
-/// process's rewritten path stat still waits for its kernel return (#520).
+/// A second process's path stat or direct close held at the overlay binding
+/// while another process's rewritten path stat still waits for its kernel
+/// return (#520).
 /// Its handling resumes from that binding, once, after the first stat's
 /// matching return has been handled.
 pub(super) struct HeldStat {
@@ -69,7 +70,7 @@ fn held_refusal(reason: &str) -> UmbraError {
     error(
         ErrorKind::InvalidState,
         "pending stat",
-        format!("{reason} while a path stat waits for another process's stat return"),
+        format!("{reason} while a held call waits for another process's stat return"),
     )
 }
 
@@ -258,7 +259,7 @@ impl Supervisor {
             ));
         }
         let result = self.poll_once();
-        // A held stat never answered: any failure while one is held ends the
+        // A held call never answered: any failure while one is held ends the
         // run exactly as a failed event does.
         if result.is_err() && self.held_stat.take().is_some() && !self.poisoned {
             self.fail_event();
@@ -310,7 +311,7 @@ impl Supervisor {
     }
 
     /// Dispatch one event and issue at most one resume for it, except that the
-    /// matching return of a held stat's owner also resumes the held stat.
+    /// matching return of a held call's owner also resumes the held call.
     pub fn handle_event(&mut self, event: TraceEvent) -> Result<()> {
         let result = self.service_renewal().and_then(|()| self.ordered(event));
         if result.is_err() {
@@ -379,8 +380,25 @@ impl Supervisor {
             && darwin_word(registers, 3) == Some(0)
     }
 
-    /// Dispatch `event`. While a path stat is held, accept only the matching
-    /// return of the stat it waits for, then resume the held stat's handling
+    /// The entries another process may have held while a measured stat waits
+    /// for its return (#520): the same stat shape, or a direct close (6) or
+    /// close_nocancel (399) of a routed descriptor, not a mutation, in the
+    /// same run mode. A close through the interposer's trap is not one.
+    fn held_entry(
+        &self,
+        mutation: bool,
+        operation: &FsOp,
+        registers: &umbra_core::RegisterSet,
+    ) -> bool {
+        self.measured_stat(mutation, operation, registers)
+            || (self.budget.as_ref().is_some_and(|b| b.routed_chdir)
+                && !mutation
+                && matches!(operation, FsOp::Close { .. })
+                && matches!(darwin_word(registers, 16), Some(6 | 399)))
+    }
+
+    /// Dispatch `event`. While a call is held, accept only the matching
+    /// return of the stat it waits for, then resume the held call's handling
     /// once; anything else ends the run before either call answers.
     fn ordered(&mut self, event: TraceEvent) -> Result<()> {
         let Some(held) = self.held_stat.take() else {
@@ -1616,13 +1634,13 @@ impl Supervisor {
             }
             // Another process's rewritten path stat still waits for its kernel
             // return, so the binding below would be refused. Hold a measured
-            // stat until that return instead (#520); everything else meets the
-            // binding's refusal as before.
+            // stat or a direct close until that return instead (#520);
+            // everything else meets the binding's refusal as before.
             if let (Some((owner, owner_thread, id)), Some(end)) = (self.stat_owner, self.poll_end) {
                 if owner != task
                     && self.operations.get(&owner_thread) == Some(&id)
                     && self.routed.is_empty()
-                    && self.measured_stat(mutation, &operation, &registers)
+                    && self.held_entry(mutation, &operation, &registers)
                 {
                     if Instant::now() >= end {
                         return Err(held_refusal("bound expired"));
@@ -3558,6 +3576,47 @@ mod tests {
         assert!(!s.measured_stat(false, &stat_at(DirRef::Fd(TracedFd(3))), &registers));
         assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(469, 0)));
         assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x20)));
+    }
+
+    #[test]
+    fn held_stat_close_shape() {
+        let mut s = supervisor();
+        let close = FsOp::Close { fd: TracedFd(4096) };
+        // A direct close or close_nocancel may be held, with any fourth
+        // argument, in the same mode as the stat; a stat shape still may.
+        for (floor, nfs, holds) in [
+            (None, false, false),
+            (Some(100), false, false),
+            (None, true, false),
+            (Some(100), true, true),
+        ] {
+            let mut budget = routed_budget(100);
+            budget.descriptor_floor = floor;
+            budget.routed_chdir = floor.is_some() && nfs;
+            budget.local_descriptors = floor.is_none() && !nfs;
+            s.budget = Some(budget);
+            for number in [6, 399] {
+                assert_eq!(
+                    s.held_entry(false, &close, &stat_registers(number, 7)),
+                    holds
+                );
+            }
+            assert_eq!(
+                s.held_entry(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0)),
+                holds
+            );
+        }
+        // A close through the interposer's trap, a close under another
+        // number, a mutation, and any other call stay outside.
+        assert!(!s.held_entry(false, &close, &stat_registers(0x554d_4252, 0)));
+        assert!(!s.held_entry(false, &close, &stat_registers(470, 0)));
+        assert!(!s.held_entry(true, &close, &stat_registers(6, 0)));
+        assert!(!s.held_entry(
+            false,
+            &FsOp::Fstat { fd: TracedFd(4096) },
+            &stat_registers(6, 0)
+        ));
+        assert!(!s.held_entry(false, &stat_at(DirRef::Cwd), &stat_registers(6, 0)));
     }
 
     #[test]
