@@ -1865,7 +1865,9 @@ access case) is delivered, then holds the child's return until the
 parent's entry is delivered. It prints a `routed: check point` line for each
 step and for each release the supervisor asks for: the child from its return
 stop, the parent from its entry. The fault cases replace that return, or the
-poll that would deliver it, so each refusal can be checked.
+poll that would deliver it; the time case delivers the real return only
+after waiting 100 ms, the longest poll budget, so the held entry's bound has
+passed. Each refusal can then be checked.
 
 On macOS ARM64 with debugger permission, use the self-hosted **Qualify
 multithreaded parked waits** step in `.github/workflows/ci.yml` for the exact
