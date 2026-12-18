@@ -498,6 +498,22 @@ the proved order; it is not a validator for a backend that misattributes them.
 A future backend must re-establish the same order, and until it does, a
 violation is refused, never tolerated.
 
+A rewritten stat has no descriptor effect, and its exit comes from the
+kernel, not synchronously, so another process can stop at entry first. When
+that entry would meet the overlay's pending-operation refusal, the supervisor
+holds it for one measured pair only (#520). The run is routed with NFS
+persistence, both calls are `fstatat64` (470) on `AT_FDCWD` with flags 0,
+neither is a mutation or has a descriptor effect, and they come from
+different processes. The held entry keeps the bound of the poll that
+delivered it; that bound limits only accepting the owner's matching return.
+The held thread is checked (still stopped, same registers), the owner's
+return is handled once, renewal runs, and the held call is bound and handled
+once. Anything else while one is held stops the run through the ordinary
+failure handling: a wrong return, a third entry, a signal, an idle poll, an
+expired bound, a changed or lost stop, or a poll error. Every other overlap
+meets the overlay's refusal, which names the pending call, the new entry's
+call and whether they come from different processes.
+
 `Supervisor::new` and `with_namespace` take `Option<Box<dyn Agent>>`; a raw
 command run has no adapter. Construction still performs no I/O and starts in
 `RunLifecycle::Created`.
