@@ -604,8 +604,10 @@ static void selection(const char *name, const char *file, int native) {
         CHECK(extra >= 0);
         if (!extra) {
             CHECK(!close(ends[1]));
-            if (mixed)
+            if (mixed) {
+                CHECK(!close(held[1]));
                 CHECK(read(held[0], &byte, 1) == 1);
+            }
             _exit(38);
         }
     }
@@ -613,6 +615,7 @@ static void selection(const char *name, const char *file, int native) {
     CHECK(pid >= 0);
     if (!pid) {
         if (live) {
+            CHECK(!close(held[1]));
             CHECK(write(start[1], "!", 1) == 1 && read(held[0], &byte, 1) == 1);
         }
         if (nested) {
@@ -659,19 +662,27 @@ static void selection(const char *name, const char *file, int native) {
             CHECK(!r && st == 123 && write(held[1], "!", 1) == 1 && waitpid(pid, &st, 0) == pid &&
                   st == 9472);
             fprintf(stderr, "routed: released and reaped expected child status=%d\n", st);
+            return;
         }
-        if (mixed)
-            CHECK(write(held[1], "!", 1) == 1);
-        if (mixed || multi)
-            CHECK(waitpid(-1, &st, 0) > 0);
         if (ignore || nowait) {
             CHECK(r == -1 && err == ECHILD && st == 123);
             return;
         }
-        if (killed)
+        if (killed) {
             CHECK(r == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
-        if (r < 0)
-            CHECK(waitpid(pid, &st, 0) == pid);
+            return;
+        }
+        // With two exited children either can be selected first.
+        if (multi && r == extra) {
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 38);
+            CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 37);
+            return;
+        }
+        CHECK(r == pid && WIFEXITED(st) && WEXITSTATUS(st) == 37);
+        if (mixed)
+            CHECK(write(held[1], "!", 1) == 1);
+        if (mixed || multi)
+            CHECK(waitpid(extra, &st, 0) == extra && WIFEXITED(st) && WEXITSTATUS(st) == 38);
         return;
     }
     fprintf(stderr, "routed: %s terminal entry\n", name);
