@@ -20520,7 +20520,8 @@ stat_order_tests! {
     routed_stat_order_signal: "stat_order_signal", Some("pending stat: signal");
     routed_stat_order_idle: "stat_order_idle", Some("pending stat: idle");
     routed_stat_order_poll: "stat_order_poll", Some("check point poll failure");
-    routed_stat_order_time: "stat_order_time", Some("check point stop deadline expired");
+    // The control waits out the hold's bound, then delivers the real return.
+    routed_stat_order_time: "stat_order_time", Some("pending stat: bound expired");
     routed_stat_order_lost: "stat_order_lost", Some("check point stop lost");
 }
 
