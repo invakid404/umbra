@@ -5274,7 +5274,12 @@ impl MacosTraceBackend {
             if s.parent.is_some() {
                 #[cfg(feature = "test-park-order")]
                 if park::fixture::selected() {
-                    eprintln!("routed: retiring child={index}");
+                    // One write: `eprintln!` writes each piece separately, and
+                    // a tracee's own line on the same stderr can land between
+                    // them (#520).
+                    use std::io::Write as _;
+                    let line = format!("routed: retiring child={index}\n");
+                    let _ = std::io::stderr().write_all(line.as_bytes());
                 }
                 s.retirement = Some(crate::retirement::Retirement::new(crate::clock::now()));
             }
