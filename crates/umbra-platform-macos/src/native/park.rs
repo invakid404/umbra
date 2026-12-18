@@ -614,7 +614,8 @@ pub(super) fn child_action(pid: i32) -> Result<bool> {
 /// child's rewritten path stat stops at its entry, the parent then stops at an
 /// entry of its own, and only after that is the child's matching return
 /// delivered. The fault cases replace that return, or the poll that would
-/// deliver it, so each refusal can be checked.
+/// deliver it; the time case delivers it only after the held bound. Each
+/// refusal can then be checked.
 #[cfg(feature = "test-park-order")]
 pub(super) mod stat_order {
     use super::*;
