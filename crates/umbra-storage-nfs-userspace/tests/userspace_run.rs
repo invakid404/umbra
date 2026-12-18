@@ -10785,9 +10785,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // Fork and Park arms stay byte-identical to 1e50d5b7.
     // Refusing every signal stop during a handler call changes only the
     // stop path; all three remain identical to 1e50d5b7.
+    // For #517, single_thread and the complete Fork and Park arms match
+    // 66894015 byte for byte. The native write, routed refusal and writer
+    // reopen checks still cannot identify the instruction that refused.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("c35735b4a8cb0ae8383936deb1e84b1e5a166b991bd53f4664500642cc576e90"),
+        Some("eb4dc5fdbd8b9211aa6b7d1d77d09a3f121a16a38b70c5595c24fc8867ad178a"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
