@@ -502,13 +502,14 @@ A rewritten stat has no descriptor effect, and its exit comes from the
 kernel, not synchronously, so another process can stop at entry first. When
 that entry would meet the overlay's pending-operation refusal, the supervisor
 holds it in one measured case only (#520). The run is routed with NFS
-persistence. The pending call is a stat that the overlay rewrote for the
-kernel: `__fstatat` (469), or `fstatat` or `fstatat64` (470), the only
-calls decoded to a stat. Its directory argument and flags do not matter; it
-is not a mutation and has no descriptor effect. The new entry comes from a
-different process; its call does not matter. Routed Codex met a pending
-stat with a stat, a close and a directory read, so the hold is not limited
-to a list of calls. The held entry keeps the bound of the poll that
+persistence. The pending call is `fstatat64` (470) on `AT_FDCWD` with flags
+0, rewritten for the kernel, not a mutation and with no descriptor effect.
+Holding behind any stat, whatever its directory argument and flags, was
+tried and withdrawn: a routed Codex run then ended earlier, at a refusal
+that was not reproduced. The new entry comes from a different process; its
+call does not matter. Routed Codex met the pending stat with a stat, a
+close and a directory read, so the hold is not limited to a list of
+calls. The held entry keeps the bound of the poll that
 delivered it; that bound limits only accepting the owner's matching return.
 The held thread is checked (still stopped, same registers), the owner's
 return is handled once, renewal runs, and the held call is bound and handled
