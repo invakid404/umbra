@@ -718,7 +718,8 @@ static void selection(const char *name, const char *file, int native) {
 // `__close_nocancel` (399), neither through the interposer; with
 // `_getdirentries` reads the open directory through the traced
 // `__getdirentries64` (344); with `_read` reads the open file through the
-// interposer's read. Each answer is printed the moment its call
+// interposer's read; with `_getcwd` asks for the working directory through
+// the interposer. Each answer is printed the moment its call
 // returns; then one reap and the ECHILD after it, for comparison with native.
 // libsystem_kernel's own `close`: the stub (`movz x16, #6; svc #0x80`) that
 // dladdr, which is not interposed, names `close`. Under the tracer either
@@ -759,6 +760,8 @@ static void stat_order(const char *c, const char *dest) {
     int close_case = !!strstr(c, "_close"), nocancel = !!strstr(c, "_nocancel");
     int entries = !!strstr(c, "_getdirentries"), read_case = !!strstr(c, "_read");
     int atfd = !!strstr(c, "_atfd"), access_case = !!strstr(c, "_access");
+    int cwd_case = !!strstr(c, "_getcwd");
+    if (cwd_case) alarm(50);
     int g = -1, d = -1, p[2], status = -1;
     if (atfd) CHECK((d = open(dir, O_RDONLY | O_DIRECTORY)) >= 0);
     if (close_case || entries || read_case) alarm(50);
@@ -784,7 +787,13 @@ static void stat_order(const char *c, const char *dest) {
     }
     char b;
     CHECK(read(p[0], &b, 1) == 1);
-    if (entries) {
+    if (cwd_case) {
+        char where[1024];
+        char *rc = getcwd(where, sizeof where);
+        int e = rc ? 0 : errno;
+        fprintf(stderr, "routed: stat_order parent getcwd ok=%d errno=%d\n", !!rc, e);
+        CHECK(rc);
+    } else if (entries) {
         ssize_t (*stub)(int, void *, size_t, off_t *) =
             (ssize_t (*)(int, void *, size_t, off_t *))dlsym(RTLD_DEFAULT, "__getdirentries64");
         CHECK(stub);

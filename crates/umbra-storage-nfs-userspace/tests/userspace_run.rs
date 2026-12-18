@@ -20373,6 +20373,7 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
             c if c.ends_with("_close") => "6",
             c if c.ends_with("_getdirentries") => "344",
             c if c.ends_with("_read") => "read",
+            c if c.ends_with("_getcwd") => "getcwd",
             _ => "470",
         }
     );
@@ -20420,7 +20421,18 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
     let parent_release = "routed: check point parent resumed from entry";
     if let Some(reason) = refusal {
         assert_eq!(run.status, Some(1));
-        assert!(log.contains(reason), "{reason}");
+        // `*` stands for a value the run chooses, such as a descriptor number.
+        let matches = |line: &str| {
+            let mut rest = line;
+            reason.split('*').all(|part| match rest.find(part) {
+                Some(at) => {
+                    rest = &rest[at + part.len()..];
+                    true
+                }
+                None => false,
+            })
+        };
+        assert!(log.lines().any(matches), "{reason}");
         for release in [child_release, parent_release] {
             assert!(
                 !log.contains(release),
@@ -20487,7 +20499,12 @@ stat_order_tests! {
     );
     routed_stat_order_atfd: "stat_order_atfd", Some(
         // The descriptor's number is the run's own choice.
-        "transaction pending or recovery required; pending call 470 (directory descriptor "
+        "transaction pending or recovery required; pending call 470 (directory descriptor *, flags 0x0), new entry call 470, different processes; outside the held case: the pending call is not the measured stat"
+    );
+    // A working-directory query is answered by a check that runs before the
+    // hold. It is not held; its refusal names the pair and that rule.
+    routed_stat_order_getcwd: "stat_order_getcwd", Some(
+        "transaction pending or recovery required; pending call 470 (directory current, flags 0x0), new entry call interposer operation 6, different processes; outside the held case: before the hold"
     );
     routed_stat_order_access: "stat_order_access", Some(
         "transaction pending or recovery required; pending call 466 (directory current, flags 0x0), new entry call 470, different processes; outside the held case: the pending call is not the measured stat"
