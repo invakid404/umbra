@@ -119,6 +119,7 @@ fn signal_window_stop(owner_stopped: bool) {
     session.pending.insert(
         sibling,
         Pending {
+            terminal: None,
             forwarded: None,
             thread: sibling,
             entry: 0,
@@ -334,6 +335,7 @@ fn retirement_release_owns_all_resources() {
     retiring.pending.insert(
         thread,
         Pending {
+            terminal: None,
             forwarded: None,
             creation: None,
             thread,

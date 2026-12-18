@@ -84,6 +84,12 @@ static void *worker(void *arg) {
     sibling = 1;
     for (int i = 0; i < (all_parked ? 1 : owners); i++)
         while (!atomic_load(&slots[i].release)) {}
+    if (!strcmp(mode, "owner")) {
+        int st = 123;
+        pid_t r = wait4(-1, &st, 19, NULL);
+        fprintf(stderr, "routed: answer owner=%d status=%d\n", r, st);
+        CHECK(!r && st == 123);
+    }
     if (native_owner) {
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         for (;;) {
@@ -241,6 +247,13 @@ static void h_handler(int sig, siginfo_t *info, void *ctx) {
     } else if (h_is("wait")) {
         int st = -1;
         h_reaped = waitpid(-1, &st, WNOHANG);
+        h_rstatus = st;
+    } else if (h_is("closewait") || h_is("extended")) {
+        int st = -1;
+        if (close(h_victim[1]))
+            _exit(42);
+        h_mark("routed: handler close ok\n");
+        h_reaped = waitpid(-1, &st, h_is("extended") ? 19 : WNOHANG);
         h_rstatus = st;
     } else if (h_is("poll")) {
         h_polled = waitpid(h_live, NULL, WNOHANG);
@@ -435,7 +448,7 @@ static void handler_case(const char *mode, const char *name, const char *file) {
         CHECK(close(h_victim[1]) == -1 && errno == EBADF);
         fprintf(stderr, "routed: handler case=%s sibling advanced=%ld\n", name, h_advanced);
     }
-    if (h_is("wait") || h_is("sibling")) {
+    if (h_is("wait") || h_is("sibling") || h_is("closewait") || h_is("extended")) {
         CHECK(h_reaped == h_child && WIFEXITED(h_rstatus) && !WEXITSTATUS(h_rstatus));
     } else if (h_child > 0) {
         CHECK(waitpid(h_child, &st, 0) == h_child && WIFEXITED(st) && !WEXITSTATUS(st));
@@ -556,7 +569,148 @@ static void nested(int f, int a, int r) {
     for(int disposition=0; disposition<2; ++disposition) ordinary_pair(disposition);
 }
 
+static void sel_notice(int sig) { (void)sig; }
+static void selection(const char *name, const char *file, int native) {
+    int nullstatus = !strcmp(name, "sel_null"),
+        nested = !strcmp(name, "sel_nested") || !strcmp(name, "sel_recorded") || nullstatus,
+        st = 123;
+    int ignore = !strcmp(name, "sel_ignore"), nowait = !strcmp(name, "sel_nowait"),
+        killed = !strcmp(name, "sel_signal");
+    if (ignore || nowait) {
+        struct sigaction sa = {0};
+        sa.sa_handler = ignore ? SIG_IGN : SIG_DFL;
+        sa.sa_flags = nowait ? SA_NOCLDWAIT : 0;
+        CHECK(!sigaction(SIGCHLD, &sa, NULL));
+        fprintf(stderr, "routed: action ignore=%d nowait=%d\n", ignore, nowait);
+    }
+    if (nested) {
+        pid_t mid = fork();
+        CHECK(mid >= 0);
+        if (mid) {
+            CHECK(waitpid(mid, &st, 0) == mid && st == 0);
+            fprintf(stderr, "routed: outer reaped\n");
+            return;
+        }
+        CHECK(signal(SIGCHLD, sel_notice) != SIG_ERR);
+    }
+    int live = !strcmp(name, "sel_stop") || !strcmp(name, "sel_wake") || !strcmp(name, "sel_empty"),
+        mixed = !strcmp(name, "sel_mixed"), multi = !strcmp(name, "sel_multi");
+    int ends[2], held[2], start[2];
+    char byte;
+    CHECK(!pipe(ends) && !pipe(held) && !pipe(start));
+    pid_t extra = 0;
+    if (mixed || multi) {
+        extra = fork();
+        CHECK(extra >= 0);
+        if (!extra) {
+            CHECK(!close(ends[1]));
+            if (mixed) {
+                CHECK(!close(held[1]));
+                CHECK(read(held[0], &byte, 1) == 1);
+            }
+            _exit(38);
+        }
+    }
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        if (live) {
+            CHECK(!close(held[1]));
+            CHECK(write(start[1], "!", 1) == 1 && read(held[0], &byte, 1) == 1);
+        }
+        if (nested) {
+            int f = open(file, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            CHECK(f >= 0 && write(f, "ABCD", 4) == 4 && !close(f));
+        }
+        if (killed) {
+            raise(SIGKILL);
+            _exit(41);
+        }
+        _exit(37);
+    }
+    if (live) {
+        CHECK(read(start[0], &byte, 1) == 1);
+    } else
+        CHECK(!close(ends[1]) && read(ends[0], &byte, 1) == 0);
+    siginfo_t info = {0};
+    if (native && !live && !ignore && !nowait)
+        CHECK(!waitid(P_PID, pid, &info, WEXITED | WNOWAIT) && info.si_pid == pid &&
+              info.si_status == (killed ? SIGKILL : 37));
+    if (native && (ignore || nowait)) {
+        CHECK(waitid(P_PID, pid, &info, WEXITED | WNOWAIT) == -1 && errno == ECHILD);
+        fprintf(stderr, "routed: no waitable child confirmed\n");
+    }
+    if (multi && native)
+        CHECK(!waitid(P_PID, extra, &info, WEXITED | WNOWAIT));
+    if (!strcmp(name, "sel_miss")) {
+        CHECK(wait4(getpid(), &st, 19, NULL) == -1 && errno == ECHILD && st == 123);
+        fprintf(stderr, "routed: positive miss ECHILD unchanged\n");
+        CHECK(waitpid(pid, &st, 0) == pid && st == 9472);
+        return;
+    }
+    if (strncmp(name, "sel_any", 7) && !nested && strcmp(name, "sel_stub")) {
+        int who = !strcmp(name, "sel_group") ? 0 : !strcmp(name, "sel_positive") ? pid : -1;
+        int flags = !strcmp(name, "sel_two")       ? 2
+                    : !strcmp(name, "sel_sixteen") ? 16
+                    : !strcmp(name, "sel_bits")    ? 0x41
+                                                   : 19;
+        fprintf(stderr, "routed: %s entering flags=%d\n", name, flags);
+        pid_t r = wait4(who, &st, flags, NULL);
+        int err = errno;
+        fprintf(stderr, "routed: answer got=%d status=%d err=%d\n", r, st, err);
+        if (live) {
+            CHECK(!r && st == 123 && write(held[1], "!", 1) == 1 && waitpid(pid, &st, 0) == pid &&
+                  st == 9472);
+            fprintf(stderr, "routed: released and reaped expected child status=%d\n", st);
+            return;
+        }
+        if (ignore || nowait) {
+            CHECK(r == -1 && err == ECHILD && st == 123);
+            return;
+        }
+        if (killed) {
+            CHECK(r == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+            return;
+        }
+        // With two exited children either can be selected first.
+        if (multi && r == extra) {
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 38);
+            CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 37);
+            return;
+        }
+        CHECK(r == pid && WIFEXITED(st) && WEXITSTATUS(st) == 37);
+        if (mixed)
+            CHECK(write(held[1], "!", 1) == 1);
+        if (mixed || multi)
+            CHECK(waitpid(extra, &st, 0) == extra && WIFEXITED(st) && WEXITSTATUS(st) == 38);
+        return;
+    }
+    fprintf(stderr, "routed: %s terminal entry\n", name);
+    int opts = WNOHANG | WUNTRACED | WCONTINUED;
+    struct rusage ru;
+    memset(&ru, 0xff, sizeof ru);
+    wait_call =
+        !strcmp(name, "sel_stub") ? (__typeof__(wait_call))dlsym(RTLD_DEFAULT, "__wait4") : wait4;
+    CHECK(wait_call);
+    pid_t got = wait_call(-1, nullstatus ? NULL : &st, opts, nested ? &ru : NULL);
+    if (nested) {
+        CHECK(ru.ru_utime.tv_sec >= 0 && ru.ru_stime.tv_sec >= 0 && ru.ru_maxrss >= 0);
+        fprintf(stderr, "routed: usage filled\n");
+    }
+    fprintf(stderr, "routed: answer matched=%d status=%d\n", got == pid, st);
+    CHECK(got == pid && st == (nullstatus ? 123 : 9472));
+    st = 123;
+    got = wait_call(-1, &st, opts, NULL);
+    int err = errno;
+    fprintf(stderr, "routed: repeat result=%d errno=%d status=%d\n", got, err, st);
+    CHECK(got == -1 && err == ECHILD && st == 123);
+}
 int main(int argc, char **v) {
+    if (!strncmp(v[2], "sel_", 4)) {
+        alarm(50);
+        selection(v[2], v[argc - 1], !strcmp(v[1], "native"));
+        return 0;
+    }
     alarm(50);
     if (!strncmp(v[2], H_PREFIX, strlen(H_PREFIX))) { handler_case(v[1], v[2], v[argc - 1]); return 0; }
     if (!strcmp(v[2],"ordinary_handler") || !strcmp(v[2],"seek") || !strcmp(v[2],"poll")) { ordinary_handler(!strcmp(v[2],"seek"),!strcmp(v[2],"poll"),v[argc-1]); return 0; }

@@ -10785,9 +10785,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // Fork and Park arms stay byte-identical to 1e50d5b7.
     // Refusing every signal stop during a handler call changes only the
     // stop path; all three remain identical to 1e50d5b7.
+    // For #517, single_thread and the complete Fork and Park arms match
+    // 66894015 byte for byte. The native write, routed refusal and writer
+    // reopen checks still cannot identify the instruction that refused.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("c35735b4a8cb0ae8383936deb1e84b1e5a166b991bd53f4664500642cc576e90"),
+        Some("eb4dc5fdbd8b9211aa6b7d1d77d09a3f121a16a38b70c5595c24fc8867ad178a"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20156,6 +20159,26 @@ fn handler_pair(case: &str, refusal: Option<&str>) {
         std::fs::read(run.workspace.join("seed.txt")).unwrap(),
         b"seed\n"
     );
+    if case.starts_with("nest_closewait_") || case.starts_with("nest_extended_") {
+        assert_eq!(log.matches("routed: handler close ok").count(), 1);
+    }
+    if case.starts_with("nest_extended_") {
+        let saved = case.ends_with("gate");
+        let tail = log.split_once("routed: handler close ok").unwrap().1;
+        assert!(tail.contains(&format!("selection stub=7 parent=0 saved={saved} count=1")));
+        assert!(tail.contains("want=-1 flags=19"));
+        assert!(tail.contains(&format!("ownership saved={saved} parked=0")));
+        if saved {
+            assert!(
+                !tail.contains("disposition pid=")
+                    && !tail.contains("selection exit check")
+                    && !tail.contains("selection consumed")
+                    && !tail.contains("terminal reap")
+            );
+        } else {
+            assert!(tail.contains("caught=true") && tail.contains("terminal reap"));
+        }
+    }
     // The notice reached the run once, at the named position.
     let position = if case.ends_with("_free") {
         None
@@ -20417,4 +20440,278 @@ fn routed_park_ordinary_seek() {
 fn routed_park_ordinary_poll() {
     park_pair("poll", None);
     eprintln!("\nrouted: routed_park_ordinary_poll verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+fn selection_pair(case: &str, refusal: Option<&str>) {
+    let (host, port) = fixture().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-park", "UMBRA_ROUTED_PARK");
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(root.join("control"))
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    assert_workspace_pristine(&run);
+    assert!(!run.destination.exists());
+    assert_host_write_root_empty(&run);
+    let nested = matches!(case, "sel_nested" | "sel_recorded" | "sel_null");
+    let stub = if case == "sel_stub" { 7 } else { 400 };
+    let count = match case {
+        "sel_multi" | "sel_mixed" => 2,
+        "sel_miss" => 0,
+        _ => 1,
+    };
+    let flags = match case {
+        "sel_two" => 2,
+        "sel_sixteen" => 16,
+        "sel_bits" => 65,
+        _ => 19,
+    };
+    let who = match case {
+        "sel_positive" | "sel_miss" => 1,
+        "sel_group" => 0,
+        _ => -1,
+    };
+    let start = format!(
+        "selection stub={stub} parent={} saved=false count={count}",
+        usize::from(nested)
+    );
+    let tail = log.split_once(&start).unwrap().1;
+    assert!(tail.contains(&format!("want={who} flags={flags}")));
+    let require = |m: &str| assert!(tail.contains(m), "{case}: missing {m}");
+    if count == 1 && flags == 19 && who == -1 && case != "owner" {
+        require("ownership saved=false parked=0 pending=0");
+        require("disposition pid=");
+        if !matches!(case, "sel_ignore" | "sel_nowait" | "sel_unavailable") {
+            require(if nested {
+                "caught=true"
+            } else {
+                "caught=false"
+            });
+        }
+    }
+    match case {
+        "owner" => {
+            require("ownership saved=false parked=1");
+            assert!(!tail.contains("disposition pid="));
+        }
+        "sel_stop" => {
+            require("held control T11");
+            require("stopped=true waking=false");
+        }
+        "sel_wake" => {
+            require("wake sent outstanding=true");
+            require("stopped=false waking=true");
+        }
+        "sel_empty" => {
+            assert!(
+                control.contains("answer got=0 status=123 ")
+                    && control.contains("released and reaped expected child status=9472")
+            );
+            require("selection child=1 ready=false caught=false stopped=false waking=false");
+            assert!(
+                !tail.contains("held control")
+                    && !tail.contains("wake sent")
+                    && !tail.contains("checking terminal")
+            );
+            assert!(tail
+                .split_once("selection exit check")
+                .unwrap()
+                .1
+                .contains(refusal.unwrap()));
+        }
+        "sel_mixed" => require("multiple done=false true"),
+        "sel_multi" => require("multiple done=true true"),
+        "sel_ignore" => assert!(log.contains("action ignore=1 nowait=0")),
+        "sel_nowait" => assert!(log.contains("action ignore=0 nowait=1")),
+        "sel_signal" => {
+            assert!(log.contains("test forwarding T09"));
+            require("target=1 recorded=true kind=X");
+        }
+        "sel_nested" => {
+            require("target=2 recorded=false kind=queued");
+            require("ready=false caught=true");
+            require("selection consumed exit=true");
+        }
+        "sel_recorded" | "sel_null" => {
+            require("target=2 recorded=true kind=W");
+            require("ready=true caught=true");
+        }
+        "sel_group" | "sel_positive" | "sel_bits" | "sel_miss" => (),
+        _ => require("target=1 recorded=true kind=W"),
+    }
+    assert_eq!(
+        tail.matches("selection exit check").count(),
+        usize::from(matches!(case, "sel_nested" | "sel_empty"))
+    );
+    assert_eq!(
+        tail.matches("selection consumed").count(),
+        usize::from(case == "sel_nested")
+    );
+    let forced = matches!(case, "sel_echild" | "sel_zero" | "sel_wrong" | "sel_report");
+    if forced || (refusal.is_none() && case != "sel_miss") {
+        require(&format!("checking terminal null={}", case == "sel_null"));
+    }
+    if case == "sel_zero" {
+        require("outcome=Success { return_value: 0 }");
+    }
+    if let Some(reason) = refusal {
+        assert_eq!(run.status, Some(1));
+        require(reason);
+        assert!(
+            !log.contains("routed: answer")
+                && !tail.contains("terminal reap")
+                && !tail.contains("terminal resume")
+        );
+        return;
+    }
+    if case != "sel_miss" {
+        assert_eq!(tail.matches("terminal reap").count(), 1);
+        require("terminal resume");
+        require(&start.replace("count=1", "count=0"));
+    }
+    assert_eq!(
+        run.status,
+        Some(0),
+        "selection refused: {}",
+        log.contains("wait process-group/stopped/continued selection")
+    );
+    for line in control.lines() {
+        assert_eq!(log.matches(line).count(), 1, "{line}");
+    }
+    assert_park_completion(&run, &host, port, root);
+    if nested {
+        for mark in ["enrolled child=2", "retiring child=2"] {
+            assert_eq!(log.matches(mark).count(), 1, "{mark}");
+        }
+        assert_eq!(
+            read_through_client(&host, port, &shadow_path(&run)).unwrap(),
+            b"ABCD"
+        );
+        eprintln!("routed: two children NFS ABCD host absent");
+    } else if case == "sel_any" {
+        assert!(log.contains("target=1 recorded=true"));
+    }
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_terminal_any() {
+    selection_pair("sel_any", None);
+    eprintln!("routed: routed_wait_terminal_any verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_terminal_nested() {
+    selection_pair("sel_nested", None);
+    eprintln!("routed: routed_wait_terminal_nested verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_handler_control() {
+    handler_pair("nest_closewait_entry", None);
+    handler_pair("nest_closewait_free", None);
+    eprintln!("routed: routed_wait_handler_control verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_selection_limits() {
+    let reason = "wait process-group/stopped/continued selection";
+    selection_pair("sel_stub", None);
+    selection_pair("sel_miss", None);
+    selection_pair("sel_unavailable", Some("park: SIGCHLD action unavailable"));
+    selection_pair("owner", Some("selection owner conflict"));
+    handler_pair("nest_extended_gate", Some("selection owner conflict"));
+    for case in [
+        "sel_group",
+        "sel_positive",
+        "sel_bits",
+        "sel_mixed",
+        "sel_multi",
+        "sel_stop",
+        "sel_wake",
+        "sel_empty",
+    ] {
+        selection_pair(case, Some(reason));
+    }
+    eprintln!("routed: routed_wait_selection_limits verified");
+}
+
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_recorded() {
+    for c in ["sel_recorded", "sel_null"] {
+        selection_pair(c, None);
+    }
+    eprintln!("routed: routed_wait_recorded verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_extended_free() {
+    handler_pair("nest_extended_free", None);
+    eprintln!("routed: routed_wait_extended_free verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_return_checks() {
+    for (c, r) in [
+        ("sel_echild", "selection ECHILD after proof"),
+        ("sel_zero", "selection unexpected PID or zero"),
+        ("sel_wrong", "selection unexpected PID or zero"),
+        ("sel_report", "selection unexpected report"),
+    ] {
+        selection_pair(c, Some(r));
+    }
+    eprintln!("routed: routed_wait_return_checks verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_two() {
+    selection_pair(
+        "sel_two",
+        Some("wait process-group/stopped/continued selection"),
+    );
+    eprintln!("routed: routed_wait_two verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_sixteen() {
+    selection_pair(
+        "sel_sixteen",
+        Some("wait process-group/stopped/continued selection"),
+    );
+    eprintln!("routed: routed_wait_sixteen verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_signal() {
+    selection_pair(
+        "sel_signal",
+        Some("wait process-group/stopped/continued selection"),
+    );
+    eprintln!("routed: routed_wait_signal verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_ignore() {
+    selection_pair("sel_ignore", Some("park: SIGCHLD ignored or no-child-wait"));
+    eprintln!("routed: routed_wait_ignore verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_nowait() {
+    selection_pair("sel_nowait", Some("park: SIGCHLD ignored or no-child-wait"));
+    eprintln!("routed: routed_wait_nowait verified");
 }

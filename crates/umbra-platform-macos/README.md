@@ -460,7 +460,8 @@ The M1 mechanisms named in the tracker spec are all present:
    temporarily reparents children. To avoid a premature `ECHILD`, the tracer
    holds a blocking caller at the armed entry until a matching child exits.
    The kernel answers the wait; the return breakpoint tracks a successful reap.
-   See `native.rs::ReturnKind::Wait` and **Wait decisions** below.
+   A routed poll requesting stop and continue reports can also reap one
+   proven normal exit. See `native.rs::ReturnKind::Wait` and **Wait decisions** below.
 7. **SIGHUP suppression** on newly attached children.
 8. **Owner monitor and opt-in watchdog**: a kqueue worker terminates held Mach
    tasks on authenticated supervisor exit or transport EOF. A lifetime deadline
@@ -993,7 +994,26 @@ does not wait for a report that has yet to arrive.
 - `Native` — nothing tracked matches, or a match has already finished. The
   kernel answers, so `ECHILD` and the real `status`/`rusage` writes survive.
 - `Unsupported` — with tracked matches, process-group selectors (`pid` 0 or
-  negative other than -1) and option bits outside `WNOHANG` are refused.
+  negative other than -1) and option bits outside `WNOHANG` are refused
+  unless the routed poll below has already been reduced to `WNOHANG`.
+
+For either wait stub, a routed `wait4(-1, status, WNOHANG | WUNTRACED |
+WCONTINUED, usage)` can reap exactly one unreaped direct child. Before
+`wait_plan`, the platform rules out a saved handler call, delivery guard,
+wake deadline, waiting or parked caller and pending calls in the parent
+session. It requires default or caught `SIGCHLD` and a recorded normal
+exit, or one found by a single nonblocking check on a running child.
+It refuses an unproved exit, including a signal exit. Umbra's own stops
+and wakes never supply a report.
+
+The kernel receives `WNOHANG` with the original selector and pointers.
+The platform checks the PID and, if requested, normal exit status before
+recording a reap. Zero, another PID, `ECHILD` or a non-exit report ends
+the run; other errors pass through. With no new child, a repeat goes
+straight to the kernel and can return `ECHILD`. This assumes null or
+stable, valid, non-overlapping buffers and readable status. A concurrent
+birth can change the answer: the PID check catches a different child,
+but a stop or continuation of that new child in this window is not reported.
 
 **Which waits let siblings run?** Only `Park` on syscall 7 for one unfinished
 direct child, with a positive PID and zero low 32 option bits. This applies in
