@@ -347,14 +347,21 @@ impl Supervisor {
 
     /// When the overlay refuses a routed entry because another operation is
     /// still pending, name both calls, whether they come from different
-    /// processes and why the entry was not held (#520). The refusal itself is
-    /// unchanged.
+    /// processes and why the entry was not held (#520). `early` marks the
+    /// overlay checks that run before the hold can be considered (getcwd,
+    /// directory-listing duplication, shared-mapping registration, fstatfs).
+    /// Only runs with routed storage and NFS persistence get the detail; the
+    /// refusal itself is unchanged.
     fn name_pending_pair(
         &self,
         mut refusal: UmbraError,
         task: TaskId,
         registers: &umbra_core::RegisterSet,
+        early: bool,
     ) -> UmbraError {
+        if !self.budget.as_ref().is_some_and(|b| b.routed_chdir) {
+            return refusal;
+        }
         let Some((owner, owner_thread, id, call)) = &self.pending_call else {
             return refusal;
         };
@@ -365,7 +372,11 @@ impl Supervisor {
             } else {
                 "different processes"
             };
-            let rule = self.hold_check(task).err().unwrap_or("held");
+            let rule = if early {
+                "before the hold"
+            } else {
+                self.hold_check(task).err().unwrap_or("held")
+            };
             refusal.context = format!(
                 "{}; pending call {call}, new entry call {}, {processes}; outside the held case: {rule}",
                 refusal.context,
@@ -1115,11 +1126,15 @@ impl Supervisor {
                 };
                 let old = context.fds.get(&target).map(|state| state.directory);
                 if view.directory || old == Some(true) {
-                    self.namespace.duplicate_listing(
-                        &self.state.processes.processes[&task].context,
-                        source,
-                        target,
-                    )?;
+                    self.namespace
+                        .duplicate_listing(
+                            &self.state.processes.processes[&task].context,
+                            source,
+                            target,
+                        )
+                        .map_err(|refusal| {
+                            self.name_pending_pair(refusal, task, &registers, true)
+                        })?;
                 }
                 if old.is_some() {
                     self.ofds.release((task, target)).map_err(ofd_error)?;
@@ -1142,12 +1157,12 @@ impl Supervisor {
                 if flags & 1 != 0 && prot & 2 == 0 {
                     let offset = darwin_word(&registers, 3).unwrap();
                     let length = darwin_word(&registers, 4).unwrap();
-                    let size = self.namespace.register_host_mapping(
-                        &state,
-                        (flags, prot) == (1, 1),
-                        offset,
-                        length,
-                    )?;
+                    let size = self
+                        .namespace
+                        .register_host_mapping(&state, (flags, prot) == (1, 1), offset, length)
+                        .map_err(|refusal| {
+                            self.name_pending_pair(refusal, task, &registers, true)
+                        })?;
                     let path = state.logical_path.ok_or_else(|| {
                         error(ErrorKind::InvalidState, "mmap", "missing mapped path")
                     })?;
@@ -1628,7 +1643,11 @@ impl Supervisor {
             let routing = self.routing_for(task, thread, &operation, &registers, &context)?;
             self.service_renewal()?;
             if matches!(operation, FsOp::GetCwd) {
-                let result = match self.namespace.query_routed_cwd(&context, routing)? {
+                let result = match self
+                    .namespace
+                    .query_routed_cwd(&context, routing)
+                    .map_err(|refusal| self.name_pending_pair(refusal, task, &registers, true))?
+                {
                     ResolvedAction::Deny(errno) => {
                         return self.deny_to_tracee(thread, &mut registers, errno);
                     }
@@ -1686,7 +1705,7 @@ impl Supervisor {
             }
             self.namespace
                 .set_routed_request(routing)
-                .map_err(|refusal| self.name_pending_pair(refusal, task, &registers))?;
+                .map_err(|refusal| self.name_pending_pair(refusal, task, &registers, false))?;
         }
         self.finish_entry(
             task,
@@ -2412,7 +2431,8 @@ impl Supervisor {
         self.service_renewal()?;
         let reply = match self
             .namespace
-            .filesystem_metadata(context, operation, token.clone())?
+            .filesystem_metadata(context, operation, token.clone())
+            .map_err(|refusal| self.name_pending_pair(refusal, task, registers, true))?
         {
             Ok(reply) => reply,
             Err(errno) => {
@@ -3624,6 +3644,9 @@ mod tests {
         let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
         s.held_stat = None;
         s.poll_end = Some(Instant::now() + Duration::from_secs(60));
+        let mut budget = routed_budget(100);
+        budget.routed_chdir = true;
+        s.budget = Some(budget);
         let stat = FsOp::Stat {
             dir: DirRef::Fd(TracedFd(4096)),
             path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
@@ -3633,7 +3656,7 @@ mod tests {
         assert_eq!(detail, "470 (directory descriptor 4096, flags 0x20)");
         s.pending_call = Some((task(1), owner, id, detail));
         // The stat's own process is not held.
-        let named = s.name_pending_pair(refusal(), task(1), &stat_registers(344, 0));
+        let named = s.name_pending_pair(refusal(), task(1), &stat_registers(344, 0), false);
         assert_eq!(
             named.context,
             "transaction pending or recovery required; pending call 470 (directory descriptor 4096, flags 0x20), new entry call 344, same process; outside the held case: same process"
@@ -3659,11 +3682,25 @@ mod tests {
             id,
             call_detail(&access, &stat_registers(466, 0)),
         ));
-        let named = s.name_pending_pair(refusal(), task(2), &stat_registers(470, 0));
+        let named = s.name_pending_pair(refusal(), task(2), &stat_registers(470, 0), false);
         assert_eq!(
             named.context,
             "transaction pending or recovery required; pending call 466 (directory current, flags 0x0), new entry call 470, different processes; outside the held case: the pending call is not the measured stat"
         );
+        // A check that runs before the hold says so.
+        let named = s.name_pending_pair(refusal(), task(2), &stat_registers(0x554d_4252, 0), true);
+        assert!(
+            named
+                .context
+                .ends_with("different processes; outside the held case: before the hold"),
+            "{}",
+            named.context
+        );
+        // Local development with interposition has a descriptor floor but no
+        // hold: its refusal stays as it was.
+        s.budget.as_mut().unwrap().routed_chdir = false;
+        let named = s.name_pending_pair(refusal(), task(2), &stat_registers(470, 0), false);
+        assert_eq!(named.context, "transaction pending or recovery required");
     }
 
     #[test]
