@@ -20520,8 +20520,12 @@ stat_order_tests! {
     routed_stat_order_signal: "stat_order_signal", Some("pending stat: signal");
     routed_stat_order_idle: "stat_order_idle", Some("pending stat: idle");
     routed_stat_order_poll: "stat_order_poll", Some("check point poll failure");
-    // The control waits out the hold's bound, then delivers the real return.
-    routed_stat_order_time: "stat_order_time", Some("pending stat: bound expired");
+    // The provider's own stop deadline ends the run while a call is held.
+    // The supervisor's held bound is covered by the held_stat_bound_expired_*
+    // unit tests.
+    routed_stat_order_provider_deadline: "stat_order_provider_deadline", Some(
+        "check point stop deadline expired"
+    );
     routed_stat_order_lost: "stat_order_lost", Some("check point stop lost");
 }
 

@@ -614,8 +614,7 @@ pub(super) fn child_action(pid: i32) -> Result<bool> {
 /// child's rewritten path stat stops at its entry, the parent then stops at an
 /// entry of its own, and only after that is the child's matching return
 /// delivered. The fault cases replace that return, or the poll that would
-/// deliver it; the time case delivers it only after the held bound. Each
-/// refusal can then be checked.
+/// deliver it, so each refusal can be checked.
 #[cfg(feature = "test-park-order")]
 pub(super) mod stat_order {
     use super::*;
@@ -772,11 +771,9 @@ pub(super) mod stat_order {
                     }
                     "idle" => return Ok(Some(umbra_platform::EventPoll::Idle)),
                     "poll" => return Err(error("poll_event", "check point poll failure")),
-                    // The held entry's bound is the budget of the earlier
-                    // poll that delivered it, and `poll_event` refuses any
-                    // budget over 100 ms. Waiting that long here delivers
-                    // the real return after the bound.
-                    "time" => std::thread::sleep(std::time::Duration::from_millis(100)),
+                    "deadline" => {
+                        return Err(error("poll_event", "check point stop deadline expired"));
+                    }
                     "lost" => STEP.store(LOST, SeqCst),
                     _ => {}
                 }
