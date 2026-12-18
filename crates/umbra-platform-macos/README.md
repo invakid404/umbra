@@ -1856,6 +1856,19 @@ check the resume packets, queued stops and shutdown. Each named case must run
 once and emit its `routed:` verification line. The single-thread control uses
 `SIGUSR2` to release the child after the session wait is set.
 
+The same step runs the `routed_stat_order*` cases (#520). For them the
+`test-park-order` platform holds the parent's entry (a stat, a descriptor
+path query, a direct `close` or `close_nocancel`, a direct directory read,
+a read through the interposer, or a working-directory query through the
+interposer) until the child's entry (`fstatat64`, or `faccessat` for the
+access case) is delivered, then holds the child's return until the
+parent's entry is delivered. It prints a `routed: check point` line for each
+step and for each release the supervisor asks for: the child from its return
+stop, the parent from its entry. The fault cases replace that return, or the
+poll that would deliver it, so each refusal can be checked. The supervisor's
+own held bound is checked by the `held_stat_bound_expired_*` unit tests, not
+by a routed case.
+
 On macOS ARM64 with debugger permission, use the self-hosted **Qualify
 multithreaded parked waits** step in `.github/workflows/ci.yml` for the exact
 case list. For example, from the repository root:

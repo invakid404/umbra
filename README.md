@@ -244,6 +244,14 @@ needs its caller to pass it; a missing interposer stops the run.
 The routed job compares native and routed spawn groups and sessions. It checks
 child cleanup even when a child leaves the run’s session. Dropping a stopped child's receipt must fail the count check even
 when the program succeeds and the run drains cleanly.
+
+The routed job also forces a second process's call (a stat, a close, a
+directory read or a file read) while a rewritten stat awaits its return,
+and compares the held pair with native. A no-follow or descriptor-relative
+pending stat, a pending access check, and a working-directory query (which
+is checked before the hold) are refused with the full message, and each
+refusal is checked. A hosted step checks the hold's bound and run modes with supervisor
+unit tests.
 <!-- /memoria:section -->
 
 If you're contributing, [the Memoria guide](docs/memoria.md) explains how we keep

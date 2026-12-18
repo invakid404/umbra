@@ -609,3 +609,198 @@ pub(super) fn child_action(pid: i32) -> Result<bool> {
     }
     Ok(caught)
 }
+
+/// Forced order for the routed-park fixture's `stat_order*` cases (#520). A
+/// child's rewritten path stat stops at its entry, the parent then stops at an
+/// entry of its own, and only after that is the child's matching return
+/// delivered. The fault cases replace that return, or the poll that would
+/// deliver it, so each refusal can be checked.
+#[cfg(feature = "test-park-order")]
+pub(super) mod stat_order {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+    static STEP: AtomicU8 = AtomicU8::new(0);
+    const LOST: u8 = 4;
+    /// The child's and the parent's threads, recorded at their check points,
+    /// and how often each has been resumed since.
+    static CHILD: std::sync::Mutex<Option<ThreadId>> = std::sync::Mutex::new(None);
+    static PARENT: std::sync::Mutex<Option<ThreadId>> = std::sync::Mutex::new(None);
+    static CHILD_RESUMES: AtomicU8 = AtomicU8::new(0);
+    static PARENT_RESUMES: AtomicU8 = AtomicU8::new(0);
+
+    fn case() -> Option<String> {
+        let case = std::env::var("UMBRA_PARK_TEST").ok()?;
+        (super::fixture::selected() && case.starts_with("stat_order")).then_some(case)
+    }
+
+    /// The parent's call the order waits for: a descriptor path query through
+    /// the interposer (its trap number, operation 11) for `_free`, a direct
+    /// close (6) for `_close`, a direct close_nocancel (399) for
+    /// `_close_nocancel`, a direct getdirentries64 (344) for
+    /// `_getdirentries`, a read through the interposer (operation 2) for
+    /// `_read`, a working-directory query through the interposer
+    /// (operation 6) for `_getcwd`, otherwise a direct fstatat64 (470).
+    fn parent_call(case: &str, registers: &RegisterSet) -> Option<&'static str> {
+        let number = get(registers, 16).ok()?;
+        if case.ends_with("_free") {
+            (number == 0x554d4252 && get(registers, 0).ok()? == 11).then_some("getpath")
+        } else if case.ends_with("_getdirentries") {
+            (number == 344).then_some("344")
+        } else if case.ends_with("_getcwd") {
+            (number == 0x554d4252 && get(registers, 0).ok()? == 6).then_some("getcwd")
+        } else if case.ends_with("_read") {
+            (number == 0x554d4252 && get(registers, 0).ok()? == 2).then_some("read")
+        } else if case.ends_with("_close_nocancel") {
+            (number == 399).then_some("399")
+        } else if case.ends_with("_close") {
+            (number == 6).then_some("6")
+        } else {
+            (number == 470).then_some("470")
+        }
+    }
+
+    /// The child's call the order starts from: faccessat (466) for
+    /// `_access`, otherwise fstatat64 (470).
+    fn child_call(case: &str) -> u64 {
+        if case.ends_with("_access") {
+            466
+        } else {
+            470
+        }
+    }
+
+    /// Whether `event` must wait for the next step of the order.
+    pub(in crate::native) fn defer(
+        event: &TraceEvent,
+        root: Option<TaskId>,
+        sessions: usize,
+    ) -> bool {
+        let Some(case) = case() else { return false };
+        if sessions != 2 {
+            return false;
+        }
+        match (event, STEP.load(SeqCst)) {
+            (
+                TraceEvent::SyscallEntry {
+                    task, registers, ..
+                },
+                0,
+            ) if Some(*task) == root => parent_call(&case, registers).is_some(),
+            (TraceEvent::SyscallExit { task, .. }, 1) => Some(*task) != root,
+            _ => false,
+        }
+    }
+
+    /// Advance the order for the event about to be delivered. `Some` replaces
+    /// the delivery with the poll answer a fault case needs.
+    pub(in crate::native) fn delivered(
+        backend: &mut MacosTraceBackend,
+        index: usize,
+        root: Option<TaskId>,
+    ) -> Result<Option<umbra_platform::EventPoll>> {
+        let Some(case) = case() else { return Ok(None) };
+        if backend.sessions.len() != 2 {
+            return Ok(None);
+        }
+        match (&backend.events[index], STEP.load(SeqCst)) {
+            (
+                TraceEvent::SyscallEntry {
+                    task,
+                    thread,
+                    registers,
+                },
+                0,
+            ) if Some(*task) != root && get(registers, 16)? == child_call(&case) => {
+                STEP.store(1, SeqCst);
+                *CHILD.lock().unwrap() = Some(*thread);
+                eprintln!("routed: check point child stat entry");
+            }
+            (
+                TraceEvent::SyscallEntry {
+                    task,
+                    thread,
+                    registers,
+                },
+                1,
+            ) if Some(*task) == root && parent_call(&case, registers).is_some() => {
+                STEP.store(2, SeqCst);
+                *PARENT.lock().unwrap() = Some(*thread);
+                let call = parent_call(&case, registers).unwrap_or_default();
+                eprintln!("routed: check point parent entry call={call}");
+            }
+            (TraceEvent::SyscallExit { task, thread, .. }, 2) if Some(*task) != root => {
+                STEP.store(3, SeqCst);
+                eprintln!("routed: check point child return");
+                let (task, mut thread) = (*task, *thread);
+                let event = &mut backend.events[index];
+                match case.rsplit('_').next().unwrap_or_default() {
+                    "wrong" => {
+                        thread.0.native_id += 1;
+                        if let TraceEvent::SyscallExit { thread: t, .. } = event {
+                            *t = thread;
+                        }
+                    }
+                    "task" => {
+                        if let TraceEvent::SyscallExit { task: t, .. } = event {
+                            *t = root.unwrap();
+                        }
+                    }
+                    "third" => {
+                        let registers = backend.sessions[1].regs(thread)?;
+                        *event = TraceEvent::SyscallEntry {
+                            task,
+                            thread,
+                            registers,
+                        };
+                    }
+                    "signal" => {
+                        let token = umbra_core::SignalToken {
+                            task,
+                            thread,
+                            exec_generation: 0,
+                            sequence: 1,
+                            signal: libc::SIGUSR1,
+                        };
+                        *event = TraceEvent::Signal {
+                            task,
+                            thread,
+                            signal: libc::SIGUSR1,
+                            token,
+                        };
+                    }
+                    "idle" => return Ok(Some(umbra_platform::EventPoll::Idle)),
+                    "poll" => return Err(error("poll_event", "check point poll failure")),
+                    "deadline" => {
+                        return Err(error("poll_event", "check point stop deadline expired"));
+                    }
+                    "lost" => STEP.store(LOST, SeqCst),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// Record a resume the supervisor asks for. The child's first resume runs
+    /// its rewritten stat; a second one releases it from its return stop. The
+    /// parent's first resume releases it from its entry. Teardown does not
+    /// come through here.
+    pub(in crate::native) fn resumed(thread: ThreadId) {
+        if case().is_none() {
+            return;
+        }
+        if *CHILD.lock().unwrap() == Some(thread) && CHILD_RESUMES.fetch_add(1, SeqCst) == 1 {
+            eprintln!("routed: check point child resumed from return");
+        }
+        if *PARENT.lock().unwrap() == Some(thread) && PARENT_RESUMES.fetch_add(1, SeqCst) == 0 {
+            eprintln!("routed: check point parent resumed from entry");
+        }
+    }
+
+    /// The `lost` case: every register read fails once the return is due.
+    pub(in crate::native) fn lost() -> bool {
+        case().is_some() && STEP.load(SeqCst) == LOST
+    }
+}
