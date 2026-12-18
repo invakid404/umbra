@@ -2439,6 +2439,7 @@ pub(super) mod routed {
         s.pending.insert(
             thread,
             Pending {
+                terminal: None,
                 forwarded: None,
                 thread,
                 creation: None,
@@ -2600,6 +2601,7 @@ pub(super) mod routed {
                 s.pending.insert(
                     thread,
                     Pending {
+                        terminal: None,
                         forwarded: None,
                         thread,
                         creation: None,
@@ -2641,6 +2643,7 @@ pub(super) mod routed {
                 s.pending.insert(
                     thread,
                     Pending {
+                        terminal: None,
                         forwarded: None,
                         thread,
                         creation: None,
@@ -3125,6 +3128,7 @@ pub(super) mod routed {
             s.pending.insert(
                 t,
                 Pending {
+                    terminal: None,
                     forwarded: None,
                     thread: t,
                     creation: None,

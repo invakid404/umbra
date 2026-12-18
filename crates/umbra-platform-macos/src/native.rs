@@ -655,6 +655,14 @@ enum WaitPlan {
     /// Selections the tracer refuses to virtualize rather than mis-emulate.
     Unsupported,
 }
+// Only this routed poll can reduce to WNOHANG after proving a normal exit.
+fn terminal_case(routed: bool, wanted: i32, options: u64, count: usize) -> bool {
+    routed
+        && wanted == -1
+        && options as u32 == (libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED) as u32
+        && count == 1
+}
+
 /// `wanted` is the pid selector the callee receives; `x2` is the raw option
 /// register, truncated here because arm64 leaves the upper 32 bits of a
 /// register holding an `int` argument unspecified and the kernel's argument
@@ -681,6 +689,8 @@ fn wait_plan(wanted: i32, x2: u64, children: bool, ready: bool) -> WaitPlan {
 /// debugserver `Z0` is process-wide. `thread` is who is inside that window; every
 /// sibling is held stopped until `finish_return` re-arms the entry.
 struct Pending {
+    // Expected child PID and status address for a reduced wait only.
+    terminal: Option<(u64, u64)>,
     // Ordinary SIGCHLD only. This guard belongs to the original call and
     // never participates in parked-owner overlap or action selection.
     forwarded: Option<(u64, u64, u64, u64)>, // entry, gate, stopped pc, sp
@@ -2062,6 +2072,7 @@ impl Session {
         self.pending.insert(
             thread,
             Pending {
+                terminal: None,
                 forwarded: None,
                 creation,
                 thread,
@@ -4550,12 +4561,65 @@ impl MacosTraceBackend {
                     thread.0.native_id,
                     abi::outcome(&regs)?
                 );
-                if let OperationOutcome::Success { return_value } = abi::outcome(&regs)? {
+                let outcome = abi::outcome(&regs)?;
+                // Check the kernel answer before recording a reap or resuming the parent.
+                if let Some((pid, addr)) = pending.terminal {
+                    #[cfg(feature = "test-park-order")]
+                    let outcome = if park::fixture::selected() && park::test("sel_echild") {
+                        OperationOutcome::Failure(umbra_core::Errno(libc::ECHILD))
+                    } else if park::fixture::selected() && park::test("sel_zero") {
+                        OperationOutcome::Success { return_value: 0 }
+                    } else if park::fixture::selected() && park::test("sel_wrong") {
+                        OperationOutcome::Success {
+                            return_value: pid + 1,
+                        }
+                    } else {
+                        outcome.clone()
+                    };
+                    #[cfg(feature = "test-park-order")]
+                    eprintln!(
+                        "routed: checking terminal null={} outcome={outcome:?}",
+                        addr == 0
+                    );
+                    match outcome {
+                        OperationOutcome::Failure(umbra_core::Errno(libc::ECHILD)) => {
+                            return Err(unsupported("selection ECHILD after proof"))
+                        }
+                        OperationOutcome::Failure(_) => {
+                            self.sessions[index].continue_run()?;
+                            return Ok(());
+                        }
+                        OperationOutcome::Success { return_value } if return_value != pid => {
+                            return Err(unsupported("selection unexpected PID or zero"))
+                        }
+                        _ => {}
+                    }
+                    if addr != 0 {
+                        let mut bytes = [0; 4];
+                        s.task.read(addr, &mut bytes)?;
+                        #[cfg(feature = "test-park-order")]
+                        if park::fixture::selected() && park::test("sel_report") {
+                            bytes = 4479i32.to_ne_bytes();
+                        }
+                        if !libc::WIFEXITED(i32::from_ne_bytes(bytes)) {
+                            return Err(unsupported("selection unexpected report"));
+                        }
+                    }
+                }
+                if let OperationOutcome::Success { return_value } = outcome {
                     for child in &mut self.sessions {
                         if child.parent == Some(index) && child.id.0.native_id == return_value {
+                            #[cfg(feature = "test-park-order")]
+                            if pending.terminal.is_some() {
+                                eprintln!("routed: terminal reap");
+                            }
                             child.reaped = true;
                         }
                     }
+                }
+                #[cfg(feature = "test-park-order")]
+                if pending.terminal.is_some() {
+                    eprintln!("routed: terminal resume");
                 }
                 self.sessions[index].continue_run()?;
             }
@@ -4745,22 +4809,149 @@ impl MacosTraceBackend {
                     .map(|(i, _)| i)
                     .collect::<Vec<_>>();
                 let options = get(&regs, 2)?;
-                #[cfg(feature="test-park-order")]
+                #[cfg(feature = "test-park-order")]
                 if park::fixture::selected() {
-                    eprintln!("routed: selection stub={number} parent={index} saved={} count={}",self.sessions[index].handler_call.is_some(),children.len());
-                    if wanted==-1 && options as u32==19 && children.len()==1 && (park::test("sel_any") || park::test("sel_nested")) {
+                    eprintln!(
+                        "routed: selection stub={number} parent={index} saved={} count={}",
+                        self.sessions[index].handler_call.is_some(),
+                        children.len()
+                    );
+                    // Force the order with real child stops and exit packets.
+                    if children.len() == 1 && (park::test("sel_stop") || park::test("sel_wake")) {
+                        let c = &mut self.sessions[children[0]];
+                        assert!(!c.done && !c.stopped);
+                        if park::test("sel_stop") {
+                            c.rsp.interrupt()?;
+                            let reply = c.rsp.poll(Duration::from_secs(2))?.unwrap();
+                            eprintln!("routed: held control {}", &reply[..3]);
+                            assert!(reply.starts_with("T11"));
+                            c.stopped = true;
+                        } else {
+                            let until = crate::clock::now() + Duration::from_secs(2);
+                            c.rsp.wake_interrupt_until(until)?;
+                            c.wake_deadline = Some(until);
+                            eprintln!(
+                                "routed: wake sent outstanding={}",
+                                c.rsp.interrupt_outstanding()
+                            );
+                        }
+                    }
+                    if children.len() == 2 && (park::test("sel_mixed") || park::test("sel_multi")) {
+                        for &i in &children {
+                            if park::test("sel_mixed") && i == 1 {
+                                continue;
+                            }
+                            if !self.sessions[i].done {
+                                self.sessions[i].rsp.buffer_test_packets(1);
+                                let r = self.sessions[i].rsp.poll_exit()?.unwrap();
+                                self.stop(i, r, false)?;
+                            }
+                        }
+                        eprintln!(
+                            "routed: multiple done={} {}",
+                            self.sessions[1].done, self.sessions[2].done
+                        );
+                    }
+                    eprintln!(
+                        "routed: want={} flags={}",
+                        if wanted > 0 { 1 } else { wanted },
+                        options as u32
+                    );
+                    if wanted == -1
+                        && children.len() == 1
+                        && [
+                            "sel_any",
+                            "sel_nested",
+                            "sel_recorded",
+                            "sel_null",
+                            "sel_stub",
+                            "sel_echild",
+                            "sel_zero",
+                            "sel_wrong",
+                            "sel_report",
+                            "sel_signal",
+                            "sel_ignore",
+                            "sel_nowait",
+                            "sel_unavailable",
+                            "sel_two",
+                            "sel_sixteen",
+                        ]
+                        .iter()
+                        .any(|c| park::test(c))
+                    {
                         park::fixture::POLLED.set(true);
-                        let i=children[0];
-                        assert_eq!(i,if park::test("sel_nested"){2}else{1});
+                        let i = children[0];
+                        let recorded = !park::test("sel_nested");
                         if !self.sessions[i].done {
                             self.sessions[i].rsp.buffer_test_packets(1);
-                            if i==1 {let reply=self.sessions[i].rsp.poll_exit()?.unwrap(); self.stop(i,reply,false)?;}
+                            if recorded {
+                                let reply = self.sessions[i].rsp.poll_exit()?.unwrap();
+                                self.stop(i, reply, false)?;
+                            }
                         }
-                        assert_eq!(self.sessions[i].done,i==1);
-                        eprintln!("routed: target={i} recorded={}",self.sessions[i].done);
+                        assert_eq!(self.sessions[i].done, recorded);
+                        eprintln!(
+                            "routed: target={i} recorded={} kind={}",
+                            self.sessions[i].done,
+                            self.sessions[i]
+                                .exit_report
+                                .as_deref()
+                                .map_or("queued", |r| &r[..1])
+                        );
                     }
                 }
                 let mut ready = children.iter().any(|i| self.sessions[*i].done);
+                // Check ownership before looking up SIGCHLD or consuming a report.
+                // Signal exits (X) stay unsupported: ordinary routed delivery stops before this wait.
+                // A concurrent birth can change the answer: we reject another PID, but
+                // cannot report a new child's stop or continuation in this window.
+                let mut terminal = None;
+                let mut options = options;
+                if terminal_case(self.routed_group, wanted, options, children.len()) {
+                    let owner = &self.sessions[index];
+                    #[cfg(feature = "test-park-order")]
+                    eprintln!(
+                        "routed: ownership saved={} parked={} pending={}",
+                        owner.handler_call.is_some(),
+                        owner.parked.len(),
+                        owner.pending.len()
+                    );
+                    if owner.handler_call.is_some()
+                        || !owner.parked.is_empty()
+                        || !owner.pending.is_empty()
+                        || !owner.waiting.is_empty()
+                        || owner.delivered.is_some()
+                        || owner.wake_deadline.is_some()
+                    {
+                        return Err(unsupported("selection owner conflict"));
+                    }
+                    let _caught = park::child_action(owner.id.0.native_id as i32)?;
+                    let i = children[0];
+                    let child = &mut self.sessions[i];
+                    #[cfg(feature = "test-park-order")]
+                    eprintln!("routed: selection child={i} ready={ready} caught={_caught} stopped={} waking={}",child.stopped,!ready && child.wake_deadline.is_some());
+                    if !ready && !child.stopped && child.wake_deadline.is_none() {
+                        #[cfg(feature = "test-park-order")]
+                        eprintln!("routed: selection exit check");
+                        if let Some(reply) = child.rsp.poll_exit()? {
+                            self.stop(i, reply, false)?;
+                            ready = self.sessions[i].done;
+                            #[cfg(feature = "test-park-order")]
+                            eprintln!("routed: selection consumed exit={ready}");
+                        }
+                    }
+                    if ready
+                        && self.sessions[i]
+                            .exit_report
+                            .as_deref()
+                            .is_some_and(|r| r.starts_with('W'))
+                    {
+                        terminal = Some((self.sessions[i].id.0.native_id, get(&regs, 1)?));
+                        options = WNOHANG as u64;
+                        set(&mut regs, 2, options)?;
+                        self.sessions[index].set_regs(thread, &regs)?;
+                    }
+                }
                 let initial = wait_plan(wanted, options, !children.is_empty(), ready);
                 // The parent's wait can beat the next turn of the child's
                 // event loop. Consume an available exit before answering zero
@@ -4890,6 +5081,12 @@ impl MacosTraceBackend {
                             );
                         }
                         s.return_stop(thread, ReturnKind::Wait)?;
+                        if terminal.is_some() {
+                            s.pending
+                                .get_mut(&thread)
+                                .expect("wait return stop installed")
+                                .terminal = terminal;
+                        }
                     }
                 }
             }
@@ -5616,6 +5813,16 @@ impl MacosTraceBackend {
                 }
             }
             return self.intercept(index, thread, regs);
+        }
+        #[cfg(feature = "test-park-order")]
+        if signal == libc::SIGKILL
+            && index == 1
+            && park::fixture::selected()
+            && park::test("sel_signal")
+        {
+            eprintln!("routed: test forwarding T09");
+            s.stopped = false;
+            return s.rsp.send(&format!("vCont;C09:{:x}", thread.0.native_id));
         }
         // Continuing with no signal number suppresses these attach transients.
         // Through `continue_absorbed` rather than `continue_run`, so absorbing a
@@ -7468,8 +7675,14 @@ impl TraceBackend for MacosTraceBackend {
                     self.quiesce(ProcessHandle(self.sessions[i].id))?;
                     break;
                 }
-                #[cfg(feature="test-park-order")]
-                rsp::HOLD_EXIT.set(i==2 && !self.sessions[1].done && !park::fixture::POLLED.get() && park::fixture::selected() && park::test("sel_nested"));
+                #[cfg(feature = "test-park-order")]
+                rsp::HOLD_EXIT.set(
+                    i == 2
+                        && !self.sessions[1].done
+                        && !park::fixture::POLLED.get()
+                        && park::fixture::selected()
+                        && park::test("sel_nested"),
+                );
                 let session = &mut self.sessions[i];
                 let until = session
                     .wake_deadline
@@ -7478,7 +7691,7 @@ impl TraceBackend for MacosTraceBackend {
                     Duration::from_millis(2)
                         .min(until.saturating_duration_since(crate::clock::now())),
                 )?;
-                #[cfg(feature="test-park-order")]
+                #[cfg(feature = "test-park-order")]
                 rsp::HOLD_EXIT.set(false);
                 if session
                     .wake_deadline
@@ -9334,6 +9547,24 @@ mod tests {
 
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn routed_terminal_selection() {
+        for (r, p, o, c, expected) in [
+            (true, -1, 0xdeadbeef00000013u64, 1, true),
+            (false, -1, 19, 1, false),
+            (true, -1, 19, 2, false),
+            (true, -1, 19, 0, false),
+            (true, 0, 19, 1, false),
+            (true, 42, 19, 1, false),
+            (true, -1, 3, 1, false),
+            (true, -1, 1, 1, false),
+        ] {
+            assert_eq!(terminal_case(r, p, o, c), expected);
+        }
+        assert_eq!(wait_plan(42, 19, false, false), WaitPlan::Native);
+        eprintln!("routed: routed_terminal_selection verified");
+    }
 
     /// Truth table for the `wait4`/`wait4_nocancel` decision. Needs no
     /// debugger, fixture or environment variable; the live behaviour it

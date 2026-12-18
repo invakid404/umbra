@@ -578,7 +578,7 @@ pub(super) fn child_action(pid: i32) -> Result<bool> {
     #[cfg(feature = "test-park-order")]
     if fixture::selected() {
         eprintln!("routed: disposition pid={pid}");
-        if test("unavailable") {
+        if test("unavailable") || test("sel_unavailable") {
             return Err(unsupported("park: SIGCHLD action unavailable"));
         }
     }
