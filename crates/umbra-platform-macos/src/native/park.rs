@@ -771,7 +771,11 @@ pub(super) mod stat_order {
                     }
                     "idle" => return Ok(Some(umbra_platform::EventPoll::Idle)),
                     "poll" => return Err(error("poll_event", "check point poll failure")),
-                    "time" => return Err(error("poll_event", "check point stop deadline expired")),
+                    // The held entry's bound is the budget of the earlier
+                    // poll that delivered it, and `poll_event` refuses any
+                    // budget over 100 ms. Waiting that long here delivers
+                    // the real return after the bound.
+                    "time" => std::thread::sleep(std::time::Duration::from_millis(100)),
                     "lost" => STEP.store(LOST, SeqCst),
                     _ => {}
                 }

@@ -835,6 +835,9 @@ static void stat_order(const char *c, const char *dest) {
     int again = waitpid(-1, NULL, WNOHANG), again_errno = errno;
     fprintf(stderr, "routed: stat_order case=%s ok status=%d again=%d errno=%d\n", c, status,
             again, again_errno);
+    // Matching logs alone would also accept a child that failed in both runs.
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(again == -1 && again_errno == ECHILD);
 }
 
 int main(int argc, char **v) {
