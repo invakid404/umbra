@@ -500,16 +500,22 @@ violation is refused, never tolerated.
 
 A rewritten stat has no descriptor effect, and its exit comes from the
 kernel, not synchronously, so another process can stop at entry first. When
-that entry would meet the overlay's pending-operation refusal, the supervisor
-holds it in one measured case only (#520). The run is routed with NFS
-persistence. The pending call is `fstatat64` (470) on `AT_FDCWD` with flags
-0, rewritten for the kernel, not a mutation and with no descriptor effect.
-Holding behind any stat, whatever its directory argument and flags, was
-tried and withdrawn: a routed Codex run then ended earlier, at a refusal
-that was not reproduced. The new entry comes from a different process; its
-call does not matter. Routed Codex met the pending stat with a stat, a
-close and a directory read, so the hold is not limited to a list of
-calls. The held entry keeps the bound of the poll that
+that entry reaches the ordinary overlay binding and would meet its
+pending-operation refusal there, the supervisor holds it in one measured
+case only (#520). The run is routed with NFS persistence. The pending call
+is `fstatat64` (470) on `AT_FDCWD` with flags 0, rewritten for the kernel,
+not a mutation and with no descriptor effect. The new entry comes from a
+different process; which call it makes does not matter, as long as it
+reaches that binding. Holding behind any stat, whatever its directory
+argument and flags, was tried and withdrawn after a routed run ended
+earlier with a refusal whose source was not found.
+
+Four routed paths ask the overlay to be idle before that binding, so they
+are never held: getcwd, duplicating a directory listing, registering a
+read-only shared mapping, and fstatfs on a routed descriptor. Behind a
+pending stat they meet the refusal at once. A call answered before any
+overlay check, such as a descriptor path query, is not delayed. The held
+entry keeps the bound of the poll that
 delivered it; that bound limits only accepting the owner's matching return.
 The held thread is checked (still stopped, same registers), the owner's
 return is handled once, renewal runs, and the held call is bound and handled
@@ -517,10 +523,13 @@ once. Anything else while one is held stops the run through the ordinary
 failure handling: a wrong return, a third entry, a signal, an idle poll, an
 expired bound, a changed or lost stop, or a poll error. An entry from the
 same process, or any entry while another kind of operation is pending,
-meets the overlay's refusal. The refusal names the pending call (with its
-directory argument and flags for a stat or an access check), the new
-entry's call, whether they come from different processes, and the rule that
-kept the entry from being held.
+meets the overlay's refusal. In a routed run with NFS persistence, that
+refusal at the binding and at the four early checks names the pending call
+(with its directory argument and flags for a stat or an access check), the
+new entry's call, whether they come from different processes, and the rule
+that kept the entry from being held ("before the hold" for the early
+checks). Other overlay refusals, and other run modes, keep the plain
+message.
 
 `Supervisor::new` and `with_namespace` take `Option<Box<dyn Agent>>`; a raw
 command run has no adapter. Construction still performs no I/O and starts in

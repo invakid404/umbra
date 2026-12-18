@@ -246,11 +246,11 @@ child cleanup even when a child leaves the run’s session. Dropping a stopped c
 when the program succeeds and the run drains cleanly.
 
 The routed job also forces a second process's call (a stat, a close, a
-directory read or a file read) while a rewritten stat awaits its return.
-A no-follow or descriptor-relative pending stat, and a pending access
-check, are refused with the full message. It
-compares the held pair with native and checks each
-refusal. A hosted step checks the hold's bound and run modes with supervisor
+directory read or a file read) while a rewritten stat awaits its return,
+and compares the held pair with native. A no-follow or descriptor-relative
+pending stat, a pending access check, and a working-directory query (which
+is checked before the hold) are refused with the full message, and each
+refusal is checked. A hosted step checks the hold's bound and run modes with supervisor
 unit tests.
 <!-- /memoria:section -->
 
