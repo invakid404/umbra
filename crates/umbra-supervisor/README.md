@@ -502,9 +502,11 @@ A rewritten stat has no descriptor effect, and its exit comes from the
 kernel, not synchronously, so another process can stop at entry first. When
 that entry would meet the overlay's pending-operation refusal, the supervisor
 holds it in one measured case only (#520). The run is routed with NFS
-persistence. The pending call is `fstatat64` (470) on `AT_FDCWD` with flags
-0, not a mutation and with no descriptor effect. The new entry comes from a
-different process; its call does not matter. Routed Codex met that pending
+persistence. The pending call is a stat that the overlay rewrote for the
+kernel: `__fstatat` (469), or `fstatat` or `fstatat64` (470), the only
+calls decoded to a stat. Its directory argument and flags do not matter; it
+is not a mutation and has no descriptor effect. The new entry comes from a
+different process; its call does not matter. Routed Codex met a pending
 stat with a stat, a close and a directory read, so the hold is not limited
 to a list of calls. The held entry keeps the bound of the poll that
 delivered it; that bound limits only accepting the owner's matching return.
@@ -514,8 +516,10 @@ once. Anything else while one is held stops the run through the ordinary
 failure handling: a wrong return, a third entry, a signal, an idle poll, an
 expired bound, a changed or lost stop, or a poll error. An entry from the
 same process, or any entry while another kind of operation is pending,
-meets the overlay's refusal, which names the pending call, the new entry's
-call and whether they come from different processes.
+meets the overlay's refusal. The refusal names the pending call (with its
+directory argument and flags for a stat or an access check), the new
+entry's call, whether they come from different processes, and the rule that
+kept the entry from being held.
 
 `Supervisor::new` and `with_namespace` take `Option<Box<dyn Agent>>`; a raw
 command run has no adapter. Construction still performs no I/O and starts in

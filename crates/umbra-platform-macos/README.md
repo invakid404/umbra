@@ -1860,7 +1860,7 @@ The same step runs the `routed_stat_order*` cases (#520). For them the
 `test-park-order` platform holds the parent's entry (a stat, a descriptor
 path query, a direct `close` or `close_nocancel`, a direct directory read,
 or a read through the interposer) until the child's
-`fstatat64` entry is delivered, then holds the child's return until the
+`fstatat64` entry (its `faccessat` entry for the access case) is delivered, then holds the child's return until the
 parent's entry is delivered. It prints a `routed: check point` line for each
 step and for each release the supervisor asks for: the child from its return
 stop, the parent from its entry. The fault cases replace that return, or the
