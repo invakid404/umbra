@@ -227,6 +227,8 @@ enum Interrupt {
     Racing,
 }
 
+#[cfg(feature="test-park-order")]
+thread_local! {pub(crate) static HOLD_EXIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};}
 impl Rsp {
     fn managed_cutoff(&self) -> Result<Option<u64>> {
         self.ownership
@@ -773,6 +775,8 @@ impl Rsp {
                     .map(|i| i + start + 1)
                 {
                     if self.buffer.len() >= end + 3 {
+                        #[cfg(feature="test-park-order")]
+                        if HOLD_EXIT.get() && matches!(self.buffer[start+1],b'W'|b'X') {return Ok(None);}
                         if exit_only && !matches!(self.buffer[start + 1], b'W' | b'X') {
                             return Ok(None);
                         }
@@ -1095,7 +1099,7 @@ impl Rsp {
         self.torn_down = true;
     }
 }
-#[cfg(test)]
+#[cfg(any(test,feature="test-park-order"))]
 impl Rsp {
     pub(crate) fn buffer_test_packets(&mut self, count: usize) {
         let limit = crate::clock::now() + Duration::from_secs(1);
@@ -1110,6 +1114,9 @@ impl Rsp {
             self.buffer.extend_from_slice(&bytes[..n]);
         }
     }
+}
+#[cfg(test)]
+impl Rsp {
     pub(crate) fn set_test_ownership(&mut self, slot: umbra_platform::shutdown::Reservation) {
         self.ownership = Some(slot);
     }

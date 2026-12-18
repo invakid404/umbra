@@ -556,7 +556,35 @@ static void nested(int f, int a, int r) {
     for(int disposition=0; disposition<2; ++disposition) ordinary_pair(disposition);
 }
 
+static void sel_notice(int sig) { (void)sig; }
+static void selection(const char *name,const char *file,int native){
+    int nested=!strcmp(name,"sel_nested"), st=123;
+    if(nested){
+        pid_t mid=fork(); CHECK(mid>=0);
+        if(mid){ CHECK(waitpid(mid,&st,0)==mid && st==0); fprintf(stderr,"routed: outer reaped\n"); return; }
+        CHECK(signal(SIGCHLD,sel_notice)!=SIG_ERR);
+    }
+    int ends[2]; char byte; CHECK(!pipe(ends));
+    pid_t pid=fork(); CHECK(pid>=0);
+    if(!pid){
+        if(nested){int f=open(file,O_WRONLY|O_CREAT|O_EXCL,0600);CHECK(f>=0 && write(f,"ABCD",4)==4 && !close(f));}
+        _exit(37);
+    }
+    CHECK(!close(ends[1]) && read(ends[0],&byte,1)==0);
+    siginfo_t info={0}; if(native) CHECK(!waitid(P_PID,pid,&info,WEXITED|WNOWAIT) && info.si_pid==pid && info.si_status==37);
+    fprintf(stderr,"routed: %s terminal entry\n",name);
+    int opts=WNOHANG|WUNTRACED|WCONTINUED;
+    struct rusage ru; memset(&ru,0xff,sizeof ru);
+    pid_t got=wait4(-1,&st,opts,nested?&ru:NULL);
+    if(nested){CHECK(ru.ru_utime.tv_sec>=0 && ru.ru_stime.tv_sec>=0 && ru.ru_maxrss>=0);fprintf(stderr,"routed: usage filled\n");}
+    fprintf(stderr,"routed: answer matched=%d status=%d\n",got==pid,st);
+    CHECK(got==pid && st==9472);
+    st=123; got=wait4(-1,&st,opts,NULL); int err=errno;
+    fprintf(stderr,"routed: repeat result=%d errno=%d status=%d\n",got,err,st);
+    CHECK(got==-1 && err==ECHILD && st==123);
+}
 int main(int argc, char **v) {
+    if(!strncmp(v[2],"sel_",4)){alarm(50);selection(v[2],v[argc-1],!strcmp(v[1],"native"));return 0;}
     alarm(50);
     if (!strncmp(v[2], H_PREFIX, strlen(H_PREFIX))) { handler_case(v[1], v[2], v[argc - 1]); return 0; }
     if (!strcmp(v[2],"ordinary_handler") || !strcmp(v[2],"seek") || !strcmp(v[2],"poll")) { ordinary_handler(!strcmp(v[2],"seek"),!strcmp(v[2],"poll"),v[argc-1]); return 0; }

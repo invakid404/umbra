@@ -4745,6 +4745,21 @@ impl MacosTraceBackend {
                     .map(|(i, _)| i)
                     .collect::<Vec<_>>();
                 let options = get(&regs, 2)?;
+                #[cfg(feature="test-park-order")]
+                if park::fixture::selected() {
+                    eprintln!("routed: selection stub={number} parent={index} saved={} count={}",self.sessions[index].handler_call.is_some(),children.len());
+                    if wanted==-1 && options as u32==19 && children.len()==1 && (park::test("sel_any") || park::test("sel_nested")) {
+                        park::fixture::POLLED.set(true);
+                        let i=children[0];
+                        assert_eq!(i,if park::test("sel_nested"){2}else{1});
+                        if !self.sessions[i].done {
+                            self.sessions[i].rsp.buffer_test_packets(1);
+                            if i==1 {let reply=self.sessions[i].rsp.poll_exit()?.unwrap(); self.stop(i,reply,false)?;}
+                        }
+                        assert_eq!(self.sessions[i].done,i==1);
+                        eprintln!("routed: target={i} recorded={}",self.sessions[i].done);
+                    }
+                }
                 let mut ready = children.iter().any(|i| self.sessions[*i].done);
                 let initial = wait_plan(wanted, options, !children.is_empty(), ready);
                 // The parent's wait can beat the next turn of the child's
@@ -7453,6 +7468,8 @@ impl TraceBackend for MacosTraceBackend {
                     self.quiesce(ProcessHandle(self.sessions[i].id))?;
                     break;
                 }
+                #[cfg(feature="test-park-order")]
+                rsp::HOLD_EXIT.set(i==2 && !self.sessions[1].done && !park::fixture::POLLED.get() && park::fixture::selected() && park::test("sel_nested"));
                 let session = &mut self.sessions[i];
                 let until = session
                     .wake_deadline
@@ -7461,6 +7478,8 @@ impl TraceBackend for MacosTraceBackend {
                     Duration::from_millis(2)
                         .min(until.saturating_duration_since(crate::clock::now())),
                 )?;
+                #[cfg(feature="test-park-order")]
+                rsp::HOLD_EXIT.set(false);
                 if session
                     .wake_deadline
                     .is_some_and(|wake| crate::clock::now() >= wake)

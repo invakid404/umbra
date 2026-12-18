@@ -20418,3 +20418,30 @@ fn routed_park_ordinary_poll() {
     park_pair("poll", None);
     eprintln!("\nrouted: routed_park_ordinary_poll verified");
 }
+
+#[cfg(feature="test-routed-park")]
+fn selection_pair(case:&str,refusal:Option<&str>){
+    let (host,port)=fixture().unwrap();let scratch=tempfile::tempdir().unwrap();let root=scratch.path();
+    let prog=fixture_binary(root,"routed-park","UMBRA_ROUTED_PARK");
+    let native=Command::new(&prog).args(["native",case]).arg(root.join("control")).output().unwrap();
+    let control=String::from_utf8_lossy(&native.stderr);eprintln!("\nrouted: native {case}\n{control}");assert!(native.status.success());
+    assert_no_nfs_mount(&host,port,&[root],"before");
+    let run=launch(root,&host,port,&prog,&["routed",case],&[]);let log=&run.stderr;
+    for line in log.lines(){eprintln!("routed: {line}");}
+    assert_workspace_pristine(&run);assert!(!run.destination.exists());assert_host_write_root_empty(&run);
+    if let Some(reason)=refusal{assert_eq!(run.status,Some(1));assert!(log.contains(reason),"{reason}");assert!(!log.contains("routed: answer"));return;}
+    assert_eq!(run.status,Some(0),"selection refused: {}",log.contains("wait process-group/stopped/continued selection"));
+    for line in control.lines(){assert_eq!(log.matches(line).count(),1,"{line}");}
+    assert_park_completion(&run,&host,port,root);
+    if case=="sel_nested"{
+        for mark in ["target=2 recorded=false","enrolled child=2","retiring child=2"]{assert_eq!(log.matches(mark).count(),1,"{mark}");}
+        assert_eq!(read_through_client(&host,port,&shadow_path(&run)).unwrap(),b"ABCD");
+        eprintln!("routed: two children NFS ABCD host absent");
+    }else{assert!(log.contains("target=1 recorded=true"));}
+}
+#[cfg(feature="test-routed-park")]
+#[test]
+fn routed_wait_terminal_any(){selection_pair("sel_any",None);eprintln!("routed: routed_wait_terminal_any verified");}
+#[cfg(feature="test-routed-park")]
+#[test]
+fn routed_wait_terminal_nested(){selection_pair("sel_nested",None);eprintln!("routed: routed_wait_terminal_nested verified");}
