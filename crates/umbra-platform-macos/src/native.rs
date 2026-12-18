@@ -7557,9 +7557,17 @@ impl TraceBackend for MacosTraceBackend {
             });
             let root = self.sessions.first().map(|s| s.id);
             let deliver = self.events.iter().position(|event| {
+                #[cfg(feature = "test-park-order")]
+                if park::stat_order::defer(event, root, self.sessions.len()) {
+                    return false;
+                }
                 !hold_root || !matches!(event, TraceEvent::Exit { task, .. } if Some(*task) == root)
             });
             if let Some(index) = deliver {
+                #[cfg(feature = "test-park-order")]
+                if let Some(poll) = park::stat_order::delivered(self, index, root)? {
+                    return Ok(poll);
+                }
                 return Ok(umbra_platform::EventPoll::Event(
                     self.events.remove(index).unwrap(),
                 ));
@@ -7782,6 +7790,10 @@ impl TraceBackend for MacosTraceBackend {
         mach(result, "copyout")
     }
     fn registers(&mut self, thread: ThreadId) -> Result<RegisterSet> {
+        #[cfg(feature = "test-park-order")]
+        if park::stat_order::lost() {
+            return Err(error("registers", "check point stop lost"));
+        }
         let i = self.thread_index(thread)?;
         self.sessions[i].regs(thread)
     }
@@ -7831,6 +7843,8 @@ impl TraceBackend for MacosTraceBackend {
         self.service_retirements();
         self.check_deadline()?;
         let i = self.thread_index(command.thread)?;
+        #[cfg(feature = "test-park-order")]
+        park::stat_order::resumed(command.thread);
         if self.sessions[i].script.is_some() || matches!(command.mode, ResumeMode::ScriptBase(_)) {
             if let (ResumeMode::ScriptBase(base), None, true) =
                 (command.mode, command.signal, self.sessions[i].stopped)

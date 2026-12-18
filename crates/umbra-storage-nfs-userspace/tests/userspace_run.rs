@@ -20311,6 +20311,168 @@ handler_tests! {
     routed_park_nest_open_free: "nest_open_free", None;
 }
 
+/// A child's rewritten path stat stops at its entry, its parent then stops at
+/// an entry of its own, and only after that does the child's return arrive
+/// (#520). An answered case prints the native run's lines exactly (in either
+/// order), with one reap and ECHILD after it. A refusal case ends the run with
+/// `refusal` before either call answers: neither the child nor the parent
+/// prints the line it prints the moment its call returns. Neither the host's
+/// workspace nor the store changes.
+#[cfg(feature = "test-routed-park")]
+fn stat_order_pair(case: &str, refusal: Option<&str>) {
+    const PENDING: &str = "transaction pending or recovery required";
+    let (host, port) = fixture().expect("routed stat order needs the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-park", "UMBRA_ROUTED_PARK");
+    std::fs::write(root.join("seed.txt"), b"seed\n").unwrap();
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(root.join("control"))
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    let answers = |log: &str| {
+        log.lines()
+            .filter(|l| l.starts_with("routed: stat_order "))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let native_answers = answers(&control);
+    assert_eq!(native_answers.len(), 3);
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    // The base ends the run on the overlay's own refusal at the parent's
+    // entry. A refusal of this order's own names its reason first; the
+    // overlay's words may then follow in its cleanup clause.
+    let base_refusal = log
+        .lines()
+        .any(|l| l.starts_with(&format!("InvalidState during overlay: {PENDING}")));
+    assert_eq!(
+        base_refusal,
+        refusal == Some(PENDING),
+        "the parent's call met the pending stat refusal"
+    );
+    // The forced order was reached, once each and in this order. Without the
+    // hold the run ends at the parent's entry, before the child's return.
+    // The parent's entry is the call the case names: a descriptor path query
+    // for `_free`, otherwise a direct stat.
+    let parent = if case.ends_with("_free") {
+        "routed: check point parent entry call=getpath"
+    } else {
+        "routed: check point parent entry call=470"
+    };
+    let mut marks = vec![
+        "routed: check point child stat entry",
+        parent,
+        "routed: check point child return",
+    ];
+    if refusal == Some(PENDING) {
+        assert!(!log.contains(marks.pop().unwrap()));
+    }
+    let at: Vec<usize> = marks
+        .iter()
+        .map(|mark| {
+            assert_eq!(log.matches(mark).count(), 1, "{mark}");
+            log.find(mark).unwrap()
+        })
+        .collect();
+    assert!(
+        at.windows(2).all(|w| w[0] < w[1]),
+        "check points out of order"
+    );
+    assert_workspace_pristine(&run);
+    assert!(!run.destination.exists());
+    assert_host_write_root_empty(&run);
+    assert_eq!(
+        std::fs::read(run.workspace.join("seed.txt")).unwrap(),
+        b"seed\n"
+    );
+    // The store holds neither the destination nor a copy of the file both
+    // calls stat. The directory case stats the workspace directory itself;
+    // the store is checked only at these two names inside it.
+    for leaf in [None, Some(b"seed.txt".as_slice())] {
+        let mut path = shadow_path(&run);
+        if let Some(leaf) = leaf {
+            *path.last_mut().unwrap() = leaf.to_vec();
+        }
+        assert_eq!(read_through_client(&host, port, &path), None, "{leaf:?}");
+    }
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    // The platform control records each resume the supervisor asks for: the
+    // child's release from its return stop (after the resume that ran its
+    // rewritten stat) and the parent's release from its entry.
+    let child_release = "routed: check point child resumed from return";
+    let parent_release = "routed: check point parent resumed from entry";
+    if let Some(reason) = refusal {
+        assert_eq!(run.status, Some(1));
+        assert!(log.contains(reason), "{reason}");
+        for release in [child_release, parent_release] {
+            assert!(
+                !log.contains(release),
+                "released before the refusal: {release}"
+            );
+        }
+        for answer in [
+            "routed: stat_order child ",
+            "routed: stat_order parent ",
+            "routed: stat_order case=",
+        ] {
+            assert!(
+                !log.contains(answer),
+                "answered after the refusal: {answer}"
+            );
+        }
+        return;
+    }
+    // Each thread is released once. A held stat is released after the
+    // child's return; `_free`'s descriptor query is never held, so it is
+    // answered while the child's return is still withheld.
+    for release in [child_release, parent_release] {
+        assert_eq!(log.matches(release).count(), 1, "{release}");
+    }
+    let child_first = log.find(child_release) < log.find(parent_release);
+    assert_eq!(child_first, !case.ends_with("_free"), "release order");
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    assert_eq!(answers(log), native_answers);
+    assert!(journal_records_completion(&run));
+}
+
+macro_rules! stat_order_tests {
+    ($($name:ident: $case:literal, $refusal:expr;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            stat_order_pair($case, $refusal);
+            eprintln!(concat!("\nrouted: ", stringify!($name), " verified"));
+        }
+    )*};
+}
+
+stat_order_tests! {
+    routed_stat_order: "stat_order", None;
+    routed_stat_order_fault: "stat_order_fault", None;
+    routed_stat_order_dir: "stat_order_dir", None;
+    routed_stat_order_free: "stat_order_free", None;
+    routed_stat_order_nofollow: "stat_order_nofollow", Some("transaction pending or recovery required");
+    routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", Some("transaction pending or recovery required");
+    routed_stat_order_wrong: "stat_order_wrong", Some("pending stat: wrong return");
+    routed_stat_order_task: "stat_order_task", Some("pending stat: wrong return");
+    routed_stat_order_third: "stat_order_third", Some("pending stat: third entry");
+    routed_stat_order_signal: "stat_order_signal", Some("pending stat: signal");
+    routed_stat_order_idle: "stat_order_idle", Some("pending stat: idle");
+    routed_stat_order_poll: "stat_order_poll", Some("check point poll failure");
+    routed_stat_order_time: "stat_order_time", Some("check point stop deadline expired");
+    routed_stat_order_lost: "stat_order_lost", Some("check point stop lost");
+}
+
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_single() {

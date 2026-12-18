@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -705,6 +706,57 @@ static void selection(const char *name, const char *file, int native) {
     fprintf(stderr, "routed: repeat result=%d errno=%d status=%d\n", got, err, st);
     CHECK(got == -1 && err == ECHILD && st == 123);
 }
+// #520: a child's path stat and its parent's own call overlap. The child
+// stats `seed.txt` beside the destination (or that directory, or with a bad
+// buffer, or without following links); the parent then stats the same file
+// (without following links for `_parent_nofollow`), or with `_free` only asks
+// an open descriptor for its path. Each answer is printed the moment its call
+// returns; then one reap and the ECHILD after it, for comparison with native.
+static void stat_order(const char *c, const char *dest) {
+    char dir[1024], file[1100], name[1024];
+    CHECK(strlcpy(dir, dest, sizeof dir) < sizeof dir);
+    char *slash = strrchr(dir, '/');
+    CHECK(slash);
+    *slash = 0;
+    snprintf(file, sizeof file, "%s/seed.txt", dir);
+    int isdir = !!strstr(c, "_dir"), fault = !!strstr(c, "_fault");
+    int nofollow = !strcmp(c, "stat_order_nofollow"), free_case = !!strstr(c, "_free");
+    int parent_nofollow = !strcmp(c, "stat_order_parent_nofollow");
+    int g = -1, p[2], status = -1;
+    if (free_case) CHECK((g = open(file, O_RDONLY)) >= 0);
+    CHECK(!pipe(p));
+    pid_t k = fork();
+    CHECK(k >= 0);
+    if (!k) {
+        struct stat st;
+        CHECK(write(p[1], "!", 1) == 1);
+        int rc = fstatat(AT_FDCWD, isdir ? dir : file, fault ? (struct stat *)1 : &st,
+                         nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+        int e = rc ? errno : 0;
+        fprintf(stderr, "routed: stat_order child rc=%d errno=%d type=%o size=%lld\n", rc, e,
+                rc ? 0 : st.st_mode & S_IFMT, rc || isdir ? 0LL : (long long)st.st_size);
+        _exit(0);
+    }
+    char b;
+    CHECK(read(p[0], &b, 1) == 1);
+    if (free_case) {
+        int rc = fcntl(g, F_GETPATH, name), e = rc ? errno : 0;
+        fprintf(stderr, "routed: stat_order parent getpath rc=%d errno=%d\n", rc, e);
+        CHECK(!rc && strstr(name, "seed.txt"));
+    } else {
+        struct stat st;
+        int rc = fstatat(AT_FDCWD, file, &st, parent_nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+        int e = rc ? errno : 0;
+        fprintf(stderr, "routed: stat_order parent rc=%d errno=%d type=%o size=%lld\n", rc, e,
+                rc ? 0 : st.st_mode & S_IFMT, rc ? 0LL : (long long)st.st_size);
+        CHECK(!rc && S_ISREG(st.st_mode) && st.st_size == 5);
+    }
+    CHECK(waitpid(k, &status, 0) == k);
+    int again = waitpid(-1, NULL, WNOHANG), again_errno = errno;
+    fprintf(stderr, "routed: stat_order case=%s ok status=%d again=%d errno=%d\n", c, status,
+            again, again_errno);
+}
+
 int main(int argc, char **v) {
     if (!strncmp(v[2], "sel_", 4)) {
         alarm(50);
@@ -712,6 +764,7 @@ int main(int argc, char **v) {
         return 0;
     }
     alarm(50);
+    if (!strncmp(v[2], "stat_order", 10)) { stat_order(v[2], v[argc - 1]); return 0; }
     if (!strncmp(v[2], H_PREFIX, strlen(H_PREFIX))) { handler_case(v[1], v[2], v[argc - 1]); return 0; }
     if (!strcmp(v[2],"ordinary_handler") || !strcmp(v[2],"seek") || !strcmp(v[2],"poll")) { ordinary_handler(!strcmp(v[2],"seek"),!strcmp(v[2],"poll"),v[argc-1]); return 0; }
     mach_timebase_info_data_t tb;
