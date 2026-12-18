@@ -504,15 +504,16 @@ that entry would meet the overlay's pending-operation refusal, the supervisor
 holds it in one measured case only (#520). The run is routed with NFS
 persistence. The pending call is `fstatat64` (470) on `AT_FDCWD` with flags
 0, not a mutation and with no descriptor effect. The new entry comes from a
-different process and is either the same kind of stat, or a direct `close`
-(6) or `close_nocancel` (399) of a routed descriptor. A close through the
-interposer's trap is not held. The held entry keeps the bound of the poll that
+different process; its call does not matter. Routed Codex met that pending
+stat with a stat, a close and a directory read, so the hold is not limited
+to a list of calls. The held entry keeps the bound of the poll that
 delivered it; that bound limits only accepting the owner's matching return.
 The held thread is checked (still stopped, same registers), the owner's
 return is handled once, renewal runs, and the held call is bound and handled
 once. Anything else while one is held stops the run through the ordinary
 failure handling: a wrong return, a third entry, a signal, an idle poll, an
-expired bound, a changed or lost stop, or a poll error. Every other overlap
+expired bound, a changed or lost stop, or a poll error. An entry from the
+same process, or any entry while another kind of operation is pending,
 meets the overlay's refusal, which names the pending call, the new entry's
 call and whether they come from different processes.
 
