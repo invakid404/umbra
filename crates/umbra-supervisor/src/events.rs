@@ -66,6 +66,23 @@ fn call_name(registers: &umbra_core::RegisterSet) -> String {
     }
 }
 
+/// A pending call for refusal messages: its number and, for a stat or an
+/// access check, its directory argument and flags (#520).
+fn call_detail(operation: &FsOp, registers: &umbra_core::RegisterSet) -> String {
+    let name = call_name(registers);
+    match operation {
+        FsOp::Stat { dir, .. } | FsOp::Access { dir, .. } => {
+            let dir = match dir {
+                umbra_core::DirRef::Cwd => "current".to_owned(),
+                umbra_core::DirRef::Fd(fd) => format!("descriptor {}", fd.0),
+            };
+            let flags = darwin_word(registers, 3).unwrap_or_default();
+            format!("{name} (directory {dir}, flags {flags:#x})")
+        }
+        _ => name,
+    }
+}
+
 fn held_refusal(reason: &str) -> UmbraError {
     error(
         ErrorKind::InvalidState,
@@ -329,8 +346,9 @@ impl Supervisor {
     }
 
     /// When the overlay refuses a routed entry because another operation is
-    /// still pending, name both calls and whether they come from different
-    /// processes (#520). The refusal itself is unchanged.
+    /// still pending, name both calls, whether they come from different
+    /// processes and why the entry was not held (#520). The refusal itself is
+    /// unchanged.
     fn name_pending_pair(
         &self,
         mut refusal: UmbraError,
@@ -347,8 +365,9 @@ impl Supervisor {
             } else {
                 "different processes"
             };
+            let rule = self.hold_check(task).err().unwrap_or("held");
             refusal.context = format!(
-                "{}; pending call {call}, new entry call {}, {processes}",
+                "{}; pending call {call}, new entry call {}, {processes}; outside the held case: {rule}",
                 refusal.context,
                 call_name(registers)
             );
@@ -356,28 +375,17 @@ impl Supervisor {
         refusal
     }
 
-    /// The one call shape either side of a hold may have (#520):
-    /// fstatat64(AT_FDCWD, path, buf, 0), not a mutation, in a run with
-    /// routed storage and NFS persistence. Local development with
-    /// interposition also has a descriptor floor, so the floor alone is not
-    /// enough.
-    fn measured_stat(
-        &self,
-        mutation: bool,
-        operation: &FsOp,
-        registers: &umbra_core::RegisterSet,
-    ) -> bool {
+    /// The pending call a hold may wait behind (#520): a stat (`__fstatat`
+    /// 469, `fstatat` and `fstatat64` 470, the only calls decoded to
+    /// `FsOp::Stat`), with any directory argument and flags, not a mutation,
+    /// in a run with routed storage and NFS persistence. Its caller also
+    /// requires a kernel rewrite and no descriptor effect. Local development
+    /// with interposition also has a descriptor floor, so the floor alone is
+    /// not enough.
+    fn measured_stat(&self, mutation: bool, operation: &FsOp) -> bool {
         self.budget.as_ref().is_some_and(|b| b.routed_chdir)
             && !mutation
-            && matches!(
-                operation,
-                FsOp::Stat {
-                    dir: umbra_core::DirRef::Cwd,
-                    ..
-                }
-            )
-            && darwin_word(registers, 16) == Some(470)
-            && darwin_word(registers, 3) == Some(0)
+            && matches!(operation, FsOp::Stat { .. })
     }
 
     /// The bound to hold an entry from `task` to (#520), if it is held:
@@ -386,10 +394,24 @@ impl Supervisor {
     /// matter; it would otherwise meet the overlay's pending-operation
     /// refusal at the binding.
     fn hold_end(&self, task: TaskId) -> Option<Instant> {
-        let (owner, owner_thread, id) = self.stat_owner?;
-        let end = self.poll_end?;
-        (owner != task && self.operations.get(&owner_thread) == Some(&id) && self.routed.is_empty())
-            .then_some(end)
+        self.hold_check(task).ok()
+    }
+
+    /// [`Self::hold_end`], or the rule that keeps the entry from being held.
+    fn hold_check(&self, task: TaskId) -> std::result::Result<Instant, &'static str> {
+        let Some((owner, owner_thread, id)) = self.stat_owner else {
+            return Err("the pending call is not a stat");
+        };
+        if self.operations.get(&owner_thread) != Some(&id) {
+            return Err("the pending call is not a stat");
+        }
+        if owner == task {
+            return Err("same process");
+        }
+        if !self.routed.is_empty() {
+            return Err("a descriptor effect is in flight");
+        }
+        self.poll_end.ok_or("no poll bound")
     }
 
     /// Dispatch `event`. While a call is held, accept only the matching
@@ -1843,7 +1865,7 @@ impl Supervisor {
         self.service_renewal()?;
         let prepared = self.namespace.prepare(id, &action)?;
         self.operations.insert(thread, id);
-        self.pending_call = Some((task, thread, id, call_name(&registers)));
+        self.pending_call = Some((task, thread, id, call_detail(&operation, &registers)));
         if let Some(provenance) = prepared.local_open {
             let FsOp::Open { flags, .. } = &operation else {
                 return Err(error(
@@ -1887,10 +1909,7 @@ impl Supervisor {
             ResolvedAction::Rewrite(physical) => {
                 // Only a measured stat with no descriptor effect can own a
                 // held stat; the kernel answers it.
-                if routed
-                    && self.routed.is_empty()
-                    && self.measured_stat(mutation, &operation, &registers)
-                {
+                if routed && self.routed.is_empty() && self.measured_stat(mutation, &operation) {
                     self.stat_owner = Some((task, thread, id));
                 }
                 self.apply_rewrite(task, thread, &mut registers, physical, &operation)?;
@@ -3540,7 +3559,6 @@ mod tests {
     #[test]
     fn held_stat_owner_needs_routed_nfs_persistence() {
         let mut s = supervisor();
-        let registers = stat_registers(470, 0);
         // The four run modes from `run_budget`: only interposition with NFS
         // persistence may hold. Local development with interposition has a
         // descriptor floor too, and must still answer as master does.
@@ -3555,16 +3573,88 @@ mod tests {
             budget.routed_chdir = floor.is_some() && nfs;
             budget.local_descriptors = floor.is_none() && !nfs;
             s.budget = Some(budget);
-            assert_eq!(
-                s.measured_stat(false, &stat_at(DirRef::Cwd), &registers),
-                holds
-            );
+            assert_eq!(s.measured_stat(false, &stat_at(DirRef::Cwd)), holds);
         }
-        // Within that mode, every other call shape stays outside.
-        assert!(!s.measured_stat(true, &stat_at(DirRef::Cwd), &registers));
-        assert!(!s.measured_stat(false, &stat_at(DirRef::Fd(TracedFd(3))), &registers));
-        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(469, 0)));
-        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x20)));
+    }
+
+    #[test]
+    fn held_stat_any_stat_shape_may_be_pending() {
+        let mut s = supervisor();
+        s.budget = Some(routed_budget(100));
+        s.budget.as_mut().unwrap().routed_chdir = true;
+        // Any directory argument and either follow mode may be pending.
+        for dir in [
+            DirRef::Cwd,
+            DirRef::Fd(TracedFd(3)),
+            DirRef::Fd(TracedFd(4096)),
+        ] {
+            for follow in [true, false] {
+                let stat = FsOp::Stat {
+                    dir,
+                    path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
+                    follow,
+                };
+                assert!(s.measured_stat(false, &stat));
+            }
+        }
+        // A mutation, and any other call, may not.
+        assert!(!s.measured_stat(true, &stat_at(DirRef::Cwd)));
+        assert!(!s.measured_stat(false, &FsOp::Fstat { fd: TracedFd(4096) }));
+        assert!(!s.measured_stat(false, &FsOp::Close { fd: TracedFd(4096) }));
+    }
+
+    #[test]
+    fn held_stat_refusal_names_the_rule() {
+        let refusal = || {
+            error(
+                ErrorKind::InvalidState,
+                "overlay",
+                "transaction pending or recovery required",
+            )
+        };
+        let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
+        s.held_stat = None;
+        s.poll_end = Some(Instant::now() + Duration::from_secs(60));
+        let stat = FsOp::Stat {
+            dir: DirRef::Fd(TracedFd(4096)),
+            path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
+            follow: false,
+        };
+        let detail = call_detail(&stat, &stat_registers(470, 0x20));
+        assert_eq!(detail, "470 (directory descriptor 4096, flags 0x20)");
+        s.pending_call = Some((task(1), owner, id, detail));
+        // The stat's own process is not held.
+        let named = s.name_pending_pair(refusal(), task(1), &stat_registers(344, 0));
+        assert_eq!(
+            named.context,
+            "transaction pending or recovery required; pending call 470 (directory descriptor 4096, flags 0x20), new entry call 344, same process; outside the held case: same process"
+        );
+        // Another kind of pending call is outside the held case.
+        s.stat_owner = None;
+        let access = FsOp::Access {
+            dir: DirRef::Cwd,
+            path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
+            mode: umbra_core::AccessMode {
+                read: true,
+                write: false,
+                execute: false,
+            },
+            flags: umbra_core::AccessFlags {
+                effective_ids: false,
+                follow: true,
+            },
+        };
+        s.pending_call = Some((
+            task(1),
+            owner,
+            id,
+            call_detail(&access, &stat_registers(466, 0)),
+        ));
+        let named = s.name_pending_pair(refusal(), task(2), &stat_registers(470, 0));
+        assert_eq!(
+            named.context,
+            "transaction pending or recovery required; pending call 466 (directory current, flags 0x0), new entry call 470, different processes; outside the held case: the pending call is not a stat"
+        );
     }
 
     #[test]

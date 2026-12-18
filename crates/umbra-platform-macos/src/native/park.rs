@@ -657,6 +657,16 @@ pub(super) mod stat_order {
         }
     }
 
+    /// The child's call the order starts from: faccessat (466) for
+    /// `_access`, otherwise fstatat64 (470).
+    fn child_call(case: &str) -> u64 {
+        if case.ends_with("_access") {
+            466
+        } else {
+            470
+        }
+    }
+
     /// Whether `event` must wait for the next step of the order.
     pub(in crate::native) fn defer(
         event: &TraceEvent,
@@ -698,7 +708,7 @@ pub(super) mod stat_order {
                     registers,
                 },
                 0,
-            ) if Some(*task) != root && get(registers, 16)? == 470 => {
+            ) if Some(*task) != root && get(registers, 16)? == child_call(&case) => {
                 STEP.store(1, SeqCst);
                 *CHILD.lock().unwrap() = Some(*thread);
                 eprintln!("routed: check point child stat entry");

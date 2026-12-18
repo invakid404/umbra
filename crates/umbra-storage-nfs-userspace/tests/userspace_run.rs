@@ -20481,6 +20481,12 @@ stat_order_tests! {
     // no-follow stat, and a stat relative to an open directory descriptor.
     routed_stat_order_nofollow: "stat_order_nofollow", None;
     routed_stat_order_atfd: "stat_order_atfd", None;
+    // A pending access check is not a stat, so the parent's stat meets the
+    // refusal, which names both calls, the pending call's directory and
+    // flags, the processes and the rule (#520).
+    routed_stat_order_access: "stat_order_access", Some(
+        "transaction pending or recovery required; pending call 466 (directory current, flags 0x0), new entry call 470, different processes; outside the held case: the pending call is not a stat"
+    );
     // The parent's call shape does not matter while the child's measured
     // stat is pending.
     routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", None;
