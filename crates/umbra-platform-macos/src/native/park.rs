@@ -637,11 +637,17 @@ pub(super) mod stat_order {
     /// The parent's call the order waits for: a descriptor path query through
     /// the interposer (its trap number, operation 11) for `_free`, a direct
     /// close (6) for `_close`, a direct close_nocancel (399) for
-    /// `_close_nocancel`, otherwise a direct fstatat64 (470).
+    /// `_close_nocancel`, a direct getdirentries64 (344) for
+    /// `_getdirentries`, a read through the interposer (operation 2) for
+    /// `_read`, otherwise a direct fstatat64 (470).
     fn parent_call(case: &str, registers: &RegisterSet) -> Option<&'static str> {
         let number = get(registers, 16).ok()?;
         if case.ends_with("_free") {
             (number == 0x554d4252 && get(registers, 0).ok()? == 11).then_some("getpath")
+        } else if case.ends_with("_getdirentries") {
+            (number == 344).then_some("344")
+        } else if case.ends_with("_read") {
+            (number == 0x554d4252 && get(registers, 0).ok()? == 2).then_some("read")
         } else if case.ends_with("_close_nocancel") {
             (number == 399).then_some("399")
         } else if case.ends_with("_close") {

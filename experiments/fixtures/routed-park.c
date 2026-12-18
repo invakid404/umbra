@@ -713,7 +713,10 @@ static void selection(const char *name, const char *file, int native) {
 // (without following links for `_parent_nofollow`), or with `_free` only asks
 // an open descriptor for its path, or with `_close` closes that descriptor
 // through the close stub (6), or with `_close_nocancel` through
-// `__close_nocancel` (399), neither through the interposer. Each answer is printed the moment its call
+// `__close_nocancel` (399), neither through the interposer; with
+// `_getdirentries` reads the open directory through the traced
+// `__getdirentries64` (344); with `_read` reads the open file through the
+// interposer's read. Each answer is printed the moment its call
 // returns; then one reap and the ECHILD after it, for comparison with native.
 // libsystem_kernel's own `close`: the stub (`movz x16, #6; svc #0x80`) that
 // dladdr, which is not interposed, names `close`. Under the tracer either
@@ -752,9 +755,11 @@ static void stat_order(const char *c, const char *dest) {
     int nofollow = !strcmp(c, "stat_order_nofollow"), free_case = !!strstr(c, "_free");
     int parent_nofollow = !strcmp(c, "stat_order_parent_nofollow");
     int close_case = !!strstr(c, "_close"), nocancel = !!strstr(c, "_nocancel");
+    int entries = !!strstr(c, "_getdirentries"), read_case = !!strstr(c, "_read");
     int g = -1, p[2], status = -1;
-    if (close_case) alarm(50);
-    if (free_case || close_case) CHECK((g = open(file, O_RDONLY)) >= 0);
+    if (close_case || entries || read_case) alarm(50);
+    if (free_case || close_case || read_case) CHECK((g = open(file, O_RDONLY)) >= 0);
+    if (entries) CHECK((g = open(dir, O_RDONLY | O_DIRECTORY)) >= 0);
     CHECK(!pipe(p));
     pid_t k = fork();
     CHECK(k >= 0);
@@ -770,7 +775,24 @@ static void stat_order(const char *c, const char *dest) {
     }
     char b;
     CHECK(read(p[0], &b, 1) == 1);
-    if (close_case) {
+    if (entries) {
+        ssize_t (*stub)(int, void *, size_t, off_t *) =
+            (ssize_t (*)(int, void *, size_t, off_t *))dlsym(RTLD_DEFAULT, "__getdirentries64");
+        CHECK(stub);
+        char buf[8192];
+        off_t base = 0;
+        ssize_t rc = stub(g, buf, sizeof buf, &base);
+        int e = rc < 0 ? errno : 0;
+        fprintf(stderr, "routed: stat_order parent getdirentries positive=%d errno=%d\n", rc > 0, e);
+        CHECK(rc > 0);
+    } else if (read_case) {
+        char buf[8];
+        ssize_t rc = read(g, buf, sizeof buf);
+        int e = rc < 0 ? errno : 0;
+        fprintf(stderr, "routed: stat_order parent read rc=%zd errno=%d seed=%d\n", rc, e,
+                rc == 5 && !memcmp(buf, "seed\n", 5));
+        CHECK(rc == 5);
+    } else if (close_case) {
         // Straight to the stub the platform traces, not the interposer's
         // `close`: dlsym answers `close` with the interposer's.
         int (*stub)(int) = nocancel ? (int (*)(int))dlsym(RTLD_DEFAULT, "__close_nocancel")

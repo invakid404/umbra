@@ -20362,14 +20362,17 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
     // The forced order was reached, once each and in this order. Without the
     // hold the run ends at the parent's entry, before the child's return.
     // The parent's entry is the call the case names: a descriptor path query
-    // for `_free`, a direct close or close_nocancel for the close cases,
-    // otherwise a direct stat.
+    // for `_free`, a direct close or close_nocancel for the close cases, a
+    // direct directory read, a read through the interposer, otherwise a
+    // direct stat.
     let parent = format!(
         "routed: check point parent entry call={}",
         match case {
             c if c.ends_with("_free") => "getpath",
             c if c.ends_with("_close_nocancel") => "399",
             c if c.ends_with("_close") => "6",
+            c if c.ends_with("_getdirentries") => "344",
+            c if c.ends_with("_read") => "read",
             _ => "470",
         }
     );
@@ -20470,6 +20473,10 @@ stat_order_tests! {
     // waits for its return; the close is held like a stat (#520).
     routed_stat_order_close: "stat_order_close", None;
     routed_stat_order_close_nocancel: "stat_order_close_nocancel", None;
+    // Any other routed call from another process is held the same way: a
+    // directory read on the traced stub, a read through the interposer.
+    routed_stat_order_getdirentries: "stat_order_getdirentries", None;
+    routed_stat_order_read: "stat_order_read", None;
     routed_stat_order_nofollow: "stat_order_nofollow", Some("transaction pending or recovery required");
     routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", Some(
         // The refusal names both calls and the processes (#520).
