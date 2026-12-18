@@ -709,7 +709,8 @@ static void selection(const char *name, const char *file, int native) {
 }
 // #520: a child's path stat and its parent's own call overlap. The child
 // stats `seed.txt` beside the destination (or that directory, or with a bad
-// buffer, or without following links); the parent then stats the same file
+// buffer, or without following links, or with `_atfd` relative to an open
+// descriptor for that directory); the parent then stats the same file
 // (without following links for `_parent_nofollow`), or with `_free` only asks
 // an open descriptor for its path, or with `_close` closes that descriptor
 // through the close stub (6), or with `_close_nocancel` through
@@ -756,7 +757,9 @@ static void stat_order(const char *c, const char *dest) {
     int parent_nofollow = !strcmp(c, "stat_order_parent_nofollow");
     int close_case = !!strstr(c, "_close"), nocancel = !!strstr(c, "_nocancel");
     int entries = !!strstr(c, "_getdirentries"), read_case = !!strstr(c, "_read");
-    int g = -1, p[2], status = -1;
+    int atfd = !!strstr(c, "_atfd");
+    int g = -1, d = -1, p[2], status = -1;
+    if (atfd) CHECK((d = open(dir, O_RDONLY | O_DIRECTORY)) >= 0);
     if (close_case || entries || read_case) alarm(50);
     if (free_case || close_case || read_case) CHECK((g = open(file, O_RDONLY)) >= 0);
     if (entries) CHECK((g = open(dir, O_RDONLY | O_DIRECTORY)) >= 0);
@@ -766,8 +769,8 @@ static void stat_order(const char *c, const char *dest) {
     if (!k) {
         struct stat st;
         CHECK(write(p[1], "!", 1) == 1);
-        int rc = fstatat(AT_FDCWD, isdir ? dir : file, fault ? (struct stat *)1 : &st,
-                         nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+        int rc = fstatat(atfd ? d : AT_FDCWD, atfd ? "seed.txt" : isdir ? dir : file,
+                         fault ? (struct stat *)1 : &st, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
         int e = rc ? errno : 0;
         fprintf(stderr, "routed: stat_order child rc=%d errno=%d type=%o size=%lld\n", rc, e,
                 rc ? 0 : st.st_mode & S_IFMT, rc || isdir ? 0LL : (long long)st.st_size);
