@@ -20171,13 +20171,13 @@ fn handler_pair(case: &str, refusal: Option<&str>) {
     if let Some(position) = position {
         assert!(log.contains(&format!("routed: check point notice position={position}")));
     }
-    // The notice was forwarded to the owner at that position: inside its
-    // protected wait, or in the close's return window.
+    // The notice was forwarded to the owner: at the protected wait's entry,
+    // or at the close's entry or gate where it was sent.
     if let Some(position) = position {
-        let kind = if case.starts_with("nest_wait_owner") {
-            "wait"
+        let (kind, position) = if case.starts_with("nest_wait_owner") {
+            ("wait", "entry")
         } else {
-            "call"
+            ("call", position)
         };
         let forward = format!("routed: forward kind={kind} position={position}");
         assert!(log.contains(&forward), "{forward}");
