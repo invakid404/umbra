@@ -640,7 +640,8 @@ pub(super) mod stat_order {
     /// `_close_nocancel`, a direct getdirentries64 (344) for
     /// `_getdirentries`, a read through the interposer (operation 2) for
     /// `_read`, a working-directory query through the interposer
-    /// (operation 6) for `_getcwd`, otherwise a direct fstatat64 (470).
+    /// (operation 6) for `_getcwd`, a direct fstatfs64 (346) for `_fstatfs`,
+    /// otherwise a direct fstatat64 (470).
     fn parent_call(case: &str, registers: &RegisterSet) -> Option<&'static str> {
         let number = get(registers, 16).ok()?;
         if case.ends_with("_free") {

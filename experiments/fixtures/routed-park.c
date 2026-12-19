@@ -720,7 +720,8 @@ static void selection(const char *name, const char *file, int native) {
 // `_getdirentries` reads the open directory through the traced
 // `__getdirentries64` (344); with `_read` reads the open file through the
 // interposer's read; with `_getcwd` asks for the working directory through
-// the interposer. Each answer is printed the moment its call
+// the interposer; with `_fstatfs` (after the child's no-follow stat) asks
+// for the open file's filesystem through libc's fstatfs (346). Each answer is printed the moment its call
 // returns; then one reap and the ECHILD after it, for comparison with native.
 // libsystem_kernel's own `close`: the stub (`movz x16, #6; svc #0x80`) that
 // dladdr, which is not interposed, names `close`. Under the tracer either
@@ -821,8 +822,9 @@ static void stat_order(const char *c, const char *dest) {
         fprintf(stderr, "routed: stat_order parent close rc=%d errno=%d\n", rc, e);
         CHECK(!rc);
     } else if (fstatfs_case) {
-        // The libc stub the platform traces (fstatfs64, 346); only the
-        // answer and errno are compared, not the filesystem's fields.
+        // The libc stub the platform traces (fstatfs64, 346). On success the
+        // fixture prints 0 for errno itself, so only the return code is
+        // compared independently, not errno or the filesystem's fields.
         struct statfs sf;
         int rc = fstatfs(g, &sf), e = rc ? errno : 0;
         fprintf(stderr, "routed: stat_order parent fstatfs rc=%d errno=%d\n", rc, e);
