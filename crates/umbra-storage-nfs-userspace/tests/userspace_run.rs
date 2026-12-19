@@ -20364,13 +20364,14 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
     // The forced order was reached, once each and in this order. Without the
     // hold the run ends at the parent's entry, before the child's return.
     // The parent's entry is the call the case names: a descriptor path query
-    // for `_free`, a direct close or close_nocancel for the close cases, a
-    // direct directory read, a read through the interposer, otherwise a
+    // for `_free`, a direct close or close_nocancel for the close cases, an
+    // fstatfs for `_fstatfs`, a direct directory read, a read through the interposer, otherwise a
     // direct stat.
     let parent = format!(
         "routed: check point parent entry call={}",
         match case {
             c if c.ends_with("_free") => "getpath",
+            c if c.ends_with("_fstatfs") => "346",
             c if c.ends_with("_close_nocancel") => "399",
             c if c.ends_with("_close") => "6",
             c if c.ends_with("_getdirentries") => "344",
