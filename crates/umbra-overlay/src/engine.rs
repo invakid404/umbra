@@ -3000,7 +3000,7 @@ impl Overlay {
         }
         Ok(())
     }
-    fn merged(&mut self, path: &StoragePath) -> Result<Vec<DirectoryEntry>> {
+    fn merged(&mut self, path: &StoragePath, use_listed_stat: bool) -> Result<Vec<DirectoryEntry>> {
         self.directory(path)?;
         let mut entries = BTreeMap::new();
         if !self.whiteouted(path)?
@@ -3013,7 +3013,7 @@ impl Overlay {
                     .list(path, cursor.as_ref(), MAX_DIRECTORY_ENTRIES)?;
                 for entry in page.entries {
                     validate_name(&entry.name)?;
-                    entries.insert(entry.name.as_bytes().to_vec(), entry);
+                    entries.insert(entry.name.as_bytes().to_vec(), (entry, false));
                 }
                 if page.next.is_none() {
                     break;
@@ -3045,7 +3045,7 @@ impl Overlay {
                 let page = self.storage.list(&context, path, cursor.as_ref(), limit)?;
                 for entry in page.entries {
                     validate_name(&entry.name)?;
-                    entries.insert(entry.name.as_bytes().to_vec(), entry);
+                    entries.insert(entry.name.as_bytes().to_vec(), (entry, true));
                 }
                 if page.next.is_none() {
                     break;
@@ -3059,10 +3059,18 @@ impl Overlay {
                 cursor = page.next;
             }
         }
-        for (name, entry) in &mut entries {
-            entry.stat = self.lookup(&join(path, name)?)?.0;
+        // The last page supplying the name determines both its identity and
+        // whether its file needs the store's logical link interpretation.
+        for (name, (entry, store)) in &mut entries {
+            let child = join(path, name)?;
+            if !use_listed_stat {
+                entry.stat = self.lookup(&child)?.0;
+            } else if *store && entry.stat.kind == ObjectKind::File {
+                let context = self.context()?;
+                entry.stat = logical_stat(self.storage.as_mut(), &context, entry.stat.clone())?;
+            }
         }
-        Ok(entries.into_values().collect())
+        Ok(entries.into_values().map(|(entry, _)| entry).collect())
     }
 }
 fn absolute_components(path: &BytePath) -> Result<Vec<Vec<u8>>> {
@@ -3755,7 +3763,7 @@ impl NamespaceResolver for Overlay {
                     // honoured *inside* `merged`, on a hot path `Overlay::list`
                     // and `resolve_directory` share; that is a wider change
                     // than this arm, and is left as a follow-up.
-                    if !self.merged(&path)?.is_empty() {
+                    if !self.merged(&path, false)?.is_empty() {
                         return Err(error(ErrorKind::Denied, "rmdir target is not empty"));
                     }
                 }
@@ -4859,7 +4867,7 @@ impl NamespaceSession for Overlay {
             entries.clone()
         } else {
             let resolved = self.typed_path(path, true)?;
-            self.merged(&resolved)?
+            self.merged(&resolved, false)?
         };
         let next = if entries.len() > limit as usize {
             let remainder = entries.split_off(limit as usize);
@@ -6154,7 +6162,7 @@ impl Overlay {
                     "directory replaced before refill",
                 ));
             }
-            let mut entries = self.merged(&path)?;
+            let mut entries = self.merged(&path, refill && self.routed_chdir && self.routed()?)?;
             if refill {
                 let parent = Self::parent_of(&path)?.unwrap_or_else(|| path.clone());
                 let parent_stat = self.lookup(&parent)?.0;

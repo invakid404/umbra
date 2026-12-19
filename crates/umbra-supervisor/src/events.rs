@@ -2067,6 +2067,22 @@ impl Supervisor {
                         )?;
                     }
                 }
+                // The writes above already delivered the bytes. This ABI needs only
+                // the count for a sequential read; keep the prepared answer intact.
+                let registers_only;
+                let result = if self.budget.as_ref().is_some_and(|b| {
+                    b.routed_chdir && b.abi == umbra_platform::dirents::DARWIN_ARM64_ABI
+                }) && matches!(operation, FsOp::Read { offset: None, .. })
+                    && matches!(result.outcome, OperationOutcome::Success { .. })
+                {
+                    registers_only = EmulatedResult {
+                        outcome: result.outcome.clone(),
+                        memory_writes: vec![],
+                    };
+                    &registers_only
+                } else {
+                    result
+                };
                 self.platform.abi.emulate_result(&mut registers, result)?;
                 self.service_renewal()?;
                 self.platform.control.set_registers(thread, &registers)?;

@@ -100,7 +100,7 @@ impl Overlay {
             }
             // A whiteout hides a spelling, possibly a replacement. Only a
             // committed removal of the pinned object proves deletion.
-            let entries = self.merged(&path)?;
+            let entries = self.merged(&path, false)?;
             let mut matching = entries.iter().filter(|entry| {
                 entry.stat.kind == ObjectKind::Directory && entry.stat.object_id == *expected
             });
