@@ -20491,14 +20491,15 @@ stat_order_tests! {
     // directory read on the traced stub, a read through the interposer.
     routed_stat_order_getdirentries: "stat_order_getdirentries", None;
     routed_stat_order_read: "stat_order_read", None;
-    // Only a stat on the current directory with flags 0 is held behind. A
-    // no-follow stat, a stat relative to an open directory descriptor and an
-    // access check are not, so the parent's stat meets the refusal, which
-    // names both calls, the pending call's directory and flags, the
-    // processes and the rule (#520).
-    routed_stat_order_nofollow: "stat_order_nofollow", Some(
-        "transaction pending or recovery required; pending call 470 (directory current, flags 0x20), new entry call 470, different processes; outside the held case: the pending call is not the measured stat"
-    );
+    // A stat on the current directory with flags 0 or no-follow (0x20) is
+    // held behind, so another process's stat or no-cancel close waits for
+    // its return and gets the native answer (#520).
+    routed_stat_order_nofollow: "stat_order_nofollow", None;
+    routed_stat_order_nofollow_close_nocancel: "stat_order_nofollow_close_nocancel", None;
+    // A stat relative to an open directory descriptor and an access check
+    // are not, so the parent's stat meets the refusal, which names both
+    // calls, the pending call's directory and flags, the processes and the
+    // rule (#520).
     routed_stat_order_atfd: "stat_order_atfd", Some(
         // The descriptor's number is the run's own choice.
         "transaction pending or recovery required; pending call 470 (directory descriptor *, flags 0x0), new entry call 470, different processes; outside the held case: the pending call is not the measured stat"

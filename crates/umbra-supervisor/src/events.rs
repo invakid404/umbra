@@ -3624,11 +3624,13 @@ mod tests {
         s.budget.as_mut().unwrap().routed_chdir = true;
         let registers = stat_registers(470, 0);
         assert!(s.measured_stat(false, &stat_at(DirRef::Cwd), &registers));
+        // No-follow (0x20) is measured too (#520).
+        assert!(s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x20)));
         // Every other call shape stays outside.
         assert!(!s.measured_stat(true, &stat_at(DirRef::Cwd), &registers));
         assert!(!s.measured_stat(false, &stat_at(DirRef::Fd(TracedFd(3))), &registers));
         assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(469, 0)));
-        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x20)));
+        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x10)));
         assert!(!s.measured_stat(false, &FsOp::Close { fd: TracedFd(4096) }, &registers));
     }
 

@@ -755,7 +755,7 @@ static void stat_order(const char *c, const char *dest) {
     *slash = 0;
     snprintf(file, sizeof file, "%s/seed.txt", dir);
     int isdir = !!strstr(c, "_dir"), fault = !!strstr(c, "_fault");
-    int nofollow = !strcmp(c, "stat_order_nofollow"), free_case = !!strstr(c, "_free");
+    int nofollow = !strncmp(c, "stat_order_nofollow", 19), free_case = !!strstr(c, "_free");
     int parent_nofollow = !strcmp(c, "stat_order_parent_nofollow");
     int close_case = !!strstr(c, "_close"), nocancel = !!strstr(c, "_nocancel");
     int entries = !!strstr(c, "_getdirentries"), read_case = !!strstr(c, "_read");
