@@ -298,7 +298,7 @@ fn check_work(trace: &str) {
         );
     }
     assert_eq!(stable.len(), 24);
-    for group in stable.chunks_exact(6) {
+    for group in stable.as_chunks::<6>().0 {
         for (i, (kind, walks, count)) in group.iter().enumerate() {
             assert_eq!(*kind, ["stat", "seek", "read"][i % 3]);
             assert!(*count > 0);
