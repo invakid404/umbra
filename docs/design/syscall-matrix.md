@@ -59,7 +59,7 @@ Statuses are intended M2 behavior for run-backed files: **emulated** through the
 | `exchangedata` | rejected | No qualified atomic data exchange. Several writes/renames are not a substitute. |
 | `fclonefileat` | rejected | No reflink/clone guarantee; applications may use ordinary copy fallback. |
 | `fcopyfile` | emulated | Library API: qualify its constituent descriptor I/O for data-only copying (H). Metadata/xattr/ACL and clone flags unsupported unless separately qualified; do not promise whole-copy rollback when a library wrapper performs several calls. |
-| `getdirentries`, `getdirentries64` | emulated | D; actual Darwin directory syscalls must be covered in addition to the user-facing wrappers above. |
+| `getdirentries`, `getdirentries64` | emulated | D; a fresh routed NFS `getdirentries64` uses listed metadata. Duplicates share remaining entries with bulk reads, including file link counts. |
 
 ## mmap design gate (required before M2 implementation)
 

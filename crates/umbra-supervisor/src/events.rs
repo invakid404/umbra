@@ -2067,6 +2067,22 @@ impl Supervisor {
                         )?;
                     }
                 }
+                // The writes above already delivered the bytes. This ABI needs only
+                // the count for a sequential read; keep the prepared answer intact.
+                let registers_only;
+                let result = if self.budget.as_ref().is_some_and(|b| {
+                    b.routed_chdir && b.abi == umbra_platform::dirents::DARWIN_ARM64_ABI
+                }) && matches!(operation, FsOp::Read { offset: None, .. })
+                    && matches!(result.outcome, OperationOutcome::Success { .. })
+                {
+                    registers_only = EmulatedResult {
+                        outcome: result.outcome.clone(),
+                        memory_writes: vec![],
+                    };
+                    &registers_only
+                } else {
+                    result
+                };
                 self.platform.abi.emulate_result(&mut registers, result)?;
                 self.service_renewal()?;
                 self.platform.control.set_registers(thread, &registers)?;
@@ -3495,6 +3511,232 @@ mod tests {
                 "renewal failed",
             ))
         }
+    }
+    #[derive(Clone)]
+    struct Pace(
+        std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        OperationOutcome,
+        bool,
+    );
+    impl TraceBackend for Pace {
+        fn prepare_spawn_directories(
+            &mut self,
+            message: umbra_core::SpawnDirectories,
+        ) -> Result<()> {
+            assert!(!message.paths.is_empty());
+            if message.paths[0].original == b"/fail-prepare" {
+                return Err(ofd_error("forced preparation failure"));
+            }
+            Ok(())
+        }
+        fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
+            unreachable!()
+        }
+        fn next_event(&mut self) -> Result<TraceEvent> {
+            unreachable!()
+        }
+        fn poll_event(&mut self, _: std::time::Duration) -> Result<umbra_platform::EventPoll> {
+            unreachable!()
+        }
+        fn read_memory(&mut self, _: TaskId, _: u64, _: &mut [u8]) -> Result<()> {
+            panic!("renewal failure must precede memory read")
+        }
+        fn write_memory(&mut self, _: TaskId, addr: u64, data: &[u8]) -> Result<()> {
+            assert_eq!(addr, 4096);
+            assert_eq!(data, &[123; 4097]);
+            self.0.lock().unwrap().push(data.len());
+            if self.2 {
+                return Err(error(ErrorKind::Io, "test.write", "failed write"));
+            }
+            Ok(())
+        }
+        fn copyout_memory(&mut self, task: TaskId, addr: u64, bytes: &[u8]) -> Result<()> {
+            self.write_memory(task, addr, bytes)
+        }
+        fn registers(&mut self, _: ThreadId) -> Result<RegisterSet> {
+            unreachable!()
+        }
+        fn set_registers(&mut self, _: ThreadId, _: &RegisterSet) -> Result<()> {
+            Ok(())
+        }
+        fn resume(&mut self, _: ResumeCommand) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl TraceControl for Pace {
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities::default()
+        }
+        fn quiesce(&mut self, _: ProcessHandle) -> Result<QuiescedTree> {
+            unreachable!()
+        }
+        fn terminate(&mut self, _: ProcessHandle, _: TerminationPolicy) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl SyscallAbi for Pace {
+        fn decode_entry(&self, _: &RegisterSet, _: &mut dyn TraceMemory) -> Result<Option<FsOp>> {
+            unreachable!()
+        }
+        fn apply_rewrite(&self, _: &mut RegisterSet, _: &PreparedRewrite) -> Result<()> {
+            unreachable!()
+        }
+        fn emulate_result(&self, _: &mut RegisterSet, reply: &EmulatedResult) -> Result<()> {
+            assert_eq!(reply.outcome, self.1);
+            self.0
+                .lock()
+                .unwrap()
+                .push(reply.memory_writes.iter().map(|w| w.bytes.len()).sum());
+            Ok(())
+        }
+    }
+    impl NamespaceResolver for Pace {
+        fn resolve(&mut self, _: &ProcessContext, _: &FsOp) -> Result<ResolvedAction> {
+            Ok(ResolvedAction::Emulate(EmulatedResult {
+                outcome: self.1.clone(),
+                memory_writes: if matches!(self.1, OperationOutcome::Success { return_value: 4097 })
+                {
+                    vec![MemoryWrite {
+                        address: 4096,
+                        bytes: vec![123; 4097],
+                    }]
+                } else {
+                    vec![]
+                },
+            }))
+        }
+    }
+    impl NamespaceSession for Pace {
+        fn prepare(&mut self, id: OperationId, action: &ResolvedAction) -> Result<PreparedAction> {
+            Ok(PreparedAction {
+                operation_id: id,
+                action: action.clone(),
+                local_open: None,
+            })
+        }
+        fn observe_result(&mut self, _: OperationId, _: &OperationOutcome) -> Result<()> {
+            unreachable!()
+        }
+        fn commit(&mut self, _: OperationId) -> Result<CommitReceipt> {
+            unreachable!()
+        }
+        fn abort(&mut self, _: OperationId, _: &AbortReason) -> Result<()> {
+            unreachable!()
+        }
+        fn checkpoint(&mut self, _: &CheckpointRequest) -> Result<Checkpoint> {
+            unreachable!()
+        }
+        fn renew_writer(&mut self) -> Result<WriterLease> {
+            Err(UmbraError::new(
+                ErrorKind::LeaseLost,
+                "test",
+                "renewal failed",
+            ))
+        }
+    }
+    fn pace_dispatch(abi: &str, routed: bool) -> Vec<usize> {
+        pace_answer(
+            abi,
+            routed,
+            OperationOutcome::Success { return_value: 4097 },
+            false,
+            None,
+        )
+    }
+    fn pace_answer(
+        abi: &str,
+        routed: bool,
+        outcome: OperationOutcome,
+        fail_write: bool,
+        offset: Option<u64>,
+    ) -> Vec<usize> {
+        let mut s = supervisor();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Pace(log.clone(), outcome, fail_write);
+        s.platform.control = Box::new(backend.clone());
+        s.platform.abi = Box::new(backend.clone());
+        s.namespace = crate::namespace_owner::NamespaceOwner::Unmanaged(Box::new(backend));
+        let mut b = routed_budget(100);
+        b.routed_chdir = routed;
+        b.abi = abi.into();
+        s.budget = Some(b);
+        let context = s.process(task(1)).unwrap().context.clone();
+        let result = s.finish_entry(
+            task(1),
+            ThreadId(task(1).0),
+            stat_registers(3, 0),
+            FsOp::Read {
+                fd: TracedFd(4096),
+                length: 4097,
+                offset,
+            },
+            context,
+            false,
+            routed,
+            None,
+        );
+        assert_eq!(result.is_err(), fail_write);
+        let answer = log.lock().unwrap().clone();
+        println!("routed: {abi} routed={routed} bytes={answer:?}");
+        answer
+    }
+    #[test]
+    fn routed_pace_abi() {
+        let abi = umbra_platform::dirents::DARWIN_ARM64_ABI;
+        assert_eq!(
+            pace_answer(
+                abi,
+                true,
+                OperationOutcome::Success { return_value: 0 },
+                false,
+                None
+            ),
+            [0]
+        );
+        assert_eq!(
+            pace_answer(
+                abi,
+                true,
+                OperationOutcome::Failure(umbra_core::Errno(14)),
+                false,
+                None
+            ),
+            [0]
+        );
+        assert_eq!(
+            pace_answer(
+                abi,
+                true,
+                OperationOutcome::Success { return_value: 4097 },
+                true,
+                None
+            ),
+            [4097]
+        );
+        assert_eq!(
+            pace_answer(
+                abi,
+                true,
+                OperationOutcome::Success { return_value: 4097 },
+                false,
+                Some(0)
+            ),
+            [4097, 4097]
+        );
+        for abi in ["darwin-arm64-abi-v2", "other"] {
+            assert_eq!(pace_dispatch(abi, true), [4097, 4097]);
+        }
+        assert_eq!(
+            pace_dispatch(umbra_platform::dirents::DARWIN_ARM64_ABI, false),
+            [4097, 4097]
+        );
+    }
+    #[test]
+    fn routed_pace_request_bytes() {
+        assert_eq!(
+            pace_dispatch(umbra_platform::dirents::DARWIN_ARM64_ABI, true),
+            [4097, 0]
+        );
     }
     fn task(id: u64) -> TaskId {
         TaskId(TaskIdentity {

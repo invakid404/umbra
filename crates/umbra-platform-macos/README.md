@@ -803,6 +803,11 @@ so it is absent from `abi::path_operands` by design, and the supervisor applies
 the descriptor fence to it before resolving so libSystem's own `fstat` on a
 kernel descriptor passes through.
 
+For a successful routed NFS sequential read, `darwin-arm64-abi-v1` can receive
+the count alone after the buffer writes. `emulate_result` sets the return
+registers from the outcome. A directory refill instead returns whole records;
+a later bulk call can use the same listed identities and file link counts.
+
 The last five rows are descriptor-relative and use the descriptor fence.
 `readdir` refills through `__getdirentries64`. The other four form a set for
 `/bin/ls`, which imports **no** directory

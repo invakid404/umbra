@@ -274,6 +274,11 @@ compiler; the self-hosted Readlink local answers step supplies these prerequisit
 
 `tests/preference_sync.rs` compares native and supervised test-domain preference
 sync, including the user lookup and a missing key's forced status.
+`tests/routed_pace.rs` uses `UMBRA_NFS_RAW_FIXTURE` to compare native and
+routed file reads, shared offsets and directory records. It checks bad buffers
+against each mode's own answers: a routed write into an unmapped page ends
+the run, while a protected page can receive bytes.
+
 `tests/exclusive_create.rs` compares native and supervised exclusive create:
 the first succeeds, the second returns EEXIST, and the first file's byte stays
 intact. The supervised target must stay absent on the host. Both use C check

@@ -373,6 +373,61 @@ impl Storage for Recorder {
         self.inner.release_writer(lease)
     }
     fn execute(&mut self, request: &StorageRequest) -> Result<StorageResponse> {
+        let mode = PACE.with(|v| v.borrow().0);
+        if !mode.is_empty() {
+            match &request.operation {
+                StorageOperation::Stat { path }
+                    if path.anchor() == StorageAnchor::Root
+                        && (if mode == "cursor" {
+                            path.as_bytes().is_empty()
+                        } else {
+                            matches!(path.as_bytes(), b"a" | b"b")
+                        }) =>
+                {
+                    PACE.with(|v| v.borrow_mut().2 += 1)
+                }
+                StorageOperation::List {
+                    path,
+                    cursor,
+                    limit,
+                } if path == &root(b"")? => {
+                    PACE.with(|v| v.borrow_mut().1 += 1);
+                    if mode == "error" && cursor.is_some() {
+                        return Err(error(ErrorKind::Io, "list failure"));
+                    }
+                    let mut req = request.clone();
+                    req.operation = StorageOperation::List {
+                        path: path.clone(),
+                        cursor: cursor.clone(),
+                        limit: if mode == "single" { *limit } else { 1 },
+                    };
+                    let StorageResponse::List(mut page) = self.inner.execute(&req)? else {
+                        panic!()
+                    };
+                    if cursor.is_none() {
+                        let mut old = page.entries[0].clone();
+                        if mode == "gone" || mode == "duplicate" || mode == "link" {
+                            old.name = bytes(if mode == "gone" { b"z" } else { b"c" });
+                            page.entries.push(old);
+                        }
+                    } else if mode == "replaced" && page.entries[0].name.as_bytes() == b"b" {
+                        let StorageResponse::Stat(stale) = self.inner.execute(&StorageRequest {
+                            context: request.context.clone(),
+                            operation: StorageOperation::Stat { path: root(b"a")? },
+                        })?
+                        else {
+                            panic!()
+                        };
+                        page.entries[0].stat = stale;
+                    }
+                    if mode == "bulk" && page.entries[0].name.as_bytes() == b"c" {
+                        page.entries[0].stat.link_count = 7;
+                    }
+                    return Ok(StorageResponse::List(page));
+                }
+                _ => {}
+            }
+        }
         match &request.operation {
             StorageOperation::Create { path, options } => self
                 .creates
@@ -10602,4 +10657,342 @@ fn twinsign_round3_non_files() {
             .unwrap()
     });
     assert_eq!(views, [ScriptView::ShadowNonScript; 4]);
+}
+thread_local! {
+ static PACE: std::cell::RefCell<(&'static str,usize,usize)> = const { std::cell::RefCell::new(("",0,0)) };
+}
+struct PaceEncoder(Arc<Mutex<Vec<DirectoryEntry>>>);
+impl DirectoryEncoder for PaceEncoder {
+    fn dirent_refill(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn encode(
+        &mut self,
+        c: &ProcessContext,
+        op: &FsOp,
+        entries: &[DirectoryEntry],
+    ) -> Result<EncodedDirectory> {
+        *self.0.lock().unwrap() = entries.to_vec();
+        TestDirectoryEncoder.encode(c, op, entries)
+    }
+}
+fn pace_case(mode: &'static str) -> usize {
+    pace_mode(mode, true)
+}
+fn pace_mode(mode: &'static str, nfs: bool) -> usize {
+    PACE.set(("", 0, 0));
+    let base_stats = BaseStats::default();
+    let mut f = Fixture::build(
+        if mode == "view" {
+            &[(b"a", b"base"), (b"b", b"base"), (b"gone", b"base")]
+        } else {
+            &[]
+        },
+        Setup {
+            base_stats: Some(base_stats.clone()),
+            creates: Some(Creates::default()),
+            ..Setup::default()
+        },
+    );
+    if mode == "view" {
+        f.run(&unlink(b"gone"));
+    }
+    for name in ["a", "b"] {
+        if mode == "view" && name == "a" {
+            continue;
+        }
+        fs::create_dir(f.shadow_root.join(name)).unwrap();
+    }
+    if mode == "link" {
+        f.run(&symlink(b"c", b"a"));
+    } else {
+        fs::write(f.shadow_root.join("c"), b"x").unwrap();
+    }
+    if mode != "physical" {
+        f.overlay
+            .config
+            .as_mut()
+            .unwrap()
+            .binding
+            .root
+            .physical_path = None;
+    }
+    if mode == "bulk" {
+        fs::write(f.shadow_root.join("d"), b"x").unwrap();
+    }
+    f.overlay.set_routed_chdir(nfs);
+    let object = f.overlay.lookup(&root(b"").unwrap()).unwrap().0.object_id;
+    let mut expected = [b"a", b"b", b"c"].map(|n| f.overlay.lookup(&root(n).unwrap()).unwrap().0);
+    f.process.fds.insert(
+        TracedFd(3),
+        FdState {
+            filesystem: None,
+            object,
+            logical_path: Some(bytes(b"/")),
+            directory: true,
+            flags: OpenFlags::default(),
+            offset: 0,
+        },
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    f.overlay
+        .set_directory_encoder(Box::new(PaceEncoder(seen.clone())))
+        .unwrap();
+    let op = FsOp::ReadDir {
+        fd: TracedFd(3),
+        max_bytes: 32,
+    };
+    base_stats.lock().unwrap().clear();
+    PACE.set((mode, 0, 0));
+    if mode == "bulk" {
+        // Leave the second dot and all children in the committed remainder.
+        let first = f.prepare(&op);
+        let ResolvedAction::Emulate(dot) = &first.action else {
+            panic!()
+        };
+        assert_eq!(dot.memory_writes[0].bytes, b".");
+        f.overlay
+            .observe_result(first.operation_id, &dot.outcome)
+            .unwrap();
+        f.overlay.commit(first.operation_id).unwrap();
+        let alias = TracedFd(4);
+        let original = TracedFd(3);
+        f.overlay
+            .duplicate_listing(&f.process, original, alias)
+            .unwrap();
+        f.process
+            .fds
+            .insert(alias, f.process.fds[&original].clone());
+        f.overlay.directory_encoder = Some(Box::new(BulkEncoder));
+        let p = f.prepare(&FsOp::ReadDir {
+            fd: alias,
+            max_bytes: 4096,
+        });
+        let ResolvedAction::Emulate(answer) = &p.action else {
+            panic!()
+        };
+        let mut records = answer.memory_writes[0].bytes.as_slice();
+        f.overlay
+            .observe_result(p.operation_id, &answer.outcome)
+            .unwrap();
+        f.overlay.commit(p.operation_id).unwrap();
+        let mut counts = vec![];
+        for name in b"abcd" {
+            let fresh = f.overlay.stat(&root(&[*name]).unwrap(), false).unwrap();
+            let word = |i: usize| u32::from_le_bytes(records[i..i + 4].try_into().unwrap());
+            let dir = fresh.kind == ObjectKind::Directory;
+            assert_eq!(word(16), u32::from(!dir));
+            assert_eq!(word(36), if dir { 2 } else { 1 });
+            assert_eq!(
+                records[40..48],
+                fresh.object_id.0.as_u128().to_le_bytes()[..8]
+            );
+            assert_eq!(records[24 + word(24) as usize], *name);
+            if !dir {
+                counts.push(word(48));
+                if *name == b'd' {
+                    assert_eq!(word(48) as u64, fresh.link_count);
+                } else {
+                    assert_ne!(fresh.link_count, 7);
+                }
+            }
+            records = &records[word(0) as usize..];
+        }
+        assert!(records.is_empty());
+        for fd in [original, alias] {
+            let eof = f.prepare(&FsOp::ReadDir {
+                fd,
+                max_bytes: 4096,
+            });
+            let ResolvedAction::Emulate(end) = &eof.action else {
+                panic!()
+            };
+            assert!(end.memory_writes.is_empty());
+            f.complete(eof);
+        }
+        PACE.set(("", 0, 0));
+        println!("routed: listed=7 bulk={} through alias", counts[0]);
+        assert_eq!(counts[0], 7, "listed file link count");
+        return 0;
+    }
+    if mode == "link" {
+        assert_eq!(expected[2].kind, ObjectKind::LogicalSymlink);
+    }
+    if mode == "replaced" {
+        expected[1] = expected[0].clone();
+    }
+    if mode == "gone" && !nfs {
+        let err = f.overlay.resolve(&f.process, &op).err().unwrap();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert!(seen.lock().unwrap().is_empty());
+        return PACE.with(|v| v.borrow().2);
+    }
+    if mode == "error" {
+        let result = f.overlay.resolve(&f.process, &op);
+        assert!(result.is_err(), "unexpected success: {mode}");
+        let e = result.err().unwrap();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(seen.lock().unwrap().is_empty());
+        return 0;
+    }
+    let mut listed = Vec::new();
+    let mut stats = 0;
+    let mut names = vec![".", "..", "..", "a", "b", "c", ""];
+    if mode == "gone" {
+        names.insert(6, "z");
+    }
+    for (i, name) in names.iter().enumerate() {
+        let p = f.prepare(&op);
+        let ResolvedAction::Emulate(answer) = &p.action else {
+            panic!()
+        };
+        assert_eq!(
+            answer
+                .memory_writes
+                .first()
+                .map_or(&[][..], |w| w.bytes.as_slice()),
+            name.as_bytes()
+        );
+        let (_, lists, n) = PACE.with(|v| *v.borrow());
+        assert_eq!(
+            lists,
+            if mode == "single" {
+                1
+            } else if mode == "view" {
+                2
+            } else {
+                3
+            }
+        );
+        if i == 0 {
+            if mode == "view" {
+                assert!(!base_stats.lock().unwrap().contains(&root(b"a").unwrap()));
+            }
+            let entries = seen.lock().unwrap();
+            listed = entries[2..].to_vec();
+            assert_eq!(entries.len(), names.len() - 2);
+            if mode == "gone" {
+                assert_eq!(entries[5].stat, expected[0]);
+            }
+            for (actual, want) in entries[2..].iter().zip(&expected) {
+                assert_eq!(actual.stat.kind, want.kind);
+                assert_eq!(actual.stat.object_id, want.object_id, "{mode}");
+            }
+            stats = n;
+        }
+        if mode == "cursor" {
+            println!("routed: call={i} directory stats since first={}", n - stats);
+            assert_eq!(n - stats, 3 * i);
+        } else {
+            assert_eq!(stats, n);
+        }
+        if i == 1 {
+            f.overlay
+                .abort(p.operation_id, &AbortReason::Cancelled)
+                .unwrap();
+        } else {
+            f.overlay
+                .observe_result(p.operation_id, &answer.outcome)
+                .unwrap();
+            f.overlay.commit(p.operation_id).unwrap();
+        }
+    }
+    PACE.set(("", 0, 0));
+    if matches!(mode, "view" | "link" | "multi" | "replaced") {
+        for entry in listed {
+            let fresh = f
+                .overlay
+                .stat(&root(entry.name.as_bytes()).unwrap(), false)
+                .unwrap();
+            if mode == "replaced" && entry.name.as_bytes() == b"b" {
+                assert_ne!(fresh.object_id, entry.stat.object_id);
+            } else {
+                assert_eq!(
+                    (entry.stat.kind, entry.stat.object_id),
+                    (fresh.kind, fresh.object_id)
+                );
+            }
+        }
+    }
+    println!("routed: {mode} child directory stats {stats}");
+    stats
+}
+#[test]
+fn routed_refill_counts_child_stats() {
+    assert_eq!([pace_case("single"), pace_case("multi")], [0, 0]);
+}
+#[test]
+fn routed_refill_answers() {
+    pace_case("bulk");
+    assert_eq!(pace_case("physical"), 2);
+    pace_case("single");
+    pace_case("multi");
+}
+#[test]
+fn routed_refill_replaced() {
+    pace_case("replaced");
+}
+#[test]
+fn routed_refill_removed() {
+    pace_case("gone");
+}
+#[test]
+fn routed_refill_repeated_file() {
+    pace_case("duplicate");
+}
+#[test]
+fn routed_refill_list_error() {
+    pace_case("error");
+}
+
+#[test]
+fn routed_refill_cursor() {
+    pace_case("cursor");
+}
+#[test]
+fn routed_refill_repeated_link() {
+    pace_case("link");
+}
+#[test]
+fn routed_refill_view() {
+    pace_case("view");
+}
+#[test]
+fn routed_refill_local_interposition() {
+    for mode in ["single", "multi", "gone"] {
+        assert_eq!(pace_mode(mode, false), 2);
+    }
+    pace_mode("cursor", false);
+}
+
+struct BulkEncoder;
+impl DirectoryEncoder for BulkEncoder {
+    fn encode(
+        &mut self,
+        _: &ProcessContext,
+        op: &FsOp,
+        entries: &[DirectoryEntry],
+    ) -> Result<EncodedDirectory> {
+        let FsOp::ReadDir { max_bytes, .. } = op else {
+            panic!()
+        };
+        let (bytes, consumed) = umbra_platform::dirents::encode(entries, *max_bytes)?;
+
+        Ok(EncodedDirectory {
+            consumed,
+            result: EmulatedResult {
+                outcome: OperationOutcome::Success {
+                    return_value: consumed as u64,
+                },
+                memory_writes: if bytes.is_empty() {
+                    vec![]
+                } else {
+                    vec![MemoryWrite {
+                        address: 4096,
+                        bytes,
+                    }]
+                },
+            },
+        })
+    }
 }
