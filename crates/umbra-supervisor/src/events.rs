@@ -3766,6 +3766,83 @@ mod tests {
         }
     }
 
+    /// Task 2 has a routed descriptor with a filesystem binding.
+    fn routed_fstatfs(s: &mut Supervisor) -> (FsOp, ProcessContext) {
+        s.budget = Some(routed_budget(100));
+        let fd = TracedFd(4096);
+        let mut state = bound_fd(b"/seed.txt");
+        state.filesystem = Some(FilesystemBinding::overlay(RunId(Uuid::from_u128(1))));
+        open_routed(s, task(2), fd, state);
+        (FsOp::FstatFs { fd }, s.process(task(2)).unwrap().context.clone())
+    }
+
+    #[test]
+    fn held_stat_holds_a_routed_fstatfs() {
+        // Another process's fstatfs on a routed descriptor waits behind the
+        // measured stat instead of meeting the overlay's early refusal (#520).
+        let end = Instant::now() + Duration::from_secs(60);
+        let (mut s, _, _) = held_stat(end);
+        s.held_stat = None;
+        s.poll_end = Some(end);
+        let (operation, context) = routed_fstatfs(&mut s);
+        let mut registers = stat_registers(346, 0);
+        let thread = ThreadId(task(2).0);
+        let result = s.filesystem_query(task(2), thread, &mut registers, &context, &operation);
+        assert!(result.is_ok(), "{result:?}");
+        let held = s.held_stat.as_ref().expect("the fstatfs is held");
+        assert_eq!((held.task, held.thread, held.end), (task(2), thread, end));
+        assert!(matches!(held.operation, FsOp::FstatFs { fd: TracedFd(4096) }));
+        // The bound of the poll that delivered it is never extended.
+        let (mut s, _, _) = held_stat(end);
+        s.held_stat = None;
+        s.poll_end = Some(Instant::now() - Duration::from_millis(1));
+        let (operation, context) = routed_fstatfs(&mut s);
+        let result = s.filesystem_query(task(2), thread, &mut registers, &context, &operation);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("pending stat: bound expired"), "{error}");
+        assert!(s.held_stat.is_none());
+    }
+
+    #[test]
+    fn held_stat_fstatfs_keeps_the_refusals() {
+        // A held fstatfs keeps #524's refusals before it is released.
+        for (expired, event, reason) in [
+            (false, None, "wrong return"),
+            (
+                false,
+                Some(TraceEvent::SyscallEntry {
+                    task: task(1),
+                    thread: ThreadId(task(1).0),
+                    registers: stat_registers(3, 0),
+                }),
+                "third entry",
+            ),
+            (true, None, "bound expired"),
+        ] {
+            let end = if expired {
+                Instant::now() - Duration::from_millis(1)
+            } else {
+                Instant::now() + Duration::from_secs(60)
+            };
+            let (mut s, owner, id) = held_stat(end);
+            let held = s.held_stat.as_mut().unwrap();
+            held.registers = stat_registers(346, 0);
+            held.operation = FsOp::FstatFs { fd: TracedFd(4096) };
+            let event = event.unwrap_or(if expired {
+                owner_return(owner)
+            } else {
+                TraceEvent::SyscallExit {
+                    task: task(1),
+                    thread: ThreadId(task(8).0),
+                    outcome: OperationOutcome::Success { return_value: 0 },
+                }
+            });
+            let result = s.handle_event(event);
+            assert_held_refusal(&s, result, reason);
+            assert_eq!(s.operations.get(&owner), Some(&id));
+        }
+    }
+
     #[test]
     fn held_stat_bound_expired_before_poll() {
         // Fake's poll is unreachable: the step must refuse without polling.

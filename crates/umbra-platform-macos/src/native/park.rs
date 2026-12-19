@@ -651,6 +651,8 @@ pub(super) mod stat_order {
             (number == 0x554d4252 && get(registers, 0).ok()? == 6).then_some("getcwd")
         } else if case.ends_with("_read") {
             (number == 0x554d4252 && get(registers, 0).ok()? == 2).then_some("read")
+        } else if case.ends_with("_fstatfs") {
+            (number == 346).then_some("346")
         } else if case.ends_with("_close_nocancel") {
             (number == 399).then_some("399")
         } else if case.ends_with("_close") {

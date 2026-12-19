@@ -20496,6 +20496,9 @@ stat_order_tests! {
     // its return and gets the native answer (#520).
     routed_stat_order_nofollow: "stat_order_nofollow", None;
     routed_stat_order_nofollow_close_nocancel: "stat_order_nofollow_close_nocancel", None;
+    // Another process's fstatfs on a routed descriptor is held the same way
+    // (#520).
+    routed_stat_order_nofollow_fstatfs: "stat_order_nofollow_fstatfs", None;
     // A stat relative to an open directory descriptor and an access check
     // are not, so the parent's stat meets the refusal, which names both
     // calls, the pending call's directory and flags, the processes and the

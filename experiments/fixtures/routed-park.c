@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -760,12 +761,12 @@ static void stat_order(const char *c, const char *dest) {
     int close_case = !!strstr(c, "_close"), nocancel = !!strstr(c, "_nocancel");
     int entries = !!strstr(c, "_getdirentries"), read_case = !!strstr(c, "_read");
     int atfd = !!strstr(c, "_atfd"), access_case = !!strstr(c, "_access");
-    int cwd_case = !!strstr(c, "_getcwd");
+    int cwd_case = !!strstr(c, "_getcwd"), fstatfs_case = !!strstr(c, "_fstatfs");
     if (cwd_case) alarm(50);
     int g = -1, d = -1, p[2], status = -1;
     if (atfd) CHECK((d = open(dir, O_RDONLY | O_DIRECTORY)) >= 0);
-    if (close_case || entries || read_case) alarm(50);
-    if (free_case || close_case || read_case) CHECK((g = open(file, O_RDONLY)) >= 0);
+    if (close_case || entries || read_case || fstatfs_case) alarm(50);
+    if (free_case || close_case || read_case || fstatfs_case) CHECK((g = open(file, O_RDONLY)) >= 0);
     if (entries) CHECK((g = open(dir, O_RDONLY | O_DIRECTORY)) >= 0);
     CHECK(!pipe(p));
     pid_t k = fork();
@@ -818,6 +819,13 @@ static void stat_order(const char *c, const char *dest) {
         CHECK(stub);
         int rc = stub(g), e = rc ? errno : 0;
         fprintf(stderr, "routed: stat_order parent close rc=%d errno=%d\n", rc, e);
+        CHECK(!rc);
+    } else if (fstatfs_case) {
+        // The libc stub the platform traces (fstatfs64, 346); only the
+        // answer and errno are compared, not the filesystem's fields.
+        struct statfs sf;
+        int rc = fstatfs(g, &sf), e = rc ? errno : 0;
+        fprintf(stderr, "routed: stat_order parent fstatfs rc=%d errno=%d\n", rc, e);
         CHECK(!rc);
     } else if (free_case) {
         int rc = fcntl(g, F_GETPATH, name), e = rc ? errno : 0;
