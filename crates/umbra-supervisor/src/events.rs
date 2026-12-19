@@ -387,13 +387,15 @@ impl Supervisor {
     }
 
     /// The pending call a hold may wait behind (#520):
-    /// fstatat64(AT_FDCWD, path, buf, 0), not a mutation, in a run with
-    /// routed storage and NFS persistence. Its caller also requires a kernel
-    /// rewrite and no descriptor effect. Local development with interposition
-    /// also has a descriptor floor, so the floor alone is not enough. A wider
-    /// pending case (any stat, any directory argument and flags) ended a
-    /// routed Codex run earlier, at a refusal that was not reproduced, so it
-    /// was withdrawn.
+    /// fstatat64(AT_FDCWD, path, buf, flags) with flags 0 or
+    /// AT_SYMLINK_NOFOLLOW (0x20), not a mutation, in a run with routed
+    /// storage and NFS persistence. Both flag values were measured in routed
+    /// Codex runs. Its caller also requires a kernel rewrite and no
+    /// descriptor effect. Local development with interposition also has a
+    /// descriptor floor, so the floor alone is not enough. A wider pending
+    /// case (any stat, any directory argument and flags) ended a routed Codex
+    /// run earlier, at a refusal that was not reproduced, so it was
+    /// withdrawn; a stat relative to a directory descriptor stays outside.
     fn measured_stat(
         &self,
         mutation: bool,
@@ -410,7 +412,7 @@ impl Supervisor {
                 }
             )
             && darwin_word(registers, 16) == Some(470)
-            && darwin_word(registers, 3) == Some(0)
+            && matches!(darwin_word(registers, 3), Some(0 | 0x20))
     }
 
     /// The bound to hold an entry from `task` to (#520), if it is held:
