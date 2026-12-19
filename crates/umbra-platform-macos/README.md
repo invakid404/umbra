@@ -1858,7 +1858,7 @@ once and emit its `routed:` verification line. The single-thread control uses
 
 The same step runs the `routed_stat_order*` cases (#520). For them the
 `test-park-order` platform holds the parent's entry (a stat, a descriptor
-path query, a direct `close` or `close_nocancel`, a direct directory read,
+path query, a direct `close` or `close_nocancel`, an `fstatfs`, a direct directory read,
 a read through the interposer, or a working-directory query through the
 interposer) until the child's entry (`fstatat64`, or `faccessat` for the
 access case) is delivered, then holds the child's return until the

@@ -512,10 +512,12 @@ argument and flags, was tried and withdrawn after a routed run ended
 earlier with a refusal whose source was not found. A stat relative to a
 directory descriptor, or with any other flags, is still not held.
 
-Four routed paths ask the overlay to be idle before that binding, so they
-are never held: getcwd, duplicating a directory listing, registering a
-read-only shared mapping, and fstatfs on a routed descriptor. Behind a
-pending stat they meet the refusal at once. A call answered before any
+Three routed paths ask the overlay to be idle before that binding, so they
+are never held: getcwd, duplicating a directory listing, and registering a
+read-only shared mapping. Behind a pending stat they meet the refusal at
+once. fstatfs on a routed descriptor also asks before the binding, but it is
+held the same way as a binding entry, with the same checks, bound and
+single release, and its query then runs as before. A call answered before any
 overlay check, such as a descriptor path query, is not delayed. The held
 entry keeps the bound of the poll that
 delivered it; that bound limits only accepting the owner's matching return.
@@ -526,7 +528,8 @@ failure handling: a wrong return, a third entry, a signal, an idle poll, an
 expired bound, a changed or lost stop, or a poll error. An entry from the
 same process, or any entry while another kind of operation is pending,
 meets the overlay's refusal. In a routed run with NFS persistence, that
-refusal at the binding and at the four early checks names the pending call
+refusal at the binding, at the fstatfs query and at the three early checks
+names the pending call
 (with its directory argument and flags for a stat or an access check), the
 new entry's call, whether they come from different processes, and the rule
 that kept the entry from being held ("before the hold" for the early
