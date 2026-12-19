@@ -503,12 +503,14 @@ kernel, not synchronously, so another process can stop at entry first. When
 that entry reaches the ordinary overlay binding and would meet its
 pending-operation refusal there, the supervisor holds it in one measured
 case only (#520). The run is routed with NFS persistence. The pending call
-is `fstatat64` (470) on `AT_FDCWD` with flags 0, rewritten for the kernel,
-not a mutation and with no descriptor effect. The new entry comes from a
+is `fstatat64` (470) on `AT_FDCWD` with flags 0 or `AT_SYMLINK_NOFOLLOW`
+(0x20), rewritten for the kernel, not a mutation and with no descriptor
+effect. The new entry comes from a
 different process; which call it makes does not matter, as long as it
 reaches that binding. Holding behind any stat, whatever its directory
 argument and flags, was tried and withdrawn after a routed run ended
-earlier with a refusal whose source was not found.
+earlier with a refusal whose source was not found. A stat relative to a
+directory descriptor, or with any other flags, is still not held.
 
 Four routed paths ask the overlay to be idle before that binding, so they
 are never held: getcwd, duplicating a directory listing, registering a
