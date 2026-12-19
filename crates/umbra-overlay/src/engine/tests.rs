@@ -11375,7 +11375,7 @@ fn routed_guard_target() {
                 offset: 0,
             },
         );
-        for expected in [b'a', b'b'] {
+        for &expected in b"ab" {
             if expected == b'b' {
                 f.run(&unlink(b"a"));
                 f.run(&symlink(b"a", b"b"));
