@@ -2444,6 +2444,29 @@ mod tests {
     }
 
     #[test]
+    fn routed_pace_registers() {
+        for n in [0, 1, 2047, 2048, 2049, 4097, 327736] {
+            let mut r = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
+            set(&mut r, PC, 64).unwrap();
+            set(&mut r, CPSR, 1 << 29).unwrap();
+            let mut other = r.clone();
+            let mut result = EmulatedResult {
+                outcome: OperationOutcome::Success { return_value: n },
+                memory_writes: vec![umbra_core::MemoryWrite {
+                    address: 4096,
+                    bytes: vec![123; n as usize],
+                }],
+            };
+            DarwinArm64Abi.emulate_result(&mut r, &result).unwrap();
+            result.memory_writes.clear();
+            DarwinArm64Abi.emulate_result(&mut other, &result).unwrap();
+            assert_eq!(other, r);
+            assert_eq!(get(&r, PC).unwrap(), 68);
+            assert_eq!(outcome(&r).unwrap(), result.outcome);
+        }
+    }
+
+    #[test]
     fn openat_rewrite_and_errno() {
         let mut r = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
         set(&mut r, 16, 463).unwrap();
