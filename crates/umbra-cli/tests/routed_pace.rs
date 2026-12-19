@@ -91,8 +91,14 @@ fn compare(cases: &[&str], name: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let program = root.join("pace");
+    let descriptors = name.starts_with("routed_descriptor_");
+    let source = if descriptors {
+        "experiments/fixtures/routed-descriptors.c"
+    } else {
+        "experiments/fixtures/routed-pace.c"
+    };
     assert!(Command::new("cc")
-        .arg(repository().join("experiments/fixtures/routed-pace.c"))
+        .arg(repository().join(source))
         .arg("-o")
         .arg(&program)
         .status()
@@ -120,8 +126,16 @@ fn compare(cases: &[&str], name: &str) {
                     }
                 }
             }
+            if descriptors {
+                fs::create_dir(&entries).unwrap();
+            }
+            let trace = scratch.path().join("work");
             let mut cmd = if routed {
                 let mut cmd = Command::new(binaries().join("umbra"));
+                if case == "work" {
+                    fs::write(&trace, []).unwrap();
+                    cmd.env("UMBRA_DESCRIPTOR_WORK", &trace);
+                }
                 cmd.args(["run", "--registry"])
                     .arg(&registry)
                     .arg("--workspace")
@@ -164,7 +178,17 @@ fn compare(cases: &[&str], name: &str) {
                 assert!(!stdout.contains("routed: n="));
                 continue;
             }
-            if !matches!(case, "read" | "pages") {
+            if descriptors {
+                let expected = if case == "handler" {
+                    "routed: handler stat=5000 close=0 double=EBADF"
+                } else {
+                    "routed: matrix=8 double=EBADF alias=ab"
+                };
+                assert!(stdout.lines().any(|l| l == expected));
+                if routed {
+                    assert!(!workspace.join("directory").exists());
+                }
+            } else if !matches!(case, "read" | "pages") {
                 let expected = match (routed, case) {
                     (true, _) => "routed: n=4097 errno=0 prefix=4097 pos=4098",
                     (false, "cross") => "routed: n=-1 errno=14 prefix=2048 pos=1",
@@ -177,6 +201,10 @@ fn compare(cases: &[&str], name: &str) {
                     output.status.success()
                         && (!routed || stderr.contains("finished: Some(Code(0))"))
                 );
+            }
+            #[cfg(feature = "descriptor-work")]
+            if routed && case == "work" {
+                check_work(&fs::read_to_string(trace).unwrap());
             }
         }
     }
@@ -195,5 +223,94 @@ fn routed_pace_read_faults() {
     compare(
         &["missing", "protected", "cross"],
         "routed_pace_read_faults",
+    );
+}
+
+#[cfg(feature = "descriptor-work")]
+#[test]
+fn routed_descriptor_identity() {
+    compare(&["identity", "handler"], "routed_descriptor_identity");
+}
+
+#[cfg(feature = "descriptor-work")]
+#[test]
+fn routed_descriptor_work() {
+    compare(&["work"], "routed_descriptor_work");
+}
+
+// The provider and supervisor append to the same file. Join the two stops
+// by operation ID, leaving out writer renewals and work between stops.
+#[cfg(feature = "descriptor-work")]
+fn check_work(trace: &str) {
+    let mut pending = std::collections::HashMap::new();
+    let mut current = None;
+    let mut renewing = false;
+    let mut opens = Vec::new();
+    let mut closes = Vec::new();
+    let mut stable = Vec::new();
+    for line in trace.lines() {
+        let (mark, detail) = line.split_once(' ').unwrap_or((line, ""));
+        match mark {
+            "renew" => renewing = true,
+            "renewed" => renewing = false,
+            "entry" => current = Some((detail, 0usize, 0usize)),
+            "registration" if !renewing => {
+                if let Some((_, count, _)) = &mut current {
+                    *count += 1;
+                }
+            }
+            "walk" => current.as_mut().unwrap().2 += 1,
+            "prepared" => {
+                assert!(pending.insert(detail, current.take().unwrap()).is_none());
+            }
+            "exit" => current = pending.remove(detail),
+            "commit" => {
+                let Some((call, count, walks)) = current.take() else {
+                    continue;
+                };
+                let (kind, number) = call.split_once(' ').unwrap();
+                match kind {
+                    "open" => opens.push(count),
+                    "close" => closes.push((number, count)),
+                    "stat" | "seek" | "read" if opens.len() < 10 => {
+                        stable.push((kind, walks, count))
+                    }
+                    _ => (),
+                }
+            }
+            _ => (),
+        }
+    }
+    println!("routed: opens={opens:?} closes={closes:?}");
+    println!("routed: stable={stable:?}");
+    assert!(!renewing && pending.is_empty());
+    assert_eq!(opens.len(), 10);
+    assert!(opens.iter().all(|&n| n > 0));
+    assert_eq!(closes.len(), 11);
+    for (i, (number, _)) in closes.iter().enumerate() {
+        assert_eq!(
+            *number,
+            if (5..9).contains(&i) {
+                "399"
+            } else {
+                "interposer operation 4"
+            }
+        );
+    }
+    assert_eq!(stable.len(), 24);
+    for group in stable.chunks_exact(6) {
+        for (i, (kind, walks, count)) in group.iter().enumerate() {
+            assert_eq!(*kind, ["stat", "seek", "read"][i % 3]);
+            assert!(*count > 0);
+            assert_eq!(
+                *walks,
+                usize::from(i == 0),
+                "{kind} repeated name resolution"
+            );
+        }
+    }
+    assert!(
+        closes.iter().all(|&(_, count)| count == 0),
+        "close submitted storage work"
     );
 }

@@ -765,3 +765,13 @@ mod tests {
 /// Versioned provider protocol, server harness and trait proxy.
 #[cfg(unix)]
 pub mod provider;
+
+/// Test only: order call boundaries and provider registrations in one trace.
+#[cfg(feature = "descriptor-work")]
+pub fn descriptor_mark(mark: &str) {
+    use std::io::Write;
+    if let Some(path) = std::env::var_os("UMBRA_DESCRIPTOR_WORK") {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(format!("{mark}\n").as_bytes()).unwrap();
+    }
+}

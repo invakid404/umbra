@@ -7,6 +7,8 @@ edition.workspace = true
 publish = false
 
 [features]
+# Test only: count provider registrations during descriptor calls.
+descriptor-work = ["umbra-overlay/descriptor-work"]
 # Proof 1: pause a host copy after the first chunk.
 probe-copy-swap = []
 test-slow-namespace-preparation = []

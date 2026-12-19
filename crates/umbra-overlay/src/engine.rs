@@ -2329,6 +2329,10 @@ impl Overlay {
         // resolving from a store that lost a committed object, and only one of
         // those is the program's problem. A `NotFound` from anywhere else in this
         // engine still propagates and still stops the run.
+        #[cfg(test)]
+        tests::count_descriptor_walk();
+        #[cfg(feature = "descriptor-work")]
+        crate::descriptor_mark("walk");
         let path = match self.resolve_path(context, DirRef::Cwd, &logical, false) {
             Ok(path) => path,
             Err(e) if e.kind == ErrorKind::NotFound => {

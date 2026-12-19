@@ -451,6 +451,16 @@ impl EventPump {
         mut arena: super::args::CallArena,
         max_reply_bytes: usize,
     ) -> TransportResult<CallSlot> {
+        #[cfg(feature = "descriptor-work")]
+        if let Some(path) = std::env::var_os("UMBRA_DESCRIPTOR_WORK") {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(b"registration\n")
+                .unwrap();
+        }
         let id = register(max_reply_bytes);
         let args = arena.compound_ptr();
         let private = id as *mut c_void;
