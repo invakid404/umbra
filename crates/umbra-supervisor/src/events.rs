@@ -38,16 +38,18 @@ struct TaskMemory<'a> {
 
 /// A second process's routed entry, of any call, held at the overlay binding
 /// while another process's rewritten path stat still waits for its kernel
-/// return (#520).
-/// Its handling resumes from that binding, once, after the first stat's
-/// matching return has been handled.
+/// return (#520), or its fstatfs on a routed descriptor held before the
+/// filesystem query.
+/// Its handling resumes from that binding (or that query), once, after the
+/// first stat's matching return has been handled.
 pub(super) struct HeldStat {
     task: TaskId,
     thread: ThreadId,
     registers: umbra_core::RegisterSet,
     operation: FsOp,
     context: ProcessContext,
-    routing: umbra_core::RoutedRequest,
+    /// `None` for a held fstatfs, which resumes in the filesystem query.
+    routing: Option<umbra_core::RoutedRequest>,
     mutation: bool,
     stat_buffer: Option<umbra_core::RoutedInput<umbra_core::IoBuffer>>,
     /// The bound of the poll that delivered the held entry, never extended.
@@ -349,7 +351,8 @@ impl Supervisor {
     /// still pending, name both calls, whether they come from different
     /// processes and why the entry was not held (#520). `early` marks the
     /// overlay checks that run before the hold can be considered (getcwd,
-    /// directory-listing duplication, shared-mapping registration, fstatfs).
+    /// directory-listing duplication, shared-mapping registration); fstatfs
+    /// on a routed descriptor is held like a binding entry, so it is not one.
     /// Only runs with routed storage and NFS persistence get the detail; the
     /// refusal itself is unchanged.
     fn name_pending_pair(
@@ -482,7 +485,17 @@ impl Supervisor {
         }
         self.dispatch(event)?;
         self.service_renewal()?;
-        self.namespace.set_routed_request(held.routing)?;
+        let Some(routing) = held.routing else {
+            let mut registers = held.registers;
+            return self.filesystem_query(
+                held.task,
+                held.thread,
+                &mut registers,
+                &held.context,
+                &held.operation,
+            );
+        };
+        self.namespace.set_routed_request(routing)?;
         self.finish_entry(
             held.task,
             held.thread,
@@ -1698,7 +1711,7 @@ impl Supervisor {
                     registers,
                     operation,
                     context,
-                    routing,
+                    routing: Some(routing),
                     mutation,
                     stat_buffer,
                     end,
@@ -2391,6 +2404,27 @@ impl Supervisor {
                 let Some(binding) = state.filesystem.clone() else {
                     return self.deny_to_tracee(thread, registers, umbra_core::Errno(45));
                 };
+                // Another process's measured stat still waits for its kernel
+                // return, so the query below would be refused. Hold this
+                // fstatfs until that return, as the binding holds other
+                // entries (#520).
+                if let Some(end) = self.hold_end(task) {
+                    if Instant::now() >= end {
+                        return Err(held_refusal("bound expired"));
+                    }
+                    self.held_stat = Some(HeldStat {
+                        task,
+                        thread,
+                        registers: registers.clone(),
+                        operation: operation.clone(),
+                        context: context.clone(),
+                        routing: None,
+                        mutation: false,
+                        stat_buffer: None,
+                        end,
+                    });
+                    return Ok(());
+                }
                 binding
             }
             _ => umbra_core::FilesystemBinding::overlay(self.state.run_id),
@@ -2434,7 +2468,12 @@ impl Supervisor {
         let reply = match self
             .namespace
             .filesystem_metadata(context, operation, token.clone())
-            .map_err(|refusal| self.name_pending_pair(refusal, task, registers, true))?
+            .map_err(|refusal| {
+                // An fstatfs is considered for the hold, so its refusal names
+                // the hold's rule (#520).
+                let early = !matches!(operation, FsOp::FstatFs { .. });
+                self.name_pending_pair(refusal, task, registers, early)
+            })?
         {
             Ok(reply) => reply,
             Err(errno) => {
@@ -3570,7 +3609,7 @@ mod tests {
             registers: stat_registers(470, 0),
             operation: stat_at(DirRef::Cwd),
             context,
-            routing: RoutedRequest::default(),
+            routing: Some(RoutedRequest::default()),
             mutation: false,
             stat_buffer: None,
             end,
