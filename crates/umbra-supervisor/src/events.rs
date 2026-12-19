@@ -3550,8 +3550,8 @@ mod tests {
             }
             Ok(())
         }
-        fn copyout_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
-            panic!("unexpected syscall copyout in this test")
+        fn copyout_memory(&mut self, task: TaskId, addr: u64, bytes: &[u8]) -> Result<()> {
+            self.write_memory(task, addr, bytes)
         }
         fn registers(&mut self, _: ThreadId) -> Result<RegisterSet> {
             unreachable!()
@@ -3640,6 +3640,7 @@ mod tests {
             routed,
             OperationOutcome::Success { return_value: 4097 },
             false,
+            None,
         )
     }
     fn pace_answer(
@@ -3647,6 +3648,7 @@ mod tests {
         routed: bool,
         outcome: OperationOutcome,
         fail_write: bool,
+        offset: Option<u64>,
     ) -> Vec<usize> {
         let mut s = supervisor();
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3666,7 +3668,7 @@ mod tests {
             FsOp::Read {
                 fd: TracedFd(4096),
                 length: 4097,
-                offset: None,
+                offset,
             },
             context,
             false,
@@ -3686,7 +3688,8 @@ mod tests {
                 abi,
                 true,
                 OperationOutcome::Success { return_value: 0 },
-                false
+                false,
+                None
             ),
             [0]
         );
@@ -3695,7 +3698,8 @@ mod tests {
                 abi,
                 true,
                 OperationOutcome::Failure(umbra_core::Errno(14)),
-                false
+                false,
+                None
             ),
             [0]
         );
@@ -3704,9 +3708,20 @@ mod tests {
                 abi,
                 true,
                 OperationOutcome::Success { return_value: 4097 },
-                true
+                true,
+                None
             ),
             [4097]
+        );
+        assert_eq!(
+            pace_answer(
+                abi,
+                true,
+                OperationOutcome::Success { return_value: 4097 },
+                false,
+                Some(0)
+            ),
+            [4097, 4097]
         );
         for abi in ["darwin-arm64-abi-v2", "other"] {
             assert_eq!(pace_dispatch(abi, true), [4097, 4097]);
