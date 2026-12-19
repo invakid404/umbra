@@ -34,6 +34,11 @@ It links no backend and selects none: storage,
 journal, platform and agent arrive as contracts, and backend choice stays in
 registry descriptors.
 
+For a successful sequential read over routed NFS with `darwin-arm64-abi-v1`,
+the supervisor sends only the outcome to `emulate_result` after all writes
+succeed. The bytes are already in the program's buffer. A failed write stops
+before that register request. Positioned reads keep the full answer.
+
 Routed children inherit the directory identity captured at launch or a
 successful directory change. The supervisor uses checked copyout for `getcwd`
 before any transaction, so an invalid address leaves no pending operation.

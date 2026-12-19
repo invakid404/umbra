@@ -138,6 +138,12 @@ new resolutions are blocked while a transaction is pending.
   `FsOp` has no buffer address or native directory layout, so this boundary must be
   supplied by the caller's ABI adapter. Darwin refills include `.` and `..`
   and return bytes; bulk attribute reads return a record count.
+  A fresh routed NFS refill uses the last listed entry for each visible name,
+  with store entries taking precedence. Store files still go through the logical
+  link index. A later replacement does not change the saved kind, identity or
+  file link count, even for a bulk read through a duplicate. Directories have
+  no bulk link count. A fresh bulk listing still looks up each child. Each call
+  checks the directory binding, including at EOF.
   The overlay checks output bounds and whole
   entry progress, retains a snapshot per open in the process, and advances it
   only after observed success and commit. Duplicates share the remainder,
