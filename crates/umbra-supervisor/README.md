@@ -488,6 +488,11 @@ before the image changes. The supervisor still checks the run's view and
 accounts for children. Neither form of spawn gets this repair. If the new
 image lacks the interposer, the loaded-image check stops the run.
 
+Proof 1 enables `descriptor-work` for the CLI and the raw storage provider.
+The supervisor marks entry, prepare, exit, commit and writer renewal in the
+test's `UMBRA_DESCRIPTOR_WORK` file. The test joins stops by operation ID
+and excludes renewals when counting provider registrations.
+
 **The ordering contract a shared position depends on.** A routed operation reads
 the position at its entry and advances it at its exit, after the outcome is
 observed, so nothing may be dispatched between the two. The macOS backend

@@ -394,13 +394,21 @@ Refusals rather than wrong answers, in every case the engine cannot represent:
   attribute bitmap is the layout of the reply, but a descriptor umbra does not
   own is none of umbra's business, and refusing before that test regressed
   `ls -l` on the rewrite-backed registries from exit 0 to a stopped run.
-- A descriptor is bound to a logical *path* and re-resolved for object operations,
-  so `unlink` or `rename` of an open file is not representable. This is the
+- Routed NFS close uses the binding even after rename, replacement or removal.
+  Only successful commit retires it. Read, seek and fstat reuse a successful
+  absolute path walk for the same task, image, descriptor, object, root and
+  name. They still check the final object. Any potentially mutating prepare
+  invalidates walks, even if it later fails or aborts.
+  The supervisor is the only writer to the run's store. A base name changed
+  outside the run between calls is invisible to the saved walk until the
+  next name change in the run. Native descriptors also ignore such renames.
+  After invalidation the logical *path* can be missing or name a replacement;
+  read, seek and fstat do not reliably follow the original object. This is the
   handle-based-`Storage` gap `docs/design/syscall-matrix.md` records.
   `GetDescriptorFlags` reads the descriptor-local bit without re-resolving that
   path.
 
-`umbra-overlay` carries four cargo features, `mutation-probe-read`,
+`umbra-overlay` carries four mutation features, `mutation-probe-read`,
 `mutation-probe-write`, `mutation-probe-fstat` and `mutation-probe-dircache`.
 The first two break one routing direction each; `mutation-probe-fstat` answers a
 virtual descriptor `EBADF` instead of the emulated metadata, which is what the
@@ -1027,6 +1035,12 @@ executable regular-file MVP, not complete POSIX coverage.
 
 <!-- memoria:section id="validation" files="src/engine/tests.rs src/engine/tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Validation
+
+`cargo test -p umbra-overlay --lib -- routed_close_ routed_guard_` uses
+the in-process fixture. Close must issue no requests even after a parent
+move, and abort must keep the directory cursor. Read, fstat and seek share
+one walk until a possible mutation. The tests check the next walk and its
+answers after copy-up, moves, replacement, removal and recreation.
 
 `cargo test -p umbra-overlay --lib routed_fchmod` requires `EPERM` without
 copy-up for a different owner and refuses recovery after an interrupted

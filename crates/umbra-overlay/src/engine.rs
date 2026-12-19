@@ -2326,8 +2326,7 @@ impl Overlay {
         let Some(logical) = state.logical_path.clone() else {
             return Ok(Err(ResolvedAction::Deny(Errno(9))));
         };
-        // Re-resolved every time rather than cached as a `StoragePath`, and this
-        // is where a descriptor bound to a *name* rather than a handle shows: an
+        // Reusing a successful walk still binds a *name*, not a handle: an
         // operation on a descriptor whose name no longer resolves is refused,
         // where POSIX would have kept serving the object. Fixing that needs
         // handle-based `Storage` operations the surface does not have -- see
@@ -2702,6 +2701,8 @@ impl Overlay {
         operation: &FsOp,
         fd: TracedFd,
     ) -> Result<ResolvedAction> {
+        // Close uses the path only to fill the non-mutating plan. A moved
+        // parent must not prevent release of an already open descriptor.
         let direct = if self.routed_chdir && self.routed()? {
             context
                 .fds
