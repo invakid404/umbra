@@ -2473,8 +2473,7 @@ impl Supervisor {
                 // the hold's rule (#520).
                 let early = !matches!(operation, FsOp::FstatFs { .. });
                 self.name_pending_pair(refusal, task, registers, early)
-            })?
-        {
+            })? {
             Ok(reply) => reply,
             Err(errno) => {
                 self.filesystem_queries.clear();
@@ -3812,7 +3811,10 @@ mod tests {
         let mut state = bound_fd(b"/seed.txt");
         state.filesystem = Some(FilesystemBinding::overlay(RunId(Uuid::from_u128(1))));
         open_routed(s, task(2), fd, state);
-        (FsOp::FstatFs { fd }, s.process(task(2)).unwrap().context.clone())
+        (
+            FsOp::FstatFs { fd },
+            s.process(task(2)).unwrap().context.clone(),
+        )
     }
 
     #[test]
@@ -3830,7 +3832,10 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         let held = s.held_stat.as_ref().expect("the fstatfs is held");
         assert_eq!((held.task, held.thread, held.end), (task(2), thread, end));
-        assert!(matches!(held.operation, FsOp::FstatFs { fd: TracedFd(4096) }));
+        assert!(matches!(
+            held.operation,
+            FsOp::FstatFs { fd: TracedFd(4096) }
+        ));
         // The bound of the poll that delivered it is never extended.
         let (mut s, _, _) = held_stat(end);
         s.held_stat = None;
