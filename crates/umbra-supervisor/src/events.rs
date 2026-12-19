@@ -38,16 +38,18 @@ struct TaskMemory<'a> {
 
 /// A second process's routed entry, of any call, held at the overlay binding
 /// while another process's rewritten path stat still waits for its kernel
-/// return (#520).
-/// Its handling resumes from that binding, once, after the first stat's
-/// matching return has been handled.
+/// return (#520), or its fstatfs on a routed descriptor held before the
+/// filesystem query.
+/// Its handling resumes from that binding (or that query), once, after the
+/// first stat's matching return has been handled.
 pub(super) struct HeldStat {
     task: TaskId,
     thread: ThreadId,
     registers: umbra_core::RegisterSet,
     operation: FsOp,
     context: ProcessContext,
-    routing: umbra_core::RoutedRequest,
+    /// `None` for a held fstatfs, which resumes in the filesystem query.
+    routing: Option<umbra_core::RoutedRequest>,
     mutation: bool,
     stat_buffer: Option<umbra_core::RoutedInput<umbra_core::IoBuffer>>,
     /// The bound of the poll that delivered the held entry, never extended.
@@ -349,7 +351,8 @@ impl Supervisor {
     /// still pending, name both calls, whether they come from different
     /// processes and why the entry was not held (#520). `early` marks the
     /// overlay checks that run before the hold can be considered (getcwd,
-    /// directory-listing duplication, shared-mapping registration, fstatfs).
+    /// directory-listing duplication, shared-mapping registration); fstatfs
+    /// on a routed descriptor is held like a binding entry, so it is not one.
     /// Only runs with routed storage and NFS persistence get the detail; the
     /// refusal itself is unchanged.
     fn name_pending_pair(
@@ -387,13 +390,15 @@ impl Supervisor {
     }
 
     /// The pending call a hold may wait behind (#520):
-    /// fstatat64(AT_FDCWD, path, buf, 0), not a mutation, in a run with
-    /// routed storage and NFS persistence. Its caller also requires a kernel
-    /// rewrite and no descriptor effect. Local development with interposition
-    /// also has a descriptor floor, so the floor alone is not enough. A wider
-    /// pending case (any stat, any directory argument and flags) ended a
-    /// routed Codex run earlier, at a refusal that was not reproduced, so it
-    /// was withdrawn.
+    /// fstatat64(AT_FDCWD, path, buf, flags) with flags 0 or
+    /// AT_SYMLINK_NOFOLLOW (0x20), not a mutation, in a run with routed
+    /// storage and NFS persistence. Both flag values were measured in routed
+    /// Codex runs. Its caller also requires a kernel rewrite and no
+    /// descriptor effect. Local development with interposition also has a
+    /// descriptor floor, so the floor alone is not enough. A wider pending
+    /// case (any stat, any directory argument and flags) ended a routed Codex
+    /// run earlier, at a refusal that was not reproduced, so it was
+    /// withdrawn; a stat relative to a directory descriptor stays outside.
     fn measured_stat(
         &self,
         mutation: bool,
@@ -410,7 +415,7 @@ impl Supervisor {
                 }
             )
             && darwin_word(registers, 16) == Some(470)
-            && darwin_word(registers, 3) == Some(0)
+            && matches!(darwin_word(registers, 3), Some(0 | 0x20))
     }
 
     /// The bound to hold an entry from `task` to (#520), if it is held:
@@ -480,7 +485,17 @@ impl Supervisor {
         }
         self.dispatch(event)?;
         self.service_renewal()?;
-        self.namespace.set_routed_request(held.routing)?;
+        let Some(routing) = held.routing else {
+            let mut registers = held.registers;
+            return self.filesystem_query(
+                held.task,
+                held.thread,
+                &mut registers,
+                &held.context,
+                &held.operation,
+            );
+        };
+        self.namespace.set_routed_request(routing)?;
         self.finish_entry(
             held.task,
             held.thread,
@@ -1696,7 +1711,7 @@ impl Supervisor {
                     registers,
                     operation,
                     context,
-                    routing,
+                    routing: Some(routing),
                     mutation,
                     stat_buffer,
                     end,
@@ -2389,6 +2404,27 @@ impl Supervisor {
                 let Some(binding) = state.filesystem.clone() else {
                     return self.deny_to_tracee(thread, registers, umbra_core::Errno(45));
                 };
+                // Another process's measured stat still waits for its kernel
+                // return, so the query below would be refused. Hold this
+                // fstatfs until that return, as the binding holds other
+                // entries (#520).
+                if let Some(end) = self.hold_end(task) {
+                    if Instant::now() >= end {
+                        return Err(held_refusal("bound expired"));
+                    }
+                    self.held_stat = Some(HeldStat {
+                        task,
+                        thread,
+                        registers: registers.clone(),
+                        operation: operation.clone(),
+                        context: context.clone(),
+                        routing: None,
+                        mutation: false,
+                        stat_buffer: None,
+                        end,
+                    });
+                    return Ok(());
+                }
                 binding
             }
             _ => umbra_core::FilesystemBinding::overlay(self.state.run_id),
@@ -2432,8 +2468,12 @@ impl Supervisor {
         let reply = match self
             .namespace
             .filesystem_metadata(context, operation, token.clone())
-            .map_err(|refusal| self.name_pending_pair(refusal, task, registers, true))?
-        {
+            .map_err(|refusal| {
+                // An fstatfs is considered for the hold, so its refusal names
+                // the hold's rule (#520).
+                let early = !matches!(operation, FsOp::FstatFs { .. });
+                self.name_pending_pair(refusal, task, registers, early)
+            })? {
             Ok(reply) => reply,
             Err(errno) => {
                 self.filesystem_queries.clear();
@@ -3568,7 +3608,7 @@ mod tests {
             registers: stat_registers(470, 0),
             operation: stat_at(DirRef::Cwd),
             context,
-            routing: RoutedRequest::default(),
+            routing: Some(RoutedRequest::default()),
             mutation: false,
             stat_buffer: None,
             end,
@@ -3624,11 +3664,13 @@ mod tests {
         s.budget.as_mut().unwrap().routed_chdir = true;
         let registers = stat_registers(470, 0);
         assert!(s.measured_stat(false, &stat_at(DirRef::Cwd), &registers));
+        // No-follow (0x20) is measured too (#520).
+        assert!(s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x20)));
         // Every other call shape stays outside.
         assert!(!s.measured_stat(true, &stat_at(DirRef::Cwd), &registers));
         assert!(!s.measured_stat(false, &stat_at(DirRef::Fd(TracedFd(3))), &registers));
         assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(469, 0)));
-        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x20)));
+        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x10)));
         assert!(!s.measured_stat(false, &FsOp::Close { fd: TracedFd(4096) }, &registers));
     }
 
@@ -3760,6 +3802,208 @@ mod tests {
             assert_held_refusal(&s, result, reason);
             assert_eq!(s.operations.get(&owner), Some(&id));
         }
+    }
+
+    /// Task 2 has a routed descriptor with a filesystem binding.
+    fn routed_fstatfs(s: &mut Supervisor) -> (FsOp, ProcessContext) {
+        s.budget = Some(routed_budget(100));
+        let fd = TracedFd(4096);
+        let mut state = bound_fd(b"/seed.txt");
+        state.filesystem = Some(FilesystemBinding::overlay(RunId(Uuid::from_u128(1))));
+        open_routed(s, task(2), fd, state);
+        (
+            FsOp::FstatFs { fd },
+            s.process(task(2)).unwrap().context.clone(),
+        )
+    }
+
+    #[test]
+    fn held_stat_holds_a_routed_fstatfs() {
+        // Another process's fstatfs on a routed descriptor waits behind the
+        // measured stat instead of meeting the overlay's early refusal (#520).
+        let end = Instant::now() + Duration::from_secs(60);
+        let (mut s, _, _) = held_stat(end);
+        s.held_stat = None;
+        s.poll_end = Some(end);
+        let (operation, context) = routed_fstatfs(&mut s);
+        let mut registers = stat_registers(346, 0);
+        let thread = ThreadId(task(2).0);
+        let result = s.filesystem_query(task(2), thread, &mut registers, &context, &operation);
+        assert!(result.is_ok(), "{result:?}");
+        let held = s.held_stat.as_ref().expect("the fstatfs is held");
+        assert_eq!((held.task, held.thread, held.end), (task(2), thread, end));
+        assert!(matches!(
+            held.operation,
+            FsOp::FstatFs { fd: TracedFd(4096) }
+        ));
+        // The bound of the poll that delivered it is never extended.
+        let (mut s, _, _) = held_stat(end);
+        s.held_stat = None;
+        s.poll_end = Some(Instant::now() - Duration::from_millis(1));
+        let (operation, context) = routed_fstatfs(&mut s);
+        let result = s.filesystem_query(task(2), thread, &mut registers, &context, &operation);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("pending stat: bound expired"), "{error}");
+        assert!(s.held_stat.is_none());
+    }
+
+    #[test]
+    fn held_stat_fstatfs_keeps_the_refusals() {
+        // A held fstatfs keeps #524's refusals before it is released.
+        for (expired, event, reason) in [
+            (false, None, "wrong return"),
+            (
+                false,
+                Some(TraceEvent::SyscallEntry {
+                    task: task(1),
+                    thread: ThreadId(task(1).0),
+                    registers: stat_registers(3, 0),
+                }),
+                "third entry",
+            ),
+            (true, None, "bound expired"),
+        ] {
+            let end = if expired {
+                Instant::now() - Duration::from_millis(1)
+            } else {
+                Instant::now() + Duration::from_secs(60)
+            };
+            let (mut s, owner, id) = held_stat(end);
+            let held = s.held_stat.as_mut().unwrap();
+            held.registers = stat_registers(346, 0);
+            held.operation = FsOp::FstatFs { fd: TracedFd(4096) };
+            let event = event.unwrap_or(if expired {
+                owner_return(owner)
+            } else {
+                TraceEvent::SyscallExit {
+                    task: task(1),
+                    thread: ThreadId(task(8).0),
+                    outcome: OperationOutcome::Success { return_value: 0 },
+                }
+            });
+            let result = s.handle_event(event);
+            assert_held_refusal(&s, result, reason);
+            assert_eq!(s.operations.get(&owner), Some(&id));
+        }
+    }
+
+    /// A namespace that counts filesystem queries and answers each one with
+    /// the overlay's pending-operation refusal, or with a marker error.
+    struct CountedQuery(Arc<std::sync::atomic::AtomicUsize>, bool);
+    impl NamespaceResolver for CountedQuery {
+        fn resolve(&mut self, _: &ProcessContext, _: &FsOp) -> Result<ResolvedAction> {
+            unreachable!()
+        }
+    }
+    impl NamespaceSession for CountedQuery {
+        fn filesystem_metadata_capabilities(&self) -> &'static [&'static str] {
+            &[umbra_core::capabilities::NAMESPACE_FILESYSTEM_METADATA_V1]
+        }
+        fn filesystem_metadata(
+            &mut self,
+            _: &ProcessContext,
+            _: &FsOp,
+            _: FilesystemQueryToken,
+        ) -> Result<std::result::Result<FilesystemReply, Errno>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(if self.1 {
+                error(
+                    ErrorKind::InvalidState,
+                    "overlay",
+                    "transaction pending or recovery required",
+                )
+            } else {
+                error(ErrorKind::Io, "test.provider", "query reached")
+            })
+        }
+        fn prepare(&mut self, _: OperationId, _: &ResolvedAction) -> Result<PreparedAction> {
+            unreachable!()
+        }
+        // The owner's measured stat completes before the held fstatfs.
+        fn observe_result(&mut self, _: OperationId, _: &OperationOutcome) -> Result<()> {
+            Ok(())
+        }
+        fn commit(&mut self, operation_id: OperationId) -> Result<CommitReceipt> {
+            Ok(CommitReceipt {
+                operation_id,
+                sequence: umbra_core::Sequence(1),
+            })
+        }
+        fn abort(&mut self, _: OperationId, _: &AbortReason) -> Result<()> {
+            unreachable!()
+        }
+        fn checkpoint(&mut self, _: &CheckpointRequest) -> Result<Checkpoint> {
+            unreachable!()
+        }
+    }
+
+    fn counted_query(s: &mut Supervisor, refuse: bool) -> Arc<std::sync::atomic::AtomicUsize> {
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        s.platform.abi = Box::new(FilesystemFault(0, None));
+        s.namespace = crate::namespace_owner::NamespaceOwner::Unmanaged(Box::new(CountedQuery(
+            queries.clone(),
+            refuse,
+        )));
+        queries
+    }
+
+    #[test]
+    fn held_stat_releases_a_held_fstatfs_once() {
+        // The owner's matching return releases a held fstatfs once, into the
+        // filesystem query it was held before (#520).
+        let end = Instant::now() + Duration::from_secs(60);
+        let (mut s, owner, _) = held_stat(end);
+        s.held_stat = None;
+        s.poll_end = Some(end);
+        let (operation, context) = routed_fstatfs(&mut s);
+        let mut registers = stat_registers(346, 0);
+        let thread = ThreadId(task(2).0);
+        let queries = counted_query(&mut s, false);
+        s.filesystem_query(task(2), thread, &mut registers, &context, &operation)
+            .unwrap();
+        assert!(s.held_stat.is_some());
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 0);
+        s.platform.control = Box::new(ReadsRegisters(stat_registers(346, 0)));
+        let error = s.handle_event(owner_return(owner)).unwrap_err().to_string();
+        assert!(error.contains("query reached"), "{error}");
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(s.held_stat.is_none() && s.stat_owner.is_none());
+    }
+
+    #[test]
+    fn held_stat_fstatfs_behind_a_descriptor_stat_names_the_rule() {
+        // Behind a stat relative to a directory descriptor, another process's
+        // fstatfs is not held; its refusal at the query names the hold's rule,
+        // not "before the hold" (#520).
+        let end = Instant::now() + Duration::from_secs(60);
+        let (mut s, owner, id) = held_stat(end);
+        s.held_stat = None;
+        s.stat_owner = None;
+        s.poll_end = Some(end);
+        let (operation, context) = routed_fstatfs(&mut s);
+        s.budget.as_mut().unwrap().routed_chdir = true;
+        let stat = FsOp::Stat {
+            dir: DirRef::Fd(TracedFd(4096)),
+            path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
+            follow: false,
+        };
+        let detail = call_detail(&stat, &stat_registers(470, 0x20));
+        s.pending_call = Some((task(1), owner, id, detail));
+        let queries = counted_query(&mut s, true);
+        let mut registers = stat_registers(346, 0);
+        let result = s.filesystem_query(
+            task(2),
+            ThreadId(task(2).0),
+            &mut registers,
+            &context,
+            &operation,
+        );
+        assert_eq!(
+            result.unwrap_err().context,
+            "transaction pending or recovery required; pending call 470 (directory descriptor 4096, flags 0x20), new entry call 346, different processes; outside the held case: the pending call is not the measured stat"
+        );
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(s.held_stat.is_none());
     }
 
     #[test]

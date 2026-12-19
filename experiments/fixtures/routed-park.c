@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -719,7 +720,8 @@ static void selection(const char *name, const char *file, int native) {
 // `_getdirentries` reads the open directory through the traced
 // `__getdirentries64` (344); with `_read` reads the open file through the
 // interposer's read; with `_getcwd` asks for the working directory through
-// the interposer. Each answer is printed the moment its call
+// the interposer; with `_fstatfs` (after the child's no-follow stat) asks
+// for the open file's filesystem through libc's fstatfs (346). Each answer is printed the moment its call
 // returns; then one reap and the ECHILD after it, for comparison with native.
 // libsystem_kernel's own `close`: the stub (`movz x16, #6; svc #0x80`) that
 // dladdr, which is not interposed, names `close`. Under the tracer either
@@ -755,17 +757,17 @@ static void stat_order(const char *c, const char *dest) {
     *slash = 0;
     snprintf(file, sizeof file, "%s/seed.txt", dir);
     int isdir = !!strstr(c, "_dir"), fault = !!strstr(c, "_fault");
-    int nofollow = !strcmp(c, "stat_order_nofollow"), free_case = !!strstr(c, "_free");
+    int nofollow = !strncmp(c, "stat_order_nofollow", 19), free_case = !!strstr(c, "_free");
     int parent_nofollow = !strcmp(c, "stat_order_parent_nofollow");
     int close_case = !!strstr(c, "_close"), nocancel = !!strstr(c, "_nocancel");
     int entries = !!strstr(c, "_getdirentries"), read_case = !!strstr(c, "_read");
     int atfd = !!strstr(c, "_atfd"), access_case = !!strstr(c, "_access");
-    int cwd_case = !!strstr(c, "_getcwd");
+    int cwd_case = !!strstr(c, "_getcwd"), fstatfs_case = !!strstr(c, "_fstatfs");
     if (cwd_case) alarm(50);
     int g = -1, d = -1, p[2], status = -1;
     if (atfd) CHECK((d = open(dir, O_RDONLY | O_DIRECTORY)) >= 0);
-    if (close_case || entries || read_case) alarm(50);
-    if (free_case || close_case || read_case) CHECK((g = open(file, O_RDONLY)) >= 0);
+    if (close_case || entries || read_case || fstatfs_case) alarm(50);
+    if (free_case || close_case || read_case || fstatfs_case) CHECK((g = open(file, O_RDONLY)) >= 0);
     if (entries) CHECK((g = open(dir, O_RDONLY | O_DIRECTORY)) >= 0);
     CHECK(!pipe(p));
     pid_t k = fork();
@@ -818,6 +820,14 @@ static void stat_order(const char *c, const char *dest) {
         CHECK(stub);
         int rc = stub(g), e = rc ? errno : 0;
         fprintf(stderr, "routed: stat_order parent close rc=%d errno=%d\n", rc, e);
+        CHECK(!rc);
+    } else if (fstatfs_case) {
+        // The libc stub the platform traces (fstatfs64, 346). On success the
+        // fixture prints 0 for errno itself, so only the return code is
+        // compared independently, not errno or the filesystem's fields.
+        struct statfs sf;
+        int rc = fstatfs(g, &sf), e = rc ? errno : 0;
+        fprintf(stderr, "routed: stat_order parent fstatfs rc=%d errno=%d\n", rc, e);
         CHECK(!rc);
     } else if (free_case) {
         int rc = fcntl(g, F_GETPATH, name), e = rc ? errno : 0;
