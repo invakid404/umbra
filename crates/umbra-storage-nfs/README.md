@@ -178,8 +178,17 @@ misconfigured export fails fast. Register it via `umbra providers
 <!-- memoria:section id="test-coverage" files="tests/** src/tests.rs src/flush_tests.rs" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Test coverage
 
-`mounted_frame_refusal` requires `StorageUnavailable` for an ordinary temporary
-directory. To check the same proxy after connection without a mount, build
+`mounted_frame_refusal` starts the mounted provider with an ordinary temporary
+directory. The handshake fails at `mount`: `StorageUnavailable` when the
+directory is absent from the mount table, or `NotFound` with `ENOENT` when
+`/sbin/mount` itself is absent.
+
+`mounted_frame_open_run_policy_refusal` uses a controlled peer with `NfsStorage::new`.
+After `Welcome`, it sends a framed `OpenRun` requiring kernel shadow. The mounted
+backend refuses that policy before layout. The test checks `UnsupportedCapability`,
+the operation and the mounted backend's error context in the reply.
+
+For `mounted_frame_control`, which uses the local storage provider, build
 `cargo build -p umbra-storage-local`, set `UMBRA_FRAME_CONTROL` to the absolute
 path of `target/debug/umbra-storage-local`, and run `cargo test -p umbra-storage-nfs
 --test mounted mounted_frame_ -- --show-output`. Without that variable the
@@ -194,15 +203,19 @@ failure. Exposed transport and writeback errors are injected to verify error
 classification and retention. These tests do not qualify server storage or
 exercise NFS wire recovery.
 
-`tests/mounted.rs` contains eight ordinary tests and three automated fault tests
-that are ignored by default. Seven ordinary tests use `UMBRA_TEST_NFS_MOUNT` and
-skip only when it is unset; an explicitly supplied mount that is not writable
-fails the fixture. `absent_mount_rejected_without_creating_it` always runs.
-Ordinary cases:
+`tests/mounted.rs` contains eleven ordinary tests and three automated fault tests
+that are ignored by default. Three ordinary tests always run:
+
+- `absent_mount_rejected_without_creating_it`
+- `mounted_frame_refusal`
+- `mounted_frame_open_run_policy_refusal`
+
+`mounted_frame_control` returns early without `UMBRA_FRAME_CONTROL`. The other
+seven return early without `UMBRA_TEST_NFS_MOUNT`; an explicitly supplied
+mount that is not writable fails the fixture:
 
 - `flush_external_writes_reports_kernel_boundary_and_rechecks_repeated_key`
 - `open_run_qualifies_a_new_backend_after_mount_validation`
-- `absent_mount_rejected_without_creating_it`
 - `provider_protocol_handshake_and_crud`
 - `crud_bytes_pagination_and_durability`
 - `containment_nofollow_and_request_bounds`

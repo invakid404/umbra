@@ -1644,7 +1644,7 @@ jobs:
           cargo build -p umbra-storage-local
           export UMBRA_FRAME_CONTROL="$PWD/target/debug/umbra-storage-local"
           cargo test -p umbra-storage-nfs --test mounted -- mounted_frame_ absent_mount_rejected --show-output --test-threads=1 | tee "$output"
-          for case in mounted_frame_refusal mounted_frame_control absent_mount_rejected_without_creating_it; do
+          for case in mounted_frame_refusal mounted_frame_open_run_policy_refusal mounted_frame_control absent_mount_rejected_without_creating_it; do
             grep -Fx "test $case ... ok" "$output"
           done
           grep -Fx 'routed: controlled storage proxy verified' "$output"
