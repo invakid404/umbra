@@ -324,11 +324,9 @@ fn compare(cases: &[&str], name: &str) {
                     assert_eq!(counts, [1, 16]);
                     assert_eq!(counts[1] - counts[0], 15, "marker delta {counts:?}");
                 } else {
-                    // One root check and two checks per component, then a fresh lookup.
-                    let depth = workspace.components().count(); // replace leading slash with base128
-                    let mut expected = [3 * depth + 2; 7];
-                    expected[0] = 128;
-                    assert_eq!(counts, expected);
+                    // The refill checks 128 child markers. On each continuation
+                    // the base directory is checked again; only the root needs NFS.
+                    assert_eq!(counts, [128, 1, 1, 1, 1, 1, 1]);
                 }
             }
             #[cfg(feature = "descriptor-work")]

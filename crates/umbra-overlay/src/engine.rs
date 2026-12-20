@@ -737,6 +737,12 @@ pub struct Overlay {
     // Only this supervisor writes the run's store. A changed base prefix
     // or link may go unnoticed until the next prepare that can change names.
     name_generation: u64,
+    // Root keys are absent shadow objects; Control keys are absent whiteout
+    // markers. Never retain a positive stat, base answer or link decision.
+    prefix_misses: std::collections::HashSet<StoragePath>,
+    prefix_scope: Option<(RunBinding, WriterId, LeaseEpoch, BytePath, u64)>,
+    checking_prefixes: bool,
+    planned_prefix_open: bool,
     last_base_read: Option<BaseRead>,
     // Staged through prepare and observation; only commit can publish it.
     planned_base_read: Option<BaseRead>,
@@ -1069,6 +1075,7 @@ impl Overlay {
                 }
             }
         }
+        self.clear_prefixes();
         self.config = None;
         self.base = None;
         cleanup?;
@@ -1112,6 +1119,10 @@ impl Overlay {
             routed_stat: None,
             routed_cwd: None,
             name_generation: 0,
+            prefix_misses: Default::default(),
+            prefix_scope: None,
+            checking_prefixes: false,
+            planned_prefix_open: false,
             last_base_read: None,
             planned_base_read: None,
             walks: BTreeMap::new(),
@@ -1170,9 +1181,74 @@ impl Overlay {
     fn base(&mut self) -> &mut dyn Base {
         self.base.as_mut().expect("bound base").as_mut()
     }
+    fn clear_prefixes(&mut self) {
+        self.prefix_misses.clear();
+        self.prefix_scope = None;
+        self.planned_prefix_open = false;
+    }
+
+    fn prefix_writer_matches(&self) -> bool {
+        let (Some((binding, writer, epoch, _, generation)), Some(config)) =
+            (&self.prefix_scope, &self.config)
+        else {
+            return false;
+        };
+        *generation == self.name_generation
+            && binding == &config.binding
+            && binding.run_id == config.context.run_id
+            && binding.run_id == config.lease.run_id
+            && binding
+                .admitted_writer
+                .as_ref()
+                .is_none_or(|id| id == writer)
+            && writer == &config.lease.writer_id
+            && *epoch == config.lease.epoch
+            && Some(*epoch) == config.context.writer_epoch
+    }
+
+    fn start_prefixes(&mut self, root: &BytePath) -> bool {
+        #[cfg(feature = "descriptor-work")]
+        if std::env::var_os("UMBRA_PREFIX_CONTROL").is_some_and(|v| v == "1") {
+            return false;
+        }
+        if !self.prefix_writer_matches()
+            || self
+                .prefix_scope
+                .as_ref()
+                .is_none_or(|scope| &scope.3 != root)
+        {
+            self.clear_prefixes();
+            let config = self.config.as_ref().expect("idle session");
+            self.prefix_scope = Some((
+                config.binding.clone(),
+                config.lease.writer_id.clone(),
+                config.lease.epoch,
+                root.clone(),
+                self.name_generation,
+            ));
+        }
+        self.prefix_writer_matches()
+    }
+
     fn shadow_stat(&mut self, path: &StoragePath) -> Result<Option<BlobStat>> {
+        self.prefix_stat(path, path.anchor() == StorageAnchor::Root)
+    }
+
+    fn prefix_stat(&mut self, path: &StoragePath, eligible: bool) -> Result<Option<BlobStat>> {
+        let remember =
+            self.checking_prefixes && eligible && (1..=4096).contains(&path.as_bytes().len());
+        if remember && self.prefix_misses.contains(path) {
+            return Ok(None);
+        }
         let context = self.context()?;
-        absent(self.storage.stat(&context, path))
+        let stat = absent(self.storage.stat(&context, path))?;
+        if remember && stat.is_none() {
+            if self.prefix_misses.len() == 4096 {
+                self.prefix_misses.clear();
+            }
+            self.prefix_misses.insert(path.clone());
+        }
+        Ok(stat)
     }
     // Hex-encode each byte component, splitting long encodings to stay below NAME_MAX.
     // A terminal .wh distinguishes a whiteout from directory prefixes.
@@ -1218,8 +1294,10 @@ impl Overlay {
     }
     fn marker_present(&mut self, path: &StoragePath) -> Result<bool> {
         let marker = Self::marker(path)?;
-        let context = self.context()?;
-        if absent(self.storage.stat(&context, &marker))?.is_some() {
+        if self
+            .prefix_stat(&marker, !path.as_bytes().is_empty())?
+            .is_some()
+        {
             // Latch here, the one place a whiteout is ever detected, so no
             // NotFound-shaped resolve — final component or whiteouted
             // ancestor — can miss that a marker is the reason. See the field
@@ -3633,6 +3711,7 @@ impl NamespaceResolver for Overlay {
     }
 
     fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
+        self.planned_prefix_open = false;
         let previous = self.last_base_read.take();
         self.planned_base_read = None;
         // Every attempt consumes the binding, including idle failures and native routes.
@@ -3655,6 +3734,30 @@ impl NamespaceResolver for Overlay {
         self.routed_descriptor = None;
         self.routed_stat = None;
         self.routed_cwd = None;
+        self.checking_prefixes = routed.is_some()
+            && self.routed_chdir
+            && matches!(operation, FsOp::Open { .. } | FsOp::ReadDir { .. })
+            && self.routed()?
+            && self.start_prefixes(&context.root);
+        let result = self.resolve_operation(context, operation, routed, previous, readlink_buffer);
+        self.planned_prefix_open = self.checking_prefixes
+            && result.is_ok()
+            && self.routed_open.is_some()
+            && self.planned.as_ref().is_some_and(|p| !p.mutation);
+        self.checking_prefixes = false;
+        result
+    }
+}
+
+impl Overlay {
+    fn resolve_operation(
+        &mut self,
+        context: &ProcessContext,
+        operation: &FsOp,
+        routed: Option<RoutedRequest>,
+        previous: Option<BaseRead>,
+        readlink_buffer: Option<(u64, u32)>,
+    ) -> Result<ResolvedAction> {
         if routed.is_some() && self.routed()? {
             if let Some(action) = self.routed_device(context, operation)? {
                 return Ok(action);
@@ -4583,6 +4686,7 @@ impl NamespaceSession for Overlay {
     fn set_routed_chdir(&mut self, enabled: bool) {
         self.last_base_read = None;
         self.planned_base_read = None;
+        self.clear_prefixes();
         self.routed_chdir = enabled;
     }
 
@@ -4621,6 +4725,7 @@ impl NamespaceSession for Overlay {
     }
 
     fn bind_routed_start(&mut self, cwd: &BytePath) -> Result<()> {
+        self.clear_prefixes();
         self.routed_start = Some(self.directory_identity(cwd)?);
         Ok(())
     }
@@ -5016,6 +5121,7 @@ impl NamespaceSession for Overlay {
             .extend(config.recovery.pending.iter().map(|p| p.operation_id));
         self.custody = config.recovery.custody.clone();
         self.custody_durable = self.custody.is_some();
+        self.clear_prefixes();
         self.config = Some(config);
         self.base = Some(base);
         self.poisoned = poisoned;
@@ -5091,6 +5197,7 @@ impl NamespaceSession for Overlay {
         operation: OperationId,
         action: &ResolvedAction,
     ) -> Result<PreparedAction> {
+        let prefix_open = std::mem::take(&mut self.planned_prefix_open);
         let candidate = self.planned_base_read.take();
         self.idle()?;
         if matches!(action, ResolvedAction::LocalHost(_)) {
@@ -5123,6 +5230,7 @@ impl NamespaceSession for Overlay {
         // and changes rolled back on abort. No resolution overlaps prepare.
         if plan.mutation {
             self.last_base_read = None;
+            self.clear_prefixes();
             self.name_generation = self.name_generation.wrapping_add(1);
             if self.name_generation == 0 {
                 self.walks.clear();
@@ -5520,7 +5628,11 @@ impl NamespaceSession for Overlay {
             // object's is whatever the shadow assigned it, and a copied-up one's
             // is the copy's, not the base's.
             if let Some((descriptor, flags, logical_path)) = self.routed_open.take() {
-                let (stat, _) = self.lookup(&plan.path)?;
+                self.checking_prefixes =
+                    prefix_open && !plan.mutation && self.prefix_writer_matches();
+                let found = self.lookup(&plan.path);
+                self.checking_prefixes = false;
+                let (stat, _) = found?;
                 self.routed_descriptor = Some((
                     descriptor,
                     FdState {
@@ -5589,6 +5701,7 @@ impl NamespaceSession for Overlay {
         result
     }
     fn observe_result(&mut self, operation: OperationId, result: &OperationOutcome) -> Result<()> {
+        let prefix_open = std::mem::take(&mut self.planned_prefix_open);
         let candidate = self.planned_base_read.take();
         let pending = self.pending_for(operation)?;
         if pending.outcome.is_some() {
@@ -5632,6 +5745,7 @@ impl NamespaceSession for Overlay {
         Ok(())
     }
     fn commit(&mut self, operation: OperationId) -> Result<CommitReceipt> {
+        let prefix_open = std::mem::take(&mut self.planned_prefix_open);
         let candidate = self.planned_base_read.take();
         let pending = self.pending_for(operation)?;
         if !matches!(pending.outcome, Some(OperationOutcome::Success { .. })) {
@@ -6240,6 +6354,7 @@ impl NamespaceSession for Overlay {
                 }
             }
         }
+        self.clear_prefixes();
         self.config = None;
         self.base = None;
         cleanup?;
@@ -6284,6 +6399,7 @@ impl NamespaceSession for Overlay {
         }
         let released = self.storage.release_writer(&lease);
         let closed_run = self.storage.close_run();
+        self.clear_prefixes();
         self.config = None;
         self.base = None;
         self.poisoned = true;
