@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `Launch` would deserialize a policy with neither field and launch a tracee
 /// that is neither interposed nor descriptor-fenced, which is exactly the
 /// silently-wrong start this number exists to prevent.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Version 4 carries role JSON as text in frame data and successful replies.
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Maximum encoded frame size, checked before allocating a payload.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Default per-request IPC deadline, in milliseconds, when a registry omits
@@ -133,6 +134,7 @@ pub enum Frame {
         /// Id.
         id: u64,
         /// Payload.
+        #[serde(with = "wire")]
         payload: Vec<u8>,
     },
     /// Response.
@@ -140,6 +142,7 @@ pub enum Frame {
         /// Id.
         id: u64,
         /// Result.
+        #[serde(with = "wire::reply")]
         result: Result<Vec<u8>>,
     },
     /// Callback.
@@ -149,6 +152,7 @@ pub enum Frame {
         /// Token.
         token: u64,
         /// Payload.
+        #[serde(with = "wire")]
         payload: Vec<u8>,
     },
     /// Callback result.
@@ -158,6 +162,7 @@ pub enum Frame {
         /// Token.
         token: u64,
         /// Result.
+        #[serde(with = "wire::reply")]
         result: Result<Vec<u8>>,
     },
 }
@@ -215,5 +220,96 @@ mod tests {
     fn a_registry_without_timeout_ms_deserializes_to_the_default_deadline() {
         let registry: ProviderRegistry = serde_json::from_str(r#"{"providers":{}}"#).unwrap();
         assert_eq!(registry.timeout_ms, DEFAULT_TIMEOUT_MS);
+    }
+}
+
+mod wire {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Data<'a> {
+        Text(&'a str),
+        Binary(&'a [u8]),
+    }
+    fn data(bytes: &[u8]) -> Data<'_> {
+        match std::str::from_utf8(bytes) {
+            Ok(text) if !bytes.iter().any(|b| *b < 32) => Data::Text(text),
+            _ => Data::Binary(bytes),
+        }
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Owned {
+        Text(String),
+        Binary(Vec<u8>),
+    }
+    impl Owned {
+        fn bytes(self) -> Vec<u8> {
+            match self {
+                Self::Text(s) => s.into_bytes(),
+                Self::Binary(b) => b,
+            }
+        }
+    }
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
+        data(bytes).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Error> {
+        Owned::deserialize(d).map(Owned::bytes)
+    }
+    pub mod reply {
+        use super::*;
+        pub fn serialize<S: Serializer>(
+            r: &Result<Vec<u8>>,
+            s: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            r.as_deref().map(data).serialize(s)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> std::result::Result<Result<Vec<u8>>, D::Error> {
+            Result::<Owned>::deserialize(d).map(|r| r.map(Owned::bytes))
+        }
+    }
+    #[test]
+    fn frame_byte_fields() {
+        for b in [
+            vec![],
+            (0..=255).collect(),
+            vec![255],
+            vec![0, 10],
+            "α\\\"".as_bytes().to_vec(),
+        ] {
+            for f in [
+                Frame::Request {
+                    id: 1,
+                    payload: b.clone(),
+                },
+                Frame::Response {
+                    id: 1,
+                    result: Ok(b.clone()),
+                },
+                Frame::Callback {
+                    id: 1,
+                    token: 2,
+                    payload: b.clone(),
+                },
+                Frame::CallbackResult {
+                    id: 1,
+                    token: 2,
+                    result: Ok(b.clone()),
+                },
+            ] {
+                let got = match decode::<Frame>(&encode(&f).unwrap()).unwrap() {
+                    Frame::Request { payload, .. } | Frame::Callback { payload, .. } => payload,
+                    Frame::Response { result, .. } | Frame::CallbackResult { result, .. } => {
+                        result.unwrap()
+                    }
+                };
+                assert_eq!(got, b);
+            }
+        }
     }
 }
