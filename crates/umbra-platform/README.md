@@ -231,7 +231,7 @@ before calling a backend. After adoption it delegates launch validation to the
 owning backend, which must consume the capability even when refusing a launch.
 IPC launch remains exclusively the supervised contract path. ABI capability identities
 use `<platform>-<arch>-abi-v<decimal version>`; run composition requires exactly
-one for its negotiated architecture. Protocol version 3 rejects stale providers
+one for its negotiated architecture. Protocol version 4 rejects stale providers
 before decoding the required sandbox policy and rewrite messages.
 
 <!-- memoria:section id="data-transfers-and-the-iobuffer-seam" files="src/provider.rs src/dirents.rs src/lib.rs" -->

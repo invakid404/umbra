@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Common transport version.
 ///
-/// 2 added the required sandbox launch policy and the rewrite messages. 3 adds
+/// 2 added the required sandbox launch policy and the rewrite messages. 3 added
 /// the platform's `IoBuffer` request -- the buffer binding a routed data
 /// transfer names -- and two fields to `LaunchPolicy`: `interpose` and
 /// `descriptor_limit`. Both are wire-visible, so the version moves with them

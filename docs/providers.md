@@ -144,8 +144,8 @@ the Linux tracer remains a stub. The file journal supports the routed lifecycle;
 agent workflow qualification remains separate. Environment-gated
 fixture and mounted-NFS tests require explicit executed verdicts for qualification.
 
-The common transport is version 3. Installation descriptors must set
-`protocol_version` to 3; an older peer is refused during handshake rather than at
+The common transport is version 4. Installation descriptors must set
+`protocol_version` to 4; an older peer is refused during handshake rather than at
 decoding a message it does not know. Version 2 added the required sandbox launch
 policy and the rewrite messages; version 3 added the platform's `IoBuffer`
 request and the `interpose` and `descriptor_limit` fields of the launch policy,
@@ -153,11 +153,18 @@ both of which a version-2 provider would deserialize as absent -- launching a
 tracee that is neither interposed nor descriptor-fenced, which is exactly the
 silently-wrong start the version exists to prevent.
 
+Version 4 carries request and callback payloads and successful replies as JSON
+strings for UTF-8 bytes without C0 controls. Other bytes use arrays of numbers.
+Errors retain their structured fields. Upgrade both peers and their descriptors
+together. The 32 MiB limit applies to encoded frames, so more data can fit;
+the inner message and storage limits still apply. The change does not alter
+journal records or the format of an existing run.
+
 Platform clients require `bounded-event-poll-v1` and
 `platform.shutdown-ledger.v1` before Launch. `PollEvent`
 requests bound the wait to at most 100ms and a quarter of the registry deadline;
-Idle lets the supervisor renew the writer before re-issuing. Common protocol
-version 3 and legacy NextEvent/Event messages remain unchanged. The macOS
+Idle lets the supervisor renew the writer before re-issuing. Legacy
+NextEvent/Event messages remain unchanged. The macOS
 session watchdog is an independent opt-in absolute limit, and its 1ms debugger-read
 floor means tiny registry timeouts can still fail closed.
 
@@ -170,7 +177,7 @@ managed path, the cleanup owner collects the provider and sends the collection
 evidence; an RPC disconnect alone cannot authorize completion. The supervisor
 requires both closure and collection before recording durable completion.
 Older providers lacking the shutdown capability are refused before launch;
-common protocol version 3 and the journal format remain unchanged.
+the shutdown capability does not change the journal format.
 
 ## Root launch streams
 

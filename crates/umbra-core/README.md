@@ -189,13 +189,15 @@ version does move for a change to the *transport's* request or launch shapes,
 which is what took it to 3 below.
 
 `provider` contains runtime registry descriptors, JSON encoding and bounded private
-Unix transport primitives. Common protocol version 3 requires current installation
+Unix transport primitives. Common protocol version 4 requires current installation
 descriptors and rejects older peers before sandbox/rewrite request decoding. Version
-2 added the sandbox launch policy and the rewrite messages; version 3 adds the
+2 added the sandbox launch policy and the rewrite messages; version 3 added the
 platform's `IoBuffer` request and the two `LaunchPolicy` fields below. Both are
 wire-visible, so the number moves with them rather than after them: a version-2
 platform provider handed a version-3 `Launch` would deserialize a policy with
 neither field and launch a tracee that is neither interposed nor descriptor-fenced.
+Version 4 encodes role bytes as text when they are UTF-8 without C0 controls,
+otherwise as a byte array. The 32 MiB bound counts encoded bytes at each layer.
 Role-specific schemas, proxies and dispatch belong in the
 five trait crates. Runtime executable paths/options never belong in checkpoint identity.
 `provider::accept_connection` exposes the same identity/role/version/capability
@@ -321,7 +323,7 @@ retains the native host view; no path/descriptor equality or host-mount isolatio
 is promised.
 
 `PLATFORM_BOUNDED_EVENT_POLL_V1` names the platform's bounded Event/Idle exchange.
-It is a role capability under common protocol version 3, not a change to common
+It is a role capability under common protocol version 4, not a change to common
 framing or the registry timeout. The role request/response remains in
 `umbra-platform`; legacy NextEvent encodings are retained.
 
