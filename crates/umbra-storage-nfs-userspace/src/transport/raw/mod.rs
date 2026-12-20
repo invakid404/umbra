@@ -855,7 +855,12 @@ mod copy_work {
     use umbra_core::*;
     use umbra_storage::Storage;
     use uuid::Uuid;
-    thread_local! {static EVENTS:std::cell::RefCell<Option<Vec<(u64,usize,&'static str)>>> =const{std::cell::RefCell::new(None)};}
+
+    type Event = (u64, usize, &'static str);
+    thread_local! {
+        static EVENTS: std::cell::RefCell<Option<Vec<Event>>> = const { std::cell::RefCell::new(None) };
+    }
+
     pub(super) fn observe(id: u64, depth: usize, event: &'static str) {
         EVENTS.with(|events| {
             if let Some(v) = events.borrow_mut().as_mut() {
@@ -942,7 +947,7 @@ mod copy_work {
             let events = EVENTS.with(|e| e.take().unwrap());
             assert_eq!(written, data.len());
             assert_eq!(events.len(), 3 * 49);
-            for group in events.chunks_exact(3) {
+            for &group in events.as_chunks::<3>().0 {
                 let id = group[0].0;
                 assert_eq!(
                     group,
