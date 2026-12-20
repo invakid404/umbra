@@ -323,6 +323,8 @@ impl RawTransport for LibnfsRawTransport {
         let id = slot.id;
         let token = CallToken::new(NonZeroU64::new(id).expect("call ids start at one"));
         self.inflight.insert(id, slot);
+        #[cfg(test)]
+        copy_work::observe(id, self.inflight.len(), "registered");
 
         // --- AfterDispatch: the request is on the wire ----------------------
         match self.consult(FaultPoint::AfterDispatch, op, index, Some(token)) {
@@ -358,6 +360,8 @@ impl RawTransport for LibnfsRawTransport {
         ) {
             if let Some(slot) = self.inflight.get_mut(&id) {
                 slot.dispatch.mark_completed();
+                #[cfg(test)]
+                copy_work::observe(id, self.inflight.len(), "completed");
             }
         }
 
@@ -465,6 +469,8 @@ impl RawTransport for LibnfsRawTransport {
             return Ok(Retirement::new(token, true));
         };
         let drained = self.pump.retire(&mut slot);
+        #[cfg(test)]
+        copy_work::observe(token.get(), self.inflight.len(), "retired");
         // Dropping the slot here is what releases the argument arena, and it
         // happens only after libnfs has been proven to have let the PDU go.
         drop(slot);
@@ -839,5 +845,124 @@ mod tests {
             OpReply::Write(write) => assert_eq!(write.count, 4),
             other => panic!("unexpected {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod copy_work {
+    use crate::storage::{NfsUserspaceConfig, NfsUserspaceStorage, FORMAT_VERSION};
+    use crate::transport::Deadline;
+    use umbra_core::*;
+    use umbra_storage::Storage;
+    use uuid::Uuid;
+
+    type Event = (u64, usize, &'static str);
+    thread_local! {
+        static EVENTS: std::cell::RefCell<Option<Vec<Event>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn observe(id: u64, depth: usize, event: &'static str) {
+        EVENTS.with(|events| {
+            if let Some(v) = events.borrow_mut().as_mut() {
+                v.push((id, depth, event));
+            }
+        });
+    }
+    // Replay the copy loop's WriteAt calls at the storage boundary. Four parent
+    // components give the measured lookup depth. Exclude setup and readback.
+    #[test]
+    fn routed_copy_requests_and_inflight() {
+        let Ok(address) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
+            return;
+        };
+        let (host, port) = address.rsplit_once(':').unwrap();
+        let mut storage = NfsUserspaceStorage::connect(NfsUserspaceConfig {
+            host: host.as_bytes().to_vec(),
+            port: port.parse().unwrap(),
+            export: BytePath::new(b"umbra").unwrap(),
+            run_parent: BytePath::new(b"runs").unwrap(),
+            root_anchor: BytePath::new(b"root").unwrap(),
+            control_anchor: BytePath::new(b"control").unwrap(),
+            deadline: Deadline { millis: 10000 },
+        })
+        .unwrap();
+        let run_id = RunId(Uuid::new_v4());
+        storage
+            .open_run(&OpenRunRequest {
+                run_id,
+                intent: OpenRunIntent::CreateNew,
+                immutable_base: ImmutableBaseContract {
+                    identity: "copy".into(),
+                    fingerprint: vec![1],
+                },
+                policy: StoragePolicy {
+                    read_only: false,
+                    require_strict_remote_persistence: false,
+                    require_kernel_shadow: false,
+                    format_version: FORMAT_VERSION,
+                },
+            })
+            .unwrap();
+        let epoch = storage.admission().unwrap().admitted().epoch();
+        let context = || RequestContext {
+            run_id,
+            operation_id: OperationId(Uuid::new_v4()),
+            idempotency_key: IdempotencyKey(Uuid::new_v4().to_string()),
+            writer_epoch: Some(epoch),
+        };
+        let path = |s: &str| StoragePath::new(StorageAnchor::Root, s.as_bytes()).unwrap();
+        for name in ["a", "a/b", "a/b/c", "a/b/c/d"] {
+            storage
+                .create(
+                    &context(),
+                    &path(name),
+                    &CreateOptions {
+                        kind: CreateKind::Directory,
+                        mode: 0o700,
+                    },
+                )
+                .unwrap();
+        }
+        let file = path("a/b/c/d/large");
+        storage
+            .create(
+                &context(),
+                &file,
+                &CreateOptions {
+                    kind: CreateKind::File,
+                    mode: 0o600,
+                },
+            )
+            .unwrap();
+        let input: Vec<u8> = (16..32).flat_map(|b| vec![b; MAX_IO_BYTES]).collect();
+        let chunk = storage.capabilities().max_io_bytes as usize;
+        assert_eq!(chunk, 1048572);
+        let mut total = 0;
+        let mut chunks = 0;
+        for (i, data) in input.chunks(chunk).enumerate() {
+            EVENTS.with(|e| e.replace(Some(Vec::new())));
+            let written = storage
+                .write_at(&context(), &file, (i * chunk) as u64, data)
+                .unwrap();
+            let events = EVENTS.with(|e| e.take().unwrap());
+            assert_eq!(written, data.len());
+            assert_eq!(events.len(), 3 * 49);
+            for &group in events.as_chunks::<3>().0 {
+                let id = group[0].0;
+                assert_eq!(
+                    group,
+                    [
+                        (id, 1, "registered"),
+                        (id, 1, "completed"),
+                        (id, 0, "retired")
+                    ]
+                );
+                total += 1;
+            }
+            chunks += 1;
+        }
+        assert_eq!((chunks, total), (17, 833));
+        storage.close_run().unwrap();
+        println!("routed: 17 chunks, 833 matched requests, peak 1, remaining 0");
     }
 }

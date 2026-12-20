@@ -1,7 +1,7 @@
 {
   "id": "codex",
   "role": "agent",
-  "protocol_version": 3,
+  "protocol_version": 4,
   "executable": [
     47,
     117,

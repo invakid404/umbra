@@ -1439,6 +1439,13 @@ review the diff.
 
 ## Tests
 
+With the raw fixture above, `cargo test -p umbra-storage-nfs-userspace
+--features transport-raw --lib routed_copy_requests_and_inflight -- --show-output`
+replays the 16 MiB copy writes under four directories. Without
+`UMBRA_NFS_RAW_FIXTURE` it returns early. The routed CI job requires the marker
+for 17 chunks of 49 requests each, with each registration completed and retired
+before the next one. This counts storage work, not elapsed time.
+
 `tests/workflow_evidence.rs` checks the slate CI evidence roots, consumers and
 artifact names against an explicit reference inventory. It evaluates two attempts
 of one run and rejects stale, missing, duplicate or unexpected references. This

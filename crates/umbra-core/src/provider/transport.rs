@@ -1388,6 +1388,113 @@ mod tests {
         );
     }
     #[test]
+    fn frame_refuses_version_three_at_hello() {
+        let (mut client, server) = pair(Duration::from_secs(5));
+        client
+            .send(&Hello {
+                id: "fake".into(),
+                role: "test".into(),
+                version: 3,
+                required_capabilities: Default::default(),
+                options: vec![],
+            })
+            .unwrap();
+        let refused = accept_connection::<()>(server, "fake", "test", |_| {
+            panic!("old peer reached factory")
+        })
+        .err()
+        .unwrap();
+        let reply: Result<Welcome> = client.receive().unwrap();
+        assert_eq!(refused.kind, ErrorKind::ProtocolMismatch);
+        assert_eq!(refused.context, "provider identity/role/version mismatch");
+        assert_eq!(reply.unwrap_err(), refused);
+    }
+
+    #[test]
+    fn frame_encoded_limit() {
+        // A 12 MiB text value used to exceed the outer limit as decimal bytes.
+        for variant in 0..4 {
+            for size in [12 * 1024 * 1024, MAX_FRAME_BYTES] {
+                let payload = vec![b'a'; size];
+                let frame = match variant {
+                    0 => Frame::Request { id: 1, payload },
+                    1 => Frame::Response {
+                        id: 1,
+                        result: Ok(payload),
+                    },
+                    2 => Frame::Callback {
+                        id: 1,
+                        token: 2,
+                        payload,
+                    },
+                    _ => Frame::CallbackResult {
+                        id: 1,
+                        token: 2,
+                        result: Ok(payload),
+                    },
+                };
+                if size == MAX_FRAME_BYTES {
+                    let (mut sender, mut peer) = pair(Duration::from_secs(5));
+                    let e = sender.send(&frame).unwrap_err();
+                    assert_eq!(e.kind, ErrorKind::ProtocolMismatch);
+                    assert_eq!(e.context, "encoded value exceeds frame limit");
+                    assert!(sender.send(&1).is_err());
+                    assert!(peer.receive::<Frame>().is_err());
+                } else {
+                    let encoded = encode(&frame).unwrap();
+                    assert!(encoded.len() < MAX_FRAME_BYTES);
+                    assert!(decode::<Frame>(&encoded).is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_errors_and_malformed_bytes() {
+        let mut failure = UmbraError::new(ErrorKind::Io, "write", "no space");
+        failure.errno = Some(crate::Errno(28));
+        failure.diagnostics = "earlier failure\n".into();
+        for frame in [
+            Frame::Response {
+                id: 7,
+                result: Err(failure.clone()),
+            },
+            Frame::CallbackResult {
+                id: 7,
+                token: 9,
+                result: Err(failure.clone()),
+            },
+        ] {
+            let got: Frame = decode(&encode(&frame).unwrap()).unwrap();
+            match (&frame, got) {
+                (Frame::Response { .. }, Frame::Response { id: 7, result })
+                | (
+                    Frame::CallbackResult { .. },
+                    Frame::CallbackResult {
+                        id: 7,
+                        token: 9,
+                        result,
+                    },
+                ) => assert_eq!(result.unwrap_err(), failure),
+                _ => panic!("wrong error envelope"),
+            }
+        }
+        for bad in ["[256]", "[-1]", "[null]", "{}", "null", "true"] {
+            let mut value = serde_json::to_value(Frame::Request {
+                id: 1,
+                payload: vec![0, 255],
+            })
+            .unwrap();
+            assert_eq!(value["Request"]["payload"], serde_json::json!([0, 255]));
+            value["Request"]["payload"] = serde_json::from_str(bad).unwrap();
+            assert_eq!(
+                decode::<Frame>(&encode(&value).unwrap()).unwrap_err().kind,
+                ErrorKind::ProtocolMismatch
+            );
+        }
+    }
+
+    #[test]
     fn oversize_truncated_and_timed_out_frames_invalidate_connection() {
         let (mut receiver, mut sender) = pair(Duration::from_millis(30));
         sender

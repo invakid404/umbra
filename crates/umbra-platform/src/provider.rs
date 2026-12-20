@@ -42,7 +42,7 @@ impl Drop for LaunchRequestDeadline {
     }
 }
 
-/// Platform control and ABI methods in protocol version 3.
+/// Platform control and ABI methods in protocol version 4.
 /// Bounded polling is negotiated by capability; legacy messages remain supported.
 #[derive(Serialize, Deserialize)]
 pub enum Request {

@@ -725,3 +725,130 @@ fn open_run_qualifies_a_new_backend_after_mount_validation() {
         .contains(capabilities::STORAGE_MOUNTED_NFSV4_V1));
     storage.close_run().unwrap();
 }
+
+#[test]
+fn mounted_frame_refusal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = BytePath::new(temp.path().as_os_str().as_bytes().to_vec()).unwrap();
+    let mut descriptor: umbra_core::provider::ProviderDescriptor =
+        serde_json::from_str(include_str!("../provider.json")).unwrap();
+    descriptor.executable =
+        BytePath::new(env!("CARGO_BIN_EXE_umbra-storage-nfs").as_bytes().to_vec()).unwrap();
+    descriptor.options = umbra_core::provider::encode(&root).unwrap();
+
+    let e = umbra_storage::provider::Proxy::connect(&descriptor, 10000)
+        .err()
+        .unwrap();
+    assert_eq!(e.operation, "mount");
+    // Some Linux hosts install mount only in /usr/bin. In that case the
+    // provider cannot run its absolute command to inspect the mount table.
+    if std::path::Path::new("/sbin/mount").try_exists().unwrap() {
+        assert_eq!(e.kind, ErrorKind::StorageUnavailable);
+        assert_eq!(
+            e.context,
+            "configured root is not an exact mounted filesystem"
+        );
+    } else {
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        assert_eq!(e.errno, Some(Errno(libc::ENOENT)));
+    }
+}
+
+#[test]
+fn mounted_frame_open_run_policy_refusal() {
+    use std::os::unix::net::UnixStream;
+    use umbra_core::provider::{self as wire, Client, Connection, Frame, Hello, Welcome};
+    use umbra_storage::provider::{Request, Response};
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = NfsStorageConfig::new(temp.path());
+    let (local, peer) = UnixStream::pair().unwrap();
+    let timeout = Duration::from_secs(10);
+    let mut local = Connection::new(local, timeout);
+    let peer = Connection::new(peer, timeout);
+    let server = std::thread::spawn(move || {
+        // Defer mount validation to layout. OpenRun checks policy before layout.
+        let (mut peer, mut backend) = wire::accept_connection(peer, "nfs", "storage", |_| {
+            let backend = NfsStorage::new(config);
+            let capabilities = backend.capabilities().features;
+            Ok((backend, capabilities))
+        })
+        .unwrap();
+        let Frame::Request { id, payload } = peer.receive().unwrap() else {
+            panic!("expected request frame");
+        };
+        let Request::OpenRun { request } = wire::decode(&payload).unwrap() else {
+            panic!("expected OpenRun");
+        };
+        let result = backend
+            .open_run(&request)
+            .map(Response::OpenRun)
+            .and_then(|reply| wire::encode(&reply));
+        peer.send(&Frame::Response { id, result }).unwrap();
+    });
+
+    local
+        .send(&Hello {
+            id: "nfs".into(),
+            role: "storage".into(),
+            version: wire::PROTOCOL_VERSION,
+            required_capabilities: Default::default(),
+            options: vec![],
+        })
+        .unwrap();
+    let welcome = local.receive::<Result<Welcome>>().unwrap().unwrap();
+    assert_eq!(welcome.id, "nfs");
+    assert_eq!(welcome.role, "storage");
+    assert_eq!(welcome.version, wire::PROTOCOL_VERSION);
+    let mut client = Client::from_connection(local, welcome);
+    let mut request = request();
+    request.policy.require_kernel_shadow = true;
+    let reply: Result<Response> = client.call(&Request::OpenRun { request });
+    server.join().unwrap();
+    let error = reply
+        .err()
+        .expect("mounted storage must refuse kernel shadow");
+    assert_eq!(error.kind, ErrorKind::UnsupportedCapability);
+    assert_eq!(error.operation, "run policy");
+    assert_eq!(error.context, "not qualified by mounted NFS storage");
+}
+
+// Exercise the same storage proxy beyond Hello without requiring an NFS mount.
+#[test]
+fn mounted_frame_control() {
+    let Some(peer) = std::env::var_os("UMBRA_FRAME_CONTROL") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = BytePath::new(temp.path().as_os_str().as_bytes().to_vec()).unwrap();
+    let mut descriptor: umbra_core::provider::ProviderDescriptor =
+        serde_json::from_str(include_str!("../../umbra-storage-local/provider.json")).unwrap();
+    descriptor.executable = BytePath::new(peer.as_bytes().to_vec()).unwrap();
+    descriptor.options = umbra_core::provider::encode(&root).unwrap();
+    let mut proxy = umbra_storage::provider::Proxy::connect(&descriptor, 10_000).unwrap();
+    let req = request();
+    proxy.open_run(&req).unwrap();
+    let lease = proxy.acquire_writer(&writer(req.run_id)).unwrap();
+    let target = path(b"controlled");
+    proxy.create(&ctx(&lease), &target, &file()).unwrap();
+    assert_eq!(
+        proxy
+            .create(&ctx(&lease), &target, &file())
+            .unwrap_err()
+            .kind,
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        proxy.write_at(&ctx(&lease), &target, 0, b"wire").unwrap(),
+        4
+    );
+    let mut bytes = [0; 4];
+    assert_eq!(
+        proxy.read_at(&ctx(&lease), &target, 0, &mut bytes).unwrap(),
+        4
+    );
+    assert_eq!(&bytes, b"wire");
+    proxy.release_writer(&lease).unwrap();
+    proxy.close_run().unwrap();
+    println!("routed: controlled storage proxy verified");
+}
