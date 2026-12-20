@@ -10888,7 +10888,8 @@ fn pace_mode(mode: &'static str, nfs: bool) -> usize {
         }
         if mode == "cursor" {
             println!("routed: call={i} directory stats since first={}", n - stats);
-            assert_eq!(n - stats, 3 * i);
+            // The routed walk reuses root validation for the leading slash.
+            assert_eq!(n - stats, (if nfs { 2 } else { 3 }) * i);
         } else {
             assert_eq!(stats, n);
         }
