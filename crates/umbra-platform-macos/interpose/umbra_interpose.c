@@ -440,7 +440,8 @@ static int umbra_owns(int fd) {
  * read-only host base -- is a question only umbra can answer, and answering it
  * here would be a second resolver free to disagree with the real one. A path the
  * run's shadow does not cover is still resolved by umbra, which reads it from the
- * base and hands the bytes back.
+ * base and hands the bytes back. Every read still traps. Only the overlay can
+ * skip a store lookup between consecutive pieces of the same base file.
  *
  * The exception is timing rather than policy: an `open` that runs before umbra
  * arms this library passes through. Those are dyld's own image loads and the

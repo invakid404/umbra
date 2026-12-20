@@ -38,6 +38,9 @@ For a successful sequential read over routed NFS with `darwin-arm64-abi-v1`,
 the supervisor sends only the outcome to `emulate_result` after all writes
 succeed. The bytes are already in the program's buffer. A failed write stops
 before that register request. Positioned reads keep the full answer.
+A successful routed `dup` or `dup2` calls `descriptor_alias_changed` on the
+overlay. Replacing a descriptor can leave its path, object and offset equal
+even though the next read uses a different open description.
 
 Routed children inherit the directory identity captured at launch or a
 successful directory change. The supervisor uses checked copyout for `getcwd`
@@ -492,6 +495,8 @@ Proof 1 enables `descriptor-work` for the CLI and the raw storage provider.
 The supervisor marks entry, prepare, exit, commit and writer renewal in the
 test's `UMBRA_DESCRIPTOR_WORK` file. The test joins stops by operation ID
 and excludes renewals when counting provider registrations.
+For base reads, event boundaries include the work before resolution and
+after commit but exclude the poll between entry and return.
 For directory listings the overlay also marks the child marker loop and
 the interval from binding to selection of a committed cursor. The listing
 tests count registrations in those intervals, excluding renewals.

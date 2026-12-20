@@ -370,6 +370,20 @@ to answer an `Open` with, the tracee buffer a `Read` fills, and the bytes a
 `routed_descriptor` after `prepare` and inserts it only on observed success,
 because a creating open has no object identity until `prepare` makes one.
 
+On interposed NFS without a physical root, a committed sequential read of a
+regular base file proves the store had neither a copy nor a hiding marker.
+Only the next resolution can use that answer. It must read at the previous
+end on the same task, exec generation, descriptor and object, with the same
+root, logical and resolved names and store generation. Names must be shorter
+than 1023 bytes and the request within the transfer bound. The overlay still
+checks the host file and fetches the requested bytes on each call.
+
+Any intervening resolution consumes the answer, even a refusal, seek or
+positioned read. Alias changes, exec and exit discard it. Mutating prepare
+advances the generation before copy-up, including on abort. No read bytes
+or host descriptor pass from one call to the next. `routed_base_read_work`
+checks the store counts through commit, including short reads and EOF.
+
 Refusals rather than wrong answers, in every case the engine cannot represent:
 
 - A descriptor absent from `ProcessContext::fds`, or one opened for the other

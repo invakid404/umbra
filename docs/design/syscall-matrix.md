@@ -19,7 +19,7 @@ Statuses are intended M2 behavior for run-backed files: **emulated** through the
 | --- | --- | --- |
 | `open`, `openat` | emulated | P→H; resolve cwd/dirfd, access and create/exclusive/truncate flags before effects. Truncation is a mutation. Allocate a virtual open-file description, not an NFS socket FD. |
 | `close` | emulated | H/V reference release and explicit close-error reporting; last alias closes server state. Closing does not silently certify durability. |
-| `read`, `write` | emulated | H; share offset across dup/fork aliases; correct short I/O, EINTR and partial effects. Append serialized among Umbra writers; no atomic-append promise against outside writers. |
+| `read`, `write` | emulated | H; share offset across dup/fork aliases; correct short I/O, EINTR and partial effects. Append serialized among Umbra writers; no atomic-append promise against outside writers. Routed NFS may skip the store lookup only on the next consecutive base read. It checks the host and reads fresh bytes. Name changes retain the existing limits on open descriptors. |
 | `pread`, `pwrite` | emulated | Target: H; explicit offset, bounded data, no shared seek change. Routed macOS serves public `pread` on regular files. `pwrite` still gets `EBADF`. |
 | `lseek` | emulated | Target: V; server-fresh size for END. Routed macOS serves public SET/CUR/END on regular files using the current overlay size, with no external freshness guarantee. DATA/HOLE return `ENOTSUP`. |
 | `stat`, `fstatat`, `lstat` | emulated | P; translated logical identity/mode/owner/size/times. Respect nofollow flags; lstat reports logical symlink itself. |
