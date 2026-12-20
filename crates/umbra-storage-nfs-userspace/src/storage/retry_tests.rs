@@ -1,8 +1,11 @@
+//! Force one stop or fault per request and inspect the server independently
+//! of the reply. A restart copies the retained server objects, never the client.
 use umbra_core::{
     BytePath, CreateKind, CreateOptions, ErrorKind, IdempotencyKey, ImmutableBaseContract,
     OpenRunIntent, OpenRunRequest, OperationId, RequestContext, RunId, StorageAnchor,
     StorageOperation, StoragePath, StoragePolicy, StorageRequest,
 };
+use umbra_core::{MetadataUpdate, RenameMode, StorageResponse as Resp};
 use umbra_storage::Storage;
 use uuid::Uuid;
 
@@ -225,7 +228,7 @@ fn with_other_change(
 fn provider() -> NfsUserspaceStorage {
     over(fake_server())
 }
-use umbra_core::{MetadataUpdate, RenameMode, StorageResponse as Resp};
+
 fn arm(tag: &'static str, k: usize) {
     CASE.with(|c| {
         c.replace(Cut {
@@ -357,7 +360,7 @@ fn answer(s: &mut NfsUserspaceStorage, id: RunId, kind: usize) -> Resp {
         }
     }
 }
-fn row(kind: usize, k: usize, restart: bool) {
+fn mutation(kind: usize) -> (NfsUserspaceStorage, RunId, StorageRequest) {
     let (mut s, id) = seeded();
     if kind == 4 {
         let dir = ask(
@@ -400,8 +403,14 @@ fn row(kind: usize, k: usize, restart: bool) {
         },
         _ => wr(512, 31),
     };
-    let orig = image().row(b"t").unwrap().0;
     let r = ask(&s, id, "k", op);
+    (s, id, r)
+}
+// Stops 1..4 count successful journal closes. Stop 5 sits between intent
+// and outcome, when the mutation has returned but settlement has not begun.
+fn row(kind: usize, k: usize, restart: bool) {
+    let (mut s, id, r) = mutation(kind);
+    let orig = image().row(b"t").unwrap().0;
     if k == 5 {
         stop(&mut s, &r, "effect", 1)
     } else {
@@ -665,58 +674,14 @@ fn amend_evidence() {
 #[test]
 fn amend_settled() {
     for kind in 0..8 {
-        {
-            let (mut s, id) = seeded();
-            if kind == 4 {
-                let dir = ask(
-                    &s,
-                    id,
-                    "dir",
-                    StorageOperation::CreateParents {
-                        path: path(b"dir"),
-                        mode: 0o700,
-                    },
-                );
-                s.execute(&dir).unwrap();
-            }
-            let op = match kind {
-                0 => create_file(authorised(&s, id, "unused"), b"new").operation,
-                1 => StorageOperation::CreateParents {
-                    path: path(b"new"),
-                    mode: 0o700,
-                },
-                2 => StorageOperation::Unlink { path: path(b"t") },
-                3 => StorageOperation::Rename {
-                    source: path(b"t"),
-                    destination: path(b"new"),
-                    mode: RenameMode::Replace,
-                },
-                4 => StorageOperation::RemoveDirectory { path: path(b"dir") },
-                5 => StorageOperation::SetMetadata {
-                    path: path(b"t"),
-                    update: MetadataUpdate {
-                        mode: Some(0o600),
-                        uid: None,
-                        gid: None,
-                        accessed_nanos: None,
-                        modified_nanos: None,
-                    },
-                },
-                6 => StorageOperation::Truncate {
-                    path: path(b"t"),
-                    len: 22,
-                },
-                _ => wr(512, 31),
-            };
-            let r = ask(&s, id, "k", op);
-            arm("denied", 1);
-            let a = s.execute(&r);
-            assert!(fired());
-            assert_eq!(a.as_ref().unwrap_err().kind, ErrorKind::Denied);
-            arm("retry", 0);
-            assert_eq!(s.execute(&r), a);
-            assert_eq!(sends(), 0);
-        }
+        let (mut s, _, r) = mutation(kind);
+        arm("denied", 1);
+        let a = s.execute(&r);
+        assert!(fired());
+        assert_eq!(a.as_ref().unwrap_err().kind, ErrorKind::Denied);
+        arm("retry", 0);
+        assert_eq!(s.execute(&r), a);
+        assert_eq!(sends(), 0);
     }
 }
 #[test]

@@ -216,6 +216,9 @@ fn goldens_are_committed_and_no_update_flag_leaked_into_the_run() {
         "retry-result-ok.json",
         "retry-result-err.json",
         "retry-file-names.txt",
+        "rj2-pending.bin",
+        "rj2-ok.bin",
+        "rj2-err.bin",
     ] {
         let path = goldens().join(name);
         assert!(path.is_file(), "missing golden {}", path.display());

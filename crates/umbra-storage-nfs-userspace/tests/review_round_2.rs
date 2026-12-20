@@ -1142,7 +1142,7 @@ fn seed_interrupted(
     fake.insert_file(
         &retries,
         format!("key-{hex}").as_bytes(),
-        serde_json::to_vec(&intent).expect("intent encodes"),
+        retry_fixture::intent(intent.0),
     );
     fake.insert_file(
         &retries,
@@ -2318,7 +2318,7 @@ fn r3_001_a_legacy_intent_stops_the_run() {
     fake.insert_file(
         &retries,
         format!("key-{hex}").as_bytes(),
-        serde_json::to_vec(&intent).expect("intent encodes"),
+        retry_fixture::intent(intent.0),
     );
     let mut storage = over(fake);
     open_existing(&mut storage, run_id).expect("the run opens");
@@ -3353,3 +3353,5 @@ fn userspace_resumes_mounted_release() {
     storage.execute(&create_file(context, b"resumed")).unwrap();
     storage.close_run().unwrap();
 }
+
+mod retry_fixture;

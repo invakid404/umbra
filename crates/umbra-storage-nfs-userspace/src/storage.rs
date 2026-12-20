@@ -1614,8 +1614,7 @@ impl Storage for NfsUserspaceStorage {
         // built completely before anything is stored on the provider.
         let mut operations = Operations::open(transport, &config, request, serial, deadline)?;
 
-        // A newly created run gets the mounted adapter's `.provider` state, so
-        // the run this provider writes is one that adapter can later open.
+        // Both adapters provision the same manifest, epoch and empty retries directory.
         if request.intent == umbra_core::OpenRunIntent::CreateNew {
             let private = operations.anchors().private().ok_or_else(|| {
                 UmbraError::new(
@@ -1665,15 +1664,16 @@ impl Storage for NfsUserspaceStorage {
                     "the run has no .provider directory, so its recorded identity cannot be                      read; opening without one would be an unverified session",
                 )
             })?;
-            crate::anchor::read_persisted_state(
+            let persisted = crate::anchor::read_persisted_state(
                 transport,
                 private,
                 request.run_id,
                 &request.immutable_base,
                 FORMAT_VERSION,
                 deadline,
-            )?
-            .epoch
+            )?;
+            crate::journal::check_versions(transport, private, deadline)?;
+            persisted.epoch
         };
 
         // Product admission, before the binding exists. A denial returns here and

@@ -870,11 +870,13 @@ mod copy_work {
     }
     // Replay the copy loop's WriteAt calls at the storage boundary. Four parent
     // components give the measured lookup depth. Exclude setup and readback.
-    #[test]
-    fn routed_copy_requests_and_inflight() {
-        let Ok(address) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
-            return;
-        };
+    fn copy_target(
+        address: &str,
+    ) -> (
+        NfsUserspaceStorage,
+        StoragePath,
+        impl Fn() -> RequestContext,
+    ) {
         let (host, port) = address.rsplit_once(':').unwrap();
         let mut storage = NfsUserspaceStorage::connect(NfsUserspaceConfig {
             host: host.as_bytes().to_vec(),
@@ -904,7 +906,7 @@ mod copy_work {
             })
             .unwrap();
         let epoch = storage.admission().unwrap().admitted().epoch();
-        let context = || RequestContext {
+        let context = move || RequestContext {
             run_id,
             operation_id: OperationId(Uuid::new_v4()),
             idempotency_key: IdempotencyKey(Uuid::new_v4().to_string()),
@@ -934,6 +936,14 @@ mod copy_work {
                 },
             )
             .unwrap();
+        (storage, file, context)
+    }
+    #[test]
+    fn routed_copy_requests_and_inflight() {
+        let Ok(address) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
+            return;
+        };
+        let (mut storage, file, context) = copy_target(&address);
         let input: Vec<u8> = (16..32).flat_map(|b| vec![b; MAX_IO_BYTES]).collect();
         let chunk = storage.capabilities().max_io_bytes as usize;
         assert_eq!(chunk, 1048572);
@@ -970,65 +980,9 @@ mod copy_work {
         let Ok(address) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
             return;
         };
-        let (host, port) = address.rsplit_once(':').unwrap();
-        let mut storage = NfsUserspaceStorage::connect(NfsUserspaceConfig {
-            host: host.as_bytes().to_vec(),
-            port: port.parse().unwrap(),
-            export: BytePath::new(b"umbra").unwrap(),
-            run_parent: BytePath::new(b"runs").unwrap(),
-            root_anchor: BytePath::new(b"root").unwrap(),
-            control_anchor: BytePath::new(b"control").unwrap(),
-            deadline: Deadline { millis: 10000 },
-        })
-        .unwrap();
-        let run_id = RunId(Uuid::new_v4());
-        storage
-            .open_run(&OpenRunRequest {
-                run_id,
-                intent: OpenRunIntent::CreateNew,
-                immutable_base: ImmutableBaseContract {
-                    identity: "copy".into(),
-                    fingerprint: vec![1],
-                },
-                policy: StoragePolicy {
-                    read_only: false,
-                    require_strict_remote_persistence: false,
-                    require_kernel_shadow: false,
-                    format_version: FORMAT_VERSION,
-                },
-            })
-            .unwrap();
-        let epoch = storage.admission().unwrap().admitted().epoch();
-        let context = || RequestContext {
-            run_id,
-            operation_id: OperationId(Uuid::new_v4()),
-            idempotency_key: IdempotencyKey(Uuid::new_v4().to_string()),
-            writer_epoch: Some(epoch),
-        };
-        let path = |s: &str| StoragePath::new(StorageAnchor::Root, s.as_bytes()).unwrap();
-        for name in ["a", "a/b", "a/b/c", "a/b/c/d"] {
-            storage
-                .create(
-                    &context(),
-                    &path(name),
-                    &CreateOptions {
-                        kind: CreateKind::Directory,
-                        mode: 0o700,
-                    },
-                )
-                .unwrap();
-        }
-        let file = path("a/b/c/d/large");
-        storage
-            .create(
-                &context(),
-                &file,
-                &CreateOptions {
-                    kind: CreateKind::File,
-                    mode: 0o600,
-                },
-            )
-            .unwrap();
+        let (mut storage, file, context) = copy_target(&address);
+        let chunk = storage.capabilities().max_io_bytes as usize;
+        assert_eq!(chunk, 1048572);
         let mut totals = vec![];
         for high in [false, true] {
             let input: Vec<u8> = (16..32)
@@ -1036,12 +990,12 @@ mod copy_work {
                 .collect();
             let mut total = 0;
             let mut chunks = 0;
-            for (i, data) in input.chunks(1048572).enumerate() {
+            for (i, data) in input.chunks(chunk).enumerate() {
                 crate::journal::WORK.with(|w| w.borrow_mut().clear());
                 assert_eq!(
                     storage
-                        .write_at(&context(), &file, (i * 1048572) as u64, data)
-                        .unwrap() as usize,
+                        .write_at(&context(), &file, (i * chunk) as u64, data)
+                        .unwrap(),
                     data.len()
                 );
                 let sizes = crate::journal::WORK.with(|w| w.take());
