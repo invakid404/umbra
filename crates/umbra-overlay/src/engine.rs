@@ -711,6 +711,12 @@ pub struct Overlay {
     // Shared by all tasks. Close and unmap cannot establish that the last
     // inherited view disappeared, so keep each identity until run end.
     protected_maps: BTreeSet<ObjectId>,
+    // Only this supervisor writes the run's store. As with a native open
+    // descriptor, a change to the base name outside the run is invisible
+    // until the next name change in the run invalidates the walk.
+    name_generation: u64,
+    #[allow(clippy::type_complexity)]
+    walks: BTreeMap<(TaskId, u64, TracedFd), (u64, ObjectId, BytePath, BytePath, StoragePath)>,
     routed_chdir: bool,
     routed_start: Option<DirectoryIdentity>,
     working_directories: BTreeMap<TaskId, DirectoryIdentity>,
@@ -1080,6 +1086,8 @@ impl Overlay {
             routed_descriptor: None,
             routed_stat: None,
             routed_cwd: None,
+            name_generation: 0,
+            walks: BTreeMap::new(),
             routed_chdir: false,
             routed_start: None,
             working_directories: BTreeMap::new(),
@@ -2310,6 +2318,7 @@ impl Overlay {
         &mut self,
         context: &ProcessContext,
         fd: TracedFd,
+        reuse: bool,
     ) -> Result<std::result::Result<(FdState, StoragePath), ResolvedAction>> {
         let Some(state) = context.fds.get(&fd).cloned() else {
             return Ok(Err(ResolvedAction::Deny(Errno(9))));
@@ -2317,8 +2326,7 @@ impl Overlay {
         let Some(logical) = state.logical_path.clone() else {
             return Ok(Err(ResolvedAction::Deny(Errno(9))));
         };
-        // Re-resolved every time rather than cached as a `StoragePath`, and this
-        // is where a descriptor bound to a *name* rather than a handle shows: an
+        // Reusing a successful walk still binds a *name*, not a handle: an
         // operation on a descriptor whose name no longer resolves is refused,
         // where POSIX would have kept serving the object. Fixing that needs
         // handle-based `Storage` operations the surface does not have -- see
@@ -2329,6 +2337,24 @@ impl Overlay {
         // resolving from a store that lost a committed object, and only one of
         // those is the program's problem. A `NotFound` from anywhere else in this
         // engine still propagates and still stops the run.
+        let key = (context.task, context.exec_generation, fd);
+        let reuse =
+            reuse && self.routed_chdir && self.routed()? && logical.as_bytes().starts_with(b"/");
+        if reuse {
+            if let Some((g, id, root, name, path)) = self.walks.get(&key) {
+                if *g == self.name_generation
+                    && *id == state.object
+                    && root == &context.root
+                    && name == &logical
+                {
+                    return Ok(Ok((state, path.clone())));
+                }
+            }
+        }
+        #[cfg(test)]
+        tests::count_descriptor_walk();
+        #[cfg(feature = "descriptor-work")]
+        crate::descriptor_mark("walk");
         let path = match self.resolve_path(context, DirRef::Cwd, &logical, false) {
             Ok(path) => path,
             Err(e) if e.kind == ErrorKind::NotFound => {
@@ -2336,6 +2362,18 @@ impl Overlay {
             }
             Err(e) => return Err(e),
         };
+        if reuse {
+            self.walks.insert(
+                key,
+                (
+                    self.name_generation,
+                    state.object,
+                    context.root.clone(),
+                    logical,
+                    path.clone(),
+                ),
+            );
+        }
         Ok(Ok((state, path)))
     }
 
@@ -2345,7 +2383,7 @@ impl Overlay {
         fd: TracedFd,
     ) -> Result<std::result::Result<(FdState, StoragePath, BlobStat, bool), ResolvedAction>> {
         let lost = || error(ErrorKind::NotFound, "routed file removed while open");
-        let (state, path) = match self.routed_binding(context, fd)? {
+        let (state, path) = match self.routed_binding(context, fd, true)? {
             Ok(binding) => binding,
             Err(ResolvedAction::Deny(Errno::ENOENT)) => return Err(lost()),
             Err(denial) => return Ok(Err(denial)),
@@ -2445,7 +2483,7 @@ impl Overlay {
             }
             (state, path, Some((stat, shadow)))
         } else {
-            match self.routed_binding(context, fd)? {
+            match self.routed_binding(context, fd, true)? {
                 Ok((state, path)) => (state, path, None),
                 Err(denied) => return Ok(denied),
             }
@@ -2568,7 +2606,7 @@ impl Overlay {
         offset: Option<u64>,
         routed: Option<RoutedRequest>,
     ) -> Result<ResolvedAction> {
-        let (state, path) = match self.routed_binding(context, fd)? {
+        let (state, path) = match self.routed_binding(context, fd, false)? {
             Ok(binding) => binding,
             Err(denied) => return Ok(denied),
         };
@@ -2663,9 +2701,25 @@ impl Overlay {
         operation: &FsOp,
         fd: TracedFd,
     ) -> Result<ResolvedAction> {
-        let (_, path) = match self.routed_binding(context, fd)? {
-            Ok(binding) => binding,
-            Err(denied) => return Ok(denied),
+        // Close uses the path only to fill the non-mutating plan. A moved
+        // parent must not prevent release of an already open descriptor.
+        let direct = if self.routed_chdir && self.routed()? {
+            context
+                .fds
+                .get(&fd)
+                .and_then(|state| state.logical_path.as_ref())
+                .and_then(|name| name.as_bytes().strip_prefix(b"/"))
+                .and_then(|relative| root(relative).ok())
+        } else {
+            None
+        };
+        let path = if let Some(path) = direct {
+            path
+        } else {
+            match self.routed_binding(context, fd, false)? {
+                Ok((_, path)) => path,
+                Err(denied) => return Ok(denied),
+            }
         };
         // **A closed descriptor takes its cached directory pages with it, and
         // this is the only thing that makes the cache safe.**
@@ -2732,7 +2786,7 @@ impl Overlay {
         operation: &FsOp,
         fd: TracedFd,
     ) -> Result<ResolvedAction> {
-        let (state, path) = match self.routed_binding(context, fd)? {
+        let (state, path) = match self.routed_binding(context, fd, false)? {
             Ok(binding) => binding,
             Err(denied) => return Ok(denied),
         };
@@ -2868,7 +2922,7 @@ impl Overlay {
         operation: &FsOp,
         fd: TracedFd,
     ) -> Result<ResolvedAction> {
-        let (_, path) = match self.routed_binding(context, fd)? {
+        let (_, path) = match self.routed_binding(context, fd, true)? {
             Ok(binding) => binding,
             Err(denied) => return Ok(denied),
         };
@@ -3483,7 +3537,7 @@ impl NamespaceResolver for Overlay {
                 return self.resolve_routed_write(context, operation, *fd, *length, *offset, routed)
             }
             FsOp::Fchmod { fd, mode } => {
-                let (_, path) = match self.routed_binding(context, *fd)? {
+                let (_, path) = match self.routed_binding(context, *fd, false)? {
                     Ok(binding) => binding,
                     Err(denied) => return Ok(denied),
                 };
@@ -4419,6 +4473,7 @@ impl NamespaceSession for Overlay {
     }
 
     fn release_routed_directory(&mut self, task: TaskId) {
+        self.walks.retain(|(owner, ..), _| *owner != task);
         self.working_directories.remove(&task);
         self.directories.retain(|(owner, ..), _| *owner != task);
     }
@@ -4539,6 +4594,7 @@ impl NamespaceSession for Overlay {
     }
     fn inherit_listings(&mut self, source: TaskId, generation: u64, survivors: &ProcessContext) {
         let task = survivors.task;
+        self.walks.retain(|(owner, ..), _| *owner != task);
         let mut groups = BTreeMap::<_, Listing>::new();
         let mut bindings = Vec::new();
         for (&fd, state) in &survivors.fds {
@@ -4576,6 +4632,7 @@ impl NamespaceSession for Overlay {
         self.idle()?;
         let task = context.task;
         let generation = context.exec_generation;
+        self.walks.remove(&(task, generation, target));
         if let Some(old) = context.fds.get(&target) {
             self.directories
                 .remove(&(task, generation, target, old.object));
@@ -4912,6 +4969,14 @@ impl NamespaceSession for Overlay {
         // Do all potentially slow host reads before authorizing a durable
         // intent, then recheck both names. Use that very binding for intent.
         let mut staged = None;
+        // Invalidate before any possible name change, including copy-up
+        // and changes rolled back on abort. No resolution overlaps prepare.
+        if plan.mutation {
+            self.name_generation = self.name_generation.wrapping_add(1);
+            if self.name_generation == 0 {
+                self.walks.clear();
+            }
+        }
         let intent = if plan.mutation {
             let existing = if let Some(bindings) = &plan.bindings {
                 self.verify_copy_names(&plan, bindings)?;
@@ -5437,6 +5502,7 @@ impl NamespaceSession for Overlay {
             // Close detaches this binding only. Replacement detaches its target
             // in duplicate_listing; exec rebinds survivors in inherit_listings.
             if let Some((task, generation, fd)) = closed {
+                self.walks.remove(&(task, generation, fd));
                 // MUTATION PROBE G -- the eviction itself. Compiled out of every
                 // build that does not ask for it, so no product binary contains
                 // this branch.
@@ -6102,7 +6168,7 @@ impl Overlay {
         // `resolve_routed_fchdir` twenty lines up already uses: `EBADF` for a
         // descriptor that is not bound or carries no logical path, `ENOENT` for
         // one whose name no longer resolves, both as a `Deny` the tracee sees.
-        let (state, path) = match self.routed_binding(context, fd)? {
+        let (state, path) = match self.routed_binding(context, fd, false)? {
             Ok(binding) => binding,
             Err(denied) => return Ok(denied),
         };

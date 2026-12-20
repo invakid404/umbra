@@ -278,6 +278,13 @@ sync, including the user lookup and a missing key's forced status.
 routed file reads, shared offsets and directory records. It checks bad buffers
 against each mode's own answers: a routed write into an unmapped page ends
 the run, while a protected page can receive bytes.
+For the descriptor cases on Apple silicon, build the workspace binaries,
+then build `umbra-storage-nfs-userspace` with `--features transport-raw,descriptor-work`.
+Set `UMBRA_NFS_RAW_FIXTURE` to the fixture's `host:port` and run
+`cargo test -p umbra-cli --features descriptor-work --test routed_pace -- routed_descriptor_ --nocapture --test-threads=1`.
+Proof 1 requires both `checked=1` lines. Identity checks include a shared
+offset and a handler that calls fstat and close. Work checks count provider
+registrations and path walks, including positive open controls.
 
 `tests/exclusive_create.rs` compares native and supervised exclusive create:
 the first succeeds, the second returns EEXIST, and the first file's byte stays

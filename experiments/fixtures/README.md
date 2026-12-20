@@ -315,6 +315,15 @@ accepted inventory and matching Final, so the fixture remains compatible with
 the supervisor's pre-launch capability requirement. It accepts and drops the
 `launch-stdio-v1` descriptor payload before failed preparation.
 
+## Routed descriptor calls
+
+The CLI's `routed_pace` tests compile `routed-descriptors.c` with `cc` on
+Apple silicon. With `descriptor-work` and `UMBRA_NFS_RAW_FIXTURE`, they
+compare native and routed calls on base and store files and directories.
+Both close entries must succeed, a second close must return `EBADF`, and a
+duplicate must read the next byte. A signal handler checks size and closes
+the file before the program checks `EBADF` again.
+
 ## Filesystem metadata fixture
 
 `umbra-fix-214-statfs.c` drives the `f214_` userspace tests. Native controls

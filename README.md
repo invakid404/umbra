@@ -102,6 +102,9 @@ supervisor test or a missing marker stops the step immediately. This includes
 the supervisor marker `routed: bound-before-stub checked=1`.
 Proof 1 also requires the CLI's sequential read, bad buffer and directory
 comparisons to pass and print their individual `checked=1` markers.
+It requires the same evidence for descriptor identity and work: both close
+entries submit no storage requests, and repeated reads, seeks and stats on
+a stable descriptor skip the name walk.
 Its jobs run in launchd's session,
 where `umbra run` moves the run into a session of its own
 ([umbra-isolation](crates/umbra-isolation/README.md), #193), so the same job also

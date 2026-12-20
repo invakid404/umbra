@@ -7,6 +7,8 @@ edition.workspace = true
 publish = false
 
 [features]
+# Test only: count provider registrations during descriptor calls.
+descriptor-work = []
 test-routed-park = []
 # Raw-RPC libnfs transport (`raw_rpc`). Off by default, so a default workspace
 # build needs no native toolchain: enabling it builds the pinned libnfs from

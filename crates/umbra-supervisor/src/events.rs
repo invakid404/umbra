@@ -103,7 +103,11 @@ fn renew_due(
     };
     let now = Instant::now();
     if now >= deadline {
+        #[cfg(feature = "descriptor-work")]
+        umbra_overlay::descriptor_mark("renew");
         namespace.renew_writer()?;
+        #[cfg(feature = "descriptor-work")]
+        umbra_overlay::descriptor_mark("renewed");
         #[cfg(feature = "probe-idle-renewal")]
         eprintln!("umbra-probe: writer-renewed");
         // Account for renewal's own provider latency, rather than adding it to
@@ -1761,6 +1765,19 @@ impl Supervisor {
             }
         }
         self.service_renewal()?;
+        #[cfg(feature = "descriptor-work")]
+        umbra_overlay::descriptor_mark(&format!(
+            "entry {} {}",
+            match &operation {
+                FsOp::Open { .. } => "open",
+                FsOp::Close { .. } => "close",
+                FsOp::Read { .. } => "read",
+                FsOp::Fstat { .. } => "stat",
+                FsOp::Seek { .. } => "seek",
+                _ => "other",
+            },
+            call_name(&registers)
+        ));
         let action = match self.namespace.resolve(&context, &operation) {
             Ok(action) => action,
             // **A routed operation must never be resumed.** The fallback below
@@ -1912,6 +1929,8 @@ impl Supervisor {
         let id = OperationId(Uuid::new_v4());
         self.service_renewal()?;
         let prepared = self.namespace.prepare(id, &action)?;
+        #[cfg(feature = "descriptor-work")]
+        umbra_overlay::descriptor_mark(&format!("prepared {id:?}"));
         self.operations.insert(thread, id);
         self.pending_call = Some((task, thread, id, call_detail(&operation, &registers)));
         if let Some(provenance) = prepared.local_open {
@@ -3069,6 +3088,8 @@ impl Supervisor {
             // the kernel result stands as-is.
             return self.resume_thread(thread);
         };
+        #[cfg(feature = "descriptor-work")]
+        umbra_overlay::descriptor_mark(&format!("exit {id:?}"));
         self.capture_local_open(task, thread, id, &outcome)?;
         self.service_renewal()?;
         self.namespace.observe_result(id, &outcome)?;
@@ -3076,6 +3097,8 @@ impl Supervisor {
         match outcome {
             OperationOutcome::Success { .. } => {
                 self.namespace.commit(id)?;
+                #[cfg(feature = "descriptor-work")]
+                umbra_overlay::descriptor_mark(&format!("commit {id:?}"));
                 // After the commit, deliberately: the descriptor table must not
                 // record a binding for a transaction that failed to commit, and a
                 // failed commit stops the run before the tracee sees either.

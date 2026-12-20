@@ -373,6 +373,7 @@ impl Storage for Recorder {
         self.inner.release_writer(lease)
     }
     fn execute(&mut self, request: &StorageRequest) -> Result<StorageResponse> {
+        STORE_REQUESTS.with(|n| n.set(n.get() + 1));
         let mode = PACE.with(|v| v.borrow().0);
         if !mode.is_empty() {
             match &request.operation {
@@ -577,6 +578,7 @@ struct WatchedBase {
 }
 impl Base for WatchedBase {
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat> {
+        count_base_request();
         self.stats.lock().unwrap().push(path.clone());
         let mut stat = self.inner.stat(path)?;
         // Path-specific first, so a fixture can carve one object out of a
@@ -606,9 +608,11 @@ impl Base for WatchedBase {
         Ok(stat)
     }
     fn read_link(&mut self, path: &StoragePath) -> Result<BytePath> {
+        count_base_request();
         self.inner.read_link(path)
     }
     fn read_at(&mut self, path: &StoragePath, offset: u64, out: &mut [u8]) -> Result<usize> {
+        count_base_request();
         self.inner.read_at(path, offset, out)
     }
     fn list(
@@ -617,9 +621,11 @@ impl Base for WatchedBase {
         cursor: Option<&ListCursor>,
         limit: u32,
     ) -> Result<DirectoryPage> {
+        count_base_request();
         self.inner.list(path, cursor, limit)
     }
     fn physical_path(&self, path: &StoragePath) -> Result<PhysicalPath> {
+        count_base_request();
         self.inner.physical_path(path)
     }
 }
@@ -10994,5 +11000,418 @@ impl DirectoryEncoder for BulkEncoder {
                 },
             },
         })
+    }
+}
+thread_local! {static STORE_REQUESTS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};static BASE_REQUESTS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+fn count_base_request() {
+    BASE_REQUESTS.with(|n| n.set(n.get() + 1));
+}
+fn take_requests() -> (usize, usize) {
+    (
+        STORE_REQUESTS.with(|n| n.replace(0)),
+        BASE_REQUESTS.with(|n| n.replace(0)),
+    )
+}
+fn descriptor_fixture(nfs: bool) -> Fixture {
+    let mut f = Fixture::build(
+        &[(b"a", b"a"), (b"b", b"b")],
+        Setup {
+            creates: Some(Creates::default()),
+            base_stats: Some(BaseStats::default()),
+            ..Setup::default()
+        },
+    );
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.overlay.set_routed_chdir(nfs);
+    let object = f.overlay.lookup(&root(b"").unwrap()).unwrap().0.object_id;
+    f.process.fds.insert(
+        TracedFd(3),
+        FdState {
+            filesystem: None,
+            object,
+            logical_path: Some(bytes(b"/")),
+            directory: true,
+            flags: OpenFlags::default(),
+            offset: 0,
+        },
+    );
+    f
+}
+#[test]
+fn routed_close_after_name_change() {
+    let mut failures = 0;
+    for (nfs, moved) in [(false, true), (true, false), (true, true)] {
+        let mut f = descriptor_fixture(nfs);
+        let fd = TracedFd(3);
+        let op = FsOp::Close { fd };
+        fs::create_dir(f.shadow_root.join("p")).unwrap();
+        fs::write(f.shadow_root.join("p/f"), b"x").unwrap();
+        f.process.fds.remove(&fd);
+        take_requests();
+        f.overlay
+            .set_routed_request(RoutedRequest {
+                descriptor: Some(Ok(fd)),
+                ..Default::default()
+            })
+            .unwrap();
+        let p = f.prepare(&open(
+            b"p/f",
+            OpenFlags {
+                read: true,
+                ..OpenFlags::default()
+            },
+        ));
+        let (_, st) = f.overlay.routed_descriptor().unwrap().unwrap();
+        f.overlay
+            .observe_result(
+                p.operation_id,
+                &OperationOutcome::Success { return_value: 3 },
+            )
+            .unwrap();
+        f.overlay.commit(p.operation_id).unwrap();
+        f.process.fds.insert(fd, st);
+        let control = take_requests();
+        assert!(control.0 > 0);
+        if moved {
+            fs::rename(f.shadow_root.join("p"), f.shadow_root.join("q")).unwrap();
+        }
+        take_requests();
+        let a = f.overlay.resolve(&f.process, &op).unwrap();
+        let success = matches!(&a,ResolvedAction::Emulate(e) if matches!(e.outcome,OperationOutcome::Success{return_value:0}));
+        if success {
+            let p = f.overlay.prepare(OperationId(Uuid::new_v4()), &a).unwrap();
+            f.complete(p);
+        }
+        let count = take_requests();
+        println!(
+            "routed: nfs={nfs} moved={moved} open={control:?} close={count:?} success={success}"
+        );
+        if !nfs {
+            assert!(matches!(a,ResolvedAction::Deny(e) if e==Errno::ENOENT));
+            assert!(count.0 > 0);
+        } else if !success || count != (0, 0) {
+            failures += 1;
+        }
+        f.process.fds.get_mut(&fd).unwrap().logical_path = None;
+        for _ in 0..2 {
+            assert!(matches!(
+                f.overlay.resolve(&f.process, &op).unwrap(),
+                ResolvedAction::Deny(Errno(9))
+            ));
+            f.process.fds.remove(&fd);
+        }
+    }
+    assert_eq!(failures, 0, "routed close repeated name work");
+}
+#[test]
+fn routed_close_cursor() {
+    let mut f = descriptor_fixture(true);
+    f.overlay
+        .set_directory_encoder(Box::new(TestDirectoryEncoder))
+        .unwrap();
+    let fd = TracedFd(3);
+    let op = FsOp::Close { fd };
+    fn next_name(f: &mut Fixture) -> Vec<u8> {
+        let p = f.prepare(&FsOp::ReadDir {
+            fd: TracedFd(3),
+            max_bytes: 4096,
+        });
+        let ResolvedAction::Emulate(e) = &p.action else {
+            panic!()
+        };
+        let name = e.memory_writes.first().map_or(vec![], |m| m.bytes.clone());
+        f.overlay
+            .observe_result(p.operation_id, &e.outcome)
+            .unwrap();
+        f.overlay.commit(p.operation_id).unwrap();
+        name
+    }
+    for exhausted in [false, true] {
+        assert_eq!(next_name(&mut f), b"a");
+        if exhausted {
+            assert_eq!(next_name(&mut f), b"b");
+            assert!(next_name(&mut f).is_empty());
+        }
+        let p = f.prepare(&op);
+        f.observe_emulated_refusal(Errno(14));
+        f.overlay
+            .abort(p.operation_id, &AbortReason::KernelRefused(Errno(14)))
+            .unwrap();
+        assert_eq!(
+            next_name(&mut f),
+            if exhausted { vec![] } else { b"b".to_vec() }
+        );
+        let p = f.prepare(&op);
+        f.complete(p);
+    }
+    assert_eq!(next_name(&mut f), b"a");
+    let p = f.prepare(&op);
+    f.complete(p);
+    assert_eq!(next_name(&mut f), b"a");
+    println!("routed: partial exhausted abort reuse checked=1");
+}
+
+thread_local! { static DESCRIPTOR_WALKS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)}; }
+pub(super) fn count_descriptor_walk() {
+    DESCRIPTOR_WALKS.with(|n| n.set(n.get() + 1));
+}
+#[test]
+fn routed_guard_work() {
+    let mut f = descriptor_fixture(true);
+    let fd = TracedFd(4);
+    let object = f.overlay.lookup(&root(b"a").unwrap()).unwrap().0.object_id;
+    f.process.fds.insert(
+        fd,
+        FdState {
+            filesystem: None,
+            object,
+            logical_path: Some(bytes(b"/a")),
+            directory: false,
+            flags: OpenFlags {
+                read: true,
+                ..Default::default()
+            },
+            offset: 0,
+        },
+    );
+    let mut failures = 0;
+    for op in [
+        FsOp::Read {
+            fd,
+            length: 1,
+            offset: None,
+        },
+        FsOp::Fstat { fd },
+        FsOp::Seek {
+            fd,
+            delta: 0,
+            whence: 2,
+        },
+    ] {
+        for i in 0..2 {
+            take_requests();
+            DESCRIPTOR_WALKS.with(|n| n.set(0));
+            f.overlay
+                .set_routed_request(RoutedRequest {
+                    read_buffer: Some(Ok(IoBuffer {
+                        address: 1024,
+                        length: 1,
+                    })),
+                    ..Default::default()
+                })
+                .unwrap();
+            let a = f.overlay.resolve(&f.process, &op).unwrap();
+            assert!(matches!(a, ResolvedAction::Emulate(_)));
+            let w = DESCRIPTOR_WALKS.with(|n| n.get());
+            println!("routed: {op:?} pass={i} walk={w} all={:?}", take_requests());
+            if i == 1 && w != 0 {
+                failures += 1;
+            }
+        }
+    }
+    assert_eq!(failures, 0, "stable walks");
+}
+#[test]
+fn routed_guard_names() {
+    let mut f = descriptor_fixture(true);
+    let fd = TracedFd(4);
+    let object = f.overlay.lookup(&root(b"a").unwrap()).unwrap().0.object_id;
+    f.process.fds.insert(
+        fd,
+        FdState {
+            filesystem: None,
+            object,
+            logical_path: Some(bytes(b"/a")),
+            directory: false,
+            flags: OpenFlags {
+                read: true,
+                ..Default::default()
+            },
+            offset: 0,
+        },
+    );
+    let create = open(
+        b"a",
+        OpenFlags {
+            write: true,
+            create: true,
+            ..Default::default()
+        },
+    );
+    let mut failures = 0;
+    for (i, change) in [
+        None,
+        Some(open(
+            b"a",
+            OpenFlags {
+                write: true,
+                ..Default::default()
+            },
+        )),
+        Some(rename(b"a", b"z")),
+        Some(rename(b"b", b"a")),
+        Some(unlink(b"a")),
+        Some(create),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(op) = change {
+            if matches!(op, FsOp::Rename { .. } | FsOp::Open { .. }) {
+                f.overlay
+                    .config
+                    .as_mut()
+                    .unwrap()
+                    .binding
+                    .root
+                    .physical_path = Some(bytes(f.shadow_root.as_os_str().as_bytes()));
+            }
+            f.run(&op);
+            f.overlay
+                .config
+                .as_mut()
+                .unwrap()
+                .binding
+                .root
+                .physical_path = None;
+        }
+        let mut answers = vec![];
+        let mut walks = vec![];
+        for op in [
+            FsOp::Fstat { fd },
+            FsOp::Read {
+                fd,
+                length: 1,
+                offset: None,
+            },
+            FsOp::Seek {
+                fd,
+                delta: 0,
+                whence: 2,
+            },
+        ] {
+            DESCRIPTOR_WALKS.with(|n| n.set(0));
+            f.overlay
+                .set_routed_request(RoutedRequest {
+                    read_buffer: Some(Ok(IoBuffer {
+                        address: 1024,
+                        length: 1,
+                    })),
+                    ..Default::default()
+                })
+                .unwrap();
+            let a = f.overlay.resolve(&f.process, &op);
+            walks.push(DESCRIPTOR_WALKS.with(|n| n.get()));
+            let expected = match (&op, i) {
+                (_, 2 | 4) => Err(ErrorKind::NotFound),
+                (FsOp::Seek { .. }, 0) => Ok(1),
+                (FsOp::Seek { .. }, _) => Err(ErrorKind::UnsupportedCapability),
+                (FsOp::Read { .. }, 0 | 1 | 3) => Ok(1),
+                _ => Ok(0),
+            };
+            let answer = a
+                .map(|action| {
+                    let ResolvedAction::Emulate(e) = action else {
+                        panic!("unexpected action {action:?}")
+                    };
+                    let OperationOutcome::Success { return_value } = e.outcome else {
+                        panic!("expected success")
+                    };
+                    if matches!(op, FsOp::Fstat { .. }) {
+                        assert_eq!(
+                            f.overlay.routed_stat.as_ref().unwrap().len,
+                            if i == 5 { 0 } else { 1 }
+                        );
+                    }
+                    if matches!(op, FsOp::Read { .. }) {
+                        let expected: &[u8] = match i {
+                            3 => b"b",
+                            5 => b"",
+                            _ => b"a",
+                        };
+                        assert_eq!(
+                            e.memory_writes
+                                .first()
+                                .map_or(&[][..], |m| m.bytes.as_slice()),
+                            expected
+                        );
+                    }
+                    return_value
+                })
+                .map_err(|e| e.kind);
+            assert_eq!(answer, expected, "step {i} {op:?}");
+            answers.push(answer);
+        }
+        println!("routed: step={i} answers={answers:?} walks={walks:?}");
+        if walks != [1, 0, 0] {
+            failures += 1;
+        }
+    }
+    assert_eq!(failures, 0, "one walk after each change");
+}
+#[test]
+fn routed_guard_target() {
+    for nfs in [false, true] {
+        let mut f = descriptor_fixture(nfs);
+        let fd = TracedFd(4);
+        let object = f.overlay.lookup(&root(b"a").unwrap()).unwrap().0.object_id;
+        f.process.fds.insert(
+            fd,
+            FdState {
+                filesystem: None,
+                object,
+                logical_path: Some(bytes(b"/a")),
+                directory: false,
+                flags: OpenFlags {
+                    read: true,
+                    ..Default::default()
+                },
+                offset: 0,
+            },
+        );
+        for &expected in b"ab" {
+            if expected == b'b' {
+                f.run(&unlink(b"a"));
+                f.run(&symlink(b"a", b"b"));
+            }
+            let mut counts = vec![];
+            for _ in 0..2 {
+                DESCRIPTOR_WALKS.with(|n| n.set(0));
+                f.overlay
+                    .set_routed_request(RoutedRequest {
+                        read_buffer: Some(Ok(IoBuffer {
+                            address: 1024,
+                            length: 1,
+                        })),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let a = f
+                    .overlay
+                    .resolve(
+                        &f.process,
+                        &FsOp::Read {
+                            fd,
+                            length: 1,
+                            offset: None,
+                        },
+                    )
+                    .unwrap();
+                let ResolvedAction::Emulate(e) = a else {
+                    panic!()
+                };
+                let got = &e.memory_writes[0].bytes;
+                counts.push(DESCRIPTOR_WALKS.with(|n| n.get()));
+                println!("routed: guard={nfs} expected={expected} got={got:?} counts={counts:?}");
+                assert_eq!(got, &vec![expected]);
+            }
+            assert_eq!(counts, [1, usize::from(!nfs)]);
+        }
     }
 }
