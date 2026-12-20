@@ -12015,6 +12015,8 @@ fn routed_base_read_work() {
         "pread",
         "second",
         "other process",
+        "other resolution",
+        "alias",
         "exec",
         "exit",
         "generation",
@@ -12139,6 +12141,23 @@ fn routed_base_read_work() {
                 let fd = TracedFd(5);
                 f.process.fds.insert(fd, f.process.fds[&FD].clone());
                 assert!(read(&mut f, fd, None, b"ghi") > 0);
+            }
+            "alias" => f.overlay.descriptor_alias_changed(),
+            "other resolution" => {
+                let mut other = f.process.clone();
+                other.task.0.native_id += 1;
+                let denied = f
+                    .overlay
+                    .resolve(
+                        &other,
+                        &FsOp::Read {
+                            fd: TracedFd(99),
+                            length: 1,
+                            offset: None,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(denied, ResolvedAction::Deny(Errno(9)));
             }
             "other process" => {
                 f.process.task.0.native_id += 1;
