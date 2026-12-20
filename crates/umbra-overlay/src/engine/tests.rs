@@ -12029,7 +12029,8 @@ fn routed_base_read_work() {
         let cold = read_len(&mut f, FD, None, length, b"");
         let second = read(&mut f, FD, None, expected);
         println!("routed: {event} cold={cold} second={second}");
-        if cold == 0 || second != cold {
+        // After setup, the full lookup checks the copy and the hiding marker.
+        if cold == 0 || second != 2 {
             failures.push(event);
         }
     }
