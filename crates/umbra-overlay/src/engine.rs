@@ -2589,6 +2589,11 @@ impl Overlay {
         } else {
             self.base().read_at(&path, offset, &mut bytes)?
         };
+        #[cfg(feature = "descriptor-work")]
+        crate::descriptor_mark(&format!(
+            "fetched {read} {}",
+            if shadow { "store" } else { "base" }
+        ));
         bytes.truncate(read);
         // MUTATION PROBE A -- read routing. Compiled out of every build that does
         // not ask for it, so no product binary contains this branch.

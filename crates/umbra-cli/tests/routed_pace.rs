@@ -92,7 +92,10 @@ fn compare(cases: &[&str], name: &str) {
     let root = tmp.path().canonicalize().unwrap();
     let program = root.join("pace");
     let descriptors = name.starts_with("routed_descriptor_");
-    let source = if descriptors {
+    let base_reads = name.starts_with("routed_base_read_");
+    let source = if base_reads {
+        "experiments/fixtures/routed-base-read.c"
+    } else if descriptors {
         "experiments/fixtures/routed-descriptors.c"
     } else {
         "experiments/fixtures/routed-pace.c"
@@ -105,7 +108,10 @@ fn compare(cases: &[&str], name: &str) {
         .unwrap()
         .success());
     let registry = registry(&root, host, port.parse().unwrap());
+    #[cfg(feature = "descriptor-work")]
+    let mut measurements = Vec::new();
     for &case in cases {
+        let mut native = Vec::new();
         for routed in [false, true] {
             let scratch = tempfile::tempdir_in(&root).unwrap();
             let workspace = scratch.path().join("workspace");
@@ -115,6 +121,30 @@ fn compare(cases: &[&str], name: &str) {
             let seed: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
             fs::write(workspace.join("seed"), &seed).unwrap();
             let entries = workspace.join("entries");
+            let work = case.starts_with("depth") || case.starts_with("piece-");
+            let _base_files;
+            let mut files = scratch.path().to_owned();
+            if base_reads {
+                fs::write(workspace.join("data"), b"abcdefghij").unwrap();
+                if work {
+                    // /private/tmp/<dir>/a/b/0 has six resolved components.
+                    let outside = tempfile::tempdir_in("/private/tmp").unwrap();
+                    // Match the piece reading's nine components (ten store requests).
+                    files = outside.path().join(if case.starts_with("depth") {
+                        "a/b"
+                    } else {
+                        "a/b/c/d/e"
+                    });
+                    fs::create_dir_all(&files).unwrap();
+                    let size = if case.starts_with("depth") { 26 } else { 2500 };
+                    let contents: Vec<u8> = (0..size).map(|i| b'a' + (i % 26) as u8).collect();
+                    for i in 0..16 {
+                        let n = if size == 2500 && i < 2 { 2304 } else { size };
+                        fs::write(files.join(i.to_string()), &contents[..n]).unwrap();
+                    }
+                    _base_files = outside;
+                }
+            }
             let listing = matches!(case, "markers" | "cont");
             if listing {
                 for &n in if case == "markers" {
@@ -146,7 +176,7 @@ fn compare(cases: &[&str], name: &str) {
             let trace = scratch.path().join("work");
             let mut cmd = if routed {
                 let mut cmd = Command::new(binaries().join("umbra"));
-                if matches!(case, "work" | "markers" | "cont") {
+                if base_reads || matches!(case, "work" | "markers" | "cont") {
                     fs::write(&trace, []).unwrap();
                     cmd.env("UMBRA_DESCRIPTOR_WORK", &trace);
                 }
@@ -165,6 +195,9 @@ fn compare(cases: &[&str], name: &str) {
                 cmd
             };
             cmd.arg(case);
+            if work {
+                cmd.arg(&files);
+            }
             if listing {
                 cmd.arg(&workspace);
             }
@@ -196,7 +229,46 @@ fn compare(cases: &[&str], name: &str) {
                 assert!(!stdout.contains("routed: n="));
                 continue;
             }
-            if descriptors {
+            if base_reads {
+                let lines: Vec<_> = stdout
+                    .lines()
+                    .filter(|l| l.starts_with("routed:"))
+                    .map(str::to_owned)
+                    .collect();
+                assert_eq!(lines.len(), 1);
+                if routed {
+                    assert_eq!(lines, native);
+                    assert_eq!(fs::read(workspace.join("data")).unwrap(), b"abcdefghij");
+                    #[cfg(feature = "descriptor-work")]
+                    if work || matches!(case, "writer" | "replace") {
+                        let reads = read_work(&fs::read_to_string(&trace).unwrap());
+                        if work {
+                            let totals = reads.iter().fold([0usize; 5], |mut sum, row| {
+                                for i in 0..5 {
+                                    sum[i] += row[i];
+                                }
+                                sum
+                            });
+                            let calls = reads.len();
+                            println!("routed: {case} reads={calls} pairs/store/nfs/frame/fetched={totals:?}");
+                            measurements.push((calls, totals));
+                        } else {
+                            println!("routed: {case} {reads:?}");
+                            assert_eq!(reads.len(), 3);
+                            assert!(reads[0][1] > 0 && reads[2][1] > 0);
+                            assert_eq!(reads[2][4], 3);
+                            assert_eq!(
+                                fs::read_to_string(&trace)
+                                    .unwrap()
+                                    .contains("fetched 3 store"),
+                                case == "writer"
+                            );
+                        }
+                    }
+                } else {
+                    native = lines;
+                }
+            } else if descriptors {
                 let expected = if case == "handler" {
                     "routed: handler stat=5000 close=0 double=EBADF"
                 } else {
@@ -264,6 +336,25 @@ fn compare(cases: &[&str], name: &str) {
                 check_work(&fs::read_to_string(trace).unwrap());
             }
         }
+    }
+    #[cfg(feature = "descriptor-work")]
+    if name == "routed_base_read_work_live" {
+        let mut ok = measurements.len() == 4;
+        for (i, pair) in measurements.chunks_exact(2).enumerate() {
+            let (n, control) = pair[0];
+            let (m, seq) = pair[1];
+            let (calls, bytes) = if i == 0 { (348, 79216) } else { (25, 25) };
+            let ratios: Vec<_> = (0..4).map(|k| control[k] as f64 / seq[k] as f64).collect();
+            println!("routed: case={i} pairs/store/nfs/frame ratios={ratios:?} returned={bytes}");
+            ok &= n == calls
+                && m == calls
+                && control[4] == bytes
+                && seq[4] == bytes
+                && seq[..4].iter().all(|&x| x > 0)
+                && (i != 0 || ratios[0] >= 2.)
+                && ratios[1..].iter().all(|&x| x >= 8.);
+        }
+        assert!(ok, "routed read work");
     }
     println!("routed: {name} checked=1");
 }
@@ -381,4 +472,81 @@ fn routed_listing_marker_work() {
 #[test]
 fn routed_listing_continuation_work() {
     compare(&["cont"], "routed_listing_continuation_work");
+}
+
+// Join only the two events for this operation. Polls are outside the event
+// marks; renewals can occur inside either event and belong to neither read.
+#[cfg(feature = "descriptor-work")]
+fn read_work(trace: &str) -> Vec<[usize; 5]> {
+    let mut pending = std::collections::HashMap::new();
+    let mut reads = Vec::new();
+    let mut renewing = false;
+    for event in trace.split("event\n").skip(1) {
+        let event = event.split_once("event-end\n").unwrap().0;
+        let mut row = [0usize; 5];
+        let mut read = false;
+        let mut prepared = None;
+        let mut exit = None;
+        let mut committed = false;
+        for line in event.lines() {
+            let (mark, detail) = line.split_once(' ').unwrap_or((line, ""));
+            match mark {
+                "renew" => renewing = true,
+                "renewed" => renewing = false,
+                _ if renewing => (),
+                "entry" => read = detail.starts_with("read "),
+                "prepared" => prepared = Some(detail),
+                "exit" => exit = Some(detail),
+                "commit" => committed = true,
+                "sent" | "received" => {
+                    let (size, role) = detail.split_once(' ').unwrap();
+                    if mark == "sent" {
+                        row[0] += 1;
+                    }
+                    if role == "storage provider" {
+                        row[1] += usize::from(mark == "sent");
+                        row[3] += size.parse::<usize>().unwrap();
+                    }
+                }
+                "registration" => row[2] += 1,
+                "fetched" => row[4] += detail.split_once(' ').unwrap().0.parse::<usize>().unwrap(),
+                _ => (),
+            }
+        }
+        if read {
+            assert!(pending.insert(prepared.unwrap(), row).is_none());
+        }
+        if let Some(first) = exit.and_then(|id| pending.remove(id)) {
+            assert!(committed);
+            for i in 0..5 {
+                row[i] += first[i];
+            }
+            reads.push(row);
+        }
+    }
+    assert!(pending.is_empty() && !renewing);
+    reads
+}
+
+#[cfg(feature = "descriptor-work")]
+#[test]
+fn routed_base_read_work_live() {
+    compare(
+        &[
+            "piece-control",
+            "piece-sequential",
+            "depth-control",
+            "depth-sequential",
+        ],
+        "routed_base_read_work_live",
+    );
+}
+
+#[cfg(feature = "descriptor-work")]
+#[test]
+fn routed_base_read_answers() {
+    compare(
+        &["pieces", "positions", "shared", "writer", "replace"],
+        "routed_base_read_answers",
+    );
 }
