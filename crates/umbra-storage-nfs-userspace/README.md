@@ -270,8 +270,11 @@ already exists in the OS namespace. This provider speaks NFSv4.0 from user space
 so a host does not need a mount. The mounted adapter stays the qualified fallback
 where a mount is already present.
 
-The two are sequential, not concurrent: a run created by one can later be opened
-by the other, and one-session-one-Umbra admission remains product-wide.
+The adapters share the run directory layout and revision 1 manifest. Only one
+session may use a run at a time. Userspace can resume a run the mounted adapter
+released with an empty retry journal and no `writer.lock`. A version 1 retry
+record blocks admission even for a fresh key. In the other direction, userspace
+leaves `writer.lock` in place on release, so mounted cannot create it exclusively.
 
 ## Scope
 

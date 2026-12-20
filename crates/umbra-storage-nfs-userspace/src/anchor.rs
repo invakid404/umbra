@@ -198,8 +198,10 @@ impl RunAnchors {
     /// [`Nfs4Op`](crate::transport::Nfs4Op). The layout it writes — `<run>/`,
     /// the two contract anchors and `.provider/` at
     /// [`layout::DIRECTORY_MODE`] — is the one the mounted adapter's goldens
-    /// pin, so a run created here opens under the mounted adapter and the other
-    /// way round.
+    /// pin. The adapters share that layout and the revision 1 manifest. For
+    /// sequential access, `userspace_resumes_mounted_release` tests a mounted
+    /// release with an empty retry journal and no `writer.lock`. See the README's
+    /// “Configuration and registration” for the journal and lock limits.
     ///
     /// The export and run-parent directories are **not** created: they are
     /// deployment configuration, and creating a missing one would silently
@@ -462,10 +464,10 @@ fn descend(
 /// `.provider`, because these are files and a file needs an OPEN sequenced
 /// through the session's open owners while a directory needs only CREATE.
 ///
-/// The names, modes and byte encodings are the mounted `nfs` adapter's, pinned by
-/// `tests/goldens/`: a run this provider creates has to be one the mounted
-/// adapter can later open, and the other way round. `writer.lock` is deliberately
-/// **not** written here — admission creates it exclusively, and pre-creating it
+/// The directory layout and revision 1 manifest match the mounted `nfs` adapter's
+/// goldens. See `RunAnchors::open` for the tested mounted release and the README's
+/// “Configuration and registration” for limits on sequential access.
+/// `writer.lock` is **not** written here — admission creates it exclusively, and pre-creating it
 /// would hand the next `GUARDED4` an existing name and turn every acquisition
 /// into a collision.
 pub fn provision_private_state(

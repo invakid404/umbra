@@ -30,9 +30,8 @@ use crate::transport::{Deadline, RawTransport};
 
 /// Name of the durable admission marker inside the run's `.provider` directory.
 ///
-/// Byte-identical to the mounted adapter's, because a run written by one and
-/// opened by the other must read the same marker rather than each keeping a
-/// private one that the other cannot see.
+/// Both adapters use this name. Mounted requires exclusive creation, so the
+/// released marker userspace leaves in place still blocks mounted admission.
 pub const MARKER_NAME: &[u8] = b"writer.lock";
 
 /// How long a caller should wait before renewing.
