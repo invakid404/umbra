@@ -719,9 +719,8 @@ pub struct Overlay {
     // Shared by all tasks. Close and unmap cannot establish that the last
     // inherited view disappeared, so keep each identity until run end.
     protected_maps: BTreeSet<ObjectId>,
-    // Only this supervisor writes the run's store. As with a native open
-    // descriptor, a change to the base name outside the run is invisible
-    // until the next name change in the run invalidates the walk.
+    // Only this supervisor writes the run's store. A changed base prefix
+    // or link may go unnoticed until the next prepare that can change names.
     name_generation: u64,
     #[allow(clippy::type_complexity)]
     walks: BTreeMap<(TaskId, u64, TracedFd), (u64, ObjectId, BytePath, BytePath, StoragePath)>,

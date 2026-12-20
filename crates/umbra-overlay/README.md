@@ -399,9 +399,9 @@ Refusals rather than wrong answers, in every case the engine cannot represent:
   absolute path walk for the same task, image, descriptor, object, root and
   name. They still check the final object. Any potentially mutating prepare
   invalidates walks, even if it later fails or aborts.
-  The supervisor is the only writer to the run's store. A base name changed
-  outside the run between calls is invisible to the saved walk until the
-  next name change in the run. Native descriptors also ignore such renames.
+  The supervisor is the only writer to the run's store. A changed base
+  prefix or link may go unnoticed until the next prepare that can change
+  names.
   After invalidation the logical *path* can be missing or name a replacement;
   read, seek and fstat do not reliably follow the original object. This is the
   handle-based-`Storage` gap `docs/design/syscall-matrix.md` records.
