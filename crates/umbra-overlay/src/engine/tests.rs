@@ -11970,11 +11970,20 @@ fn routed_base_read_work() {
         f.overlay.commit(p.operation_id).unwrap();
     }
     fn read(f: &mut Fixture, fd: TracedFd, offset: Option<u64>, expected: &[u8]) -> usize {
+        read_len(f, fd, offset, 3, expected)
+    }
+    fn read_len(
+        f: &mut Fixture,
+        fd: TracedFd,
+        offset: Option<u64>,
+        length: u32,
+        expected: &[u8],
+    ) -> usize {
         f.overlay
             .set_routed_request(RoutedRequest {
-                read_buffer: Some(Ok(IoBuffer {
+                read_buffer: (length != 0).then_some(Ok(IoBuffer {
                     address: 1024,
-                    length: 3,
+                    length,
                 })),
                 ..Default::default()
             })
@@ -11982,7 +11991,7 @@ fn routed_base_read_work() {
         take_requests();
         let p = f.prepare(&FsOp::Read {
             fd,
-            length: 3,
+            length: length.into(),
             offset,
         });
         let ResolvedAction::Emulate(answer) = &p.action else {
@@ -12009,6 +12018,21 @@ fn routed_base_read_work() {
         take_requests().0
     }
     let mut failures = vec![];
+    for (event, length) in [("empty file", 3), ("zero length", 0)] {
+        let mut f = fixture();
+        let expected = if length == 0 {
+            &b"abc"[..]
+        } else {
+            fs::write(f.base_root.join("a"), b"").unwrap();
+            &b""[..]
+        };
+        let cold = read_len(&mut f, FD, None, length, b"");
+        let second = read(&mut f, FD, None, expected);
+        println!("routed: {event} cold={cold} second={second}");
+        if cold == 0 || second != cold {
+            failures.push(event);
+        }
+    }
     for event in [
         "end",
         "seek",
