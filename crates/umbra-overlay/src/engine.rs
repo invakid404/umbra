@@ -5701,7 +5701,6 @@ impl NamespaceSession for Overlay {
         result
     }
     fn observe_result(&mut self, operation: OperationId, result: &OperationOutcome) -> Result<()> {
-        let prefix_open = std::mem::take(&mut self.planned_prefix_open);
         let candidate = self.planned_base_read.take();
         let pending = self.pending_for(operation)?;
         if pending.outcome.is_some() {
@@ -5745,7 +5744,6 @@ impl NamespaceSession for Overlay {
         Ok(())
     }
     fn commit(&mut self, operation: OperationId) -> Result<CommitReceipt> {
-        let prefix_open = std::mem::take(&mut self.planned_prefix_open);
         let candidate = self.planned_base_read.take();
         let pending = self.pending_for(operation)?;
         if !matches!(pending.outcome, Some(OperationOutcome::Success { .. })) {
