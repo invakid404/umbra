@@ -128,6 +128,10 @@ pub trait NamespaceSession: NamespaceResolver {
     ) {
     }
 
+    /// A successful dup or dup2 can exchange identical descriptor views
+    /// without passing through resolve, even for two independent opens.
+    fn descriptor_alias_changed(&mut self) {}
+
     /// Replace the target's listing binding when a routed descriptor is duplicated.
     fn duplicate_listing(
         &mut self,

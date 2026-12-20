@@ -1167,6 +1167,7 @@ impl Supervisor {
                     .share((task, source), (task, target))
                     .map_err(ofd_error)?;
                 self.process_mut(task)?.context.fds.insert(target, view);
+                self.namespace.descriptor_alias_changed();
                 return self.descriptor_success(thread, &mut registers, target.0 as u64);
             }
             if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_REFUSE_MAP) {

@@ -713,6 +713,21 @@ struct WalkFacts {
     clear: std::collections::HashSet<StoragePath>,
 }
 
+// A negative store lookup for one uninterrupted open. The next resolution
+// consumes it, even if that resolution fails. Never retain base metadata or data.
+#[derive(PartialEq, Eq)]
+struct BaseRead {
+    task: TaskId,
+    exec: u64,
+    fd: TracedFd,
+    object: ObjectId,
+    root: BytePath,
+    logical: BytePath,
+    path: StoragePath,
+    generation: u64,
+    offset: u64,
+}
+
 /// Standard storage-independent namespace engine. Construction performs no I/O.
 /// Call NamespaceSession::bind before use and serialize resolve/prepare/observe/commit.
 pub struct Overlay {
@@ -722,6 +737,9 @@ pub struct Overlay {
     // Only this supervisor writes the run's store. A changed base prefix
     // or link may go unnoticed until the next prepare that can change names.
     name_generation: u64,
+    last_base_read: Option<BaseRead>,
+    // Staged through prepare and observation; only commit can publish it.
+    planned_base_read: Option<BaseRead>,
     #[allow(clippy::type_complexity)]
     walks: BTreeMap<(TaskId, u64, TracedFd), (u64, ObjectId, BytePath, BytePath, StoragePath)>,
     routed_chdir: bool,
@@ -1094,6 +1112,8 @@ impl Overlay {
             routed_stat: None,
             routed_cwd: None,
             name_generation: 0,
+            last_base_read: None,
+            planned_base_read: None,
             walks: BTreeMap::new(),
             routed_chdir: false,
             routed_start: None,
@@ -2524,11 +2544,12 @@ impl Overlay {
         &mut self,
         context: &ProcessContext,
         operation: &FsOp,
-        fd: TracedFd,
-        length: u64,
-        offset: Option<u64>,
         routed: Option<RoutedRequest>,
+        previous: Option<BaseRead>,
     ) -> Result<ResolvedAction> {
+        let FsOp::Read { fd, length, offset } = *operation else {
+            unreachable!()
+        };
         let (state, path, positioned) = if let Some(position) = offset {
             let (state, path, stat, shadow) = match self.positioned_binding(context, fd)? {
                 Ok(binding) => binding,
@@ -2564,8 +2585,39 @@ impl Overlay {
             Some(Ok(buffer)) => Some(buffer),
             None => None,
         };
+        // The same gate as the routed descriptor walk: interposed userspace
+        // NFS only. Long names need lookup's base-prefix checks every time.
+        let mut candidate = None;
+        if offset.is_none()
+            && routed.is_some()
+            && self.routed_chdir
+            && self.routed()?
+            && length <= self.transfer_bound()?
+            && path.as_bytes().len() < 1023
+            && context.root.as_bytes().len() < 1023
+        {
+            if let Some(logical) = state
+                .logical_path
+                .as_ref()
+                .filter(|name| name.as_bytes().starts_with(b"/") && name.as_bytes().len() < 1023)
+            {
+                candidate = Some(BaseRead {
+                    task: context.task,
+                    exec: context.exec_generation,
+                    fd,
+                    object: state.object,
+                    root: context.root.clone(),
+                    logical: logical.clone(),
+                    path: path.clone(),
+                    generation: self.name_generation,
+                    offset: state.offset,
+                });
+            }
+        }
+        let reuse = candidate.is_some() && candidate == previous;
         let (stat, shadow) = match positioned {
             Some(found) => found,
+            None if reuse => (self.base().stat(&path)?, false),
             None => self.lookup(&path)?,
         };
         if stat.kind != ObjectKind::File {
@@ -2639,6 +2691,14 @@ impl Overlay {
             },
             memory_writes,
         });
+        if !shadow {
+            if let (Some(mut fact), Some(end)) = (candidate, offset.checked_add(read as u64)) {
+                if end <= i64::MAX as u64 {
+                    fact.offset = end;
+                    self.planned_base_read = Some(fact);
+                }
+            }
+        }
         self.planned = Some(Plan {
             bindings: None,
             local_open: None,
@@ -3573,6 +3633,8 @@ impl NamespaceResolver for Overlay {
     }
 
     fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
+        let previous = self.last_base_read.take();
+        self.planned_base_read = None;
         // Every attempt consumes the binding, including idle failures and native routes.
         let readlink_buffer = self.readlink_buffer.take();
         self.idle()?;
@@ -3606,8 +3668,8 @@ impl NamespaceResolver for Overlay {
         // machinery below; the descriptor's own logical path is what they resolve
         // against, and it is `ProcessContext::fds` that holds it.
         match operation {
-            FsOp::Read { fd, length, offset } => {
-                return self.resolve_routed_read(context, operation, *fd, *length, *offset, routed)
+            FsOp::Read { .. } => {
+                return self.resolve_routed_read(context, operation, routed, previous)
             }
             FsOp::Write { fd, length, offset } => {
                 return self.resolve_routed_write(context, operation, *fd, *length, *offset, routed)
@@ -4519,6 +4581,8 @@ impl NamespaceSession for Overlay {
     }
 
     fn set_routed_chdir(&mut self, enabled: bool) {
+        self.last_base_read = None;
+        self.planned_base_read = None;
         self.routed_chdir = enabled;
     }
 
@@ -4549,6 +4613,8 @@ impl NamespaceSession for Overlay {
     }
 
     fn release_routed_directory(&mut self, task: TaskId) {
+        self.last_base_read = None;
+        self.planned_base_read = None;
         self.walks.retain(|(owner, ..), _| *owner != task);
         self.working_directories.remove(&task);
         self.directories.retain(|(owner, ..), _| *owner != task);
@@ -4669,6 +4735,8 @@ impl NamespaceSession for Overlay {
         Ok(self.routed_descriptor.clone())
     }
     fn inherit_listings(&mut self, source: TaskId, generation: u64, survivors: &ProcessContext) {
+        self.last_base_read = None;
+        self.planned_base_read = None;
         let task = survivors.task;
         self.walks.retain(|(owner, ..), _| *owner != task);
         let mut groups = BTreeMap::<_, Listing>::new();
@@ -4697,6 +4765,11 @@ impl NamespaceSession for Overlay {
         }
         self.directories.retain(|(owner, ..), _| *owner != task);
         self.directories.extend(bindings);
+    }
+
+    fn descriptor_alias_changed(&mut self) {
+        self.last_base_read = None;
+        self.planned_base_read = None;
     }
 
     fn duplicate_listing(
@@ -5018,6 +5091,7 @@ impl NamespaceSession for Overlay {
         operation: OperationId,
         action: &ResolvedAction,
     ) -> Result<PreparedAction> {
+        let candidate = self.planned_base_read.take();
         self.idle()?;
         if matches!(action, ResolvedAction::LocalHost(_)) {
             return Err(error(
@@ -5048,6 +5122,7 @@ impl NamespaceSession for Overlay {
         // Invalidate before any possible name change, including copy-up
         // and changes rolled back on abort. No resolution overlaps prepare.
         if plan.mutation {
+            self.last_base_read = None;
             self.name_generation = self.name_generation.wrapping_add(1);
             if self.name_generation == 0 {
                 self.walks.clear();
@@ -5508,9 +5583,13 @@ impl NamespaceSession for Overlay {
         if result.is_err() {
             self.poisoned = true;
         }
+        if result.is_ok() {
+            self.planned_base_read = candidate;
+        }
         result
     }
     fn observe_result(&mut self, operation: OperationId, result: &OperationOutcome) -> Result<()> {
+        let candidate = self.planned_base_read.take();
         let pending = self.pending_for(operation)?;
         if pending.outcome.is_some() {
             return Err(error(ErrorKind::InvalidState, "result already observed"));
@@ -5549,9 +5628,11 @@ impl NamespaceSession for Overlay {
             }
         }
         self.pending.as_mut().unwrap().outcome = Some(result.clone());
+        self.planned_base_read = candidate;
         Ok(())
     }
     fn commit(&mut self, operation: OperationId) -> Result<CommitReceipt> {
+        let candidate = self.planned_base_read.take();
         let pending = self.pending_for(operation)?;
         if !matches!(pending.outcome, Some(OperationOutcome::Success { .. })) {
             return Err(error(
@@ -5606,6 +5687,7 @@ impl NamespaceSession for Overlay {
                 let _ = (task, generation, fd);
             }
             self.pending = None;
+            self.last_base_read = candidate;
             return Ok(CommitReceipt {
                 operation_id: operation,
                 sequence: self.last_committed,
@@ -5732,6 +5814,7 @@ impl NamespaceSession for Overlay {
         }
     }
     fn abort(&mut self, operation: OperationId, reason: &AbortReason) -> Result<()> {
+        self.planned_base_read = None;
         let pending = self.pending_for(operation)?;
         // Materialisation may already have effects. We do not clear a mutated
         // session or claim those effects were rolled back. An emulated `Unlink`
