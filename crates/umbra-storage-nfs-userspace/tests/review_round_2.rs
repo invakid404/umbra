@@ -3339,3 +3339,17 @@ fn r5_p2_a_create_through_open_advances_the_parent_change() {
 
 #[path = "retirement196/mod.rs"]
 mod retirement196;
+
+#[test]
+fn userspace_resumes_mounted_release() {
+    // Mounted leaves the revision-one manifest, epoch and empty retries directory,
+    // and removes its exclusive writer lock on release.
+    let id = fresh_run();
+    assert_eq!(FORMAT_VERSION, 1);
+    let mut storage = over(seed_released_run(id, Some(7)));
+    open_existing(&mut storage, id).unwrap();
+    let context = authorised(&storage, id, "after-mounted");
+    assert_eq!(context.writer_epoch, Some(umbra_core::LeaseEpoch(8)));
+    storage.execute(&create_file(context, b"resumed")).unwrap();
+    storage.close_run().unwrap();
+}

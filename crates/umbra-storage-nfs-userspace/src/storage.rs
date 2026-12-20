@@ -2017,7 +2017,22 @@ impl Storage for NfsUserspaceStorage {
                 Some(&request.context.idempotency_key),
                 request.context.operation_id,
             )?;
+            #[cfg(test)]
+            crate::fake::point("dispatch");
+            #[cfg(test)]
+            let outcome = if crate::fake::point("denied") {
+                Err(UmbraError::new(
+                    ErrorKind::Denied,
+                    "dispatch",
+                    "forced settled denial",
+                ))
+            } else {
+                operations.execute(&mut context, request)
+            };
+            #[cfg(not(test))]
             let outcome = operations.execute(&mut context, request);
+            #[cfg(test)]
+            assert!(!crate::fake::point("effect"), "stop after effect");
             // Lift the write settlement out before the borrow of `self` ends, so it
             // can be folded into the ledger below. A read or a failed write leaves
             // it `None`.
@@ -2516,3 +2531,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod retry_tests;

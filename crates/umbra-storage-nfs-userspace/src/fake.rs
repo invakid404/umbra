@@ -437,9 +437,32 @@ impl FakeTransport {
                 if self.objects[target].kind == Nfs4Type::Directory {
                     return Err(fail(Nfs4Status::ISDIR));
                 }
+                #[cfg(test)]
+                let forced = {
+                    let journal = *stability == crate::transport::Stability::FileSync;
+                    if journal && point("journal") || !journal && point("data") {
+                        return Err(fail(Nfs4Status::IO));
+                    }
+                    if !journal && point("space") {
+                        return Err(fail(Nfs4Status::NOSPC));
+                    }
+                    if journal && point("tear") {
+                        Some(CASE.with(|c| c.borrow().tear.min(data.len())))
+                    } else if !journal && point("short") {
+                        Some(17)
+                    } else if !journal && point("zero") {
+                        Some(0)
+                    } else if journal && point("split") {
+                        Some(7)
+                    } else {
+                        None
+                    }
+                };
                 let accepted = self
                     .write_cap
                     .map_or(data.len(), |cap| data.len().min(cap as usize));
+                #[cfg(test)]
+                let accepted = forced.unwrap_or(accepted);
                 let start = usize::try_from(*offset).map_err(|_| fail(Nfs4Status::INVAL))?;
                 let object = &mut self.objects[target];
                 if object.data.len() < start + accepted {
@@ -458,6 +481,15 @@ impl FakeTransport {
             }
             Nfs4Op::Commit { .. } => {
                 current.ok_or_else(|| fail(Nfs4Status::NOFILEHANDLE))?;
+                #[cfg(test)]
+                {
+                    if point("commit") {
+                        return Err(fail(Nfs4Status::IO));
+                    }
+                    if point("verifier") {
+                        self.verifier = WriteVerifier([2; 8]);
+                    }
+                }
                 Ok(OpReply::Commit(CommitReply {
                     verifier: self.verifier,
                 }))
@@ -876,6 +908,10 @@ impl RawTransport for FakeTransport {
         }
 
         let reply = self.evaluate(&call);
+        #[cfg(test)]
+        if CASE.with(|c| !c.borrow().tag.is_empty()) {
+            SNAP.with(|s| s.replace(Some(self.image())));
+        }
         let action = self.faults.decide(
             FaultPoint::BeforeReturn,
             FaultContext {
@@ -1408,5 +1444,64 @@ mod tests {
             log.admit(&intent(2)),
             Err(ReplayError::CapacityExhausted { .. })
         ));
+    }
+}
+
+// Retain the server image independently of the connection and open owners.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Cut {
+    pub tag: &'static str,
+    pub occurrence: usize,
+    pub seen: usize,
+    pub dispatches: usize,
+    pub fired: bool,
+    pub tear: usize,
+}
+#[cfg(test)]
+thread_local! {pub(crate) static CASE:std::cell::RefCell<Cut>=Default::default();pub(crate) static SNAP:std::cell::RefCell<Option<FakeTransport>>=const{std::cell::RefCell::new(None)};}
+#[cfg(test)]
+pub(crate) fn point(tag: &str) -> bool {
+    CASE.with(|c| {
+        let mut t = c.borrow_mut();
+        if tag == "dispatch" {
+            t.dispatches += 1;
+        }
+        if t.tag == tag {
+            t.seen += 1;
+            if t.occurrence == t.seen {
+                t.fired = true;
+                return true;
+            }
+        }
+        false
+    })
+}
+#[cfg(test)]
+impl FakeTransport {
+    pub(crate) fn image(&self) -> Self {
+        Self {
+            objects: self.objects.clone(),
+            next_fileid: self.next_fileid,
+            ..Self::new()
+        }
+    }
+    pub(crate) fn content(&self, name: &[u8]) -> Option<Vec<u8>> {
+        self.objects
+            .iter()
+            .find_map(|o| o.children.get(name).map(|i| self.objects[*i].data.clone()))
+    }
+    pub(crate) fn row(&self, name: &[u8]) -> Option<(u64, bool, u32, Vec<u8>)> {
+        self.objects.iter().find_map(|o| {
+            o.children.get(name).map(|i| {
+                let v = &self.objects[*i];
+                (
+                    v.identity.fileid,
+                    v.kind == Nfs4Type::Directory,
+                    v.mode,
+                    v.data.clone(),
+                )
+            })
+        })
     }
 }

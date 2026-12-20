@@ -1,0 +1,757 @@
+use umbra_core::{
+    BytePath, CreateKind, CreateOptions, ErrorKind, IdempotencyKey, ImmutableBaseContract,
+    OpenRunIntent, OpenRunRequest, OperationId, RequestContext, RunId, StorageAnchor,
+    StorageOperation, StoragePath, StoragePolicy, StorageRequest,
+};
+use umbra_storage::Storage;
+use uuid::Uuid;
+
+use crate::{
+    fake::{Cut, FakeReplayLog, FakeTransport, CASE, SNAP},
+    handle::FileHandle,
+    layout,
+    storage::{NfsUserspaceConfig, NfsUserspaceStorage, FORMAT_VERSION},
+    transport::{AttrMask, ComponentName, Deadline, RawTransport},
+};
+const EXPORT: &[u8] = b"umbra";
+const RUN_PARENT: &[u8] = b"runs";
+
+fn deadline() -> Deadline {
+    Deadline { millis: 5_000 }
+}
+
+fn config() -> NfsUserspaceConfig {
+    NfsUserspaceConfig {
+        host: b"127.0.0.1".to_vec(),
+        // The fake never opens a socket.
+        port: 12126,
+        export: BytePath::new(EXPORT).expect("export path"),
+        run_parent: BytePath::new(RUN_PARENT).expect("run parent"),
+        root_anchor: BytePath::new(b"root").expect("root anchor"),
+        control_anchor: BytePath::new(b"control").expect("control anchor"),
+        deadline: deadline(),
+    }
+}
+
+fn fake_server() -> FakeTransport {
+    let mut fake = FakeTransport::new();
+    let mut current = fake.root();
+    for part in EXPORT.split(|byte| *byte == b'/') {
+        current = fake.insert_directory(&current, part);
+    }
+    fake.insert_directory(&current, RUN_PARENT);
+    fake
+}
+
+fn base() -> ImmutableBaseContract {
+    ImmutableBaseContract {
+        identity: "umbra-review-base".into(),
+        fingerprint: vec![0xDE, 0xAD, 0xBE, 0xEF],
+    }
+}
+
+fn policy() -> StoragePolicy {
+    StoragePolicy {
+        read_only: false,
+        require_strict_remote_persistence: false,
+        require_kernel_shadow: false,
+        format_version: FORMAT_VERSION,
+    }
+}
+
+fn create_run(run_id: RunId) -> OpenRunRequest {
+    OpenRunRequest {
+        run_id,
+        intent: OpenRunIntent::CreateNew,
+        immutable_base: base(),
+        policy: policy(),
+    }
+}
+
+fn fresh_run() -> RunId {
+    RunId(Uuid::new_v4())
+}
+
+fn path(bytes: &[u8]) -> StoragePath {
+    StoragePath::new(StorageAnchor::Root, bytes.to_vec()).expect("a valid contract path")
+}
+fn name(bytes: &[u8]) -> ComponentName {
+    ComponentName::new(bytes.to_vec()).expect("a valid component")
+}
+
+/// A context naming the run and epoch the provider actually holds.
+fn authorised(storage: &NfsUserspaceStorage, run_id: RunId, key: &str) -> RequestContext {
+    let epoch = storage
+        .admission()
+        .expect("a run is open")
+        .admitted()
+        .epoch();
+    RequestContext {
+        run_id,
+        operation_id: OperationId(Uuid::new_v4()),
+        idempotency_key: IdempotencyKey(key.into()),
+        writer_epoch: Some(epoch),
+    }
+}
+
+fn create_file(context: RequestContext, file: &[u8]) -> StorageRequest {
+    StorageRequest {
+        context,
+        operation: StorageOperation::Create {
+            path: path(file),
+            options: CreateOptions {
+                kind: CreateKind::File,
+                mode: 0o644,
+            },
+        },
+    }
+}
+/// Walk to a directory inside the open run.
+fn walk(transport: &mut dyn RawTransport, run_id: RunId, parts: &[&[u8]]) -> FileHandle {
+    let mut cursor = transport.root_filehandle(deadline()).expect("root");
+    let run = run_id.0.hyphenated().to_string();
+    let mut components: Vec<&[u8]> = EXPORT.split(|byte| *byte == b'/').collect();
+    components.push(RUN_PARENT);
+    components.push(run.as_bytes());
+    components.extend_from_slice(parts);
+    for part in components {
+        cursor = transport
+            .lookup(&cursor, &name(part), AttrMask::STAT, deadline())
+            .unwrap_or_else(|error| panic!("walk {:?}: {error:?}", String::from_utf8_lossy(part)))
+            .0;
+    }
+    cursor
+}
+fn seed_released_run(run_id: RunId, epoch: Option<u64>) -> FakeTransport {
+    let mut fake = FakeTransport::new();
+    let mut current = fake.root();
+    for part in EXPORT.split(|byte| *byte == b'/') {
+        current = fake.insert_directory(&current, part);
+    }
+    let run_parent = fake.insert_directory(&current, RUN_PARENT);
+    let run = fake.insert_directory(&run_parent, run_id.0.hyphenated().to_string().as_bytes());
+    fake.insert_directory(&run, b"root");
+    fake.insert_directory(&run, b"control");
+    let private = fake.insert_directory(&run, layout::PRIVATE_DIR);
+    fake.insert_directory(&private, layout::RETRIES_DIR);
+    fake.insert_file(
+        &private,
+        layout::MANIFEST_FILE,
+        serde_json::to_vec(&(run_id, &base(), FORMAT_VERSION)).expect("manifest encodes"),
+    );
+    if let Some(epoch) = epoch {
+        fake.insert_file(&private, layout::EPOCH_FILE, epoch.to_le_bytes().to_vec());
+    }
+    fake
+}
+
+fn over(fake: FakeTransport) -> NfsUserspaceStorage {
+    NfsUserspaceStorage::with_facades(config(), Box::new(fake), Box::new(FakeReplayLog::default()))
+        .expect("provider")
+}
+
+fn open_existing(storage: &mut NfsUserspaceStorage, run_id: RunId) -> umbra_core::Result<()> {
+    storage
+        .open_run(&OpenRunRequest {
+            run_id,
+            intent: OpenRunIntent::OpenExisting,
+            immutable_base: base(),
+            policy: policy(),
+        })
+        .map(|_| ())
+}
+fn evidence_of(
+    storage: &mut NfsUserspaceStorage,
+    run_id: RunId,
+    name: &[u8],
+) -> crate::journal::ObjectEvidence {
+    let transport = storage.transport().expect("transport");
+    let root = walk(transport, run_id, &[b"root"]);
+    let (_, attributes) = transport
+        .lookup(
+            &root,
+            &ComponentName::new(name.to_vec()).expect("component"),
+            AttrMask::STAT,
+            deadline(),
+        )
+        .expect("the object resolves");
+    evidence_from(&attributes)
+}
+
+fn root_evidence(
+    storage: &mut NfsUserspaceStorage,
+    run_id: RunId,
+) -> crate::journal::ObjectEvidence {
+    let transport = storage.transport().expect("transport");
+    let root = walk(transport, run_id, &[b"root"]);
+    let attributes = transport
+        .getattr(&root, AttrMask::STAT, deadline())
+        .expect("the root anchor resolves");
+    evidence_from(&attributes)
+}
+
+fn evidence_from(attributes: &crate::transport::Attributes) -> crate::journal::ObjectEvidence {
+    crate::journal::ObjectEvidence {
+        identity: crate::handle::ObjectIdentity {
+            fsid: attributes.fsid.expect("fsid"),
+            fileid: attributes.fileid.expect("fileid"),
+        },
+        change: attributes.change,
+        size: attributes.size,
+        modified_nanos: attributes
+            .time_modify
+            .map(|t| i128::from(t.seconds) * 1_000_000_000 + i128::from(t.nanoseconds)),
+    }
+}
+
+/// The same evidence with a different identity, for "an external client replaced
+/// this object" cases.
+fn with_other_identity(
+    mut evidence: crate::journal::ObjectEvidence,
+    bump: u64,
+) -> crate::journal::ObjectEvidence {
+    evidence.identity.fileid += bump;
+    evidence
+}
+
+/// The same evidence with a moved change attribute, for "this directory or object
+/// has been mutated since" cases.
+fn with_other_change(
+    mut evidence: crate::journal::ObjectEvidence,
+) -> crate::journal::ObjectEvidence {
+    evidence.change = Some(evidence.change.unwrap_or(0).wrapping_add(1));
+    evidence
+}
+fn provider() -> NfsUserspaceStorage {
+    over(fake_server())
+}
+use umbra_core::{MetadataUpdate, RenameMode, StorageResponse as Resp};
+fn arm(tag: &'static str, k: usize) {
+    CASE.with(|c| {
+        c.replace(Cut {
+            tag,
+            occurrence: k,
+            ..Default::default()
+        })
+    });
+}
+fn fired() -> bool {
+    CASE.with(|c| c.borrow().fired)
+}
+fn sends() -> usize {
+    CASE.with(|c| c.borrow().dispatches)
+}
+fn image() -> FakeTransport {
+    SNAP.with(|c| c.borrow().as_ref().unwrap().image())
+}
+fn ask(st: &NfsUserspaceStorage, id: RunId, k: &str, op: StorageOperation) -> StorageRequest {
+    StorageRequest {
+        context: authorised(st, id, k),
+        operation: op,
+    }
+}
+fn wr(off: u64, n: usize) -> StorageOperation {
+    StorageOperation::WriteAt {
+        path: path(b"t"),
+        offset: off,
+        bytes: vec![255; n],
+    }
+}
+fn started() -> (NfsUserspaceStorage, RunId) {
+    arm("seed", 0);
+    let mut s = provider();
+    let id = fresh_run();
+    s.open_run(&create_run(id)).unwrap();
+    (s, id)
+}
+fn seeded() -> (NfsUserspaceStorage, RunId) {
+    let (mut s, id) = started();
+    s.execute(&create_file(authorised(&s, id, "seed"), b"t"))
+        .unwrap();
+    let r = ask(&s, id, "first", wr(0, 512));
+    assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(512));
+    (s, id)
+}
+fn stop(s: &mut NfsUserspaceStorage, r: &StorageRequest, tag: &'static str, k: usize) {
+    arm(tag, k);
+    let a = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(r)));
+    assert!(fired() && a.is_err(), "{k} {a:?}");
+    assert_eq!(sends(), usize::from(tag == "effect" || k == 4));
+    arm("resume", 0);
+}
+
+fn state(kind: usize, done: bool, orig: u64) {
+    let f = image();
+    let new = f.row(b"new");
+    let t = f.row(b"t");
+    let dir = f.row(b"dir");
+    if done && kind < 2 {
+        let (i, d, m, b) = new.unwrap();
+        assert_ne!(i, orig);
+        assert_eq!(
+            (d, m, b),
+            (kind == 1, if kind == 1 { 0o700 } else { 0o644 }, vec![])
+        );
+    } else {
+        assert_eq!(
+            new,
+            if done && kind == 3 {
+                Some((orig, false, 0o644, vec![255; 512]))
+            } else {
+                None
+            }
+        );
+    }
+    assert_eq!(
+        t,
+        if done && (kind == 2 || kind == 3) {
+            None
+        } else {
+            Some((
+                orig,
+                false,
+                if done && kind == 5 { 0o600 } else { 0o644 },
+                vec![
+                    255;
+                    if done && kind == 6 {
+                        22
+                    } else if done && kind == 7 {
+                        543
+                    } else {
+                        512
+                    }
+                ],
+            ))
+        }
+    );
+    if kind == 4 && !done {
+        let (_, d, m, b) = dir.unwrap();
+        assert_eq!((d, m, b), (true, 0o700, vec![]));
+    } else {
+        assert_eq!(dir, None);
+    }
+}
+fn answer(s: &mut NfsUserspaceStorage, id: RunId, kind: usize) -> Resp {
+    match kind {
+        2 => Resp::Unlinked,
+        4 => Resp::DirectoryRemoved,
+        7 => Resp::WriteAt(31),
+        _ => {
+            let q = ask(
+                s,
+                id,
+                "observe",
+                StorageOperation::Lookup {
+                    path: path(if kind <= 3 { b"new" } else { b"t" }),
+                },
+            );
+            let Resp::Lookup(o) = s.execute(&q).unwrap() else {
+                panic!()
+            };
+            match kind {
+                0 | 1 => Resp::Created(o),
+                3 => Resp::Renamed(o),
+                5 => Resp::MetadataSet(o.stat),
+                _ => Resp::Truncated(o.stat),
+            }
+        }
+    }
+}
+fn row(kind: usize, k: usize, restart: bool) {
+    let (mut s, id) = seeded();
+    if kind == 4 {
+        let dir = ask(
+            &s,
+            id,
+            "dir",
+            StorageOperation::CreateParents {
+                path: path(b"dir"),
+                mode: 0o700,
+            },
+        );
+        s.execute(&dir).unwrap();
+    }
+    let op = match kind {
+        0 => create_file(authorised(&s, id, "unused"), b"new").operation,
+        1 => StorageOperation::CreateParents {
+            path: path(b"new"),
+            mode: 0o700,
+        },
+        2 => StorageOperation::Unlink { path: path(b"t") },
+        3 => StorageOperation::Rename {
+            source: path(b"t"),
+            destination: path(b"new"),
+            mode: RenameMode::Replace,
+        },
+        4 => StorageOperation::RemoveDirectory { path: path(b"dir") },
+        5 => StorageOperation::SetMetadata {
+            path: path(b"t"),
+            update: MetadataUpdate {
+                mode: Some(0o600),
+                uid: None,
+                gid: None,
+                accessed_nanos: None,
+                modified_nanos: None,
+            },
+        },
+        6 => StorageOperation::Truncate {
+            path: path(b"t"),
+            len: 22,
+        },
+        _ => wr(512, 31),
+    };
+    let orig = image().row(b"t").unwrap().0;
+    let r = ask(&s, id, "k", op);
+    if k == 5 {
+        stop(&mut s, &r, "effect", 1)
+    } else {
+        stop(&mut s, &r, "record", k)
+    }
+
+    let landed = k >= 4;
+    state(kind, landed, orig);
+    if restart {
+        let mut stranger = over(image());
+        let locked = open_existing(&mut stranger, id).unwrap_err();
+        assert_eq!((locked.kind, locked.errno), (ErrorKind::LeaseLost, None));
+        assert_eq!(sends(), 0);
+        s.close_run().unwrap();
+        let released = image();
+        state(kind, landed, orig);
+        for old in [true, false] {
+            let mut fresh = over(released.image());
+            arm("open", 0);
+            open_existing(&mut fresh, id).unwrap();
+            assert_eq!(sends(), 0);
+            let mut rr = r.clone();
+            let ep = fresh.admission().unwrap().admitted().epoch();
+            assert_ne!(rr.context.writer_epoch, Some(ep));
+            if !old {
+                rr.context.writer_epoch = Some(ep);
+            }
+            let a = fresh.execute(&rr);
+            let ok = !old && k < 3;
+            assert_eq!(sends(), usize::from(ok));
+            state(kind, landed || ok, orig);
+            if ok {
+                assert_eq!(a.unwrap(), answer(&mut fresh, id, kind));
+            } else {
+                let e = a.unwrap_err();
+                assert_eq!(
+                    (e.kind, e.errno),
+                    (
+                        if old {
+                            ErrorKind::LeaseLost
+                        } else {
+                            ErrorKind::InvalidInput
+                        },
+                        None
+                    )
+                );
+            }
+        }
+    } else {
+        let a = s.execute(&r);
+        let n = usize::from(k < 4 || k == 5 && kind < 2);
+        assert_eq!(sends(), n);
+        state(kind, true, orig);
+        let repeated = s.execute(&r);
+        let stuck = k == 5 && kind >= 5;
+        if stuck {
+            let e = a.as_ref().unwrap_err();
+            assert!(e.context.contains("state moved"));
+            let later = repeated.as_ref().unwrap_err();
+            assert_eq!((later.kind, later.errno), (ErrorKind::InvalidState, None));
+            assert!(
+                later.context.contains("this run is stopped") && later.context.contains(&e.context)
+            );
+        } else {
+            assert_eq!(repeated, a);
+        }
+        assert_eq!(sends(), n);
+        for key in [false, true] {
+            let mut bad = r.clone();
+            if key {
+                bad.context.idempotency_key = IdempotencyKey("other".into());
+            } else {
+                bad.context.operation_id = OperationId(Uuid::new_v4());
+            }
+            let e = s.execute(&bad).unwrap_err();
+            if stuck {
+                assert_eq!(Some(&e), repeated.as_ref().err());
+            } else {
+                assert_eq!((e.kind, e.errno), (ErrorKind::InvalidInput, None));
+            }
+            assert_eq!(sends(), n);
+        }
+        state(kind, true, orig);
+        if k == 5 && kind >= 5 {
+            let e = a.unwrap_err();
+            assert_eq!((e.kind, e.errno), (ErrorKind::InvalidState, None));
+        } else {
+            assert_eq!(a.unwrap(), answer(&mut s, id, kind));
+        }
+    }
+}
+
+#[test]
+fn same_session() {
+    check_rows(false)
+}
+#[test]
+fn recorded_release() {
+    check_rows(true)
+}
+fn check_rows(restart: bool) {
+    let mut checked = 0;
+    for kind in 0..8 {
+        for k in [1, 2, 3, 5, 4] {
+            row(kind, k, restart);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 40);
+}
+#[test]
+fn faults_exact() {
+    let mut checked = 0;
+    for (tag, k) in [
+        ("short", 1),
+        ("zero", 1),
+        ("space", 1),
+        ("data", 1),
+        ("commit", 1),
+        ("verifier", 1),
+        ("journal", 1),
+        ("journal", 2),
+        ("journal", 3),
+        ("journal", 4),
+        ("split", 4),
+    ] {
+        let (mut s, id) = seeded();
+        let r = ask(&s, id, "k", wr(512, 31));
+        arm(tag, k);
+        let a = s.execute(&r);
+        assert!(fired(), "{tag}{k}");
+        let bytes = image().content(b"t").unwrap();
+        assert_eq!(
+            bytes,
+            vec![
+                255;
+                match tag {
+                    "short" => 529,
+                    "commit" | "verifier" | "split" => 543,
+                    "journal" if k == 4 => 543,
+                    _ => 512,
+                }
+            ]
+        );
+
+        let ok = matches!(tag, "short" | "zero" | "split");
+        let count = match tag {
+            "short" => 17,
+            "zero" => 0,
+            _ => 31,
+        };
+        let first = usize::from(tag != "journal" || k == 4);
+        assert_eq!(sends(), first);
+        let result = |v: umbra_core::Result<Resp>| v.map_err(|e| (e.kind, e.errno));
+        let expected = |step| {
+            if ok {
+                Ok(Resp::WriteAt(if step == 2 { 14 } else { count }))
+            } else {
+                Err((
+                    if tag == "verifier" {
+                        if step == 0 {
+                            ErrorKind::StorageUnavailable
+                        } else {
+                            ErrorKind::InvalidState
+                        }
+                    } else {
+                        ErrorKind::Io
+                    },
+                    None,
+                ))
+            }
+        };
+        assert_eq!(result(a), expected(0));
+        arm("again", 0);
+        assert_eq!(result(s.execute(&r)), expected(1));
+        assert_eq!(sends(), 0);
+        assert_eq!(image().content(b"t").unwrap(), bytes);
+        let next = ask(&s, id, "next", wr(bytes.len() as u64, 14));
+        assert_eq!(result(s.execute(&next)), expected(2));
+        assert_eq!(sends(), usize::from(ok));
+        assert_eq!(
+            image().content(b"t").unwrap(),
+            vec![255; bytes.len() + if ok { 14 } else { 0 }]
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 11);
+}
+#[test]
+fn routed_retry_damage() {
+    let (mut s, id) = seeded();
+    let r = ask(&s, id, "k", wr(512, 31));
+    stop(&mut s, &r, "record", 3);
+    let len = image().content(b"key-6b").unwrap().len();
+    for n in [1, 11, len - 4, len - 3, len - 1, len, len + 1] {
+        let (mut s, id) = seeded();
+        let r = ask(&s, id, "k", wr(512, 31));
+        arm("tear", 4);
+        CASE.with(|c| c.borrow_mut().tear = n);
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r)));
+        assert!(fired() && cut.is_err());
+        assert_eq!(sends(), 1);
+        arm("resume", 0);
+        let a = s.execute(&r);
+        println!(
+            "routed: prefix {n}/{len} {:?} sends={}",
+            a.as_ref().err().map(|e| &e.kind),
+            sends()
+        );
+        assert_eq!(
+            a.unwrap_err().kind,
+            if n <= len - 4 {
+                ErrorKind::InvalidState
+            } else {
+                ErrorKind::CorruptJournal
+            }
+        );
+        assert_eq!(sends(), 0);
+        assert_eq!(image().content(b"t").unwrap(), vec![255; 543]);
+    }
+}
+#[test]
+fn amend_evidence() {
+    use crate::journal::{recover, Preconditions, Recovery};
+    let (mut s, id) = seeded();
+    let obj = evidence_of(&mut s, id, b"t");
+    let parent = root_evidence(&mut s, id);
+    let op = wr(0, 1);
+    let mut p = Preconditions {
+        target: Some(obj),
+        parent: Some(parent),
+        destination: None,
+        destination_parent: None,
+    };
+    for target in [Some(obj), None] {
+        p.target = target;
+        assert_eq!(recover(&op, &p, &p), Recovery::NotApplied);
+        for par in [None, Some(with_other_identity(parent, 1))] {
+            let mut q = p.clone();
+            q.parent = par;
+            assert!(matches!(recover(&op, &p, &q), Recovery::Ambiguous(_)));
+            assert!(matches!(recover(&op, &q, &p), Recovery::Ambiguous(_)));
+        }
+    }
+    p.target = Some(obj);
+    for i in 0..5 {
+        let mut o = obj;
+        match i {
+            0 => o.change = None,
+            1 => o = with_other_change(obj),
+            2 => o.size = Some(7),
+            3 => o.modified_nanos = Some(-2),
+            _ => o = with_other_identity(obj, 2),
+        }
+        let mut q = p.clone();
+        q.target = Some(o);
+        assert!(matches!(recover(&op, &p, &q), Recovery::Ambiguous(_)));
+        assert!(matches!(recover(&op, &q, &p), Recovery::Ambiguous(_)));
+    }
+}
+#[test]
+fn amend_settled() {
+    for kind in 0..8 {
+        {
+            let (mut s, id) = seeded();
+            if kind == 4 {
+                let dir = ask(
+                    &s,
+                    id,
+                    "dir",
+                    StorageOperation::CreateParents {
+                        path: path(b"dir"),
+                        mode: 0o700,
+                    },
+                );
+                s.execute(&dir).unwrap();
+            }
+            let op = match kind {
+                0 => create_file(authorised(&s, id, "unused"), b"new").operation,
+                1 => StorageOperation::CreateParents {
+                    path: path(b"new"),
+                    mode: 0o700,
+                },
+                2 => StorageOperation::Unlink { path: path(b"t") },
+                3 => StorageOperation::Rename {
+                    source: path(b"t"),
+                    destination: path(b"new"),
+                    mode: RenameMode::Replace,
+                },
+                4 => StorageOperation::RemoveDirectory { path: path(b"dir") },
+                5 => StorageOperation::SetMetadata {
+                    path: path(b"t"),
+                    update: MetadataUpdate {
+                        mode: Some(0o600),
+                        uid: None,
+                        gid: None,
+                        accessed_nanos: None,
+                        modified_nanos: None,
+                    },
+                },
+                6 => StorageOperation::Truncate {
+                    path: path(b"t"),
+                    len: 22,
+                },
+                _ => wr(512, 31),
+            };
+            let r = ask(&s, id, "k", op);
+            arm("denied", 1);
+            let a = s.execute(&r);
+            assert!(fired());
+            assert_eq!(a.as_ref().unwrap_err().kind, ErrorKind::Denied);
+            arm("retry", 0);
+            assert_eq!(s.execute(&r), a);
+            assert_eq!(sends(), 0);
+        }
+    }
+}
+#[test]
+fn amend_version() {
+    for outcome in [
+        None,
+        Some(Ok(Resp::WriteAt(1))),
+        Some(Err(umbra_core::UmbraError::new(
+            ErrorKind::Io,
+            "write",
+            "failed",
+        ))),
+    ] {
+        let id = fresh_run();
+        let mut fake = seed_released_run(id, Some(7));
+        let retries = walk(&mut fake, id, &[layout::PRIVATE_DIR, layout::RETRIES_DIR]);
+        let request = StorageRequest {
+            context: RequestContext {
+                run_id: id,
+                operation_id: OperationId(Uuid::new_v4()),
+                idempotency_key: IdempotencyKey("k".into()),
+                writer_epoch: Some(umbra_core::LeaseEpoch(7)),
+            },
+            operation: wr(0, 1),
+        };
+        fake.insert_file(
+            &retries,
+            b"key-6b",
+            serde_json::to_vec(&(request, outcome)).unwrap(),
+        );
+        let mut storage = over(fake);
+        arm("open", 0);
+        let e = open_existing(&mut storage, id).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ProtocolMismatch);
+        assert!(e.context.contains("journal version 1") && e.context.contains("RJ2"));
+        assert_eq!(sends(), 0);
+    }
+}

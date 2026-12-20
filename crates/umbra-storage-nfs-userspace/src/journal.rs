@@ -530,7 +530,7 @@ pub fn is_blocked(error: &UmbraError) -> bool {
 ///
 /// Every arm now either proves its answer from before/after evidence or gives up
 /// safely. "I cannot tell" is an outcome, not a reason to pick the convenient one.
-fn recover(
+pub(crate) fn recover(
     operation: &StorageOperation,
     recorded: &Preconditions,
     observed: &Preconditions,
@@ -1179,6 +1179,14 @@ fn write_whole(
                 ));
             }
             written += reply.count as usize;
+            #[cfg(test)]
+            assert!(
+                !crate::fake::CASE.with(|c| {
+                    let v = c.borrow();
+                    v.tag == "tear" && v.fired
+                }),
+                "stop during replacement"
+            );
         }
         let truncate = AttrValues {
             size: Some(bytes.len() as u64),
@@ -1213,8 +1221,17 @@ fn write_whole(
     let closed = open.close(transport, deadline);
     match (result, closed) {
         (Err(error), _) => Err(error),
-        (Ok(()), CloseOutcome::Closed(_)) => Ok(()),
+        (Ok(()), CloseOutcome::Closed(_)) => {
+            #[cfg(test)]
+            assert!(!crate::fake::point("record"), "stop after record");
+            #[cfg(test)]
+            WORK.with(|v| v.borrow_mut().push(bytes.len()));
+            Ok(())
+        }
         (Ok(()), CloseOutcome::Rejected { error, .. })
         | (Ok(()), CloseOutcome::Abandoned { error }) => Err(error.to_umbra(operation)),
     }
 }
+
+#[cfg(test)]
+thread_local! {pub(crate) static WORK:std::cell::RefCell<Vec<usize>>=Default::default();}
