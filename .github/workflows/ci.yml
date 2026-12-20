@@ -1625,6 +1625,29 @@ jobs:
                            created_{searchable,refused}_{spawn,exec,spawnp,execvp}; do
             grep -Fx "routed: twinsign_routed_${case_name} verified" "$launches"
           done
+      - name: Check routed first writable open
+        run: |
+          set -eo pipefail
+          output=$(mktemp)
+          cargo test -p umbra-overlay --lib routed_copy_ -- --test-threads=1 | tee "$output"
+          for case in routed_copy_frame_bytes routed_copy_answers; do
+            grep -Fx "test engine::tests::$case ... ok" "$output"
+          done
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw --lib routed_copy_requests_and_inflight -- --show-output --test-threads=1 | tee "$output"
+          grep -Fx 'test transport::raw::copy_work::routed_copy_requests_and_inflight ... ok' "$output"
+          grep -Fx 'routed: 17 chunks, 833 matched requests, peak 1, remaining 0' "$output"
+          cargo test -p umbra-core --lib frame_ -- --test-threads=1 | tee "$output"
+          grep -Fx 'test provider::wire::frame_byte_fields ... ok' "$output"
+          for case in frame_encoded_limit frame_errors_and_malformed_bytes frame_refuses_version_three_at_hello; do
+            grep -Fx "test provider::transport::tests::$case ... ok" "$output"
+          done
+          cargo build -p umbra-storage-local
+          export UMBRA_FRAME_CONTROL="$PWD/target/debug/umbra-storage-local"
+          cargo test -p umbra-storage-nfs --test mounted -- mounted_frame_ absent_mount_rejected --show-output --test-threads=1 | tee "$output"
+          for case in mounted_frame_refusal mounted_frame_control absent_mount_rejected_without_creating_it; do
+            grep -Fx "test $case ... ok" "$output"
+          done
+          grep -Fx 'routed: controlled storage proxy verified' "$output"
       - name: Readlink routed answers
         run: cargo test -p umbra-storage-nfs-userspace --features transport-raw --test userspace_run routed_readlink -- --test-threads=1 --nocapture
 
