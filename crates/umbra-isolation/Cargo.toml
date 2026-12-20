@@ -37,7 +37,7 @@ serde_json.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 mach2.workspace = true
 
 [dev-dependencies]

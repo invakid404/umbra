@@ -59,12 +59,12 @@ umbra-journal = { path = "../umbra-journal" }
 umbra-agent = { path = "../umbra-agent" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 rustix = { version = "=1.1.6", features = ["fs"] }
 umbra-isolation = { path = "../umbra-isolation" }
 
 [dev-dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 # `tests/kernel_refusal.rs` binds a real `Overlay` to real storage on
 # tempdirs. Routed custody tests select storage through a provider descriptor.
 umbra-storage-local = { path = "../umbra-storage-local" }
