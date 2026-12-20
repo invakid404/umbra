@@ -925,7 +925,11 @@ The manifest stays at revision 1. Before admission, userspace lists the retry
 directory and checks each key file's prefix to avoid taking the writer lock on
 an incompatible run. It repeats that check under the lock before returning the
 binding, in case another writer added records before admission. A failed second
-check attempts release. An unsupported version found during replay stops further
+check attempts release and returns the scan error without a binding. If the
+provider proves it still holds the marker, call `close_run` on that provider
+before opening another run. Only that explicit close can use the retained
+proof. If release is uncertain, close cannot write the marker again.
+An unsupported version found during replay stops further
 mutations, flush certification and clean release. An empty journal needs no marker.
 A version 1 JSON record yields `ProtocolMismatch` even if the caller would use
 a fresh key. There is no migration or older reader. A mounted release with an

@@ -298,6 +298,9 @@ pub struct NfsUserspaceStorage {
     /// Product admission for the open run. `Some` exactly while a run is open,
     /// because a run that opened without admission is unrepresentable.
     session: Option<Session>,
+    /// A refused open may still own the marker. Only explicit close can
+    /// use this proof; it grants no access to operations or a writer lease.
+    pending_release: Option<(Session, crate::anchor::RunAnchors)>,
     /// Serial of the next run session, folded into every issued
     /// [`StorageHandle`](umbra_core::StorageHandle) so a token from a closed run
     /// cannot be replayed against the next one.
@@ -526,6 +529,7 @@ impl NfsUserspaceStorage {
             dispatcher: crate::namespace::dispatch::TransportDispatcher::new(),
             writer_id: writer_id(&config_for_writer, instance),
             session: None,
+            pending_release: None,
             serial: 0,
             validated: false,
             authority_loss: None,
@@ -646,6 +650,7 @@ impl NfsUserspaceStorage {
             dispatcher: crate::namespace::dispatch::TransportDispatcher::new(),
             writer_id: writer_id(&config_for_writer, instance),
             session: None,
+            pending_release: None,
             serial: 0,
             validated: false,
             authority_loss: None,
@@ -726,6 +731,36 @@ impl NfsUserspaceStorage {
             .map_or(WireProfile::V40_TCP_SYS, |transport| {
                 transport.wire_profile()
             })
+    }
+
+    fn release_refused_open(&mut self, operation: &str) -> Result<()> {
+        use crate::session::SessionRelease;
+        let transport = self.transport.as_deref_mut().ok_or_else(|| {
+            UmbraError::new(
+                ErrorKind::StorageUnavailable,
+                operation,
+                "no transport facade is bound to this provider",
+            )
+        })?;
+        let (session, anchors) = self
+            .pending_release
+            .take()
+            .expect("refused open holds admission");
+        match session.release(
+            transport,
+            &mut self.state,
+            &anchors,
+            OutstandingIo::Excluded,
+            operation,
+            self.config.deadline,
+        ) {
+            SessionRelease::Released(_) => Ok(()),
+            SessionRelease::Retained { session, error } => {
+                self.pending_release = Some((session, anchors));
+                Err(error)
+            }
+            SessionRelease::Uncertain(error) => Err(error),
+        }
     }
 
     /// Borrow the transport facade, or report that none is bound.
@@ -1565,6 +1600,13 @@ impl Storage for NfsUserspaceStorage {
     }
 
     fn open_run(&mut self, request: &OpenRunRequest) -> Result<RunBinding> {
+        if self.pending_release.is_some() {
+            return Err(UmbraError::new(
+                ErrorKind::InvalidState,
+                "open_run",
+                "a refused open still holds the writer marker; call close_run first",
+            ));
+        }
         if self.operations.is_some() {
             return Err(UmbraError::new(
                 ErrorKind::InvalidState,
@@ -1701,20 +1743,15 @@ impl Storage for NfsUserspaceStorage {
             let private = operations.anchors().private().expect("validated above");
             if let Err(mut refusal) = crate::journal::check_versions(transport, private, deadline) {
                 // Only reads have run since admission. No mutation is outstanding.
-                match session.release(
-                    transport,
-                    &mut self.state,
-                    operations.anchors(),
-                    OutstandingIo::Excluded,
-                    "open_run",
-                    deadline,
-                ) {
-                    crate::session::SessionRelease::Released(_) => {}
-                    crate::session::SessionRelease::Retained { error, .. }
-                    | crate::session::SessionRelease::Uncertain(error) => {
+                self.pending_release = Some((session, operations.anchors().clone()));
+                if let Err(error) = self.release_refused_open("open_run") {
+                    refusal
+                        .context
+                        .push_str(&format!("; writer release not proven: {error}"));
+                    if self.pending_release.is_some() {
                         refusal
                             .context
-                            .push_str(&format!("; writer release not proven: {error}"));
+                            .push_str("; writer marker retained, call close_run to release it");
                     }
                 }
                 return Err(refusal);
@@ -2277,6 +2314,9 @@ impl Storage for NfsUserspaceStorage {
     }
 
     fn close_run(&mut self) -> Result<()> {
+        if self.pending_release.is_some() {
+            return self.release_refused_open("close_run");
+        }
         if self.operations.is_none() {
             return Err(UmbraError::new(
                 ErrorKind::InvalidState,
