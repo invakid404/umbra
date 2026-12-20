@@ -1,10 +1,8 @@
 //! Sequential existing-run golden compatibility, against a real server.
 //!
-//! `tests/goldens.rs` proves this crate *encodes* the mounted adapter's records
-//! correctly, without contacting anything. This suite proves the complementary
-//! half: that a run the userspace provider actually creates on a server carries
-//! those exact bytes, and that a second session opens the run the first one
-//! wrote.
+//! Compare the initial directory layout, manifest and epoch with mounted
+//! fixtures, and test succession between userspace sessions. The writer
+//! marker and populated retry records differ between adapters.
 //!
 //! **Sequential, never concurrent.** One-session-one-Umbra admission is
 //! product-wide, so the handover here is always release-then-open. Nothing in
