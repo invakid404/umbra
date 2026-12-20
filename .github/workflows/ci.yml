@@ -1642,7 +1642,7 @@ jobs:
           exact umbra-storage-nfs-userspace --features transport-raw --lib -- \
             transport::raw::copy_work::{routed_retry_work,routed_copy_requests_and_inflight} \
             journal::{amend_bytes,amend_all_prefixes} \
-            storage::retry_tests::{same_session,recorded_release,faults_exact,amend_evidence,routed_retry_damage,amend_version,amend_settled}
+            storage::retry_tests::{same_session,recorded_release,faults_exact,amend_evidence,routed_retry_damage,amend_version,amend_settled,version_at_admission,version_stops_replay}
           for high in false true; do
             grep -Ex "routed: high=$high chunks=17 records/chunk=4 bytes=[0-9]+ cap=33760000" "$output" |
               awk -F'[= ]' '$9 > 0 && $9 <= 33760000 { ok++ } END { exit ok != 1 }'

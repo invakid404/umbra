@@ -720,3 +720,74 @@ fn amend_version() {
         assert_eq!(sends(), 0);
     }
 }
+
+#[test]
+fn version_at_admission() {
+    let id = fresh_run();
+    let mut fake = seed_released_run(id, Some(7));
+    let dir = walk(&mut fake, id, &[layout::PRIVATE_DIR, layout::RETRIES_DIR]);
+    let request = StorageRequest {
+        context: RequestContext {
+            run_id: id,
+            operation_id: OperationId(Uuid::new_v4()),
+            idempotency_key: IdempotencyKey("k".into()),
+            writer_epoch: Some(umbra_core::LeaseEpoch(7)),
+        },
+        operation: wr(0, 1),
+    };
+    let bytes = serde_json::to_vec(&(
+        request,
+        Some(Ok::<_, umbra_core::UmbraError>(Resp::WriteAt(1))),
+    ))
+    .unwrap();
+    let mut s = over(fake);
+    // The mounted writer leaves this record and releases just before exclusive create.
+    arm("before admission", 0);
+    CASE.with(|c| c.borrow_mut().late_record = Some((dir, bytes)));
+    let result = open_existing(&mut s, id);
+    assert!(fired());
+    assert_eq!(result.unwrap_err().kind, ErrorKind::ProtocolMismatch);
+    assert!(s.admission().is_none());
+    assert_eq!(sends(), 0);
+    // A refused open must not strand the writer lock.
+    assert_eq!(
+        open_existing(&mut over(image()), id).unwrap_err().kind,
+        ErrorKind::ProtocolMismatch
+    );
+}
+
+#[test]
+fn version_stops_replay() {
+    let (mut s, id) = seeded();
+    let lease = s.admission().unwrap().lease();
+    let r = ask(&s, id, "k", wr(0, 1));
+    let dir = walk(
+        s.transport().unwrap(),
+        id,
+        &[layout::PRIVATE_DIR, layout::RETRIES_DIR],
+    );
+    let bytes = serde_json::to_vec(&(&r, None::<umbra_core::Result<Resp>>)).unwrap();
+    arm("before replay", 0);
+    CASE.with(|c| c.borrow_mut().late_record = Some((dir, bytes)));
+    let first = s.execute(&r).unwrap_err();
+    assert!(fired());
+    assert_eq!(first.kind, ErrorKind::ProtocolMismatch);
+    assert!(first.context.contains("journal version 1"));
+    assert_eq!(sends(), 0);
+    let fresh = ask(&s, id, "fresh", wr(512, 1));
+    let stopped = s.execute(&fresh).unwrap_err();
+    assert_eq!(stopped.kind, ErrorKind::InvalidState);
+    assert!(stopped.context.contains(&first.context));
+    assert_eq!(sends(), 0);
+    let flush = s
+        .flush(&umbra_core::FlushRequest {
+            context: authorised(&s, id, "flush"),
+            scope: umbra_core::FlushScope::Data { objects: vec![] },
+        })
+        .unwrap_err();
+    assert_eq!(flush.kind, ErrorKind::InvalidState);
+    assert!(flush.context.contains(&first.context));
+    assert!(s.release_writer(&lease).is_err());
+    assert!(s.admission().is_some());
+    assert_eq!(sends(), 0);
+}

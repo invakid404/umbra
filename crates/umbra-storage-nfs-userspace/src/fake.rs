@@ -155,6 +155,19 @@ impl FakeTransport {
         self.insert(parent, name, Nfs4Type::Directory, Vec::new())
     }
 
+    #[cfg(test)]
+    fn install_record(&mut self, tag: &str) {
+        CASE.with(|case| {
+            let mut case = case.borrow_mut();
+            if case.tag == tag {
+                if let Some((directory, bytes)) = case.late_record.take() {
+                    self.insert_file(&directory, b"key-6b", bytes);
+                    case.fired = true;
+                }
+            }
+        });
+    }
+
     /// Create a regular file under `parent` with `data`.
     pub fn insert_file(&mut self, parent: &FileHandle, name: &[u8], data: Vec<u8>) -> FileHandle {
         self.insert(parent, name, Nfs4Type::Regular, data)
@@ -508,6 +521,10 @@ impl FakeTransport {
                         parent
                     }
                     OpenClaim::Null { name } => {
+                        #[cfg(test)]
+                        if name.as_bytes() == b"writer.lock" {
+                            self.install_record("before admission");
+                        }
                         self.open_by_name(parent, name.as_bytes(), &args.how, || {
                             fail(Nfs4Status::EXIST)
                         })?
@@ -907,6 +924,8 @@ impl RawTransport for FakeTransport {
             return Err(TransportError::DeadlineExpired { retirement });
         }
 
+        #[cfg(test)]
+        self.install_record("before replay");
         let reply = self.evaluate(&call);
         #[cfg(test)]
         if CASE.with(|c| !c.borrow().tag.is_empty()) {
@@ -1457,6 +1476,7 @@ pub(crate) struct Cut {
     pub dispatches: usize,
     pub fired: bool,
     pub tear: usize,
+    pub late_record: Option<(FileHandle, Vec<u8>)>,
 }
 #[cfg(test)]
 thread_local! {pub(crate) static CASE:std::cell::RefCell<Cut>=Default::default();pub(crate) static SNAP:std::cell::RefCell<Option<FakeTransport>>=const{std::cell::RefCell::new(None)};}
