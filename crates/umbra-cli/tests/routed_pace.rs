@@ -550,3 +550,203 @@ fn routed_base_read_answers() {
         "routed_base_read_answers",
     );
 }
+
+// Count only entry through prepare. Require one matching exit and commit even
+// when the trace interleaves calls. Transport marks include the length word.
+#[cfg(feature = "descriptor-work")]
+fn prefix_counts(trace: &str, expected: usize) -> [(usize, [usize; 3]); 2] {
+    use std::collections::{HashMap, HashSet};
+    let mut pending = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut exiting = None;
+    let mut current = None;
+    let mut renewing = false;
+    let mut opens = Vec::new();
+    let mut listings = Vec::new();
+    for line in trace.lines() {
+        let (mark, detail) = line.split_once(' ').unwrap_or((line, ""));
+        match mark {
+            "renew" => renewing = true,
+            "renewed" => renewing = false,
+            _ if renewing => (),
+            "entry" => current = Some((detail.starts_with("open "), false, [0usize; 3])),
+            "binding" => current.as_mut().unwrap().1 = true,
+            "sent" | "received" if current.is_some() => {
+                let (size, role) = detail.split_once(' ').unwrap();
+                if role == "storage provider" {
+                    let row = &mut current.as_mut().unwrap().2;
+                    row[0] += usize::from(mark == "sent");
+                    row[2] += size.parse::<usize>().unwrap();
+                }
+            }
+            "registration" if current.is_some() => current.as_mut().unwrap().2[1] += 1,
+            "prepared" => {
+                assert!(seen.insert(detail));
+                pending.insert(detail, current.take().unwrap());
+            }
+            "exit" => {
+                assert!(pending.contains_key(detail) && exiting.replace(detail).is_none());
+            }
+            "commit" => {
+                assert_eq!(exiting.take(), Some(detail));
+                let (open, listing, row) = pending.remove(detail).unwrap();
+                if open {
+                    opens.push(row);
+                }
+                if listing {
+                    listings.push(row);
+                }
+            }
+            "event-end" => current = None,
+            _ => (),
+        }
+    }
+    assert!(pending.is_empty() && exiting.is_none() && !renewing);
+    // Last 19 opens: six per pass, plus the created child before pass 2.
+    let calls = &opens[opens.len() - 19..];
+    let files = [0, 1, 2, 6, 7, 8, 13, 14, 15].map(|i| calls[i]);
+    assert_eq!(listings.len(), expected);
+    [&files[..], &listings[..]].map(|rows| {
+        let mut totals = [0; 3];
+        for row in rows {
+            for i in 0..3 {
+                totals[i] += row[i];
+            }
+        }
+        assert!(totals.iter().all(|&n| n > 0));
+        (rows.len(), totals)
+    })
+}
+
+#[cfg(feature = "descriptor-work")]
+fn prefix_case(name: &str, kind: Option<usize>) {
+    let Ok(target) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
+        assert!(std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none());
+        return;
+    };
+    let (host, port) = target.rsplit_once(':').unwrap();
+    let tmp = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = tmp.path();
+    let program = root.join("prefix");
+    assert!(Command::new("cc")
+        .arg(repository().join("experiments/fixtures/routed-prefix.c"))
+        .arg("-o")
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    let registry = registry(root, host, port.parse().unwrap());
+    let base = root.join("a/b/c/d/e");
+    fs::create_dir_all(&base).unwrap();
+    for file in ["file", "other", "third", "last"] {
+        fs::write(base.join(file), b"x").unwrap();
+    }
+    let mut native = vec![];
+    let mut control = vec![];
+    let mut counts = vec![];
+    for mode in ["native", "control", "enabled"] {
+        let dir = root.join(mode);
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(workspace.join("mixed")).unwrap();
+        fs::write(workspace.join("mixed/base"), b"x").unwrap();
+        let state = dir.join("state");
+        fs::create_dir(&state).unwrap();
+        let trace = dir.join("work");
+        fs::write(&trace, []).unwrap();
+        let mut cmd = if mode == "native" {
+            let mut cmd = Command::new(&program);
+            cmd.current_dir(&workspace);
+            cmd
+        } else {
+            let mut cmd = Command::new(binaries().join("umbra"));
+            cmd.env("UMBRA_DESCRIPTOR_WORK", &trace)
+                .env(
+                    "UMBRA_PREFIX_CONTROL",
+                    if mode == "control" { "1" } else { "0" },
+                )
+                .args(["run", "--registry"])
+                .arg(&registry)
+                .arg("--workspace")
+                .arg(&workspace)
+                .arg("--state-dir")
+                .arg(&state)
+                .args(["--experimental", "--"])
+                .arg(&program);
+            cmd
+        };
+        if kind.is_some() {
+            cmd.arg(&base).arg(base.join("file"));
+        }
+        let output = cmd.output().unwrap();
+        let lines: Vec<_> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|l| l.starts_with("routed:"))
+            .map(str::to_owned)
+            .collect();
+        println!("routed: {mode} status={} {lines:?}", output.status);
+        assert!(output.status.success());
+        assert_eq!(lines.len(), if kind.is_some() { 9 } else { 12 });
+        if mode == "native" {
+            native = lines;
+            continue;
+        }
+        assert!(String::from_utf8_lossy(&output.stderr).contains("finished: Some(Code(0))"));
+        // APFS uses its own directory order; the overlay promises byte order.
+        // Visibility compares every record in order on all three runs.
+        if kind.is_none() {
+            assert_eq!(lines, native);
+        } else {
+            for (actual, reference) in lines.iter().zip(&native) {
+                let names = |line: &str| {
+                    let mut names = line
+                        .split_once(" calls=")
+                        .unwrap()
+                        .0
+                        .split(',')
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    names.sort();
+                    names
+                };
+                assert_eq!(names(actual), names(reference));
+            }
+        }
+        if mode == "control" {
+            control = lines.clone();
+        } else {
+            assert_eq!(lines, control);
+        }
+        assert_eq!(fs::read_dir(workspace.join("mixed")).unwrap().count(), 1);
+        if let Some(k) = kind {
+            let expected = lines
+                .iter()
+                .map(|l| l.split_once(" calls=").unwrap().1.parse::<usize>().unwrap())
+                .sum();
+            counts.push(prefix_counts(&fs::read_to_string(trace).unwrap(), expected)[k]);
+        }
+    }
+    if let Some(k) = kind {
+        println!("routed: {name} calls and storage/nfs/bytes {counts:?}");
+        assert_eq!(counts[0].0, counts[1].0);
+        let factor = if k == 0 { 1 } else { 2 };
+        for i in 0..3 {
+            assert!(3 * counts[1].1[i] <= factor * counts[0].1[i]);
+        }
+    }
+    println!("routed: {name} checked=1");
+}
+#[cfg(feature = "descriptor-work")]
+#[test]
+fn routed_open_prefix_work_live() {
+    prefix_case("routed_open_prefix_work_live", Some(0));
+}
+#[cfg(feature = "descriptor-work")]
+#[test]
+fn routed_listing_prefix_work_live() {
+    prefix_case("routed_listing_prefix_work_live", Some(1));
+}
+#[cfg(feature = "descriptor-work")]
+#[test]
+fn routed_prefix_visibility() {
+    prefix_case("routed_prefix_visibility", None);
+}
