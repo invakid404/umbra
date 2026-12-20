@@ -17,7 +17,7 @@ Statuses are intended M2 behavior for run-backed files: **emulated** through the
 
 | Calls | Status | Required semantics / external visibility |
 | --- | --- | --- |
-| `open`, `openat` | emulated | P→H; resolve cwd/dirfd, access and create/exclusive/truncate flags before effects. Truncation is a mutation. Allocate a virtual open-file description, not an NFS socket FD. |
+| `open`, `openat` | emulated | P→H; resolve cwd/dirfd, access and create/exclusive/truncate flags before effects. Routed NFS opens can reuse exact shadow and marker misses; any mutating prepare clears them before effects. Truncation is a mutation. Allocate a virtual open-file description, not an NFS socket FD. |
 | `close` | emulated | H/V reference release and explicit close-error reporting; last alias closes server state. Closing does not silently certify durability. |
 | `read`, `write` | emulated | H; share offset across dup/fork aliases; correct short I/O, EINTR and partial effects. Append serialized among Umbra writers; no atomic-append promise against outside writers. Routed NFS may skip the store lookup only on the next consecutive base read. It checks the host and reads fresh bytes. Name changes retain the existing limits on open descriptors. |
 | `pread`, `pwrite` | emulated | Target: H; explicit offset, bounded data, no shared seek change. Routed macOS serves public `pread` on regular files. `pwrite` still gets `EBADF`. |
@@ -59,7 +59,7 @@ Statuses are intended M2 behavior for run-backed files: **emulated** through the
 | `exchangedata` | rejected | No qualified atomic data exchange. Several writes/renames are not a substitute. |
 | `fclonefileat` | rejected | No reflink/clone guarantee; applications may use ordinary copy fallback. |
 | `fcopyfile` | emulated | Library API: qualify its constituent descriptor I/O for data-only copying (H). Metadata/xattr/ACL and clone flags unsupported unless separately qualified; do not promise whole-copy rollback when a library wrapper performs several calls. |
-| `getdirentries`, `getdirentries64` | emulated | D; a fresh routed NFS `getdirentries64` uses listed metadata. Duplicates share remaining entries with bulk reads, including file link counts. |
+| `getdirentries`, `getdirentries64` | emulated | D; a fresh routed NFS `getdirentries64` uses listed metadata. Each call checks its binding; unchanged names can reuse exact store misses. Duplicates share remaining entries with bulk reads, including file link counts. |
 
 ## mmap design gate (required before M2 implementation)
 

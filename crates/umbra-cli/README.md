@@ -282,7 +282,13 @@ For the descriptor cases on Apple silicon, build the workspace binaries,
 then build `umbra-storage-nfs-userspace` with `--features transport-raw,descriptor-work`.
 Set `UMBRA_NFS_RAW_FIXTURE` to the fixture's `host:port` and run
 `cargo test -p umbra-cli --features descriptor-work --test routed_pace -- routed_descriptor_ --nocapture --test-threads=1`.
-Run the same command with `routed_listing_` for the two listing cases.
+Run the same command with `routed_listing_` for the listing cases.
+Use `prefix_` for open and listing work and visibility. The counted tests
+compare storage sends, NFS registrations and storage frame bytes with
+reuse disabled (`UMBRA_PREFIX_CONTROL=1` in the test build). Each total
+must fall by a factor of three for opens and at least 1.5 for listings.
+The visibility case compares native and routed answers after a child
+creates a file, renames it to itself and removes a base file.
 Use `routed_base_read_` for the base file cases. `routed_base_read_answers`
 compares native and routed bytes, shared positions, short reads, EOF, `EBADF`
 and null-buffer `EFAULT`, including a child write and `dup2` replacement.

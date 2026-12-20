@@ -807,6 +807,9 @@ For a successful routed NFS sequential read, `darwin-arm64-abi-v1` can receive
 the count alone after the buffer writes. `emulate_result` sets the return
 registers from the outcome. A directory refill instead returns whole records;
 a later bulk call can use the same listed identities and file link counts.
+Routed opens and listings still trap on every call. The overlay can skip
+repeated checks for absent store names and clear whiteout markers without
+skipping device selection or the directory binding check.
 Every sequential read still traps and binds its own buffer. Only the overlay
 can reuse the previous negative store lookup; the process never receives a
 host descriptor for a base file.
