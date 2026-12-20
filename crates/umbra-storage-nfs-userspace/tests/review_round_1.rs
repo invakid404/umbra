@@ -1345,15 +1345,15 @@ fn r1_004_a_recorded_failure_is_replayed_as_that_failure() {
     assert_eq!(first.context, again.context, "verbatim, from the record");
 }
 
-/// **R1-004 / R2-003.** A *legacy* intent — one recorded without the precondition
-/// evidence this provider now writes — stops the run rather than being guessed.
+/// **R1-004 / R2-003.** An RJ2 intent missing its preconditions stops the run
+/// rather than being guessed.
 ///
 /// This test used to assert the opposite of what the design requires. It named
 /// itself `..._forces_reconciliation` and checked for the words "requires
 /// reconciliation", which `docs/design/failure-model.md:53` explicitly forbids as
 /// a substitute for implemented recovery in a supported crash window. Round 2
 /// recorded that as R2-003, so the case now asserts what the failure model
-/// actually says about this narrower situation: a legacy ambiguous intent with
+/// actually says about this narrower situation: an ambiguous RJ2 intent with
 /// insufficient evidence stops as BLOCKED_RECOVERABLE, with the record retained.
 ///
 /// Recovery of intents that *do* carry evidence is covered by the `r2_003_*`

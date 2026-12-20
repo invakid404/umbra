@@ -2228,7 +2228,7 @@ fn r3_001_a_corrupt_record_stops_the_run_and_keeps_its_bytes() {
     };
     let request = create_file(context, b"whatever.txt");
 
-    // A record file that is not JSON at all.
+    // Damaged bytes with no RJ2 header.
     let mut fake = seed_released_run(run_id, Some(0));
     let retries = walk(
         &mut fake,
@@ -2286,7 +2286,7 @@ fn r3_001_a_corrupt_record_stops_the_run_and_keeps_its_bytes() {
         .expect_err("a release over an unreadable journal must not be reported clean");
 }
 
-/// **R3-001.** A legacy intent with no evidence stops the run as well, not just
+/// **R3-001.** An RJ2 intent with no evidence stops the run as well, not just
 /// the one request that met it.
 #[test]
 fn r3_001_a_legacy_intent_stops_the_run() {
@@ -2325,7 +2325,7 @@ fn r3_001_a_legacy_intent_stops_the_run() {
 
     let stopped = storage
         .execute(&request)
-        .expect_err("a legacy intent with no evidence is not guessed");
+        .expect_err("an RJ2 intent with no evidence is not guessed");
     assert!(
         umbra_storage_nfs_userspace::journal::is_blocked(&stopped),
         "the stop is blocked-recoverable: {}",

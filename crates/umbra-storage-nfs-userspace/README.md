@@ -922,7 +922,11 @@ mutation, and an opened read-only run refuses mutations while still serving read
 and format version; a manifest that is absent or malformed is refused with its
 bytes left on the server, never adopted and never read as a release.
 The manifest stays at revision 1. Before admission, userspace lists the retry
-directory and checks each key file's prefix. An empty journal needs no marker.
+directory and checks each key file's prefix to avoid taking the writer lock on
+an incompatible run. It repeats that check under the lock before returning the
+binding, in case another writer added records before admission. A failed second
+check attempts release. An unsupported version found during replay stops further
+mutations, flush certification and clean release. An empty journal needs no marker.
 A version 1 JSON record yields `ProtocolMismatch` even if the caller would use
 a fresh key. There is no migration or older reader. A mounted release with an
 empty journal can resume in userspace. The reverse handover remains limited:

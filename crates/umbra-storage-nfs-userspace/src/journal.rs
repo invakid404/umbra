@@ -199,9 +199,8 @@ fn operation_name(operation: OperationId) -> String {
 
 /// Prefix of the precondition sidecar this provider writes beside a record.
 ///
-/// Deliberately not one of the two names the mounted adapter knows: an adapter
-/// that does not understand it simply ignores it, and this provider treats its
-/// absence as a legacy record rather than as corruption.
+/// The mounted adapter ignores this name. Missing preconditions on an RJ2
+/// intent block recovery; mounted version 1 records prevent resume altogether.
 const PRECONDITION_PREFIX: &str = "pre-";
 
 /// The precondition sidecar name for an idempotency key.
@@ -285,10 +284,9 @@ pub fn lookup(
         deadline,
     )?;
     let Some(recorded) = recorded else {
-        // A legacy record: written before this provider recorded preconditions,
-        // or by an adapter that does not. There is no before-state to compare, so
-        // the failure model's rule for a legacy ambiguous intent applies — stop,
-        // retaining the evidence.
+        // Without preconditions this RJ2 intent has no before-state to compare.
+        // Stop and retain the evidence. Mounted version 1 records are refused
+        // at the version check, before recovery.
         return Err(blocked(
             operation,
             "this run holds an interrupted intent for the key with no recorded \
@@ -471,7 +469,7 @@ pub const BLOCKED_RECOVERABLE: &str = "BLOCKED_RECOVERABLE:";
 ///
 /// **R2-003.** Distinct from "requires reconciliation": that phrasing stood in
 /// for recovery the failure model requires be *implemented*. This is the answer
-/// for the cases the model does put in BLOCKED_RECOVERABLE — a legacy intent with
+/// for the cases the model does put in BLOCKED_RECOVERABLE — an RJ2 intent with
 /// no evidence, or evidence that contradicts every deterministic outcome.
 ///
 /// **R3-001.** Returning this error is not, by itself, the state the failure model
@@ -886,7 +884,7 @@ fn recovered_response(
     }
 }
 
-/// Read the precondition sidecar for a key, or `None` for a legacy record.
+/// Read the precondition sidecar for a key, or `None` if the RJ2 intent lacks one.
 fn read_preconditions(
     transport: &mut dyn RawTransport,
     retries: &PinnedObject,
@@ -1006,19 +1004,27 @@ fn encode(
     Ok(bytes)
 }
 
+const OLD_VERSION: &str = "retry journal version 1 unsupported; expected RJ2";
+const UNKNOWN_VERSION: &str = "unsupported retry journal version; expected RJ2";
+
+pub(crate) fn is_version_refusal(error: &UmbraError) -> bool {
+    error.kind == ErrorKind::ProtocolMismatch
+        && matches!(error.context.as_str(), OLD_VERSION | UNKNOWN_VERSION)
+}
+
 fn check_version(prefix: &[u8], operation: &str) -> Result<()> {
     if prefix.starts_with(b"[") {
         return Err(UmbraError::new(
             ErrorKind::ProtocolMismatch,
             operation,
-            "retry journal version 1 unsupported; expected RJ2",
+            OLD_VERSION,
         ));
     }
     if prefix.starts_with(b"RJ") && prefix.len() >= 3 && !prefix.starts_with(b"RJ2") {
         return Err(UmbraError::new(
             ErrorKind::ProtocolMismatch,
             operation,
-            "unsupported retry journal version; expected RJ2",
+            UNKNOWN_VERSION,
         ));
     }
     Ok(())

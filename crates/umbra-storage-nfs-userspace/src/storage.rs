@@ -42,9 +42,8 @@ pub const PROVIDER_ID: &str = "nfs-userspace";
 
 /// Storage format version this provider reads and writes.
 ///
-/// Matched to the mounted adapter so an existing run created by `nfs` can be
-/// opened sequentially by `nfs-userspace`. Concurrent access by both providers is
-/// not in scope: one-session-one-Umbra admission is product-wide.
+/// The manifest matches `nfs`, but mounted version 1 retry records prevent
+/// sequential resume by `nfs-userspace`. Only one writer may hold the run.
 pub const FORMAT_VERSION: u32 = 1;
 
 /// The persistence boundary this provider can qualify — the **ceiling** on what
@@ -1296,8 +1295,9 @@ impl NfsUserspaceStorage {
         // remaining bytes; refuse automatic repair" — and it stops the run for the
         // same reason a contradictory one does: what the journal says about this
         // run can no longer be read, so nothing further may be built on it.
-        let stops_the_run =
-            crate::journal::is_blocked(error) || error.kind == ErrorKind::CorruptJournal;
+        let stops_the_run = crate::journal::is_blocked(error)
+            || crate::journal::is_version_refusal(error)
+            || error.kind == ErrorKind::CorruptJournal;
         if stops_the_run && self.recovery_blocked.is_none() {
             self.recovery_blocked = Some(error.clone());
             self.unsettled.push(UnsettledCall {
@@ -1672,6 +1672,8 @@ impl Storage for NfsUserspaceStorage {
                 FORMAT_VERSION,
                 deadline,
             )?;
+            // Refuse an existing mounted journal before creating a writer marker
+            // that the mounted adapter cannot reuse, even after release.
             crate::journal::check_versions(transport, private, deadline)?;
             persisted.epoch
         };
@@ -1691,6 +1693,32 @@ impl Storage for NfsUserspaceStorage {
             },
             deadline,
         )?;
+
+        // A mounted writer could have written and released between the first
+        // scan and admission. Check under the lock before publishing a binding.
+        if request.intent == umbra_core::OpenRunIntent::OpenExisting {
+            let private = operations.anchors().private().expect("validated above");
+            if let Err(mut refusal) = crate::journal::check_versions(transport, private, deadline) {
+                // Only reads have run since admission. No mutation is outstanding.
+                match session.release(
+                    transport,
+                    &mut self.state,
+                    operations.anchors(),
+                    OutstandingIo::Excluded,
+                    "open_run",
+                    deadline,
+                ) {
+                    crate::session::SessionRelease::Released(_) => {}
+                    crate::session::SessionRelease::Retained { error, .. }
+                    | crate::session::SessionRelease::Uncertain(error) => {
+                        refusal
+                            .context
+                            .push_str(&format!("; writer release not proven: {error}"));
+                    }
+                }
+                return Err(refusal);
+            }
+        }
 
         // The persistence boundary is proven here, and nowhere else.
         //
