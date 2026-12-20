@@ -1142,7 +1142,7 @@ fn seed_interrupted(
     fake.insert_file(
         &retries,
         format!("key-{hex}").as_bytes(),
-        serde_json::to_vec(&intent).expect("intent encodes"),
+        retry_fixture::intent(intent.0),
     );
     fake.insert_file(
         &retries,
@@ -2228,7 +2228,7 @@ fn r3_001_a_corrupt_record_stops_the_run_and_keeps_its_bytes() {
     };
     let request = create_file(context, b"whatever.txt");
 
-    // A record file that is not JSON at all.
+    // Damaged bytes with no RJ2 header.
     let mut fake = seed_released_run(run_id, Some(0));
     let retries = walk(
         &mut fake,
@@ -2286,7 +2286,7 @@ fn r3_001_a_corrupt_record_stops_the_run_and_keeps_its_bytes() {
         .expect_err("a release over an unreadable journal must not be reported clean");
 }
 
-/// **R3-001.** A legacy intent with no evidence stops the run as well, not just
+/// **R3-001.** An RJ2 intent with no evidence stops the run as well, not just
 /// the one request that met it.
 #[test]
 fn r3_001_a_legacy_intent_stops_the_run() {
@@ -2318,14 +2318,14 @@ fn r3_001_a_legacy_intent_stops_the_run() {
     fake.insert_file(
         &retries,
         format!("key-{hex}").as_bytes(),
-        serde_json::to_vec(&intent).expect("intent encodes"),
+        retry_fixture::intent(intent.0),
     );
     let mut storage = over(fake);
     open_existing(&mut storage, run_id).expect("the run opens");
 
     let stopped = storage
         .execute(&request)
-        .expect_err("a legacy intent with no evidence is not guessed");
+        .expect_err("an RJ2 intent with no evidence is not guessed");
     assert!(
         umbra_storage_nfs_userspace::journal::is_blocked(&stopped),
         "the stop is blocked-recoverable: {}",
@@ -3339,3 +3339,19 @@ fn r5_p2_a_create_through_open_advances_the_parent_change() {
 
 #[path = "retirement196/mod.rs"]
 mod retirement196;
+
+#[test]
+fn userspace_resumes_mounted_release() {
+    // Mounted leaves the revision-one manifest, epoch and empty retries directory,
+    // and removes its exclusive writer lock on release.
+    let id = fresh_run();
+    assert_eq!(FORMAT_VERSION, 1);
+    let mut storage = over(seed_released_run(id, Some(7)));
+    open_existing(&mut storage, id).unwrap();
+    let context = authorised(&storage, id, "after-mounted");
+    assert_eq!(context.writer_epoch, Some(umbra_core::LeaseEpoch(8)));
+    storage.execute(&create_file(context, b"resumed")).unwrap();
+    storage.close_run().unwrap();
+}
+
+mod retry_fixture;

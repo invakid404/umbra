@@ -63,12 +63,8 @@ pub mod transport;
 
 pub use storage::{NfsUserspaceConfig, NfsUserspaceStorage, FORMAT_VERSION, PROVIDER_ID};
 
-/// Golden fixture layout the mounted `nfs` adapter writes, and that this provider
-/// must read to open an existing run sequentially.
-///
-/// These names are duplicated deliberately: the operations node asserts the
-/// userspace provider produces byte-identical layout, and a silent divergence in
-/// either adapter should fail a test rather than be discovered on a live run.
+/// Shared run layout names. The manifest and epoch encodings match mounted;
+/// the userspace writer marker and retry record contents are distinct.
 pub mod layout {
     /// Private per-run subdirectory holding provider state.
     pub const PRIVATE_DIR: &[u8] = b".provider";

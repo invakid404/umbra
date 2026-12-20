@@ -870,11 +870,13 @@ mod copy_work {
     }
     // Replay the copy loop's WriteAt calls at the storage boundary. Four parent
     // components give the measured lookup depth. Exclude setup and readback.
-    #[test]
-    fn routed_copy_requests_and_inflight() {
-        let Ok(address) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
-            return;
-        };
+    fn copy_target(
+        address: &str,
+    ) -> (
+        NfsUserspaceStorage,
+        StoragePath,
+        impl Fn() -> RequestContext,
+    ) {
         let (host, port) = address.rsplit_once(':').unwrap();
         let mut storage = NfsUserspaceStorage::connect(NfsUserspaceConfig {
             host: host.as_bytes().to_vec(),
@@ -904,7 +906,7 @@ mod copy_work {
             })
             .unwrap();
         let epoch = storage.admission().unwrap().admitted().epoch();
-        let context = || RequestContext {
+        let context = move || RequestContext {
             run_id,
             operation_id: OperationId(Uuid::new_v4()),
             idempotency_key: IdempotencyKey(Uuid::new_v4().to_string()),
@@ -934,6 +936,14 @@ mod copy_work {
                 },
             )
             .unwrap();
+        (storage, file, context)
+    }
+    #[test]
+    fn routed_copy_requests_and_inflight() {
+        let Ok(address) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
+            return;
+        };
+        let (mut storage, file, context) = copy_target(&address);
         let input: Vec<u8> = (16..32).flat_map(|b| vec![b; MAX_IO_BYTES]).collect();
         let chunk = storage.capabilities().max_io_bytes as usize;
         assert_eq!(chunk, 1048572);
@@ -964,5 +974,46 @@ mod copy_work {
         assert_eq!((chunks, total), (17, 833));
         storage.close_run().unwrap();
         println!("routed: 17 chunks, 833 matched requests, peak 1, remaining 0");
+    }
+    #[test]
+    fn routed_retry_work() {
+        let Ok(address) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
+            return;
+        };
+        let (mut storage, file, context) = copy_target(&address);
+        let chunk = storage.capabilities().max_io_bytes as usize;
+        assert_eq!(chunk, 1048572);
+        let mut totals = vec![];
+        for high in [false, true] {
+            let input: Vec<u8> = (16..32)
+                .flat_map(|b| vec![if high { 255 } else { b }; MAX_IO_BYTES])
+                .collect();
+            let mut total = 0;
+            let mut chunks = 0;
+            for (i, data) in input.chunks(chunk).enumerate() {
+                crate::journal::WORK.with(|w| w.borrow_mut().clear());
+                assert_eq!(
+                    storage
+                        .write_at(&context(), &file, (i * chunk) as u64, data)
+                        .unwrap(),
+                    data.len()
+                );
+                let sizes = crate::journal::WORK.with(|w| w.take());
+                assert_eq!(sizes.len(), 4, "chunk {i}");
+                total += sizes.iter().sum::<usize>();
+                chunks += 1;
+            }
+            assert_eq!(chunks, 17);
+            println!(
+                "routed: high={high} chunks={chunks} records/chunk=4 bytes={total} cap={}",
+                2110000 * 16
+            );
+            totals.push(total);
+        }
+        storage.close_run().unwrap();
+        assert!(
+            totals.iter().all(|n| *n <= 2110000 * 16),
+            "journal bytes exceed 2110000/MiB: {totals:?}"
+        );
     }
 }

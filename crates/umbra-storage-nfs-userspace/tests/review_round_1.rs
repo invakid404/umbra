@@ -1345,15 +1345,15 @@ fn r1_004_a_recorded_failure_is_replayed_as_that_failure() {
     assert_eq!(first.context, again.context, "verbatim, from the record");
 }
 
-/// **R1-004 / R2-003.** A *legacy* intent — one recorded without the precondition
-/// evidence this provider now writes — stops the run rather than being guessed.
+/// **R1-004 / R2-003.** An RJ2 intent missing its preconditions stops the run
+/// rather than being guessed.
 ///
 /// This test used to assert the opposite of what the design requires. It named
 /// itself `..._forces_reconciliation` and checked for the words "requires
 /// reconciliation", which `docs/design/failure-model.md:53` explicitly forbids as
 /// a substitute for implemented recovery in a supported crash window. Round 2
 /// recorded that as R2-003, so the case now asserts what the failure model
-/// actually says about this narrower situation: a legacy ambiguous intent with
+/// actually says about this narrower situation: an ambiguous RJ2 intent with
 /// insufficient evidence stops as BLOCKED_RECOVERABLE, with the record retained.
 ///
 /// Recovery of intents that *do* carry evidence is covered by the `r2_003_*`
@@ -1377,8 +1377,7 @@ fn r1_004_a_legacy_intent_without_evidence_blocks_rather_than_guessing() {
             },
         },
     };
-    // A record with no `pre-` sidecar beside it: the shape an older provider, or
-    // the mounted adapter, leaves behind.
+    // A current intent with its precondition sidecar missing.
     let intent: (
         StorageRequest,
         Option<umbra_core::Result<umbra_core::StorageResponse>>,
@@ -1386,7 +1385,7 @@ fn r1_004_a_legacy_intent_without_evidence_blocks_rather_than_guessing() {
     let fake = seed_run_with_record(
         run_id,
         &key_file("interrupted"),
-        serde_json::to_vec(&intent).expect("the intent encodes"),
+        retry_fixture::intent(intent.0),
     );
     let mut storage = over(fake);
     open_existing(&mut storage, run_id).expect("the run opens");
@@ -1531,10 +1530,12 @@ fn r1_004_the_record_is_on_the_server_with_the_exact_request_and_result() {
         .expect("read the record")
         .data;
 
-    let (recorded_request, recorded_outcome): (
-        StorageRequest,
-        Option<umbra_core::Result<umbra_core::StorageResponse>>,
-    ) = serde_json::from_slice(&bytes).expect("the record decodes");
+    assert_eq!(&bytes[..3], b"RJ2");
+    let end = 11 + u32::from_le_bytes(bytes[3..7].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[7..11], &[0; 4]);
+    let recorded_request: StorageRequest = serde_json::from_slice(&bytes[11..end]).unwrap();
+    let recorded_outcome: Option<umbra_core::Result<umbra_core::StorageResponse>> =
+        serde_json::from_slice(&bytes[end..]).unwrap();
     assert_eq!(
         recorded_request, request,
         "the record must hold the exact request, byte for byte"
@@ -1615,3 +1616,5 @@ fn r1_004_reads_are_not_recorded() {
             .expect("reads are unrestricted by the journal");
     }
 }
+
+mod retry_fixture;

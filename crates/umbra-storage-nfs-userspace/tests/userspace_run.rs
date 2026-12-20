@@ -14116,13 +14116,18 @@ fn c12_case_with_capture(mode: u8, force_capture: u8) {
     )
     .unwrap();
     for (bytes, request, record) in retained_intents {
-        let retained: (
-            umbra_core::StorageRequest,
-            Option<umbra_core::Result<umbra_core::StorageResponse>>,
-        ) = serde_json::from_slice(bytes.as_ref().expect("retained unlink intent")).unwrap();
-        assert_eq!(retained.0, request);
+        let bytes = bytes.as_ref().expect("retained unlink intent");
+        // Unlink has no raw data. Check both lengths and the exact request
+        // independently of the provider, then compare its recorded error.
+        let metadata = serde_json::to_vec(&request).unwrap();
+        assert_eq!(&bytes[..3], b"RJ2");
+        assert_eq!(&bytes[3..7], &(metadata.len() as u32).to_le_bytes());
+        assert_eq!(&bytes[7..11], &[0; 4]);
+        let end = 11 + metadata.len();
+        assert_eq!(&bytes[11..end], metadata);
+        let retained: Option<umbra_core::Result<umbra_core::StorageResponse>> =
+            serde_json::from_slice(&bytes[end..]).unwrap();
         let failure = retained
-            .1
             .expect("recorded failure")
             .expect_err("uncertain removal is never recorded as success");
         assert_eq!(

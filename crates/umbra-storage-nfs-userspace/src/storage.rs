@@ -42,9 +42,9 @@ pub const PROVIDER_ID: &str = "nfs-userspace";
 
 /// Storage format version this provider reads and writes.
 ///
-/// Matched to the mounted adapter so an existing run created by `nfs` can be
-/// opened sequentially by `nfs-userspace`. Concurrent access by both providers is
-/// not in scope: one-session-one-Umbra admission is product-wide.
+/// The manifest matches `nfs`. Sequential resume requires an empty journal
+/// or RJ2 records; mounted version 1 retry records prevent it. Only one
+/// writer may hold the run.
 pub const FORMAT_VERSION: u32 = 1;
 
 /// The persistence boundary this provider can qualify — the **ceiling** on what
@@ -298,6 +298,9 @@ pub struct NfsUserspaceStorage {
     /// Product admission for the open run. `Some` exactly while a run is open,
     /// because a run that opened without admission is unrepresentable.
     session: Option<Session>,
+    /// A refused open may still own the marker. Only explicit close can
+    /// use this proof; it grants no access to operations or a writer lease.
+    pending_release: Option<(Session, crate::anchor::RunAnchors)>,
     /// Serial of the next run session, folded into every issued
     /// [`StorageHandle`](umbra_core::StorageHandle) so a token from a closed run
     /// cannot be replayed against the next one.
@@ -526,6 +529,7 @@ impl NfsUserspaceStorage {
             dispatcher: crate::namespace::dispatch::TransportDispatcher::new(),
             writer_id: writer_id(&config_for_writer, instance),
             session: None,
+            pending_release: None,
             serial: 0,
             validated: false,
             authority_loss: None,
@@ -646,6 +650,7 @@ impl NfsUserspaceStorage {
             dispatcher: crate::namespace::dispatch::TransportDispatcher::new(),
             writer_id: writer_id(&config_for_writer, instance),
             session: None,
+            pending_release: None,
             serial: 0,
             validated: false,
             authority_loss: None,
@@ -726,6 +731,36 @@ impl NfsUserspaceStorage {
             .map_or(WireProfile::V40_TCP_SYS, |transport| {
                 transport.wire_profile()
             })
+    }
+
+    fn release_refused_open(&mut self, operation: &str) -> Result<()> {
+        use crate::session::SessionRelease;
+        let transport = self.transport.as_deref_mut().ok_or_else(|| {
+            UmbraError::new(
+                ErrorKind::StorageUnavailable,
+                operation,
+                "no transport facade is bound to this provider",
+            )
+        })?;
+        let (session, anchors) = self
+            .pending_release
+            .take()
+            .expect("refused open holds admission");
+        match session.release(
+            transport,
+            &mut self.state,
+            &anchors,
+            OutstandingIo::Excluded,
+            operation,
+            self.config.deadline,
+        ) {
+            SessionRelease::Released(_) => Ok(()),
+            SessionRelease::Retained { session, error } => {
+                self.pending_release = Some((session, anchors));
+                Err(error)
+            }
+            SessionRelease::Uncertain(error) => Err(error),
+        }
     }
 
     /// Borrow the transport facade, or report that none is bound.
@@ -1296,8 +1331,9 @@ impl NfsUserspaceStorage {
         // remaining bytes; refuse automatic repair" — and it stops the run for the
         // same reason a contradictory one does: what the journal says about this
         // run can no longer be read, so nothing further may be built on it.
-        let stops_the_run =
-            crate::journal::is_blocked(error) || error.kind == ErrorKind::CorruptJournal;
+        let stops_the_run = crate::journal::is_blocked(error)
+            || crate::journal::is_version_refusal(error)
+            || error.kind == ErrorKind::CorruptJournal;
         if stops_the_run && self.recovery_blocked.is_none() {
             self.recovery_blocked = Some(error.clone());
             self.unsettled.push(UnsettledCall {
@@ -1564,6 +1600,13 @@ impl Storage for NfsUserspaceStorage {
     }
 
     fn open_run(&mut self, request: &OpenRunRequest) -> Result<RunBinding> {
+        if self.pending_release.is_some() {
+            return Err(UmbraError::new(
+                ErrorKind::InvalidState,
+                "open_run",
+                "a refused open still holds the writer marker; call close_run first",
+            ));
+        }
         if self.operations.is_some() {
             return Err(UmbraError::new(
                 ErrorKind::InvalidState,
@@ -1614,8 +1657,7 @@ impl Storage for NfsUserspaceStorage {
         // built completely before anything is stored on the provider.
         let mut operations = Operations::open(transport, &config, request, serial, deadline)?;
 
-        // A newly created run gets the mounted adapter's `.provider` state, so
-        // the run this provider writes is one that adapter can later open.
+        // Both adapters provision the same manifest, epoch and empty retries directory.
         if request.intent == umbra_core::OpenRunIntent::CreateNew {
             let private = operations.anchors().private().ok_or_else(|| {
                 UmbraError::new(
@@ -1665,15 +1707,18 @@ impl Storage for NfsUserspaceStorage {
                     "the run has no .provider directory, so its recorded identity cannot be                      read; opening without one would be an unverified session",
                 )
             })?;
-            crate::anchor::read_persisted_state(
+            let persisted = crate::anchor::read_persisted_state(
                 transport,
                 private,
                 request.run_id,
                 &request.immutable_base,
                 FORMAT_VERSION,
                 deadline,
-            )?
-            .epoch
+            )?;
+            // Refuse an existing mounted journal before creating a writer marker
+            // that the mounted adapter cannot reuse, even after release.
+            crate::journal::check_versions(transport, private, deadline)?;
+            persisted.epoch
         };
 
         // Product admission, before the binding exists. A denial returns here and
@@ -1691,6 +1736,27 @@ impl Storage for NfsUserspaceStorage {
             },
             deadline,
         )?;
+
+        // A mounted writer could have written and released between the first
+        // scan and admission. Check under the lock before publishing a binding.
+        if request.intent == umbra_core::OpenRunIntent::OpenExisting {
+            let private = operations.anchors().private().expect("validated above");
+            if let Err(mut refusal) = crate::journal::check_versions(transport, private, deadline) {
+                // Only reads have run since admission. No mutation is outstanding.
+                self.pending_release = Some((session, operations.anchors().clone()));
+                if let Err(error) = self.release_refused_open("open_run") {
+                    refusal
+                        .context
+                        .push_str(&format!("; writer release not proven: {error}"));
+                    if self.pending_release.is_some() {
+                        refusal
+                            .context
+                            .push_str("; writer marker retained, call close_run to release it");
+                    }
+                }
+                return Err(refusal);
+            }
+        }
 
         // The persistence boundary is proven here, and nowhere else.
         //
@@ -2017,7 +2083,22 @@ impl Storage for NfsUserspaceStorage {
                 Some(&request.context.idempotency_key),
                 request.context.operation_id,
             )?;
+            #[cfg(test)]
+            crate::fake::point("dispatch");
+            #[cfg(test)]
+            let outcome = if crate::fake::point("denied") {
+                Err(UmbraError::new(
+                    ErrorKind::Denied,
+                    "dispatch",
+                    "forced settled denial",
+                ))
+            } else {
+                operations.execute(&mut context, request)
+            };
+            #[cfg(not(test))]
             let outcome = operations.execute(&mut context, request);
+            #[cfg(test)]
+            assert!(!crate::fake::point("effect"), "stop after effect");
             // Lift the write settlement out before the borrow of `self` ends, so it
             // can be folded into the ledger below. A read or a failed write leaves
             // it `None`.
@@ -2233,6 +2314,9 @@ impl Storage for NfsUserspaceStorage {
     }
 
     fn close_run(&mut self) -> Result<()> {
+        if self.pending_release.is_some() {
+            return self.release_refused_open("close_run");
+        }
         if self.operations.is_none() {
             return Err(UmbraError::new(
                 ErrorKind::InvalidState,
@@ -2516,3 +2600,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod retry_tests;

@@ -155,6 +155,19 @@ impl FakeTransport {
         self.insert(parent, name, Nfs4Type::Directory, Vec::new())
     }
 
+    #[cfg(test)]
+    fn install_record(&mut self, tag: &str) {
+        CASE.with(|case| {
+            let mut case = case.borrow_mut();
+            if case.tag == tag {
+                if let Some((directory, bytes)) = case.late_record.take() {
+                    self.insert_file(&directory, b"key-6b", bytes);
+                    case.fired = true;
+                }
+            }
+        });
+    }
+
     /// Create a regular file under `parent` with `data`.
     pub fn insert_file(&mut self, parent: &FileHandle, name: &[u8], data: Vec<u8>) -> FileHandle {
         self.insert(parent, name, Nfs4Type::Regular, data)
@@ -377,6 +390,10 @@ impl FakeTransport {
                 attrs,
                 ..
             } => {
+                #[cfg(test)]
+                if CASE.with(|c| c.borrow().marker_writes == 1) && point("scan outage") {
+                    return Err(fail(Nfs4Status::IO));
+                }
                 let target = current.ok_or_else(|| fail(Nfs4Status::NOFILEHANDLE))?;
                 if self.objects[target].kind != Nfs4Type::Directory {
                     return Err(fail(Nfs4Status::NOTDIR));
@@ -412,6 +429,13 @@ impl FakeTransport {
                 }))
             }
             Nfs4Op::Read { offset, count, .. } => {
+                #[cfg(test)]
+                if CASE.with(|c| {
+                    let c = c.borrow();
+                    c.lose_readback && c.marker_writes == 2
+                }) {
+                    return Err(fail(Nfs4Status::IO));
+                }
                 let target = current.ok_or_else(|| fail(Nfs4Status::NOFILEHANDLE))?;
                 if self.objects[target].kind == Nfs4Type::Directory {
                     return Err(fail(Nfs4Status::ISDIR));
@@ -433,13 +457,47 @@ impl FakeTransport {
                 data,
                 ..
             } => {
+                #[cfg(test)]
+                if CASE.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.tag != "scan outage" {
+                        return false;
+                    }
+                    c.marker_writes += 1;
+                    c.marker_writes == 2
+                }) {
+                    return Err(fail(Nfs4Status::IO));
+                }
                 let target = current.ok_or_else(|| fail(Nfs4Status::NOFILEHANDLE))?;
                 if self.objects[target].kind == Nfs4Type::Directory {
                     return Err(fail(Nfs4Status::ISDIR));
                 }
+                #[cfg(test)]
+                let forced = {
+                    let journal = *stability == crate::transport::Stability::FileSync;
+                    if journal && point("journal") || !journal && point("data") {
+                        return Err(fail(Nfs4Status::IO));
+                    }
+                    if !journal && point("space") {
+                        return Err(fail(Nfs4Status::NOSPC));
+                    }
+                    if journal && point("tear") {
+                        Some(CASE.with(|c| c.borrow().tear.min(data.len())))
+                    } else if !journal && point("short") {
+                        Some(17)
+                    } else if !journal && point("zero") {
+                        Some(0)
+                    } else if journal && point("split") {
+                        Some(7)
+                    } else {
+                        None
+                    }
+                };
                 let accepted = self
                     .write_cap
                     .map_or(data.len(), |cap| data.len().min(cap as usize));
+                #[cfg(test)]
+                let accepted = forced.unwrap_or(accepted);
                 let start = usize::try_from(*offset).map_err(|_| fail(Nfs4Status::INVAL))?;
                 let object = &mut self.objects[target];
                 if object.data.len() < start + accepted {
@@ -458,6 +516,15 @@ impl FakeTransport {
             }
             Nfs4Op::Commit { .. } => {
                 current.ok_or_else(|| fail(Nfs4Status::NOFILEHANDLE))?;
+                #[cfg(test)]
+                {
+                    if point("commit") {
+                        return Err(fail(Nfs4Status::IO));
+                    }
+                    if point("verifier") {
+                        self.verifier = WriteVerifier([2; 8]);
+                    }
+                }
                 Ok(OpReply::Commit(CommitReply {
                     verifier: self.verifier,
                 }))
@@ -476,6 +543,10 @@ impl FakeTransport {
                         parent
                     }
                     OpenClaim::Null { name } => {
+                        #[cfg(test)]
+                        if name.as_bytes() == b"writer.lock" {
+                            self.install_record("before admission");
+                        }
                         self.open_by_name(parent, name.as_bytes(), &args.how, || {
                             fail(Nfs4Status::EXIST)
                         })?
@@ -875,7 +946,13 @@ impl RawTransport for FakeTransport {
             return Err(TransportError::DeadlineExpired { retirement });
         }
 
+        #[cfg(test)]
+        self.install_record("before replay");
         let reply = self.evaluate(&call);
+        #[cfg(test)]
+        if CASE.with(|c| !c.borrow().tag.is_empty()) {
+            SNAP.with(|s| s.replace(Some(self.image())));
+        }
         let action = self.faults.decide(
             FaultPoint::BeforeReturn,
             FaultContext {
@@ -1408,5 +1485,67 @@ mod tests {
             log.admit(&intent(2)),
             Err(ReplayError::CapacityExhausted { .. })
         ));
+    }
+}
+
+// Retain the server image independently of the connection and open owners.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Cut {
+    pub tag: &'static str,
+    pub occurrence: usize,
+    pub seen: usize,
+    pub dispatches: usize,
+    pub fired: bool,
+    pub tear: usize,
+    pub marker_writes: usize,
+    pub lose_readback: bool,
+    pub late_record: Option<(FileHandle, Vec<u8>)>,
+}
+#[cfg(test)]
+thread_local! {pub(crate) static CASE:std::cell::RefCell<Cut>=Default::default();pub(crate) static SNAP:std::cell::RefCell<Option<FakeTransport>>=const{std::cell::RefCell::new(None)};}
+#[cfg(test)]
+pub(crate) fn point(tag: &str) -> bool {
+    CASE.with(|c| {
+        let mut t = c.borrow_mut();
+        if tag == "dispatch" {
+            t.dispatches += 1;
+        }
+        if t.tag == tag {
+            t.seen += 1;
+            if t.occurrence == t.seen {
+                t.fired = true;
+                return true;
+            }
+        }
+        false
+    })
+}
+#[cfg(test)]
+impl FakeTransport {
+    pub(crate) fn image(&self) -> Self {
+        Self {
+            objects: self.objects.clone(),
+            next_fileid: self.next_fileid,
+            ..Self::new()
+        }
+    }
+    pub(crate) fn content(&self, name: &[u8]) -> Option<Vec<u8>> {
+        self.objects
+            .iter()
+            .find_map(|o| o.children.get(name).map(|i| self.objects[*i].data.clone()))
+    }
+    pub(crate) fn row(&self, name: &[u8]) -> Option<(u64, bool, u32, Vec<u8>)> {
+        self.objects.iter().find_map(|o| {
+            o.children.get(name).map(|i| {
+                let v = &self.objects[*i];
+                (
+                    v.identity.fileid,
+                    v.kind == Nfs4Type::Directory,
+                    v.mode,
+                    v.data.clone(),
+                )
+            })
+        })
     }
 }

@@ -13,12 +13,11 @@
 //!
 //! # The record
 //!
-//! Byte-compatible with the mounted `nfs` adapter, whose encoding
-//! `tests/goldens/retry-*.json` pins:
-//!
-//! * `.provider/retries/key-<hex>` holds `[request, result]`, where `result` is
-//!   `null` while the operation is in flight and `{"Ok":…}` or `{"Err":…}` once it
-//!   has settled. `<hex>` is the idempotency key's bytes, lowercase hex.
+//! * `.provider/retries/key-<hex>` starts with RJ2 and two little-endian u32
+//!   lengths (request metadata, data). Next come the JSON request with empty
+//!   WriteAt bytes, those exact bytes, and the JSON answer (null until settled).
+//!   Settlement replaces only the answer logically: the prefix stays identical
+//!   even on a short replacement. `<hex>` is the key's bytes in lowercase hex.
 //! * `.provider/retries/op-<uuid>` holds the key file's name, so reusing one
 //!   operation id under a second idempotency key is caught rather than silently
 //!   creating a second intent.
@@ -121,11 +120,8 @@ impl ObjectEvidence {
 /// object it named, because an external replacement can put a different object
 /// behind the same name.
 ///
-/// Written to a sidecar (`pre-<hex>`) rather than into the record itself, so
-/// `key-<hex>` stays byte-identical to the encoding the mounted adapter writes
-/// and `tests/goldens/retry-*.json` pins. A record with no sidecar is a legacy
-/// record: recoverable evidence is absent, and the failure model says such an
-/// intent stops rather than being guessed.
+/// Written to `pre-<hex>` before the operation index and intent. An intent
+/// without this evidence stops rather than being guessed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preconditions {
     /// The directory the mutation was addressed to.
@@ -203,9 +199,8 @@ fn operation_name(operation: OperationId) -> String {
 
 /// Prefix of the precondition sidecar this provider writes beside a record.
 ///
-/// Deliberately not one of the two names the mounted adapter knows: an adapter
-/// that does not understand it simply ignores it, and this provider treats its
-/// absence as a legacy record rather than as corruption.
+/// The mounted adapter ignores this name. Missing preconditions on an RJ2
+/// intent block recovery; mounted version 1 records prevent resume altogether.
 const PRECONDITION_PREFIX: &str = "pre-";
 
 /// The precondition sidecar name for an idempotency key.
@@ -262,16 +257,7 @@ pub fn lookup(
     let Some(bytes) = read_record(transport, &retries, &key_component, deadline)? else {
         return Ok(Lookup::Fresh);
     };
-    let (previous, outcome): Record = serde_json::from_slice(&bytes).map_err(|error| {
-        UmbraError::new(
-            ErrorKind::CorruptJournal,
-            operation,
-            format!(
-                "the retry record for this idempotency key does not decode ({error}); it is \
-                 retained on the server and the request is refused rather than re-dispatched"
-            ),
-        )
-    })?;
+    let (previous, outcome) = decode(&bytes, operation)?;
     if previous != *request {
         // The same key naming a different request is the caller's error, and
         // answering it with the recorded outcome would report the result of an
@@ -298,10 +284,9 @@ pub fn lookup(
         deadline,
     )?;
     let Some(recorded) = recorded else {
-        // A legacy record: written before this provider recorded preconditions,
-        // or by an adapter that does not. There is no before-state to compare, so
-        // the failure model's rule for a legacy ambiguous intent applies — stop,
-        // retaining the evidence.
+        // Without preconditions this RJ2 intent has no before-state to compare.
+        // Stop and retain the evidence. Mounted version 1 records are refused
+        // at the version check, before recovery.
         return Err(blocked(
             operation,
             "this run holds an interrupted intent for the key with no recorded \
@@ -334,8 +319,7 @@ pub fn recover_interrupted(
             // the recovery: the key stops being indeterminate, and later retries
             // are answered from the record like any settled one.
             let response = recovered_response(&request.operation, observed, operation)?;
-            let record: Record = (request.clone(), Some(Ok(response.clone())));
-            let encoded = encode(&record, operation)?;
+            let encoded = encode(request, Some(&Ok(response.clone())), operation)?;
             replace_record(
                 transport,
                 owners,
@@ -404,8 +388,7 @@ pub fn admit_fresh(
 
     // R2-010: encode before anything is created, so an over-large record is
     // refused with the journal untouched rather than after its index exists.
-    let intent: Record = (request.clone(), None);
-    let encoded = encode(&intent, operation)?;
+    let encoded = encode(request, None, operation)?;
 
     // R2-003: the preconditions go down before the intent, so a record that
     // exists always has evidence beside it rather than the other way round.
@@ -486,7 +469,7 @@ pub const BLOCKED_RECOVERABLE: &str = "BLOCKED_RECOVERABLE:";
 ///
 /// **R2-003.** Distinct from "requires reconciliation": that phrasing stood in
 /// for recovery the failure model requires be *implemented*. This is the answer
-/// for the cases the model does put in BLOCKED_RECOVERABLE — a legacy intent with
+/// for the cases the model does put in BLOCKED_RECOVERABLE — an RJ2 intent with
 /// no evidence, or evidence that contradicts every deterministic outcome.
 ///
 /// **R3-001.** Returning this error is not, by itself, the state the failure model
@@ -530,7 +513,7 @@ pub fn is_blocked(error: &UmbraError) -> bool {
 ///
 /// Every arm now either proves its answer from before/after evidence or gives up
 /// safely. "I cannot tell" is an outcome, not a reason to pick the convenient one.
-fn recover(
+pub(crate) fn recover(
     operation: &StorageOperation,
     recorded: &Preconditions,
     observed: &Preconditions,
@@ -901,7 +884,7 @@ fn recovered_response(
     }
 }
 
-/// Read the precondition sidecar for a key, or `None` for a legacy record.
+/// Read the precondition sidecar for a key, or `None` if the RJ2 intent lacks one.
 fn read_preconditions(
     transport: &mut dyn RawTransport,
     retries: &PinnedObject,
@@ -942,8 +925,7 @@ pub fn settle(
 ) -> Result<()> {
     let retries = retries_directory(transport, private, deadline)?;
     let key_component = component(key_name(&request.context.idempotency_key).into_bytes())?;
-    let record: Record = (request.clone(), Some(outcome.clone()));
-    let encoded = encode(&record, operation)?;
+    let encoded = encode(request, Some(outcome), operation)?;
     replace_record(
         transport,
         owners,
@@ -960,14 +942,53 @@ pub fn settle(
 /// **R2-010.** Checked *before* any index or intent reaches the server, so a
 /// request whose record cannot round-trip is refused while the journal is still
 /// untouched rather than after half of it exists.
-fn encode(record: &Record, operation: &str) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(record).map_err(|error| {
+fn encode(
+    request: &StorageRequest,
+    outcome: Option<&Result<StorageResponse>>,
+    operation: &str,
+) -> Result<Vec<u8>> {
+    let metadata;
+    let (request, data): (_, &[u8]) = if let StorageOperation::WriteAt {
+        path,
+        offset,
+        bytes,
+    } = &request.operation
+    {
+        if bytes.len() > umbra_core::MAX_IO_BYTES {
+            return Err(UmbraError::new(
+                ErrorKind::InvalidInput,
+                operation,
+                "retry data exceeds MAX_IO_BYTES",
+            ));
+        }
+        metadata = StorageRequest {
+            context: request.context.clone(),
+            operation: StorageOperation::WriteAt {
+                path: path.clone(),
+                offset: *offset,
+                bytes: Vec::new(),
+            },
+        };
+        (&metadata, bytes)
+    } else {
+        (request, &[])
+    };
+    let failed = |error| {
         UmbraError::new(
             ErrorKind::InvalidState,
             operation,
             format!("a retry record could not be encoded: {error}"),
         )
-    })?;
+    };
+    let mut bytes = Vec::with_capacity(data.len() + 512);
+    bytes.extend_from_slice(b"RJ2");
+    bytes.extend_from_slice(&[0; 8]);
+    serde_json::to_writer(&mut bytes, request).map_err(failed)?;
+    let length = bytes.len() - 11;
+    bytes[3..7].copy_from_slice(&(length as u32).to_le_bytes());
+    bytes[7..11].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(data);
+    serde_json::to_writer(&mut bytes, &outcome).map_err(failed)?;
     if bytes.len() > MAX_RECORD_BYTES as usize {
         return Err(UmbraError::new(
             ErrorKind::InvalidInput,
@@ -981,6 +1002,156 @@ fn encode(record: &Record, operation: &str) -> Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+const OLD_VERSION: &str = "retry journal version 1 unsupported; expected RJ2";
+const UNKNOWN_VERSION: &str = "unsupported retry journal version; expected RJ2";
+
+pub(crate) fn is_version_refusal(error: &UmbraError) -> bool {
+    error.kind == ErrorKind::ProtocolMismatch
+        && matches!(error.context.as_str(), OLD_VERSION | UNKNOWN_VERSION)
+}
+
+fn check_version(prefix: &[u8], operation: &str) -> Result<()> {
+    if prefix.starts_with(b"[") {
+        return Err(UmbraError::new(
+            ErrorKind::ProtocolMismatch,
+            operation,
+            OLD_VERSION,
+        ));
+    }
+    if prefix.starts_with(b"RJ") && prefix.len() >= 3 && !prefix.starts_with(b"RJ2") {
+        return Err(UmbraError::new(
+            ErrorKind::ProtocolMismatch,
+            operation,
+            UNKNOWN_VERSION,
+        ));
+    }
+    Ok(())
+}
+
+// A fresh key must not mix two formats in the same journal. Check only key
+// prefixes on resume; preconditions and operation indexes have no version.
+pub(crate) fn check_versions(
+    transport: &mut dyn RawTransport,
+    private: &Anchor,
+    deadline: Deadline,
+) -> Result<()> {
+    use crate::transport::{AttrMask, DirCookie, DirVerifier, ReadDirRequest};
+    let dir = retries_directory(transport, private, deadline)?;
+    let mut cookie = DirCookie(0);
+    let mut verifier = DirVerifier([0; 8]);
+    loop {
+        let page = transport
+            .readdir(
+                dir.handle(),
+                ReadDirRequest {
+                    cookie,
+                    verifier,
+                    dir_count: 8192,
+                    max_count: 32768,
+                    attrs: AttrMask::TYPE,
+                },
+                deadline,
+            )
+            .map_err(|e| e.to_umbra("open_run"))?;
+        verifier = page.verifier;
+        let previous = cookie;
+        for entry in page.entries {
+            cookie = entry.cookie;
+            if !entry
+                .name
+                .as_bytes()
+                .starts_with(layout::RETRY_KEY_PREFIX.as_bytes())
+            {
+                continue;
+            }
+            let file = crate::anchor::descend_file(transport, &dir, &entry.name, deadline)?;
+            let mut prefix = Vec::new();
+            while prefix.len() < 3 {
+                let part = read_anonymous(
+                    transport,
+                    &file,
+                    prefix.len() as u64,
+                    3 - prefix.len() as u32,
+                    deadline,
+                )
+                .map_err(|e| e.to_umbra("open_run"))?;
+                if part.data.is_empty() && !part.eof {
+                    return Err(UmbraError::new(
+                        ErrorKind::StorageUnavailable,
+                        "open_run",
+                        "retry marker read made no progress",
+                    ));
+                }
+                prefix.extend(part.data);
+                if part.eof {
+                    break;
+                }
+            }
+            check_version(&prefix, "open_run")?;
+        }
+        if page.eof {
+            return Ok(());
+        }
+        if previous == cookie {
+            return Err(UmbraError::new(
+                ErrorKind::StorageUnavailable,
+                "open_run",
+                "retry directory listing made no progress",
+            ));
+        }
+    }
+}
+
+fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
+    check_version(bytes, operation)?;
+    let damaged = || {
+        UmbraError::new(
+            ErrorKind::CorruptJournal,
+            operation,
+            "damaged RJ2 retry record; retained on the server and not re-dispatched",
+        )
+    };
+    let Some((header, body)) = bytes.split_at_checked(11) else {
+        return Err(damaged());
+    };
+    if !header.starts_with(b"RJ2") || bytes.len() > MAX_RECORD_BYTES as usize {
+        return Err(damaged());
+    }
+    let length = |field: &[u8]| {
+        field
+            .try_into()
+            .map(u32::from_le_bytes)
+            .map_err(|_| damaged())
+    };
+    let (meta, tail) = body
+        .split_at_checked(length(&header[3..7])? as usize)
+        .ok_or_else(damaged)?;
+    let (data, answer) = tail
+        .split_at_checked(length(&header[7..])? as usize)
+        .ok_or_else(damaged)?;
+    if data.len() > umbra_core::MAX_IO_BYTES {
+        return Err(damaged());
+    }
+    let mut request: StorageRequest = serde_json::from_slice(meta).map_err(|_| damaged())?;
+    let outcome: Option<Result<StorageResponse>> =
+        serde_json::from_slice(answer).map_err(|_| damaged())?;
+    // Reject extra fields, trailing whitespace and other noncanonical encodings.
+    if serde_json::to_vec(&request).map_err(|_| damaged())? != meta
+        || serde_json::to_vec(&outcome).map_err(|_| damaged())? != answer
+    {
+        return Err(damaged());
+    }
+    match &mut request.operation {
+        StorageOperation::WriteAt { bytes, .. } if bytes.is_empty() => {
+            bytes.extend_from_slice(data)
+        }
+        StorageOperation::WriteAt { .. } => return Err(damaged()),
+        _ if !data.is_empty() => return Err(damaged()),
+        _ => {}
+    }
+    Ok((request, outcome))
 }
 
 /// Read one record whole, or `None` when the name is absent.
@@ -1179,6 +1350,14 @@ fn write_whole(
                 ));
             }
             written += reply.count as usize;
+            #[cfg(test)]
+            assert!(
+                !crate::fake::CASE.with(|c| {
+                    let v = c.borrow();
+                    v.tag == "tear" && v.fired
+                }),
+                "stop during replacement"
+            );
         }
         let truncate = AttrValues {
             size: Some(bytes.len() as u64),
@@ -1213,8 +1392,121 @@ fn write_whole(
     let closed = open.close(transport, deadline);
     match (result, closed) {
         (Err(error), _) => Err(error),
-        (Ok(()), CloseOutcome::Closed(_)) => Ok(()),
+        (Ok(()), CloseOutcome::Closed(_)) => {
+            #[cfg(test)]
+            assert!(!crate::fake::point("record"), "stop after record");
+            #[cfg(test)]
+            WORK.with(|v| v.borrow_mut().push(bytes.len()));
+            Ok(())
+        }
         (Ok(()), CloseOutcome::Rejected { error, .. })
         | (Ok(()), CloseOutcome::Abandoned { error }) => Err(error.to_umbra(operation)),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORK: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+#[test]
+fn amend_bytes() {
+    use umbra_core::*;
+    let req = StorageRequest {
+        context: RequestContext {
+            run_id: RunId(uuid::Uuid::nil()),
+            operation_id: OperationId(uuid::Uuid::nil()),
+            idempotency_key: IdempotencyKey("k".into()),
+            writer_epoch: Some(LeaseEpoch(1)),
+        },
+        operation: StorageOperation::WriteAt {
+            path: StoragePath::new(StorageAnchor::Root, b"t").unwrap(),
+            offset: 1,
+            bytes: vec![0, 255],
+        },
+    };
+    for answer in [
+        None,
+        Some(Ok(StorageResponse::WriteAt(2))),
+        Some(Err(UmbraError::new(ErrorKind::Io, "write", "failed"))),
+    ] {
+        let r = (req.clone(), answer);
+        let bytes = encode(&r.0, r.1.as_ref(), "test").unwrap();
+        let mut blank = req.clone();
+        if let StorageOperation::WriteAt { bytes, .. } = &mut blank.operation {
+            bytes.clear()
+        };
+        let meta = serde_json::to_vec(&blank).unwrap();
+        let mut expected = b"RJ2".to_vec();
+        expected.extend((meta.len() as u32).to_le_bytes());
+        expected.extend([2, 0, 0, 0]);
+        expected.extend(meta);
+        expected.extend([0, 255]);
+        expected.extend(serde_json::to_vec(&r.1).unwrap());
+        assert_eq!(bytes, expected);
+        assert_eq!(decode(&expected, "test").unwrap(), r);
+        let label = match &r.1 {
+            None => "pending",
+            Some(Ok(_)) => "ok",
+            _ => "err",
+        };
+        assert_eq!(
+            std::fs::read(format!(
+                "{}/tests/goldens/rj2-{label}.bin",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+            bytes
+        );
+        for n in 0..bytes.len() {
+            assert!(decode(&bytes[..n], "test").is_err());
+        }
+        let mut bad = bytes.clone();
+        bad.push(0);
+        assert!(decode(&bad, "test").is_err());
+        bad[7..11].fill(255);
+        assert!(decode(&bad, "test").is_err());
+        assert!(decode(&serde_json::to_vec(&r).unwrap(), "test").is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn amend_all_prefixes() {
+    let req = StorageRequest {
+        context: umbra_core::RequestContext {
+            run_id: umbra_core::RunId(uuid::Uuid::nil()),
+            operation_id: OperationId(uuid::Uuid::nil()),
+            idempotency_key: IdempotencyKey("k".into()),
+            writer_epoch: Some(umbra_core::LeaseEpoch(1)),
+        },
+        operation: StorageOperation::WriteAt {
+            path: umbra_core::StoragePath::new(umbra_core::StorageAnchor::Root, b"t").unwrap(),
+            offset: 1,
+            bytes: vec![0, 255],
+        },
+    };
+    for answer in [
+        Ok(StorageResponse::WriteAt(2)),
+        Err(UmbraError::new(ErrorKind::Io, "write", "failed")),
+    ] {
+        let old = encode(&req, None, "t").unwrap();
+        let new = encode(&req, Some(&answer), "t").unwrap();
+        for n in 0..=new.len() {
+            let mut b = old.clone();
+            b.resize(n.max(old.len()), 0);
+            b[..n].copy_from_slice(&new[..n]);
+            if b == old {
+                assert_eq!(decode(&b, "t").unwrap(), (req.clone(), None))
+            } else if b == new {
+                assert_eq!(
+                    decode(&b, "t").unwrap(),
+                    (req.clone(), Some(answer.clone()))
+                )
+            } else {
+                assert!(decode(&b, "t").is_err())
+            }
+        }
     }
 }

@@ -1,11 +1,10 @@
 //! Golden layout and record fixtures for sequential existing-run compatibility.
 //!
-//! The mounted `nfs` adapter and this userspace provider must agree byte for byte
-//! on what an existing run looks like on the server, so a run created by one can
-//! later be opened by the other. Sequential, not concurrent: one-session-one-Umbra
-//! admission is product-wide.
+//! These JSON records describe mounted v1, refused by userspace on resume.
+//! The shared manifest and epoch remain at their original encodings. The
+//! userspace journal tests pin the separate RJ2 binary fixtures.
 //!
-//! Each golden is rebuilt here from the same `umbra-core` DTOs the mounted adapter
+//! Each mounted golden is rebuilt here from the same `umbra-core` DTOs the mounted adapter
 //! serialises, then compared against the committed bytes. A drift in core's
 //! encoding therefore fails this test rather than surfacing on a live run. The
 //! layout names come from `crates/umbra-storage-nfs/src/lib.rs`, which creates
@@ -216,6 +215,9 @@ fn goldens_are_committed_and_no_update_flag_leaked_into_the_run() {
         "retry-result-ok.json",
         "retry-result-err.json",
         "retry-file-names.txt",
+        "rj2-pending.bin",
+        "rj2-ok.bin",
+        "rj2-err.bin",
     ] {
         let path = goldens().join(name);
         assert!(path.is_file(), "missing golden {}", path.display());

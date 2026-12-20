@@ -270,8 +270,11 @@ already exists in the OS namespace. This provider speaks NFSv4.0 from user space
 so a host does not need a mount. The mounted adapter stays the qualified fallback
 where a mount is already present.
 
-The two are sequential, not concurrent: a run created by one can later be opened
-by the other, and one-session-one-Umbra admission remains product-wide.
+The adapters share the run directory layout and revision 1 manifest. Only one
+session may use a run at a time. Userspace can resume a run the mounted adapter
+released with an empty retry journal and no `writer.lock`. A version 1 retry
+record blocks admission even for a fresh key. In the other direction, userspace
+leaves `writer.lock` in place on release, so mounted cannot create it exclusively.
 
 ## Scope
 
@@ -921,6 +924,21 @@ mutation, and an opened read-only run refuses mutations while still serving read
 `.provider/manifest` must decode and must name the requested run, immutable base
 and format version; a manifest that is absent or malformed is refused with its
 bytes left on the server, never adopted and never read as a release.
+The manifest stays at revision 1. Before admission, userspace lists the retry
+directory and checks each key file's prefix to avoid taking the writer lock on
+an incompatible run. It repeats that check under the lock before returning the
+binding, in case another writer added records before admission. A failed second
+check attempts release and returns the scan error without a binding. If the
+provider proves it still holds the marker, call `close_run` on that provider
+before opening another run. Only that explicit close can use the retained
+proof. If release is uncertain, close cannot write the marker again.
+An unsupported version found during replay stops further
+mutations, flush certification and clean release. An empty journal needs no marker.
+A version 1 JSON record yields `ProtocolMismatch` even if the caller would use
+a fresh key. There is no migration or older reader. A mounted release with an
+empty journal can resume in userspace. The reverse handover remains limited:
+userspace leaves its released writer marker in place, while mounted requires
+exclusive creation of that name.
 `.provider/epoch` supplies an epoch floor, so a run the mounted adapter released
 cleanly at epoch 7 is admitted at 8 rather than restarting the ladder at 1. An
 epoch file that is not eight bytes is refused rather than treated as zero, and so
@@ -1418,21 +1436,22 @@ running the baseline again, then build the CLI with `probe-idle-renewal` and
 
 ## Golden fixtures
 
-`tests/goldens/` pins the on-server bytes an existing run has, so the mounted and
-userspace adapters cannot drift apart silently:
+`tests/goldens/` pins the shared layout and the two distinct record formats:
 
 | Fixture | Purpose |
 | --- | --- |
 | `run-layout.txt` | Names, kinds and modes under a run directory |
 | `manifest.json` | `.provider/manifest`: `[run_id, immutable_base, format_version]` |
 | `epoch.bin` | `.provider/epoch`: a little-endian `u64`, created as zero |
-| `writer-lock.bin` | `.provider/writer.lock`: the 16 raw UUID bytes of a writer token |
-| `retry-intent.json` | A retry record before dispatch: `[request, null]` |
-| `retry-result-ok.json` | A settled success: `[request, {"Ok": …}]` |
-| `retry-result-err.json` | A settled failure, the permanent answer for its key |
+| `writer-lock.bin` | `.provider/writer.lock`: mounted writer token (16 UUID bytes) |
+| `retry-intent.json` | Mounted v1 intent: `[request, null]` |
+| `retry-result-ok.json` | Mounted v1 success: `[request, {"Ok": …}]` |
+| `retry-result-err.json` | Mounted v1 failure |
+| `rj2-pending.bin`, `rj2-ok.bin`, `rj2-err.bin` | Userspace intent, success and failure with binary write data |
 | `retry-file-names.txt` | `key-<hex idempotency key>` and the `op-<uuid>` index |
 
-`tests/goldens.rs` rebuilds each from the same `umbra-core` DTOs the mounted
+`journal::amend_bytes` checks the RJ2 encoder and decoder against the binary
+fixtures. `tests/goldens.rs` rebuilds the mounted examples from the same `umbra-core` DTOs the mounted
 adapter serialises and compares bytes, so an encoding drift fails a test instead of
 surfacing on a live run. Regenerate deliberately with `UMBRA_GOLDEN_UPDATE=1` and
 review the diff.
@@ -1609,9 +1628,13 @@ that window out under a bounded budget instead of reading it as a failure.
 Durable replay is bound too. Every supported mutation `execute` dispatches goes
 through [`journal`](src/journal.rs) first: the exact request is recorded in
 `.provider/retries/key-<hex>` before the operation reaches the wire, and the
-exact settled result is written back afterwards, in the byte encoding the mounted
-adapter uses and `tests/goldens/retry-*.json` pins. An exact-key retry is
-answered from its record and never re-dispatched. An unresolved wire outcome
+exact settled result is written back afterwards. Each RJ2 record starts with
+`RJ2` and two little-endian `u32` lengths for request metadata and data.
+The JSON request carries an empty byte vector for `WriteAt`; its exact bytes
+follow the metadata. Other operations have no data section. The remaining
+JSON is `null` until settlement, then the success or error. Both writes retain
+the entire request for exact comparison, including the writer epoch. Only an
+identical request can replay a settled result without dispatch. An unresolved wire outcome
 can leave an unfinished intent. The post-effect REMOVE identity refusal is
 different: its BLOCKED_RECOVERABLE error is recorded durably, while the provider
 keeps authority stopped and withholds release. A recorded error is not evidence
@@ -1619,8 +1642,8 @@ that the mutation had no effect. Reads are not journalled.
 
 An **interrupted** intent is recovered rather than stalled. Beside each record,
 `.provider/retries/pre-<hex>` holds the object and parent identities the mutation
-was dispatched against — the preconditions the failure model requires, kept in a
-sidecar so `key-<hex>` stays byte-identical to what the mounted adapter writes.
+was dispatched against — the preconditions the failure model requires.
+The sidecar and operation index are written before the intent.
 Recovery compares that before-state against the server now: proven-not-applied
 re-dispatches under the same key, proven-applied settles the record from the
 observed state without repeating the effect, and evidence matching neither is a
@@ -1631,9 +1654,7 @@ back to the server. Which is why the parent directory's change attribute does no
 gate a create whose name is now present: a successful create moves that attribute
 itself, so requiring it to stand still would require evidence success rules out.
 Where the name is still absent, a moved parent is somebody else's work and the
-run stops rather than guessing. A
-record with no sidecar is a legacy one, and an ambiguous legacy intent stops for
-the same reason. Nothing answers "requires reconciliation": the failure model
+run stops rather than guessing. An intent without its sidecar stops for the same reason. Nothing answers "requires reconciliation": the failure model
 forbids that standing in for recovery in a window this provider supports.
 
 **A stop is a state, not a return value.** A blocked-recoverable refusal, a record
@@ -1664,9 +1685,9 @@ The discharge is deliberately narrow. A reply lost on the intent write itself, o
 on the mutation, leaves a create or an effect that may still land, so absence
 alone proves nothing about it: only that key's own settled record discharges it —
 recovery reconstructing the outcome, or a redispatch that settles. Obligations
-under other keys are untouched by either, and a blocked recovery and a latched
-write failure are terminal states rather than obligations, so neither is ever
-discharged. A run whose obligations are all discharged mutates and releases
+under other keys are untouched by either. Blocked recovery (including a retry
+version refusal during replay) and a latched write failure are terminal states
+rather than obligations, so neither is ever discharged. A run whose obligations are all discharged mutates and releases
 normally again; one still holding any of them does neither.
 <!-- /memoria:section -->
 

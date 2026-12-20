@@ -228,25 +228,32 @@ impl RawTransport for LoseSettlement {
         self.inner.connection()
     }
     fn submit(&mut self, call: Compound, deadline: Deadline) -> TransportResult<CompoundReply> {
-        let selected = call.ops.iter().any(|op| {
-            let Nfs4Op::Write { data, .. } = op else {
-                return false;
-            };
-            let record = serde_json::from_slice::<(
-                StorageRequest,
-                Option<umbra_core::Result<umbra_core::StorageResponse>>,
-            )>(data);
-            matches!(
-                record,
-                Ok((
-                    StorageRequest {
-                        operation: StorageOperation::WriteAt { .. },
-                        ..
-                    },
-                    Some(Ok(_))
-                ))
-            )
-        });
+        let selected =
+            call.ops.iter().any(|op| {
+                let Nfs4Op::Write { data, .. } = op else {
+                    return false;
+                };
+                // Select the settled WriteAt, never the pending intent or file data.
+                if !data.starts_with(b"RJ2") || data.len() < 11 {
+                    return false;
+                }
+                let end = 11 + u32::from_le_bytes(data[3..7].try_into().unwrap()) as usize;
+                let answer = end + u32::from_le_bytes(data[7..11].try_into().unwrap()) as usize;
+                answer < data.len()
+                    && matches!(
+                        serde_json::from_slice::<StorageRequest>(&data[11..end]),
+                        Ok(StorageRequest {
+                            operation: StorageOperation::WriteAt { .. },
+                            ..
+                        })
+                    )
+                    && matches!(
+                        serde_json::from_slice::<
+                            Option<umbra_core::Result<umbra_core::StorageResponse>>,
+                        >(&data[answer..]),
+                        Ok(Some(Ok(umbra_core::StorageResponse::WriteAt(_))))
+                    )
+            });
         if selected && *self.armed.lock().unwrap() && !self.persist {
             *self.armed.lock().unwrap() = false;
             return Err(
