@@ -705,15 +705,22 @@ struct Pending {
     rollback: Vec<RollbackEntry>,
 }
 
+// Only a single routed walk can reuse these checks. A shadow hit does not
+// establish that the marker is absent. Both sets use full Root paths.
+#[derive(Default)]
+struct WalkFacts {
+    shadow: std::collections::HashMap<StoragePath, Option<BlobStat>>,
+    clear: std::collections::HashSet<StoragePath>,
+}
+
 /// Standard storage-independent namespace engine. Construction performs no I/O.
 /// Call NamespaceSession::bind before use and serialize resolve/prepare/observe/commit.
 pub struct Overlay {
     // Shared by all tasks. Close and unmap cannot establish that the last
     // inherited view disappeared, so keep each identity until run end.
     protected_maps: BTreeSet<ObjectId>,
-    // Only this supervisor writes the run's store. As with a native open
-    // descriptor, a change to the base name outside the run is invisible
-    // until the next name change in the run invalidates the walk.
+    // Only this supervisor writes the run's store. A changed base prefix
+    // or link may go unnoticed until the next prepare that can change names.
     name_generation: u64,
     #[allow(clippy::type_complexity)]
     walks: BTreeMap<(TaskId, u64, TracedFd), (u64, ObjectId, BytePath, BytePath, StoragePath)>,
@@ -1167,6 +1174,9 @@ impl Overlay {
         StoragePath::new(StorageAnchor::Control, bytes)
     }
     fn whiteouted(&mut self, path: &StoragePath) -> Result<bool> {
+        self.walk_hidden(path, &mut None)
+    }
+    fn walk_hidden(&mut self, path: &StoragePath, facts: &mut Option<WalkFacts>) -> Result<bool> {
         let mut prefix = root(b"")?;
         for component in path
             .as_bytes()
@@ -1174,16 +1184,28 @@ impl Overlay {
             .filter(|c| !c.is_empty())
         {
             prefix = join(&prefix, component)?;
-            let marker = Self::marker(&prefix)?;
-            let context = self.context()?;
-            if absent(self.storage.stat(&context, &marker))?.is_some() {
-                // Latch here, the one place a whiteout is ever detected, so no
-                // NotFound-shaped resolve — final component or whiteouted
-                // ancestor — can miss that a marker is the reason. See the field
-                // comment and `hidden_or`.
-                self.whiteout_hit = true;
+            if facts.as_ref().is_some_and(|f| f.clear.contains(&prefix)) {
+                continue;
+            }
+            if self.marker_present(&prefix)? {
                 return Ok(true);
             }
+            if let Some(f) = facts {
+                f.clear.insert(prefix.clone());
+            }
+        }
+        Ok(false)
+    }
+    fn marker_present(&mut self, path: &StoragePath) -> Result<bool> {
+        let marker = Self::marker(path)?;
+        let context = self.context()?;
+        if absent(self.storage.stat(&context, &marker))?.is_some() {
+            // Latch here, the one place a whiteout is ever detected, so no
+            // NotFound-shaped resolve — final component or whiteouted
+            // ancestor — can miss that a marker is the reason. See the field
+            // comment and `hidden_or`.
+            self.whiteout_hit = true;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -1246,14 +1268,31 @@ impl Overlay {
         Err(e)
     }
     fn lookup(&mut self, path: &StoragePath) -> Result<(BlobStat, bool)> {
+        self.walk_lookup(path, &mut None)
+    }
+    fn walk_lookup(
+        &mut self,
+        path: &StoragePath,
+        facts: &mut Option<WalkFacts>,
+    ) -> Result<(BlobStat, bool)> {
         if path.anchor() != StorageAnchor::Root {
             return Err(error(ErrorKind::Denied, "control is not tracee-visible"));
         }
-        let found = if let Some(stat) = self.shadow_stat(path)? {
+        let shadow = if let Some(f) = facts.as_mut() {
+            match f.shadow.entry(path.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(self.shadow_stat(path)?).clone()
+                }
+            }
+        } else {
+            self.shadow_stat(path)?
+        };
+        let found = if let Some(stat) = shadow {
             let context = self.context()?;
             (logical_stat(self.storage.as_mut(), &context, stat)?, true)
         } else {
-            if self.whiteouted(path)? {
+            if self.walk_hidden(path, facts)? {
                 return Err(error(ErrorKind::NotFound, "logical path is whiteouted"));
             }
             // A relative walk can create a shadow-only subtree deeper than a
@@ -1274,7 +1313,10 @@ impl Overlay {
         Ok(found)
     }
     fn directory(&mut self, path: &StoragePath) -> Result<()> {
-        if self.lookup(path)?.0.kind != ObjectKind::Directory {
+        self.walk_directory(path, &mut None)
+    }
+    fn walk_directory(&mut self, path: &StoragePath, facts: &mut Option<WalkFacts>) -> Result<()> {
+        if self.walk_lookup(path, facts)?.0.kind != ObjectKind::Directory {
             return Err(error(
                 ErrorKind::InvalidPath,
                 "path component is not a directory",
@@ -1305,10 +1347,11 @@ impl Overlay {
         if path.as_bytes().is_empty() {
             return Err(error(ErrorKind::NotFound, "empty path"));
         }
+        let mut facts = (self.routed_chdir && self.routed()?).then(WalkFacts::default);
         let logical_root = absolute_components(&context.root)?;
         // The process root is a trusted canonical boundary, never a link alias.
         for n in 0..=logical_root.len() {
-            self.directory(&root(&logical_root[..n].join(&b'/'))?)?;
+            self.walk_directory(&root(&logical_root[..n].join(&b'/'))?, &mut facts)?;
         }
         let mut expansions = 0;
         let parts = if path.as_bytes().first() == Some(&b'/') {
@@ -1354,10 +1397,11 @@ impl Overlay {
                 false,
                 true,
                 &mut expansions,
+                &mut facts,
             )?;
-            self.directory(&anchored)?;
+            self.walk_directory(&anchored, &mut facts)?;
             if let Some(object) = expected {
-                let (current, in_store) = self.lookup(&anchored)?;
+                let (current, in_store) = self.walk_lookup(&anchored, &mut facts)?;
                 let materialized = (self.local_descriptors || matches!(dir, DirRef::Cwd))
                     && in_store
                     && self.local_directory_origins.get(&current.object_id) == Some(&object);
@@ -1374,8 +1418,10 @@ impl Overlay {
             create_parents,
             follow_final,
             &mut expansions,
+            &mut facts,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         &mut self,
         mut parts: Vec<Vec<u8>>,
@@ -1384,6 +1430,7 @@ impl Overlay {
         create_parents: bool,
         follow_final: bool,
         expansions: &mut usize,
+        facts: &mut Option<WalkFacts>,
     ) -> Result<StoragePath> {
         let mut queue: VecDeque<Vec<u8>> = path
             .as_bytes()
@@ -1402,7 +1449,7 @@ impl Overlay {
                 name => {
                     parts.push(name.to_vec());
                     let prefix = root(&parts.join(&b'/'))?;
-                    if let Some((stat, shadow)) = absent(self.lookup(&prefix))? {
+                    if let Some((stat, shadow)) = absent(self.walk_lookup(&prefix, facts))? {
                         if stat.kind == ObjectKind::LogicalSymlink
                             && (follow_final || !queue.is_empty())
                         {
@@ -1435,6 +1482,9 @@ impl Overlay {
                                 )
                                 .with_errno(Errno(62)));
                             }
+                            if let Some(f) = facts {
+                                *f = WalkFacts::default();
+                            }
                             let target = self.target(&prefix, &stat, shadow)?;
                             if target.as_bytes().is_empty() {
                                 return Err(error(ErrorKind::NotFound, "empty symlink target"));
@@ -1453,7 +1503,7 @@ impl Overlay {
             }
             if !queue.is_empty() {
                 let prefix = root(&parts.join(&b'/'))?;
-                match self.directory(&prefix) {
+                match self.walk_directory(&prefix, facts) {
                     Err(e) if create_parents && e.kind == ErrorKind::NotFound => {}
                     other => other?,
                 }
@@ -1466,8 +1516,17 @@ impl Overlay {
         if path.anchor() != StorageAnchor::Root {
             return Err(error(ErrorKind::Denied, "control is not tracee-visible"));
         }
-        self.directory(&root(b"")?)?;
-        self.walk(vec![], &[], &logical(path)?, false, follow, &mut 0)
+        let mut facts = (self.routed_chdir && self.routed()?).then(WalkFacts::default);
+        self.walk_directory(&root(b"")?, &mut facts)?;
+        self.walk(
+            vec![],
+            &[],
+            &logical(path)?,
+            false,
+            follow,
+            &mut 0,
+            &mut facts,
+        )
     }
     fn target(&mut self, path: &StoragePath, stat: &BlobStat, shadow: bool) -> Result<BytePath> {
         if stat.kind != ObjectKind::LogicalSymlink {
@@ -3082,11 +3141,23 @@ impl Overlay {
             }
         }
         let names: Vec<_> = entries.keys().cloned().collect();
+        #[cfg(feature = "descriptor-work")]
+        crate::descriptor_mark("markers");
         for name in names {
-            if self.whiteouted(&join(path, &name)?)? {
+            let child = join(path, &name)?;
+            // Base names entered this routed refill only after the parent
+            // chain tested clear. Nothing changes the store during the merge.
+            let hidden = if use_listed_stat {
+                self.marker_present(&child)?
+            } else {
+                self.whiteouted(&child)?
+            };
+            if hidden {
                 entries.remove(&name);
             }
         }
+        #[cfg(feature = "descriptor-work")]
+        crate::descriptor_mark("endmarkers");
         if self.shadow_stat(path)?.is_some() {
             let mut cursor = None;
             loop {
@@ -6168,6 +6239,8 @@ impl Overlay {
         // `resolve_routed_fchdir` twenty lines up already uses: `EBADF` for a
         // descriptor that is not bound or carries no logical path, `ENOENT` for
         // one whose name no longer resolves, both as a `Deny` the tracee sees.
+        #[cfg(feature = "descriptor-work")]
+        crate::descriptor_mark("binding");
         let (state, path) = match self.routed_binding(context, fd, false)? {
             Ok(binding) => binding,
             Err(denied) => return Ok(denied),
@@ -6217,6 +6290,8 @@ impl Overlay {
         let cursor = self.listing(&key, Clone::clone)?;
         let consumed = cursor.as_ref().map_or(0, |c| c.consumed);
         let entries = if let Some(cursor) = cursor {
+            #[cfg(feature = "descriptor-work")]
+            crate::descriptor_mark("continuation");
             cursor.remaining
         } else {
             if self.routed()?

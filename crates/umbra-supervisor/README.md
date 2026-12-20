@@ -492,6 +492,9 @@ Proof 1 enables `descriptor-work` for the CLI and the raw storage provider.
 The supervisor marks entry, prepare, exit, commit and writer renewal in the
 test's `UMBRA_DESCRIPTOR_WORK` file. The test joins stops by operation ID
 and excludes renewals when counting provider registrations.
+For directory listings the overlay also marks the child marker loop and
+the interval from binding to selection of a committed cursor. The listing
+tests count registrations in those intervals, excluding renewals.
 
 **The ordering contract a shared position depends on.** A routed operation reads
 the position at its entry and advances it at its exit, after the outcome is

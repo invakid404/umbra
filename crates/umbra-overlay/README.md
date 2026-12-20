@@ -139,7 +139,9 @@ new resolutions are blocked while a transaction is pending.
   supplied by the caller's ABI adapter. Darwin refills include `.` and `..`
   and return bytes; bulk attribute reads return a record count.
   A fresh routed NFS refill uses the last listed entry for each visible name,
-  with store entries taking precedence. Store files still go through the logical
+  with store entries taking precedence. Once the parent chain tests clear,
+  this merge checks only each base child's own hidden marker. Store files
+  still go through the logical
   link index. A later replacement does not change the saved kind, identity or
   file link count, even for a bulk read through a duplicate. Directories have
   no bulk link count. A fresh bulk listing still looks up each child. Each call
@@ -394,14 +396,19 @@ Refusals rather than wrong answers, in every case the engine cannot represent:
   attribute bitmap is the layout of the reply, but a descriptor umbra does not
   own is none of umbra's business, and refusing before that test regressed
   `ls -l` on the rewrite-backed registries from exit 0 to a stopped run.
+- Within one routed NFS name walk, the overlay reuses store lookups and
+  remembers which prefixes had no hidden marker. A store hit alone says
+  nothing about the marker. Following a link clears both sets of results,
+  and neither survives the walk. Base checks and the separate final lookup
+  still run. Each listing continuation checks the binding again.
 - Routed NFS close uses the binding even after rename, replacement or removal.
   Only successful commit retires it. Read, seek and fstat reuse a successful
   absolute path walk for the same task, image, descriptor, object, root and
   name. They still check the final object. Any potentially mutating prepare
   invalidates walks, even if it later fails or aborts.
-  The supervisor is the only writer to the run's store. A base name changed
-  outside the run between calls is invisible to the saved walk until the
-  next name change in the run. Native descriptors also ignore such renames.
+  The supervisor is the only writer to the run's store. A changed base
+  prefix or link may go unnoticed until the next prepare that can change
+  names.
   After invalidation the logical *path* can be missing or name a replacement;
   read, seek and fstat do not reliably follow the original object. This is the
   handle-based-`Storage` gap `docs/design/syscall-matrix.md` records.

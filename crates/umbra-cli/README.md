@@ -282,7 +282,10 @@ For the descriptor cases on Apple silicon, build the workspace binaries,
 then build `umbra-storage-nfs-userspace` with `--features transport-raw,descriptor-work`.
 Set `UMBRA_NFS_RAW_FIXTURE` to the fixture's `host:port` and run
 `cargo test -p umbra-cli --features descriptor-work --test routed_pace -- routed_descriptor_ --nocapture --test-threads=1`.
-Proof 1 requires both `checked=1` lines. Identity checks include a shared
+Run the same command with `routed_listing_` for the two listing cases.
+Proof 1 requires `checked=1` for each case. The listing cases count child
+marker checks and the work from binding to cursor selection on each
+continuation, including repeated EOF. Identity checks include a shared
 offset and a handler that calls fstat and close. Work checks count provider
 registrations and path walks, including positive open controls.
 
