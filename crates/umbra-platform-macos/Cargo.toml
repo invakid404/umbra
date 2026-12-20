@@ -67,4 +67,4 @@ uuid.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 umbra-isolation = { path = "../umbra-isolation" }
 mach2.workspace = true
-libc = "=0.2.191"
+libc = "=0.2.192"
