@@ -193,6 +193,56 @@ impl Storage for BadReceipt {
         self.inner.release_writer(lease)
     }
     fn execute(&mut self, request: &StorageRequest) -> Result<StorageResponse> {
+        if self.mismatch >= 10 {
+            use umbra_core::provider::{decode, encode, Frame};
+            use umbra_storage::provider::{Request, Response};
+            let payload = encode(&Request::Execute {
+                request: request.clone(),
+            })?;
+            let bytes = encode(&Frame::Request { id: 1, payload })?;
+            let Frame::Request { payload, .. } = decode(&bytes)? else {
+                panic!()
+            };
+            let Request::Execute { mut request } = decode(&payload)? else {
+                panic!()
+            };
+            let outcome = (|| {
+                match &mut request.operation {
+                    StorageOperation::WriteAt {
+                        offset,
+                        bytes: body,
+                        path,
+                    } if path == &root(b"large")? => {
+                        WIRE.with(|n| n.set(n.get() + bytes.len() + 4));
+                        COPY_WRITES.with(|w| w.borrow_mut().push((*offset, body.len())));
+                        match self.mismatch {
+                            11 => return Ok(StorageResponse::WriteAt(0)),
+                            12 if *offset == 0 => body.truncate(1024),
+                            13 => return Err(error(ErrorKind::Io, "NOSPC")),
+                            14 if *offset > 0 => return Err(error(ErrorKind::Io, "partway")),
+                            _ => {}
+                        }
+                    }
+                    StorageOperation::Stat { path }
+                        if self.mismatch == 15 && path == &root(b"large")? =>
+                    {
+                        return Err(error(ErrorKind::Io, "failed attributes"))
+                    }
+                    _ => {}
+                }
+                self.inner.execute(&request)
+            })();
+            let result = outcome.and_then(|v| encode(&Response::Execute(v)));
+            let Frame::Response { result, .. } =
+                decode(&encode(&Frame::Response { id: 1, result })?)?
+            else {
+                panic!()
+            };
+            let Response::Execute(v) = decode(&result?)? else {
+                panic!()
+            };
+            return Ok(v);
+        }
         self.inner.execute(request)
     }
     fn close_run(&mut self) -> Result<()> {
@@ -210,6 +260,7 @@ impl Storage for BadReceipt {
             // reach the engine's `ProtocolMismatch` -- and only this one models
             // a store that could not make the undo durable in the first place.
             3 => return Err(error(ErrorKind::Io, "injected flush failure")),
+            10.. => COPY_FLUSHES.with(|n| n.set(n.get() + 1)),
             4 => receipt.scope = FlushScope::Data { objects: vec![] },
             _ => unreachable!(),
         }
@@ -11779,4 +11830,109 @@ fn routed_walk_base_links() {
     let n = take_requests().0;
     println!("routed: base links depths 1..7; relative target restart requests {n}");
     assert_eq!(n, 8);
+}
+
+thread_local! {
+static COPY_WRITES: std::cell::RefCell<Vec<(u64,usize)>>=const{std::cell::RefCell::new(Vec::new())};
+static COPY_FLUSHES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+static WIRE:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+#[test]
+fn routed_copy_frame_bytes() {
+    let data: Vec<_> = (0..16).flat_map(|i| vec![16 + i; 1048576]).collect();
+    let mut f = Fixture::with_bad_receipt(&[(b"large", &data)], Some(10));
+    WIRE.with(|n| n.set(0));
+    f.run(&open(
+        b"large",
+        OpenFlags {
+            write: true,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(fs::read(f.shadow_root.join("large")).unwrap(), data);
+    let n = WIRE.with(|n| n.get());
+    println!("routed: frame bytes {n}");
+    assert!(n >= data.len() && n < 4 * data.len(), "{n} frame bytes");
+}
+#[test]
+fn routed_copy_answers() {
+    let data = vec![42; MAX_IO_BYTES + 31];
+    // Zero progress, short write, no space, second write, stat, then journal failures.
+    for (mode, len, records) in [
+        (11, Some(0), 1),
+        (12, Some(data.len()), 3),
+        (13, Some(0), 1),
+        (14, Some(MAX_IO_BYTES), 1),
+        (15, None, 0),
+        (16, None, 0),
+        (17, None, 1),
+        (18, Some(data.len()), 2),
+        (19, Some(data.len()), 3),
+    ] {
+        let mut f = Fixture::with_bad_receipt(&[(b"large", &data)], Some(mode));
+        COPY_WRITES.with(|w| w.borrow_mut().clear());
+        COPY_FLUSHES.with(|n| n.set(0));
+        let answer = (|| -> Result<()> {
+            let action = f.overlay.resolve(
+                &f.process,
+                &open(
+                    b"large",
+                    OpenFlags {
+                        write: true,
+                        ..Default::default()
+                    },
+                ),
+            )?;
+            {
+                let mut l = f.log.lock().unwrap();
+                l.fail_prepare = mode == 16;
+                l.fail_flush = mode == 17;
+            }
+            let id = OperationId(Uuid::new_v4());
+            f.overlay.prepare(id, &action)?;
+            f.overlay
+                .observe_result(id, &OperationOutcome::Success { return_value: 0 })?;
+            {
+                let mut l = f.log.lock().unwrap();
+                l.fail_commit = mode == 18;
+                l.fail_flush = mode == 19;
+            }
+            f.overlay.commit(id)?;
+            Ok(())
+        })();
+        let shadow = fs::read(f.shadow_root.join("large")).ok();
+        let log = f.log.lock().unwrap();
+        println!(
+            "routed: mode {mode} answer {:?} bytes {:?} records {}",
+            answer.as_ref().map_err(|e| &e.kind),
+            shadow.as_ref().map(Vec::len),
+            log.records.len()
+        );
+        assert_eq!(fs::read(f.base_root.join("large")).unwrap(), data);
+        assert_eq!(shadow.as_deref(), len.map(|n| &data[..n]));
+        let first = (0, MAX_IO_BYTES);
+        let last = (MAX_IO_BYTES as u64, 31);
+        let expected = match mode {
+            11 | 13 => vec![first],
+            12 => vec![first, (1024, MAX_IO_BYTES - 1024), last],
+            14 | 18 | 19 => vec![first, last],
+            _ => vec![],
+        };
+        COPY_WRITES.with(|w| assert_eq!(*w.borrow(), expected));
+        assert_eq!(COPY_FLUSHES.with(|n| n.get()), usize::from(records >= 2));
+        assert_eq!(log.records.len(), records);
+        for (i, r) in log.records.iter().enumerate() {
+            assert!(matches!(
+                (i, &r.payload),
+                (0, JournalPayload::Prepare { .. })
+                    | (1, JournalPayload::ObservedResult { .. })
+                    | (2, JournalPayload::Commit)
+            ));
+        }
+        if mode == 12 {
+            answer.unwrap();
+            assert_eq!(shadow.unwrap(), data)
+        } else {
+            assert_eq!(answer.unwrap_err().kind, ErrorKind::Io);
+        }
+    }
 }
