@@ -115,6 +115,20 @@ fn compare(cases: &[&str], name: &str) {
             let seed: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
             fs::write(workspace.join("seed"), &seed).unwrap();
             let entries = workspace.join("entries");
+            let listing = matches!(case, "markers" | "cont");
+            if listing {
+                for &n in if case == "markers" {
+                    &[1, 16][..]
+                } else {
+                    &[128][..]
+                } {
+                    let dir = workspace.join(format!("base{n}"));
+                    fs::create_dir(&dir).unwrap();
+                    for i in 0..n {
+                        fs::write(dir.join(format!("f{i:03}")), []).unwrap();
+                    }
+                }
+            }
             if case == "pages" {
                 fs::create_dir(&entries).unwrap();
                 for i in 0..64 {
@@ -132,7 +146,7 @@ fn compare(cases: &[&str], name: &str) {
             let trace = scratch.path().join("work");
             let mut cmd = if routed {
                 let mut cmd = Command::new(binaries().join("umbra"));
-                if case == "work" {
+                if matches!(case, "work" | "markers" | "cont") {
                     fs::write(&trace, []).unwrap();
                     cmd.env("UMBRA_DESCRIPTOR_WORK", &trace);
                 }
@@ -150,7 +164,11 @@ fn compare(cases: &[&str], name: &str) {
                 cmd.current_dir(&workspace);
                 cmd
             };
-            let output = cmd.arg(case).output().unwrap();
+            cmd.arg(case);
+            if listing {
+                cmd.arg(&workspace);
+            }
+            let output = cmd.output().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             println!(
@@ -188,7 +206,7 @@ fn compare(cases: &[&str], name: &str) {
                 if routed {
                     assert!(!workspace.join("directory").exists());
                 }
-            } else if !matches!(case, "read" | "pages") {
+            } else if !matches!(case, "read" | "pages" | "markers" | "cont") {
                 let expected = match (routed, case) {
                     (true, _) => "routed: n=4097 errno=0 prefix=4097 pos=4098",
                     (false, "cross") => "routed: n=-1 errno=14 prefix=2048 pos=1",
@@ -201,6 +219,45 @@ fn compare(cases: &[&str], name: &str) {
                     output.status.success()
                         && (!routed || stderr.contains("finished: Some(Code(0))"))
                 );
+            }
+            #[cfg(feature = "descriptor-work")]
+            if routed && matches!(case, "markers" | "cont") {
+                let mut renewing = false;
+                let mut count = 0usize;
+                let mut counts = vec![];
+                let mut active = false;
+                for line in fs::read_to_string(&trace).unwrap().lines() {
+                    match line {
+                        "renew" => renewing = true,
+                        "renewed" => renewing = false,
+                        "binding" if case == "cont" => {
+                            count = 0;
+                            active = true;
+                        }
+                        "markers" => {
+                            assert!(!active || counts.is_empty());
+                            count = 0;
+                            active = true;
+                        }
+                        "registration" if active && !renewing => count += 1,
+                        "continuation" | "endmarkers" if active => {
+                            counts.push(count);
+                            active = false;
+                        }
+                        _ => {}
+                    }
+                }
+                println!("routed: {case} {counts:?}");
+                if case == "markers" {
+                    assert_eq!(counts, [1, 16]);
+                    assert_eq!(counts[1] - counts[0], 15, "marker delta {counts:?}");
+                } else {
+                    // One root check and two checks per component, then a fresh lookup.
+                    let depth = workspace.components().count(); // replace leading slash with base128
+                    let mut expected = [3 * depth + 2; 7];
+                    expected[0] = 128;
+                    assert_eq!(counts, expected);
+                }
             }
             #[cfg(feature = "descriptor-work")]
             if routed && case == "work" {
@@ -313,4 +370,15 @@ fn check_work(trace: &str) {
         closes.iter().all(|&(_, count)| count == 0),
         "close submitted storage work"
     );
+}
+
+#[cfg(feature = "descriptor-work")]
+#[test]
+fn routed_listing_marker_work() {
+    compare(&["markers"], "routed_listing_marker_work");
+}
+#[cfg(feature = "descriptor-work")]
+#[test]
+fn routed_listing_continuation_work() {
+    compare(&["cont"], "routed_listing_continuation_work");
 }

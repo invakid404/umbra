@@ -3082,11 +3082,15 @@ impl Overlay {
             }
         }
         let names: Vec<_> = entries.keys().cloned().collect();
+        #[cfg(feature = "descriptor-work")]
+        crate::descriptor_mark("markers");
         for name in names {
             if self.whiteouted(&join(path, &name)?)? {
                 entries.remove(&name);
             }
         }
+        #[cfg(feature = "descriptor-work")]
+        crate::descriptor_mark("endmarkers");
         if self.shadow_stat(path)?.is_some() {
             let mut cursor = None;
             loop {
@@ -6168,6 +6172,8 @@ impl Overlay {
         // `resolve_routed_fchdir` twenty lines up already uses: `EBADF` for a
         // descriptor that is not bound or carries no logical path, `ENOENT` for
         // one whose name no longer resolves, both as a `Deny` the tracee sees.
+        #[cfg(feature = "descriptor-work")]
+        crate::descriptor_mark("binding");
         let (state, path) = match self.routed_binding(context, fd, false)? {
             Ok(binding) => binding,
             Err(denied) => return Ok(denied),
@@ -6217,6 +6223,8 @@ impl Overlay {
         let cursor = self.listing(&key, Clone::clone)?;
         let consumed = cursor.as_ref().map_or(0, |c| c.consumed);
         let entries = if let Some(cursor) = cursor {
+            #[cfg(feature = "descriptor-work")]
+            crate::descriptor_mark("continuation");
             cursor.remaining
         } else {
             if self.routed()?

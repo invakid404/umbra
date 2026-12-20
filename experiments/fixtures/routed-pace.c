@@ -110,8 +110,42 @@ static int pages(void) {
     return 0;
 }
 
+static int listing(const char *workspace, int n) {
+    char path[1024];
+    int size = snprintf(path, sizeof path, "%s/base%d", workspace, n);
+    CHECK(size > 0 && (size_t)size < sizeof path);
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0);
+    int seen[128] = {0}, total = 0;
+    off_t pos = 0;
+    _Alignas(8) char data[1024];
+    for (;;) {
+        ssize_t len = __getdirentries64(fd, data, sizeof data, &pos);
+        CHECK(len >= 0 && (size_t)len <= sizeof data);
+        if (!len) break;
+        for (ssize_t j = 0; j < len;) {
+            struct dirent *d = (void *)(data + j);
+            CHECK(d->d_reclen && j + d->d_reclen <= len);
+            j += d->d_reclen;
+            if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..")) continue;
+            int i;
+            CHECK(sscanf(d->d_name, "f%3d", &i) == 1 && i >= 0 && i < n);
+            char name[16];
+            snprintf(name, sizeof name, "f%03d", i);
+            CHECK(!strcmp(name, d->d_name) && !seen[i]++ && d->d_type == DT_REG);
+            total++;
+        }
+    }
+    CHECK(total == n && !__getdirentries64(fd, data, sizeof data, &pos));
+    CHECK(!close(fd));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
+    if (argc == 3 && !strcmp(argv[1], "markers"))
+        return listing(argv[2], 1) || listing(argv[2], 16);
+    if (argc == 3 && !strcmp(argv[1], "cont")) return listing(argv[2], 128);
     CHECK(argc == 2);
     for (size_t i = 0; i < sizeof expected; i++) expected[i] = i % 251;
     if (!strcmp(argv[1], "pages")) return pages();

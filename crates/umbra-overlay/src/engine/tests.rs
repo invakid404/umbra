@@ -10929,6 +10929,12 @@ fn routed_refill_counts_child_stats() {
 }
 #[test]
 fn routed_refill_answers() {
+    // A store directory over a hidden parent must not expose its base children.
+    let mut f = Fixture::build(&[(b"dir/base", b"x")], Setup::default());
+    fs::create_dir(f.shadow_root.join("dir")).unwrap();
+    let path = root(b"dir").unwrap();
+    f.overlay.set_whiteout(&path, true).unwrap();
+    assert!(f.overlay.merged(&path, true).unwrap().is_empty());
     pace_case("bulk");
     assert_eq!(pace_case("physical"), 2);
     pace_case("single");
@@ -11414,4 +11420,362 @@ fn routed_guard_target() {
             assert_eq!(counts, [1, usize::from(!nfs)]);
         }
     }
+}
+
+#[test]
+fn routed_refill_changes() {
+    for change in [
+        "create", "remove", "rename", "link", "copy", "set", "clear", "abort",
+    ] {
+        let mut f = descriptor_fixture(true);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        f.overlay
+            .set_directory_encoder(Box::new(PaceEncoder(seen.clone())))
+            .unwrap();
+        let path = root(b"a").unwrap();
+        if change == "clear" {
+            f.overlay.set_whiteout(&path, true).unwrap();
+        }
+        let page = |f: &mut Fixture| {
+            DESCRIPTOR_WALKS.with(|n| n.set(0));
+            let p = f.prepare(&FsOp::ReadDir {
+                fd: TracedFd(3),
+                max_bytes: 32,
+            });
+            assert_eq!(DESCRIPTOR_WALKS.with(|n| n.get()), 1);
+            let ResolvedAction::Emulate(e) = &p.action else {
+                panic!()
+            };
+            f.overlay
+                .observe_result(p.operation_id, &e.outcome)
+                .unwrap();
+            f.overlay.commit(p.operation_id).unwrap();
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|e| e.name.as_bytes().to_vec())
+                .collect::<Vec<_>>()
+        };
+        let before = page(&mut f);
+        f.overlay
+            .config
+            .as_mut()
+            .unwrap()
+            .binding
+            .root
+            .physical_path = Some(bytes(f.shadow_root.as_os_str().as_bytes()));
+        let writable = |name: &[u8], create| {
+            open(
+                name,
+                OpenFlags {
+                    write: true,
+                    create,
+                    ..Default::default()
+                },
+            )
+        };
+        match change {
+            "create" => f.run(&writable(b"c", true)),
+            "remove" => f.run(&unlink(b"a")),
+            "rename" => f.run(&rename(b"a", b"c")),
+            "link" => f.run(&symlink(b"c", b"b")),
+            "copy" => f.run(&writable(b"a", false)),
+            "abort" => {
+                let p = f.prepare(&writable(b"a", false));
+                f.overlay
+                    .observe_result(p.operation_id, &OperationOutcome::Failure(Errno(28)))
+                    .unwrap();
+                f.overlay
+                    .abort(p.operation_id, &AbortReason::KernelRefused(Errno(28)))
+                    .unwrap();
+            }
+            _ => f.overlay.set_whiteout(&path, change == "set").unwrap(),
+        }
+        f.overlay
+            .config
+            .as_mut()
+            .unwrap()
+            .binding
+            .root
+            .physical_path = None;
+        let after = page(&mut f);
+        assert_eq!(after, before[1..]);
+        let close = f.prepare(&FsOp::Close { fd: TracedFd(3) });
+        f.complete(close);
+        let fresh = page(&mut f);
+        let names = fresh
+            .iter()
+            .map(|n| String::from_utf8_lossy(n))
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "routed: {change} walks=1 remaining={} fresh={names}",
+            after.len()
+        );
+        assert_eq!(
+            names,
+            match change {
+                "create" | "link" => ".,..,a,b,c",
+                "remove" | "set" => ".,..,b",
+                "rename" => ".,..,b,c",
+                _ => ".,..,a,b",
+            }
+        );
+    }
+}
+#[test]
+fn routed_walk_work() {
+    let mut f = Fixture::build(
+        &[(b"a/b/c/d/f", b"x")],
+        Setup {
+            creates: Some(Creates::default()),
+            base_stats: Some(BaseStats::default()),
+            ..Setup::default()
+        },
+    );
+    fs::create_dir_all(f.shadow_root.join("s/b/c/d/e")).unwrap();
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.overlay.set_routed_chdir(true);
+    let mut counts = vec![];
+    for name in [b"/a/b/c/d/f", b"/s/b/c/d/e", b"/a/b/c/d/f", b"/s/b/c/d/e"] {
+        take_requests();
+        let p = f
+            .overlay
+            .resolve_path(&f.process, DirRef::Cwd, &bytes(name), false)
+            .unwrap();
+        counts.push(take_requests());
+        assert_eq!(p, root(&name[1..]).unwrap());
+    }
+    println!("routed: depth five walk {counts:?}");
+    assert_eq!(counts, [(11, 9), (6, 0), (11, 9), (6, 0)]);
+}
+#[test]
+fn routed_walk_answers() {
+    fn route(f: &mut Fixture) {
+        f.overlay
+            .config
+            .as_mut()
+            .unwrap()
+            .binding
+            .root
+            .physical_path = None;
+        f.overlay.set_routed_chdir(true);
+    }
+    fn answer(f: &mut Fixture, name: &str) -> Result<(StoragePath, ObjectKind, bool)> {
+        let p = f
+            .overlay
+            .resolve_path(&f.process, DirRef::Cwd, &bytes(name.as_bytes()), false)?;
+        let (s, shadow) = f.overlay.lookup(&p)?;
+        Ok((p, s.kind, shadow))
+    }
+    for depth in 1..=7 {
+        let parent = "p/".repeat(depth - 1);
+        let at = format!("{parent}link");
+        let full = format!("/{at}");
+        for (target, suffix, want) in [
+            ("/dest", "/file", "dest/file"),
+            ("/dest/file", "", "dest/file"),
+            ("/missing", "", "missing"),
+            (&*full, "", "loop"),
+        ] {
+            let mut f = Fixture::new(&[(b"dest/file", b"v")]);
+            f.run(&symlink(at.as_bytes(), target.as_bytes()));
+            route(&mut f);
+            let result = answer(&mut f, &format!("{full}{suffix}"));
+            match want {
+                "missing" => assert_eq!(result.unwrap_err().kind, ErrorKind::NotFound),
+                "loop" => assert_eq!(result.unwrap_err().kind, ErrorKind::SymlinkLoop),
+                _ => assert_eq!(
+                    result.unwrap(),
+                    (root(want.as_bytes()).unwrap(), ObjectKind::File, false)
+                ),
+            }
+        }
+        let mut f = Fixture::new(&[(b"p/p/p/p/p/p/p", b"x")]);
+        route(&mut f);
+        let prefix = root(format!("{parent}p").as_bytes()).unwrap();
+        f.overlay.set_whiteout(&prefix, true).unwrap();
+        assert_eq!(
+            f.overlay
+                .resolve(&f.process, &stat(b"/p/p/p/p/p/p/p"))
+                .unwrap(),
+            ResolvedAction::Deny(Errno::ENOENT)
+        );
+        f.overlay.set_whiteout(&prefix, false).unwrap();
+        assert!(!answer(&mut f, "/p/p/p/p/p/p/p").unwrap().2);
+    }
+    let mut f = Fixture::new(&[(b"mixed/dir/file", b"v")]);
+    for name in [b"mixed/new".as_slice(), b"store/dir/new"] {
+        f.run(&open(
+            name,
+            OpenFlags {
+                create: true,
+                write: true,
+                ..Default::default()
+            },
+        ));
+    }
+    route(&mut f);
+    assert_eq!(
+        answer(&mut f, "/missing/child").unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    assert!(answer(&mut f, "/store/dir/new").unwrap().2);
+    f.process.cwd = bytes(b"/mixed/dir");
+    assert_eq!(
+        answer(&mut f, "./../dir/file").unwrap(),
+        (root(b"mixed/dir/file").unwrap(), ObjectKind::File, false)
+    );
+    assert!(answer(&mut f, "../new").unwrap().2);
+    assert_eq!(answer(&mut f, ".").unwrap().1, ObjectKind::Directory);
+    println!("routed: link and hidden depths 1..7, missing, store, mixed, relative and cwd passed");
+}
+
+#[test]
+fn routed_walk_anchors() {
+    let mut f = Fixture::new(&[(b"mixed/dir/file", b"x")]);
+    f.run(&symlink(b"mixed/alias", b"../mixed/dir"));
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.overlay.set_routed_chdir(true);
+    f.overlay
+        .set_routed_request(RoutedRequest::default())
+        .unwrap();
+    let change = f.prepare(&FsOp::Chdir {
+        dir: DirRef::Cwd,
+        path: bytes(b"/mixed/dir"),
+    });
+    f.complete(change);
+    f.process.cwd = bytes(b"/mixed/dir");
+    assert!(f.overlay.working_directories.contains_key(&f.process.task));
+    let object = f
+        .overlay
+        .lookup(&root(b"mixed/dir").unwrap())
+        .unwrap()
+        .0
+        .object_id;
+    f.process.fds.insert(
+        TracedFd(8),
+        FdState {
+            filesystem: None,
+            object,
+            logical_path: Some(f.process.cwd.clone()),
+            directory: true,
+            flags: OpenFlags::default(),
+            offset: 0,
+        },
+    );
+    for dir in [DirRef::Cwd, DirRef::Fd(TracedFd(8))] {
+        assert_eq!(
+            f.overlay
+                .resolve_path(&f.process, dir, &bytes(b"../alias/file"), false)
+                .unwrap(),
+            root(b"mixed/dir/file").unwrap()
+        );
+        assert_eq!(
+            f.overlay
+                .resolve_path(&f.process, dir, &bytes(b"file/next"), false)
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidPath
+        );
+    }
+    f.overlay
+        .set_whiteout(&root(b"mixed/dir").unwrap(), true)
+        .unwrap();
+    assert_eq!(
+        f.overlay
+            .resolve(&f.process, &stat(b"/mixed/dir/file"))
+            .unwrap(),
+        ResolvedAction::Deny(Errno::ENOENT)
+    );
+    println!("routed: pinned cwd, fd, relative link, non-directory, mixed marker passed");
+}
+
+#[test]
+fn routed_walk_base_links() {
+    let mut base = Fixture::new(&[]);
+    base.run(&open(
+        b"dest/file",
+        OpenFlags {
+            create: true,
+            write: true,
+            ..Default::default()
+        },
+    ));
+    for depth in 1..=7 {
+        let parent = "p/".repeat(depth - 1);
+        for (leaf, target) in [
+            ("dir", "/dest"),
+            ("file", "/dest/file"),
+            ("dangling", "/missing"),
+            ("loop", "loop"),
+        ] {
+            base.run(&symlink(
+                format!("{parent}{leaf}").as_bytes(),
+                target.as_bytes(),
+            ));
+        }
+    }
+    base.run(&symlink(b"dest/again", b"file"));
+    let config = base.overlay.config().unwrap().clone();
+    let (storage, _) = base.overlay.into_backends();
+    let mut reader = config.context;
+    reader.writer_epoch = None;
+    let mut f = Fixture::build(
+        &[],
+        Setup {
+            creates: Some(Creates::default()),
+            ..Setup::default()
+        },
+    );
+    f.overlay.base = Some(Box::new(
+        StorageBase::new(storage, config.binding, reader).unwrap(),
+    ));
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.overlay.set_routed_chdir(true);
+    for depth in 1..=7 {
+        let parent = "p/".repeat(depth - 1);
+        for leaf in ["dir/file", "file", "dangling", "loop"] {
+            let name = bytes(format!("/{parent}{leaf}").as_bytes());
+            let got = f
+                .overlay
+                .resolve_path(&f.process, DirRef::Cwd, &name, false)
+                .and_then(|p| f.overlay.lookup(&p).map(|(s, b)| (p, s.kind, b)));
+            match leaf {
+                "dangling" => assert_eq!(got.unwrap_err().kind, ErrorKind::NotFound),
+                "loop" => assert_eq!(got.unwrap_err().kind, ErrorKind::SymlinkLoop),
+                _ => assert_eq!(
+                    got.unwrap(),
+                    (root(b"dest/file").unwrap(), ObjectKind::File, false)
+                ),
+            }
+        }
+    }
+    take_requests();
+    let got = f
+        .overlay
+        .resolve_path(&f.process, DirRef::Cwd, &bytes(b"/dest/again"), false)
+        .unwrap();
+    assert_eq!(got, root(b"dest/file").unwrap());
+    let n = take_requests().0;
+    println!("routed: base links depths 1..7; relative target restart requests {n}");
+    assert_eq!(n, 8);
 }
