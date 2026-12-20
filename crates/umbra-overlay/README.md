@@ -374,8 +374,8 @@ On interposed NFS without a physical root, a committed sequential read of a
 regular base file proves the store had neither a copy nor a hiding marker.
 Only the next resolution can use that answer. It must read at the positive end
 of the previous read on the same task, exec generation, descriptor and object,
-with the same root, logical and resolved names and store generation. Names must be shorter
-than 1023 bytes and the request within the transfer bound. The overlay still
+with the same root, logical and resolved names and store generation. Names
+must be shorter than 1023 bytes and the request within the transfer bound. The overlay still
 checks the host file and fetches the requested bytes on each call.
 
 Any intervening resolution consumes the answer, even a refusal, seek or
@@ -1064,8 +1064,10 @@ zero and failed writes and journal failures check the accepted prefix, write
 offsets, receipts and record order. The raw NFS job counts storage requests.
 
 `cargo test -p umbra-overlay --lib routed_base_read_work` uses the in-process
-fixture. Consecutive pieces through EOF must issue zero store requests;
-the first eligible read after an interruption must issue store requests.
+fixture. Consecutive pieces at positive offsets through EOF must issue zero
+store requests. After an empty file read or a zero-length read at offset zero,
+the next read at zero must issue both store requests. The first eligible read
+after an interruption must issue store requests.
 
 `cargo test -p umbra-overlay --lib -- routed_close_ routed_guard_` uses
 the in-process fixture. Close must issue no requests even after a parent
