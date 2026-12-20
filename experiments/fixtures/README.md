@@ -324,6 +324,10 @@ Both close entries must succeed, a second close must return `EBADF`, and a
 duplicate must read the next byte. A signal handler checks size and closes
 the file before the program checks `EBADF` again.
 
+The listing cases use `routed-pace.c` with a workspace path. `markers`
+reads directories of one and 16 base files. `cont` reads 128 files across
+pages. Both check each name and type once and read again after EOF.
+
 ## Filesystem metadata fixture
 
 `umbra-fix-214-statfs.c` drives the `f214_` userspace tests. Native controls
