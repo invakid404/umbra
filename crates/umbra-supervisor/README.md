@@ -492,8 +492,8 @@ accounts for children. Neither form of spawn gets this repair. If the new
 image lacks the interposer, the loaded-image check stops the run.
 
 Proof 1 enables `descriptor-work` for the CLI and the raw storage provider.
-The supervisor marks entry, prepare, exit, commit and writer renewal in the
-test's `UMBRA_DESCRIPTOR_WORK` file. The test joins stops by operation ID
+The supervisor marks entry, open path bytes, prepare, exit, commit and writer
+renewal in the test's `UMBRA_DESCRIPTOR_WORK` file. The test joins stops by operation ID
 and excludes renewals when counting provider registrations.
 For base reads, event boundaries include the work before resolution and
 after commit but exclude the poll between entry and return.

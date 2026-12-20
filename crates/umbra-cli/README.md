@@ -279,7 +279,9 @@ routed file reads, shared offsets and directory records. It checks bad buffers
 against each mode's own answers: a routed write into an unmapped page ends
 the run, while a protected page can receive bytes.
 For the descriptor cases on Apple silicon, build the workspace binaries,
-then build `umbra-storage-nfs-userspace` with `--features transport-raw,descriptor-work`.
+then build `umbra-storage-nfs-userspace` separately with
+`--features transport-raw,descriptor-work`. Building it with the test CLI
+enables frame tracing at both ends and counts each frame twice.
 Set `UMBRA_NFS_RAW_FIXTURE` to the fixture's `host:port` and run
 `cargo test -p umbra-cli --features descriptor-work --test routed_pace -- routed_descriptor_ --nocapture --test-threads=1`.
 Run the same command with `routed_listing_` for the listing cases.
@@ -287,6 +289,9 @@ Use `prefix_` for open and listing work and visibility. The counted tests
 compare storage sends, NFS registrations and storage frame bytes with
 reuse disabled (`UMBRA_PREFIX_CONTROL=1` in the test build). Each total
 must fall by a factor of three for opens and at least 1.5 for listings.
+The tests check open paths and listing page counts before comparing totals.
+They also bound work on the repeated deep open, later base pages and end
+of listing. The continuation test checks registrations with reuse off and on.
 The visibility case compares native and routed answers after a child
 creates a file, renames it to itself and removes a base file.
 Use `routed_base_read_` for the base file cases. `routed_base_read_answers`
