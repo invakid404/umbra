@@ -413,8 +413,8 @@ Refusals rather than wrong answers, in every case the engine cannot represent:
 - Within one routed NFS name walk, the overlay reuses store lookups and
   remembers which prefixes had no hidden marker. A store hit alone says
   nothing about the marker. Following a link clears both sets of results,
-  and neither survives the walk. Base checks and the separate final lookup
-  still run. Each listing continuation checks the binding again.
+  and neither survives the walk. Base checks still run. The separate final
+  lookup can skip its store checks only for the consecutive read above. Each listing continuation checks the binding again.
 - Routed NFS close uses the binding even after rename, replacement or removal.
   Only successful commit retires it. Read, seek and fstat reuse a successful
   absolute path walk for the same task, image, descriptor, object, root and
@@ -1062,6 +1062,10 @@ provider frames. For the 16 MiB pattern the framed write requests must total
 less than four times the input, with identical shadow bytes. Separate short,
 zero and failed writes and journal failures check the accepted prefix, write
 offsets, receipts and record order. The raw NFS job counts storage requests.
+
+`cargo test -p umbra-overlay --lib routed_base_read_work` uses the in-process
+fixture. Consecutive pieces through EOF must issue zero store requests;
+the first eligible read after an interruption must issue store requests.
 
 `cargo test -p umbra-overlay --lib -- routed_close_ routed_guard_` uses
 the in-process fixture. Close must issue no requests even after a parent
