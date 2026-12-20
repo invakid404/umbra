@@ -372,9 +372,9 @@ because a creating open has no object identity until `prepare` makes one.
 
 On interposed NFS without a physical root, a committed sequential read of a
 regular base file proves the store had neither a copy nor a hiding marker.
-Only the next resolution can use that answer. It must read at the previous
-end on the same task, exec generation, descriptor and object, with the same
-root, logical and resolved names and store generation. Names must be shorter
+Only the next resolution can use that answer. It must read at the positive end
+of the previous read on the same task, exec generation, descriptor and object,
+with the same root, logical and resolved names and store generation. Names must be shorter
 than 1023 bytes and the request within the transfer bound. The overlay still
 checks the host file and fetches the requested bytes on each call.
 

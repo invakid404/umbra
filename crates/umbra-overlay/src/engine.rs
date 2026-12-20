@@ -2693,7 +2693,7 @@ impl Overlay {
         });
         if !shadow {
             if let (Some(mut fact), Some(end)) = (candidate, offset.checked_add(read as u64)) {
-                if end <= i64::MAX as u64 {
+                if end > 0 && end <= i64::MAX as u64 {
                     fact.offset = end;
                     self.planned_base_read = Some(fact);
                 }
