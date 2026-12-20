@@ -725,3 +725,59 @@ fn open_run_qualifies_a_new_backend_after_mount_validation() {
         .contains(capabilities::STORAGE_MOUNTED_NFSV4_V1));
     storage.close_run().unwrap();
 }
+
+#[test]
+fn mounted_frame_refusal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = BytePath::new(temp.path().as_os_str().as_bytes().to_vec()).unwrap();
+    let mut descriptor: umbra_core::provider::ProviderDescriptor =
+        serde_json::from_str(include_str!("../provider.json")).unwrap();
+    descriptor.executable =
+        BytePath::new(env!("CARGO_BIN_EXE_umbra-storage-nfs").as_bytes().to_vec()).unwrap();
+    descriptor.options = umbra_core::provider::encode(&root).unwrap();
+
+    let e = umbra_storage::provider::Proxy::connect(&descriptor, 10000)
+        .err()
+        .unwrap();
+    assert_eq!(e.kind, ErrorKind::StorageUnavailable);
+}
+
+// Exercise the same storage proxy beyond Hello without requiring an NFS mount.
+#[test]
+fn mounted_frame_control() {
+    let Some(peer) = std::env::var_os("UMBRA_FRAME_CONTROL") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = BytePath::new(temp.path().as_os_str().as_bytes().to_vec()).unwrap();
+    let mut descriptor: umbra_core::provider::ProviderDescriptor =
+        serde_json::from_str(include_str!("../../umbra-storage-local/provider.json")).unwrap();
+    descriptor.executable = BytePath::new(peer.as_bytes().to_vec()).unwrap();
+    descriptor.options = umbra_core::provider::encode(&root).unwrap();
+    let mut proxy = umbra_storage::provider::Proxy::connect(&descriptor, 10_000).unwrap();
+    let req = request();
+    proxy.open_run(&req).unwrap();
+    let lease = proxy.acquire_writer(&writer(req.run_id)).unwrap();
+    let target = path(b"controlled");
+    proxy.create(&ctx(&lease), &target, &file()).unwrap();
+    assert_eq!(
+        proxy
+            .create(&ctx(&lease), &target, &file())
+            .unwrap_err()
+            .kind,
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        proxy.write_at(&ctx(&lease), &target, 0, b"wire").unwrap(),
+        4
+    );
+    let mut bytes = [0; 4];
+    assert_eq!(
+        proxy.read_at(&ctx(&lease), &target, 0, &mut bytes).unwrap(),
+        4
+    );
+    assert_eq!(&bytes, b"wire");
+    proxy.release_writer(&lease).unwrap();
+    proxy.close_run().unwrap();
+    println!("routed: controlled storage proxy verified");
+}
