@@ -136,7 +136,7 @@ fn compare(cases: &[&str], name: &str) {
                         "a/b/c/d/e"
                     });
                     fs::create_dir_all(&files).unwrap();
-                    let size = if case.starts_with("depth") { 26 } else { 2500 };
+                    let size: usize = if case.starts_with("depth") { 26 } else { 2500 };
                     let contents: Vec<u8> = (0..size).map(|i| b'a' + (i % 26) as u8).collect();
                     for i in 0..16 {
                         let n = if size == 2500 && i < 2 { 2304 } else { size };
@@ -244,8 +244,8 @@ fn compare(cases: &[&str], name: &str) {
                         let reads = read_work(&fs::read_to_string(&trace).unwrap());
                         if work {
                             let totals = reads.iter().fold([0usize; 5], |mut sum, row| {
-                                for i in 0..5 {
-                                    sum[i] += row[i];
+                                for (total, count) in sum.iter_mut().zip(row) {
+                                    *total += count;
                                 }
                                 sum
                             });
@@ -340,7 +340,7 @@ fn compare(cases: &[&str], name: &str) {
     #[cfg(feature = "descriptor-work")]
     if name == "routed_base_read_work_live" {
         let mut ok = measurements.len() == 4;
-        for (i, pair) in measurements.chunks_exact(2).enumerate() {
+        for (i, pair) in measurements.as_chunks::<2>().0.iter().enumerate() {
             let (n, control) = pair[0];
             let (m, seq) = pair[1];
             let (calls, bytes) = if i == 0 { (348, 79216) } else { (25, 25) };
@@ -518,8 +518,8 @@ fn read_work(trace: &str) -> Vec<[usize; 5]> {
         }
         if let Some(first) = exit.and_then(|id| pending.remove(id)) {
             assert!(committed);
-            for i in 0..5 {
-                row[i] += first[i];
+            for (count, entry) in row.iter_mut().zip(first) {
+                *count += entry;
             }
             reads.push(row);
         }
