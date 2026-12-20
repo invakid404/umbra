@@ -749,6 +749,11 @@ fn version_at_admission() {
     assert_eq!(result.unwrap_err().kind, ErrorKind::ProtocolMismatch);
     assert!(s.admission().is_none());
     assert_eq!(sends(), 0);
+    // Check the marker itself: an early refusal on reopen would hide a held lock.
+    use crate::authority::marker::{AdmissionMarker, AdmissionPhase};
+    let marker = AdmissionMarker::decode(&image().content(b"writer.lock").unwrap()).unwrap();
+    assert_eq!(marker.phase(), AdmissionPhase::Released);
+    assert_eq!(marker.epoch(), umbra_core::LeaseEpoch(8));
     // A refused open must not strand the writer lock.
     assert_eq!(
         open_existing(&mut over(image()), id).unwrap_err().kind,

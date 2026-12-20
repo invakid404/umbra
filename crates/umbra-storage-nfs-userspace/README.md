@@ -1678,9 +1678,9 @@ The discharge is deliberately narrow. A reply lost on the intent write itself, o
 on the mutation, leaves a create or an effect that may still land, so absence
 alone proves nothing about it: only that key's own settled record discharges it —
 recovery reconstructing the outcome, or a redispatch that settles. Obligations
-under other keys are untouched by either, and a blocked recovery and a latched
-write failure are terminal states rather than obligations, so neither is ever
-discharged. A run whose obligations are all discharged mutates and releases
+under other keys are untouched by either. Blocked recovery (including a retry
+version refusal during replay) and a latched write failure are terminal states
+rather than obligations, so neither is ever discharged. A run whose obligations are all discharged mutates and releases
 normally again; one still holding any of them does neither.
 <!-- /memoria:section -->
 

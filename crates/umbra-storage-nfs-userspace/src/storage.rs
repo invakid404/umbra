@@ -42,8 +42,9 @@ pub const PROVIDER_ID: &str = "nfs-userspace";
 
 /// Storage format version this provider reads and writes.
 ///
-/// The manifest matches `nfs`, but mounted version 1 retry records prevent
-/// sequential resume by `nfs-userspace`. Only one writer may hold the run.
+/// The manifest matches `nfs`. Sequential resume requires an empty journal
+/// or RJ2 records; mounted version 1 retry records prevent it. Only one
+/// writer may hold the run.
 pub const FORMAT_VERSION: u32 = 1;
 
 /// The persistence boundary this provider can qualify — the **ceiling** on what
