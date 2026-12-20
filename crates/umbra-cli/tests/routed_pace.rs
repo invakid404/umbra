@@ -112,7 +112,11 @@ fn compare(cases: &[&str], name: &str) {
     let mut measurements = Vec::new();
     for &case in cases {
         let mut native = Vec::new();
-        for routed in [false, true] {
+        let control = case == "cont" && cfg!(feature = "descriptor-work");
+        for (routed, cold) in [(false, false), (true, true), (true, false)] {
+            if cold && !control {
+                continue;
+            }
             let scratch = tempfile::tempdir_in(&root).unwrap();
             let workspace = scratch.path().join("workspace");
             let state = scratch.path().join("state");
@@ -179,6 +183,9 @@ fn compare(cases: &[&str], name: &str) {
                 if base_reads || matches!(case, "work" | "markers" | "cont") {
                     fs::write(&trace, []).unwrap();
                     cmd.env("UMBRA_DESCRIPTOR_WORK", &trace);
+                    if control {
+                        cmd.env("UMBRA_PREFIX_CONTROL", if cold { "1" } else { "0" });
+                    }
                 }
                 cmd.args(["run", "--registry"])
                     .arg(&registry)
@@ -323,6 +330,11 @@ fn compare(cases: &[&str], name: &str) {
                 if case == "markers" {
                     assert_eq!(counts, [1, 16]);
                     assert_eq!(counts[1] - counts[0], 15, "marker delta {counts:?}");
+                } else if cold {
+                    let depth = workspace.components().count(); // replace leading slash with base128
+                    let mut expected = [3 * depth + 2; 7];
+                    expected[0] = 128;
+                    assert_eq!(counts, expected);
                 } else {
                     // The refill checks 128 child markers. On each continuation
                     // the base directory is checked again; only the root needs NFS.
@@ -552,7 +564,7 @@ fn routed_base_read_answers() {
 // Count only entry through prepare. Require one matching exit and commit even
 // when the trace interleaves calls. Transport marks include the length word.
 #[cfg(feature = "descriptor-work")]
-fn prefix_counts(trace: &str, expected: usize) -> [(usize, [usize; 3]); 2] {
+fn prefix_counts(trace: &str, base: &Path, kind: usize) -> Vec<[usize; 3]> {
     use std::collections::{HashMap, HashSet};
     let mut pending = HashMap::new();
     let mut seen = HashSet::new();
@@ -567,7 +579,14 @@ fn prefix_counts(trace: &str, expected: usize) -> [(usize, [usize; 3]); 2] {
             "renew" => renewing = true,
             "renewed" => renewing = false,
             _ if renewing => (),
-            "entry" => current = Some((detail.starts_with("open "), false, [0usize; 3])),
+            "entry" => {
+                current = Some((
+                    detail.starts_with("open ").then_some(""),
+                    false,
+                    [0usize; 3],
+                ))
+            }
+            "open-path" => assert_eq!(current.as_mut().unwrap().0.replace(detail), Some("")),
             "binding" => current.as_mut().unwrap().1 = true,
             "sent" | "received" if current.is_some() => {
                 let (size, role) = detail.split_once(' ').unwrap();
@@ -588,8 +607,8 @@ fn prefix_counts(trace: &str, expected: usize) -> [(usize, [usize; 3]); 2] {
             "commit" => {
                 assert_eq!(exiting.take(), Some(detail));
                 let (open, listing, row) = pending.remove(detail).unwrap();
-                if open {
-                    opens.push(row);
+                if let Some(path) = open {
+                    opens.push((path, row));
                 }
                 if listing {
                     listings.push(row);
@@ -600,20 +619,28 @@ fn prefix_counts(trace: &str, expected: usize) -> [(usize, [usize; 3]); 2] {
         }
     }
     assert!(pending.is_empty() && exiting.is_none() && !renewing);
-    // Last 19 opens: six per pass, plus the created child before pass 2.
-    let calls = &opens[opens.len() - 19..];
-    let files = [0, 1, 2, 6, 7, 8, 13, 14, 15].map(|i| calls[i]);
-    assert_eq!(listings.len(), expected);
-    [&files[..], &listings[..]].map(|rows| {
-        let mut totals = [0; 3];
-        for row in rows {
-            for i in 0..3 {
-                totals[i] += row[i];
-            }
-        }
-        assert!(totals.iter().all(|&n| n > 0));
-        (rows.len(), totals)
-    })
+    let deep = base.join("file");
+    let pass = [
+        Path::new("/bin/ls"),
+        Path::new("/usr/share/zoneinfo/Etc/UTC"),
+        &deep,
+        base,
+        Path::new("store"),
+        Path::new("mixed"),
+    ];
+    let mut expected = pass.repeat(2);
+    expected.push(Path::new("mixed/later"));
+    expected.extend(pass);
+    let calls = &opens[opens.len() - expected.len()..];
+    for ((actual, _), path) in calls.iter().zip(expected) {
+        assert_eq!(*actual, format!("{:?}", path.as_os_str().as_bytes()));
+    }
+    assert_eq!(listings.len(), 22);
+    if kind == 0 {
+        [0, 1, 2, 6, 7, 8, 13, 14, 15].map(|i| calls[i].1).to_vec()
+    } else {
+        listings
+    }
 }
 
 #[cfg(feature = "descriptor-work")]
@@ -643,7 +670,10 @@ fn prefix_case(name: &str, kind: Option<usize>) {
     let mut control = vec![];
     let mut counts = vec![];
     for mode in ["native", "control", "enabled"] {
-        let dir = root.join(mode);
+        let dir = root.join(if mode == "native" { "native" } else { "routed" });
+        if mode == "enabled" {
+            fs::remove_dir_all(&dir).unwrap();
+        }
         let workspace = dir.join("workspace");
         fs::create_dir_all(workspace.join("mixed")).unwrap();
         fs::write(workspace.join("mixed/base"), b"x").unwrap();
@@ -716,19 +746,43 @@ fn prefix_case(name: &str, kind: Option<usize>) {
         }
         assert_eq!(fs::read_dir(workspace.join("mixed")).unwrap().count(), 1);
         if let Some(k) = kind {
-            let expected = lines
+            let pages = lines
                 .iter()
                 .map(|l| l.split_once(" calls=").unwrap().1.parse::<usize>().unwrap())
-                .sum();
-            counts.push(prefix_counts(&fs::read_to_string(trace).unwrap(), expected)[k]);
+                .collect::<Vec<_>>();
+            assert_eq!(pages, [3, 2, 2, 3, 2, 2, 3, 2, 3]);
+            counts.push(prefix_counts(&fs::read_to_string(trace).unwrap(), &base, k));
         }
     }
     if let Some(k) = kind {
-        println!("routed: {name} calls and storage/nfs/bytes {counts:?}");
-        assert_eq!(counts[0].0, counts[1].0);
+        let totals = [&counts[0], &counts[1]].map(|rows| {
+            std::array::from_fn::<_, 3, _>(|i| rows.iter().map(|row| row[i]).sum::<usize>())
+        });
+        println!("routed: {name} storage/nfs/bytes {totals:?} calls {counts:?}");
         let factor = if k == 0 { 1 } else { 2 };
         for i in 0..3 {
-            assert!(3 * counts[1].1[i] <= factor * counts[0].1[i]);
+            assert!(totals[0][i] > 0 && totals[1][i] > 0);
+            assert!(3 * totals[1][i] <= factor * totals[0][i]);
+        }
+        let ceiling = |index: usize, limit: [usize; 3]| {
+            let row = counts[1][index];
+            assert!(
+                (0..3).all(|i| row[i] > 0 && row[i] <= limit[i]),
+                "call {index}: {row:?} exceeds {limit:?}"
+            );
+        };
+        if k == 0 {
+            ceiling(5, [10, 30, 6534]);
+        } else {
+            for start in [0, 7, 14] {
+                ceiling(start + 1, [5, 15, 3267]);
+                ceiling(start + 2, [5, 15, 3267]);
+                let store_end = start + 4;
+                let mixed_end = if start == 14 { 21 } else { start + 6 };
+                for end in [store_end, mixed_end] {
+                    ceiling(end, counts[0][end]);
+                }
+            }
         }
     }
     println!("routed: {name} checked=1");

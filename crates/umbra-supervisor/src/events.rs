@@ -1783,6 +1783,10 @@ impl Supervisor {
             },
             call_name(&registers)
         ));
+        #[cfg(feature = "descriptor-work")]
+        if let FsOp::Open { path, .. } = &operation {
+            umbra_overlay::descriptor_mark(&format!("open-path {:?}", path.as_bytes()));
+        }
         let action = match self.namespace.resolve(&context, &operation) {
             Ok(action) => action,
             // **A routed operation must never be resumed.** The fallback below
