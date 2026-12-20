@@ -762,6 +762,39 @@ fn version_at_admission() {
 }
 
 #[test]
+fn version_scan_outage() {
+    for uncertain in [true, false] {
+        let id = fresh_run();
+        let mut s = over(seed_released_run(id, Some(7)));
+        // Admission writes Held. Fail the next listing, the release write,
+        // and, in one case, the read deciding whether that write landed.
+        arm("scan outage", 1);
+        CASE.with(|c| c.borrow_mut().lose_readback = uncertain);
+        let error = open_existing(&mut s, id).unwrap_err();
+        assert!(fired());
+        assert!(
+            error.context.contains("writer release not proven"),
+            "{error}"
+        );
+        assert!(s.admission().is_none() && s.operations.is_none());
+        assert_eq!(sends(), 0);
+        CASE.with(|c| {
+            assert_eq!(c.borrow().marker_writes, 2);
+            c.borrow_mut().lose_readback = false;
+        });
+        if uncertain {
+            assert!(s.close_run().is_err());
+            CASE.with(|c| assert_eq!(c.borrow().marker_writes, 2));
+        } else {
+            assert!(open_existing(&mut s, id).is_err());
+            s.close_run().unwrap();
+            CASE.with(|c| assert_eq!(c.borrow().marker_writes, 3));
+            open_existing(&mut over(image()), id).unwrap();
+        }
+    }
+}
+
+#[test]
 fn version_stops_replay() {
     let (mut s, id) = seeded();
     let lease = s.admission().unwrap().lease();

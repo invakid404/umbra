@@ -390,6 +390,10 @@ impl FakeTransport {
                 attrs,
                 ..
             } => {
+                #[cfg(test)]
+                if CASE.with(|c| c.borrow().marker_writes == 1) && point("scan outage") {
+                    return Err(fail(Nfs4Status::IO));
+                }
                 let target = current.ok_or_else(|| fail(Nfs4Status::NOFILEHANDLE))?;
                 if self.objects[target].kind != Nfs4Type::Directory {
                     return Err(fail(Nfs4Status::NOTDIR));
@@ -425,6 +429,13 @@ impl FakeTransport {
                 }))
             }
             Nfs4Op::Read { offset, count, .. } => {
+                #[cfg(test)]
+                if CASE.with(|c| {
+                    let c = c.borrow();
+                    c.lose_readback && c.marker_writes == 2
+                }) {
+                    return Err(fail(Nfs4Status::IO));
+                }
                 let target = current.ok_or_else(|| fail(Nfs4Status::NOFILEHANDLE))?;
                 if self.objects[target].kind == Nfs4Type::Directory {
                     return Err(fail(Nfs4Status::ISDIR));
@@ -446,6 +457,17 @@ impl FakeTransport {
                 data,
                 ..
             } => {
+                #[cfg(test)]
+                if CASE.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.tag != "scan outage" {
+                        return false;
+                    }
+                    c.marker_writes += 1;
+                    c.marker_writes == 2
+                }) {
+                    return Err(fail(Nfs4Status::IO));
+                }
                 let target = current.ok_or_else(|| fail(Nfs4Status::NOFILEHANDLE))?;
                 if self.objects[target].kind == Nfs4Type::Directory {
                     return Err(fail(Nfs4Status::ISDIR));
@@ -1476,6 +1498,8 @@ pub(crate) struct Cut {
     pub dispatches: usize,
     pub fired: bool,
     pub tear: usize,
+    pub marker_writes: usize,
+    pub lose_readback: bool,
     pub late_record: Option<(FileHandle, Vec<u8>)>,
 }
 #[cfg(test)]
