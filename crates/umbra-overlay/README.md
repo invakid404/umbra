@@ -1043,6 +1043,12 @@ executable regular-file MVP, not complete POSIX coverage.
 <!-- memoria:section id="validation" files="src/engine/tests.rs src/engine/tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Validation
 
+`cargo test -p umbra-overlay --lib routed_copy_` uses controlled storage and
+provider frames. For the 16 MiB pattern the framed write requests must total
+less than four times the input, with identical shadow bytes. Separate short,
+zero and failed writes and journal failures check the accepted prefix, write
+offsets, receipts and record order. The raw NFS job counts storage requests.
+
 `cargo test -p umbra-overlay --lib -- routed_close_ routed_guard_` uses
 the in-process fixture. Close must issue no requests even after a parent
 move, and abort must keep the directory cursor. Read, fstat and seek share

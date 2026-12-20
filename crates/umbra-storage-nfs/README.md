@@ -178,6 +178,15 @@ misconfigured export fails fast. Register it via `umbra providers
 <!-- memoria:section id="test-coverage" files="tests/** src/tests.rs src/flush_tests.rs" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Test coverage
 
+`mounted_frame_refusal` requires `StorageUnavailable` for an ordinary temporary
+directory. To check the same proxy after connection without a mount, build
+`cargo build -p umbra-storage-local`, set `UMBRA_FRAME_CONTROL` to the absolute
+path of `target/debug/umbra-storage-local`, and run `cargo test -p umbra-storage-nfs
+--test mounted mounted_frame_ -- --show-output`. Without that variable the
+control returns early. CI requires `routed: controlled storage proxy verified`
+after a duplicate create returns `AlreadyExists` and four bytes round-trip.
+Only the mounted suite exercises live mounted writes.
+
 Unit tests inject sync failures and authority loss, check child-before-parent
 ordering and symlink containment, and reject namespace changes, stale identities,
 depth overflow, concurrent external writes, and retries after a persistence
