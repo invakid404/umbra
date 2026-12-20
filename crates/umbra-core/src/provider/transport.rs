@@ -121,6 +121,19 @@ pub struct Connection {
     cleanup_limit: Option<Instant>,
 }
 impl Connection {
+    #[cfg(feature = "descriptor-work")]
+    fn mark_frame(&self, direction: &str, len: usize) {
+        if let Some(path) = std::env::var_os("UMBRA_DESCRIPTOR_WORK") {
+            use std::io::Write;
+            let line = format!("{direction} {} {}\n", len + 4, self.label);
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(line.as_bytes())
+                .unwrap();
+        }
+    }
     fn local_error(&self, reason: impl std::fmt::Display) -> UmbraError {
         unavailable(format!("{}: this side gave up: {reason}", self.label))
     }
@@ -388,6 +401,8 @@ impl Connection {
             }
             let mut bytes = vec![0; len];
             self.read_exact(&mut bytes)?;
+            #[cfg(feature = "descriptor-work")]
+            self.mark_frame("received", len);
             decode(&bytes)
         })();
         if result.is_err() {
@@ -399,6 +414,8 @@ impl Connection {
     pub fn send<T: Serialize>(&mut self, value: &T) -> Result<()> {
         let result = (|| {
             let bytes = encode(value)?;
+            #[cfg(feature = "descriptor-work")]
+            self.mark_frame("sent", bytes.len());
             self.write_all(&(bytes.len() as u32).to_be_bytes())?;
             self.write_all(&bytes)
         })();

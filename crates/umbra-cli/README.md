@@ -283,6 +283,14 @@ then build `umbra-storage-nfs-userspace` with `--features transport-raw,descript
 Set `UMBRA_NFS_RAW_FIXTURE` to the fixture's `host:port` and run
 `cargo test -p umbra-cli --features descriptor-work --test routed_pace -- routed_descriptor_ --nocapture --test-threads=1`.
 Run the same command with `routed_listing_` for the two listing cases.
+Use `routed_base_read_` for the base file cases. `routed_base_read_answers`
+compares native and routed bytes, shared positions, short reads, EOF, `EBADF`
+and null-buffer `EFAULT`, including a child write and `dup2` replacement.
+`routed_base_read_work_live` compares consecutive pieces with the same reads
+separated by position queries. Both workloads require at least eight times
+fewer store and NFS requests per read and store frame bytes per returned byte.
+The piece case also requires at most half as many provider pairs per read.
+Bytes fetched must equal bytes returned. These checks do not time the calls.
 Proof 1 requires `checked=1` for each case. The listing cases count child
 marker checks and the work from binding to cursor selection on each
 continuation, including repeated EOF. Identity checks include a shared

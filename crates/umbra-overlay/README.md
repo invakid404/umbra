@@ -370,6 +370,20 @@ to answer an `Open` with, the tracee buffer a `Read` fills, and the bytes a
 `routed_descriptor` after `prepare` and inserts it only on observed success,
 because a creating open has no object identity until `prepare` makes one.
 
+On interposed NFS without a physical root, a committed sequential read of a
+regular base file proves the store had neither a copy nor a hiding marker.
+Only the next resolution can use that answer. It must read at the positive end
+of the previous read on the same task, exec generation, descriptor and object,
+with the same root, logical and resolved names and store generation. Names
+must be shorter than 1023 bytes and the request within the transfer bound. The overlay still
+checks the host file and fetches the requested bytes on each call.
+
+Any intervening resolution consumes the answer, even a refusal, seek or
+positioned read. Alias changes, exec and exit discard it. Mutating prepare
+advances the generation before copy-up, including on abort. No read bytes
+or host descriptor pass from one call to the next. `routed_base_read_work`
+checks the store counts through commit, including short reads and EOF.
+
 Refusals rather than wrong answers, in every case the engine cannot represent:
 
 - A descriptor absent from `ProcessContext::fds`, or one opened for the other
@@ -399,8 +413,8 @@ Refusals rather than wrong answers, in every case the engine cannot represent:
 - Within one routed NFS name walk, the overlay reuses store lookups and
   remembers which prefixes had no hidden marker. A store hit alone says
   nothing about the marker. Following a link clears both sets of results,
-  and neither survives the walk. Base checks and the separate final lookup
-  still run. Each listing continuation checks the binding again.
+  and neither survives the walk. Base checks still run. The separate final
+  lookup can skip its store checks only for the consecutive read above. Each listing continuation checks the binding again.
 - Routed NFS close uses the binding even after rename, replacement or removal.
   Only successful commit retires it. Read, seek and fstat reuse a successful
   absolute path walk for the same task, image, descriptor, object, root and
@@ -1048,6 +1062,12 @@ provider frames. For the 16 MiB pattern the framed write requests must total
 less than four times the input, with identical shadow bytes. Separate short,
 zero and failed writes and journal failures check the accepted prefix, write
 offsets, receipts and record order. The raw NFS job counts storage requests.
+
+`cargo test -p umbra-overlay --lib routed_base_read_work` uses the in-process
+fixture. Consecutive pieces at positive offsets through EOF must issue zero
+store requests. After an empty file read or a zero-length read at offset zero,
+the next read at zero must issue both store requests. The first eligible read
+after an interruption must issue store requests.
 
 `cargo test -p umbra-overlay --lib -- routed_close_ routed_guard_` uses
 the in-process fixture. Close must issue no requests even after a parent

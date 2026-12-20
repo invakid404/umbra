@@ -11936,3 +11936,393 @@ fn routed_copy_answers() {
         }
     }
 }
+
+#[test]
+fn routed_base_read_work() {
+    const FD: TracedFd = TracedFd(4);
+    fn fixture() -> Fixture {
+        let mut f = descriptor_fixture(true);
+        fs::write(f.base_root.join("a"), b"abcdefghij").unwrap();
+        let object = f.overlay.lookup(&root(b"a").unwrap()).unwrap().0.object_id;
+        f.process.fds.insert(
+            FD,
+            FdState {
+                filesystem: None,
+                object,
+                logical_path: Some(bytes(b"/a")),
+                directory: false,
+                flags: OpenFlags {
+                    read: true,
+                    ..Default::default()
+                },
+                offset: 0,
+            },
+        );
+        f
+    }
+    fn finish(f: &mut Fixture, p: PreparedAction) {
+        let ResolvedAction::Emulate(answer) = p.action else {
+            panic!("expected emulation")
+        };
+        f.overlay
+            .observe_result(p.operation_id, &answer.outcome)
+            .unwrap();
+        f.overlay.commit(p.operation_id).unwrap();
+    }
+    fn read(f: &mut Fixture, fd: TracedFd, offset: Option<u64>, expected: &[u8]) -> usize {
+        read_len(f, fd, offset, 3, expected)
+    }
+    fn read_len(
+        f: &mut Fixture,
+        fd: TracedFd,
+        offset: Option<u64>,
+        length: u32,
+        expected: &[u8],
+    ) -> usize {
+        f.overlay
+            .set_routed_request(RoutedRequest {
+                read_buffer: (length != 0).then_some(Ok(IoBuffer {
+                    address: 1024,
+                    length,
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        take_requests();
+        let p = f.prepare(&FsOp::Read {
+            fd,
+            length: length.into(),
+            offset,
+        });
+        let ResolvedAction::Emulate(answer) = &p.action else {
+            panic!("read denied")
+        };
+        assert_eq!(
+            answer.outcome,
+            OperationOutcome::Success {
+                return_value: expected.len() as u64
+            }
+        );
+        assert_eq!(
+            answer
+                .memory_writes
+                .iter()
+                .flat_map(|w| w.bytes.iter().copied())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        finish(f, p);
+        if offset.is_none() {
+            f.process.fds.get_mut(&fd).unwrap().offset += expected.len() as u64;
+        }
+        take_requests().0
+    }
+    let mut failures = vec![];
+    for (event, length) in [("empty file", 3), ("zero length", 0)] {
+        let mut f = fixture();
+        let expected = if length == 0 {
+            &b"abc"[..]
+        } else {
+            fs::write(f.base_root.join("a"), b"").unwrap();
+            &b""[..]
+        };
+        let cold = read_len(&mut f, FD, None, length, b"");
+        let second = read(&mut f, FD, None, expected);
+        println!("routed: {event} cold={cold} second={second}");
+        // After setup, the full lookup checks the copy and the hiding marker.
+        if cold == 0 || second != 2 {
+            failures.push(event);
+        }
+    }
+    for event in [
+        "end",
+        "seek",
+        "pread",
+        "second",
+        "other process",
+        "other resolution",
+        "alias",
+        "exec",
+        "exit",
+        "generation",
+        "offset",
+        "bad buffer",
+        "invalid",
+        "close",
+        "name",
+        "object",
+        "pending",
+        "write",
+        "pending change",
+        "root",
+        "uncommitted",
+        "copy",
+        "truncate",
+        "metadata",
+        "remove",
+        "rename",
+        "abort copy",
+        "wrap",
+        "disabled",
+    ] {
+        let mut f = fixture();
+        if event == "disabled" {
+            f.overlay.set_routed_chdir(false);
+        }
+        let writer = TracedFd(5);
+        if matches!(event, "write" | "pending change") {
+            f.overlay
+                .set_routed_request(RoutedRequest {
+                    descriptor: Some(Ok(writer)),
+                    ..Default::default()
+                })
+                .unwrap();
+            let p = f.prepare(&write_open(b"/b"));
+            let (_, state) = f.overlay.routed_descriptor().unwrap().unwrap();
+            finish(&mut f, p);
+            f.process.fds.insert(writer, state);
+        }
+        let cold = read(&mut f, FD, None, b"abc");
+        assert!(cold > 0);
+        let warm = read(&mut f, FD, None, b"def");
+        println!("routed: {event} cold={cold} warm={warm}");
+        if event == "disabled" {
+            assert!(warm > 0);
+            continue;
+        }
+        if warm != 0 {
+            failures.push(event);
+        }
+        let mut next = &b"ghi"[..];
+        match event {
+            "write" | "pending change" => {
+                f.overlay
+                    .set_routed_request(RoutedRequest {
+                        write_bytes: Some(Ok(vec![b'X'])),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let p = f.prepare(&FsOp::Write {
+                    fd: writer,
+                    length: 1,
+                    offset: None,
+                });
+                if event == "pending change" {
+                    let err = f
+                        .overlay
+                        .resolve(
+                            &f.process,
+                            &FsOp::Read {
+                                fd: FD,
+                                length: 3,
+                                offset: None,
+                            },
+                        )
+                        .unwrap_err();
+                    assert_eq!(err.kind, ErrorKind::InvalidState);
+                    assert!(err.context.contains("transaction pending"));
+                }
+                finish(&mut f, p);
+                assert_eq!(f.read(b"b").unwrap(), b"X");
+            }
+            "root" => f.process.root = bytes(b"//"),
+            "uncommitted" => {
+                f.overlay
+                    .set_routed_request(RoutedRequest {
+                        read_buffer: Some(Ok(IoBuffer {
+                            address: 1024,
+                            length: 3,
+                        })),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let action = f
+                    .overlay
+                    .resolve(
+                        &f.process,
+                        &FsOp::Read {
+                            fd: FD,
+                            length: 3,
+                            offset: None,
+                        },
+                    )
+                    .unwrap();
+                assert!(matches!(action, ResolvedAction::Emulate(_)));
+            }
+            "end" => {
+                fs::write(f.base_root.join("a"), b"abcdefGHIj").unwrap();
+                for expected in [b"GHI".as_slice(), b"j", b""] {
+                    if read(&mut f, FD, None, expected) != 0 {
+                        failures.push(event);
+                    }
+                }
+                assert_eq!(f.process.fds[&FD].offset, 10);
+                continue;
+            }
+            "pread" => {
+                assert!(read(&mut f, FD, Some(0), b"abc") > 0);
+            }
+            "second" => {
+                let fd = TracedFd(5);
+                f.process.fds.insert(fd, f.process.fds[&FD].clone());
+                assert!(read(&mut f, fd, None, b"ghi") > 0);
+            }
+            "alias" => f.overlay.descriptor_alias_changed(),
+            "other resolution" => {
+                let mut other = f.process.clone();
+                other.task.0.native_id += 1;
+                let denied = f
+                    .overlay
+                    .resolve(
+                        &other,
+                        &FsOp::Read {
+                            fd: TracedFd(99),
+                            length: 1,
+                            offset: None,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(denied, ResolvedAction::Deny(Errno(9)));
+            }
+            "other process" => {
+                f.process.task.0.native_id += 1;
+            }
+            "exec" => {
+                f.process.exec_generation += 1;
+                f.overlay.inherit_listings(f.process.task, 0, &f.process);
+            }
+            "exit" => f.overlay.release_routed_directory(f.process.task),
+            "generation" => f.overlay.name_generation += 1,
+            "offset" => {
+                f.process.fds.get_mut(&FD).unwrap().offset = 2;
+                next = b"cde";
+            }
+            "name" => f.process.fds.get_mut(&FD).unwrap().logical_path = Some(bytes(b"//a")),
+            "object" => {
+                f.process.fds.get_mut(&FD).unwrap().object =
+                    f.overlay.lookup(&root(b"b").unwrap()).unwrap().0.object_id
+            }
+            "bad buffer" | "invalid" => {
+                let fd = if event == "invalid" { TracedFd(99) } else { FD };
+                f.overlay
+                    .set_routed_request(RoutedRequest {
+                        read_buffer: Some(Err(Errno(14))),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(
+                    f.overlay
+                        .resolve(
+                            &f.process,
+                            &FsOp::Read {
+                                fd,
+                                length: 3,
+                                offset: None
+                            }
+                        )
+                        .unwrap(),
+                    ResolvedAction::Deny(Errno(if fd == FD { 14 } else { 9 }))
+                );
+            }
+            "seek" | "close" | "pending" => {
+                let op = if event == "close" {
+                    FsOp::Close { fd: FD }
+                } else {
+                    FsOp::Seek {
+                        fd: FD,
+                        delta: 6,
+                        whence: 0,
+                    }
+                };
+                f.overlay
+                    .set_routed_request(RoutedRequest::default())
+                    .unwrap();
+                let p = f.prepare(&op);
+                if event == "pending" {
+                    assert_eq!(
+                        f.overlay.resolve(&f.process, &stat(b"a")).unwrap_err().kind,
+                        ErrorKind::InvalidState
+                    );
+                }
+                finish(&mut f, p);
+                if event == "close" {
+                    f.process.fds.remove(&FD);
+                    f.overlay
+                        .set_routed_request(RoutedRequest {
+                            descriptor: Some(Ok(FD)),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    let p = f.prepare(&open(
+                        b"/a",
+                        OpenFlags {
+                            read: true,
+                            ..Default::default()
+                        },
+                    ));
+                    let (_, state) = f.overlay.routed_descriptor().unwrap().unwrap();
+                    finish(&mut f, p);
+                    f.process.fds.insert(FD, state);
+                    next = b"abc";
+                }
+            }
+            _ => {
+                if event == "wrap" {
+                    f.overlay.name_generation = u64::MAX;
+                }
+                let op = match event {
+                    "remove" => unlink(b"b"),
+                    "rename" => rename(b"b", b"z"),
+                    "metadata" => FsOp::Fchmod {
+                        fd: FD,
+                        mode: 0o600,
+                    },
+                    _ => open(
+                        if event == "copy" { b"a" } else { b"b" },
+                        OpenFlags {
+                            write: true,
+                            truncate: event == "truncate",
+                            ..Default::default()
+                        },
+                    ),
+                };
+                f.overlay
+                    .config
+                    .as_mut()
+                    .unwrap()
+                    .binding
+                    .root
+                    .physical_path = Some(bytes(f.shadow_root.as_os_str().as_bytes()));
+                if event == "abort copy" {
+                    let p = f.prepare(&op);
+                    f.overlay
+                        .observe_result(p.operation_id, &OperationOutcome::Failure(EACCES))
+                        .unwrap();
+                    f.overlay
+                        .abort(p.operation_id, &AbortReason::KernelRefused(EACCES))
+                        .unwrap();
+                } else {
+                    f.run(&op);
+                }
+                f.overlay
+                    .config
+                    .as_mut()
+                    .unwrap()
+                    .binding
+                    .root
+                    .physical_path = None;
+                if event == "wrap" {
+                    assert_eq!(f.overlay.name_generation, 0);
+                }
+                if event == "copy" {
+                    fs::write(f.shadow_root.join("a"), b"abcdefXYZ").unwrap();
+                    next = b"XYZ";
+                }
+            }
+        }
+        let after = read(&mut f, FD, None, next);
+        println!("routed: {event} after={after}");
+        assert!(after > 0, "{event}");
+    }
+    assert!(failures.is_empty(), "unexpected store work: {failures:?}");
+}

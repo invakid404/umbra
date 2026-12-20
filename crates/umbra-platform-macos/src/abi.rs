@@ -51,6 +51,8 @@ fn open_flags(native: u64) -> OpenFlags {
 }
 
 /// The byte count a routed transfer is serviced for.
+/// A consecutive base read still gets its own buffer and transfer bound;
+/// only the overlay knows whether it can skip the store lookup.
 ///
 /// Clamped to [`MAX_IO_BYTES`] rather than refused, and the two callers
 /// ([`DarwinArm64Abi::decode_entry`] and [`DarwinArm64Abi::io_buffer`]) must

@@ -336,7 +336,11 @@ impl Supervisor {
     /// Dispatch one event and issue at most one resume for it, except that the
     /// matching return of a held call's owner also resumes the held call.
     pub fn handle_event(&mut self, event: TraceEvent) -> Result<()> {
+        #[cfg(feature = "descriptor-work")]
+        umbra_overlay::descriptor_mark("event");
         let result = self.service_renewal().and_then(|()| self.ordered(event));
+        #[cfg(feature = "descriptor-work")]
+        umbra_overlay::descriptor_mark("event-end");
         if result.is_err() {
             self.fail_event();
         }
@@ -1163,6 +1167,7 @@ impl Supervisor {
                     .share((task, source), (task, target))
                     .map_err(ofd_error)?;
                 self.process_mut(task)?.context.fds.insert(target, view);
+                self.namespace.descriptor_alias_changed();
                 return self.descriptor_success(thread, &mut registers, target.0 as u64);
             }
             if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_REFUSE_MAP) {

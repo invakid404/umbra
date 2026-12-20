@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 # Test only: count provider registrations during descriptor calls.
-descriptor-work = ["umbra-supervisor/descriptor-work"]
+descriptor-work = ["umbra-supervisor/descriptor-work", "umbra-core/descriptor-work"]
 probe-copy-swap = ["umbra-supervisor/probe-copy-swap"]
 # Test hook: exercise the dedicated guardian session without running in SID 1.
 test-managed-session = ["umbra-isolation/test-managed-session"]

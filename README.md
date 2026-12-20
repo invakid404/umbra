@@ -105,6 +105,9 @@ comparisons to pass and print their individual `checked=1` markers.
 It requires the same evidence for descriptor identity and work: both close
 entries submit no storage requests, and repeated reads, seeks and stats on
 a stable descriptor skip the name walk.
+Proof 1 also compares native and routed base reads. Consecutive pieces on
+one open can skip the store lookup. The next read after a child writes
+must return the child's bytes while the host file stays intact.
 Its jobs run in launchd's session,
 where `umbra run` moves the run into a session of its own
 ([umbra-isolation](crates/umbra-isolation/README.md), #193), so the same job also

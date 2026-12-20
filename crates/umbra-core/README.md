@@ -90,6 +90,10 @@ attempt refreshes the remaining socket timeout instead of restarting the budget.
 Sends retry only no-payload EINTR/EAGAIN results; short sends and other uncertain
 outcomes invalidate the connection without resending descriptor rights.
 
+With the test feature `descriptor-work`, `Connection` logs the role, direction
+and framed byte count (including the length header) to `UMBRA_DESCRIPTOR_WORK`
+when set. The test counts requests on send and bytes in both directions.
+
 `capabilities` holds the open capability names crates negotiate over the provider
 handshake, so every consumer spells the same requirement the same way. They are
 configuration strings, not a backend enum: a name maps to no implementation, and

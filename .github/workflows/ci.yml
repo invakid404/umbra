@@ -321,6 +321,7 @@ jobs:
             grep -Fxq "test $2 ... ok" "$log"
             grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
           }
+          check_case umbra-overlay engine::tests::routed_base_read_work
           check_case umbra-supervisor events::tests::routed_pace_request_bytes
           check_case umbra-supervisor events::tests::routed_pace_abi
           check_case umbra-platform-macos abi::tests::routed_pace_registers
@@ -1951,6 +1952,13 @@ jobs:
           cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness,shutdown-witness
           cargo build -p umbra-storage-nfs-userspace --features transport-raw,descriptor-work --bins
           for name in routed_descriptor_work routed_descriptor_identity routed_listing_marker_work routed_listing_continuation_work; do
+            log="$RUNNER_TEMP/$name.log"
+            cargo test -p umbra-cli --features descriptor-work --test routed_pace -- --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$log"
+            grep -Fq "test $name ..." "$log"
+            grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+            grep -Fxq "routed: $name checked=1" "$log"
+          done
+          for name in routed_base_read_work_live routed_base_read_answers; do
             log="$RUNNER_TEMP/$name.log"
             cargo test -p umbra-cli --features descriptor-work --test routed_pace -- --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$log"
             grep -Fq "test $name ..." "$log"
