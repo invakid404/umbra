@@ -285,9 +285,10 @@ impl RawTransport for LoseSettlement {
             Some("data")
         } else if selected
             || matches!(self.fault, Fault::Replace | Fault::RenameAway)
-                && call.ops.iter().any(|op| {
-                    matches!(op, Nfs4Op::Write { data, .. } if data.starts_with(b"RJ3"))
-                })
+                && call
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Nfs4Op::Write { data, .. } if data.starts_with(b"RJ3")))
         {
             Some("answer")
         } else {

@@ -785,7 +785,22 @@ impl Operations {
         let operation = operation_name(&request.operation);
         let identity =
             MutationIdentity::from_context(&request.context).map_err(|e| e.to_umbra(operation))?;
-        let (parent, name) = self.parent_and_name(context, path, operation)?;
+        // A failed reopen says nothing about the earlier WRITE. Keep its
+        // intent pending until we can send to the same object.
+        let before_write = |error: UmbraError| {
+            if recovered_target.is_some() {
+                UmbraError::new(
+                    ErrorKind::StorageUnavailable,
+                    operation,
+                    format!("write recovery could not reopen the original file: {error}"),
+                )
+            } else {
+                error
+            }
+        };
+        let (parent, name) = self
+            .parent_and_name(context, path, operation)
+            .map_err(before_write)?;
         let OpsContext {
             transport,
             replay,
@@ -794,7 +809,7 @@ impl Operations {
             settlement,
         } = context;
         let deadline = *deadline;
-        let (owners, _) = require_owners(mutations, operation)?;
+        let (owners, _) = require_owners(mutations, operation).map_err(before_write)?;
         let open = OpenObject::open(
             owners,
             &mut **transport,
@@ -804,19 +819,19 @@ impl Operations {
             ShareAccess::WRITE,
             deadline,
         )
-        .map_err(|error| error.to_umbra(operation))?;
+        .map_err(|error| before_write(error.to_umbra(operation)))?;
         // R2-007: the OPEN result is the object this write lands on, and it never
         // passed the resolver's boundary check — `parent_and_name` checks the
         // parent, not the final component. An object on another exported
         // filesystem must not be written through.
         {
             let pinned = PinnedObject::pin(&mut **transport, open.handle().clone(), deadline)
-                .map_err(|error| error.to_umbra(operation))?;
+                .map_err(|error| before_write(error.to_umbra(operation)))?;
             if let Err(error) =
                 self.within(pinned, &String::from_utf8_lossy(name.as_bytes()), operation)
             {
                 let _ = open.close(&mut **transport, deadline);
-                return Err(error);
+                return Err(before_write(error));
             }
         }
         // A rename after readback can redirect the reopen. Check the handle
