@@ -277,29 +277,76 @@ fn seeded() -> (NfsUserspaceStorage, RunId) {
 }
 #[test]
 fn damaged_answer_retry() {
-    damaged_answer(false);
+    damaged_answer(false, false);
 }
 
 #[test]
 fn damaged_answer_restart() {
-    damaged_answer(true);
+    damaged_answer(true, false);
 }
 
-fn damaged_answer(restart: bool) {
+#[test]
+fn missing_original_write_stays_pending() {
+    let (mut s, id) = started();
+    let r = ask(&s, id, "k", wr(0, 2));
+    stop(&mut s, &r, "record", 3);
+    let record = image().content(b"key-6b").unwrap();
+    arm("create after miss", 1);
+    let result = s.execute(&r);
+    assert!(fired());
+    assert_eq!(sends(), 0);
+    assert_eq!(image().content(b"t").unwrap(), vec![7; 8]);
+    assert_eq!(image().content(b"key-6b").unwrap(), record);
+    assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidState);
+}
+
+#[test]
+fn reopen_small_replies() {
+    let (mut s, id) = seeded();
+    s.close_run().unwrap();
+    arm("small replies", 0);
+    open_existing(&mut over(image()), id).unwrap();
+}
+
+#[test]
+fn damaged_answer_excessive_retry() {
+    damaged_answer(false, true);
+}
+
+#[test]
+fn damaged_answer_excessive_restart() {
+    damaged_answer(true, true);
+}
+
+fn damaged_answer(restart: bool, excessive: bool) {
     let (mut s, id) = seeded();
     let r = ask(&s, id, "k", wr(512, 2));
     stop(&mut s, &r, "record", 4);
     let mut record = image().content(b"key-6b").unwrap();
     assert!(record.ends_with(br#"{"Ok":{"WriteAt":2}}"#));
-    *record.last_mut().unwrap() = b' ';
+    if excessive {
+        let count = record.len() - 3;
+        record[count] = b'3';
+    } else {
+        *record.last_mut().unwrap() = b' ';
+    }
     let mut data = image().content(b"t").unwrap();
     assert_ne!(data.last(), Some(&99));
-    *data.last_mut().unwrap() = 99;
+    if !excessive {
+        *data.last_mut().unwrap() = 99;
+    }
     if restart {
         s.close_run().unwrap();
         s = over(image());
     }
-    arm("damage answer", 1);
+    arm(
+        if excessive {
+            "excessive answer"
+        } else {
+            "damage answer"
+        },
+        1,
+    );
     let result = if restart {
         open_existing(&mut s, id)
     } else {

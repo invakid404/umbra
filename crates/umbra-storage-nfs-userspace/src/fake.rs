@@ -366,6 +366,12 @@ impl FakeTransport {
                 if self.objects[target].kind != Nfs4Type::Directory {
                     return Err(fail(Nfs4Status::NOTDIR));
                 }
+                #[cfg(test)]
+                if name.as_bytes() == b"t" && point("create after miss") {
+                    assert!(!self.objects[target].children.contains_key(b"t".as_slice()));
+                    self.insert_file(&handle_for(target), b"t", vec![7; 8]);
+                    return Err(fail(Nfs4Status::NOENT));
+                }
                 let child = *self.objects[target]
                     .children
                     .get(name.as_bytes())
@@ -429,6 +435,13 @@ impl FakeTransport {
                 }))
             }
             Nfs4Op::Read { offset, count, .. } => {
+                #[cfg(test)]
+                if CASE.with(|c| c.borrow().tag == "small replies") {
+                    assert!(
+                        *count as usize <= self.limits().max_read_payload(),
+                        "READ {count}"
+                    );
+                }
                 #[cfg(test)]
                 if CASE.with(|c| {
                     let c = c.borrow();
@@ -930,6 +943,13 @@ impl RawTransport for FakeTransport {
     }
 
     fn limits(&self) -> TransportLimits {
+        #[cfg(test)]
+        if CASE.with(|c| c.borrow().tag == "small replies") {
+            return TransportLimits {
+                max_reply_bytes: 2048,
+                ..self.limits
+            };
+        }
         self.limits
     }
 
@@ -978,6 +998,17 @@ impl RawTransport for FakeTransport {
 
         #[cfg(test)]
         self.install_record("before replay");
+        #[cfg(test)]
+        if point("excessive answer") {
+            let i = self
+                .objects
+                .iter()
+                .find_map(|o| o.children.get(b"key-6b".as_slice()).copied())
+                .unwrap();
+            let data = &mut self.objects[i].data;
+            let count = data.len() - 3;
+            data[count] = b'3';
+        }
         #[cfg(test)]
         if point("damage answer") {
             for (name, byte) in [(b"key-6b".as_slice(), b' '), (b"t", 99)] {
