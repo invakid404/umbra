@@ -57,7 +57,7 @@ const RECORD_MODE: u32 = 0o600;
 /// Upper bound on one retry record.
 ///
 /// Bound the whole request identity and result independently of the size of
-/// a single reply. Never decode a prefix as if it were the entire record.
+/// a single reply. Only an intact intent can survive a torn answer.
 const MAX_RECORD_BYTES: u32 = 8 * 1024 * 1024;
 
 /// One object's identity *and* its content state, as evidence.
@@ -1314,10 +1314,7 @@ fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
     // A torn replacement leaves the intent intact. The first three bytes
     // may still have the suffix of `null`. Never use a partial answer.
     let answer = if data.len() == 36
-        && (b"null".starts_with(answer)
-            || b"{\"Ok".starts_with(answer)
-            || b"{\"Er".starts_with(answer)
-            || matches!(answer, b"{ull" | b"{\"ll" | b"{\"Ol" | b"{\"El")
+        && (matches!(answer, b"{ull" | b"{\"ll" | b"{\"Ol" | b"{\"El")
             || ((answer.starts_with(b"{\"Ok") || answer.starts_with(b"{\"Er"))
                 && serde_json::from_slice::<serde_json::Value>(answer).is_err_and(|e| e.is_eof())))
     {
@@ -1648,7 +1645,8 @@ fn amend_bytes() {
             bytes
         );
         for n in 0..bytes.len() {
-            if n < 11 + meta.len() + 36 {
+            // Replacement never shortens the original four-byte null.
+            if n < 11 + meta.len() + 36 + 4 {
                 assert!(decode(&bytes[..n], "test").is_err());
             } else {
                 assert_eq!(

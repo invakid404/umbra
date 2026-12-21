@@ -2183,7 +2183,13 @@ impl Storage for NfsUserspaceStorage {
             // it `None`.
             (outcome, context.settlement.take())
         };
-        if writing && settlement.as_ref().is_none_or(|s| s.committed) {
+        if writing
+            && (outcome.is_ok()
+                || (settlement.is_none()
+                    && outcome
+                        .as_ref()
+                        .is_err_and(|e| unsettled_detail(operation, e).is_none())))
+        {
             self.uncommitted_write = None;
         }
         #[cfg(test)]
