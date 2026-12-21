@@ -1302,6 +1302,15 @@ pub(crate) fn check_versions(
                 if matches!(prefix.get(answer..), None | Some(b"n" | b"nu" | b"nul")) {
                     continue;
                 }
+                // Only writes carry identity bytes and need answer recovery
+                // on open. Leave other answers to lookup of their own key.
+                // A write with a missing identity must still fail validation.
+                if header[7..11] == [0; 4]
+                    && serde_json::from_slice::<StorageRequest>(&prefix[11..answer])
+                        .is_ok_and(|r| !matches!(r.operation, StorageOperation::WriteAt { .. }))
+                {
+                    continue;
+                }
                 if let (request, None) = decode(&prefix, "open_run")? {
                     if matches!(request.operation, StorageOperation::WriteAt { .. })
                         && key_name(&request.context.idempotency_key).as_bytes()

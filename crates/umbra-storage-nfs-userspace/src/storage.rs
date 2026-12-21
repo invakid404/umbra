@@ -2140,10 +2140,9 @@ impl Storage for NfsUserspaceStorage {
                             // After a range mismatch, discard that ticket so write() sends
                             // the caller's bytes and COMMIT checks the new verifier.
                             let replay = self.replay.as_mut().expect("bound replay log");
-                            if matches!(
-                                replay.get(&key).and_then(|r| r.outcome.as_ref()),
-                                Some(crate::replay::ReplayOutcome::Completed(_))
-                            ) {
+                            // A lost reply leaves a Failed ticket even when
+                            // the server wrote part of the range.
+                            if replay.get(&key).is_some_and(|r| r.outcome.is_some()) {
                                 replay.retire(&key).map_err(|e| {
                                     crate::error::FacadeError::Replay(e).to_umbra(operation)
                                 })?;
