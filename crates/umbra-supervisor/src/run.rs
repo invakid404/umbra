@@ -393,9 +393,10 @@ fn admit_run(
     // gate: each is still earned by a live probe in its own backend, and a
     // provider that probed nothing advertises neither.
     //
-    // A userspace client's own durability is *stronger* than the name promises --
-    // a matched-verifier COMMIT rather than a client fsync -- so the run
-    // under-claims rather than over-claims, which is the safe direction.
+    // The userspace client goes beyond client fsync. Normally COMMIT matches
+    // the WRITE verifier. A waiting caller can also recover a missing or torn
+    // answer after COMMIT succeeds and readback matches the stored length
+    // and SHA-256.
     let accepted: &[&str] = match persistence {
         RunPersistence::NfsClientFsync => &[
             caps::STORAGE_MOUNTED_NFSV4_V1,

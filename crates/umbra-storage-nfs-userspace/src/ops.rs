@@ -301,10 +301,10 @@ impl Operations {
     /// reached only when the bound transport declared a remote persistence
     /// boundary *and* this run's probe completed a matched-verifier COMMIT
     /// cycle across it; every other case degrades to [`Durability::Local`].
-    /// What the qualified level then asserts is the per-write acknowledgement —
-    /// every `WriteAt` returns only after a COMMIT whose verifier matched its
-    /// WRITE's, which per RFC 7530 §16.3 is the server's acknowledgement of
-    /// stable storage — and the barrier `flush` certifies over it. Fencing still
+    /// The qualified level covers write settlement and the `flush` barrier.
+    /// Normally COMMIT matches the WRITE verifier (RFC 7530 §16.3). A waiting
+    /// caller can also recover a missing or torn answer after COMMIT succeeds
+    /// and readback matches the stored length and SHA-256. Fencing still
     /// stays [`Fencing::ReadOnly`]: this node owns no independent termination
     /// verifier, and the barrier says nothing about fencing, an atomic snapshot,
     /// or continuous persistence.

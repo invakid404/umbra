@@ -51,10 +51,11 @@ pub const FORMAT_VERSION: u32 = 1;
 /// a run binding's capabilities advertise and a satisfied [`Storage::flush`]
 /// returns, never by itself the value of either.
 ///
-/// [`Durability::Remote`] is what a *qualified* run claims: every `WriteAt`
-/// returns only after a COMMIT whose verifier matched its WRITE's, which per RFC
-/// 7530 §16.3 is the server's acknowledgement of stable storage, and the barrier
-/// certifies that none in scope is outstanding, indeterminate or latched-failed.
+/// [`Durability::Remote`] is what a *qualified* run claims. Normally COMMIT
+/// matches the WRITE verifier, acknowledging stable storage (RFC 7530 §16.3).
+/// A waiting caller can also recover a missing or torn answer after COMMIT
+/// succeeds and readback matches the stored length and SHA-256. The barrier
+/// certifies that no write in scope is outstanding, indeterminate or latched-failed.
 ///
 /// What `Remote` asserts is exactly that acknowledgement and that barrier. It does
 /// **not** assert anything about the server's hardware, its export's `fsync`
