@@ -475,7 +475,9 @@ impl FakeTransport {
                 #[cfg(test)]
                 let forced = {
                     let journal = *stability == crate::transport::Stability::FileSync;
-                    if journal && String::from_utf8_lossy(data).contains("write was not applied")
+                    if journal
+                        && CASE.with(|c| c.borrow().tag == "failed settlement")
+                        && String::from_utf8_lossy(data).contains("write was not applied")
                         && point("failed settlement")
                     {
                         return Err(fail(Nfs4Status::IO));
@@ -969,8 +971,11 @@ impl RawTransport for FakeTransport {
         #[cfg(test)]
         if CASE.with(|c| !c.borrow().tag.is_empty()) {
             SNAP.with(|s| s.replace(Some(self.image())));
-            if call.ops.iter().any(|op| matches!(op, Nfs4Op::Write { data, .. }
-                if String::from_utf8_lossy(data).contains("write was not applied")))
+            if CASE.with(|c| c.borrow().tag == "lost settlement")
+                && call.ops.iter().any(|op| {
+                    matches!(op, Nfs4Op::Write { data, .. }
+                if String::from_utf8_lossy(data).contains("write was not applied"))
+                })
                 && point("lost settlement")
             {
                 let retirement = self.cancel(token)?;

@@ -937,6 +937,7 @@ pub(crate) fn settle_unanswered(
     request: &StorageRequest,
     observed: &Preconditions,
     deadline: Deadline,
+    replacing: &mut bool,
 ) -> Result<()> {
     let retries = retries_directory(transport, private, deadline)?;
     let key = &request.context.idempotency_key;
@@ -956,6 +957,7 @@ pub(crate) fn settle_unanswered(
         "unanswered write was not applied before restart",
     ));
     let encoded = encode_record(request, Some(&outcome), "open_run", true)?;
+    *replacing = true;
     replace_record(
         transport, owners, &retries, &name, &encoded, "open_run", deadline,
     )

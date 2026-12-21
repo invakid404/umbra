@@ -1823,6 +1823,7 @@ impl Storage for NfsUserspaceStorage {
             {
                 continue;
             }
+            let mut replacing = false;
             let result = self.observe_now("open_run", &write).and_then(|now| {
                 let (transport, owners, private) = self.journal_scope("open_run")?;
                 crate::journal::settle_unanswered(
@@ -1832,10 +1833,20 @@ impl Storage for NfsUserspaceStorage {
                     &write,
                     &now.evidence,
                     deadline,
+                    &mut replacing,
                 )
             });
-            if let Err(error) = result {
-                let _ = self.close_run();
+            if let Err(mut error) = result {
+                // A lost reply to either the record write or its size update
+                // leaves the same outstanding work as ordinary settlement.
+                if replacing {
+                    self.note_failure("open_run", &write, DispatchPhase::Effect, &error);
+                }
+                if let Err(close) = self.close_run() {
+                    error.context.push_str(&format!(
+                        "; writer release not proven, marker retained: {close}"
+                    ));
+                }
                 return Err(error);
             }
         }

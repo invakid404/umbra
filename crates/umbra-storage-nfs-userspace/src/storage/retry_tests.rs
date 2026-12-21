@@ -1153,13 +1153,16 @@ fn reopen_settlement() {
         assert!(fired());
         let mut next = over(image());
         arm("next", 0);
-        let successor = open_existing(&mut next, id);
-        if fault == "lost settlement" {
-            assert!(successor.is_err(), "successor admitted after lost reply");
-            assert!(error.context.contains("marker retained"));
+        let successor = open_existing(&mut next, id).unwrap_err();
+        assert_eq!(successor.kind, ErrorKind::LeaseLost);
+        assert!(successor.context.contains("held by writer"));
+        assert!(error.context.contains("marker retained"));
+        let expected = if fault == "lost settlement" {
+            ErrorKind::StorageUnavailable
         } else {
-            successor.unwrap();
-        }
+            ErrorKind::Io
+        };
+        assert_eq!(error.kind, expected);
     }
     println!("routed: reopen settlement failed and lost replies");
 }
