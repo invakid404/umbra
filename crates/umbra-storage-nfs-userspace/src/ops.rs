@@ -559,6 +559,15 @@ impl Operations {
         context: &mut OpsContext<'_>,
         request: &StorageRequest,
     ) -> Result<StorageResponse> {
+        self.execute_checked(context, request, None)
+    }
+
+    pub(crate) fn execute_checked(
+        &self,
+        context: &mut OpsContext<'_>,
+        request: &StorageRequest,
+        recovered_target: Option<crate::handle::ObjectIdentity>,
+    ) -> Result<StorageResponse> {
         let operation = operation_name(&request.operation);
         // Re-run even though `NfsUserspaceStorage::execute` already ran it before
         // touching the journal (R2-002). This is the seam a direct caller reaches
@@ -597,7 +606,7 @@ impl Operations {
                 path,
                 offset,
                 bytes,
-            } => self.write_at(context, request, path, *offset, bytes, operation),
+            } => self.write_at(context, request, path, *offset, bytes, recovered_target),
             StorageOperation::Create { path, options } => match &options.kind {
                 CreateKind::File => {
                     self.create_file(context, request, path, options.mode, operation)
@@ -771,8 +780,9 @@ impl Operations {
         path: &StoragePath,
         offset: u64,
         bytes: &[u8],
-        operation: &str,
+        recovered_target: Option<crate::handle::ObjectIdentity>,
     ) -> Result<StorageResponse> {
+        let operation = operation_name(&request.operation);
         let identity =
             MutationIdentity::from_context(&request.context).map_err(|e| e.to_umbra(operation))?;
         let (parent, name) = self.parent_and_name(context, path, operation)?;
@@ -808,6 +818,16 @@ impl Operations {
                 let _ = open.close(&mut **transport, deadline);
                 return Err(error);
             }
+        }
+        // A rename after readback can redirect the reopen. Check the handle
+        // that will receive the WRITE, before admitting a new replay ticket.
+        if recovered_target.is_some_and(|expected| expected != open.identity()) {
+            let _ = open.close(&mut **transport, deadline);
+            return Err(UmbraError::new(
+                ErrorKind::StorageUnavailable,
+                operation,
+                "write recovery reopened a different file; refusing to write the replacement",
+            ));
         }
         // Request UNSTABLE and settle the returned ticket with COMMIT below.
         // `flush` checks the resulting settlement ledger before issuing a receipt

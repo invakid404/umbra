@@ -1994,6 +1994,7 @@ impl Storage for NfsUserspaceStorage {
         // recognise the object as ours, which is a safe give-up rather than an
         // ordinary settled failure (R4-002).
         let mut recovering = false;
+        let mut recovered_target = None;
         if journalled {
             // R3-003: the record is consulted *before* anything about the
             // request's target is observed. A settled key's answer is its record;
@@ -2137,6 +2138,7 @@ impl Storage for NfsUserspaceStorage {
                                 umbra_core::StorageOperation::WriteAt { .. }
                             ) =>
                         {
+                            recovered_target = recorded.target.map(|target| target.identity);
                             // A volatile WRITE ticket can outlive the bytes it described.
                             // After a range mismatch, discard that ticket so write() sends
                             // the caller's bytes and COMMIT checks the new verifier.
@@ -2178,10 +2180,10 @@ impl Storage for NfsUserspaceStorage {
                     "forced settled denial",
                 ))
             } else {
-                operations.execute(&mut context, request)
+                operations.execute_checked(&mut context, request, recovered_target)
             };
             #[cfg(not(test))]
-            let outcome = operations.execute(&mut context, request);
+            let outcome = operations.execute_checked(&mut context, request, recovered_target);
             // Lift the write settlement out before the borrow of `self` ends, so it
             // can be folded into the ledger below. A read or a failed write leaves
             // it `None`.

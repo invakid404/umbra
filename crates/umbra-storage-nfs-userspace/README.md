@@ -1652,9 +1652,12 @@ The sidecar and operation index are written before the intent.
 Recovery compares that before-state with the server now. For a `WriteAt` with
 an absent or torn final answer, both sessions first COMMIT the requested range
 on the same object. The waiting caller reads it back. A match on length and
-SHA-256 settles the full count. Otherwise the caller sends its bytes once at
-the original offset and receives the new write's actual result after normal
-settlement. This can overwrite other changes within the range. A failed
+SHA-256 settles the full count. On a mismatch, recovery checks the reopened
+file's identity before writing. If the name now points to another file, the
+write stays pending and the replacement is untouched. Otherwise the caller
+sends its bytes once at the original offset and receives the new write's
+actual result after normal settlement. This can overwrite other changes
+within the range. A failed
 observation, COMMIT or read returns an error instead of authorizing a send.
 On reopen there is no caller. Recovery leaves the stored bytes in place and
 records the write as unanswered, even for a partial landing. It needs no READ
