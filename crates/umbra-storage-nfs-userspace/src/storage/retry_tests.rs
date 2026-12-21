@@ -465,7 +465,7 @@ fn row(kind: usize, k: usize, restart: bool) {
         assert_eq!(sends(), n);
         state(kind, true, orig);
         let repeated = s.execute(&r);
-        let stuck = k == 5 && kind >= 5;
+        let stuck = k == 5 && matches!(kind, 5 | 6);
         if stuck {
             let e = a.as_ref().unwrap_err();
             assert!(e.context.contains("state moved"));
@@ -494,7 +494,7 @@ fn row(kind: usize, k: usize, restart: bool) {
             assert_eq!(sends(), n);
         }
         state(kind, true, orig);
-        if k == 5 && kind >= 5 {
+        if k == 5 && matches!(kind, 5 | 6) {
             let e = a.unwrap_err();
             assert_eq!((e.kind, e.errno), (ErrorKind::InvalidState, None));
         } else {
@@ -839,7 +839,7 @@ fn write_lengths() {
             stop(&mut s, &r, "record", k);
             arm("again", 0);
             assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(n as u32));
-            assert_eq!(sends(), usize::from(k == 3));
+            assert_eq!(sends(), usize::from(k == 3 && n != 0));
             assert_eq!(image().content(b"t").unwrap(), vec![255; 512 + n]);
         }
     }
@@ -949,10 +949,10 @@ fn copy_boundaries() {
                 }
                 arm("again", 0);
                 let a = s.execute(&r);
-                if tag != "record" {
-                    assert_eq!(a.unwrap_err().kind, ErrorKind::InvalidState)
+                if tag == "unproved" {
+                    assert_eq!(a.unwrap_err().kind, ErrorKind::InvalidState);
                 } else {
-                    assert_eq!(a.unwrap(), Resp::WriteAt((bytes.len() - 64 * i) as u32))
+                    assert_eq!(a.unwrap(), Resp::WriteAt((bytes.len() - 64 * i) as u32));
                 }
                 assert_eq!(sends(), usize::from(!landed));
                 assert_eq!(image().content(b"t").unwrap(), bytes);
@@ -1189,7 +1189,7 @@ fn physical_copy() {
         for denied in [false, true] {
             let answer = copy_answer(count, denied);
             let end = [252, 253, 254][i] + 36 + answer.len();
-            for n in 1..=end {
+            for n in 0..=end {
                 for restart in [false, true] {
                     answer_cut(i, count, denied, n, restart);
                 }
@@ -1212,7 +1212,11 @@ fn copy_answer(count: usize, denied: bool) -> Vec<u8> {
 }
 fn answer_cut(i: usize, count: usize, denied: bool, n: usize, restart: bool) {
     let (mut s, id, r, bytes) = copy_len(i, count);
-    arm("tear", 4);
+    if n == 0 {
+        arm("effect", 1);
+    } else {
+        arm("tear", 4);
+    }
     CASE.with(|c| {
         let mut c = c.borrow_mut();
         c.tear = n;

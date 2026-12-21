@@ -456,15 +456,15 @@ impl Operations {
     ) -> Result<Observation> {
         let operation = operation_name(&request.operation);
         let primary = primary_path(&request.operation);
-        let (parent, target, target_result) = match primary {
-            None => (None, None, None),
+        let (parent, target, target_result, target_pin) = match primary {
+            None => (None, None, None, None),
             Some(path) => self.observe_one(context, path, operation)?,
         };
-        let (destination_parent, destination, destination_result) = match &request.operation {
+        let (destination_parent, destination, destination_result, _) = match &request.operation {
             StorageOperation::Rename { destination, .. } => {
                 self.observe_one(context, destination, operation)?
             }
-            _ => (None, None, None),
+            _ => (None, None, None, None),
         };
         Ok(Observation {
             evidence: crate::journal::Preconditions {
@@ -473,6 +473,7 @@ impl Operations {
                 destination_parent,
                 destination,
             },
+            target_pin,
             target_result,
             destination_result,
         })
@@ -493,6 +494,7 @@ impl Operations {
         Option<crate::journal::ObjectEvidence>,
         Option<crate::journal::ObjectEvidence>,
         Option<ObjectResult>,
+        Option<PinnedObject>,
     )> {
         match self
             .anchors
@@ -501,7 +503,7 @@ impl Operations {
             Ok(Target::Anchor(pin)) => {
                 let evidence = self.evidence_for(context, &pin)?;
                 let result = self.object_result(context, &pin)?;
-                Ok((None, Some(evidence), Some(result)))
+                Ok((None, Some(evidence), Some(result), Some(pin)))
             }
             Ok(Target::Named { parent, name }) => {
                 let parent_evidence = self.evidence_for(context, &parent)?;
@@ -509,11 +511,16 @@ impl Operations {
                     Ok(pinned) => {
                         let evidence = self.evidence_for(context, &pinned)?;
                         let result = self.object_result(context, &pinned)?;
-                        Ok((Some(parent_evidence), Some(evidence), Some(result)))
+                        Ok((
+                            Some(parent_evidence),
+                            Some(evidence),
+                            Some(result),
+                            Some(pinned),
+                        ))
                     }
                     // Absent is the observation, not a failure.
                     Err(error) if error.kind == ErrorKind::NotFound => {
-                        Ok((Some(parent_evidence), None, None))
+                        Ok((Some(parent_evidence), None, None, None))
                     }
                     Err(error) => Err(error),
                 }
@@ -521,7 +528,7 @@ impl Operations {
             // The parent itself does not resolve. That is a real failure for a
             // mutation, and the preflight or the dispatch will report it; there
             // is simply nothing to record.
-            Err(error) if error.kind == ErrorKind::NotFound => Ok((None, None, None)),
+            Err(error) if error.kind == ErrorKind::NotFound => Ok((None, None, None, None)),
             Err(error) => Err(error),
         }
     }
@@ -1322,6 +1329,8 @@ fn release(
 pub struct Observation {
     /// The persisted evidence.
     pub evidence: crate::journal::Preconditions,
+    /// Read interrupted writes back through the handle used for the evidence.
+    pub(crate) target_pin: Option<PinnedObject>,
     /// The primary target's current result, when it exists.
     pub target_result: Option<ObjectResult>,
     /// A rename destination's current result, when it exists.

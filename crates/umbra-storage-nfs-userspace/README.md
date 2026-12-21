@@ -1650,11 +1650,15 @@ An **interrupted** intent is recovered rather than stalled. Beside each record,
 `.provider/retries/pre-<hex>` holds the object and parent identities the mutation
 was dispatched against — the preconditions the failure model requires.
 The sidecar and operation index are written before the intent.
-Recovery compares that before-state with the server now. If the operation had
+Recovery compares that before-state with the server now. For a `WriteAt` with
+an absent or torn answer, it checks the same object's range at the requested
+offset. Matching length and SHA-256 settle the full count without another write,
+including a zero count for an empty range. A partial answer supplies neither a
+count nor an error. A session still waiting for proof of its COMMIT cannot use
+visible bytes as that proof. If the range does not match and the operation had
 no effect, the same writer can retry under the same key. For a `WriteAt` from
 an earlier writer, no caller holds the bytes: recovery records that the write
-was not applied and the run can continue. A torn answer that ends within the
-old write data's extent leaves the intact intent for this comparison. Proof of
+was not applied and the run can continue. Proof of
 an applied operation settles it without repeating the effect. Evidence matching
 neither stops the run as blocked-recoverable and retains both record and state.
 A create is never settled from observation at all — the `EXCLUSIVE4` verifier is

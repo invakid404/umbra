@@ -331,6 +331,8 @@ pub struct NfsUserspaceStorage {
     /// recovery conditions change. Returning a blocked error and then accepting
     /// the next mutation — or publishing a clean release — is none of that.
     recovery_blocked: Option<UmbraError>,
+    // Visible bytes cannot override a COMMIT still unproven in this session.
+    uncommitted_write: Option<umbra_core::OperationId>,
     /// The original failure of a write or barrier that did not complete.
     ///
     /// **R2-003.** `docs/design/failure-model.md`'s "Server EIO / failed stable
@@ -534,6 +536,7 @@ impl NfsUserspaceStorage {
             validated: false,
             authority_loss: None,
             recovery_blocked: None,
+            uncommitted_write: None,
             stable_write_failure: None,
             unsettled: Vec::new(),
             ledger: RunLedger::default(),
@@ -655,6 +658,7 @@ impl NfsUserspaceStorage {
             validated: false,
             authority_loss: None,
             recovery_blocked: None,
+            uncommitted_write: None,
             stable_write_failure: None,
             unsettled: Vec::new(),
             ledger: RunLedger::default(),
@@ -1622,6 +1626,7 @@ impl Storage for NfsUserspaceStorage {
         // run that is opened after a failed close cannot inherit the old verdict.
         self.authority_loss = None;
         self.recovery_blocked = None;
+        self.uncommitted_write = None;
         self.stable_write_failure = None;
         self.unsettled.clear();
         let transport = self.transport.as_deref_mut().ok_or_else(|| {
@@ -1831,7 +1836,7 @@ impl Storage for NfsUserspaceStorage {
                     owners,
                     &private,
                     &write,
-                    &now.evidence,
+                    &now,
                     deadline,
                     &mut replacing,
                 )
@@ -2093,7 +2098,7 @@ impl Storage for NfsUserspaceStorage {
                     // contradictory one.
                     recovering = true;
                     let key = request.context.idempotency_key.clone();
-                    let observed = match self.observe_now(operation, request) {
+                    let mut observed = match self.observe_now(operation, request) {
                         Ok(observed) => observed,
                         Err(error) => {
                             self.block_recovery(operation, &key, &error);
@@ -2101,6 +2106,9 @@ impl Storage for NfsUserspaceStorage {
                             return Err(error);
                         }
                     };
+                    if self.uncommitted_write == Some(request.context.operation_id) {
+                        observed.target_pin = None;
+                    }
                     let settled = self.journal_recover(operation, request, &recorded, &observed);
                     match settled {
                         Ok(crate::journal::Admission::Recorded(result)) => {
@@ -2141,6 +2149,13 @@ impl Storage for NfsUserspaceStorage {
             }
         }
 
+        let writing = matches!(
+            request.operation,
+            umbra_core::StorageOperation::WriteAt { .. }
+        );
+        if writing {
+            self.uncommitted_write = Some(request.context.operation_id);
+        }
         let (outcome, settlement) = {
             let (operations, mut context) = self.request(
                 operation,
@@ -2163,13 +2178,16 @@ impl Storage for NfsUserspaceStorage {
             };
             #[cfg(not(test))]
             let outcome = operations.execute(&mut context, request);
-            #[cfg(test)]
-            assert!(!crate::fake::point("effect"), "stop after effect");
             // Lift the write settlement out before the borrow of `self` ends, so it
             // can be folded into the ledger below. A read or a failed write leaves
             // it `None`.
             (outcome, context.settlement.take())
         };
+        if writing && settlement.as_ref().is_none_or(|s| s.committed) {
+            self.uncommitted_write = None;
+        }
+        #[cfg(test)]
+        assert!(!crate::fake::point("effect"), "stop after effect");
         // R1-002: record, as it happens, any call whose server-side effect this
         // provider cannot rule out. `close_run` reads this ledger rather than
         // asserting `Excluded` from the shape of the dispatch loop.
@@ -2424,6 +2442,7 @@ impl Storage for NfsUserspaceStorage {
         // `open_run` would refuse a fresh, properly admitted run.
         self.authority_loss = None;
         self.recovery_blocked = None;
+        self.uncommitted_write = None;
         self.stable_write_failure = None;
         self.unsettled.clear();
         // The barrier ledger belongs to the closed run too: carrying it into the

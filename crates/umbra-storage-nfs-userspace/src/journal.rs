@@ -317,6 +317,54 @@ pub fn lookup(
     Ok(Lookup::Interrupted(Box::new(recorded)))
 }
 
+/// A matching range proves the full write without using any answer bytes.
+/// Keep the same parent and object checks as the replay decision below.
+fn applied_write(
+    transport: &mut dyn RawTransport,
+    recorded: &Preconditions,
+    observed: &crate::ops::Observation,
+    offset: u64,
+    expected: &[u8],
+    deadline: Deadline,
+) -> Result<Option<u32>> {
+    let (Some(before), Some(now), Some(pin)) = (
+        recorded.target,
+        observed.evidence.target,
+        &observed.target_pin,
+    ) else {
+        return Ok(None);
+    };
+    if before.identity != now.identity
+        || parent_identity(
+            "the parent directory",
+            recorded.parent,
+            observed.evidence.parent,
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
+    // Both decode and identity produce a validated 36-byte write identity.
+    let len = u32::from_le_bytes(expected[..4].try_into().unwrap());
+    let mut data = Vec::with_capacity(len as usize);
+    while data.len() < len as usize {
+        let Some(at) = offset.checked_add(data.len() as u64) else {
+            return Ok(None);
+        };
+        let want = (len as usize - data.len()).min(transport.limits().max_read_payload());
+        if want == 0 {
+            return Ok(None);
+        }
+        let part = read_anonymous(transport, pin, at, want as u32, deadline)
+            .map_err(|error| error.to_umbra("write_at"))?;
+        data.extend_from_slice(&part.data);
+        if part.eof || part.data.is_empty() {
+            break;
+        }
+    }
+    Ok((identity(&data) == expected).then_some(len))
+}
+
 /// Settle an interrupted intent against the state observed now.
 #[allow(clippy::too_many_arguments)]
 pub fn recover_interrupted(
@@ -331,7 +379,22 @@ pub fn recover_interrupted(
 ) -> Result<Admission> {
     let retries = retries_directory(transport, private, deadline)?;
     let key_component = component(key_name(&request.context.idempotency_key).into_bytes())?;
-    match recover(&request.operation, recorded, &observed.evidence) {
+    let mut recovery = recover(&request.operation, recorded, &observed.evidence);
+    if let StorageOperation::WriteAt { offset, bytes, .. } = &request.operation {
+        if applied_write(
+            transport,
+            recorded,
+            observed,
+            *offset,
+            &identity(bytes),
+            deadline,
+        )?
+        .is_some()
+        {
+            recovery = Recovery::Applied;
+        }
+    }
+    match recovery {
         Recovery::NotApplied => Ok(Admission::Redispatch),
         Recovery::Applied => {
             // The effect is on the server. Settling from the observed state is
@@ -749,7 +812,7 @@ pub(crate) fn recover(
         // nothing else touched the object*. Replaying one over an external
         // writer's edit does not converge, it overwrites. Proving the object is
         // byte-for-byte in the state it was dispatched against is what makes the
-        // replay safe; anything else is a safe give-up.
+        // replay safe. A matching write range settles separately without replay.
         StorageOperation::WriteAt { .. }
         | StorageOperation::SetMetadata { .. }
         | StorageOperation::Truncate { .. } => match (recorded.target, observed.target) {
@@ -889,11 +952,11 @@ fn recovered_response(
                      fabricated result",
                 )
             }),
-        StorageOperation::WriteAt { .. }
-        | StorageOperation::SetMetadata { .. }
+        StorageOperation::WriteAt { bytes, .. } => Ok(StorageResponse::WriteAt(bytes.len() as u32)),
+        StorageOperation::SetMetadata { .. }
         | StorageOperation::Truncate { .. } => Err(blocked(
             label,
-            "an interrupted in-place mutation is never settled as applied; it is either \
+            "an interrupted metadata change or truncation is never settled as applied; it is either \
              replayed over a provably unchanged object or refused",
         )),
         _ => Err(blocked(
@@ -929,13 +992,13 @@ fn read_preconditions(
 }
 
 /// No caller survived this open. Keep the original epoch and write identity
-/// and persist a negative outcome only if the before-state still holds.
+/// and settle only a matching range or a proven unchanged before-state.
 pub(crate) fn settle_unanswered(
     transport: &mut dyn RawTransport,
     owners: &mut OpenOwnerRegistry,
     private: &Anchor,
     request: &StorageRequest,
-    observed: &Preconditions,
+    observed: &crate::ops::Observation,
     deadline: Deadline,
     replacing: &mut bool,
 ) -> Result<()> {
@@ -944,18 +1007,25 @@ pub(crate) fn settle_unanswered(
     let Some(before) = read_preconditions(transport, &retries, key, "open_run", deadline)? else {
         return Ok(());
     };
-    if !matches!(
-        recover(&request.operation, &before, observed),
-        Recovery::NotApplied
-    ) {
+    let StorageOperation::WriteAt { offset, bytes, .. } = &request.operation else {
         return Ok(());
-    }
+    };
+    let outcome =
+        if let Some(len) = applied_write(transport, &before, observed, *offset, bytes, deadline)? {
+            Ok(StorageResponse::WriteAt(len))
+        } else if matches!(
+            recover(&request.operation, &before, &observed.evidence),
+            Recovery::NotApplied
+        ) {
+            Err(UmbraError::new(
+                ErrorKind::InvalidState,
+                "write_at",
+                "unanswered write was not applied before restart",
+            ))
+        } else {
+            return Ok(());
+        };
     let name = component(key_name(key).into_bytes())?;
-    let outcome = Err(UmbraError::new(
-        ErrorKind::InvalidState,
-        "write_at",
-        "unanswered write was not applied before restart",
-    ));
     let encoded = encode_record(request, Some(&outcome), "open_run", true)?;
     *replacing = true;
     replace_record(
@@ -1241,17 +1311,13 @@ fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
         return Err(damaged());
     }
     let mut request: StorageRequest = serde_json::from_slice(meta).map_err(|_| damaged())?;
-    // A replacement can stop in the answer where a longer write formerly
-    // still covered the unchanged prefix. Keep the intact intent in that
-    // window. The first three bytes may still have the suffix of `null`.
+    // A torn replacement leaves the intent intact. The first three bytes
+    // may still have the suffix of `null`. Never use a partial answer.
     let answer = if data.len() == 36
-        && answer.len() >= 4
-        && answer.len()
-            <= (length(&data[..4])? as usize)
-                .saturating_sub(data.len())
-                .max(4)
-        && length(&data[..4])? as usize > data.len()
-        && (matches!(answer, b"{ull" | b"{\"ll" | b"{\"Ol" | b"{\"El")
+        && (b"null".starts_with(answer)
+            || b"{\"Ok".starts_with(answer)
+            || b"{\"Er".starts_with(answer)
+            || matches!(answer, b"{ull" | b"{\"ll" | b"{\"Ol" | b"{\"El")
             || ((answer.starts_with(b"{\"Ok") || answer.starts_with(b"{\"Er"))
                 && serde_json::from_slice::<serde_json::Value>(answer).is_err_and(|e| e.is_eof())))
     {
@@ -1559,7 +1625,7 @@ fn amend_bytes() {
         let mut expected = b"RJ3".to_vec();
         expected.extend((meta.len() as u32).to_le_bytes());
         expected.extend([36, 0, 0, 0]);
-        expected.extend(meta);
+        expected.extend(&meta);
         expected.extend(identity(&[0, 255]));
         expected.extend(serde_json::to_vec(&r.1).unwrap());
         assert_eq!(bytes, expected);
@@ -1582,7 +1648,14 @@ fn amend_bytes() {
             bytes
         );
         for n in 0..bytes.len() {
-            assert!(decode(&bytes[..n], "test").is_err());
+            if n < 11 + meta.len() + 36 {
+                assert!(decode(&bytes[..n], "test").is_err());
+            } else {
+                assert_eq!(
+                    decode(&bytes[..n], "test").unwrap(),
+                    (stored.0.clone(), None)
+                );
+            }
         }
         let mut bad = bytes.clone();
         bad.push(0);
@@ -1623,15 +1696,13 @@ fn amend_all_prefixes() {
             let mut b = old.clone();
             b.resize(n.max(old.len()), 0);
             b[..n].copy_from_slice(&new[..n]);
-            if b == old {
-                assert_eq!(decode(&b, "t").unwrap(), (req.clone(), None))
-            } else if b == new {
+            if b == new {
                 assert_eq!(
                     decode(&b, "t").unwrap(),
                     (req.clone(), Some(answer.clone()))
                 )
             } else {
-                assert!(decode(&b, "t").is_err())
+                assert_eq!(decode(&b, "t").unwrap(), (req.clone(), None))
             }
         }
     }
