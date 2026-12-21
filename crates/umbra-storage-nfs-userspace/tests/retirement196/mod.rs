@@ -13,6 +13,7 @@ struct Observed {
     retire_calls: usize,
     fail_retire: bool,
     fail_after_remove: bool,
+    replaced: bool,
     proof: Vec<&'static str>,
 }
 struct Watching {
@@ -213,6 +214,7 @@ fn fix_196_failed_retirement_keeps_success_and_retries_the_same_key() {
 /// Lose a successful retry-record WRITE reply after the server stored it.
 /// Decode the exact journal tuple, so payload data cannot select the fault.
 struct LoseSettlement {
+    run: RunId,
     fault: Fault,
     observed: Arc<Mutex<Observed>>,
     inner: FakeTransport,
@@ -302,11 +304,27 @@ impl RawTransport for LoseSettlement {
             })
         };
         let result = self.inner.submit(call, deadline);
+        if proof == Some("read") && matches!(self.fault, Fault::Replace) {
+            let parent = walk_fake_root(&mut self.inner, self.run);
+            let original = walk(&mut self.inner, self.run, &[b"root", b"out"]);
+            self.inner.insert_file(&parent, b"out", b"other".to_vec());
+            assert_eq!(
+                self.inner
+                    .read(&original, Stateid::ANONYMOUS, 0, 6, deadline)
+                    .unwrap()
+                    .data,
+                [42; 3]
+            );
+            self.observed.lock().unwrap().replaced = true;
+        }
         if let Some(step) = proof {
             self.observed.lock().unwrap().proof.push(step);
         }
         let mut armed = self.armed.lock().unwrap();
-        if (selected || target && matches!(self.fault, Fault::Data)) && *armed && result.is_ok() {
+        if (selected || target && matches!(self.fault, Fault::Data | Fault::Replace))
+            && *armed
+            && result.is_ok()
+        {
             *armed = false;
             return Err(
                 umbra_storage_nfs_userspace::error::TransportError::Disconnected {
@@ -338,6 +356,10 @@ fn fix_196_short_interrupted_settlement_keeps_actual_count() {
     interrupted_settlement(true, Fault::Data);
 }
 #[test]
+fn lost_short_reply_refuses_replacement_after_readback() {
+    interrupted_settlement(true, Fault::Replace);
+}
+#[test]
 fn fix_196_unpersisted_settlement_requires_recovery_proof() {
     for fault in [Fault::Missing, Fault::Damage, Fault::Data] {
         interrupted_settlement(false, fault);
@@ -349,14 +371,17 @@ enum Fault {
     Missing,
     Damage,
     Data,
+    Replace,
 }
 fn interrupted_settlement(short: bool, fault: Fault) {
+    let run = fresh_run();
     let persist = !matches!(fault, Fault::Missing);
     let observed = Arc::new(Mutex::new(Observed::default()));
     let armed = Arc::new(Mutex::new(false));
     let mut storage = NfsUserspaceStorage::with_facades(
         config(),
         Box::new(LoseSettlement {
+            run,
             fault,
             observed: observed.clone(),
             inner: fake_server(),
@@ -370,7 +395,6 @@ fn interrupted_settlement(short: bool, fault: Fault) {
         }),
     )
     .unwrap();
-    let run = fresh_run();
     storage.open_run(&create_run(run)).unwrap();
     storage
         .execute(&create_file(authorised(&storage, run, "create"), b"out"))
@@ -399,6 +423,17 @@ fn interrupted_settlement(short: bool, fault: Fault) {
         assert!(storage.close_run().is_err());
         let o = observed.lock().unwrap();
         assert_eq!((o.records, o.retire_calls), (1, 0));
+        return;
+    }
+    if matches!(fault, Fault::Replace) {
+        let answer = storage.execute(&request);
+        assert!(observed.lock().unwrap().replaced);
+        assert_eq!(observed.lock().unwrap().proof, ["commit", "read"]);
+        assert_eq!(answer.unwrap_err().kind, ErrorKind::StorageUnavailable);
+        assert!(storage.execute(&request).is_err());
+        assert!(storage.flush(&flush).is_err());
+        assert!(storage.close_run().is_err());
+        assert_eq!(observed.lock().unwrap().proof, ["commit", "read"]);
         return;
     }
     let count = if short { 3 } else { 6 };
