@@ -2,7 +2,7 @@
 //!
 //! These JSON records describe mounted v1, refused by userspace on resume.
 //! The shared manifest and epoch remain at their original encodings. The
-//! userspace journal tests pin the separate RJ2 binary fixtures.
+//! userspace journal tests pin the separate RJ3 binary fixtures.
 //!
 //! Each mounted golden is rebuilt here from the same `umbra-core` DTOs the mounted adapter
 //! serialises, then compared against the committed bytes. A drift in core's
@@ -215,9 +215,9 @@ fn goldens_are_committed_and_no_update_flag_leaked_into_the_run() {
         "retry-result-ok.json",
         "retry-result-err.json",
         "retry-file-names.txt",
-        "rj2-pending.bin",
-        "rj2-ok.bin",
-        "rj2-err.bin",
+        "rj3-pending.bin",
+        "rj3-ok.bin",
+        "rj3-err.bin",
     ] {
         let path = goldens().join(name);
         assert!(path.is_file(), "missing golden {}", path.display());

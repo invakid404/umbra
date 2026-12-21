@@ -838,11 +838,13 @@ impl Operations {
         // server kept the bytes: an `UNSTABLE` write is durable only once a
         // `COMMIT` returns the verifier the `WRITE` did, and a changed verifier
         // means the server lost them and they must be rewritten from the retained
-        // payload — which the durable journal now holds.
+        // caller bytes only after recovery proves the write had no effect.
         //
         // The write itself makes no aggregate claim: committing observes what the
         // *server* did with these bytes. It is `flush` that reads the settlement
         // this records and certifies the run-scoped barrier the receipt carries.
+        #[cfg(test)]
+        assert!(!crate::fake::point("unproved"));
         let committed = open.commit(&mut **transport, &**replay, &ticket, deadline);
         if let Err(error) = committed {
             // The WRITE landed in the server's volatile storage but its COMMIT did

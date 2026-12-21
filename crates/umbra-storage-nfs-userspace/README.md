@@ -1447,10 +1447,10 @@ running the baseline again, then build the CLI with `probe-idle-renewal` and
 | `retry-intent.json` | Mounted v1 intent: `[request, null]` |
 | `retry-result-ok.json` | Mounted v1 success: `[request, {"Ok": …}]` |
 | `retry-result-err.json` | Mounted v1 failure |
-| `rj2-pending.bin`, `rj2-ok.bin`, `rj2-err.bin` | Userspace intent, success and failure with binary write data |
+| `rj3-pending.bin`, `rj3-ok.bin`, `rj3-err.bin` | Userspace intent, success and failure with write length and SHA-256 |
 | `retry-file-names.txt` | `key-<hex idempotency key>` and the `op-<uuid>` index |
 
-`journal::amend_bytes` checks the RJ2 encoder and decoder against the binary
+`journal::amend_bytes` checks the RJ3 encoder and decoder against the binary
 fixtures. `tests/goldens.rs` rebuilds the mounted examples from the same `umbra-core` DTOs the mounted
 adapter serialises and compares bytes, so an encoding drift fails a test instead of
 surfacing on a live run. Regenerate deliberately with `UMBRA_GOLDEN_UPDATE=1` and
@@ -1626,14 +1626,15 @@ that window out under a bounded budget instead of reading it as a failure.
 ### Durable replay
 
 Durable replay is bound too. Every supported mutation `execute` dispatches goes
-through [`journal`](src/journal.rs) first: the exact request is recorded in
+through [`journal`](src/journal.rs) first: the request identity is recorded in
 `.provider/retries/key-<hex>` before the operation reaches the wire, and the
-exact settled result is written back afterwards. Each RJ2 record starts with
-`RJ2` and two little-endian `u32` lengths for request metadata and data.
-The JSON request carries an empty byte vector for `WriteAt`; its exact bytes
-follow the metadata. Other operations have no data section. The remaining
-JSON is `null` until settlement, then the success or error. Both writes retain
-the entire request for exact comparison, including the writer epoch. Only an
+exact settled result is written back afterwards. Each RJ3 record starts with
+`RJ3` and two little-endian `u32` lengths for request metadata and data.
+The JSON request carries an empty byte vector for `WriteAt`; its little-endian `u32` length
+and SHA-256 digest follow the metadata. The caller holds the bytes until
+settlement. RJ2 journals are refused at admission and replay. Other operations have no data section. The remaining
+JSON is `null` until settlement, then the success or error. Both records retain
+the request identity for exact comparison, including the writer epoch. Only an
 identical request can replay a settled result without dispatch. An unresolved wire outcome
 can leave an unfinished intent. The post-effect REMOVE identity refusal is
 different: its BLOCKED_RECOVERABLE error is recorded durably, while the provider

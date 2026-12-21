@@ -1643,6 +1643,14 @@ jobs:
             cargo test -p "$package" "${target[@]}" -- "$@" --exact --show-output --test-threads=1 | tee "$output"
             for name in "$@"; do grep -Fx "test $name ... ok" "$output"; done
           }
+          exact umbra-storage-nfs-userspace --features transport-raw --lib -- storage::retry_tests::{copy_boundaries,copy_faults,physical_copy,lost_verifier,old_version_at_admission,old_version_stops_replay,digest_identity}
+          grep -Fx 'routed: chunks=3 stops=6 sessions=2 rows=36' "$output"
+          grep -Fx 'routed: chunks=3 faults=33' "$output"
+          grep -Fx 'routed: physical cuts first middle last both sessions' "$output"
+          grep -Fx 'routed: lost verifier held resend and restart' "$output"
+          grep -Fx 'routed: RJ2 admission refused' "$output"
+          grep -Fx 'routed: RJ2 replay refused' "$output"
+          grep -Fx 'routed: changed requests refused=9' "$output"
           exact umbra-storage-nfs-userspace --features transport-raw --lib -- storage::retry_tests::write_lengths
           grep -Fx 'routed: empty short full pending settled' "$output"
           exact umbra-storage-nfs-userspace --features transport-raw --lib -- transport::raw::copy_work::copy_store_work

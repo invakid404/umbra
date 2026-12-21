@@ -1345,7 +1345,7 @@ fn r1_004_a_recorded_failure_is_replayed_as_that_failure() {
     assert_eq!(first.context, again.context, "verbatim, from the record");
 }
 
-/// **R1-004 / R2-003.** An RJ2 intent missing its preconditions stops the run
+/// **R1-004 / R2-003.** An RJ3 intent missing its preconditions stops the run
 /// rather than being guessed.
 ///
 /// This test used to assert the opposite of what the design requires. It named
@@ -1353,7 +1353,7 @@ fn r1_004_a_recorded_failure_is_replayed_as_that_failure() {
 /// reconciliation", which `docs/design/failure-model.md:53` explicitly forbids as
 /// a substitute for implemented recovery in a supported crash window. Round 2
 /// recorded that as R2-003, so the case now asserts what the failure model
-/// actually says about this narrower situation: an ambiguous RJ2 intent with
+/// actually says about this narrower situation: an ambiguous RJ3 intent with
 /// insufficient evidence stops as BLOCKED_RECOVERABLE, with the record retained.
 ///
 /// Recovery of intents that *do* carry evidence is covered by the `r2_003_*`
@@ -1530,7 +1530,7 @@ fn r1_004_the_record_is_on_the_server_with_the_exact_request_and_result() {
         .expect("read the record")
         .data;
 
-    assert_eq!(&bytes[..3], b"RJ2");
+    assert_eq!(&bytes[..3], b"RJ3");
     let end = 11 + u32::from_le_bytes(bytes[3..7].try_into().unwrap()) as usize;
     assert_eq!(&bytes[7..11], &[0; 4]);
     let recorded_request: StorageRequest = serde_json::from_slice(&bytes[11..end]).unwrap();
@@ -1548,10 +1548,9 @@ fn r1_004_the_record_is_on_the_server_with_the_exact_request_and_result() {
     );
 }
 
-/// **R1-004.** A `WriteAt` record retains the payload, so a recovery can rebuild
-/// the write without the server's reply cache.
+/// **R1-004.** A `WriteAt` record retains the identity needed to replay its result.
 #[test]
-fn r1_004_a_write_record_retains_its_payload() {
+fn r1_004_a_write_record_retains_its_identity() {
     let mut storage = provider();
     let run_id = fresh_run();
     storage.open_run(&create_run(run_id)).expect("open_run");

@@ -43,7 +43,7 @@ pub const PROVIDER_ID: &str = "nfs-userspace";
 /// Storage format version this provider reads and writes.
 ///
 /// The manifest matches `nfs`. Sequential resume requires an empty journal
-/// or RJ2 records; mounted version 1 retry records prevent it. Only one
+/// or RJ3 records; mounted version 1 retry records prevent it. Only one
 /// writer may hold the run.
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -1717,7 +1717,7 @@ impl Storage for NfsUserspaceStorage {
             )?;
             // Refuse an existing mounted journal before creating a writer marker
             // that the mounted adapter cannot reuse, even after release.
-            crate::journal::check_versions(transport, private, deadline)?;
+            crate::journal::check_versions(transport, private, deadline, false)?;
             persisted.epoch
         };
 
@@ -1739,22 +1739,31 @@ impl Storage for NfsUserspaceStorage {
 
         // A mounted writer could have written and released between the first
         // scan and admission. Check under the lock before publishing a binding.
+        let mut pending = Vec::new();
         if request.intent == umbra_core::OpenRunIntent::OpenExisting {
             let private = operations.anchors().private().expect("validated above");
-            if let Err(mut refusal) = crate::journal::check_versions(transport, private, deadline) {
-                // Only reads have run since admission. No mutation is outstanding.
-                self.pending_release = Some((session, operations.anchors().clone()));
-                if let Err(error) = self.release_refused_open("open_run") {
-                    refusal
-                        .context
-                        .push_str(&format!("; writer release not proven: {error}"));
-                    if self.pending_release.is_some() {
+            match crate::journal::check_versions(
+                transport,
+                private,
+                deadline,
+                !operations.policy().read_only,
+            ) {
+                Ok(writes) => pending = writes,
+                Err(mut refusal) => {
+                    // Only reads have run since admission. No mutation is outstanding.
+                    self.pending_release = Some((session, operations.anchors().clone()));
+                    if let Err(error) = self.release_refused_open("open_run") {
                         refusal
                             .context
-                            .push_str("; writer marker retained, call close_run to release it");
+                            .push_str(&format!("; writer release not proven: {error}"));
+                        if self.pending_release.is_some() {
+                            refusal
+                                .context
+                                .push_str("; writer marker retained, call close_run to release it");
+                        }
                     }
+                    return Err(refusal);
                 }
-                return Err(refusal);
             }
         }
 
@@ -1805,6 +1814,23 @@ impl Storage for NfsUserspaceStorage {
         self.serial = self.serial.saturating_add(1);
         self.operations = Some(operations);
         self.session = Some(session);
+        for write in pending {
+            let result = self.observe_now("open_run", &write).and_then(|now| {
+                let (transport, owners, private) = self.journal_scope("open_run")?;
+                crate::journal::settle_unanswered(
+                    transport,
+                    owners,
+                    &private,
+                    &write,
+                    &now.evidence,
+                    deadline,
+                )
+            });
+            if let Err(error) = result {
+                let _ = self.close_run();
+                return Err(error);
+            }
+        }
         // The binding's capabilities are **this provider's own answer for this
         // run**, taken from the one place that produces it rather than from a
         // second expression that could drift from it.
@@ -2066,6 +2092,25 @@ impl Storage for NfsUserspaceStorage {
                         }
                         // The recorded evidence proves the interrupted attempt
                         // never landed, so dispatch proceeds under the same key.
+                        Ok(crate::journal::Admission::Redispatch)
+                            if matches!(
+                                request.operation,
+                                umbra_core::StorageOperation::WriteAt { .. }
+                            ) =>
+                        {
+                            // A volatile WRITE ticket can outlive the bytes it described.
+                            // After the no-effect proof, discard that ticket so write() sends
+                            // the caller's bytes and COMMIT checks the new verifier.
+                            let replay = self.replay.as_mut().expect("bound replay log");
+                            if matches!(
+                                replay.get(&key).and_then(|r| r.outcome.as_ref()),
+                                Some(crate::replay::ReplayOutcome::Completed(_))
+                            ) {
+                                replay.retire(&key).map_err(|e| {
+                                    crate::error::FacadeError::Replay(e).to_umbra(operation)
+                                })?;
+                            }
+                        }
                         Ok(_) => {}
                         Err(error) => {
                             self.block_recovery(operation, &key, &error);
@@ -2086,7 +2131,9 @@ impl Storage for NfsUserspaceStorage {
             #[cfg(test)]
             crate::fake::point("dispatch");
             #[cfg(test)]
-            let outcome = if crate::fake::point("denied") {
+            let outcome = if crate::fake::point("denied")
+                || crate::fake::CASE.with(|c| c.borrow().deny_copy)
+            {
                 Err(UmbraError::new(
                     ErrorKind::Denied,
                     "dispatch",

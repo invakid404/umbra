@@ -716,7 +716,7 @@ fn amend_version() {
         arm("open", 0);
         let e = open_existing(&mut storage, id).unwrap_err();
         assert_eq!(e.kind, ErrorKind::ProtocolMismatch);
-        assert!(e.context.contains("journal version 1") && e.context.contains("RJ2"));
+        assert!(e.context.contains("journal version 1") && e.context.contains("RJ3"));
         assert_eq!(sends(), 0);
     }
 }
@@ -844,4 +844,359 @@ fn write_lengths() {
         }
     }
     println!("routed: empty short full pending settled");
+}
+
+fn copy_row(i: usize) -> (NfsUserspaceStorage, RunId, StorageRequest, Vec<u8>) {
+    let (mut s, id) = started();
+    s.execute(&create_file(authorised(&s, id, "seed"), b"t"))
+        .unwrap();
+    let bytes: Vec<u8> = (0..155).map(|x| (x * 37) as u8).collect();
+    for j in 0..i {
+        let c = authorised(&s, id, &format!("prior{j}"));
+        assert_eq!(
+            s.write_at(
+                &c,
+                &path(b"t"),
+                (64 * j) as u64,
+                &bytes[j * 64..j * 64 + 64]
+            )
+            .unwrap(),
+            64
+        );
+    }
+    let end = ((i + 1) * 64).min(bytes.len());
+    let r = ask(
+        &s,
+        id,
+        "k",
+        StorageOperation::WriteAt {
+            path: path(b"t"),
+            offset: (i * 64) as u64,
+            bytes: bytes[i * 64..end].to_vec(),
+        },
+    );
+    (s, id, r, bytes[..end].to_vec())
+}
+fn copy_restart(
+    s: &mut NfsUserspaceStorage,
+    id: RunId,
+    r: &StorageRequest,
+    early: bool,
+    expected: &[u8],
+) {
+    arm("exclude", 0);
+    let mut other = over(image());
+    assert_eq!(
+        open_existing(&mut other, id).unwrap_err().kind,
+        ErrorKind::LeaseLost
+    );
+    assert_eq!(sends(), 0);
+    s.close_run().unwrap();
+    let released = image();
+    for old in [true, false] {
+        let mut f = over(released.image());
+        arm("open", 0);
+        open_existing(&mut f, id).unwrap();
+        let mut rr = r.clone();
+        if !old {
+            rr.context.writer_epoch = Some(f.admission().unwrap().admitted().epoch())
+        }
+        let a = f.execute(&rr);
+        if !old && early {
+            assert!(a.is_ok());
+            assert_eq!(sends(), 1)
+        } else {
+            let e = a.unwrap_err();
+            assert_eq!(
+                e.kind,
+                if old {
+                    ErrorKind::LeaseLost
+                } else {
+                    ErrorKind::InvalidInput
+                }
+            );
+            assert_eq!(sends(), 0);
+            assert_eq!(image().content(b"t").unwrap(), expected);
+        }
+    }
+}
+#[test]
+fn copy_boundaries() {
+    for i in 0..3 {
+        for restart in [false, true] {
+            for (tag, k) in [
+                ("record", 1),
+                ("record", 2),
+                ("record", 3),
+                ("unproved", 1),
+                ("effect", 1),
+                ("record", 4),
+            ] {
+                let (mut s, id, r, bytes) = copy_row(i);
+                let landed = tag != "record" || k == 4;
+                arm(tag, k);
+                let a = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r)));
+                assert!(a.is_err() && fired());
+                assert_eq!(sends(), usize::from(landed));
+                let expected = if landed { &bytes[..] } else { &bytes[..64 * i] };
+                assert_eq!(image().content(b"t").unwrap(), expected);
+                if restart {
+                    copy_restart(&mut s, id, &r, !landed && k < 3, expected);
+                    continue;
+                }
+                arm("again", 0);
+                let a = s.execute(&r);
+                if tag != "record" {
+                    assert_eq!(a.unwrap_err().kind, ErrorKind::InvalidState)
+                } else {
+                    assert_eq!(a.unwrap(), Resp::WriteAt((bytes.len() - 64 * i) as u32))
+                }
+                assert_eq!(sends(), usize::from(!landed));
+                assert_eq!(image().content(b"t").unwrap(), bytes);
+            }
+        }
+    }
+    println!("routed: chunks=3 stops=6 sessions=2 rows=36");
+}
+#[test]
+fn copy_faults() {
+    for i in 0..3 {
+        let mut checked = 0;
+        for (tag, k) in [
+            ("short", 1),
+            ("zero", 1),
+            ("space", 1),
+            ("data", 1),
+            ("commit", 1),
+            ("verifier", 1),
+            ("journal", 1),
+            ("journal", 2),
+            ("journal", 3),
+            ("journal", 4),
+            ("split", 4),
+        ] {
+            let (mut s, id, r, full) = copy_row(i);
+            let n = full.len() - 64 * i;
+            arm(tag, k);
+            let a = s.execute(&r);
+            assert!(fired(), "{tag}{k}");
+            let bytes = image().content(b"t").unwrap();
+            assert_eq!(
+                bytes,
+                full[..match tag {
+                    "short" => 64 * i + 17,
+                    "commit" | "verifier" | "split" => full.len(),
+                    "journal" if k == 4 => full.len(),
+                    _ => 64 * i,
+                }]
+            );
+
+            let ok = matches!(tag, "short" | "zero" | "split");
+            let count = match tag {
+                "short" => 17,
+                "zero" => 0,
+                _ => n as u32,
+            };
+            let first = usize::from(tag != "journal" || k == 4);
+            assert_eq!(sends(), first);
+            let result = |v: umbra_core::Result<Resp>| v.map_err(|e| (e.kind, e.errno));
+            let expected = |step| {
+                if ok {
+                    Ok(Resp::WriteAt(if step == 2 { 14 } else { count }))
+                } else {
+                    Err((
+                        if tag == "verifier" {
+                            if step == 0 {
+                                ErrorKind::StorageUnavailable
+                            } else {
+                                ErrorKind::InvalidState
+                            }
+                        } else {
+                            ErrorKind::Io
+                        },
+                        None,
+                    ))
+                }
+            };
+            assert_eq!(result(a), expected(0));
+            arm("again", 0);
+            assert_eq!(result(s.execute(&r)), expected(1));
+            assert_eq!(sends(), 0);
+            assert_eq!(image().content(b"t").unwrap(), bytes);
+            let next = ask(&s, id, "next", wr(bytes.len() as u64, 14));
+            assert_eq!(result(s.execute(&next)), expected(2));
+            assert_eq!(sends(), usize::from(ok));
+            assert_eq!(
+                image().content(b"t").unwrap(),
+                [bytes.clone(), vec![255; if ok { 14 } else { 0 }]].concat()
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 11);
+    }
+    println!("routed: chunks=3 faults=33");
+}
+#[test]
+fn old_version_at_admission() {
+    let id = fresh_run();
+    let mut fake = seed_released_run(id, Some(7));
+    let dir = walk(&mut fake, id, &[layout::PRIVATE_DIR, layout::RETRIES_DIR]);
+    let mut s = over(fake);
+    let bytes = include_bytes!("../../tests/goldens/rj2-pending.bin").to_vec();
+    arm("before admission", 0);
+    CASE.with(|c| c.borrow_mut().late_record = Some((dir, bytes)));
+    let result = open_existing(&mut s, id);
+    assert!(fired());
+    let err = result.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::ProtocolMismatch);
+    assert!(err.context.contains("RJ2 unsupported; expected RJ3"));
+    assert!(s.admission().is_none());
+    assert_eq!(sends(), 0);
+    // Check the marker itself: an early refusal on reopen would hide a held lock.
+    use crate::authority::marker::{AdmissionMarker, AdmissionPhase};
+    let marker = AdmissionMarker::decode(&image().content(b"writer.lock").unwrap()).unwrap();
+    assert_eq!(marker.phase(), AdmissionPhase::Released);
+    assert_eq!(marker.epoch(), umbra_core::LeaseEpoch(8));
+    println!("routed: RJ2 admission refused");
+}
+
+#[test]
+fn old_version_stops_replay() {
+    let (mut s, id) = seeded();
+    let lease = s.admission().unwrap().lease();
+    let r = ask(&s, id, "k", wr(0, 1));
+    let dir = walk(
+        s.transport().unwrap(),
+        id,
+        &[layout::PRIVATE_DIR, layout::RETRIES_DIR],
+    );
+    let bytes = include_bytes!("../../tests/goldens/rj2-pending.bin").to_vec();
+    arm("before replay", 0);
+    CASE.with(|c| c.borrow_mut().late_record = Some((dir, bytes)));
+    let first = s.execute(&r).unwrap_err();
+    assert!(fired());
+    assert_eq!(first.kind, ErrorKind::ProtocolMismatch);
+    assert!(first.context.contains("journal version RJ2"));
+    println!("routed: RJ2 replay refused");
+    assert_eq!(sends(), 0);
+    let fresh = ask(&s, id, "fresh", wr(512, 1));
+    let stopped = s.execute(&fresh).unwrap_err();
+    assert_eq!(stopped.kind, ErrorKind::InvalidState);
+    assert!(stopped.context.contains(&first.context));
+    assert_eq!(sends(), 0);
+    let flush = s
+        .flush(&umbra_core::FlushRequest {
+            context: authorised(&s, id, "flush"),
+            scope: umbra_core::FlushScope::Data { objects: vec![] },
+        })
+        .unwrap_err();
+    assert_eq!(flush.kind, ErrorKind::InvalidState);
+    assert!(flush.context.contains(&first.context));
+    assert!(s.release_writer(&lease).is_err());
+    assert!(s.admission().is_some());
+    assert_eq!(sends(), 0);
+}
+
+#[test]
+fn digest_identity() {
+    for i in 0..3 {
+        let (mut s, _, r, bytes) = copy_row(i);
+        let a = s.execute(&r).unwrap();
+        for change in 0..3 {
+            let mut other = r.clone();
+            if let StorageOperation::WriteAt { bytes, offset, .. } = &mut other.operation {
+                match change {
+                    0 => bytes[0] ^= 1,
+                    1 => bytes.push(1),
+                    _ => *offset += 1,
+                }
+            }
+            arm("changed", 0);
+            assert_eq!(s.execute(&other).unwrap_err().kind, ErrorKind::InvalidInput);
+            assert_eq!(sends(), 0);
+            assert_eq!(s.execute(&r).unwrap(), a);
+            assert_eq!(sends(), 0);
+            assert_eq!(image().content(b"t").unwrap(), bytes);
+        }
+    }
+    println!("routed: changed requests refused=9");
+}
+fn resume_unanswered(mut s: NfsUserspaceStorage, id: RunId, prefix: &[u8]) {
+    s.close_run().unwrap();
+    let mut reopened = over(image());
+    arm("open", 0);
+    open_existing(&mut reopened, id).unwrap();
+    assert_eq!(sends(), 0);
+    let record = image().content(b"key-6b").unwrap();
+    assert!(String::from_utf8_lossy(&record).contains("write was not applied"));
+    assert_eq!(image().content(b"t").unwrap(), prefix);
+    let next = ask(&reopened, id, "more", wr(prefix.len() as u64, 1));
+    assert_eq!(reopened.execute(&next).unwrap(), Resp::WriteAt(1));
+    assert_eq!(sends(), 1);
+    assert_eq!(image().content(b"t").unwrap(), [prefix, &[255]].concat());
+}
+#[test]
+fn physical_copy() {
+    // Last unchanged byte on the base: 11 + JSON metadata + raw length.
+    for (i, end) in [316, 317, 281].into_iter().enumerate() {
+        for denied in [false, true] {
+            for n in [1, end - if i == 2 { 26 } else { 63 }, end - 27, end] {
+                for restart in [false, true] {
+                    let (mut s, id, r, bytes) = copy_row(i);
+                    arm("tear", 4);
+                    CASE.with(|c| {
+                        let mut c = c.borrow_mut();
+                        c.tear = n;
+                        c.deny_copy = denied;
+                    });
+                    let cut =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r)));
+                    assert!(fired() && cut.is_err());
+                    assert_eq!(sends(), 1);
+                    let expected = if denied { &bytes[..i * 64] } else { &bytes[..] };
+                    assert_eq!(image().content(b"t").unwrap(), expected);
+                    if restart {
+                        if denied {
+                            resume_unanswered(s, id, expected)
+                        } else {
+                            copy_restart(&mut s, id, &r, false, expected)
+                        }
+                        continue;
+                    }
+                    arm("resume", 0);
+                    let a = s.execute(&r);
+                    if denied || (i < 2 && n == end) {
+                        assert_eq!(a.unwrap(), Resp::WriteAt((bytes.len() - 64 * i) as u32))
+                    } else {
+                        assert_eq!(a.unwrap_err().kind, ErrorKind::InvalidState)
+                    }
+                    assert_eq!(sends(), usize::from(denied));
+                    assert_eq!(image().content(b"t").unwrap(), bytes);
+                }
+            }
+        }
+    }
+    println!("routed: physical cuts first middle last both sessions");
+}
+#[test]
+fn lost_verifier() {
+    for restart in [false, true] {
+        let (mut s, id, r, bytes) = copy_row(1);
+        arm("lost", 1);
+        let result = s.execute(&r);
+        assert!(fired());
+        assert_eq!(result.unwrap_err().kind, ErrorKind::StorageUnavailable);
+        assert_eq!(sends(), 1);
+        assert!(image().content(b"key-6b").unwrap().ends_with(b"null"));
+        assert_eq!(image().content(b"t").unwrap(), bytes[..64]);
+        if restart {
+            resume_unanswered(s, id, &bytes[..64]);
+        } else {
+            arm("resume", 0);
+            assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(64));
+            assert_eq!(sends(), 1);
+            assert_eq!(image().content(b"t").unwrap(), bytes);
+        }
+    }
+    println!("routed: lost verifier held resend and restart");
 }

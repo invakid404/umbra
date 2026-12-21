@@ -2,7 +2,7 @@
 //!
 //! # What this is for (R1-004)
 //!
-//! The failure model requires that enough identity and payload be persisted
+//! The failure model requires that enough request identity and evidence be persisted
 //! **before** a mutation is dispatched to rebuild its outcome without the RPC
 //! reply cache. Round 1 found that requirement unmet on the public path: the only
 //! `ReplayLog` implementation was in-memory, `MutationJournal` was never reached
@@ -13,9 +13,9 @@
 //!
 //! # The record
 //!
-//! * `.provider/retries/key-<hex>` starts with RJ2 and two little-endian u32
+//! * `.provider/retries/key-<hex>` starts with RJ3 and two little-endian u32
 //!   lengths (request metadata, data). Next come the JSON request with empty
-//!   WriteAt bytes, those exact bytes, and the JSON answer (null until settled).
+//!   WriteAt bytes, the length and SHA-256 digest, and the JSON answer (null until settled).
 //!   Settlement replaces only the answer logically: the prefix stays identical
 //!   even on a short replacement. `<hex>` is the key's bytes in lowercase hex.
 //! * `.provider/retries/op-<uuid>` holds the key file's name, so reusing one
@@ -32,7 +32,7 @@
 //! itself qualify the durability boundary. `flush` certifies a
 //! `Durability::Remote` barrier, but its claim rests on the matched-verifier
 //! COMMIT each `WriteAt` performs, not on this journal write. This closes the M1
-//! replay obligation — exact request, exact payload and exact settled result,
+//! replay obligation — request identity (the caller holds write bytes until settlement) and exact settled result,
 //! recorded durably around the dispatch — and nothing more.
 
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ const RECORD_MODE: u32 = 0o600;
 
 /// Upper bound on one retry record.
 ///
-/// A record holds the request, which for `WriteAt` holds the payload, so the
+/// A record holds the request identity and the result. The
 /// bound is the transport's own I/O bound plus room for the envelope. A record
 /// larger than this is refused rather than partially read: half a record decodes
 /// as nothing and would look like a fresh key.
@@ -199,7 +199,7 @@ fn operation_name(operation: OperationId) -> String {
 
 /// Prefix of the precondition sidecar this provider writes beside a record.
 ///
-/// The mounted adapter ignores this name. Missing preconditions on an RJ2
+/// The mounted adapter ignores this name. Missing preconditions on an RJ3
 /// intent block recovery; mounted version 1 records prevent resume altogether.
 const PRECONDITION_PREFIX: &str = "pre-";
 
@@ -258,7 +258,28 @@ pub fn lookup(
         return Ok(Lookup::Fresh);
     };
     let (previous, outcome) = decode(&bytes, operation)?;
-    if previous != *request {
+    let same = match (&previous.operation, &request.operation) {
+        (
+            StorageOperation::WriteAt {
+                path,
+                offset,
+                bytes,
+            },
+            StorageOperation::WriteAt {
+                path: p,
+                offset: o,
+                bytes: b,
+            },
+        ) => {
+            previous.context == request.context
+                && path == p
+                && offset == o
+                && b.len() <= umbra_core::MAX_IO_BYTES
+                && *bytes == identity(b)
+        }
+        _ => previous == *request,
+    };
+    if !same {
         // The same key naming a different request is the caller's error, and
         // answering it with the recorded outcome would report the result of an
         // operation it never asked for.
@@ -284,7 +305,7 @@ pub fn lookup(
         deadline,
     )?;
     let Some(recorded) = recorded else {
-        // Without preconditions this RJ2 intent has no before-state to compare.
+        // Without preconditions this RJ3 intent has no before-state to compare.
         // Stop and retain the evidence. Mounted version 1 records are refused
         // at the version check, before recovery.
         return Err(blocked(
@@ -469,7 +490,7 @@ pub const BLOCKED_RECOVERABLE: &str = "BLOCKED_RECOVERABLE:";
 ///
 /// **R2-003.** Distinct from "requires reconciliation": that phrasing stood in
 /// for recovery the failure model requires be *implemented*. This is the answer
-/// for the cases the model does put in BLOCKED_RECOVERABLE — an RJ2 intent with
+/// for the cases the model does put in BLOCKED_RECOVERABLE — an RJ3 intent with
 /// no evidence, or evidence that contradicts every deterministic outcome.
 ///
 /// **R3-001.** Returning this error is not, by itself, the state the failure model
@@ -884,7 +905,7 @@ fn recovered_response(
     }
 }
 
-/// Read the precondition sidecar for a key, or `None` if the RJ2 intent lacks one.
+/// Read the precondition sidecar for a key, or `None` if the RJ3 intent lacks one.
 fn read_preconditions(
     transport: &mut dyn RawTransport,
     retries: &PinnedObject,
@@ -907,6 +928,39 @@ fn read_preconditions(
             ),
         )
     })
+}
+
+/// No caller survived this open. Keep the original epoch and write identity
+/// and persist a negative outcome only if the before-state still holds.
+pub(crate) fn settle_unanswered(
+    transport: &mut dyn RawTransport,
+    owners: &mut OpenOwnerRegistry,
+    private: &Anchor,
+    request: &StorageRequest,
+    observed: &Preconditions,
+    deadline: Deadline,
+) -> Result<()> {
+    let retries = retries_directory(transport, private, deadline)?;
+    let key = &request.context.idempotency_key;
+    let Some(before) = read_preconditions(transport, &retries, key, "open_run", deadline)? else {
+        return Ok(());
+    };
+    if !matches!(
+        recover(&request.operation, &before, observed),
+        Recovery::NotApplied
+    ) {
+        return Ok(());
+    }
+    let name = component(key_name(key).into_bytes())?;
+    let outcome = Err(UmbraError::new(
+        ErrorKind::InvalidState,
+        "write_at",
+        "unanswered write was not applied before restart",
+    ));
+    let encoded = encode_record(request, Some(&outcome), "open_run", true)?;
+    replace_record(
+        transport, owners, &retries, &name, &encoded, "open_run", deadline,
+    )
 }
 
 /// Record what a dispatched request actually did.
@@ -937,6 +991,14 @@ pub fn settle(
     )
 }
 
+fn identity(bytes: &[u8]) -> [u8; 36] {
+    use sha2::{Digest, Sha256};
+    let mut id = [0; 36];
+    id[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    id[4..].copy_from_slice(&Sha256::digest(bytes));
+    id
+}
+
 /// Encode a record, refusing one too large to be written and read back whole.
 ///
 /// **R2-010.** Checked *before* any index or intent reaches the server, so a
@@ -947,7 +1009,16 @@ fn encode(
     outcome: Option<&Result<StorageResponse>>,
     operation: &str,
 ) -> Result<Vec<u8>> {
+    encode_record(request, outcome, operation, false)
+}
+fn encode_record(
+    request: &StorageRequest,
+    outcome: Option<&Result<StorageResponse>>,
+    operation: &str,
+    stored: bool,
+) -> Result<Vec<u8>> {
     let metadata;
+    let id;
     let (request, data): (_, &[u8]) = if let StorageOperation::WriteAt {
         path,
         offset,
@@ -969,7 +1040,12 @@ fn encode(
                 bytes: Vec::new(),
             },
         };
-        (&metadata, bytes)
+        if stored {
+            (&metadata, bytes)
+        } else {
+            id = identity(bytes);
+            (&metadata, &id)
+        }
     } else {
         (request, &[])
     };
@@ -981,7 +1057,7 @@ fn encode(
         )
     };
     let mut bytes = Vec::with_capacity(data.len() + 512);
-    bytes.extend_from_slice(b"RJ2");
+    bytes.extend_from_slice(b"RJ3");
     bytes.extend_from_slice(&[0; 8]);
     serde_json::to_writer(&mut bytes, request).map_err(failed)?;
     let length = bytes.len() - 11;
@@ -1004,15 +1080,26 @@ fn encode(
     Ok(bytes)
 }
 
-const OLD_VERSION: &str = "retry journal version 1 unsupported; expected RJ2";
-const UNKNOWN_VERSION: &str = "unsupported retry journal version; expected RJ2";
+const RJ2_REFUSAL: &str = "retry journal version RJ2 unsupported; expected RJ3";
+const OLD_VERSION: &str = "retry journal version 1 unsupported; expected RJ3";
+const UNKNOWN_VERSION: &str = "unsupported retry journal version; expected RJ3";
 
 pub(crate) fn is_version_refusal(error: &UmbraError) -> bool {
     error.kind == ErrorKind::ProtocolMismatch
-        && matches!(error.context.as_str(), OLD_VERSION | UNKNOWN_VERSION)
+        && matches!(
+            error.context.as_str(),
+            OLD_VERSION | UNKNOWN_VERSION | RJ2_REFUSAL
+        )
 }
 
 fn check_version(prefix: &[u8], operation: &str) -> Result<()> {
+    if prefix.starts_with(b"RJ2") {
+        return Err(UmbraError::new(
+            ErrorKind::ProtocolMismatch,
+            operation,
+            RJ2_REFUSAL,
+        ));
+    }
     if prefix.starts_with(b"[") {
         return Err(UmbraError::new(
             ErrorKind::ProtocolMismatch,
@@ -1020,7 +1107,7 @@ fn check_version(prefix: &[u8], operation: &str) -> Result<()> {
             OLD_VERSION,
         ));
     }
-    if prefix.starts_with(b"RJ") && prefix.len() >= 3 && !prefix.starts_with(b"RJ2") {
+    if prefix.starts_with(b"RJ") && prefix.len() >= 3 && !prefix.starts_with(b"RJ3") {
         return Err(UmbraError::new(
             ErrorKind::ProtocolMismatch,
             operation,
@@ -1030,13 +1117,15 @@ fn check_version(prefix: &[u8], operation: &str) -> Result<()> {
     Ok(())
 }
 
-// A fresh key must not mix two formats in the same journal. Check only key
-// prefixes on resume; preconditions and operation indexes have no version.
+// A fresh key must not mix two formats in the same journal. Under the writer lock, also
+// collect unanswered writes. Never dispatch a decoded identity as write data.
 pub(crate) fn check_versions(
     transport: &mut dyn RawTransport,
     private: &Anchor,
     deadline: Deadline,
-) -> Result<()> {
+    collect: bool,
+) -> Result<Vec<StorageRequest>> {
+    let mut pending = Vec::new();
     use crate::transport::{AttrMask, DirCookie, DirVerifier, ReadDirRequest};
     let dir = retries_directory(transport, private, deadline)?;
     let mut cookie = DirCookie(0);
@@ -1073,7 +1162,11 @@ pub(crate) fn check_versions(
                     transport,
                     &file,
                     prefix.len() as u64,
-                    3 - prefix.len() as u32,
+                    if collect {
+                        4096
+                    } else {
+                        3 - prefix.len() as u32
+                    },
                     deadline,
                 )
                 .map_err(|e| e.to_umbra("open_run"))?;
@@ -1090,9 +1183,28 @@ pub(crate) fn check_versions(
                 }
             }
             check_version(&prefix, "open_run")?;
+            if collect && prefix.starts_with(b"RJ3") {
+                if prefix.len() < 11
+                    || prefix.len()
+                        < 11 + u32::from_le_bytes(prefix[3..7].try_into().unwrap()) as usize
+                            + 36
+                            + 4
+                {
+                    prefix =
+                        read_record(transport, &dir, &entry.name, deadline)?.unwrap_or_default();
+                }
+                if let Ok((request, None)) = decode(&prefix, "open_run") {
+                    if matches!(request.operation, StorageOperation::WriteAt { .. })
+                        && key_name(&request.context.idempotency_key).as_bytes()
+                            == entry.name.as_bytes()
+                    {
+                        pending.push(request);
+                    }
+                }
+            }
         }
         if page.eof {
-            return Ok(());
+            return Ok(pending);
         }
         if previous == cookie {
             return Err(UmbraError::new(
@@ -1110,13 +1222,13 @@ fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
         UmbraError::new(
             ErrorKind::CorruptJournal,
             operation,
-            "damaged RJ2 retry record; retained on the server and not re-dispatched",
+            "damaged RJ3 retry record; retained on the server and not re-dispatched",
         )
     };
     let Some((header, body)) = bytes.split_at_checked(11) else {
         return Err(damaged());
     };
-    if !header.starts_with(b"RJ2") || bytes.len() > MAX_RECORD_BYTES as usize {
+    if !header.starts_with(b"RJ3") || bytes.len() > MAX_RECORD_BYTES as usize {
         return Err(damaged());
     }
     let length = |field: &[u8]| {
@@ -1135,6 +1247,24 @@ fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
         return Err(damaged());
     }
     let mut request: StorageRequest = serde_json::from_slice(meta).map_err(|_| damaged())?;
+    // A replacement can stop in the answer where a longer write formerly
+    // still covered the unchanged prefix. Keep the intact intent in that
+    // window. The first three bytes may still have the suffix of `null`.
+    let answer = if data.len() == 36
+        && answer.len() >= 4
+        && answer.len()
+            <= (length(&data[..4])? as usize)
+                .saturating_sub(data.len())
+                .max(4)
+        && length(&data[..4])? as usize > data.len()
+        && (matches!(answer, b"{ull" | b"{\"ll" | b"{\"Ol" | b"{\"El")
+            || ((answer.starts_with(b"{\"Ok") || answer.starts_with(b"{\"Er"))
+                && serde_json::from_slice::<serde_json::Value>(answer).is_err_and(|e| e.is_eof())))
+    {
+        b"null"
+    } else {
+        answer
+    };
     let outcome: Option<Result<StorageResponse>> =
         serde_json::from_slice(answer).map_err(|_| damaged())?;
     // Reject extra fields, trailing whitespace and other noncanonical encodings.
@@ -1145,6 +1275,9 @@ fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
     }
     match &mut request.operation {
         StorageOperation::WriteAt { bytes, .. } if bytes.is_empty() => {
+            if data.len() != 36 || length(&data[..4])? as usize > umbra_core::MAX_IO_BYTES {
+                return Err(damaged());
+            }
             bytes.extend_from_slice(data)
         }
         StorageOperation::WriteAt { .. } => return Err(damaged()),
@@ -1438,14 +1571,18 @@ fn amend_bytes() {
             bytes.clear()
         };
         let meta = serde_json::to_vec(&blank).unwrap();
-        let mut expected = b"RJ2".to_vec();
+        let mut expected = b"RJ3".to_vec();
         expected.extend((meta.len() as u32).to_le_bytes());
-        expected.extend([2, 0, 0, 0]);
+        expected.extend([36, 0, 0, 0]);
         expected.extend(meta);
-        expected.extend([0, 255]);
+        expected.extend(identity(&[0, 255]));
         expected.extend(serde_json::to_vec(&r.1).unwrap());
         assert_eq!(bytes, expected);
-        assert_eq!(decode(&expected, "test").unwrap(), r);
+        let mut stored = r.clone();
+        if let StorageOperation::WriteAt { bytes, .. } = &mut stored.0.operation {
+            *bytes = identity(bytes).to_vec();
+        }
+        assert_eq!(decode(&expected, "test").unwrap(), stored);
         let label = match &r.1 {
             None => "pending",
             Some(Ok(_)) => "ok",
@@ -1453,7 +1590,7 @@ fn amend_bytes() {
         };
         assert_eq!(
             std::fs::read(format!(
-                "{}/tests/goldens/rj2-{label}.bin",
+                "{}/tests/goldens/rj3-{label}.bin",
                 env!("CARGO_MANIFEST_DIR")
             ))
             .unwrap(),
@@ -1493,6 +1630,10 @@ fn amend_all_prefixes() {
     ] {
         let old = encode(&req, None, "t").unwrap();
         let new = encode(&req, Some(&answer), "t").unwrap();
+        let mut req = req.clone();
+        if let StorageOperation::WriteAt { bytes, .. } = &mut req.operation {
+            *bytes = identity(bytes).to_vec();
+        }
         for n in 0..=new.len() {
             let mut b = old.clone();
             b.resize(n.max(old.len()), 0);

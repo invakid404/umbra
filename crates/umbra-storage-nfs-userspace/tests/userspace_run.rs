@@ -14120,7 +14120,7 @@ fn c12_case_with_capture(mode: u8, force_capture: u8) {
         // Unlink has no raw data. Check both lengths and the exact request
         // independently of the provider, then compare its recorded error.
         let metadata = serde_json::to_vec(&request).unwrap();
-        assert_eq!(&bytes[..3], b"RJ2");
+        assert_eq!(&bytes[..3], b"RJ3");
         assert_eq!(&bytes[3..7], &(metadata.len() as u32).to_le_bytes());
         assert_eq!(&bytes[7..11], &[0; 4]);
         let end = 11 + metadata.len();

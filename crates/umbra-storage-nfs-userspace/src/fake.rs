@@ -499,6 +499,17 @@ impl FakeTransport {
                 #[cfg(test)]
                 let accepted = forced.unwrap_or(accepted);
                 let start = usize::try_from(*offset).map_err(|_| fail(Nfs4Status::INVAL))?;
+                #[cfg(test)]
+                if *stability == crate::transport::Stability::Unstable
+                    && CASE.with(|c| c.borrow().tag == "lost")
+                {
+                    // Server accepted volatile bytes but lost them before COMMIT.
+                    return Ok(OpReply::Write(WriteReply {
+                        count: accepted as u32,
+                        committed: *stability,
+                        verifier: self.verifier,
+                    }));
+                }
                 let object = &mut self.objects[target];
                 if object.data.len() < start + accepted {
                     object.data.resize(start + accepted, 0);
@@ -521,7 +532,7 @@ impl FakeTransport {
                     if point("commit") {
                         return Err(fail(Nfs4Status::IO));
                     }
-                    if point("verifier") {
+                    if point("verifier") || point("lost") {
                         self.verifier = WriteVerifier([2; 8]);
                     }
                 }
@@ -1492,6 +1503,7 @@ mod tests {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Cut {
+    pub deny_copy: bool,
     pub tag: &'static str,
     pub occurrence: usize,
     pub seen: usize,

@@ -234,7 +234,7 @@ impl RawTransport for LoseSettlement {
                     return false;
                 };
                 // Select the settled WriteAt, never the pending intent or file data.
-                if !data.starts_with(b"RJ2") || data.len() < 11 {
+                if !data.starts_with(b"RJ3") || data.len() < 11 {
                     return false;
                 }
                 let end = 11 + u32::from_le_bytes(data[3..7].try_into().unwrap()) as usize;
