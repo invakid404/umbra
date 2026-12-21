@@ -605,7 +605,7 @@ fn routed_retry_damage() {
     let r = ask(&s, id, "k", wr(512, 31));
     stop(&mut s, &r, "record", 3);
     let len = image().content(b"key-6b").unwrap().len();
-    for n in [1, 11, len - 4, len - 3, len - 1, len, len + 1] {
+    for n in [1, 11, len - 4, len - 3, len - 2, len - 1, len, len + 1] {
         let (mut s, id) = seeded();
         let r = ask(&s, id, "k", wr(512, 31));
         arm("tear", 4);
@@ -620,14 +620,10 @@ fn routed_retry_damage() {
             a.as_ref().err().map(|e| &e.kind),
             sends()
         );
-        assert_eq!(
-            a.unwrap_err().kind,
-            if n <= len - 4 {
-                ErrorKind::InvalidState
-            } else {
-                ErrorKind::CorruptJournal
-            }
-        );
+        // A committed range equal to the intent gives the native full count,
+        // even when only a prefix of the answer reached the journal.
+        assert_eq!(a.unwrap(), Resp::WriteAt(31));
+        assert_eq!(CASE.with(|c| c.borrow().commits), 1);
         assert_eq!(sends(), 0);
         assert_eq!(image().content(b"t").unwrap(), vec![255; 543]);
     }
@@ -1172,6 +1168,24 @@ fn reopen_settlement() {
 
 #[test]
 fn physical_copy() {
+    for restart in [false, true] {
+        let (mut s, id, r, bytes) = copy_len(2, 31);
+        stop(&mut s, &r, "effect", 1);
+        assert_eq!(image().content(b"t").unwrap(), bytes);
+        if restart {
+            s.close_run().unwrap();
+            let mut reopened = over(image());
+            arm("commit", 1);
+            open_existing(&mut reopened, id).unwrap();
+            assert!(image().content(b"key-6b").unwrap().ends_with(b"null"));
+        } else {
+            arm("commit", 1);
+            assert_eq!(s.execute(&r).unwrap_err().kind, ErrorKind::InvalidState);
+        }
+        assert!(fired());
+        assert_eq!(sends(), 0);
+        assert_eq!(image().content(b"t").unwrap(), bytes);
+    }
     // Exercise the original failure separately so all six results are visible.
     let mut failures = Vec::new();
     for count in [27, 0, 35] {
