@@ -1253,7 +1253,8 @@ impl NfsUserspaceStorage {
     /// Names the method, the writer epoch, the settled-write count, the last
     /// matched verifier and the per-object aggregate the ledger holds, as an audit
     /// trail. The verifier and byte counts are corroboration, not proof — the proof
-    /// happened at each COMMIT. The blob also disclaims, in words, what `Remote`
+    /// came from matching verifiers or a COMMIT followed by matching readback.
+    /// The blob also disclaims, in words, what `Remote`
     /// does not assert, so a reader of the receipt is not left to infer it.
     fn barrier_evidence(&self, lease: &WriterLease) -> Vec<u8> {
         let ledger = &self.ledger;

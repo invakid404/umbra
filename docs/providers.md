@@ -61,7 +61,7 @@ Its parent directory must exist; no mount, service, or environment variables are
 | --- | --- | --- |
 | `local` | Local directory | Local filesystem |
 | `nfs` | Existing NFSv4 mount root | Client fsync; remote durability unqualified |
-| `nfs-userspace` | JSON `NfsUserspaceConfig` (server host/port, server-relative export and run parent, anchors, deadline) | Matched-verifier `COMMIT` barrier; `flush` issues a receipt at the run's qualified `Remote` or `Local` durability over already-committed writes (no claim about hardware, `fsync` policy, media, fencing, or persistence after power loss) |
+| `nfs-userspace` | JSON `NfsUserspaceConfig` (server host/port, server-relative export and run parent, anchors, deadline) | Matched-verifier `COMMIT` or recovery `COMMIT` followed by matching readback; `flush` issues a receipt at the run's qualified `Remote` or `Local` durability over already-committed writes (no claim about hardware, `fsync` policy, media, fencing, or persistence after power loss) |
 | `tar` | Absolute tar archive filename | Indexed run with persistent staging; flush publishes a locally fsynced tar. Retry budget allows ~3 MiB cumulative written bytes per archive for three-digit byte values (capacity varies with payload/metadata); not reclaimed by flush or reopen. |
 
 For tar, use `crates/umbra-storage-tar/provider.json` and the

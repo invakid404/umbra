@@ -201,7 +201,8 @@ impl Operations {
                 ErrorKind::UnsupportedCapability,
                 "open_run",
                 "strict remote persistence is not qualified by this provider; its barrier flush \
-                 certifies a completeness barrier over matched-verifier COMMITs, which is a \
+                 certifies completion by matching COMMIT verifiers or by a successful \
+                 recovery COMMIT and matching readback, which is a \
                  weaker promise, and it must not accept a run that requires more",
             ));
         }

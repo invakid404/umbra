@@ -753,8 +753,8 @@ fn create_file(
     // `FILE_SYNC` because this is run-identifying state a later reader must find,
     // and this path issues no COMMIT of its own. It is a request for stability,
     // not a durability claim of its own: the provider's `Durability::Remote`
-    // barrier rests on the matched-verifier COMMIT each `WriteAt` performs, never
-    // on this anchor write.
+    // barrier rests on matched-verifier COMMITs or recovery COMMITs followed
+    // by matching readback, never on this anchor write.
     let written = transport.write(
         open.handle(),
         stateid,
