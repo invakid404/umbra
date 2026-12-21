@@ -847,10 +847,13 @@ fn write_lengths() {
 }
 
 fn copy_row(i: usize) -> (NfsUserspaceStorage, RunId, StorageRequest, Vec<u8>) {
+    copy_len(i, if i == 2 { 27 } else { 64 })
+}
+fn copy_len(i: usize, count: usize) -> (NfsUserspaceStorage, RunId, StorageRequest, Vec<u8>) {
     let (mut s, id) = started();
     s.execute(&create_file(authorised(&s, id, "seed"), b"t"))
         .unwrap();
-    let bytes: Vec<u8> = (0..155).map(|x| (x * 37) as u8).collect();
+    let bytes: Vec<u8> = (0..i * 64 + count).map(|x| (x * 37) as u8).collect();
     for j in 0..i {
         let c = authorised(&s, id, &format!("prior{j}"));
         assert_eq!(
@@ -1169,54 +1172,92 @@ fn reopen_settlement() {
 
 #[test]
 fn physical_copy() {
-    // Last unchanged byte on the base: 11 + JSON metadata + raw length.
-    for (i, end) in [316, 317, 281].into_iter().enumerate() {
+    // Exercise the original failure separately so all six results are visible.
+    let mut failures = Vec::new();
+    for count in [27, 0, 35] {
+        for restart in [false, true] {
+            if std::panic::catch_unwind(|| answer_cut(2, count, false, 302, restart)).is_err() {
+                failures.push((count, restart));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "cut 302 failed (count, restart): {failures:?}"
+    );
+    for (i, count) in [(0, 64), (1, 64), (2, 27), (2, 0), (2, 35)] {
         for denied in [false, true] {
-            // Every physical cut for which RJ2 still held the intact intent.
-            // RJ3 can already hold a complete success in that same space.
-            let count = if i == 2 { 27 } else { 64 };
-            let success = Resp::WriteAt(count);
-            let answer_len = serde_json::to_vec(&Ok::<_, umbra_core::UmbraError>(&success))
-                .unwrap()
-                .len();
-            let settled = end - count as usize + 36 + answer_len;
+            let answer = copy_answer(count, denied);
+            let end = [252, 253, 254][i] + 36 + answer.len();
             for n in 1..=end {
                 for restart in [false, true] {
-                    let (mut s, id, r, bytes) = copy_row(i);
-                    arm("tear", 4);
-                    CASE.with(|c| {
-                        let mut c = c.borrow_mut();
-                        c.tear = n;
-                        c.deny_copy = denied;
-                    });
-                    let cut =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r)));
-                    assert!(fired() && cut.is_err());
-                    assert_eq!(sends(), 1);
-                    let expected = if denied { &bytes[..i * 64] } else { &bytes[..] };
-                    assert_eq!(image().content(b"t").unwrap(), expected);
-                    if restart {
-                        if denied {
-                            resume_unanswered(s, id, expected)
-                        } else {
-                            copy_restart(&mut s, id, &r, false, expected)
-                        }
-                        continue;
-                    }
-                    arm("resume", 0);
-                    let a = s.execute(&r);
-                    if denied || n >= settled {
-                        assert_eq!(a.unwrap(), success)
-                    } else {
-                        assert_eq!(a.unwrap_err().kind, ErrorKind::InvalidState)
-                    }
-                    assert_eq!(sends(), usize::from(denied));
-                    assert_eq!(image().content(b"t").unwrap(), bytes);
+                    answer_cut(i, count, denied, n, restart);
                 }
             }
         }
     }
     println!("routed: physical cuts first middle last both sessions");
+}
+fn copy_answer(count: usize, denied: bool) -> Vec<u8> {
+    let outcome = if denied {
+        Err(umbra_core::UmbraError::new(
+            ErrorKind::Denied,
+            "dispatch",
+            "forced settled denial",
+        ))
+    } else {
+        Ok(Resp::WriteAt(count as u32))
+    };
+    serde_json::to_vec(&outcome).unwrap()
+}
+fn answer_cut(i: usize, count: usize, denied: bool, n: usize, restart: bool) {
+    let (mut s, id, r, bytes) = copy_len(i, count);
+    arm("tear", 4);
+    CASE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.tear = n;
+        c.deny_copy = denied;
+    });
+    let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r)));
+    assert!(fired() && cut.is_err());
+    assert_eq!(sends(), 1);
+    let expected = if denied { &bytes[..i * 64] } else { &bytes[..] };
+    assert_eq!(image().content(b"t").unwrap(), expected);
+    let complete = image()
+        .content(b"key-6b")
+        .unwrap()
+        .ends_with(&copy_answer(count, denied));
+    assert_eq!(
+        complete,
+        n == [252, 253, 254][i] + 36 + copy_answer(count, denied).len()
+    );
+    let resend = denied && !complete && count != 0;
+    if restart {
+        if resend {
+            resume_unanswered(s, id, expected);
+            return;
+        }
+        s.close_run().unwrap();
+        let mut reopened = over(image());
+        arm("open", 0);
+        open_existing(&mut reopened, id).unwrap();
+    } else {
+        arm("resume", 0);
+        let answer = s.execute(&r);
+        assert_eq!(
+            serde_json::to_vec(&answer).unwrap(),
+            copy_answer(count, denied && complete)
+        );
+    }
+    assert_eq!(sends(), usize::from(resend));
+    assert!(image()
+        .content(b"key-6b")
+        .unwrap()
+        .ends_with(&copy_answer(count, denied && complete)));
+    assert_eq!(
+        image().content(b"t").unwrap(),
+        if resend { &bytes[..] } else { expected }
+    );
 }
 #[test]
 fn lost_verifier() {
