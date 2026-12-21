@@ -528,7 +528,10 @@ requested, and writes `UNSTABLE`. An unstable write is durable only once a
 `ReplayError::VerifierChanged`, meaning the caller must retain the bytes for recovery.
 After proof that the write had no effect, replay discards the stale ticket
 and sends the caller's bytes again. On reopen, the previous writer's unanswered
-write is recorded as not applied after the same proof. The write itself issues no receipt and makes no aggregate
+write is recorded as not applied after the same proof. If that journal update
+returns an I/O error or loses its reply, the open fails and reports that the
+writer marker was retained. Another writer cannot take over while it is held.
+The write itself issues no receipt and makes no aggregate
 claim; `flush` is what reads this settled evidence and certifies the run-scoped
 barrier its receipt carries.
 
