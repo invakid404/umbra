@@ -224,8 +224,9 @@ fn cycle(transport: &mut dyn RawTransport, open: &OpenObject, deadline: Deadline
         return false;
     }
     // COMMITted unconditionally, even where the server reported a stability it
-    // did not owe a COMMIT for. The cycle being proven is the one every
-    // `WriteAt` performs, and the verifier comparison is the whole evidence.
+    // did not owe a COMMIT for. This checks the normal WRITE/COMMIT cycle
+    // by comparing verifiers. Recovery can instead use COMMIT and a
+    // matching readback.
     let Ok(committed) = transport.commit(open.handle(), 0, written.count, deadline) else {
         return false;
     };
