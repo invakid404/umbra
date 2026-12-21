@@ -846,6 +846,16 @@ impl Operations {
         #[cfg(test)]
         assert!(!crate::fake::point("unproved"));
         let committed = open.commit(&mut **transport, &**replay, &ticket, deadline);
+        #[cfg(test)]
+        if crate::fake::CASE.with(|c| c.borrow().crash_after_commit) {
+            assert!(matches!(
+                committed,
+                Err(crate::error::FacadeError::Replay(
+                    crate::error::ReplayError::VerifierChanged { .. }
+                ))
+            ));
+            panic!("crash after changed verifier");
+        }
         if let Err(error) = committed {
             // The WRITE landed in the server's volatile storage but its COMMIT did
             // not prove it stable. Record that as an *unproven* settlement so

@@ -529,6 +529,7 @@ impl FakeTransport {
                 current.ok_or_else(|| fail(Nfs4Status::NOFILEHANDLE))?;
                 #[cfg(test)]
                 {
+                    CASE.with(|c| c.borrow_mut().commits += 1);
                     if point("commit") {
                         return Err(fail(Nfs4Status::IO));
                     }
@@ -1504,6 +1505,8 @@ mod tests {
 #[derive(Default)]
 pub(crate) struct Cut {
     pub deny_copy: bool,
+    pub crash_after_commit: bool,
+    pub commits: usize,
     pub tag: &'static str,
     pub occurrence: usize,
     pub seen: usize,

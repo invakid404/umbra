@@ -1813,8 +1813,16 @@ impl Storage for NfsUserspaceStorage {
         binding.admitted_writer = Some(session.lease().writer_id.clone());
         self.serial = self.serial.saturating_add(1);
         self.operations = Some(operations);
+        let epoch = session.admitted().epoch();
         self.session = Some(session);
         for write in pending {
+            // A request of this epoch can still be presented with its bytes.
+            // Only a prior writer's unanswered request has lost its caller.
+            if write.context.run_id != request.run_id
+                || !matches!(write.context.writer_epoch,Some(old) if old.0<epoch.0)
+            {
+                continue;
+            }
             let result = self.observe_now("open_run", &write).and_then(|now| {
                 let (transport, owners, private) = self.journal_scope("open_run")?;
                 crate::journal::settle_unanswered(
@@ -1945,7 +1953,7 @@ impl Storage for NfsUserspaceStorage {
         self.preflight(operation, request)?;
         // R1-004: every supported mutation goes through the durable retry journal
         // before it reaches the wire. A recorded key is answered from its record
-        // and never re-dispatched; a fresh key has its exact request persisted as
+        // and never re-dispatched; a fresh key has its request identity persisted as
         // an intent first, so a lost reply can be reconciled from evidence rather
         // than by re-deriving the answer from the namespace as it stands now.
         //

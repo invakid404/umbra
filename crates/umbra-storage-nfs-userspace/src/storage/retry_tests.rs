@@ -1183,9 +1183,23 @@ fn lost_verifier() {
     for restart in [false, true] {
         let (mut s, id, r, bytes) = copy_row(1);
         arm("lost", 1);
-        let result = s.execute(&r);
+        if restart {
+            CASE.with(|c| c.borrow_mut().crash_after_commit = true);
+            let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r)))
+                .unwrap_err();
+            assert_eq!(
+                cut.downcast_ref::<&str>(),
+                Some(&"crash after changed verifier")
+            );
+            CASE.with(|c| c.borrow_mut().crash_after_commit = false);
+        } else {
+            assert_eq!(
+                s.execute(&r).unwrap_err().kind,
+                ErrorKind::StorageUnavailable
+            );
+        }
         assert!(fired());
-        assert_eq!(result.unwrap_err().kind, ErrorKind::StorageUnavailable);
+        assert_eq!(CASE.with(|c| c.borrow().commits), 1);
         assert_eq!(sends(), 1);
         assert!(image().content(b"key-6b").unwrap().ends_with(b"null"));
         assert_eq!(image().content(b"t").unwrap(), bytes[..64]);
@@ -1194,6 +1208,7 @@ fn lost_verifier() {
         } else {
             arm("resume", 0);
             assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(64));
+            assert_eq!(CASE.with(|c| c.borrow().commits), 1);
             assert_eq!(sends(), 1);
             assert_eq!(image().content(b"t").unwrap(), bytes);
         }

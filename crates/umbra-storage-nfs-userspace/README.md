@@ -525,8 +525,10 @@ A `WriteAt` records a durable intent through the replay facade before dispatch,
 reports the count and stability the server actually reached rather than the ones
 requested, and writes `UNSTABLE`. An unstable write is durable only once a
 `COMMIT` returns the verifier the `WRITE` did; a changed verifier is
-`ReplayError::VerifierChanged`, meaning the bytes must be rewritten from the
-retained payload. The write itself issues no receipt and makes no aggregate
+`ReplayError::VerifierChanged`, meaning the caller must retain the bytes for recovery.
+After proof that the write had no effect, replay discards the stale ticket
+and sends the caller's bytes again. On reopen, the previous writer's unanswered
+write is recorded as not applied after the same proof. The write itself issues no receipt and makes no aggregate
 claim; `flush` is what reads this settled evidence and certifies the run-scoped
 barrier its receipt carries.
 

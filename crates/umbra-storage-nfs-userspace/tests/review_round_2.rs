@@ -710,7 +710,7 @@ fn r2_010_a_record_larger_than_one_reply_round_trips() {
         config(),
         Box::new(ShortReads {
             inner: fake_server(),
-            cap: reply_cap,
+            cap: 128,
         }),
         Box::new(FakeReplayLog::default()),
     )
@@ -724,8 +724,7 @@ fn r2_010_a_record_larger_than_one_reply_round_trips() {
         ))
         .expect("create the target");
 
-    // Every byte encodes as at least two JSON characters, so this payload's
-    // record is comfortably past one reply while staying inside max_io_bytes.
+    // Keep the large write. Cap replies below the size of even an RJ3 intent.
     let advertised = storage
         .operations()
         .expect("a run is open")
@@ -744,7 +743,7 @@ fn r2_010_a_record_larger_than_one_reply_round_trips() {
     };
     let first = storage.execute(&request).expect("the large write succeeds");
 
-    // The record's JSON is larger than one reply; the retry must still find it.
+    // The retry must read the entire record across short replies.
     let retried = storage
         .execute(&request)
         .expect("an exact-key retry of a large record must be answered");
@@ -2228,7 +2227,7 @@ fn r3_001_a_corrupt_record_stops_the_run_and_keeps_its_bytes() {
     };
     let request = create_file(context, b"whatever.txt");
 
-    // Damaged bytes with no RJ2 header.
+    // Damaged bytes with no RJ3 header.
     let mut fake = seed_released_run(run_id, Some(0));
     let retries = walk(
         &mut fake,
@@ -2286,7 +2285,7 @@ fn r3_001_a_corrupt_record_stops_the_run_and_keeps_its_bytes() {
         .expect_err("a release over an unreadable journal must not be reported clean");
 }
 
-/// **R3-001.** An RJ2 intent with no evidence stops the run as well, not just
+/// **R3-001.** An RJ3 intent with no evidence stops the run as well, not just
 /// the one request that met it.
 #[test]
 fn r3_001_a_legacy_intent_stops_the_run() {
@@ -2325,7 +2324,7 @@ fn r3_001_a_legacy_intent_stops_the_run() {
 
     let stopped = storage
         .execute(&request)
-        .expect_err("an RJ2 intent with no evidence is not guessed");
+        .expect_err("an RJ3 intent with no evidence is not guessed");
     assert!(
         umbra_storage_nfs_userspace::journal::is_blocked(&stopped),
         "the stop is blocked-recoverable: {}",

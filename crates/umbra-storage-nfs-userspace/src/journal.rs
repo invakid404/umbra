@@ -1157,7 +1157,7 @@ pub(crate) fn check_versions(
             }
             let file = crate::anchor::descend_file(transport, &dir, &entry.name, deadline)?;
             let mut prefix = Vec::new();
-            while prefix.len() < 3 {
+            while prefix.len() < 3 || (collect && prefix.starts_with(b"RJ3")) {
                 let part = read_anonymous(
                     transport,
                     &file,
@@ -1178,21 +1178,15 @@ pub(crate) fn check_versions(
                     ));
                 }
                 prefix.extend(part.data);
+                if prefix.len() > MAX_RECORD_BYTES as usize {
+                    break;
+                }
                 if part.eof {
                     break;
                 }
             }
             check_version(&prefix, "open_run")?;
             if collect && prefix.starts_with(b"RJ3") {
-                if prefix.len() < 11
-                    || prefix.len()
-                        < 11 + u32::from_le_bytes(prefix[3..7].try_into().unwrap()) as usize
-                            + 36
-                            + 4
-                {
-                    prefix =
-                        read_record(transport, &dir, &entry.name, deadline)?.unwrap_or_default();
-                }
                 if let Ok((request, None)) = decode(&prefix, "open_run") {
                     if matches!(request.operation, StorageOperation::WriteAt { .. })
                         && key_name(&request.context.idempotency_key).as_bytes()
