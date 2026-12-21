@@ -317,7 +317,7 @@ pub fn lookup(
     Ok(Lookup::Interrupted(Box::new(recorded)))
 }
 
-/// A matching range proves the full write without using any answer bytes.
+/// Only a match read after COMMIT can settle a changed target without an answer.
 /// Keep the same parent and object checks as the replay decision below.
 fn applied_write(
     transport: &mut dyn RawTransport,
@@ -334,7 +334,8 @@ fn applied_write(
     ) else {
         return Ok(None);
     };
-    if before.identity != now.identity
+    if now.unchanged_from(&before)
+        || before.identity != now.identity
         || parent_identity(
             "the parent directory",
             recorded.parent,
@@ -346,6 +347,12 @@ fn applied_write(
     }
     // Both decode and identity produce a validated 36-byte write identity.
     let len = u32::from_le_bytes(expected[..4].try_into().unwrap());
+    if transport
+        .commit(pin.handle(), offset, len, deadline)
+        .is_err()
+    {
+        return Ok(None);
+    }
     let mut data = Vec::with_capacity(len as usize);
     while data.len() < len as usize {
         let Some(at) = offset.checked_add(data.len() as u64) else {

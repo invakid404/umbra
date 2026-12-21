@@ -537,6 +537,10 @@ impl FakeTransport {
                 #[cfg(test)]
                 {
                     CASE.with(|c| c.borrow_mut().commits += 1);
+                    if CASE.with(|c| c.borrow().change_on_commit) {
+                        // Make an earlier read stale: only a read after COMMIT sees this.
+                        self.objects[current.unwrap()].data.pop();
+                    }
                     if point("commit") {
                         return Err(fail(Nfs4Status::IO));
                     }
@@ -1524,6 +1528,7 @@ pub(crate) struct Cut {
     pub deny_copy: bool,
     pub crash_after_commit: bool,
     pub commits: usize,
+    pub change_on_commit: bool,
     pub tag: &'static str,
     pub occurrence: usize,
     pub seen: usize,

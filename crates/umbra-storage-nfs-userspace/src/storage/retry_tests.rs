@@ -566,16 +566,12 @@ fn faults_exact() {
         assert_eq!(sends(), first);
         let result = |v: umbra_core::Result<Resp>| v.map_err(|e| (e.kind, e.errno));
         let expected = |step| {
-            if ok {
+            if ok || (tag == "verifier" && step > 0) {
                 Ok(Resp::WriteAt(if step == 2 { 14 } else { count }))
             } else {
                 Err((
                     if tag == "verifier" {
-                        if step == 0 {
-                            ErrorKind::StorageUnavailable
-                        } else {
-                            ErrorKind::InvalidState
-                        }
+                        ErrorKind::StorageUnavailable
                     } else {
                         ErrorKind::Io
                     },
@@ -590,10 +586,11 @@ fn faults_exact() {
         assert_eq!(image().content(b"t").unwrap(), bytes);
         let next = ask(&s, id, "next", wr(bytes.len() as u64, 14));
         assert_eq!(result(s.execute(&next)), expected(2));
-        assert_eq!(sends(), usize::from(ok));
+        let continued = ok || tag == "verifier";
+        assert_eq!(sends(), usize::from(continued));
         assert_eq!(
             image().content(b"t").unwrap(),
-            vec![255; bytes.len() + if ok { 14 } else { 0 }]
+            vec![255; bytes.len() + if continued { 14 } else { 0 }]
         );
         checked += 1;
     }
@@ -835,7 +832,7 @@ fn write_lengths() {
             stop(&mut s, &r, "record", k);
             arm("again", 0);
             assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(n as u32));
-            assert_eq!(sends(), usize::from(k == 3 && n != 0));
+            assert_eq!(sends(), usize::from(k == 3));
             assert_eq!(image().content(b"t").unwrap(), vec![255; 512 + n]);
         }
     }
@@ -945,11 +942,7 @@ fn copy_boundaries() {
                 }
                 arm("again", 0);
                 let a = s.execute(&r);
-                if tag == "unproved" {
-                    assert_eq!(a.unwrap_err().kind, ErrorKind::InvalidState);
-                } else {
-                    assert_eq!(a.unwrap(), Resp::WriteAt((bytes.len() - 64 * i) as u32));
-                }
+                assert_eq!(a.unwrap(), Resp::WriteAt((bytes.len() - 64 * i) as u32));
                 assert_eq!(sends(), usize::from(!landed));
                 assert_eq!(image().content(b"t").unwrap(), bytes);
             }
@@ -1000,16 +993,12 @@ fn copy_faults() {
             assert_eq!(sends(), first);
             let result = |v: umbra_core::Result<Resp>| v.map_err(|e| (e.kind, e.errno));
             let expected = |step| {
-                if ok {
+                if ok || (tag == "verifier" && step > 0) {
                     Ok(Resp::WriteAt(if step == 2 { 14 } else { count }))
                 } else {
                     Err((
                         if tag == "verifier" {
-                            if step == 0 {
-                                ErrorKind::StorageUnavailable
-                            } else {
-                                ErrorKind::InvalidState
-                            }
+                            ErrorKind::StorageUnavailable
                         } else {
                             ErrorKind::Io
                         },
@@ -1024,10 +1013,11 @@ fn copy_faults() {
             assert_eq!(image().content(b"t").unwrap(), bytes);
             let next = ask(&s, id, "next", wr(bytes.len() as u64, 14));
             assert_eq!(result(s.execute(&next)), expected(2));
-            assert_eq!(sends(), usize::from(ok));
+            let continued = ok || tag == "verifier";
+            assert_eq!(sends(), usize::from(continued));
             assert_eq!(
                 image().content(b"t").unwrap(),
-                [bytes.clone(), vec![255; if ok { 14 } else { 0 }]].concat()
+                [bytes.clone(), vec![255; if continued { 14 } else { 0 }]].concat()
             );
             checked += 1;
         }
@@ -1126,6 +1116,7 @@ fn resume_unanswered(mut s: NfsUserspaceStorage, id: RunId, prefix: &[u8]) {
     arm("open", 0);
     open_existing(&mut reopened, id).unwrap();
     assert_eq!(sends(), 0);
+    assert_eq!(CASE.with(|c| c.borrow().commits), 0);
     let record = image().content(b"key-6b").unwrap();
     assert!(String::from_utf8_lossy(&record).contains("write was not applied"));
     assert_eq!(image().content(b"t").unwrap(), prefix);
@@ -1168,23 +1159,31 @@ fn reopen_settlement() {
 
 #[test]
 fn physical_copy() {
-    for restart in [false, true] {
-        let (mut s, id, r, bytes) = copy_len(2, 31);
-        stop(&mut s, &r, "effect", 1);
-        assert_eq!(image().content(b"t").unwrap(), bytes);
-        if restart {
-            s.close_run().unwrap();
-            let mut reopened = over(image());
-            arm("commit", 1);
-            open_existing(&mut reopened, id).unwrap();
-            assert!(image().content(b"key-6b").unwrap().ends_with(b"null"));
-        } else {
-            arm("commit", 1);
-            assert_eq!(s.execute(&r).unwrap_err().kind, ErrorKind::InvalidState);
+    for partial in [false, true] {
+        for restart in [false, true] {
+            let (mut s, id, r, bytes) = copy_len(2, 31);
+            stop(&mut s, &r, "effect", 1);
+            assert_eq!(image().content(b"t").unwrap(), bytes);
+            if restart {
+                s.close_run().unwrap();
+                let mut reopened = over(image());
+                arm(if partial { "partial" } else { "commit" }, 1);
+                CASE.with(|c| c.borrow_mut().change_on_commit = partial);
+                open_existing(&mut reopened, id).unwrap();
+                assert!(image().content(b"key-6b").unwrap().ends_with(b"null"));
+            } else {
+                arm(if partial { "partial" } else { "commit" }, 1);
+                CASE.with(|c| c.borrow_mut().change_on_commit = partial);
+                assert_eq!(s.execute(&r).unwrap_err().kind, ErrorKind::InvalidState);
+            }
+            assert_eq!(fired(), !partial);
+            assert_eq!(CASE.with(|c| c.borrow().commits), 1);
+            assert_eq!(sends(), 0);
+            assert_eq!(
+                image().content(b"t").unwrap(),
+                bytes[..bytes.len() - usize::from(partial)]
+            );
         }
-        assert!(fired());
-        assert_eq!(sends(), 0);
-        assert_eq!(image().content(b"t").unwrap(), bytes);
     }
     // Exercise the original failure separately so all six results are visible.
     let mut failures = Vec::new();
@@ -1199,13 +1198,15 @@ fn physical_copy() {
         failures.is_empty(),
         "cut 302 failed (count, restart): {failures:?}"
     );
-    for (i, count) in [(0, 64), (1, 64), (2, 27), (2, 0), (2, 35)] {
-        for denied in [false, true] {
-            let answer = copy_answer(count, denied);
-            let end = [252, 253, 254][i] + 36 + answer.len();
-            for n in 0..=end {
-                for restart in [false, true] {
-                    answer_cut(i, count, denied, n, restart);
+    for i in 0..3 {
+        for count in [0, 27, 31, 35, 64] {
+            for denied in [false, true] {
+                let answer = copy_answer(count, denied);
+                let end = [252, 253, 254][i] + 36 + answer.len();
+                for n in 0..=end {
+                    for restart in [false, true] {
+                        answer_cut(i, count, denied, n, restart);
+                    }
                 }
             }
         }
@@ -1249,7 +1250,7 @@ fn answer_cut(i: usize, count: usize, denied: bool, n: usize, restart: bool) {
         complete,
         n == [252, 253, 254][i] + 36 + copy_answer(count, denied).len()
     );
-    let resend = denied && !complete && count != 0;
+    let resend = denied && !complete;
     if restart {
         if resend {
             resume_unanswered(s, id, expected);
@@ -1267,6 +1268,7 @@ fn answer_cut(i: usize, count: usize, denied: bool, n: usize, restart: bool) {
             copy_answer(count, denied && complete)
         );
     }
+    assert_eq!(CASE.with(|c| c.borrow().commits), usize::from(!complete));
     assert_eq!(sends(), usize::from(resend));
     assert!(image()
         .content(b"key-6b")
