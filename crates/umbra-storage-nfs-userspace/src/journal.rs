@@ -1578,6 +1578,14 @@ fn write_whole(
                     deadline,
                 )
                 .map_err(|error| error.to_umbra(operation))?;
+            #[cfg(test)]
+            assert!(
+                !crate::fake::CASE.with(|c| {
+                    let v = c.borrow();
+                    v.tag == "tear" && v.fired
+                }),
+                "stop during replacement"
+            );
             if reply.count == 0 {
                 // No progress and no error: looping forever is not an answer.
                 return Err(UmbraError::new(
@@ -1591,14 +1599,6 @@ fn write_whole(
                 ));
             }
             written += reply.count as usize;
-            #[cfg(test)]
-            assert!(
-                !crate::fake::CASE.with(|c| {
-                    let v = c.borrow();
-                    v.tag == "tear" && v.fired
-                }),
-                "stop during replacement"
-            );
         }
         let truncate = AttrValues {
             size: Some(size as u64),

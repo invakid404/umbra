@@ -612,6 +612,26 @@ fn routed_retry_damage() {
     let r = ask(&s, id, "k", wr(512, 31));
     stop(&mut s, &r, "record", 3);
     let len = image().content(b"key-6b").unwrap().len();
+    // A cut while creating the intent precedes dispatch. The scan must
+    // still allow unrelated work even if only part of the header exists.
+    for n in [0, 1, 5, 11, 40, len - 5, len - 1] {
+        let (mut s, id) = seeded();
+        let r = ask(&s, id, "k", wr(512, 31));
+        arm("tear", 3);
+        CASE.with(|c| c.borrow_mut().tear = n);
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r)));
+        assert!(cut.is_err() && fired());
+        assert_eq!(sends(), 0);
+        assert_eq!(image().content(b"key-6b").unwrap().len(), n);
+        s.close_run().unwrap();
+        let mut next = over(image());
+        arm("open", 0);
+        open_existing(&mut next, id).unwrap();
+        assert_eq!(sends(), 0);
+        assert_eq!(CASE.with(|c| c.borrow().commits), 0);
+        let fresh = ask(&next, id, "fresh", wr(512, 1));
+        assert_eq!(next.execute(&fresh).unwrap(), Resp::WriteAt(1));
+    }
     for n in [1, 11, len - 4, len - 3, len - 2, len - 1, len, len + 1] {
         let (mut s, id) = seeded();
         let r = ask(&s, id, "k", wr(512, 31));
@@ -1196,7 +1216,14 @@ fn physical_copy() {
             } else if fault == "partial" {
                 assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(31));
             } else {
-                assert!(s.execute(&r).is_err());
+                let kind = if fault == "readback" {
+                    ErrorKind::Denied
+                } else {
+                    ErrorKind::Io
+                };
+                assert_eq!(s.execute(&r).unwrap_err().kind, kind);
+                let next = ask(&s, id, "more", wr(159, 1));
+                assert!(s.execute(&next).is_err());
             }
             let resend = !restart && fault == "partial";
             assert_eq!(
