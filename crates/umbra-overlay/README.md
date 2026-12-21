@@ -28,7 +28,8 @@ boundary wins; the only production selection rule is filesystem type `devfs`.
 `LocalHost` carries the original operation and resolved operands to the supervisor
 without preparation, storage mutation or journaling. Resume captures new mount
 facts and has no delegated device work to replay. Routed runs select a single resolved devfs
-character device, excluding paths relative to a directory descriptor. The native
+character device, excluding paths relative to a directory descriptor. The
+initial open walk can reuse exact store misses but always selects the device anew. The native
 operation uses the resolved name, so changing the original link cannot redirect it.
 The other supported open is literal `/dev/fd/N` with `open` or
 `openat(AT_FDCWD, ...)`. N must be decimal without leading zeros (except `0`)
@@ -140,7 +141,8 @@ new resolutions are blocked while a transaction is pending.
   and return bytes; bulk attribute reads return a record count.
   A fresh routed NFS refill uses the last listed entry for each visible name,
   with store entries taking precedence. Once the parent chain tests clear,
-  this merge checks only each base child's own hidden marker. Store files
+  this merge needs only each base child's own hidden marker. A proven clear
+  marker can answer again until the next possible name change. Store files
   still go through the logical
   link index. A later replacement does not change the saved kind, identity or
   file link count, even for a bulk read through a duplicate. Directories have
@@ -410,11 +412,18 @@ Refusals rather than wrong answers, in every case the engine cannot represent:
   attribute bitmap is the layout of the reply, but a descriptor umbra does not
   own is none of umbra's business, and refusing before that test regressed
   `ls -l` on the rewrite-backed registries from exit 0 to a stopped run.
-- Within one routed NFS name walk, the overlay reuses store lookups and
-  remembers which prefixes had no hidden marker. A store hit alone says
-  nothing about the marker. Following a link clears both sets of results,
-  and neither survives the walk. Base checks still run. The separate final
-  lookup can skip its store checks only for the consecutive read above. Each listing continuation checks the binding again.
+- Following a link drops the current walk's results and restarts on the
+  target. A routed NFS `Open` or `ReadDir` can still use an exact store miss
+  for a name reached there. The overlay remembers absent shadow paths and
+  absent whiteout markers separately. A shadow hit says nothing about a
+  marker. It retains no object or base answer across calls. Each listing
+  continuation checks the binding again.
+- This reuse requires a routed request, routed working directories, a root
+  without a physical path and the same run, view, writer and name generation.
+  It covers resolution and the matching nonmutating open's identity lookup.
+  Every potentially mutating prepare clears the set before effects, even if
+  it fails or aborts. The set skips the root and keys over 4096 bytes and
+  clears before inserting a new miss when it holds 4096 entries.
 - Routed NFS close uses the binding even after rename, replacement or removal.
   Only successful commit retires it. Read, seek and fstat reuse a successful
   absolute path walk for the same task, image, descriptor, object, root and
@@ -1056,6 +1065,12 @@ executable regular-file MVP, not complete POSIX coverage.
 
 <!-- memoria:section id="validation" files="src/engine/tests.rs src/engine/tests/**" guidance="../../docs/guides/reviewing-test-sections.md" -->
 ## Validation
+
+`cargo test -p umbra-overlay --lib -- prefix_` uses the in-process fixture.
+Repeated routed opens and listings must recheck the base but issue no store
+stats for already proven misses. The tests cover the root, links, capacity,
+empty listings, short buffers, changes and aborts. Local and mounted modes
+must keep their original work on a second lookup.
 
 `cargo test -p umbra-overlay --lib routed_copy_` uses controlled storage and
 provider frames. For the 16 MiB pattern the framed write requests must total

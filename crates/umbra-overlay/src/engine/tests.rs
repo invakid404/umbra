@@ -425,6 +425,13 @@ impl Storage for Recorder {
     }
     fn execute(&mut self, request: &StorageRequest) -> Result<StorageResponse> {
         STORE_REQUESTS.with(|n| n.set(n.get() + 1));
+        if let StorageOperation::Stat { path } = &request.operation {
+            PREFIX_STATS.with_borrow_mut(|stats| {
+                if let Some(stats) = stats {
+                    stats.push(path.clone())
+                }
+            });
+        }
         let mode = PACE.with(|v| v.borrow().0);
         if !mode.is_empty() {
             match &request.operation {
@@ -12325,4 +12332,325 @@ fn routed_base_read_work() {
         assert!(after > 0, "{event}");
     }
     assert!(failures.is_empty(), "unexpected store work: {failures:?}");
+}
+
+thread_local! {static PREFIX_STATS:std::cell::RefCell<Option<Vec<StoragePath>>>=const{std::cell::RefCell::new(None)};}
+
+fn prefix_request(f: &mut Fixture) {
+    f.overlay
+        .set_routed_request(RoutedRequest {
+            descriptor: Some(Ok(TracedFd(8))),
+            ..Default::default()
+        })
+        .unwrap();
+}
+fn prefix_work(f: &mut Fixture, op: &FsOp) -> (ResolvedAction, Vec<StoragePath>, usize) {
+    prefix_request(f);
+    PREFIX_STATS.replace(Some(vec![]));
+    take_requests();
+    let action = f.overlay.resolve(&f.process, op).unwrap();
+    if let ResolvedAction::Emulate(answer) = &action {
+        let id = OperationId(Uuid::new_v4());
+        f.overlay.prepare(id, &action).unwrap();
+        f.overlay.observe_result(id, &answer.outcome).unwrap();
+        f.overlay.commit(id).unwrap();
+    }
+    let stats = PREFIX_STATS.take().unwrap();
+    (action, stats, take_requests().1)
+}
+fn prefix_open(path: &[u8]) -> FsOp {
+    open(
+        path,
+        OpenFlags {
+            read: true,
+            ..Default::default()
+        },
+    )
+}
+fn prefix_repeat(f: &mut Fixture, op: &FsOp) -> usize {
+    let (a, cold, base) = prefix_work(f, op);
+    let (b, warm, fresh) = prefix_work(f, op);
+    assert!(matches!(a, ResolvedAction::Emulate(_)) && matches!(b, ResolvedAction::Emulate(_)));
+    assert!(base > 0 && fresh > 0);
+    let components =
+        |stats: &[StoragePath]| stats.iter().filter(|p| !p.as_bytes().is_empty()).count();
+    println!(
+        "routed: cold={} warm={} base={base}/{fresh}",
+        components(&cold),
+        components(&warm)
+    );
+    assert!(components(&cold) > 0);
+    components(&warm)
+}
+#[test]
+fn routed_open_prefix_work() {
+    let mut f = descriptor_fixture(true);
+    for _ in 0..2 {
+        let (a, stats, _) = prefix_work(&mut f, &prefix_open(b"/"));
+        assert!(matches!(a, ResolvedAction::Emulate(_)));
+        assert!(!stats.is_empty() && stats.iter().all(|p| p.as_bytes().is_empty()));
+    }
+    fs::create_dir(f.base_root.join("dir")).unwrap();
+    fs::write(f.base_root.join("dir/file"), b"x").unwrap();
+    prefix_request(&mut f);
+    f.run(&symlink(b"link", b"dir"));
+    let link = prefix_open(b"/link/file");
+    let mut repeated = 0;
+    for first in [true, false] {
+        let (answer, stats, base) = prefix_work(&mut f, &link);
+        assert!(matches!(answer, ResolvedAction::Emulate(_)) && base > 0);
+        assert!(stats.contains(&root(b"link").unwrap()));
+        let n = stats.iter().filter(|p| p.as_bytes() == b"dir/file").count();
+        println!("routed: link first={first} target checks={n}");
+        if first {
+            assert!(n > 0);
+        } else {
+            repeated += n;
+        }
+    }
+    let a = prefix_open(b"/a");
+    repeated += prefix_repeat(&mut f, &a);
+    for i in 0..2049 {
+        let (answer, _, _) = prefix_work(&mut f, &prefix_open(format!("/missing{i}").as_bytes()));
+        assert_eq!(answer, ResolvedAction::Deny(Errno::ENOENT));
+    }
+    repeated += prefix_repeat(&mut f, &a);
+    assert_eq!(repeated, 0);
+}
+#[test]
+fn routed_listing_prefix_work() {
+    let mut f = descriptor_fixture(true);
+    fs::create_dir(f.base_root.join("empty")).unwrap();
+    let fd = TracedFd(3);
+    let state = f.process.fds.get_mut(&fd).unwrap();
+    state.logical_path = Some(bytes(b"/empty"));
+    state.object = f
+        .overlay
+        .lookup(&root(b"empty").unwrap())
+        .unwrap()
+        .0
+        .object_id;
+    f.overlay
+        .set_directory_encoder(Box::new(RefusingDirectoryEncoder(Some(Errno(34)))))
+        .unwrap();
+    let (answer, cold, _) = prefix_work(&mut f, &FsOp::ReadDir { fd, max_bytes: 1 });
+    assert_eq!(answer, ResolvedAction::Deny(Errno(34)));
+    assert!(cold.contains(&root(b"empty").unwrap()));
+    f.overlay.directory_encoder = Some(Box::new(PaceEncoder(Default::default())));
+    let op = FsOp::ReadDir { fd, max_bytes: 128 };
+    let mut repeated = 0;
+    for name in [".", "..", "", ""] {
+        let (ResolvedAction::Emulate(answer), stats, base) = prefix_work(&mut f, &op) else {
+            panic!()
+        };
+        assert_eq!(
+            answer
+                .memory_writes
+                .first()
+                .map_or(&[][..], |w| w.bytes.as_slice()),
+            name.as_bytes()
+        );
+        assert!(base > 0);
+        repeated += stats.iter().filter(|p| !p.as_bytes().is_empty()).count();
+    }
+    let mut f = descriptor_fixture(true);
+    f.overlay
+        .set_directory_encoder(Box::new(PaceEncoder(Default::default())))
+        .unwrap();
+    let marker = Overlay::marker(&root(b"a").unwrap()).unwrap();
+    for first in [true, false] {
+        f.overlay.directories.clear();
+        let (_, stats, _) = prefix_work(&mut f, &op);
+        let n = stats.iter().filter(|p| **p == marker).count();
+        if first {
+            assert!(n > 0);
+        } else {
+            repeated += n;
+        }
+    }
+    println!("routed: repeated listing checks={repeated}");
+    assert_eq!(repeated, 0);
+}
+#[test]
+fn routed_prefix_modes() {
+    for (physical, chdir) in [(true, false), (true, true), (false, false)] {
+        let mut f = descriptor_fixture(chdir);
+        if physical {
+            f.overlay
+                .config
+                .as_mut()
+                .unwrap()
+                .binding
+                .root
+                .physical_path = Some(bytes(f.shadow_root.as_os_str().as_bytes()));
+        }
+        f.overlay
+            .set_directory_encoder(Box::new(PaceEncoder(Default::default())))
+            .unwrap();
+        for op in [
+            prefix_open(b"/a"),
+            FsOp::ReadDir {
+                fd: TracedFd(3),
+                max_bytes: 128,
+            },
+        ] {
+            let mut first = None;
+            for _ in 0..2 {
+                prefix_request(&mut f);
+                take_requests();
+                let a = f.overlay.resolve(&f.process, &op).unwrap();
+                let work = take_requests();
+                assert!(work.0 > 0);
+                assert_eq!(first.get_or_insert((a.clone(), work)), &(a, work));
+            }
+        }
+    }
+}
+#[test]
+fn routed_prefix_invalidation() {
+    let mut f = descriptor_fixture(true);
+    let a = prefix_open(b"/a");
+    let cold = |f: &mut Fixture| assert!(prefix_work(f, &a).1.contains(&root(b"a").unwrap()));
+    cold(&mut f);
+    f.overlay.config.as_mut().unwrap().lease.writer_id = WriterId("other".into());
+    cold(&mut f);
+    f.overlay.config.as_mut().unwrap().lease.writer_id = WriterId("test".into());
+    f.overlay.set_routed_chdir(false);
+    f.overlay.set_routed_chdir(true);
+    cold(&mut f);
+    let create = open(
+        b"/new",
+        OpenFlags {
+            create: true,
+            write: true,
+            ..Default::default()
+        },
+    );
+    f.overlay.name_generation = u64::MAX;
+    prefix_request(&mut f);
+    let p = f.prepare(&create);
+    assert_eq!(f.overlay.name_generation, 0);
+    assert_eq!(
+        f.overlay.resolve(&f.process, &a).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    f.observe_emulated_refusal(Errno(14));
+    f.overlay
+        .abort(p.operation_id, &AbortReason::KernelRefused(Errno(14)))
+        .unwrap();
+    cold(&mut f);
+    prefix_request(&mut f);
+    let action = f
+        .overlay
+        .resolve(
+            &f.process,
+            &open(
+                b"/a",
+                OpenFlags {
+                    write: true,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+    f.log.lock().unwrap().fail_prepare = true;
+    assert_eq!(
+        f.overlay
+            .prepare(OperationId(Uuid::new_v4()), &action)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Io
+    );
+    assert_eq!(
+        f.overlay.resolve(&f.process, &a).unwrap_err().kind,
+        ErrorKind::InvalidState
+    );
+    let mut f = descriptor_fixture(true);
+    cold(&mut f);
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    f.overlay
+        .set_directory_encoder(Box::new(PaceEncoder(listed.clone())))
+        .unwrap();
+    for op in [
+        create,
+        open(
+            b"/a",
+            OpenFlags {
+                write: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let (answer, _, _) = prefix_work(&mut f, &op);
+        assert!(matches!(answer, ResolvedAction::Emulate(_)));
+        let FsOp::Open { path, .. } = op else {
+            unreachable!()
+        };
+        if path.as_bytes() == b"/new" {
+            prefix_work(
+                &mut f,
+                &FsOp::ReadDir {
+                    fd: TracedFd(3),
+                    max_bytes: 128,
+                },
+            );
+            assert!(listed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.name.as_bytes() == b"new"));
+        }
+        let (answer, stats, _) = prefix_work(&mut f, &prefix_open(path.as_bytes()));
+        assert!(matches!(answer, ResolvedAction::Emulate(_)));
+        assert!(stats.contains(&root(&path.as_bytes()[1..]).unwrap()));
+        assert!(f
+            .shadow_root
+            .join(native(&bytes(&path.as_bytes()[1..])))
+            .exists());
+    }
+    let mut f = descriptor_fixture(true);
+    fs::create_dir(f.base_root.join("dir")).unwrap();
+    fs::write(f.base_root.join("dir/c"), b"x").unwrap();
+    let child = prefix_open(b"/dir/c");
+    prefix_work(&mut f, &child);
+    prefix_request(&mut f);
+    f.run(&unlink(b"/dir/c"));
+    assert_eq!(
+        prefix_work(&mut f, &child).0,
+        ResolvedAction::Deny(Errno::ENOENT)
+    );
+    prefix_request(&mut f);
+    f.run(&rmdir(b"/dir"));
+    assert_eq!(
+        prefix_work(&mut f, &child).0,
+        ResolvedAction::Deny(Errno::ENOENT)
+    );
+    cold(&mut f);
+    prefix_request(&mut f);
+    let action = f
+        .overlay
+        .resolve(&f.process, &rename(b"/a", b"/b"))
+        .unwrap();
+    assert_eq!(action, ResolvedAction::Deny(Errno(45)));
+    // Exercise both names through the same engine's rewrite-capable binding.
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = Some(bytes(f.shadow_root.as_os_str().as_bytes()));
+    f.run(&rename(b"/a", b"/b"));
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    assert_eq!(
+        prefix_work(&mut f, &a).0,
+        ResolvedAction::Deny(Errno::ENOENT)
+    );
+    assert_eq!(fs::read(f.shadow_root.join("b")).unwrap(), b"a");
 }

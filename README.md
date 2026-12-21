@@ -105,6 +105,10 @@ comparisons to pass and print their individual `checked=1` markers.
 It requires the same evidence for descriptor identity and work: both close
 entries submit no storage requests, and repeated reads, seeks and stats on
 a stable descriptor skip the name walk.
+Proof 1 counts storage requests and bytes for repeated opens and listings.
+Routed NFS runs can reuse absent store names and clear whiteout markers
+until a possible name change. A second process checks visibility through
+fresh opens and listings after a child changes names.
 Proof 1 also compares native and routed base reads. Consecutive pieces on
 one open can skip the store lookup. The next read after a child writes
 must return the child's bytes while the host file stays intact.

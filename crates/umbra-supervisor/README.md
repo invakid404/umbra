@@ -492,14 +492,19 @@ accounts for children. Neither form of spawn gets this repair. If the new
 image lacks the interposer, the loaded-image check stops the run.
 
 Proof 1 enables `descriptor-work` for the CLI and the raw storage provider.
-The supervisor marks entry, prepare, exit, commit and writer renewal in the
-test's `UMBRA_DESCRIPTOR_WORK` file. The test joins stops by operation ID
+The supervisor marks entry, open path bytes, prepare, exit, commit and writer
+renewal in the test's `UMBRA_DESCRIPTOR_WORK` file. The test joins stops by operation ID
 and excludes renewals when counting provider registrations.
 For base reads, event boundaries include the work before resolution and
 after commit but exclude the poll between entry and return.
 For directory listings the overlay also marks the child marker loop and
 the interval from binding to selection of a committed cursor. The listing
 tests count registrations in those intervals, excluding renewals.
+For opens and listings the prefix tests count storage sends, both frame
+directions and NFS registrations from resolution through prepare. Each
+prepared ID must reach exit and commit once. The overlay can reuse exact
+store misses while this supervisor remains the writer and no operation
+has prepared a possible name change.
 
 **The ordering contract a shared position depends on.** A routed operation reads
 the position at its entry and advances it at its exit, after the outcome is
