@@ -13,7 +13,7 @@ struct Observed {
     retire_calls: usize,
     fail_retire: bool,
     fail_after_remove: bool,
-    replaced: bool,
+    name_changed: bool,
     proof: Vec<&'static str>,
 }
 struct Watching {
@@ -283,7 +283,12 @@ impl RawTransport for LoseSettlement {
             .set_write_cap(if self.short && target { Some(3) } else { None });
         let proof = if target {
             Some("data")
-        } else if selected {
+        } else if selected
+            || matches!(self.fault, Fault::Replace | Fault::RenameAway)
+                && call.ops.iter().any(|op| {
+                    matches!(op, Nfs4Op::Write { data, .. } if data.starts_with(b"RJ3"))
+                })
+        {
             Some("answer")
         } else {
             call.ops.iter().find_map(|op| match op {
@@ -304,10 +309,36 @@ impl RawTransport for LoseSettlement {
             })
         };
         let result = self.inner.submit(call, deadline);
-        if proof == Some("read") && matches!(self.fault, Fault::Replace) {
+        if proof == Some("read") && matches!(self.fault, Fault::Replace | Fault::RenameAway) {
             let parent = walk_fake_root(&mut self.inner, self.run);
             let original = walk(&mut self.inner, self.run, &[b"root", b"out"]);
-            self.inner.insert_file(&parent, b"out", b"other".to_vec());
+            if matches!(self.fault, Fault::RenameAway) {
+                let reply = self
+                    .inner
+                    .submit(
+                        Compound::new(
+                            *b"rename",
+                            vec![
+                                Nfs4Op::PutFh(parent.clone()),
+                                Nfs4Op::SaveFh,
+                                Nfs4Op::PutFh(parent),
+                                Nfs4Op::Rename {
+                                    old_name: name(b"out"),
+                                    new_name: name(b"moved"),
+                                },
+                            ],
+                        ),
+                        deadline,
+                    )
+                    .unwrap();
+                assert!(reply.failure.is_none());
+                assert_eq!(
+                    walk(&mut self.inner, self.run, &[b"root", b"moved"]),
+                    original
+                );
+            } else {
+                self.inner.insert_file(&parent, b"out", b"other".to_vec());
+            }
             assert_eq!(
                 self.inner
                     .read(&original, Stateid::ANONYMOUS, 0, 6, deadline)
@@ -315,13 +346,14 @@ impl RawTransport for LoseSettlement {
                     .data,
                 [42; 3]
             );
-            self.observed.lock().unwrap().replaced = true;
+            self.observed.lock().unwrap().name_changed = true;
         }
         if let Some(step) = proof {
             self.observed.lock().unwrap().proof.push(step);
         }
         let mut armed = self.armed.lock().unwrap();
-        if (selected || target && matches!(self.fault, Fault::Data | Fault::Replace))
+        if (selected
+            || target && matches!(self.fault, Fault::Data | Fault::Replace | Fault::RenameAway))
             && *armed
             && result.is_ok()
         {
@@ -360,6 +392,10 @@ fn lost_short_reply_refuses_replacement_after_readback() {
     interrupted_settlement(true, Fault::Replace);
 }
 #[test]
+fn lost_short_reply_refuses_missing_name_after_readback() {
+    interrupted_settlement(true, Fault::RenameAway);
+}
+#[test]
 fn fix_196_unpersisted_settlement_requires_recovery_proof() {
     for fault in [Fault::Missing, Fault::Damage, Fault::Data] {
         interrupted_settlement(false, fault);
@@ -372,6 +408,7 @@ enum Fault {
     Damage,
     Data,
     Replace,
+    RenameAway,
 }
 fn interrupted_settlement(short: bool, fault: Fault) {
     let run = fresh_run();
@@ -425,9 +462,9 @@ fn interrupted_settlement(short: bool, fault: Fault) {
         assert_eq!((o.records, o.retire_calls), (1, 0));
         return;
     }
-    if matches!(fault, Fault::Replace) {
+    if matches!(fault, Fault::Replace | Fault::RenameAway) {
         let answer = storage.execute(&request);
-        assert!(observed.lock().unwrap().replaced);
+        assert!(observed.lock().unwrap().name_changed);
         assert_eq!(observed.lock().unwrap().proof, ["commit", "read"]);
         assert_eq!(answer.unwrap_err().kind, ErrorKind::StorageUnavailable);
         assert!(storage.execute(&request).is_err());
