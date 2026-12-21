@@ -829,3 +829,19 @@ fn version_stops_replay() {
     assert!(s.admission().is_some());
     assert_eq!(sends(), 0);
 }
+
+#[test]
+fn write_lengths() {
+    for n in [0, 7, umbra_core::MAX_IO_BYTES - 4] {
+        for k in [3, 4] {
+            let (mut s, id) = seeded();
+            let r = ask(&s, id, "k", wr(512, n));
+            stop(&mut s, &r, "record", k);
+            arm("again", 0);
+            assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(n as u32));
+            assert_eq!(sends(), usize::from(k == 3));
+            assert_eq!(image().content(b"t").unwrap(), vec![255; 512 + n]);
+        }
+    }
+    println!("routed: empty short full pending settled");
+}

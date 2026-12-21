@@ -1643,6 +1643,10 @@ jobs:
             cargo test -p "$package" "${target[@]}" -- "$@" --exact --show-output --test-threads=1 | tee "$output"
             for name in "$@"; do grep -Fx "test $name ... ok" "$output"; done
           }
+          exact umbra-storage-nfs-userspace --features transport-raw --lib -- storage::retry_tests::write_lengths
+          grep -Fx 'routed: empty short full pending settled' "$output"
+          exact umbra-storage-nfs-userspace --features transport-raw --lib -- transport::raw::copy_work::copy_store_work
+          grep -Ex 'routed: direct bytes=16777216 eof=0 data=17 records=68 calls=833 journal_writes=68 journal_bytes=[1-9][0-9]*' "$output"
           exact umbra-storage-nfs-userspace --features transport-raw --lib -- \
             transport::raw::copy_work::{routed_retry_work,routed_copy_requests_and_inflight} \
             journal::{amend_bytes,amend_all_prefixes} \

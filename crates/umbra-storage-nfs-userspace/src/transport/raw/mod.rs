@@ -320,6 +320,22 @@ impl RawTransport for LibnfsRawTransport {
         // was ever registered, so there is nothing to retire.
         let arena = args::CallArena::build(&call, &self.limits)?;
         let slot = self.pump.dispatch(arena, self.limits.max_reply_bytes)?;
+        #[cfg(test)]
+        for op in &call.ops {
+            if let crate::transport::Nfs4Op::Write {
+                stability, data, ..
+            } = op
+            {
+                copy_work::WRITES.with(|v| {
+                    if let Some(list) = v.borrow_mut().as_mut() {
+                        list.push((
+                            *stability == crate::transport::Stability::FileSync,
+                            data.len(),
+                        ));
+                    }
+                });
+            }
+        }
         let id = slot.id;
         let token = CallToken::new(NonZeroU64::new(id).expect("call ids start at one"));
         self.inflight.insert(id, slot);
@@ -858,6 +874,7 @@ mod copy_work {
 
     type Event = (u64, usize, &'static str);
     thread_local! {
+        pub(super) static WRITES:std::cell::RefCell<Option<Vec<(bool,usize)>>> =const{std::cell::RefCell::new(None)};
         static EVENTS: std::cell::RefCell<Option<Vec<Event>>> = const { std::cell::RefCell::new(None) };
     }
 
@@ -937,6 +954,71 @@ mod copy_work {
             )
             .unwrap();
         (storage, file, context)
+    }
+    #[test]
+    fn copy_store_work() {
+        let Ok(address) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
+            return;
+        };
+        let (mut storage, file, context) = copy_target(&address);
+        let chunk = storage.capabilities().max_io_bytes as usize;
+        let input: Vec<u8> = (0..16 * 1048576usize)
+            .map(|i| (i.wrapping_mul(37) ^ (i >> 12) ^ (i >> 20)) as u8)
+            .collect();
+        let mut bytes = 0;
+        let mut calls = 0;
+        let mut writes = 0;
+        let mut records = 0;
+        for (i, b) in input.chunks(chunk).enumerate() {
+            WRITES.with(|v| v.replace(Some(vec![])));
+            EVENTS.with(|e| e.replace(Some(Vec::new())));
+            crate::journal::WORK.with(|w| w.borrow_mut().clear());
+            assert_eq!(
+                storage
+                    .write_at(&context(), &file, (i * chunk) as u64, b)
+                    .unwrap(),
+                b.len()
+            );
+            let events = EVENTS.with(|e| e.take().unwrap());
+            assert_eq!(events.len(), 147);
+            calls += events.len() / 3;
+            let sizes = crate::journal::WORK.with(|w| w.take());
+            assert_eq!(sizes.len(), 4);
+            records += sizes.len();
+            let wire = WRITES.with(|v| v.take().unwrap());
+            let (j, d): (Vec<_>, Vec<_>) = wire.into_iter().partition(|w| w.0);
+            assert_eq!(d, vec![(false, b.len())]);
+            assert_eq!(j.len(), 4);
+            assert_eq!(sizes, j.iter().map(|w| w.1).collect::<Vec<_>>());
+            for (kind, size) in ["before", "index", "intent", "answer"]
+                .into_iter()
+                .zip(sizes)
+            {
+                assert!((1..=4096).contains(&size), "{kind} used {size} bytes");
+            }
+            bytes += j.iter().map(|w| w.1).sum::<usize>();
+            writes += d.len();
+        }
+        let mut out = vec![0; chunk];
+        let mut off = 0;
+        while off < input.len() {
+            let n = storage
+                .read_at(&context(), &file, off as u64, &mut out)
+                .unwrap();
+            assert!(n > 0);
+            assert_eq!(&out[..n], &input[off..off + n]);
+            off += n;
+        }
+        assert_eq!(
+            storage
+                .read_at(&context(), &file, off as u64, &mut out[..1])
+                .unwrap(),
+            0
+        );
+        assert_eq!((writes, records, calls), (17, 68, 833));
+        assert!(bytes > 0 && bytes <= 16 * 1104529);
+        storage.close_run().unwrap();
+        println!("routed: direct bytes={off} eof=0 data={writes} records={records} calls={calls} journal_writes=68 journal_bytes={bytes}");
     }
     #[test]
     fn routed_copy_requests_and_inflight() {
