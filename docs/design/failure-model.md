@@ -22,7 +22,11 @@ Required persistent evidence (schema must preserve readable existing runs; no mi
 
 Volatile evidence: NFS client/open/lock state, RPC XID, expected reply, write verifier and pending buffers. These are not authority after process restart. Persist enough payload/identity before mutation to rebuild outcomes independently of a lost RPC reply cache. Persist hashes alone only when a surviving payload source is guaranteed. New implementation keeps a bounded replay queue; capacity exhaustion applies backpressure before dispatch. A same-host scratch log may aid diagnosis but cannot be the sole cross-machine recovery source.
 
-**Userspace NFS RJ3 exception.** RJ3 refuses older journals. For `WriteAt` it persists every request field except the payload, which it identifies by length and SHA-256. A complete answer is authoritative. With an absent or torn final answer, the waiting caller keeps the bytes: COMMIT the range, read it back, and settle the full count on a match. Otherwise send the caller's bytes once at the original offset and settle the actual result after the normal durability check. A storage error is not a mismatch. After a restart there may be no payload source: COMMIT the stored range and record the request as unanswered without reconstructing a count or error. This preserves even a partial effect.
+**Userspace NFS RJ3 exception.** RJ3 refuses older journals. For `WriteAt` it persists every request field except the payload, which it identifies by length and SHA-256. A complete answer is authoritative. With an absent or torn final answer, the waiting caller keeps the bytes: COMMIT the range, read it back, and settle the full count on a match. A storage error is not a mismatch.
+
+On a mismatch, verify that the reopened file is the original object before sending the caller's bytes once at the original offset. Settle the actual result after the normal durability check. If recovery cannot reopen and verify the original file, keep the request pending and leave any replacement untouched.
+
+After a restart there may be no payload source. Record the request as unanswered only after observing the original object and successfully committing the stored range with COMMIT. Otherwise keep the request pending. Recovery preserves even a partial effect without reconstructing a count or error.
 
 ## Crash/outage taxonomy
 

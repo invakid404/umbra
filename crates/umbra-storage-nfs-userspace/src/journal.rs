@@ -1334,6 +1334,145 @@ pub(crate) fn check_versions(
     }
 }
 
+// An EOF from a JSON parser also accepts damage such as a space in
+// place of the last brace. Only a strict prefix of the writer's bytes
+// can authorize recovery. Complete answers go through normal decoding.
+fn torn_write_answer(answer: &[u8], length: u32) -> bool {
+    // The first three bytes may still have the suffix of `null`.
+    if matches!(answer, b"{ull" | b"{\"ll" | b"{\"Ol" | b"{\"El") {
+        return true;
+    }
+    const OK: &[u8] = br#"{"Ok":{"WriteAt":"#;
+    if OK.starts_with(answer) {
+        return true;
+    }
+    if let Some(count) = answer.strip_prefix(OK) {
+        let digits = count.strip_suffix(b"}").unwrap_or(count);
+        return serde_json::from_slice::<u32>(digits)
+            .is_ok_and(|n| n <= length && n.to_string().as_bytes() == digits);
+    }
+    torn_error(answer)
+}
+
+// Match the fixed fields of UmbraError in serialization order. At a cut
+// inside a string even the final UTF-8 character or escape may be partial.
+fn torn_error(mut rest: &[u8]) -> bool {
+    macro_rules! field {
+        ($bytes:expr) => {
+            if let Some(tail) = rest.strip_prefix($bytes) {
+                rest = tail;
+            } else {
+                return $bytes.starts_with(rest);
+            }
+        };
+    }
+    field!(br#"{"Err":{"#);
+    if rest.starts_with(b"\"d") {
+        field!(br#""diagnostics":""#);
+        if rest.starts_with(b"\"") {
+            return false; // empty diagnostics are omitted
+        }
+        match string_tail(rest) {
+            Ok(tail) => rest = tail,
+            Err(partial) => return partial,
+        }
+        field!(b",");
+    }
+    field!(br#""kind":"#);
+    use ErrorKind::*;
+    let kinds = [
+        NotImplemented,
+        UnsupportedCapability,
+        Denied,
+        ProtocolMismatch,
+        StorageUnavailable,
+        LeaseLost,
+        CorruptJournal,
+        InvalidPath,
+        SymlinkLoop,
+        InvalidInput,
+        InvalidState,
+        NotFound,
+        AlreadyExists,
+        StaleHandle,
+        Io,
+        ProcessFailed,
+    ];
+    let mut matched = None;
+    for kind in kinds {
+        let name = serde_json::to_vec(&kind).expect("unit variant");
+        if name.starts_with(rest) {
+            return true;
+        }
+        if let Some(tail) = rest.strip_prefix(name.as_slice()) {
+            matched = Some(tail);
+            break;
+        }
+    }
+    let Some(tail) = matched else { return false };
+    rest = tail;
+    for key in [br#","operation":""#.as_slice(), br#","context":""#] {
+        field!(key);
+        match string_tail(rest) {
+            Ok(tail) => rest = tail,
+            Err(partial) => return partial,
+        }
+    }
+    field!(br#","errno":"#);
+    if rest.starts_with(b"n") {
+        field!(b"null");
+    } else {
+        if rest.is_empty() || rest == b"-" {
+            return true;
+        }
+        let n = rest.iter().position(|&b| b == b',').unwrap_or(rest.len());
+        let (digits, tail) = rest.split_at(n);
+        if !serde_json::from_slice::<i32>(digits).is_ok_and(|i| i.to_string().as_bytes() == digits)
+        {
+            return false;
+        }
+        rest = tail;
+    }
+    field!(br#","launch_tree_terminated":"#);
+    [b"false}}".as_slice(), b"true}}"]
+        .iter()
+        .any(|end| rest.len() < end.len() && end.starts_with(rest))
+}
+
+// After the opening quote: return the bytes after the closing quote,
+// or whether the unfinished string can still be completed.
+fn string_tail(mut bytes: &[u8]) -> std::result::Result<&[u8], bool> {
+    while let Some(i) = bytes
+        .iter()
+        .position(|&b| b == b'"' || b == b'\\' || b < 32)
+    {
+        if std::str::from_utf8(&bytes[..i]).is_err() {
+            return Err(false);
+        }
+        bytes = &bytes[i..];
+        match bytes {
+            [b'"', tail @ ..] => return Ok(tail),
+            [b'\\', b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't', tail @ ..] => bytes = tail,
+            [b'\\'] => return Err(true),
+            [b'\\', b'u', ..] => {
+                // Only control codes without a short escape use \u00xx.
+                let escape = &bytes[..bytes.len().min(6)];
+                if !(0..32u8)
+                    .filter(|n| !matches!(n, 8 | 9 | 10 | 12 | 13))
+                    .any(|n| format!("\\u{n:04x}").as_bytes().starts_with(escape))
+                {
+                    return Err(false);
+                }
+                bytes = &bytes[escape.len()..];
+            }
+            _ => return Err(false),
+        }
+    }
+    Err(std::str::from_utf8(bytes)
+        .err()
+        .is_none_or(|e| e.error_len().is_none()))
+}
+
 fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
     check_version(bytes, operation)?;
     let damaged = || {
@@ -1365,25 +1504,14 @@ fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
         return Err(damaged());
     }
     let mut request: StorageRequest = serde_json::from_slice(meta).map_err(|_| damaged())?;
-    // A torn replacement leaves the intent intact. The first three bytes
-    // may still have the suffix of `null`. Never use a partial answer.
-    let answer = if data.len() == 36
-        && (matches!(
-            answer,
-            b"" | b"{" | b"{\"" | b"{\"O" | b"{\"E" | b"{ull" | b"{\"ll" | b"{\"Ol" | b"{\"El"
-        ) || ((answer.starts_with(b"{\"Ok") || answer.starts_with(b"{\"Er"))
-            && serde_json::from_slice::<serde_json::Value>(answer).is_err_and(|e| e.is_eof())))
-    {
-        b"null"
-    } else {
-        answer
+    let outcome: Option<Result<StorageResponse>> = match serde_json::from_slice(answer) {
+        Ok(value) if serde_json::to_vec(&value).map_err(|_| damaged())? == answer => value,
+        Ok(_) => return Err(damaged()),
+        Err(_) if data.len() == 36 && torn_write_answer(answer, length(&data[..4])?) => None,
+        Err(_) => return Err(damaged()),
     };
-    let outcome: Option<Result<StorageResponse>> =
-        serde_json::from_slice(answer).map_err(|_| damaged())?;
     // Reject extra fields, trailing whitespace and other noncanonical encodings.
-    if serde_json::to_vec(&request).map_err(|_| damaged())? != meta
-        || serde_json::to_vec(&outcome).map_err(|_| damaged())? != answer
-    {
+    if serde_json::to_vec(&request).map_err(|_| damaged())? != meta {
         return Err(damaged());
     }
     match &mut request.operation {
@@ -1741,7 +1869,14 @@ fn damaged_answer() {
     let ok = include_bytes!("../tests/goldens/rj3-ok.bin");
     let mut damaged = *ok;
     *damaged.last_mut().unwrap() = b' ';
-    for bytes in [&damaged[..], &[&ok[..288], br#"{"Ok":{"Other":"#].concat()] {
+    let intent = ok.strip_suffix(br#"{"Ok":{"WriteAt":2}}"#).unwrap();
+    for bytes in [
+        &damaged[..],
+        &[intent, br#"{"Ok":{"Other":"#].concat(),
+        &[intent, br#"{"Ok":{"WriteAt":3"#].concat(),
+        &[intent, br#"{"Err":{"kind":"Unknown"#].concat(),
+        &[intent, br#"{"Err":{"kind":"Io","operation":"\u004"#].concat(),
+    ] {
         assert!(decode(bytes, "t")
             .unwrap_err()
             .context
@@ -1767,6 +1902,12 @@ fn amend_all_prefixes() {
     for answer in [
         Ok(StorageResponse::WriteAt(2)),
         Err(UmbraError::new(ErrorKind::Io, "write", "failed")),
+        Err(UmbraError {
+            diagnostics: "é\n".into(),
+            errno: Some(umbra_core::Errno(-1)),
+            launch_tree_terminated: true,
+            ..UmbraError::new(ErrorKind::Io, "write", "\"\\\0🦀")
+        }),
     ] {
         let old = encode(&req, None, "t").unwrap();
         let new = encode(&req, Some(&answer), "t").unwrap();
