@@ -1634,8 +1634,8 @@ exact settled result is written back afterwards. Each RJ3 record starts with
 `RJ3` and two little-endian `u32` lengths for request metadata and data.
 The JSON request carries an empty byte vector for `WriteAt`; its little-endian `u32` length
 and SHA-256 digest follow the metadata. The caller holds the bytes until
-settlement. RJ2 journals are refused at admission and replay. Other operations have no data section. The remaining
-JSON is `null` until settlement, then the success or error. Both records retain
+settlement. RJ2 journals are refused at admission and replay. Other operations have
+no data section. The remaining JSON is `null` until settlement, then the success or error. Both records retain
 the request identity for exact comparison, including the writer epoch. Only an
 identical request can replay a settled result without dispatch. An unresolved wire outcome
 can leave an unfinished intent. The post-effect REMOVE identity refusal is
@@ -1647,10 +1647,13 @@ An **interrupted** intent is recovered rather than stalled. Beside each record,
 `.provider/retries/pre-<hex>` holds the object and parent identities the mutation
 was dispatched against — the preconditions the failure model requires.
 The sidecar and operation index are written before the intent.
-Recovery compares that before-state against the server now: proven-not-applied
-re-dispatches under the same key, proven-applied settles the record from the
-observed state without repeating the effect, and evidence matching neither is a
-blocked-recoverable stop with the record and the server state both retained.
+Recovery compares that before-state with the server now. If the operation had
+no effect, the same writer can retry under the same key. For a `WriteAt` from
+an earlier writer, no caller holds the bytes: recovery records that the write
+was not applied and the run can continue. A torn answer that ends within the
+old write data's extent leaves the intact intent for this comparison. Proof of
+an applied operation settles it without repeating the effect. Evidence matching
+neither stops the run as blocked-recoverable and retains both record and state.
 A create is never settled from observation at all — the `EXCLUSIVE4` verifier is
 the only thing that can say whose object is behind the name, so the decision goes
 back to the server. Which is why the parent directory's change attribute does not
