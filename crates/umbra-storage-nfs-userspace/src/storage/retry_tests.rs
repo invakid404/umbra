@@ -1137,7 +1137,7 @@ fn resume_unanswered(mut s: NfsUserspaceStorage, id: RunId, prefix: &[u8]) {
 }
 #[test]
 fn reopen_settlement() {
-    for (fault, occurrence) in [("journal", 2), ("lost settlement", 1)] {
+    for fault in ["failed settlement", "lost settlement"] {
         let (mut s, id, r, _) = copy_row(1);
         arm("tear", 4);
         CASE.with(|c| {
@@ -1148,7 +1148,7 @@ fn reopen_settlement() {
         assert!(fired());
         s.close_run().unwrap();
         let mut reopened = over(image());
-        arm(fault, occurrence);
+        arm(fault, 1);
         let error = open_existing(&mut reopened, id).unwrap_err();
         assert!(fired());
         let mut next = over(image());
@@ -1156,7 +1156,7 @@ fn reopen_settlement() {
         let successor = open_existing(&mut next, id);
         if fault == "lost settlement" {
             assert!(successor.is_err(), "successor admitted after lost reply");
-            assert!(error.message.contains("marker retained"));
+            assert!(error.context.contains("marker retained"));
         } else {
             successor.unwrap();
         }

@@ -475,6 +475,11 @@ impl FakeTransport {
                 #[cfg(test)]
                 let forced = {
                     let journal = *stability == crate::transport::Stability::FileSync;
+                    if journal && String::from_utf8_lossy(data).contains("write was not applied")
+                        && point("failed settlement")
+                    {
+                        return Err(fail(Nfs4Status::IO));
+                    }
                     if journal && point("journal") || !journal && point("data") {
                         return Err(fail(Nfs4Status::IO));
                     }
