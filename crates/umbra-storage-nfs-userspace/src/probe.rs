@@ -230,8 +230,7 @@ fn cycle(transport: &mut dyn RawTransport, open: &OpenObject, deadline: Deadline
         return false;
     };
     // RFC 7530 §16.4: same verifier, so the server is acknowledging that the
-    // unstable bytes reached stable storage. A changed verifier means it lost
-    // them — which is exactly the claim this provider must not make.
+    // unstable bytes reached stable storage. A changed verifier proves no such thing.
     committed.verifier == written.verifier
 }
 

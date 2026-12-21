@@ -184,14 +184,13 @@ impl Backpressure {
 
 /// Verifier accounting across WRITE and COMMIT.
 ///
-/// An unstable WRITE is only durable once a COMMIT returns the same verifier the
-/// WRITE did. A changed verifier means the server lost the unstable data and the
-/// bytes must be rewritten from a retained payload.
+/// A matching COMMIT proves the unstable WRITE durable. A changed verifier
+/// leaves the data in doubt until recovery checks the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerifierMatch {
     /// Same verifier: unstable writes covered by this commit are stable.
     Match,
-    /// Verifier changed: the covered writes must be replayed from payload.
+    /// Verifier changed: the covered writes require recovery.
     Changed {
         /// Verifier recorded at WRITE time.
         recorded: WriteVerifier,

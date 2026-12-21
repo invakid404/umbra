@@ -842,10 +842,9 @@ impl Operations {
         // R2-003: the write is committed and its verifier compared before the
         // open is released. Previously the ticket's count was taken and the
         // ticket dropped, so nothing on the public path ever observed whether the
-        // server kept the bytes: an `UNSTABLE` write is durable only once a
-        // `COMMIT` returns the verifier the `WRITE` did, and a changed verifier
-        // means the server lost them and they must be rewritten from the retained
-        // caller bytes only after recovery proves the write had no effect.
+        // server kept the bytes. A changed verifier leaves that question open.
+        // Recovery commits and checks a changed range, or sends the retained
+        // caller bytes again only after proving the write had no effect.
         //
         // The write itself makes no aggregate claim: committing observes what the
         // *server* did with these bytes. It is `flush` that reads the settlement
