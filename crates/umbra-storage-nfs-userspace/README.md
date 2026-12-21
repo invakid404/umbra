@@ -1737,8 +1737,8 @@ retry journal's own record reader derives its chunk the same way, and the
 budget, so a `ReadAt` of exactly the advertised size is one the provider can
 actually answer.
 
-A write commits and compares verifiers before its open is released: an `UNSTABLE`
-write is durable only once a `COMMIT` returns the verifier the `WRITE` did. A
+Normal settlement commits and compares verifiers before releasing the open.
+Recovery can instead prove the contents by reading them after `COMMIT`. A
 journalled mutation that fails with an I/O status is latched — later mutations
 stop with the original status carried forward, and the release that follows is
 not reported clean. That covers a failed `FILE_SYNC4` journal write for a rename

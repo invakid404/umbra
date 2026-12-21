@@ -30,8 +30,8 @@
 //!
 //! Writing a record `FILE_SYNC4` asks the server for stability; it does not
 //! itself qualify the durability boundary. `flush` certifies a
-//! `Durability::Remote` barrier, but its claim rests on the matched-verifier
-//! COMMIT each `WriteAt` performs, not on this journal write. This closes the M1
+//! `Durability::Remote` barrier based on a matched-verifier COMMIT or a recovery
+//! COMMIT followed by matching readback, not this journal write. This closes the M1
 //! replay obligation — request identity (the caller holds write bytes until settlement) and exact settled result,
 //! recorded durably around the dispatch — and nothing more.
 
@@ -135,8 +135,8 @@ pub struct Preconditions {
 /// What a recovery decided about an interrupted operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Recovery {
-    /// The server state proves the effect did not happen. Dispatching again under
-    /// the same key repeats nothing.
+    /// The effect is absent or the committed write range differs. A waiting
+    /// caller may dispatch again under this key.
     NotApplied,
     /// The server state proves the effect happened.
     Applied,
@@ -1535,7 +1535,7 @@ fn replace_record(
     write_whole(transport, open, update, operation, deadline)
 }
 
-/// Write `bytes` at offset zero and set the file's size to match.
+/// Replace from offset zero or trim a torn answer before another settlement.
 ///
 /// The explicit `SETATTR` of `FATTR4_SIZE` is what makes "replace" mean replace:
 /// a shorter record written over a longer one would otherwise leave a tail that
