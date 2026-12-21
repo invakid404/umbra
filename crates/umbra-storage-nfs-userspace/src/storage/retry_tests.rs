@@ -1140,7 +1140,15 @@ fn physical_copy() {
     // Last unchanged byte on the base: 11 + JSON metadata + raw length.
     for (i, end) in [316, 317, 281].into_iter().enumerate() {
         for denied in [false, true] {
-            for n in [1, end - if i == 2 { 26 } else { 63 }, end - 27, end] {
+            // Every physical cut for which RJ2 still held the intact intent.
+            // RJ3 can already hold a complete success in that same space.
+            let count = if i == 2 { 27 } else { 64 };
+            let success = Resp::WriteAt(count);
+            let answer_len = serde_json::to_vec(&Ok::<_, umbra_core::UmbraError>(&success))
+                .unwrap()
+                .len();
+            let settled = end - count as usize + 36 + answer_len;
+            for n in 1..=end {
                 for restart in [false, true] {
                     let (mut s, id, r, bytes) = copy_row(i);
                     arm("tear", 4);
@@ -1165,8 +1173,8 @@ fn physical_copy() {
                     }
                     arm("resume", 0);
                     let a = s.execute(&r);
-                    if denied || (i < 2 && n == end) {
-                        assert_eq!(a.unwrap(), Resp::WriteAt((bytes.len() - 64 * i) as u32))
+                    if denied || n >= settled {
+                        assert_eq!(a.unwrap(), success)
                     } else {
                         assert_eq!(a.unwrap_err().kind, ErrorKind::InvalidState)
                     }
