@@ -56,10 +56,8 @@ const RECORD_MODE: u32 = 0o600;
 
 /// Upper bound on one retry record.
 ///
-/// A record holds the request identity and the result. The
-/// bound is the transport's own I/O bound plus room for the envelope. A record
-/// larger than this is refused rather than partially read: half a record decodes
-/// as nothing and would look like a fresh key.
+/// Bound the whole request identity and result independently of the size of
+/// a single reply. Never decode a prefix as if it were the entire record.
 const MAX_RECORD_BYTES: u32 = 8 * 1024 * 1024;
 
 /// One object's identity *and* its content state, as evidence.
@@ -1287,18 +1285,9 @@ fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
 /// propagated: reporting it as absence would make a fresh intent out of a record
 /// that may well exist, which is the whole failure this journal prevents.
 ///
-/// **R2-010.** This used to issue one `READ` for `MAX_RECORD_BYTES` and hand back
-/// whatever came out, which is wrong twice over. NFSv4 `READ` may return fewer
-/// bytes than asked for without being at end of file, and the raw transport caps
-/// every reply at `limits().max_reply_bytes` — 1 MiB on the loopback profile —
-/// while the provider advertises writes up to 1 MiB, whose JSON byte-array
-/// encoding is several times larger. A perfectly valid record could therefore
-/// come back as a prefix, and `serde_json` would call the prefix corrupt: the
-/// provider would report `CorruptJournal` for a record it wrote itself.
-///
-/// So the record is read in bounded chunks until the server reports EOF, with the
-/// total capped. A short reply is a normal step, not a frame; only a complete
-/// frame that fails to decode is corruption.
+/// **R2-010.** Read to EOF within the record bound. The transport caps each
+/// reply and NFSv4 permits a short READ even for a small RJ3 record. Decoding
+/// the first reply alone could report a healthy journal as corrupt.
 fn read_record(
     transport: &mut dyn RawTransport,
     retries: &PinnedObject,

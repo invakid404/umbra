@@ -1699,8 +1699,7 @@ normally again; one still holding any of them does neither.
 
 Records are read in bounded chunks to end of file and written in as many round
 trips as the server needs, because a short `READ` or `WRITE` is a legal answer
-rather than a frame boundary, and the raw transport caps a reply well below the
-size a `WriteAt` record reaches.
+rather than a frame boundary. Even a small record can span several replies.
 
 Every small whole-file reader in the crate works the same way, through
 `crud::read_whole`: `.provider/manifest` and `.provider/epoch` on the run-open
