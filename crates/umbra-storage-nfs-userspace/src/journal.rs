@@ -420,6 +420,11 @@ pub fn recover_interrupted(
             } else {
                 Recovery::NotApplied
             };
+        } else if !matches!(recovery, Recovery::Ambiguous(_)) {
+            // Two absent observations cannot authorize OPEN on a later occupant.
+            recovery = Recovery::Ambiguous(
+                "the original file could not be verified; the write remains pending".into(),
+            );
         }
     }
     match recovery {
@@ -830,8 +835,8 @@ pub(crate) fn recover(
             ))
         }
 
-        // A metadata change or truncation needs unchanged state. WriteAt
-        // uses this decision only when the separate range check is unavailable.
+        // This state comparison alone never authorizes a write resend.
+        // recover_interrupted requires a verified file and a range check.
         StorageOperation::WriteAt { .. }
         | StorageOperation::SetMetadata { .. }
         | StorageOperation::Truncate { .. } => match (recorded.target, observed.target) {
@@ -1220,6 +1225,34 @@ fn check_version(prefix: &[u8], operation: &str) -> Result<()> {
     Ok(())
 }
 
+fn record_read_limit(transport: &dyn RawTransport) -> Result<u32> {
+    // One chunk never exceeds what the transport will decode, so a chunk is never
+    // refused for being too large to reply to.
+    //
+    // **R2-02, adjacent.** The same tag arithmetic `crud::read_whole` needed. The
+    // reply budget is spent on the echoed COMPOUND tag as well as the READ data,
+    // so a chunk sized at the whole budget always overruns it by the tag length.
+    // This reader has the same shape and the same `b"read"` tag — it goes through
+    // `read_anonymous` — and had the same defect; it was simply not the one the
+    // review reproduced.
+    let available = transport.limits().max_read_payload();
+    if available == 0 {
+        return Err(UmbraError::new(
+            ErrorKind::StorageUnavailable,
+            "retry",
+            format!(
+                "the transport's {}-byte reply budget leaves no room for READ data beside \
+                 the COMPOUND tag it charges against the same bound, so no retry record can \
+                 be read",
+                transport.limits().max_reply_bytes
+            ),
+        ));
+    }
+    Ok(u32::try_from(available)
+        .unwrap_or(u32::MAX)
+        .min(MAX_RECORD_BYTES))
+}
+
 // A fresh key must not mix two formats in the same journal. Under the writer lock, also
 // collect unanswered writes. Never dispatch a decoded identity as write data.
 pub(crate) fn check_versions(
@@ -1259,6 +1292,7 @@ pub(crate) fn check_versions(
                 continue;
             }
             let file = crate::anchor::descend_file(transport, &dir, &entry.name, deadline)?;
+            let limit = record_read_limit(transport)?;
             let mut prefix = Vec::new();
             while prefix.len() < 3 || (collect && prefix.starts_with(b"RJ3")) {
                 let part = read_anonymous(
@@ -1266,9 +1300,9 @@ pub(crate) fn check_versions(
                     &file,
                     prefix.len() as u64,
                     if collect {
-                        4096
+                        limit.min(4096)
                     } else {
-                        3 - prefix.len() as u32
+                        limit.min(3 - prefix.len() as u32)
                     },
                     deadline,
                 )
@@ -1519,6 +1553,12 @@ fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
             if data.len() != 36 || length(&data[..4])? as usize > umbra_core::MAX_IO_BYTES {
                 return Err(damaged());
             }
+            if let Some(Ok(response)) = &outcome {
+                let requested = length(&data[..4])?;
+                if !matches!(response, StorageResponse::WriteAt(n) if *n <= requested) {
+                    return Err(damaged());
+                }
+            }
             bytes.extend_from_slice(data)
         }
         StorageOperation::WriteAt { .. } => return Err(damaged()),
@@ -1549,32 +1589,7 @@ fn read_record(
         Err(error) => return Err(error),
     };
 
-    // One chunk never exceeds what the transport will decode, so a chunk is never
-    // refused for being too large to reply to.
-    //
-    // **R2-02, adjacent.** The same tag arithmetic `crud::read_whole` needed. The
-    // reply budget is spent on the echoed COMPOUND tag as well as the READ data,
-    // so a chunk sized at the whole budget always overruns it by the tag length.
-    // This reader has the same shape and the same `b"read"` tag — it goes through
-    // `read_anonymous` — and had the same defect; it was simply not the one the
-    // review reproduced.
-    let available = transport.limits().max_read_payload();
-    if available == 0 {
-        return Err(UmbraError::new(
-            ErrorKind::StorageUnavailable,
-            "retry",
-            format!(
-                "the transport's {}-byte reply budget leaves no room for READ data beside \
-                 the COMPOUND tag it charges against the same bound, so no retry record can \
-                 be read",
-                transport.limits().max_reply_bytes
-            ),
-        ));
-    }
-    let chunk = u32::try_from(available)
-        .unwrap_or(u32::MAX)
-        .min(MAX_RECORD_BYTES);
-
+    let chunk = record_read_limit(transport)?;
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let remaining = MAX_RECORD_BYTES.saturating_sub(bytes.len() as u32);
