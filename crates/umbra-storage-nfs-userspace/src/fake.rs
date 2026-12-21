@@ -978,6 +978,17 @@ impl RawTransport for FakeTransport {
 
         #[cfg(test)]
         self.install_record("before replay");
+        #[cfg(test)]
+        if point("damage answer") {
+            for (name, byte) in [(b"key-6b".as_slice(), b' '), (b"t", 99)] {
+                let i = self
+                    .objects
+                    .iter()
+                    .find_map(|o| o.children.get(name).copied())
+                    .unwrap();
+                *self.objects[i].data.last_mut().unwrap() = byte;
+            }
+        }
         let reply = self.evaluate(&call);
         #[cfg(test)]
         if CASE.with(|c| !c.borrow().tag.is_empty()) {

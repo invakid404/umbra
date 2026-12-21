@@ -1737,6 +1737,19 @@ fn amend_bytes() {
 
 #[cfg(test)]
 #[test]
+fn damaged_answer() {
+    let ok = include_bytes!("../tests/goldens/rj3-ok.bin");
+    let mut damaged = *ok;
+    *damaged.last_mut().unwrap() = b' ';
+    for bytes in [&damaged[..], &[&ok[..288], br#"{"Ok":{"Other":"#].concat()] {
+        assert!(decode(bytes, "t")
+            .unwrap_err()
+            .context
+            .contains("damaged RJ3"));
+    }
+}
+
+#[test]
 fn amend_all_prefixes() {
     let req = StorageRequest {
         context: umbra_core::RequestContext {

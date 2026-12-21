@@ -275,6 +275,44 @@ fn seeded() -> (NfsUserspaceStorage, RunId) {
     assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(512));
     (s, id)
 }
+#[test]
+fn damaged_answer_retry() {
+    damaged_answer(false);
+}
+
+#[test]
+fn damaged_answer_restart() {
+    damaged_answer(true);
+}
+
+fn damaged_answer(restart: bool) {
+    let (mut s, id) = seeded();
+    let r = ask(&s, id, "k", wr(512, 2));
+    stop(&mut s, &r, "record", 4);
+    let mut record = image().content(b"key-6b").unwrap();
+    assert!(record.ends_with(br#"{"Ok":{"WriteAt":2}}"#));
+    *record.last_mut().unwrap() = b' ';
+    let mut data = image().content(b"t").unwrap();
+    assert_ne!(data.last(), Some(&99));
+    *data.last_mut().unwrap() = 99;
+    if restart {
+        s.close_run().unwrap();
+        s = over(image());
+    }
+    arm("damage answer", 1);
+    let result = if restart {
+        open_existing(&mut s, id)
+    } else {
+        s.execute(&r).map(|_| ())
+    };
+    assert!(fired());
+    assert_eq!(sends(), 0);
+    assert_eq!(image().content(b"t").unwrap(), data);
+    assert_eq!(image().content(b"key-6b").unwrap(), record);
+    let err = result.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::CorruptJournal);
+    assert!(err.context.contains("damaged RJ3"));
+}
 fn stop(s: &mut NfsUserspaceStorage, r: &StorageRequest, tag: &'static str, k: usize) {
     arm(tag, k);
     let a = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(r)));
