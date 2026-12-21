@@ -22,7 +22,7 @@
 //! write is not durable until [`OpenObject::commit`] observes the same verifier
 //! the WRITE returned; a changed verifier is
 //! [`ReplayError::VerifierChanged`](crate::error::ReplayError::VerifierChanged),
-//! which means the bytes must be rewritten from the retained payload. A
+//! which leaves durability unknown. Recovery commits and checks the range. A
 //! `FILE_SYNC` write owes no COMMIT and records no verifier, so a later
 //! [`VerifierMatch::Unknown`] can never be misread as durability.
 
@@ -768,9 +768,8 @@ mod tests {
             VerifierMatch::Match
         );
 
-        // A server that lost its unstable data returns a different verifier. The
-        // bytes must be rewritten from the retained payload, and saying so is a
-        // typed replay error rather than a generic I/O failure.
+        // A verifier change leaves the bytes in doubt until recovery commits
+        // and checks the range. Report that uncertainty as a typed error.
         let second = file
             .write(
                 &mut fake,

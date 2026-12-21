@@ -276,7 +276,7 @@ pub enum ReplayError {
     /// Recovery needs the original payload and it was not retained durably.
     #[error("durable payload absent; recorded digest alone cannot rebuild the write")]
     PayloadMissing,
-    /// A WRITE/COMMIT verifier changed, so unstable data must be rewritten.
+    /// A WRITE/COMMIT verifier changed, so recovery must commit and check the range.
     #[error("write verifier changed: recorded {recorded:?}, observed {observed:?}")]
     VerifierChanged {
         /// Verifier recorded at WRITE time.

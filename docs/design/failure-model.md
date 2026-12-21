@@ -22,6 +22,8 @@ Required persistent evidence (schema must preserve readable existing runs; no mi
 
 Volatile evidence: NFS client/open/lock state, RPC XID, expected reply, write verifier and pending buffers. These are not authority after process restart. Persist enough payload/identity before mutation to rebuild outcomes independently of a lost RPC reply cache. Persist hashes alone only when a surviving payload source is guaranteed. New implementation keeps a bounded replay queue; capacity exhaustion applies backpressure before dispatch. A same-host scratch log may aid diagnosis but cannot be the sole cross-machine recovery source.
 
+**Userspace NFS RJ3 exception.** RJ3 refuses older journals. For `WriteAt` it persists every request field except the payload, which it identifies by length and SHA-256. A complete answer is authoritative. With an absent or torn final answer, the waiting caller keeps the bytes: COMMIT the range, read it back, and settle the full count on a match. Otherwise send the caller's bytes once at the original offset and settle the actual result after the normal durability check. A storage error is not a mismatch. After a restart there may be no payload source: COMMIT the stored range and record the request as unanswered without reconstructing a count or error. This preserves even a partial effect.
+
 ## Crash/outage taxonomy
 
 Every row retains the common evidence above. “Stop” means BLOCKED_RECOVERABLE unless corruption is positively established; when storage is unreachable retain a local diagnostic and any unsent payload without pretending a remote state marker was written.

@@ -437,12 +437,11 @@ fn an_unstable_write_is_durable_only_when_the_commit_verifier_matches() {
         VerifierMatch::Match
     );
 
-    // A server restart rotates the write verifier, meaning it lost the unstable
-    // data. The bytes must be rewritten from the retained payload, and saying so
-    // is a typed replay error rather than a generic failure.
+    // A verifier change gives a typed error. Recovery must commit and check
+    // the range to learn whether the unstable data survived.
     let second = MutationIdentity::from_context(&request_context("m1-unstable-2", Some(4)))
         .expect("a writer epoch");
-    // A server restart rotates the write verifier: the unstable data is gone. The
+    // A server restart can rotate the write verifier. The
     // fake is owned by the session here, so the rotation is driven through the
     // transport's own fault hook rather than by reaching around it. The hook fires
     // as the WRITE returns, so the WRITE still reports the verifier that gets
@@ -476,7 +475,7 @@ fn an_unstable_write_is_durable_only_when_the_commit_verifier_matches() {
                 ReplayError::VerifierChanged { .. }
             )
         ),
-        "a changed verifier is reported as lost unstable data, not as success"
+        "a changed verifier is reported as uncertain durability"
     );
 }
 

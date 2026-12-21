@@ -110,6 +110,7 @@ struct RunLedger {
     objects: std::collections::BTreeMap<ObjectId, ObjectSettlement>,
     /// Settled, verifier-matched data writes across the run. Evidence only.
     committed_writes: u64,
+    recovered_by_readback: bool,
     /// The last write verifier observed on a matched COMMIT. Evidence only, never
     /// proof: the proof happened at COMMIT time, and retaining a verifier
     /// afterwards proves nothing on its own — it is an audit trail in the receipt.
@@ -1023,6 +1024,14 @@ impl NfsUserspaceStorage {
             Some(&request.context.idempotency_key),
             request.context.operation_id,
         )?;
+        #[cfg(test)]
+        if crate::fake::point("observation") {
+            return Err(UmbraError::new(
+                ErrorKind::Io,
+                operation,
+                "failed observation",
+            ));
+        }
         operations.observe(&mut context, request)
     }
 
@@ -1265,12 +1274,16 @@ impl NfsUserspaceStorage {
             .last_verifier
             .map(|verifier| format!("{:02x?}", verifier.0))
             .unwrap_or_else(|| "none".to_owned());
+        let (barrier, proof) = if ledger.recovered_by_readback {
+            ("COMMIT", "; recovered_by_readback=true. Asserts: recovery COMMIT succeeded and readback matched; counted writes had matching verifiers, and none in scope is")
+        } else {
+            ("matched-verifier COMMIT", ". Asserts: the server acknowledged, via matched-verifier COMMIT, that every byte in scope reached its stable storage, and none in scope is")
+        };
         format!(
-            "nfs-userspace barrier-flush v1: matched-verifier COMMIT completeness barrier; \
+            "nfs-userspace barrier-flush v1: {barrier} completeness barrier; \
              writer_epoch={epoch}; committed_writes={writes}; objects={objects}{truncated}; \
              committed_bytes={bytes}; weakest_write_reached={reached}; all_discharged={discharged}; \
-             last_verifier={verifier}. Asserts: the server acknowledged, via matched-verifier \
-             COMMIT, that every byte in scope reached its stable storage, and none in scope is \
+             last_verifier={verifier}{proof} \
              outstanding. Does NOT assert server hardware, export fsync policy or media; writer \
              fencing (ReadOnly, unchanged); an atomic snapshot; or continuous persistence.",
             epoch = lease.epoch.0,
@@ -1824,7 +1837,10 @@ impl Storage for NfsUserspaceStorage {
                 continue;
             }
             let mut replacing = false;
-            let result = self.observe_now("open_run", &write).and_then(|now| {
+            let Ok(now) = self.observe_now("open_run", &write) else {
+                continue;
+            };
+            let result = {
                 let (transport, owners, private) = self.journal_scope("open_run")?;
                 crate::journal::settle_unanswered(
                     transport,
@@ -1835,7 +1851,7 @@ impl Storage for NfsUserspaceStorage {
                     deadline,
                     &mut replacing,
                 )
-            });
+            };
             if let Err(mut error) = result {
                 // A lost reply to either the record write or its size update
                 // leaves the same outstanding work as ordinary settlement.
@@ -2104,13 +2120,15 @@ impl Storage for NfsUserspaceStorage {
                     let settled = self.journal_recover(operation, request, &recorded, &observed);
                     match settled {
                         Ok(crate::journal::Admission::Recorded(result)) => {
+                            if matches!(result, Ok(umbra_core::StorageResponse::WriteAt(_))) {
+                                self.ledger.recovered_by_readback = true;
+                            }
                             // I4-001: recovery reconstructed this key's outcome
                             // from evidence, which settles its disposition.
                             self.discharge_settled(&key);
                             return result;
                         }
-                        // The recorded evidence proves the interrupted attempt
-                        // never landed, so dispatch proceeds under the same key.
+                        // A mismatch permits one send at the original offset.
                         Ok(crate::journal::Admission::Redispatch)
                             if matches!(
                                 request.operation,
@@ -2118,7 +2136,7 @@ impl Storage for NfsUserspaceStorage {
                             ) =>
                         {
                             // A volatile WRITE ticket can outlive the bytes it described.
-                            // After the no-effect proof, discard that ticket so write() sends
+                            // After a range mismatch, discard that ticket so write() sends
                             // the caller's bytes and COMMIT checks the new verifier.
                             let replay = self.replay.as_mut().expect("bound replay log");
                             if matches!(
@@ -2258,20 +2276,21 @@ impl Storage for NfsUserspaceStorage {
     ///
     /// # This is a zero-I/O bookkeeping barrier, not a persistence mechanism
     ///
-    /// Every `WriteAt` already performs WRITE(UNSTABLE) → COMMIT → verifier-compare
+    /// Normal `WriteAt` settlement performs WRITE(UNSTABLE) → COMMIT → verifier-compare
     /// before it returns, and per RFC 7530 §16.3 a matched-verifier COMMIT places
     /// the bytes on the server's stable storage permanently — a later server reboot
     /// does not un-commit them. So `flush` has nothing left to COMMIT: re-COMMITting
     /// would be N round trips for zero new evidence. It reads in-memory state only,
     /// consumes none of the IPC deadline, and what it adds is the aggregate the
     /// per-write path cannot: as of this call, under this writer epoch, every
-    /// mutation in scope is settled and verifier-matched, and none is outstanding,
+    /// mutation in scope is settled (matching verifier or COMMIT and matching
+    /// readback), and none is outstanding,
     /// indeterminate or latched-failed.
     ///
     /// # The receipt never outruns its evidence
     ///
-    /// A [`Durability::Remote`] receipt asserts only the matched-verifier COMMIT
-    /// acknowledgement and this barrier. It asserts nothing about the server's
+    /// A [`Durability::Remote`] receipt reports which COMMIT proof supports
+    /// this barrier. It asserts nothing about the server's
     /// hardware, its export's `fsync` policy or its media; nothing about fencing
     /// ([`Fencing::ReadOnly`] is unchanged); no atomic snapshot; no continuous
     /// persistence. Any failure — a latched lost write, an unsettled call, a

@@ -2018,13 +2018,9 @@ fn r3_002_an_interrupted_rename_does_not_replay_over_a_changed_destination() {
     }
 }
 
-/// **R3-002.** An interrupted write whose target changed under it is refused, not
-/// replayed over the external edit.
-///
-/// The candidate returned `NotApplied` from an unchanged `fsid`/`fileid`, which
-/// says which object exists and nothing about whether it changed.
+/// Same object and held caller: replace only the requested range after COMMIT.
 #[test]
-fn r3_002_an_interrupted_write_does_not_replay_over_an_external_edit() {
+fn r3_002_an_interrupted_write_preserves_bytes_outside_the_range() {
     let run_id = fresh_run();
     let context = RequestContext {
         run_id,
@@ -2062,21 +2058,10 @@ fn r3_002_an_interrupted_write_does_not_replay_over_an_external_edit() {
     let mut storage = over(fake);
     open_existing(&mut storage, run_id).expect("the run opens");
 
-    let refused = storage
-        .execute(&request)
-        .expect_err("an externally edited object has no safe absolute replay");
-    assert!(
-        umbra_storage_nfs_userspace::journal::is_blocked(&refused),
-        "the stop must be blocked-recoverable: {}",
-        refused.context
+    assert_eq!(
+        storage.execute(&request).unwrap(),
+        umbra_core::StorageResponse::WriteAt(11)
     );
-    assert!(
-        refused.context.contains("its state moved"),
-        "and must name the content change: {}",
-        refused.context
-    );
-
-    // The external bytes survived.
     let read = storage.execute(&StorageRequest {
         context: RequestContext {
             run_id,
@@ -2090,9 +2075,10 @@ fn r3_002_an_interrupted_write_does_not_replay_over_an_external_edit() {
             len: 64,
         },
     });
-    // The run is stopped, so the read is refused too — which is itself the point:
-    // nothing overwrote the external edit before the stop.
-    let _ = read;
+    assert_eq!(
+        read.unwrap(),
+        umbra_core::StorageResponse::ReadAt(b"our payloadit landed here".to_vec())
+    );
 }
 
 // --- R3-003: a settled key is answered without observing its target ----------

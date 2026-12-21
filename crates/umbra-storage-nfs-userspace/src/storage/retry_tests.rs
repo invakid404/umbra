@@ -842,7 +842,7 @@ fn write_lengths() {
             stop(&mut s, &r, "record", k);
             arm("again", 0);
             assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(n as u32));
-            assert_eq!(sends(), usize::from(k == 3));
+            assert_eq!(sends(), usize::from(k == 3 && n != 0));
             assert_eq!(image().content(b"t").unwrap(), vec![255; 512 + n]);
         }
     }
@@ -1171,42 +1171,90 @@ fn reopen_settlement() {
 fn physical_copy() {
     let mut failures = Vec::new();
     for restart in [false, true] {
-        if std::panic::catch_unwind(|| answer_cut(2, 27, false, 302, restart)).is_err() {
+        if std::panic::catch_unwind(|| answer_cut(2, 27, 17, false, 302, restart)).is_err() {
             failures.push(restart);
         }
     }
     assert!(failures.is_empty(), "short cut failed restart={failures:?}");
-    for partial in [false, true] {
+    for fault in ["partial", "commit", "readback", "observation"] {
         for restart in [false, true] {
             let (mut s, id, r, bytes) = copy_len(2, 31);
             stop(&mut s, &r, "effect", 1);
-            assert_eq!(image().content(b"t").unwrap(), bytes);
             if restart {
                 s.close_run().unwrap();
-                let mut reopened = over(image());
-                arm(if partial { "partial" } else { "commit" }, 1);
-                CASE.with(|c| c.borrow_mut().change_on_commit = partial);
-                open_existing(&mut reopened, id).unwrap();
-                assert!(image().content(b"key-6b").unwrap().ends_with(b"null"));
-            } else {
-                arm(if partial { "partial" } else { "commit" }, 1);
-                CASE.with(|c| c.borrow_mut().change_on_commit = partial);
-                assert_eq!(s.execute(&r).unwrap_err().kind, ErrorKind::InvalidState);
+                s = over(image());
             }
-            assert_eq!(fired(), !partial);
-            assert_eq!(CASE.with(|c| c.borrow().commits), 1);
-            assert_eq!(sends(), 0);
+            arm(fault, 1);
+            CASE.with(|c| c.borrow_mut().change_on_commit = fault == "partial");
+            if restart {
+                open_existing(&mut s, id).unwrap();
+                let record = image().content(b"key-6b").unwrap();
+                assert_eq!(
+                    record.ends_with(b"null"),
+                    matches!(fault, "commit" | "observation")
+                );
+            } else if fault == "partial" {
+                assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(31));
+            } else {
+                assert!(s.execute(&r).is_err());
+            }
+            let resend = !restart && fault == "partial";
+            assert_eq!(
+                fired(),
+                fault != "partial" && !(restart && fault == "readback")
+            );
+            assert_eq!(
+                CASE.with(|c| c.borrow().commits),
+                usize::from(fault != "observation") + usize::from(resend)
+            );
+            assert_eq!(sends(), usize::from(resend));
             assert_eq!(
                 image().content(b"t").unwrap(),
-                bytes[..bytes.len() - usize::from(partial)]
+                bytes[..bytes.len() - usize::from(restart && fault == "partial")]
             );
         }
+    }
+    let (mut s, _, r, bytes) = copy_len(2, 27);
+    stop(&mut s, &r, "record", 3);
+    arm("short", 1);
+    assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(17));
+    assert!(fired());
+    assert_eq!(sends(), 1);
+    assert_eq!(CASE.with(|c| c.borrow().commits), 2);
+    assert_eq!(image().content(b"t").unwrap(), bytes[..145]);
+    assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(17));
+    assert_eq!(sends(), 1);
+    for n in 288..=288 + copy_answer(64, false).len() {
+        let (mut s, _, r, bytes) = copy_row(0);
+        arm("tear", 4);
+        CASE.with(|c| {
+            let mut c = c.borrow_mut();
+            c.tear = 316;
+            c.deny_copy = true;
+        });
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r))).is_err()
+                && fired()
+        );
+        arm("tear", 1);
+        CASE.with(|c| c.borrow_mut().tear = n);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r))).is_err()
+                && fired()
+        );
+        assert_eq!(sends(), 1);
+        arm("retry", 0);
+        assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(64));
+        assert_eq!(sends(), 0);
+        assert_eq!(image().content(b"t").unwrap(), bytes);
     }
     // Exercise the original failure separately so all six results are visible.
     let mut failures = Vec::new();
     for count in [27, 0, 35] {
         for restart in [false, true] {
-            if std::panic::catch_unwind(|| answer_cut(2, count, false, 302, restart)).is_err() {
+            if std::panic::catch_unwind(|| answer_cut(2, count, count, false, 302, restart))
+                .is_err()
+            {
                 failures.push((count, restart));
             }
         }
@@ -1216,26 +1264,19 @@ fn physical_copy() {
         "cut 302 failed (count, restart): {failures:?}"
     );
     for i in 0..3 {
-        for count in [0, 27, 31, 35, 64] {
+        for (count, actual) in [(0, 0), (27, 17), (27, 27), (31, 31), (35, 35), (64, 64)] {
             for denied in [false, true] {
-                let answer = copy_answer(count, denied);
+                let answer = copy_answer(actual, denied);
                 let end = [252, 253, 254][i] + 36 + answer.len();
                 for n in 0..=end {
                     for restart in [false, true] {
-                        answer_cut(i, count, denied, n, restart);
+                        answer_cut(i, count, actual, denied, n, restart);
                     }
                 }
             }
         }
     }
     println!("routed: physical cuts first middle last both sessions");
-}
-fn accepted(count: usize) -> usize {
-    if count == 27 {
-        17
-    } else {
-        count
-    }
 }
 fn copy_answer(count: usize, denied: bool) -> Vec<u8> {
     let outcome = if denied {
@@ -1245,11 +1286,11 @@ fn copy_answer(count: usize, denied: bool) -> Vec<u8> {
             "forced settled denial",
         ))
     } else {
-        Ok(Resp::WriteAt(accepted(count) as u32))
+        Ok(Resp::WriteAt(count as u32))
     };
     serde_json::to_vec(&outcome).unwrap()
 }
-fn answer_cut(i: usize, count: usize, denied: bool, n: usize, restart: bool) {
+fn answer_cut(i: usize, count: usize, actual: usize, denied: bool, n: usize, restart: bool) {
     let (mut s, id, r, bytes) = copy_len(i, count);
     if n == 0 {
         arm("effect", 1);
@@ -1260,28 +1301,28 @@ fn answer_cut(i: usize, count: usize, denied: bool, n: usize, restart: bool) {
         let mut c = c.borrow_mut();
         c.tear = n;
         c.deny_copy = denied;
-        c.short_copy = count == 27;
+        c.short_copy = count != actual;
     });
     let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r)));
     assert!(fired() && cut.is_err());
     assert_eq!(sends(), 1);
-    let expected = &bytes[..i * 64 + if denied { 0 } else { accepted(count) }];
+    let expected = &bytes[..i * 64 + if denied { 0 } else { actual }];
     assert_eq!(image().content(b"t").unwrap(), expected);
     let complete = image()
         .content(b"key-6b")
         .unwrap()
-        .ends_with(&copy_answer(count, denied));
+        .ends_with(&copy_answer(actual, denied));
     assert_eq!(
         complete,
-        n == [252, 253, 254][i] + 36 + copy_answer(count, denied).len()
+        n == [252, 253, 254][i] + 36 + copy_answer(actual, denied).len()
     );
     if restart && !complete {
         resume_unanswered(s, id, expected);
         return;
     }
-    let resend = !complete && count != 0 && (denied || count == 27);
+    let resend = !complete && count != 0 && (denied || count != actual);
     let outcome = if complete {
-        copy_answer(count, denied)
+        copy_answer(actual, denied)
     } else {
         serde_json::to_vec(&umbra_core::Result::Ok(Resp::WriteAt(count as u32))).unwrap()
     };
@@ -1335,7 +1376,7 @@ fn lost_verifier() {
         } else {
             arm("resume", 0);
             assert_eq!(s.execute(&r).unwrap(), Resp::WriteAt(64));
-            assert_eq!(CASE.with(|c| c.borrow().commits), 1);
+            assert_eq!(CASE.with(|c| c.borrow().commits), 2);
             assert_eq!(sends(), 1);
             assert_eq!(image().content(b"t").unwrap(), bytes);
         }

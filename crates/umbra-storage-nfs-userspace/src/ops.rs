@@ -843,8 +843,8 @@ impl Operations {
         // open is released. Previously the ticket's count was taken and the
         // ticket dropped, so nothing on the public path ever observed whether the
         // server kept the bytes. A changed verifier leaves that question open.
-        // Recovery commits and checks a changed range, or sends the retained
-        // caller bytes again only after proving the write had no effect.
+        // Recovery commits and checks the range before sending the retained
+        // caller bytes again if the contents differ.
         //
         // The write itself makes no aggregate claim: committing observes what the
         // *server* did with these bytes. It is `flush` that reads the settlement

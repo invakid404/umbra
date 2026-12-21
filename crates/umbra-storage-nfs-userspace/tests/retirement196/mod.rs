@@ -13,6 +13,7 @@ struct Observed {
     retire_calls: usize,
     fail_retire: bool,
     fail_after_remove: bool,
+    proof: Vec<&'static str>,
 }
 struct Watching {
     inner: FakeReplayLog,
@@ -212,6 +213,8 @@ fn fix_196_failed_retirement_keeps_success_and_retries_the_same_key() {
 /// Lose a successful retry-record WRITE reply after the server stored it.
 /// Decode the exact journal tuple, so payload data cannot select the fault.
 struct LoseSettlement {
+    fault: Fault,
+    observed: Arc<Mutex<Observed>>,
     inner: FakeTransport,
     armed: Arc<Mutex<bool>>,
     short: bool,
@@ -227,7 +230,7 @@ impl RawTransport for LoseSettlement {
     fn connection(&self) -> ConnectionState {
         self.inner.connection()
     }
-    fn submit(&mut self, call: Compound, deadline: Deadline) -> TransportResult<CompoundReply> {
+    fn submit(&mut self, mut call: Compound, deadline: Deadline) -> TransportResult<CompoundReply> {
         let selected =
             call.ops.iter().any(|op| {
                 let Nfs4Op::Write { data, .. } = op else {
@@ -254,6 +257,13 @@ impl RawTransport for LoseSettlement {
                         Ok(Some(Ok(umbra_core::StorageResponse::WriteAt(_))))
                     )
             });
+        if selected && matches!(self.fault, Fault::Damage) && *self.armed.lock().unwrap() {
+            for op in &mut call.ops {
+                if let Nfs4Op::Write { data, .. } = op {
+                    data[11] = 0;
+                }
+            }
+        }
         if selected && *self.armed.lock().unwrap() && !self.persist {
             *self.armed.lock().unwrap() = false;
             return Err(
@@ -269,9 +279,30 @@ impl RawTransport for LoseSettlement {
             .any(|op| matches!(op, Nfs4Op::Write { data, .. } if data == &vec![42; 6]));
         self.inner
             .set_write_cap(if self.short && target { Some(3) } else { None });
+        let proof = if target {
+            Some("data")
+        } else if selected {
+            Some("answer")
+        } else {
+            call.ops.iter().find_map(|op| match op {
+                Nfs4Op::Commit {
+                    offset: 0,
+                    count: 6,
+                } => Some("commit"),
+                Nfs4Op::Read {
+                    offset: 0,
+                    count: 6,
+                    ..
+                } => Some("read"),
+                _ => None,
+            })
+        };
         let result = self.inner.submit(call, deadline);
+        if let Some(step) = proof {
+            self.observed.lock().unwrap().proof.push(step);
+        }
         let mut armed = self.armed.lock().unwrap();
-        if selected && *armed && result.is_ok() {
+        if (selected || target && matches!(self.fault, Fault::Data)) && *armed && result.is_ok() {
             *armed = false;
             return Err(
                 umbra_storage_nfs_userspace::error::TransportError::Disconnected {
@@ -295,22 +326,34 @@ impl RawTransport for LoseSettlement {
 
 #[test]
 fn fix_196_interrupted_settlement_retains_bytes_and_characterizes_294() {
-    interrupted_settlement(false, true);
+    interrupted_settlement(false, Fault::Reply);
 }
 #[test]
 fn fix_196_short_interrupted_settlement_keeps_actual_count() {
-    interrupted_settlement(true, true);
+    interrupted_settlement(true, Fault::Reply);
 }
 #[test]
 fn fix_196_unpersisted_settlement_requires_recovery_proof() {
-    interrupted_settlement(false, false);
+    for fault in [Fault::Missing, Fault::Damage, Fault::Data] {
+        interrupted_settlement(false, fault);
+    }
 }
-fn interrupted_settlement(short: bool, persist: bool) {
+#[derive(Clone, Copy)]
+enum Fault {
+    Reply,
+    Missing,
+    Damage,
+    Data,
+}
+fn interrupted_settlement(short: bool, fault: Fault) {
+    let persist = !matches!(fault, Fault::Missing);
     let observed = Arc::new(Mutex::new(Observed::default()));
     let armed = Arc::new(Mutex::new(false));
     let mut storage = NfsUserspaceStorage::with_facades(
         config(),
         Box::new(LoseSettlement {
+            fault,
+            observed: observed.clone(),
             inner: fake_server(),
             armed: armed.clone(),
             short,
@@ -341,21 +384,27 @@ fn interrupted_settlement(short: bool, persist: bool) {
         scope: umbra_core::FlushScope::EntireRun,
     };
     assert!(storage.flush(&flush).is_err());
-    if !persist {
+    observed.lock().unwrap().proof.clear();
+    if matches!(fault, Fault::Damage) {
         let error = storage.execute(&request).unwrap_err();
-        eprintln!("unpersisted settlement recovery: {error:?}");
-        assert_eq!(error.kind, ErrorKind::InvalidState);
-        assert!(format!("{error:?}").contains("BLOCKED_RECOVERABLE"));
-        assert_eq!(observed.lock().unwrap().records, 1);
-        assert_eq!(observed.lock().unwrap().retire_calls, 0);
+        assert_eq!(error.kind, ErrorKind::CorruptJournal);
+        assert!(error.context.contains("damaged RJ3"));
+        assert!(observed.lock().unwrap().proof.is_empty());
         assert!(storage.execute(&write(&storage, run, 1, 6)).is_err());
         assert!(storage.close_run().is_err());
+        let o = observed.lock().unwrap();
+        assert_eq!((o.records, o.retire_calls), (1, 0));
         return;
     }
     let count = if short { 3 } else { 6 };
     let answer = storage.execute(&request).unwrap();
     assert_eq!(answer, umbra_core::StorageResponse::WriteAt(count));
     assert_eq!(storage.execute(&request).unwrap(), answer);
+    if matches!(fault, Fault::Missing | Fault::Data) {
+        let o = observed.lock().unwrap();
+        assert_eq!(o.proof, ["commit", "read", "answer"]);
+        assert_eq!((o.records, o.bytes, o.retire_calls), (1, 6, 0));
+    }
     let read = storage
         .execute(&StorageRequest {
             context: authorised(&storage, run, "readback"),
@@ -410,9 +459,20 @@ fn interrupted_settlement(short: bool, persist: bool) {
     assert_eq!(observed.lock().unwrap().retire_calls, 0);
     let receipt = storage.flush(&flush).unwrap();
     let evidence = String::from_utf8(receipt.evidence).unwrap();
+    if matches!(fault, Fault::Missing | Fault::Data) {
+        assert!(
+            evidence.contains("recovered_by_readback=true")
+                && evidence.contains("COMMIT succeeded and readback matched"),
+            "{evidence}"
+        );
+    }
     assert!(evidence.contains("committed_writes=0"), "#294: {evidence}");
     assert!(evidence.contains("committed_bytes=0"), "#294: {evidence}");
     assert_eq!(observed.lock().unwrap().records, 1);
+    if matches!(fault, Fault::Data) {
+        storage.close_run().unwrap();
+        return;
+    }
     // Repeated recovered successes accumulate; fresh accounted writes retire.
     for index in 1..3 {
         let repeated = write(&storage, run, index, 6);

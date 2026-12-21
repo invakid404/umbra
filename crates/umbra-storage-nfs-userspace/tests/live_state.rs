@@ -443,8 +443,8 @@ fn bounded_readdir_paging_keeps_cookieverf_continuity() {
 /// changing after a hard one, surfaced as a typed retained error.
 ///
 /// The hard restart is `docker kill` (SIGKILL) followed by `docker start`, which
-/// is what makes the write verifier change: the server lost the unstable data it
-/// had not committed.
+/// is what makes the write verifier change: the server may lose unstable data.
+/// Only recovery can commit and check the range.
 #[test]
 fn unstable_write_then_commit_matches_and_detects_verifier_change_across_restart() {
     let Some(config) = fixture() else {

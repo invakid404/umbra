@@ -1408,7 +1408,7 @@ fn a_changed_commit_verifier_yields_no_receipt() {
         .expect("open_run");
 
     // The COMMIT returns a verifier that does not match the WRITE's: the server
-    // lost the unstable data, and the write surfaces that rather than succeeding.
+    // may have lost unstable data. Recovery must commit and check the range.
     let write = create_then_write(&mut storage, "drift.bin", b"pre-restart");
     assert!(write.is_err(), "a changed verifier is not a success");
 

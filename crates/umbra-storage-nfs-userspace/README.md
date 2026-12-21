@@ -526,11 +526,9 @@ reports the count and stability the server actually reached rather than the ones
 requested, and writes `UNSTABLE`. Normal settlement requires `COMMIT` to
 return the verifier the `WRITE` did. A changed verifier gives
 `ReplayError::VerifierChanged`. The caller retains the bytes for recovery.
-If the target changed, recovery must commit the range and then verify its
-contents before recording success (see Durable replay).
-After proof that the write had no effect, replay discards the stale ticket
-and sends the caller's bytes again. On reopen, the previous writer's unanswered
-write is recorded as not applied after the same proof. If that journal update
+Recovery commits and checks the range before sending the bytes again on a
+mismatch (see Durable replay). On reopen the previous writer's request is
+settled as unanswered after COMMIT. If that journal update
 returns an I/O error or loses its reply, the open fails and reports that the
 writer marker was retained. Another writer cannot take over while it is held.
 The write itself issues no receipt and makes no aggregate
@@ -589,9 +587,8 @@ the syscall-matrix entries no contract operation maps to. Three verdicts:
 
 `flush` is wired. It is a zero-I/O completeness barrier over the run's
 already-committed writes: as of the call, under the current writer epoch, every
-mutation in scope is settled and verifier-matched and none is outstanding,
-indeterminate or latched-failed. It re-COMMITs nothing — a matched-verifier
-`COMMIT` already placed those bytes on the server's stable storage — so it adds
+mutation in scope is settled and none is outstanding,
+indeterminate or latched-failed. It re-COMMITs nothing — each write already passed its durability check — so it adds
 the aggregate the per-write path cannot, not a new persistence mechanism, and it
 returns a receipt at the run's qualified durability. The receipt inherits
 `capabilities().durability` rather than asserting a constant, so a run whose
@@ -1653,15 +1650,19 @@ An **interrupted** intent is recovered rather than stalled. Beside each record,
 was dispatched against — the preconditions the failure model requires.
 The sidecar and operation index are written before the intent.
 Recovery compares that before-state with the server now. For a `WriteAt` with
-an absent or torn answer and a changed target, both sessions first COMMIT the
-requested range on the same object. Only a successful COMMIT followed by a
-read matching the intent's length and SHA-256 settles the full count without
-another write. A failed COMMIT or a mismatch leaves the intent unresolved
-on reopen and blocks a same-session retry.
-A partial answer supplies neither a count nor an error. If the before-state
-still holds, the same writer can retry under the same key. For a `WriteAt` from
-an earlier writer, no caller holds the bytes: recovery records that the write
-was not applied and the run can continue. Proof of
+an absent or torn final answer, both sessions first COMMIT the requested range
+on the same object. The waiting caller reads it back. A match on length and
+SHA-256 settles the full count. Otherwise the caller sends its bytes once at
+the original offset and receives the new write's actual result after normal
+settlement. This can overwrite other changes within the range. A failed
+observation, COMMIT or read returns an error instead of authorizing a send.
+On reopen there is no caller. Recovery leaves the stored bytes in place and
+records the write as unanswered, even for a partial landing. It needs no READ
+permission on the data. A failed observation or COMMIT leaves the prior intent
+pending and allows unrelated work. A partial answer supplies neither a count
+nor an error. Recovery removes the old answer prefix before replacement;
+damaged metadata and trailing bytes are refused.
+For other mutations, proof of
 an applied operation settles it without repeating the effect. Evidence matching
 neither stops the run as blocked-recoverable and retains both record and state.
 A create is never settled from observation at all — the `EXCLUSIVE4` verifier is
@@ -1746,7 +1747,7 @@ or a create, not only a failed `WriteAt`.
 `flush` issues a receipt over the run's already-committed writes rather than
 reporting a gate; it performs no I/O and re-COMMITs nothing. Its claim is the
 durability the run qualified for, and a `Remote` claim rests on the
-matched-verifier `COMMIT` each `WriteAt` already performed — writing a record `FILE_SYNC4` asks the server for stability, but the
+matched-verifier `COMMIT` or a successful recovery `COMMIT` and matching readback — writing a record `FILE_SYNC4` asks the server for stability, but the
 barrier's claim is not made from the journal write. `authority::MutationJournal`
 remains the typed lower-layer model over the `ReplayLog` facade and is not itself
 on the `Storage` path.
@@ -1790,11 +1791,10 @@ to M3 fencing authority.
 
 ### Durability — what `Remote` asserts, and what it does not
 
-The only remote durability this crate qualifies is the matched-verifier `COMMIT`
-barrier `flush` certifies: **the server acknowledged, via a `COMMIT` whose
-verifier matched the `WRITE`'s, that every byte in scope reached its stable
-storage, and nothing in scope is outstanding.** That is exactly what a
-`Durability::Remote` receipt asserts, and no more. It asserts **nothing** about
+`flush` certifies that no write in scope is outstanding. Normal writes have
+matching WRITE and COMMIT verifiers. For writes recovered by readback, the
+receipt instead reports a successful COMMIT followed by a matching read;
+those writes are outside the verifier counts. It asserts **nothing** about
 the server's hardware, the export's `fsync` policy or its media; nothing about
 fencing (`Fencing::ReadOnly` is unchanged); no atomic snapshot; and no continuous
 persistence. `require_strict_remote_persistence` — a stronger promise than this

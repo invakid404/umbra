@@ -440,6 +440,10 @@ impl FakeTransport {
                 if self.objects[target].kind == Nfs4Type::Directory {
                     return Err(fail(Nfs4Status::ISDIR));
                 }
+                #[cfg(test)]
+                if *offset == 128 && *count == 31 && point("readback") {
+                    return Err(fail(Nfs4Status::ACCESS));
+                }
                 let want = self.read_cap.map_or(*count, |cap| cap.min(*count));
                 let data = &self.objects[target].data;
                 let start = usize::try_from(*offset)
@@ -477,7 +481,7 @@ impl FakeTransport {
                     let journal = *stability == crate::transport::Stability::FileSync;
                     if journal
                         && CASE.with(|c| c.borrow().tag == "failed settlement")
-                        && String::from_utf8_lossy(data).contains("write was not applied")
+                        && String::from_utf8_lossy(data).contains("unanswered write")
                         && point("failed settlement")
                     {
                         return Err(fail(Nfs4Status::IO));
@@ -537,7 +541,10 @@ impl FakeTransport {
                 #[cfg(test)]
                 {
                     CASE.with(|c| c.borrow_mut().commits += 1);
-                    if CASE.with(|c| c.borrow().change_on_commit) {
+                    if CASE.with(|c| {
+                        let mut c = c.borrow_mut();
+                        std::mem::take(&mut c.change_on_commit)
+                    }) {
                         // Make an earlier read stale: only a read after COMMIT sees this.
                         self.objects[current.unwrap()].data.pop();
                     }
@@ -978,7 +985,7 @@ impl RawTransport for FakeTransport {
             if CASE.with(|c| c.borrow().tag == "lost settlement")
                 && call.ops.iter().any(|op| {
                     matches!(op, Nfs4Op::Write { data, .. }
-                if String::from_utf8_lossy(data).contains("write was not applied"))
+                if String::from_utf8_lossy(data).contains("unanswered write"))
                 })
                 && point("lost settlement")
             {

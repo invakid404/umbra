@@ -157,7 +157,7 @@ pub enum Admission {
     /// This key already settled. The recorded outcome is the answer, forever.
     Recorded(Result<StorageResponse>),
     /// An earlier attempt recorded its intent and was interrupted, and the
-    /// server's current state proves the effect never landed.
+    /// evidence permits another dispatch (including a write range mismatch).
     ///
     /// **R2-003.** Dispatch proceeds under the same key. This is the recovery the
     /// failure model requires for a supported crash window, in place of the
@@ -317,16 +317,17 @@ pub fn lookup(
     Ok(Lookup::Interrupted(Box::new(recorded)))
 }
 
-/// Only a match read after COMMIT can settle a changed target without an answer.
-/// Keep the same parent and object checks as the replay decision below.
-fn applied_write(
+/// COMMIT even an apparently unchanged range. Only a waiting caller needs a
+/// readback: it still has the bytes to send if the range differs.
+fn committed_match(
     transport: &mut dyn RawTransport,
     recorded: &Preconditions,
     observed: &crate::ops::Observation,
     offset: u64,
     expected: &[u8],
+    read_back: bool,
     deadline: Deadline,
-) -> Result<Option<u32>> {
+) -> Result<Option<bool>> {
     let (Some(before), Some(now), Some(pin)) = (
         recorded.target,
         observed.evidence.target,
@@ -334,8 +335,7 @@ fn applied_write(
     ) else {
         return Ok(None);
     };
-    if now.unchanged_from(&before)
-        || before.identity != now.identity
+    if before.identity != now.identity
         || parent_identity(
             "the parent directory",
             recorded.parent,
@@ -345,13 +345,12 @@ fn applied_write(
     {
         return Ok(None);
     }
-    // Both decode and identity produce a validated 36-byte write identity.
     let len = u32::from_le_bytes(expected[..4].try_into().unwrap());
-    if transport
+    transport
         .commit(pin.handle(), offset, len, deadline)
-        .is_err()
-    {
-        return Ok(None);
+        .map_err(|e| e.to_umbra("write_at"))?;
+    if !read_back {
+        return Ok(Some(false));
     }
     let mut data = Vec::with_capacity(len as usize);
     while data.len() < len as usize {
@@ -365,11 +364,18 @@ fn applied_write(
         let part = read_anonymous(transport, pin, at, want as u32, deadline)
             .map_err(|error| error.to_umbra("write_at"))?;
         data.extend_from_slice(&part.data);
-        if part.eof || part.data.is_empty() {
+        if part.data.is_empty() && !part.eof {
+            return Err(UmbraError::new(
+                ErrorKind::StorageUnavailable,
+                "write_at",
+                "write recovery read made no progress",
+            ));
+        }
+        if part.eof {
             break;
         }
     }
-    Ok((identity(&data) == expected).then_some(len))
+    Ok(Some(identity(&data) == expected))
 }
 
 /// Settle an interrupted intent against the state observed now.
@@ -388,17 +394,32 @@ pub fn recover_interrupted(
     let key_component = component(key_name(&request.context.idempotency_key).into_bytes())?;
     let mut recovery = recover(&request.operation, recorded, &observed.evidence);
     if let StorageOperation::WriteAt { offset, bytes, .. } = &request.operation {
-        if applied_write(
+        if let Some(matches) = committed_match(
             transport,
             recorded,
             observed,
             *offset,
             &identity(bytes),
+            true,
             deadline,
-        )?
-        .is_some()
-        {
-            recovery = Recovery::Applied;
+        )? {
+            // Remove the old answer prefix before writing a possibly shorter
+            // answer. A second stop can then leave only one answer's bytes.
+            let intent = encode(request, None, operation)?;
+            replace_record(
+                transport,
+                owners,
+                &retries,
+                &key_component,
+                RecordUpdate::Trim(intent.len() - 4),
+                operation,
+                deadline,
+            )?;
+            recovery = if matches {
+                Recovery::Applied
+            } else {
+                Recovery::NotApplied
+            };
         }
     }
     match recovery {
@@ -414,7 +435,7 @@ pub fn recover_interrupted(
                 owners,
                 &retries,
                 &key_component,
-                &encoded,
+                RecordUpdate::Write(&encoded),
                 operation,
                 deadline,
             )?;
@@ -819,7 +840,8 @@ pub(crate) fn recover(
         // nothing else touched the object*. Replaying one over an external
         // writer's edit does not converge, it overwrites. Proving the object is
         // byte-for-byte in the state it was dispatched against is what makes the
-        // replay safe. A matching write range settles separately without replay.
+        // replay safe. WriteAt uses this metadata decision only as a fallback; a COMMIT
+        // and range check above decide whether the caller must send again.
         StorageOperation::WriteAt { .. }
         | StorageOperation::SetMetadata { .. }
         | StorageOperation::Truncate { .. } => match (recorded.target, observed.target) {
@@ -999,7 +1021,7 @@ fn read_preconditions(
 }
 
 /// No caller survived this open. Keep the original epoch and write identity
-/// and settle only a matching range or a proven unchanged before-state.
+/// and leave whatever bytes reached the server in place.
 pub(crate) fn settle_unanswered(
     transport: &mut dyn RawTransport,
     owners: &mut OpenOwnerRegistry,
@@ -1017,26 +1039,40 @@ pub(crate) fn settle_unanswered(
     let StorageOperation::WriteAt { offset, bytes, .. } = &request.operation else {
         return Ok(());
     };
-    let outcome =
-        if let Some(len) = applied_write(transport, &before, observed, *offset, bytes, deadline)? {
-            Ok(StorageResponse::WriteAt(len))
-        } else if matches!(
-            recover(&request.operation, &before, &observed.evidence),
-            Recovery::NotApplied
-        ) {
-            Err(UmbraError::new(
-                ErrorKind::InvalidState,
-                "write_at",
-                "unanswered write was not applied before restart",
-            ))
-        } else {
-            return Ok(());
-        };
+    if !matches!(
+        committed_match(transport, &before, observed, *offset, bytes, false, deadline),
+        Ok(Some(_))
+    ) {
+        // As before, an unavailable object or storage failure leaves this
+        // previous epoch's intent pending without preventing unrelated work.
+        return Ok(());
+    }
+    let outcome = Err(UmbraError::new(
+        ErrorKind::InvalidState,
+        "write_at",
+        "unanswered write at restart; committed stored range",
+    ));
     let name = component(key_name(key).into_bytes())?;
     let encoded = encode_record(request, Some(&outcome), "open_run", true)?;
     *replacing = true;
+    let intent = encode_record(request, None, "open_run", true)?;
     replace_record(
-        transport, owners, &retries, &name, &encoded, "open_run", deadline,
+        transport,
+        owners,
+        &retries,
+        &name,
+        RecordUpdate::Trim(intent.len() - 4),
+        "open_run",
+        deadline,
+    )?;
+    replace_record(
+        transport,
+        owners,
+        &retries,
+        &name,
+        RecordUpdate::Write(&encoded),
+        "open_run",
+        deadline,
     )
 }
 
@@ -1062,7 +1098,7 @@ pub fn settle(
         owners,
         &retries,
         &key_component,
-        &encoded,
+        RecordUpdate::Write(&encoded),
         operation,
         deadline,
     )
@@ -1264,7 +1300,7 @@ pub(crate) fn check_versions(
             }
             check_version(&prefix, "open_run")?;
             if collect && prefix.starts_with(b"RJ3") {
-                if let Ok((request, None)) = decode(&prefix, "open_run") {
+                if let (request, None) = decode(&prefix, "open_run")? {
                     if matches!(request.operation, StorageOperation::WriteAt { .. })
                         && key_name(&request.context.idempotency_key).as_bytes()
                             == entry.name.as_bytes()
@@ -1321,9 +1357,11 @@ fn decode(bytes: &[u8], operation: &str) -> Result<Record> {
     // A torn replacement leaves the intent intact. The first three bytes
     // may still have the suffix of `null`. Never use a partial answer.
     let answer = if data.len() == 36
-        && (matches!(answer, b"{ull" | b"{\"ll" | b"{\"Ol" | b"{\"El")
-            || ((answer.starts_with(b"{\"Ok") || answer.starts_with(b"{\"Er"))
-                && serde_json::from_slice::<serde_json::Value>(answer).is_err_and(|e| e.is_eof())))
+        && (matches!(
+            answer,
+            b"" | b"{" | b"{\"" | b"{\"O" | b"{\"E" | b"{ull" | b"{\"ll" | b"{\"Ol" | b"{\"El"
+        ) || ((answer.starts_with(b"{\"Ok") || answer.starts_with(b"{\"Er"))
+            && serde_json::from_slice::<serde_json::Value>(answer).is_err_and(|e| e.is_eof())))
     {
         b"null"
     } else {
@@ -1460,7 +1498,18 @@ fn write_new_record(
         deadline,
     )
     .map_err(|error| error.to_umbra(operation))?;
-    write_whole(transport, open, bytes, operation, deadline)
+    write_whole(
+        transport,
+        open,
+        RecordUpdate::Write(bytes),
+        operation,
+        deadline,
+    )
+}
+
+enum RecordUpdate<'a> {
+    Trim(usize),
+    Write(&'a [u8]),
 }
 
 /// Open an existing record and replace its contents exactly.
@@ -1469,7 +1518,7 @@ fn replace_record(
     owners: &mut OpenOwnerRegistry,
     retries: &PinnedObject,
     name: &crate::transport::ComponentName,
-    bytes: &[u8],
+    update: RecordUpdate<'_>,
     operation: &str,
     deadline: Deadline,
 ) -> Result<()> {
@@ -1483,7 +1532,7 @@ fn replace_record(
         deadline,
     )
     .map_err(|error| error.to_umbra(operation))?;
-    write_whole(transport, open, bytes, operation, deadline)
+    write_whole(transport, open, update, operation, deadline)
 }
 
 /// Write `bytes` at offset zero and set the file's size to match.
@@ -1494,10 +1543,14 @@ fn replace_record(
 fn write_whole(
     transport: &mut dyn RawTransport,
     open: OpenObject,
-    bytes: &[u8],
+    update: RecordUpdate<'_>,
     operation: &str,
     deadline: Deadline,
 ) -> Result<()> {
+    let (bytes, size) = match update {
+        RecordUpdate::Trim(n) => (&[][..], n),
+        RecordUpdate::Write(bytes) => (bytes, bytes.len()),
+    };
     let stateid = match open.stateid() {
         Ok(stateid) => stateid,
         Err(error) => {
@@ -1548,7 +1601,7 @@ fn write_whole(
             );
         }
         let truncate = AttrValues {
-            size: Some(bytes.len() as u64),
+            size: Some(size as u64),
             ..AttrValues::default()
         };
         let reply = transport
@@ -1652,8 +1705,8 @@ fn amend_bytes() {
             bytes
         );
         for n in 0..bytes.len() {
-            // Replacement never shortens the original four-byte null.
-            if n < 11 + meta.len() + 36 + 4 {
+            // A second interruption can leave just the identity.
+            if n < 11 + meta.len() + 36 || (r.1.is_none() && n > 11 + meta.len() + 36) {
                 assert!(decode(&bytes[..n], "test").is_err());
             } else {
                 assert_eq!(
