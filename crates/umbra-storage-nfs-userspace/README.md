@@ -523,9 +523,11 @@ than adopting an object.
 
 A `WriteAt` records a durable intent through the replay facade before dispatch,
 reports the count and stability the server actually reached rather than the ones
-requested, and writes `UNSTABLE`. An unstable write is durable only once a
-`COMMIT` returns the verifier the `WRITE` did; a changed verifier is
-`ReplayError::VerifierChanged`, meaning the caller must retain the bytes for recovery.
+requested, and writes `UNSTABLE`. Normal settlement requires `COMMIT` to
+return the verifier the `WRITE` did. A changed verifier gives
+`ReplayError::VerifierChanged`. The caller retains the bytes for recovery.
+If the target changed, recovery must commit the range and then verify its
+contents before recording success (see Durable replay).
 After proof that the write had no effect, replay discards the stale ticket
 and sends the caller's bytes again. On reopen, the previous writer's unanswered
 write is recorded as not applied after the same proof. If that journal update
@@ -1654,7 +1656,8 @@ Recovery compares that before-state with the server now. For a `WriteAt` with
 an absent or torn answer and a changed target, both sessions first COMMIT the
 requested range on the same object. Only a successful COMMIT followed by a
 read matching the intent's length and SHA-256 settles the full count without
-another write. A failed COMMIT or a mismatch leaves the effect unresolved.
+another write. A failed COMMIT or a mismatch leaves the intent unresolved
+on reopen and blocks a same-session retry.
 A partial answer supplies neither a count nor an error. If the before-state
 still holds, the same writer can retry under the same key. For a `WriteAt` from
 an earlier writer, no caller holds the bytes: recovery records that the write
