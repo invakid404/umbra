@@ -598,6 +598,33 @@ fn faults_exact() {
 }
 #[test]
 fn routed_retry_damage() {
+    let (mut s, _, unlink) = mutation(2);
+    stop(&mut s, &unlink, "record", 3);
+    let meta_end = image().content(b"key-6b").unwrap().len() - 4;
+    for (record, cut) in [(3, meta_end), (4, meta_end + 1)] {
+        let (mut s, id, unlink) = mutation(2);
+        let orig = image().row(b"t").unwrap().0;
+        arm("tear", record);
+        CASE.with(|c| c.borrow_mut().tear = cut);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&unlink)));
+        assert!(crash.is_err() && fired());
+        let bytes = image().content(b"key-6b").unwrap();
+        assert_eq!(
+            &bytes[meta_end..],
+            if record == 3 { &b""[..] } else { b"{ull" }
+        );
+        assert_eq!(sends(), usize::from(record == 4));
+        s.close_run().unwrap();
+        let mut next = over(image());
+        arm("open", 0);
+        open_existing(&mut next, id).unwrap();
+        assert_eq!(sends(), 0);
+        state(2, record == 4, orig);
+        let fresh = create_file(authorised(&next, id, "fresh"), b"fresh");
+        next.execute(&fresh).unwrap();
+        assert_eq!(sends(), 1);
+        state(2, record == 4, orig);
+    }
     let (mut damaged, id) = seeded();
     let req = ask(&damaged, id, "k", wr(512, 31));
     stop(&mut damaged, &req, "record", 3);

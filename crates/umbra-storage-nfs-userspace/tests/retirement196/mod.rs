@@ -289,6 +289,10 @@ impl RawTransport for LoseSettlement {
                     offset: 0,
                     count: 6,
                 } => Some("commit"),
+                Nfs4Op::Commit {
+                    offset: 0,
+                    count: 3,
+                } => Some("short commit"),
                 Nfs4Op::Read {
                     offset: 0,
                     count: 6,
@@ -331,6 +335,7 @@ fn fix_196_interrupted_settlement_retains_bytes_and_characterizes_294() {
 #[test]
 fn fix_196_short_interrupted_settlement_keeps_actual_count() {
     interrupted_settlement(true, Fault::Reply);
+    interrupted_settlement(true, Fault::Data);
 }
 #[test]
 fn fix_196_unpersisted_settlement_requires_recovery_proof() {
@@ -400,6 +405,22 @@ fn interrupted_settlement(short: bool, fault: Fault) {
     let answer = storage.execute(&request).unwrap();
     assert_eq!(answer, umbra_core::StorageResponse::WriteAt(count));
     assert_eq!(storage.execute(&request).unwrap(), answer);
+    if short && matches!(fault, Fault::Data) {
+        assert_eq!(
+            observed.lock().unwrap().proof,
+            ["commit", "read", "data", "short commit", "answer"]
+        );
+        let evidence = String::from_utf8(storage.flush(&flush).unwrap().evidence).unwrap();
+        assert!(evidence.contains("matched-verifier COMMIT"), "{evidence}");
+        assert!(evidence.contains("committed_writes=1"), "{evidence}");
+        assert!(evidence.contains("committed_bytes=3"), "{evidence}");
+        assert_eq!(
+            storage.execute(&write(&storage, run, 1, 6)).unwrap(),
+            answer
+        );
+        storage.close_run().unwrap();
+        return;
+    }
     if matches!(fault, Fault::Missing | Fault::Data) {
         let o = observed.lock().unwrap();
         assert_eq!(o.proof, ["commit", "read", "answer"]);
