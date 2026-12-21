@@ -616,13 +616,10 @@ pub fn is_blocked(error: &UmbraError) -> bool {
 /// enough in two ways it got wrong. The rename arm ignored the recorded
 /// destination entirely, so an interrupted `Rename(A, B)` whose destination `B`
 /// had since been replaced by an external client was re-dispatched, and the
-/// ordinary replacing RENAME destroyed the replacement. The in-place arms treated
-/// an unchanged `fsid`/`fileid` as proof that nothing had happened, so an
-/// interrupted `WriteAt` was replayed over an external writer's edit to the same
-/// object. Identity says *which object exists*, never *whether it changed*.
-///
-/// Every arm now either proves its answer from before/after evidence or gives up
-/// safely. "I cannot tell" is an outcome, not a reason to pick the convenient one.
+/// ordinary replacing RENAME destroyed the replacement. Identity says which
+/// object exists, never whether it changed. For WriteAt this comparison alone
+/// cannot settle a changed object: recover_interrupted commits and checks the
+/// requested range, which a waiting caller can replace on mismatch.
 pub(crate) fn recover(
     operation: &StorageOperation,
     recorded: &Preconditions,
@@ -833,15 +830,8 @@ pub(crate) fn recover(
             ))
         }
 
-        // --- in-place mutations: absolute, but only over an unchanged object -
-        //
-        // R3-002: an absolute write of the same bytes at the same offset, an
-        // absolute attribute set and an absolute truncation all converge *if
-        // nothing else touched the object*. Replaying one over an external
-        // writer's edit does not converge, it overwrites. Proving the object is
-        // byte-for-byte in the state it was dispatched against is what makes the
-        // replay safe. WriteAt uses this metadata decision only as a fallback; a COMMIT
-        // and range check above decide whether the caller must send again.
+        // A metadata change or truncation needs unchanged state. WriteAt
+        // uses this decision only when the separate range check is unavailable.
         StorageOperation::WriteAt { .. }
         | StorageOperation::SetMetadata { .. }
         | StorageOperation::Truncate { .. } => match (recorded.target, observed.target) {
@@ -1300,6 +1290,18 @@ pub(crate) fn check_versions(
             }
             check_version(&prefix, "open_run")?;
             if collect && prefix.starts_with(b"RJ3") {
+                // A stop while creating an intent precedes dispatch. Leave a
+                // truncated header, request or initial null alone. A lookup
+                // of that key still requires a complete request identity.
+                let Some(header) = prefix.get(..11) else {
+                    continue;
+                };
+                let answer = 11
+                    + u32::from_le_bytes(header[3..7].try_into().unwrap()) as usize
+                    + u32::from_le_bytes(header[7..11].try_into().unwrap()) as usize;
+                if matches!(prefix.get(answer..), None | Some(b"n" | b"nu" | b"nul")) {
+                    continue;
+                }
                 if let (request, None) = decode(&prefix, "open_run")? {
                     if matches!(request.operation, StorageOperation::WriteAt { .. })
                         && key_name(&request.context.idempotency_key).as_bytes()
