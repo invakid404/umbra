@@ -964,6 +964,13 @@ impl RawTransport for FakeTransport {
         #[cfg(test)]
         if CASE.with(|c| !c.borrow().tag.is_empty()) {
             SNAP.with(|s| s.replace(Some(self.image())));
+            if call.ops.iter().any(|op| matches!(op, Nfs4Op::Write { data, .. }
+                if String::from_utf8_lossy(data).contains("write was not applied")))
+                && point("lost settlement")
+            {
+                let retirement = self.cancel(token)?;
+                return Err(TransportError::DeadlineExpired { retirement });
+            }
         }
         let action = self.faults.decide(
             FaultPoint::BeforeReturn,

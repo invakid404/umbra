@@ -1651,6 +1651,8 @@ jobs:
           grep -Fx 'routed: RJ2 admission refused' "$output"
           grep -Fx 'routed: RJ2 replay refused' "$output"
           grep -Fx 'routed: changed requests refused=9' "$output"
+          exact umbra-storage-nfs-userspace --features transport-raw --lib -- storage::retry_tests::reopen_settlement
+          grep -Fx 'routed: reopen settlement failed and lost replies' "$output"
           exact umbra-storage-nfs-userspace --features transport-raw --lib -- storage::retry_tests::write_lengths
           grep -Fx 'routed: empty short full pending settled' "$output"
           exact umbra-storage-nfs-userspace --features transport-raw --lib -- transport::raw::copy_work::copy_store_work

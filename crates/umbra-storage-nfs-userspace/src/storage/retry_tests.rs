@@ -1136,6 +1136,35 @@ fn resume_unanswered(mut s: NfsUserspaceStorage, id: RunId, prefix: &[u8]) {
     assert_eq!(image().content(b"t").unwrap(), [prefix, &[255]].concat());
 }
 #[test]
+fn reopen_settlement() {
+    for (fault, occurrence) in [("journal", 2), ("lost settlement", 1)] {
+        let (mut s, id, r, _) = copy_row(1);
+        arm("tear", 4);
+        CASE.with(|c| {
+            c.borrow_mut().tear = 1;
+            c.borrow_mut().deny_copy = true;
+        });
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(&r))).is_err());
+        assert!(fired());
+        s.close_run().unwrap();
+        let mut reopened = over(image());
+        arm(fault, occurrence);
+        let error = open_existing(&mut reopened, id).unwrap_err();
+        assert!(fired());
+        let mut next = over(image());
+        arm("next", 0);
+        let successor = open_existing(&mut next, id);
+        if fault == "lost settlement" {
+            assert!(successor.is_err(), "successor admitted after lost reply");
+            assert!(error.message.contains("marker retained"));
+        } else {
+            successor.unwrap();
+        }
+    }
+    println!("routed: reopen settlement failed and lost replies");
+}
+
+#[test]
 fn physical_copy() {
     // Last unchanged byte on the base: 11 + JSON metadata + raw length.
     for (i, end) in [316, 317, 281].into_iter().enumerate() {
