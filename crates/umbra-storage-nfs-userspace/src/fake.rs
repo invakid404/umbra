@@ -490,7 +490,7 @@ impl FakeTransport {
                     }
                     if journal && point("tear") {
                         Some(CASE.with(|c| c.borrow().tear.min(data.len())))
-                    } else if !journal && point("short") {
+                    } else if !journal && (point("short") || CASE.with(|c| c.borrow().short_copy)) {
                         Some(17)
                     } else if !journal && point("zero") {
                         Some(0)
@@ -1526,6 +1526,7 @@ mod tests {
 #[derive(Default)]
 pub(crate) struct Cut {
     pub deny_copy: bool,
+    pub short_copy: bool,
     pub crash_after_commit: bool,
     pub commits: usize,
     pub change_on_commit: bool,
@@ -1566,6 +1567,14 @@ impl FakeTransport {
             next_fileid: self.next_fileid,
             ..Self::new()
         }
+    }
+    pub(crate) fn damage_header(&mut self, name: &[u8]) {
+        let index = self
+            .objects
+            .iter()
+            .find_map(|o| o.children.get(name).copied())
+            .unwrap();
+        self.objects[index].data[11] = 0;
     }
     pub(crate) fn content(&self, name: &[u8]) -> Option<Vec<u8>> {
         self.objects
