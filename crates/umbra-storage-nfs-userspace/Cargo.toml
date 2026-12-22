@@ -10,6 +10,12 @@ publish = false
 # Test only: count provider registrations during descriptor calls.
 descriptor-work = []
 test-routed-park = []
+# Test only: report and hold this provider's exit until a group sample sees it.
+test-provider-exit-order = [
+    "mutation-probe-spawn-lifecycle",
+    "umbra-core/test-provider-exit-order",
+    "umbra-storage/test-provider-exit-order",
+]
 # Raw-RPC libnfs transport (`raw_rpc`). Off by default, so a default workspace
 # build needs no native toolchain: enabling it builds the pinned libnfs from
 # `third_party/libnfs` and generates the allowlisted raw FFI.

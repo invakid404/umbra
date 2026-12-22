@@ -63,6 +63,7 @@ impl RunOwner {
                         .arm_custody(record)
                         .map_err(std::io::Error::other)?;
                     if cfg!(feature = "probe-managed-arm-reply-loss") {
+                        eprintln!("order: Armed response lost");
                         Err(std::io::Error::other("injected lost Armed response"))
                     } else {
                         Ok(sequence)

@@ -11,6 +11,8 @@ descriptor-work = []
 spec-trace = ["dep:umbra-spec-trace"]
 # Explicit owned-child adapter for protocol contract tests only.
 test-owned-exit = []
+# Test only: provider executables report and hold their exit.
+test-provider-exit-order = []
 # Explicit startup descriptor/process census; absent from ordinary builds.
 cost-witness = []
 # Explicit transport-stage durations for startup qualification.

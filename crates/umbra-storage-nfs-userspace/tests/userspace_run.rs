@@ -9421,6 +9421,9 @@ fn slate_launch(
                 }
             }
         }
+        if let Some(sampled) = watch.and_then(|watch| watch.sampled.as_ref()) {
+            sampled(&members);
+        }
         if let Some(watch) = watch {
             watched.session = run_session;
             let stdout = collected.lock().unwrap()[0].clone();
@@ -9438,6 +9441,13 @@ fn slate_launch(
         }
         std::thread::sleep(Duration::from_millis(20)); // polling, never fixture ordering
     };
+    // The run's direct process can end between two samples; a held provider
+    // still waits for one.
+    if let Some(sampled) = watch.and_then(|watch| watch.sampled.as_ref()) {
+        if let Ok(found) = slate_run_members(group, deadline, &mut run_session) {
+            sampled(&found);
+        }
+    }
     if watch.is_some() {
         watched.snapshot(group, "direct-exit-or-deadline");
     }
@@ -9664,7 +9674,10 @@ fn slate_launch(
 //    child's exit and after cleanup -- never from the processes themselves;
 //  - a birth-identity ledger for fixture children that leave the group.
 // Group census, deadline, grace and the L26 taxonomy are the r10 code above.
+/// Told every group sample (`pid ppid ...` lines) as it is taken.
+type SampleWatch = Box<dyn Fn(&str)>;
 struct SlateWatch {
+    sampled: Option<SampleWatch>,
     directory_barrier: Option<Box<dyn Fn() -> Result<(), String>>>,
     receipts: Option<StoppedReceipts>,
     observer: Option<PathBuf>,
@@ -9674,6 +9687,7 @@ struct SlateWatch {
 impl SlateWatch {
     fn new(scratch: &Path, evidence: &Path, ledger: bool) -> SlateWatch {
         SlateWatch {
+            sampled: None,
             directory_barrier: None,
             receipts: None,
             observer: Some(slate_observer(scratch)),
@@ -11276,6 +11290,8 @@ fn slate_spawn_with_tree(
         binaries().join("umbra")
     });
     command.env("UMBRA_DEADLINE_CAPTURE", "1");
+    #[cfg(feature = "test-provider-exit-order")]
+    let order = ExitOrder::arm(spawn.scratch.path(), &mut watch, &mut command);
     if spawn.guardian {
         command
             .env("UMBRA_FIX_243_RELAY_EXE", binaries().join("umbra"))
@@ -11311,9 +11327,19 @@ fn slate_spawn_with_tree(
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let cleanup = std::fs::read_to_string(spawn.evidence.join("routed.cleanup"))
         .expect("routed cleanup record");
-    let id = slate_prepared_run(&stderr, &cleanup);
+    #[cfg(feature = "test-provider-exit-order")]
+    if let Some(order) = order {
+        order.finish(&stderr);
+    }
+    // A worker that loses the Armed response (a test build) ends before the run
+    // is announced, so there is no id to read.
+    let id = if stderr.contains(ARMED_RESPONSE_LOST) {
+        uuid::Uuid::nil()
+    } else {
+        uuid::Uuid::parse_str(slate_prepared_run(&stderr, &cleanup)).unwrap()
+    };
     let run = Run {
-        run_id: RunId(uuid::Uuid::parse_str(id).unwrap()),
+        run_id: RunId(id),
         status: output.status.code(),
         stderr,
         destination: workspace.join("child.txt"),
@@ -11353,6 +11379,167 @@ fn slate_spawn_with_tree(
         objects,
         host,
         port,
+    }
+}
+
+const ARMED_RESPONSE_LOST: &str = "order: Armed response lost";
+
+/// The provider executables' reports of one held order (#537), as
+/// `umbra_core::provider::exit_order` sends them.
+#[cfg(feature = "test-provider-exit-order")]
+struct ExitOrder {
+    hold: &'static str,
+    listener: std::os::unix::net::UnixListener,
+    reports: std::cell::RefCell<Vec<ExitReport>>,
+}
+#[cfg(feature = "test-provider-exit-order")]
+struct ExitReport {
+    /// `ready <role> <hold> <pid> <program>`.
+    ready: Vec<String>,
+    stream: std::os::unix::net::UnixStream,
+    heard: Vec<u8>,
+    sampled: bool,
+}
+#[cfg(feature = "test-provider-exit-order")]
+thread_local! {
+    /// `<role>:exit` or `<role>:request`: what this case holds.
+    static EXIT_HOLD: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(feature = "test-provider-exit-order")]
+impl ExitReport {
+    fn steps(&self) -> Vec<&str> {
+        std::str::from_utf8(&self.heard).unwrap().lines().collect()
+    }
+}
+#[cfg(feature = "test-provider-exit-order")]
+impl ExitOrder {
+    fn arm(
+        scratch: &Path,
+        watch: &mut SlateWatch,
+        command: &mut Command,
+    ) -> Option<std::rc::Rc<ExitOrder>> {
+        let hold = EXIT_HOLD.get()?;
+        let path = scratch.join("order");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        command
+            .env("UMBRA_PROVIDER_EXIT_SOCKET", path)
+            .env("UMBRA_PROVIDER_EXIT_HOLD", hold);
+        let order = std::rc::Rc::new(ExitOrder {
+            hold,
+            listener,
+            reports: Default::default(),
+        });
+        let sampled = order.clone();
+        watch.sampled = Some(Box::new(move |members| sampled.sampled(members)));
+        Some(order)
+    }
+
+    /// Take new providers; each one's first line is its readiness.
+    fn accept(&self) {
+        use std::io::{BufRead, BufReader};
+        loop {
+            let stream = match self.listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(error) => panic!("exit order: accept: {error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+                .unwrap();
+            // One byte at a time, so nothing after the line is taken with it.
+            let mut line = String::new();
+            BufReader::with_capacity(1, &stream)
+                .read_line(&mut line)
+                .expect("exit order: a provider connected without its readiness");
+            println!("routed: exit order {}", line.trim_end());
+            self.reports.borrow_mut().push(ExitReport {
+                ready: line.trim_end().splitn(5, ' ').map(Into::into).collect(),
+                stream,
+                heard: Vec::new(),
+                sampled: false,
+            });
+        }
+    }
+
+    /// Answer a waiting provider once this sample shows it with parent PID 1.
+    /// The sample itself stays in the census the case checks later.
+    fn sampled(&self, members: &str) {
+        use std::io::{Read, Write};
+        self.accept();
+        for report in self.reports.borrow_mut().iter_mut() {
+            report.stream.set_nonblocking(true).unwrap();
+            if let Err(error) = report.stream.read_to_end(&mut report.heard) {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "exit order");
+            }
+            let waits = matches!(report.steps().last(), Some(&("held" | "pending")));
+            let alone = members.lines().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some(&report.ready[3]) && fields.next() == Some("1")
+            });
+            if waits && alone && !report.sampled {
+                report.stream.set_nonblocking(false).unwrap();
+                report.stream.write_all(b"sampled\n").unwrap();
+                report.sampled = true;
+            }
+        }
+    }
+
+    /// Judge the order before any other check. A missed order, a build without
+    /// the reports or a lost report is a failure of its own: never a pass, and
+    /// never the parent PID 1 failure.
+    fn finish(&self, stderr: &str) {
+        use std::io::Read;
+        self.accept();
+        assert!(!stderr.contains("exit order:"), "{stderr}");
+        let mut reports = self.reports.borrow_mut();
+        assert_eq!(reports.len(), 2, "exit order: one report per provider");
+        for (role, program) in [
+            ("storage", "umbra-storage-nfs-userspace"),
+            ("journal", "umbra-journal-file"),
+        ] {
+            let report = reports
+                .iter_mut()
+                .find(|report| report.ready[1] == role)
+                .unwrap_or_else(|| panic!("exit order: no readiness from {role}"));
+            assert_eq!(report.ready[2], self.hold, "exit order: another hold");
+            assert_eq!(
+                Path::new(&report.ready[4]).canonicalize().unwrap(),
+                binaries().join(program).canonicalize().unwrap(),
+                "exit order: another {role} build ran"
+            );
+            // The end of its reports is the end of the provider.
+            report.stream.set_nonblocking(false).unwrap();
+            report
+                .stream
+                .read_to_end(&mut report.heard)
+                .unwrap_or_else(|error| panic!("exit order: {role} still runs: {error}"));
+            let steps = report.steps();
+            let expected: &[&[&str]] = match self.hold.split_once(':').unwrap() {
+                // Its owner stopped it, before or while it was held; or it
+                // outlived its owner and a group sample shows that.
+                (held, "exit") if held == role && !report.sampled => &[&[], &["held"]],
+                (held, "exit") if held == role => &[&["held"]],
+                (held, "request") if held == role && report.sampled => {
+                    &[&["pending", "resumed", "answered"]]
+                }
+                (held, "request") if held == role => &[],
+                _ => &[&[]],
+            };
+            println!(
+                "routed: exit order {role} steps={steps:?} {}",
+                if report.sampled {
+                    "outlived its owner"
+                } else {
+                    "ended with its owner"
+                }
+            );
+            assert!(
+                expected.contains(&steps.as_slice()),
+                "exit order missed by {role}: {steps:?}"
+            );
+        }
     }
 }
 
@@ -12578,6 +12765,81 @@ fn fix_243_lost_group_exit() {
 #[test]
 fn fix_243_conflict_group_exit() {
     group_case("new", "conflict");
+}
+#[cfg(feature = "test-provider-exit-order")]
+#[test]
+fn fix_537_held_storage_exit() {
+    EXIT_HOLD.set(Some("storage:exit"));
+    group_case("new", "lost");
+}
+#[cfg(feature = "test-provider-exit-order")]
+#[test]
+fn fix_537_held_journal_exit() {
+    EXIT_HOLD.set(Some("journal:exit"));
+    group_case("new", "lost");
+}
+#[cfg(feature = "test-provider-exit-order")]
+#[test]
+fn fix_502_held_journal_exit() {
+    EXIT_HOLD.set(Some("journal:exit"));
+    session_case("new", "connected-disagree");
+}
+/// The worker fails while arming, before a run owner exists. Needs `umbra`
+/// built with `umbra-supervisor/probe-managed-arm-reply-loss`.
+#[cfg(feature = "test-provider-exit-order")]
+fn held_startup_exit(hold: &'static str) {
+    EXIT_HOLD.set(Some(hold));
+    let mut sp = slate_spawn(&hold.replace(':', "-startup-")).unwrap();
+    sp.helper = PathBuf::from("routed");
+    let r = slate_spawn_routed(&sp, "new", &["group-answer"]);
+    println!("routed: startup status={:?} {}", r.run.status, r.run.stderr);
+    assert!(
+        r.run.stderr.contains(ARMED_RESPONSE_LOST),
+        "startup did not reach the forced failure: {}",
+        r.run.stderr
+    );
+    assert_eq!(r.run.status, Some(1));
+    assert!(r.object("group-answer").is_none(), "the program ran");
+    slate_assert_tracee_not_orphaned(&sp.evidence.join("routed"));
+    slate_finish_cleanup();
+}
+#[cfg(feature = "test-provider-exit-order")]
+#[test]
+fn fix_537_held_startup_storage_exit() {
+    held_startup_exit("storage:exit");
+}
+#[cfg(feature = "test-provider-exit-order")]
+#[test]
+fn fix_537_held_startup_journal_exit() {
+    held_startup_exit("journal:exit");
+}
+/// A writer release still pending when the owner leaves completes on its own,
+/// so the finished run reopens (#537).
+#[cfg(feature = "test-provider-exit-order")]
+#[test]
+fn pending_storage_request() {
+    EXIT_HOLD.set(Some("storage:request"));
+    let mut sp = slate_spawn("pending-storage").unwrap();
+    sp.helper = PathBuf::from("routed");
+    let r = slate_spawn_routed(&sp, "new", &["group-answer"]);
+    println!("routed: pending status={:?} {}", r.run.status, r.run.stderr);
+    assert_eq!(r.run.status, Some(1));
+    assert_eq!(r.object("group-answer"), Some(&b"child"[..]));
+    let reopened = slate_bounded(
+        Command::new(binaries().join("umbra"))
+            .args(["resume", "--registry"])
+            .arg(&r.run.registry)
+            .arg("--workspace")
+            .arg(&r.run.workspace)
+            .arg("--state-dir")
+            .arg(&r.run.state)
+            .arg(r.run.run_id.0.to_string()),
+        &sp.evidence.join("reopen"),
+    );
+    let answer = String::from_utf8_lossy(&reopened.stderr);
+    println!("routed: pending reopen {} {answer}", reopened.status);
+    assert_eq!(reopened.status.code(), Some(0), "{answer}");
+    slate_finish_cleanup();
 }
 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
 #[test]
@@ -14828,6 +15090,7 @@ fn c13_case(case: usize) {
             .arg(mode)
             .arg(&nonce);
         let watch = SlateWatch {
+            sampled: None,
             directory_barrier: None,
             receipts: None,
             observer: None,
