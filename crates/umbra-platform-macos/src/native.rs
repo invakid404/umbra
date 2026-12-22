@@ -2922,8 +2922,9 @@ impl Session {
     }
 
     /// Give this image its read channel, before the write that arms it. The channel
-    /// is optional: a step that fails is undone, and reads use the stop path. Only a
-    /// control block that cannot be cleared again is an error.
+    /// is optional: a step that fails is undone, and reads use the stop path. That
+    /// takes a control block that names no slot page. If this cannot be shown, it is
+    /// an error, and the image never runs.
     fn open_channel(&mut self, control: u64) -> Result<Option<Channel>> {
         let Some(run) = &self.rsp.channel_service else {
             return Ok(None);
@@ -2946,9 +2947,9 @@ impl Session {
             .write(names, &named)
             .and_then(|()| Channel::publish_step())
             .and_then(|()| self.write(slots, &channel.slots.to_le_bytes()));
-        if written.is_ok() {
+        let Err(failed) = written else {
             return Ok(Some(channel));
-        }
+        };
         let cleared = self
             .write(clear, &[0; 24])
             .and_then(|()| Channel::clear_step());
@@ -2960,7 +2961,21 @@ impl Session {
             let left = u64::from(self.task.region(page).is_some());
             crate::read_witness::add((0, 0), "left-behind", left);
         }
-        cleared.map(|()| None)
+        // A write the helper refused is over. One it never answered can still take
+        // effect after the address is read here.
+        let unanswered = |e: &UmbraError| e.operation == "rsp request";
+        if unanswered(&failed) {
+            return Err(failed);
+        }
+        let Err(kept) = cleared else {
+            return Ok(None);
+        };
+        let mut slots = [0u8; 8];
+        if unanswered(&kept) || self.task.read(control + 16, &mut slots).is_err() || slots != [0; 8]
+        {
+            return Err(kept);
+        }
+        Ok(None)
     }
 
     /// Breakpoint every `svc #0x80` in one mapped image's executable sections.

@@ -11,8 +11,8 @@
 //! thread polls beside its helper connections. The thread only does that: it never
 //! looks at a request.
 //!
-//! **Where two sides can change a slot's word, both use compare-and-swap**, so each
-//! request is answered or retired once. The reader alone frees its finished slot, by
+//! **Publication and retirement use compare-and-swap**, so each request is answered
+//! or retired once. The reader alone frees its finished slot, by
 //! a store. Closing sets the page's state first, then goes slot by slot: it changes
 //! the word of one not yet accepted before it wakes that reader. A reader checks the
 //! state after it claims, so a late one sees the close or is seen by it.

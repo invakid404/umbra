@@ -215,9 +215,10 @@ impl MacosTraceBackend {
         }
         match case() {
             "window" => get("window-opened-with-request") == 0,
-            // Until every slot has a request and a further reader has stopped.
+            // Until every slot has a request and 36 reads have stopped. A stopped read
+            // is answered meanwhile, so its thread can come back and stop again.
             "busy" if get("slots-full") == 0 => {
-                let full = requests == 64 && get("stopped") > 0;
+                let full = requests == 64 && get("stopped") >= 36;
                 add((0, 0), "slots-full", u64::from(full));
                 if full {
                     add((0, 0), "stopped-when-full", get("stopped"));

@@ -2415,9 +2415,10 @@ pub(super) mod routed {
                     buf.drain(..end + 3);
                     counts.requests.push(body.clone());
                     let m = mode.load(std::sync::atomic::Ordering::SeqCst);
-                    // Bits 3 to 6: the memory writes that get an error, in order.
-                    // Bit 7: they are made all the same.
-                    let (refused, lands, m) = (m >> 3 & 15, m & 128 != 0, m & 7);
+                    // Bits 3 to 5: the memory writes that get an error, in order.
+                    // Bit 6: they get no reply instead. Bit 7: they are made anyway.
+                    let (silent, lands) = (m & 64 != 0, m & 128 != 0);
+                    let (refused, m) = (m >> 3 & 7, m & 7);
                     if m == 3 {
                         counts.final_values = values;
                         return counts;
@@ -2466,13 +2467,17 @@ pub(super) mod routed {
                     } else if body == "c" || body.starts_with("vCont") {
                         None
                     } else if m == 5 && body.starts_with('M') {
-                        let refused = memory_writes < 4 && refused >> memory_writes & 1 == 1;
+                        let refused = memory_writes < 3 && refused >> memory_writes & 1 == 1;
                         memory_writes += 1;
                         // Only the address is ever written before an error.
                         if !refused || (lands && body.contains(",8:")) {
                             floor_write_memory(&body);
                         }
-                        Some(if refused { "E01" } else { "OK" }.into())
+                        match (refused, silent) {
+                            (true, true) => None,
+                            (true, false) => Some("E01".into()),
+                            _ => Some("OK".into()),
+                        }
                     } else {
                         Some(String::new())
                     };
@@ -5653,13 +5658,15 @@ pub(super) mod routed {
     /// The helper refuses arming writes: the names, the page's address, the zeros
     /// that would clear them, and the ordinary write that arms. What stands in the
     /// control block decides. Without the page's address the image is armed and its
-    /// reads stop. With it, or without the ordinary write, the image never runs.
+    /// reads stop. With it, with a write the helper never answered, or without the
+    /// ordinary write, the image never runs.
     #[test]
     fn read_channel_refused_writes() {
         let files = open_files();
         const NAMES: u8 = 1 << 3;
         const SECOND: u8 = 1 << 4;
         const THIRD: u8 = 1 << 5;
+        const SILENT: u8 = 1 << 6;
         const LANDS: u8 = 1 << 7;
         for (order, refused, runs) in [
             ("names", NAMES, true),
@@ -5667,6 +5674,7 @@ pub(super) mod routed {
             ("address", SECOND, true),
             ("address and zeros", SECOND | THIRD, true),
             ("written address and zeros", SECOND | THIRD | LANDS, false),
+            ("unanswered address", SECOND | SILENT, false),
             ("ordinary write", THIRD, false),
         ] {
             refused_case("refused", refused, |b, library, armed| {

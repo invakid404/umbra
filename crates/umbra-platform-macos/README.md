@@ -716,10 +716,14 @@ the overlay handle it as before. `copyout_read` writes the bytes through the tas
 port, one write per page, and the call's second resume answers the slot.
 The images that have a page keep the bell, its pipe and its thread. A setup step
 that fails is undone at once, and the service goes too if no other image uses it.
+The image is then armed as before, without a page. If the platform cannot show that
+the control block names no slot page after a failed setup, arming fails and the image
+never runs: the address was written and could not be cleared, or debugserver never
+answered one of those writes.
 
 The stop path stays for everything else. A read also uses it when:
 
-- there is no page: a forked child, or an image whose setup failed at any step;
+- there is no page: a forked child, or an image whose setup failed;
 - the page is closed, or all 64 slots are taken;
 - its thread runs inside a return window or a child handler, which must not wait
   for the window it holds open;
@@ -742,13 +746,14 @@ These rules keep the order the supervisor relies on:
   Requests of the handler's own process stay, as its other threads are held (#242).
 - **`LiveSession::go` sends every packet that lets a process run.** It sets first
   whether the image's readers may publish.
-- **Where two sides can change a slot's word, both use compare-and-swap.** Close
-  marks the page, then changes each waiting slot's word before waking that reader.
-  A live reader whose read took effect gets one answer.
+- **Publication and retirement use compare-and-swap.** Close marks the page, then
+  changes each waiting slot's word before waking that reader. A live reader whose
+  read took effect gets one answer.
 - An accepted read belongs to one task, image, thread and slot. The copy checks the
   task and the image, the register change and the resume check the thread, and the
   answer checks the image. The rest holds by construction: only one read is
-  accepted at a time, and its slot leaves the accepted state only with its answer.
+  accepted at a time, and once a read is handed to the supervisor, its slot leaves
+  the accepted state only with its answer.
 
 At a protected page the read fails with errno 14 and nothing is written at or past
 that page. Native can leave up to 15 bytes fewer just before it, because of its own
