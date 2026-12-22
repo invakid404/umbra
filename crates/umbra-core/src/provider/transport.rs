@@ -507,11 +507,12 @@ fn reap(mut child: impl Reap, grace: Duration) -> Reaped {
 }
 
 /// [`reap`] for an owner about to exit without destructors: nothing waits past
-/// `ceiling`, however late this runs. With none of it left the child is stopped
-/// and checked once, and no thread starts. True only when it was collected.
-fn reap_until(mut child: impl Reap, ceiling: Instant) -> bool {
+/// `ceiling`, however late this runs. With none of it left once the child is
+/// stopped, it is checked once, and no thread starts. True only when it was
+/// collected. `now` reads the clock; a test supplies its own.
+fn reap_until(mut child: impl Reap, ceiling: Instant, now: impl FnOnce() -> Instant) -> bool {
     let _ = child.kill();
-    if Instant::now() >= ceiling {
+    if now() >= ceiling {
         return matches!(child.try_wait(), Ok(Some(_)));
     }
     collect(child, ceiling) == Reaped::Exited
@@ -592,7 +593,7 @@ impl Client {
             return;
         };
         self.connection.invalidate();
-        if !reap_until(child, ceiling) {
+        if !reap_until(child, ceiling, Instant::now) {
             tracing::warn!(role = %self.welcome.role, "stopped provider was not collected");
         }
     }
@@ -1755,16 +1756,18 @@ mod tests {
         )
     }
 
-    fn owning_client(timeout: Duration) -> (Client, Connection) {
+    /// The stand-in provider reads a pipe nobody writes. The caller holds the
+    /// pipe: without a stop, the child stays until the caller drops it.
+    fn owning_client(timeout: Duration) -> (Client, Connection, std::process::ChildStdin) {
         use std::process::{Command, Stdio};
         let (connection, peer) = pair(timeout);
-        let child = Command::new("/bin/sleep")
-            .arg("30")
-            .stdin(Stdio::null())
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn /bin/sleep");
+            .expect("spawn /bin/cat");
+        let input = child.stdin.take().unwrap();
         let client = Client {
             connection,
             child: Some(child),
@@ -1772,7 +1775,7 @@ mod tests {
             unanswered: 0,
             welcome: welcome(),
         };
-        (client, peer)
+        (client, peer, input)
     }
     /// Whether the system still knows the process: gone means collected here.
     fn known(pid: u32) -> bool {
@@ -1794,7 +1797,7 @@ mod tests {
             (Ok(encode(&"text").unwrap()), true),
         ];
         for (result, failed) in answers {
-            let (mut client, mut peer) = owning_client(Duration::from_secs(10));
+            let (mut client, mut peer, _input) = owning_client(Duration::from_secs(10));
             let pid = client.child.as_ref().unwrap().id();
             let provider = std::thread::spawn(move || {
                 let _: Frame = peer.receive().unwrap();
@@ -1823,7 +1826,7 @@ mod tests {
             assert!(child.try_wait().unwrap().is_none(), "it was stopped");
         };
         // Unwound between the send and the answer: the connection looks healthy.
-        let (mut client, _peer) = owning_client(Duration::from_secs(10));
+        let (mut client, _peer, _input) = owning_client(Duration::from_secs(10));
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             client.start(&1u32).unwrap();
             std::panic::resume_unwind(Box::new(()));
@@ -1832,10 +1835,10 @@ mod tests {
         still_running(&mut client);
 
         // No answer in time, and an answer to some other request.
-        let (mut client, _peer) = owning_client(Duration::from_millis(20));
+        let (mut client, _peer, _input) = owning_client(Duration::from_millis(20));
         assert!(client.call::<_, u32>(&1u32).is_err());
         still_running(&mut client);
-        let (mut client, mut peer) = owning_client(Duration::from_secs(10));
+        let (mut client, mut peer, _input) = owning_client(Duration::from_secs(10));
         peer.send(&Frame::Response {
             id: 9,
             result: Ok(encode(&7u32).unwrap()),
@@ -1850,34 +1853,25 @@ mod tests {
         // Nothing left: stopped and checked once, and no wait is started.
         for exits in [false, true] {
             let (child, control) = fake_child(exits, false);
-            assert_eq!(reap_until(child, Instant::now()), exits);
+            assert_eq!(reap_until(child, Instant::now(), Instant::now), exits);
             assert!(control.killed.load(Ordering::SeqCst));
             assert_eq!(control.wait_calls.load(Ordering::SeqCst), 0);
         }
-        // Some left when it was asked, spent before the wait could begin.
-        struct SlowStop(FakeChild, Instant);
-        impl Reap for SlowStop {
-            fn kill(&mut self) -> std::io::Result<()> {
-                std::thread::sleep(self.1.saturating_duration_since(Instant::now()));
-                self.0.kill()
-            }
-            fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-                self.0.try_wait()
-            }
-            fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-                self.0.wait()
-            }
-        }
+        // Some left when it was asked, spent by the stop itself.
         let (child, control) = fake_child(false, false);
-        let ceiling = Instant::now() + Duration::from_millis(20);
-        assert!(!reap_until(SlowStop(child, ceiling), ceiling));
-        assert!(control.killed.load(Ordering::SeqCst));
+        let ceiling = Instant::now() + Duration::from_secs(10);
+        let killed = control.killed.clone();
+        assert!(!reap_until(child, ceiling, || {
+            assert!(killed.load(Ordering::SeqCst), "read before the stop");
+            ceiling
+        }));
         assert_eq!(control.wait_calls.load(Ordering::SeqCst), 0);
         // A short remainder ends the wait although the child has not exited.
         let (child, control) = fake_child(false, false);
         assert!(!reap_until(
             child,
-            Instant::now() + Duration::from_millis(20)
+            Instant::now() + Duration::from_millis(20),
+            Instant::now
         ));
         assert!(control.finished.try_recv().is_err());
         control.release.send(()).unwrap();
