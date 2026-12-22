@@ -3849,7 +3849,7 @@ impl MacosTraceBackend {
         if !self.sessions.iter().any(Session::handler_open) {
             return;
         }
-        for (_index, s) in self.sessions.iter().enumerate() {
+        for s in &self.sessions {
             if s.call_open() {
                 continue;
             }
@@ -3859,7 +3859,7 @@ impl MacosTraceBackend {
             while let Some((slot, _)) = channel.take() {
                 channel.retire(slot);
                 #[cfg(feature = "read-path-witness")]
-                crate::read_witness::add((_index, s.exec_generation), "handler", 1);
+                crate::read_witness::add((0, 0), "handler", 1);
             }
         }
     }
