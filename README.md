@@ -258,8 +258,8 @@ child cleanup even when a child leaves the run’s session. Dropping a stopped c
 when the program succeeds and the run drains cleanly.
 
 The routed job also holds a storage or journal provider's exit until a sample of
-the run's group shows it still present after its owner is gone. A routed worker
-that ends itself without collecting an idle provider fails that step every time.
+the run's group shows it still present after its owner is gone. A sample showing
+the held provider with parent PID 1 fails the group check.
 A provider still answering a writer release must finish by itself instead, and
 the finished run must reopen.
 

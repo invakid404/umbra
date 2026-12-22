@@ -127,8 +127,8 @@ counts as detection.
 
 `fix_537_held_storage_exit`, `fix_537_held_journal_exit` and
 `fix_502_held_journal_exit` keep one provider from exiting until a group sample shows
-it with parent PID 1, so an owner that exits without collecting an idle provider
-fails the group check every time. `pending_storage_request` keeps a writer release
+it with parent PID 1, unless its owner stops it first. A sample showing the held
+provider with parent PID 1 fails the group check. `pending_storage_request` keeps a writer release
 unanswered instead: that provider must finish by itself and the run must reopen.
 Build this crate's tests and `umbra-journal-file` with `test-provider-exit-order`,
 which implies the lifecycle feature here. The three cases above that hold an exit also
