@@ -721,6 +721,8 @@ The stop path stays for everything else. A read also uses it when:
 - the page is closed, or all 64 slots are taken;
 - its thread runs inside a return window or a child handler, which must not wait
   for the window it holds open;
+- a child handler of another process runs in a window that process holds open. The
+  handler may be waiting for this read, and the stop path works in that window;
 - its destination is not mapped, so that the answer of #126 stands.
 
 A stopped read's bytes also take the task port. Its register writes and the continue are
@@ -730,9 +732,9 @@ These rules keep the order the supervisor relies on:
 
 - **No request is accepted while a call of any process in the run is between its
   entry and its return.** It stays published, and `LiveSession::go` or an exit has
-  the pages looked at again. A program whose child handler waits for another
-  process's routed read therefore waits for good, like the handler case under
-  [Session lifetime](#session-lifetime-and-supervisor-loss) (#242).
+  the pages looked at again. While a child handler runs in such a window,
+  `release_requests` sends the other processes' requests to the stop path instead.
+  Requests of the handler's own process stay, as its other threads are held (#242).
 - **`LiveSession::go` sends every packet that lets a process run.** It sets first
   whether the image's readers may publish.
 - **A slot changes owner only by compare-and-swap.** Close marks the page, then

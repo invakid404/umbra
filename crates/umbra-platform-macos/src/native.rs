@@ -1980,6 +1980,15 @@ impl Session {
     fn window_open(&self) -> bool {
         !self.pending.is_empty() || self.handler_call.is_some() || self.in_child_handler()
     }
+    /// A child handler of this process runs, or is about to, in a window it holds
+    /// open. It is the program's own code, so it can wait for another process.
+    fn handler_open(&self) -> bool {
+        self.live.is_some()
+            && !self.done
+            && (self.handler_call.is_some()
+                || self.in_child_handler()
+                || self.pending.values().any(|p| p.forwarded.is_some()))
+    }
     /// A call of this process is between its entry and its return.
     fn call_open(&self) -> bool {
         self.live.is_some()
@@ -1990,8 +1999,12 @@ impl Session {
                 || self.script.is_some())
     }
     fn go(&mut self, packet: &str) -> Result<()> {
-        let window = self.window_open();
-        self.live.as_mut().unwrap().go(packet, window)
+        let (window, handler) = (self.window_open(), self.handler_open());
+        let live = self.live.as_mut().unwrap();
+        if let (true, Some(service)) = (handler, &live.rsp.channel_service) {
+            service.rescan();
+        }
+        live.go(packet, window)
     }
     /// The channel of a running image whose requests can be answered now.
     fn readable_channel(&self) -> Option<&Channel> {
@@ -3778,6 +3791,7 @@ impl MacosTraceBackend {
             return Ok(false);
         }
         if self.sessions.iter().any(Session::call_open) {
+            self.release_requests();
             return Ok(false);
         }
         let count = self.sessions.len();
@@ -3826,6 +3840,27 @@ impl MacosTraceBackend {
             }
         }
         Ok(false)
+    }
+    /// While a child handler holds a window open, send the requests of the other
+    /// processes to the stop path, which works in that window: the handler may be
+    /// waiting for one of them.
+    fn release_requests(&self) {
+        if !self.sessions.iter().any(Session::handler_open) {
+            return;
+        }
+        for (_index, s) in self.sessions.iter().enumerate() {
+            if s.call_open() {
+                continue;
+            }
+            let Some(channel) = s.readable_channel() else {
+                continue;
+            };
+            while let Some((slot, _)) = channel.take() {
+                channel.retire(slot);
+                #[cfg(feature = "read-path-witness")]
+                crate::read_witness::add((_index, s.exec_generation), "handler", 1);
+            }
+        }
     }
     /// The first resume of an accepted read queues its return, as for a stopped
     /// one. The second answers its reader.
