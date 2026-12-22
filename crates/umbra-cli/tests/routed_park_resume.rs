@@ -13,29 +13,54 @@ fn verify_resumes(log: &str, writers: usize) {
     let prefix = format!("{connection} ");
     let mut expected = None;
     let mut largest = 0;
+    let mut probe = false;
+    let mut window = None;
     for event in lines.filter_map(|l| l.strip_prefix(&prefix)) {
-        if event == "wake" {
-            assert!(expected.is_none());
+        if event == "probe" {
+            assert!(!probe && expected.is_none() && window.is_none());
+            probe = true;
+        } else if let Some(thread) = event.strip_prefix("window ") {
+            assert!(!probe && expected.is_none() && window.is_none());
+            assert_ne!(thread, waiter);
+            window = Some(thread);
+        } else if event == "wake" {
+            assert!(!probe && expected.is_none() && window.is_none());
             assert_eq!(largest > 1024, writers == 144);
             assert!(largest > 0);
             return;
-        }
-        if let Some(list) = event.strip_prefix("list ") {
+        } else if let Some(list) = event.strip_prefix("list ") {
             let mut ids = list.split(',').collect::<BTreeSet<_>>();
             assert!(ids.remove(waiter));
+            if std::mem::take(&mut probe) {
+                continue;
+            }
+            assert!(window.is_none());
             if largest == 0 {
                 assert!(ids.len() >= writers);
             }
             assert!(expected.replace(ids).is_none());
         } else {
             let cmd = event.strip_prefix("sent ").unwrap();
+            if let Some(thread) = window.take() {
+                assert_eq!(cmd, format!("vCont;c:{thread}"));
+                continue;
+            }
             let mut ids = expected.take().expect("one command per thread list");
-            for entry in cmd
+            for (i, entry) in cmd
                 .strip_prefix("vCont;")
                 .expect("no general continue")
                 .split(';')
+                .enumerate()
             {
-                assert!(ids.remove(entry.strip_prefix("c:").unwrap()), "{entry}");
+                let (action, thread) = entry.split_once(':').unwrap();
+                assert!(
+                    action == "c"
+                        || (i == 0
+                            && action.starts_with('C')
+                            && action.len() == 3
+                            && action[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+                );
+                assert!(ids.remove(thread), "{entry}");
             }
             assert!(ids.is_empty(), "missing: {ids:?}");
             largest = largest.max(cmd.len());
