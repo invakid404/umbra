@@ -876,7 +876,7 @@ mod read_path {
         fs::create_dir(&workspace).unwrap();
         fs::create_dir(&state).unwrap();
         fs::write(workspace.join("data"), contents()).unwrap();
-        // Every order ends by its own counts. The alarm only ends a run that hangs.
+        // No result depends on this alarm, which only ends a run that hangs.
         let mut cmd = Command::new("/usr/bin/perl");
         cmd.args(["-e", "alarm shift; exec @ARGV", "600"]);
         if routed {

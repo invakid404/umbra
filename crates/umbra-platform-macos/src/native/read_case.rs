@@ -2,7 +2,9 @@
 //!
 //! `UMBRA_READ_PATH_CASE` names one order. Each is reached by holding acceptance
 //! until the state it needs exists, never by a delay, and is counted when reached.
-//! A wrong order is counted too, and the program is told of it, so the run ends.
+//! A handler's request left waiting and a live reader left without an answer are
+//! counted too, and the program is told or ended. An order that is never reached
+//! holds the run until the test's outer alarm.
 use super::*;
 use crate::read_witness::{add, case, get, once};
 

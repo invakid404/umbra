@@ -285,8 +285,9 @@ the same and of another process, a held wait and its handler, a handler that wai
 for another process's read, signals, forked,
 spawned and replaced images, exit with requests waiting, descriptor numbers, a
 missing or closed channel, and bad destinations. Each pairs the program's answers
-with counts, never with a time. An order that goes wrong is counted and ends the
-run; an alarm of ten minutes only stops a run that hangs. Build the platform with
+with counts, never with a time. A handler's request left waiting, and a live reader
+left without an answer, are counted and end the run; an alarm of ten minutes only
+stops a run that hangs. Build the platform with
 `--features read-path-witness` and run
 `cargo test -p umbra-cli --features read-path-witness --test routed_pace -- routed_channel_ --nocapture --test-threads=1`.
 The feature prints one `routed: reads` line for each image and reads

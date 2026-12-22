@@ -727,10 +727,10 @@ The stop path stays for everything else. A read also uses it when:
   handler may be waiting for this read, and the stop path works in that window;
 - part of its destination is already unmapped, so that the answer of #126 stands.
 
-A stopped read's bytes also take the task port, unless its destination already has
-an unmapped part: then nothing is copied first, and the helper's one write gives
-the answer of #126. Its register writes and the continue are
-then the only packets, where the bytes and their register reads took 74 exchanges.
+A stopped read's bytes also take the task port. Its register writes and the continue
+are then the only packets, where the bytes and their register reads took 74
+exchanges. If its destination already has an unmapped part, nothing is copied first,
+and the helper's one write gives the answer of #126.
 
 These rules keep the order the supervisor relies on:
 
