@@ -41,7 +41,11 @@ The default `C` is 64 simultaneous obligations. Retiring work remains charged
 until terminal proof; completed lifetime work does not consume capacity forever.
 The Start publication/acknowledgement exchange shares 250 ms. Worker-only
 abandonment stops the worker; custodians retain their children through their
-original cleanup opportunities. Ordinary programs have no default age or
+original cleanup opportunities. In a routed run the worker first makes one attempt
+to stop and collect its own idle storage and journal providers. Both share one
+100 ms ceiling, which never passes the guardian's cutoff for the worker; when that
+cutoff cannot be read, nothing waits. A provider with a request outstanding is left
+to finish. Ordinary programs have no default age or
 inactivity limit.
 
 Runtime construction failures retain actual-parent custody: the owner closes

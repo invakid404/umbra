@@ -125,6 +125,16 @@ after attach (`fix_243_setup_conflict_group_exit`). Run `fix_243_drop_group_exit
 only the missing stopped receipt assertion after success and clean drain
 counts as detection.
 
+`fix_537_held_storage_exit`, `fix_537_held_journal_exit` and
+`fix_502_held_journal_exit` keep one provider from exiting until a group sample shows
+it with parent PID 1, so an owner that exits without collecting an idle provider
+fails the group check every time. `pending_storage_request` keeps a writer release
+unanswered instead: that provider must finish by itself and the run must reopen.
+Build this crate's tests and `umbra-journal-file` with `test-provider-exit-order`,
+which implies the lifecycle feature here. The two `fix_537_held_startup_` cases also
+need `umbra` built with `umbra-supervisor/probe-managed-arm-reply-loss`. A missed
+order fails with a line starting `exit order`.
+
 The three guardian provider-loss
 arms are blocked by [#303](https://github.com/invakid404/umbra/issues/303)
 and kept, with unchanged bodies and oracles, out of CI until that defect is fixed.
