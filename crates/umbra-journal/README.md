@@ -124,7 +124,8 @@ mount root, and launches a new agent process; there is no live process migration
    target-specific dependencies. External implementation libraries may be inherited
    from the workspace; keep CRC and native I/O dependencies in the backend.
 
-2. Implement the six signatures above for your concrete session type and provide a
+2. Implement the six required signatures above for your concrete session type, leave
+   `stop_provider` at its default, and provide a
    constructor outside the trait. Track open mode, supplied authority, accepted and
    durable sequences, replay position and checkpoint publication state. Reject
    calls in invalid lifecycle states with structured core errors. Document frame
