@@ -248,10 +248,12 @@ pub fn serve_provider<B: Storage>(
             .map(Response::AcquireWriter),
         Request::RenewWriter { lease } => backend.renew_writer(&lease).map(Response::RenewWriter),
         Request::ReleaseWriter { lease } => {
-            let release = || backend.release_writer(&lease).map(Response::ReleaseWriter);
             #[cfg(feature = "test-provider-exit-order")]
-            let release = || umbra_core::provider::exit_order::request("storage", release);
-            release()
+            umbra_core::provider::exit_order::pending("storage");
+            let released = backend.release_writer(&lease).map(Response::ReleaseWriter);
+            #[cfg(feature = "test-provider-exit-order")]
+            umbra_core::provider::exit_order::answered("storage");
+            released
         }
         Request::Execute { request } => {
             validate_request(&backend.capabilities(), &request)?;

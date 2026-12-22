@@ -72,16 +72,18 @@ pub fn ended(role: &str, failed: bool) {
         say(witness, "finished");
     }
 }
-/// Keep one chosen request pending until a sample shows its provider without the
-/// owner that asked, then run it.
-pub fn request<T>(role: &str, run: impl FnOnce() -> T) -> T {
-    let Some(witness) = chosen(role, "request") else {
-        return run();
-    };
-    if hold(witness, "pending") {
-        say(witness, "resumed");
+/// Before a chosen request runs: keep it pending until a sample shows its
+/// provider without the owner that asked.
+pub fn pending(role: &str) {
+    if let Some(witness) = chosen(role, "request") {
+        if hold(witness, "pending") {
+            say(witness, "resumed");
+        }
     }
-    let result = run();
-    say(witness, "answered");
-    result
+}
+/// The chosen request ran.
+pub fn answered(role: &str) {
+    if let Some(witness) = chosen(role, "request") {
+        say(witness, "answered");
+    }
 }
