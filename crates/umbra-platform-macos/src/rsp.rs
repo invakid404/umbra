@@ -119,6 +119,13 @@ pub struct Rsp {
     aligned: bool,
     /// A complete frame can reach the debugger even if no reply arrives.
     pub(crate) attach_sent: bool,
+    /// Register values a routed stop packet carried for its thread, valid for that
+    /// stop only; the flag marks values refreshed by an answer-shape write.
+    pub(crate) stop_registers: Option<(umbra_core::ThreadId, Vec<u64>, bool)>,
+    /// Writes to the helper that were not pure reads.
+    pub(crate) non_read_writes: u64,
+    /// Values set aside after the stop handler's read, with the write count then.
+    pub(crate) set_aside: Option<((umbra_core::ThreadId, Vec<u64>, bool), u64)>,
     ownership: Option<umbra_platform::shutdown::Reservation>,
     /// Debug aid: distinguishes concurrent connections in UMBRA_RSP_LOG output.
     pub id: u32,
@@ -476,6 +483,9 @@ impl Rsp {
             teardown: false,
             aligned: true,
             attach_sent: false,
+            stop_registers: None,
+            non_read_writes: 0,
+            set_aside: None,
             ownership,
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             stream,
@@ -628,6 +638,12 @@ impl Rsp {
         }
     }
     fn write_packet(&mut self, bytes: &[u8], limit: Instant) -> Result<()> {
+        // Anything but a read may change the thread: drop the stop's values.
+        if !matches!(bytes, [b'$', b'g' | b'p' | b'm' | b'x' | b'q', ..]) {
+            self.stop_registers = None;
+            self.set_aside = None;
+            self.non_read_writes += 1;
+        }
         #[cfg(test)]
         match bytes.first() {
             Some(b'$') => client_counts::bump(client_counts::SENT),
@@ -1186,6 +1202,9 @@ impl Rsp {
             teardown: false,
             aligned: true,
             attach_sent: false,
+            stop_registers: None,
+            non_read_writes: 0,
+            set_aside: None,
             ownership: None,
             id: 0,
             stream,
@@ -2008,6 +2027,9 @@ mod poll_bound_tests {
             teardown: false,
             aligned: true,
             attach_sent: false,
+            stop_registers: None,
+            non_read_writes: 0,
+            set_aside: None,
             ownership: None,
             id: 0,
             stream,
@@ -2070,6 +2092,9 @@ mod early_packet_test {
             teardown: false,
             aligned: true,
             attach_sent: false,
+            stop_registers: None,
+            non_read_writes: 0,
+            set_aside: None,
             ownership: None,
             id: 0,
             stream,

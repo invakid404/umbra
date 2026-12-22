@@ -507,6 +507,67 @@ struct Breakpoint {
     interposer: bool,
 }
 
+fn all_hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// Keep the register values a routed stop packet carried, for the reads of this stop
+/// that may use them (`Session::regs_at_stop`).
+///
+/// Kept only when nothing is in doubt: a routed group, no interrupt outstanding at the
+/// client, a `T` packet naming the stopping thread, and every register number of the
+/// session's layout present exactly once, in hex digits, at its width. Anything else
+/// keeps nothing, and every read of the stop goes to the helper process as before.
+fn keep_stop_registers(s: &mut Session, routed: bool, reply: &str, thread: ThreadId) {
+    if !routed {
+        return;
+    }
+    let Some(live) = s.live.as_mut() else {
+        return;
+    };
+    if live.rsp.interrupt_outstanding() || !reply.starts_with('T') || reply.len() < 3 {
+        return;
+    }
+    let mut thread_field = None;
+    let mut by_number = std::collections::BTreeMap::new();
+    for field in reply[3..].split(';').filter(|f| !f.is_empty()) {
+        let Some((key, value)) = field.split_once(':') else {
+            return;
+        };
+        if key == "thread" {
+            if thread_field.replace(value).is_some() {
+                return;
+            }
+            continue;
+        }
+        // Any key the protocol's number parser would accept is a register field.
+        let Ok(number) = u64::from_str_radix(key, 16) else {
+            continue;
+        };
+        if !all_hex(key) || by_number.insert(number, value).is_some() {
+            return;
+        }
+    }
+    match thread_field {
+        Some(t) if all_hex(t) && u64::from_str_radix(t, 16).ok() == Some(thread.0.native_id) => {}
+        _ => return,
+    }
+    let mut values = Vec::with_capacity(live.registers.len());
+    for (i, (_, len)) in live.registers.iter().enumerate() {
+        let Some(hex) = by_number.get(&(i as u64)) else {
+            return;
+        };
+        if *len > 8 || hex.len() != len * 2 || !all_hex(hex) {
+            return;
+        }
+        let Ok(bytes) = rsp::unhex(hex) else {
+            return;
+        };
+        let mut v = [0u8; 8];
+        v[..*len].copy_from_slice(&bytes);
+        values.push(u64::from_le_bytes(v));
+    }
+    live.rsp.stop_registers = Some((thread, values, false));
+}
 fn entry_delivery(
     regs: &RegisterSet,
     routed: bool,
@@ -1507,9 +1568,38 @@ impl Session {
         }
         Ok(regs)
     }
+    /// Read one thread's registers for one of the three reads of an answered call
+    /// that may use the values its stop carried: the stop handler's own read, the
+    /// register write's read of the old values, and resume's entry check.
+    ///
+    /// The kept values answer only for the thread they were kept for, while the
+    /// session is stopped and no interrupt is outstanding; resume's entry check
+    /// (`need_answer`) takes them only after an answer-shape write refreshed them.
+    /// Otherwise this is [`Self::regs`].
+    fn regs_at_stop(&mut self, thread: ThreadId, need_answer: bool) -> Result<RegisterSet> {
+        let stopped = self.stopped && !self.done;
+        if let Some(live) = self.live.as_mut().filter(|_| stopped) {
+            if !live.rsp.interrupt_outstanding() {
+                if let Some((kept_thread, values, answered)) = &live.rsp.stop_registers {
+                    if *kept_thread == thread
+                        && values.len() == live.registers.len()
+                        && (*answered || !need_answer)
+                    {
+                        let mut regs = RegisterSet::new(Architecture::Aarch64, vec![0; 272])?;
+                        for (index, value) in values.iter().enumerate() {
+                            set(&mut regs, index, *value)?;
+                        }
+                        return Ok(regs);
+                    }
+                }
+            }
+        }
+        self.regs(thread)
+    }
     fn set_regs(&mut self, thread: ThreadId, regs: &RegisterSet) -> Result<()> {
-        let old = self.regs(thread)?;
+        let old = self.regs_at_stop(thread, false)?;
         let live = self.live.as_mut().expect("stopped session resources");
+        let kept = live.rsp.stop_registers.take();
         for i in 0..34 {
             let v = get(regs, i)?;
             if v != get(&old, i)? {
@@ -1518,6 +1608,30 @@ impl Session {
                     rsp::hex(&v.to_le_bytes()[..live.registers[i].1]),
                     thread.0.native_id
                 ))?;
+            }
+        }
+        // An answer-shape write (only x0, the carry bit and PC + 4 changed) leaves the
+        // kept values valid as written, for resume's entry check. Any other write
+        // drops them, so that check reads the thread as before.
+        if let Some((kept_thread, _, _)) = kept.filter(|(t, _, _)| *t == thread) {
+            const CARRY: u64 = 1 << 29;
+            let mut answer_shape = get(regs, PC)? == get(&old, PC)?.wrapping_add(4)
+                && (get(regs, CPSR)? ^ get(&old, CPSR)?) & !CARRY == 0;
+            for i in (1..34).filter(|i| *i != PC && *i != CPSR) {
+                answer_shape &= get(regs, i)? == get(&old, i)?;
+            }
+            if answer_shape {
+                let mut values = Vec::with_capacity(34);
+                for i in 0..34 {
+                    let len = live.registers[i].1;
+                    let v = get(regs, i)?;
+                    values.push(if len >= 8 {
+                        v
+                    } else {
+                        v & ((1u64 << (8 * len)) - 1)
+                    });
+                }
+                live.rsp.stop_registers = Some((kept_thread, values, true));
             }
         }
         Ok(())
@@ -4763,6 +4877,16 @@ impl MacosTraceBackend {
                 {
                     s.signals.open_entries.insert(thread);
                 }
+                // A plain call entry queued for the supervisor: the values set aside at
+                // its stop come back for the register write and resume, if nothing but
+                // reads went to the helper since.
+                if let Some(live) = s.live.as_mut() {
+                    if let Some((kept, writes)) = live.rsp.set_aside.take() {
+                        if live.rsp.non_read_writes == writes && kept.0 == thread {
+                            live.rsp.stop_registers = Some(kept);
+                        }
+                    }
+                }
                 s.entry.insert(thread, pc);
                 self.events.push_back(TraceEvent::SyscallEntry {
                     task: s.id,
@@ -5213,6 +5337,10 @@ impl MacosTraceBackend {
         Ok(())
     }
     fn stop(&mut self, index: usize, reply: String, interrupted: bool) -> Result<()> {
+        if let Some(live) = self.sessions.get_mut(index).and_then(|s| s.live.as_mut()) {
+            live.rsp.stop_registers = None;
+            live.rsp.set_aside = None;
+        }
         if reply.starts_with('O') {
             return Ok(());
         }
@@ -5468,7 +5596,17 @@ impl MacosTraceBackend {
             });
             return Ok(());
         }
-        let regs = s.regs(thread)?;
+        // A stop the handler is told was interrupted keeps nothing, even when the
+        // client has already cleared its own interrupt flag.
+        if !interrupted {
+            keep_stop_registers(s, self.routed_group, &reply, thread);
+        }
+        let regs = s.regs_at_stop(thread, false)?;
+        // Set aside: only a plain call entry gets these back (`intercept`).
+        let stop_kept = s.live.as_mut().and_then(|l| {
+            let writes = l.rsp.non_read_writes;
+            l.rsp.stop_registers.take().map(|kept| (kept, writes))
+        });
         let pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
         #[cfg(feature = "test-park-order")]
@@ -5816,6 +5954,9 @@ impl MacosTraceBackend {
                     s.continue_thread(thread)?;
                     return Ok(());
                 }
+            }
+            if let Some(live) = self.sessions[index].live.as_mut() {
+                live.rsp.set_aside = stop_kept;
             }
             return self.intercept(index, thread, regs);
         }
@@ -7800,6 +7941,11 @@ impl TraceBackend for MacosTraceBackend {
             return Err(error("registers", "check point stop lost"));
         }
         let i = self.thread_index(thread)?;
+        // An explicit read always asks the helper, and drops what the stop carried.
+        if let Some(live) = self.sessions[i].live.as_mut() {
+            live.rsp.stop_registers = None;
+            live.rsp.set_aside = None;
+        }
         self.sessions[i].regs(thread)
     }
     fn set_registers(&mut self, thread: ThreadId, regs: &RegisterSet) -> Result<()> {
@@ -7971,7 +8117,7 @@ impl TraceBackend for MacosTraceBackend {
         }
         if let Some(pc) = s.entry.remove(&command.thread) {
             let interposed_open = s.signals.open_entries.remove(&command.thread);
-            let regs = s.regs(command.thread)?;
+            let regs = s.regs_at_stop(command.thread, true)?;
             if get(&regs, PC)? == pc {
                 #[cfg(feature = "test-park-order")]
                 if park::handler_notice::at_entry(
