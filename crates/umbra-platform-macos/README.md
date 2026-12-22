@@ -48,6 +48,24 @@ Direct Mach for memory keeps the decode callback out of the RSP round-trip.
 The RSP client (`src/rsp.rs`) is a
 small, bounded reverse-connect implementation with framed `$…#CC` packets,
 RLE decode, and a per-request deadline.
+
+Register reads: the platform's helper process does not implement the full
+register read, so a `g` request gets an empty reply and the client then reads
+the 34 registers with one `p` request each. A routed call's stop packet already
+carries every register value. In routed groups the backend keeps those values
+(`Session::regs_at_stop`) only from a complete stop (a `T` packet naming the
+stopping thread, every register number once, in hex digits, at its width), and
+never from a stop that was interrupted. They answer the stop handler's own read
+of any such stop, including a signal stop and a call the backend answers
+directly, such as a wait poll. After that read they are set aside, and only a
+plain call entry queued for the supervisor gets them back: for the register
+write's read of the old values, and for resume's entry check after a write that
+changed only x0, the carry bit and PC + 4. Only such a queued answer saves all
+three reads and needs just its register writes and the continue (#545). Every
+other path, including a direct wait answer, signal delivery and an
+unchanged-PC resume, reads the helper for each later read, as does every read
+after an incomplete or interrupted stop. Every stop, every write to the helper
+that is not a read, and every explicit register read drops the values.
 Positive fractional-millisecond readiness waits round up to a whole millisecond,
 with the existing managed and integer caps. Readiness at or beyond the absolute
 deadline expires; rounding does not extend the caller's deadline.
@@ -1333,7 +1351,8 @@ the backend resumes eligible siblings and keeps parked threads stopped,
 except during delivery of a caught child signal as described above.
 If the first interrupted `T05` repeats byte for byte during the next
 `g;thread:` request, the connection consumes that repeat once and reads the
-register reply under the original deadline. The same rule applies to `T14`
+register reply under the original deadline. An interrupted stop keeps no
+register values, so that read always reaches the helper. The same rule applies to `T14`
 (SIGCHLD) only for a parked wait's wake interrupt. If a syscall
 return is in flight, quiesce leaves the tree stopped and reports an error:
 drain events to a transaction boundary before retrying. Interrupted transport

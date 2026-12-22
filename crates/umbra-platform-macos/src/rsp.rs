@@ -31,6 +31,31 @@ pub fn number(s: &str) -> Result<u64> {
 pub fn fields(s: &str) -> BTreeMap<&str, &str> {
     s.split(';').filter_map(|f| f.split_once(':')).collect()
 }
+/// Test-only counts of what this client did (the call floor's counted tests).
+#[cfg(test)]
+pub(crate) mod client_counts {
+    use std::cell::Cell;
+    thread_local! {
+        static C: Cell<[u64; 6]> = const { Cell::new([0; 6]) };
+    }
+    pub(crate) const SENT: usize = 0;
+    pub(crate) const RECEIVED: usize = 1;
+    pub(crate) const WAITS: usize = 2;
+    pub(crate) const COMPLETED: usize = 3;
+    pub(crate) const ACKS_SENT: usize = 4;
+    pub(crate) const INTERRUPTS: usize = 5;
+    pub(crate) fn bump(i: usize) {
+        C.with(|c| {
+            let mut v = c.get();
+            v[i] += 1;
+            c.set(v);
+        });
+    }
+    #[cfg(feature = "test-park-order")]
+    pub(crate) fn take() -> [u64; 6] {
+        C.with(|c| c.replace([0; 6]))
+    }
+}
 pub(crate) struct Wakeup {
     reader: std::os::unix::net::UnixStream,
     writer: std::os::unix::net::UnixStream,
@@ -89,12 +114,22 @@ impl Wakeups {
         }
     }
 }
+/// Register values a routed stop packet carried for one thread, in register-number
+/// order, and whether an answer-shape register write has since refreshed them.
+pub(crate) type StopRegisters = (umbra_core::ThreadId, Vec<u64>, bool);
 pub struct Rsp {
     wakeup: std::sync::Arc<Wakeup>,
     teardown: bool,
     aligned: bool,
     /// A complete frame can reach the debugger even if no reply arrives.
     pub(crate) attach_sent: bool,
+    /// Register values a routed stop packet carried for its thread, valid for that
+    /// stop only; the flag marks values refreshed by an answer-shape write.
+    pub(crate) stop_registers: Option<StopRegisters>,
+    /// Writes to the helper that were not pure reads.
+    pub(crate) non_read_writes: u64,
+    /// Values set aside after the stop handler's read, with the write count then.
+    pub(crate) set_aside: Option<(StopRegisters, u64)>,
     ownership: Option<umbra_platform::shutdown::Reservation>,
     /// Debug aid: distinguishes concurrent connections in UMBRA_RSP_LOG output.
     pub id: u32,
@@ -452,6 +487,9 @@ impl Rsp {
             teardown: false,
             aligned: true,
             attach_sent: false,
+            stop_registers: None,
+            non_read_writes: 0,
+            set_aside: None,
             ownership,
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             stream,
@@ -604,6 +642,19 @@ impl Rsp {
         }
     }
     fn write_packet(&mut self, bytes: &[u8], limit: Instant) -> Result<()> {
+        // Anything but a read may change the thread: drop the stop's values.
+        if !matches!(bytes, [b'$', b'g' | b'p' | b'm' | b'x' | b'q', ..]) {
+            self.stop_registers = None;
+            self.set_aside = None;
+            self.non_read_writes += 1;
+        }
+        #[cfg(test)]
+        match bytes.first() {
+            Some(b'$') => client_counts::bump(client_counts::SENT),
+            Some(b'+' | b'-') => client_counts::bump(client_counts::ACKS_SENT),
+            Some(3) => client_counts::bump(client_counts::INTERRUPTS),
+            _ => {}
+        }
         #[cfg(feature = "signal-witness")]
         if !self.signal_fault_fired
             && bytes.starts_with(b"$vCont;C")
@@ -735,6 +786,10 @@ impl Rsp {
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<String>> {
         let packet = self.poll_until(self.limit(timeout))?;
+        #[cfg(test)]
+        if packet.is_some() {
+            client_counts::bump(client_counts::RECEIVED);
+        }
         if let (Some(kind @ (Interrupt::Waiting | Interrupt::Waking)), Some(stop)) = (
             &self.interrupt,
             packet.as_deref().filter(|s| !s.starts_with('O')),
@@ -956,6 +1011,8 @@ impl Rsp {
         self.send(body)?;
         let limit = self.limit(Duration::from_secs(5));
         loop {
+            #[cfg(test)]
+            client_counts::bump(client_counts::WAITS);
             let reply = self
                 .poll(limit.saturating_duration_since(crate::clock::now()))?
                 .ok_or_else(|| error("rsp request", format!("timeout: {body}")))?;
@@ -974,6 +1031,8 @@ impl Rsp {
                     self.interrupt = Some(Interrupt::Racing);
                 }
             }
+            #[cfg(test)]
+            client_counts::bump(client_counts::COMPLETED);
             return Ok(reply);
         }
     }
@@ -1129,34 +1188,44 @@ impl Rsp {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
+        (Self::test_on_stream(stream), peer)
+    }
+    /// Test-only: end an outstanding interrupt as if its stop had been consumed.
+    #[cfg(all(test, feature = "test-park-order"))]
+    pub(crate) fn test_clear_interrupt(&mut self) {
+        self.interrupt = None;
+    }
+    /// A client on a stream the test supplies. With one end of a Unix socket pair
+    /// (`TcpStream::from(OwnedFd)`) the test uses no network.
+    pub(crate) fn test_on_stream(stream: TcpStream) -> Self {
         stream.set_nonblocking(true).unwrap();
         let mut child = Command::new("/usr/bin/true").spawn().unwrap();
         child.wait().unwrap();
-        (
-            Self {
-                wakeup: Wakeup::new().unwrap(),
-                teardown: false,
-                aligned: true,
-                attach_sent: false,
-                ownership: None,
-                id: 0,
-                stream,
-                child,
-                reaped: true,
-                buffer: Vec::new(),
-                no_ack: true,
-                request_active: false,
-                interrupt: None,
-                teardown_packet: None,
-                stop_evidence: false,
-                deadline: None,
-                setup_deadline: None,
-                torn_down: false,
-                #[cfg(feature = "signal-witness")]
-                signal_fault_fired: false,
-            },
-            peer,
-        )
+        Self {
+            wakeup: Wakeup::new().unwrap(),
+            teardown: false,
+            aligned: true,
+            attach_sent: false,
+            stop_registers: None,
+            non_read_writes: 0,
+            set_aside: None,
+            ownership: None,
+            id: 0,
+            stream,
+            child,
+            reaped: true,
+            buffer: Vec::new(),
+            no_ack: true,
+            request_active: false,
+            interrupt: None,
+            teardown_packet: None,
+            stop_evidence: false,
+            deadline: None,
+            setup_deadline: None,
+            torn_down: false,
+            #[cfg(feature = "signal-witness")]
+            signal_fault_fired: false,
+        }
     }
 }
 #[cfg(test)]
@@ -1962,6 +2031,9 @@ mod poll_bound_tests {
             teardown: false,
             aligned: true,
             attach_sent: false,
+            stop_registers: None,
+            non_read_writes: 0,
+            set_aside: None,
             ownership: None,
             id: 0,
             stream,
@@ -2024,6 +2096,9 @@ mod early_packet_test {
             teardown: false,
             aligned: true,
             attach_sent: false,
+            stop_registers: None,
+            non_read_writes: 0,
+            set_aside: None,
             ownership: None,
             id: 0,
             stream,

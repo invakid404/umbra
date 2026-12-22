@@ -10790,9 +10790,13 @@ fn slate_c10_10_fork_helper_refusal() {
     // reopen checks still cannot identify the instruction that refused.
     // For #520 (the held stat's test controls and one-piece retiring line),
     // single_thread and the complete Fork and Park arms match 66894015.
+    // For #545 (register values kept from a complete stop), single_thread and
+    // the complete Fork and Park arms match 9e586010 byte for byte. The native
+    // run wrote, the routed run refused before the child wrote and the writer
+    // reopened; the same runtime-witness limitation applies.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("898a1912fd3c7f66d21f149edf2e42e6392282be0cbe9d55368185cd1cf578d9"),
+        Some("0c8aa5d1b2bfcf4b417c2cfc48efc8d75d8b7e2b33f1834f3bc47e31bf609b03"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20942,4 +20946,75 @@ fn routed_wait_ignore() {
 fn routed_wait_nowait() {
     selection_pair("sel_nowait", Some("park: SIGCHLD ignored or no-child-wait"));
     eprintln!("routed: routed_wait_nowait verified");
+}
+
+/// Trivial routed calls answer as they do natively: fstatfs and close successes,
+/// their EBADF failures, the order of successes and failures, the values the program
+/// keeps in callee-saved registers across the calls, and a signal handler's own
+/// calls. Only the fstatfs answer differs, because it describes the run's store.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_call_floor_parity() {
+    let (host, port) = fixture().expect("routed call floor parity needs the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "callparity", "UMBRA_CALLPARITY");
+    let parity_lines = |stream: &str| -> Vec<String> {
+        stream
+            .lines()
+            .filter(|l| l.starts_with("routed: parity "))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let native_dir = root.join("native");
+    std::fs::create_dir_all(&native_dir).unwrap();
+    std::fs::write(native_dir.join("seed.txt"), b"seed\n").unwrap();
+    let native = Command::new(&prog)
+        .arg(native_dir.join("out.txt"))
+        .output()
+        .unwrap();
+    let native_log = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native\n{native_log}");
+    assert!(native.status.success(), "the native run failed");
+    let native_lines = parity_lines(&native_log);
+
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &[], &[]);
+    for line in run.stderr.lines() {
+        eprintln!("routed: {line}");
+    }
+    let routed_lines = parity_lines(&run.stderr);
+    let kinds = [
+        "fstatfs-ok",
+        "close-ok",
+        "refusals",
+        "order",
+        "preserved",
+        "handler",
+        "done",
+    ];
+    for lines in [&native_lines, &routed_lines] {
+        let seen: Vec<&str> = lines
+            .iter()
+            .map(|l| l["routed: parity ".len()..].split(' ').next().unwrap())
+            .collect();
+        assert_eq!(seen, kinds, "parity lines missing or out of order");
+    }
+    let fstatfs = &routed_lines[0];
+    assert!(
+        fstatfs.starts_with("routed: parity fstatfs-ok n=200 nonzero_rc=0 distinct_answers=1 ")
+            && fstatfs.ends_with(" fstypename=umbra"),
+        "routed fstatfs answers: {fstatfs}"
+    );
+    assert_eq!(
+        routed_lines[1..],
+        native_lines[1..],
+        "routed answers differ from the native run"
+    );
+    assert_eq!(routed_lines[6], "routed: parity done failed_mask=0");
+    assert_eq!(run.status, Some(0), "the routed run failed");
+    assert_workspace_pristine(&run);
+    assert_host_write_root_empty(&run);
+    eprintln!("routed: routed_call_floor_parity verified");
 }
