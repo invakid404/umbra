@@ -102,6 +102,9 @@ supervisor test or a missing marker stops the step immediately. This includes
 the supervisor marker `routed: bound-before-stub checked=1`.
 Proof 1 also requires the CLI's sequential read, bad buffer and directory
 comparisons to pass and print their individual `checked=1` markers.
+The same goes for its `routed_channel_*` cases, which count routed sequential
+reads by the path that answered them and force the orders that could go wrong.
+They use a platform build with counts, which the step replaces afterwards.
 It requires the same evidence for descriptor identity and work: both close
 entries submit no storage requests, and repeated reads, seeks and stats on
 a stable descriptor skip the name walk.
@@ -166,7 +169,9 @@ Ordinary files still
 use the overlay and the NFS client. Routed programs can query their logical working directory, iterate
 merged directory entries and hold shared and exclusive file locks within the run. `touch`, `cat`,
 `mkdir` and `ls` work over it too, routed through
-the tracer rather than the interposer. The userspace-routing CI job proves all of it against
+the tracer rather than the interposer. A sequential `read` of a routed file is
+answered through a page shared with the program, without stopping it (#564); a read
+that cannot use the page stops the program like the other calls. The userspace-routing CI job proves all of it against
 the same Ganesha container on the macOS runner: an end-to-end
 create/write/close/reopen/read/compare for the toy, the four standard utilities
 against the store read back through the client, and seven mutation probes that
@@ -270,7 +275,9 @@ The routed job also counts the exchanges with the platform's helper process
 for selected routed calls (#545). The counted cases are scripted: they drive
 selected calls against a scripted helper over Unix socket pairs and compare
 each affected path with the same stop read the old way, one case at a time by
-exact name. A fixture run against the NFS fixture checks that fstatfs and close
+exact name. Scripted cases also drive the page that carries routed sequential
+reads (#564) through the real interposer library: its slots, gate, close order,
+setup failures and a replaced image. A fixture run against the NFS fixture checks that fstatfs and close
 succeed and fail as they do natively, in the same order, with values kept in
 callee-saved registers and a signal handler's own calls; the routed fstatfs
 answer describes the run's store, not the host's.

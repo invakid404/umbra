@@ -70,6 +70,23 @@ pub struct HostMapping {
     pub length: u64,
 }
 
+/// Where the copy of a routed sequential read's bytes ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ReadCopy {
+    /// Every byte was written.
+    Complete,
+    /// A page refused the write after `copied` bytes. Nothing was written at or
+    /// past that page.
+    Fault {
+        /// Bytes written before the page.
+        copied: u64,
+    },
+    /// The destination already had an unmapped page. Nothing was written.
+    Unmapped,
+    /// The task or its image has gone, so no answer can reach the call.
+    Exited,
+}
+
 /// A bounded wait distinguishes a real trace event from a quiet interval.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum EventPoll {
@@ -136,6 +153,14 @@ pub trait TraceBackend {
             "trace.copyout_memory",
             "this backend has no protection-respecting syscall copyout",
         ))
+    }
+
+    /// Copy a routed sequential read's bytes, respecting target memory
+    /// protections, and say where the copy ended. Each page is written at most
+    /// once. Transport failures remain fatal.
+    fn copyout_read(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<ReadCopy> {
+        self.copyout_memory(task, address, bytes)
+            .map(|()| ReadCopy::Complete)
     }
 
     /// Read bounded, architecture-tagged registers from a stopped thread.

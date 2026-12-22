@@ -329,6 +329,14 @@ errors, a child write and descriptor replacement on separate native and
 routed copies. The work cases read outside the workspace. The controls
 query the shared position between reads to force a fresh store lookup.
 
+`routed-read-channel.c` drives the `routed_channel_*` cases, one mode each. It
+checks every byte it reads and prints lines that the tests compare with a native
+run. Modes that need an order wait for a state or for their process priority to
+reach 19, which the test build of the platform sets; none waits for a time. In
+`handler`, a child handler asks another process for one read. If the platform leaves
+that read waiting, its test build counts this and sets the priority, so the handler
+ends and reports the read as unanswered.
+
 The listing cases use `routed-pace.c` with a workspace path. `markers`
 reads directories of one and 16 base files. `cont` reads 128 files across
 pages. Both check each name and type once and read again after EOF.

@@ -340,6 +340,8 @@ impl Session {
                 "park: wrong owner before edits or parked call changed",
             ));
         }
+        #[cfg(feature = "read-path-witness")]
+        super::read_case::waiter("woken");
         if let Some(first) = routed {
             if thread.0.generation != self.id.0.generation
                 || !self.breaks.contains_key(&wait.call[0])
@@ -378,6 +380,8 @@ impl Session {
         let regs = self.regs(thread)?;
         self.validate_park(thread, &regs)?;
         self.parked.get_mut(&thread).unwrap().notify = false;
+        #[cfg(feature = "read-path-witness")]
+        super::read_case::waiter("notified");
         self.query_child_action(thread)
     }
 
@@ -631,11 +635,28 @@ pub(super) fn child_action(pid: i32) -> Result<bool> {
     Ok(caught)
 }
 
+/// A page read's lines in the log of the fixture's calls: accepted from
+/// descriptor `fd`, or answered. Both name the waits held at that moment.
+#[cfg(feature = "test-park-order")]
+pub(super) fn page_read(backend: &MacosTraceBackend, index: usize, fd: Option<u64>) {
+    if !fixture::selected() {
+        return;
+    }
+    let exec = backend.sessions[index].exec_generation;
+    let held = backend.sessions[0].parked.len();
+    match fd {
+        Some(fd) => eprintln!("routed: op=2 task={index} exec={exec} held={held} fd={fd} page"),
+        None => eprintln!("routed: page read answered task={index} exec={exec} held={held}"),
+    }
+}
+
 /// Forced order for the routed-park fixture's `stat_order*` cases (#520). A
 /// child's rewritten path stat stops at its entry, the parent then stops at an
 /// entry of its own, and only after that is the child's matching return
-/// delivered. The fault cases replace that return, or the poll that would
-/// deliver it, so each refusal can be checked.
+/// delivered. A read that waits in its slot page has no entry yet: its published
+/// request is then the parent's step, and it is accepted only later. The fault
+/// cases replace that return, or the poll that would deliver it, so each refusal
+/// can be checked.
 #[cfg(feature = "test-park-order")]
 pub(super) mod stat_order {
     use super::*;
@@ -691,6 +712,39 @@ pub(super) mod stat_order {
             466
         } else {
             470
+        }
+    }
+
+    /// Whether the parent's page read waits for this order. `_read` counts its
+    /// published request as the parent's step; `_stopped_read` closes the page
+    /// first, so that the read stops at its call site.
+    pub(in crate::native) fn holds_read(backend: &MacosTraceBackend) -> bool {
+        let Some(case) = case().filter(|c| c.ends_with("_read")) else {
+            return false;
+        };
+        let root = &backend.sessions[0];
+        let live = root.live.as_ref();
+        let Some(channel) = live.and_then(|l| l.channel.as_ref()) else {
+            return false;
+        };
+        if case.ends_with("_stopped_read") {
+            channel.close();
+            return false;
+        }
+        let returned = backend
+            .events
+            .iter()
+            .any(|e| matches!(e, TraceEvent::SyscallExit { task, .. } if *task != root.id));
+        if STEP.load(SeqCst) == 1 && returned && channel.waiting() > 0 {
+            STEP.store(2, SeqCst);
+            eprintln!("routed: check point parent entry call=read waits in its slot");
+        }
+        STEP.load(SeqCst) < 3
+    }
+    /// The parent's page read became an ordinary entry.
+    pub(in crate::native) fn accepted(thread: ThreadId) {
+        if case().is_some() {
+            *PARENT.lock().unwrap() = Some(thread);
         }
     }
 

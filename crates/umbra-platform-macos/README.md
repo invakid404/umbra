@@ -366,7 +366,7 @@ Probe controls are listed under [Provider binary](#provider-binary).
   a passing alternate arm; the backend never calls this public seam.
 <!-- /memoria:section -->
 
-<!-- memoria:section id="shipped-mechanisms" files="src/interpose.rs src/rsp.rs src/native.rs src/native/script.rs src/abi.rs src/cache.rs" guidance="../../docs/guides/reviewing-syscall-coverage.md" -->
+<!-- memoria:section id="shipped-mechanisms" files="src/interpose.rs src/channel.rs src/rsp.rs src/native.rs src/native/script.rs src/abi.rs src/cache.rs" guidance="../../docs/guides/reviewing-syscall-coverage.md" -->
 ## Shipped mechanisms
 
 The M1 mechanisms named in the tracker spec are all present:
@@ -493,8 +493,9 @@ The M1 mechanisms named in the tracker spec are all present:
    spawn still rely on the caller passing it. A missing mapping stops the run.
    `LaunchPolicy::descriptor_limit` fences `RLIMIT_NOFILE` soft *and* hard before
    the exec. The library ships **inert** and is switched on by
-   `Session::arm_interposer`, which writes its `__DATA,__umbra_arm` control block
-   after `install_image` has breakpointed its traps — it has no constructor and
+   `Session::arm_interposer`, which writes its 40-byte `__DATA,__umbra_arm` control
+   block (magic, floor, slot page, bell page, process id; the slot page stays zero
+   without a read channel) after `install_image` has breakpointed its traps — it has no constructor and
    reads no environment. Its public `fcntl` shim selects `F_GETFD`, `F_GETPATH` and
    `F_GETLK` on armed routed descriptors. On low aliases it also reads the
    integer argument for `F_SETFD`. Only the close-on-exec bit is supported.
@@ -534,7 +535,9 @@ The M1 mechanisms named in the tracker spec are all present:
     the load address in the child's own image list instead of running it to
     `main` — a forked child is past `main` and never reaches it again — and
     skips `arm_interposer`, whose zero-block precondition stays strict rather
-    than being relaxed for this path. Both halves are required and the first is
+    than being relaxed for this path. The copied block still names the parent's
+    slot page, which the child does not have: the interposer compares the process
+    id there and sends the child's reads to the stop path. Both halves are required and the first is
     the safety-critical one: running the child to an entry point it cannot reach
     resumed it with nothing breakpointed, so it executed **unmediated** until its
     first routed call became an `svc` the kernel does not know and took `SIGSYS`.
@@ -699,6 +702,73 @@ The M1 mechanisms named in the tracker spec are all present:
     alive in its new session remains untested. No test injects a rejected handshake reply;
     every real connection exercises the `OK` path. Other detach
     routes inside debugserver are unaudited (#200).
+
+### Routed sequential reads
+
+A sequential `read` of a routed descriptor does not stop the program (#564). When
+`Session::arm_interposer` arms a fresh image of a routed group, it first shares two
+pages with it (`channel.rs`): a slot page of that image and one bell page for the
+run. The interposer's `read` claims one of 64 slots, publishes its request, changes
+the bell and sleeps on the slot's word. One service thread turns the bell into a byte
+on a pipe, which the event thread polls beside its helper connections. The event
+thread accepts the request and queues an ordinary call entry, so the supervisor and
+the overlay handle it as before. `copyout_read` writes the bytes through the task
+port, one write per page, and the call's second resume answers the slot.
+The images that have a page keep the bell, its pipe and its thread. A setup step
+that fails is undone at once, and the service goes too if no other image uses it.
+The image is then armed as before, without a page. If the platform cannot show that
+the control block names no slot page after a failed setup, arming fails and the image
+never runs. That is so when the address was written and could not be cleared, and when
+one of those writes ended without debugserver's answer. Such an answer may still come
+and pass for the next one, so nothing more is sent. Only a write that debugserver
+refused counts as not made.
+
+The stop path stays for everything else. A read also uses it when:
+
+- there is no page: a forked child, or an image whose setup failed;
+- the page is closed, or all 64 slots are taken;
+- its thread runs inside a return window or a child handler, which must not wait
+  for the window it holds open;
+- a child handler of another process runs in a window that process holds open. The
+  handler may be waiting for this read, and the stop path works in that window;
+- part of its destination is already unmapped, so that the answer of #126 stands.
+
+A stopped read's bytes also take the task port. Its register writes and the continue
+are then the only packets, where the bytes and their register reads took 74
+exchanges. If its destination already has an unmapped part, nothing is copied first,
+and the helper's one write gives the answer of #126.
+
+These rules keep the order the supervisor relies on:
+
+- **No request is accepted while a call of any process in the run is between its
+  entry and its return.** It stays published, and `LiveSession::go` or an exit has
+  the pages looked at again. While a child handler runs in such a window,
+  `release_requests` sends the other processes' requests to the stop path instead:
+  their slots go from published to retired and are never accepted.
+  Requests of the handler's own process stay, as its other threads are held (#242).
+- **`LiveSession::go` sends every packet that lets a process run.** It sets first
+  whether the image's readers may publish.
+- **Publication and retirement use compare-and-swap.** Close marks the page, then
+  changes each waiting slot's word before waking that reader. A live reader whose
+  read took effect gets one answer.
+- An accepted read belongs to one task, image, thread and slot. The copy checks the
+  task and the image, the register change and the resume check the thread, and the
+  answer checks the image. The rest holds by construction: only one read is
+  accepted at a time, and once a read is handed to the supervisor, its slot leaves
+  the accepted state only with its answer.
+
+At a protected page the read fails with errno 14 and nothing is written at or past
+that page. Native can leave up to 15 bytes fewer just before it, because of its own
+copy steps; the routed read leaves the whole prefix. If the program removes the
+destination after its read was accepted, the read also fails with errno 14. If the
+copy fails because the process has ended, no answer is sent. That takes proof: a
+dead task right, an exiting, collected or reused process id. A lookup that fails
+proves nothing, and the reader then gets errno 14. A process that ends after the
+copy, or during a read of no bytes, is answered in a page that nobody reads.
+
+Signals wait from the claim to the answer. A handler runs when the read returns, as
+for a native read of a regular file. The pages use no descriptor of the program, so
+the numbers it sees do not change.
 <!-- /memoria:section -->
 
 <!-- memoria:section id="what-interception-does-not-cover" files="src/abi.rs src/interpose.rs src/native.rs" guidance="../../docs/guides/reviewing-syscall-coverage.md" -->
@@ -829,7 +899,8 @@ a later bulk call can use the same listed identities and file link counts.
 Routed opens and listings still trap on every call. The overlay can skip
 repeated checks for absent store names and clear whiteout markers without
 skipping device selection or the directory binding check.
-Every sequential read still traps and binds its own buffer. Only the overlay
+Every sequential read still reaches the supervisor and binds its own buffer,
+through a slot or a trap. Only the overlay
 can reuse the previous negative store lookup; the process never receives a
 host descriptor for a base file.
 
@@ -1882,6 +1953,15 @@ Further #205 coverage:
 is the barrier's decision table. It is a pure unit test that needs no
 debugger, fixture or environment variable.
 
+### Routed read qualification
+
+**Qualify routed call floor counts** runs the library cases of the read channel
+(#564) against a scripted helper and the real interposer library. Proof 1 runs the
+CLI's `routed_channel_*` cases on a platform built with `read-path-witness`. That
+feature is for tests only: it counts reads by the path that answered them, prints
+one `routed: reads` line for each image, and forces the order or the failed setup
+step named by `UMBRA_READ_PATH_CASE`.
+
 ### Parked wait qualification
 
 For routed runs use **Qualify routed parked waits** in the self-hosted
@@ -1890,16 +1970,20 @@ For routed runs use **Qualify routed parked waits** in the self-hosted
 helper waits for the platform to save each owner before releasing a sibling.
 The exec case inserts a stop during the sibling's pipe close. The peer tests
 check the resume packets, queued stops and shutdown. Each named case must run
-once and emit its `routed:` verification line. The single-thread control uses
+once and emit its `routed:` verification line. A page read stops nothing, so this
+platform prints one line when it is accepted and one when it is answered, each with
+the number of held waits. The single-thread control uses
 `SIGUSR2` to release the child after the session wait is set.
 
 The same step runs the `routed_stat_order*` cases (#520). For them the
 `test-park-order` platform holds the parent's entry (a stat, a descriptor
 path query, a direct `close` or `close_nocancel`, an `fstatfs`, a direct directory read,
-a read through the interposer, or a working-directory query through the
+a stopped read through the interposer, or a working-directory query through the
 interposer) until the child's entry (`fstatat64`, or `faccessat` for the
 access case) is delivered, then holds the child's return until the
-parent's entry is delivered. It prints a `routed: check point` line for each
+parent's entry is delivered. A read that waits in its slot page has no entry yet:
+its published request counts as the parent's step, and it is accepted after the
+child's return. The platform prints a `routed: check point` line for each
 step and for each release the supervisor asks for: the child from its return
 stop, the parent from its entry. The fault cases replace that return, or the
 poll that would deliver it, so each refusal can be checked. The supervisor's
