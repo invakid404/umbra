@@ -97,6 +97,17 @@ impl SharedWorkerCleanup {
             .map_err(error)
     }
 
+    /// When the guardian ends this worker, from the original cleanup ticket.
+    /// None when cleanup has not started or its state cannot be read.
+    pub fn worker_cutoff(&self) -> Option<Instant> {
+        let cleanup = self.inner.try_borrow().ok()?;
+        let cutoffs = cleanup.tickets.ticket()?.cutoffs(cleanup.capacity).ok()?;
+        // Read before the boot clock, so a delay between them only shortens it.
+        let now = Instant::now();
+        let left = cutoffs.fallback.saturating_sub(boot_nanos().ok()?);
+        now.checked_add(Duration::from_nanos(left))
+    }
+
     /// Share an enrolled worker's independent notification routes.
     pub fn new(cleanup: WorkerCleanup) -> Self {
         Self {
@@ -1004,6 +1015,37 @@ mod tests {
             SharedWorkerCleanup::new(worker),
             Channel::new(peer).unwrap(),
         )
+    }
+
+    #[test]
+    fn fix_537_worker_cutoff_comes_from_the_original_ticket() {
+        let (cleanup, _peer) = setup_fixture();
+        assert!(cleanup.worker_cutoff().is_none(), "no cleanup, no cutoff");
+        let accept = |started: u64| {
+            let mut worker = cleanup.inner.borrow_mut();
+            let (run, local) = (worker.run, worker.local);
+            let ticket = Ticket::new(started, CleanupPath::Failed, 1).unwrap();
+            let start = Start {
+                run,
+                origin: local,
+                ticket,
+            };
+            worker.tickets.accept(start, local, local).unwrap();
+            ticket.cutoffs(1).unwrap().fallback - started
+        };
+        let now = boot_nanos().unwrap();
+        let allowance = accept(now);
+        let before = Instant::now();
+        let left = cleanup.worker_cutoff().unwrap() - before;
+        assert!(left <= Duration::from_nanos(allowance));
+        assert!(left > Duration::from_nanos(allowance / 2));
+        {
+            let _borrowed = cleanup.inner.borrow_mut();
+            assert!(cleanup.worker_cutoff().is_none(), "unreadable state");
+        }
+        // An older ticket wins, and its cutoff has already passed.
+        accept(now - 2 * allowance);
+        assert!(cleanup.worker_cutoff().unwrap() <= Instant::now());
     }
 
     fn publish_setup(

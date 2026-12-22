@@ -430,7 +430,7 @@ impl Connection {
 /// before handing the wait to a detached thread. A healthy provider exits in well
 /// under 5ms; past this the reap moves off the caller so an uninterruptible kernel
 /// wait can never block a drop or a connect-failure path.
-const REAP_GRACE: Duration = Duration::from_millis(100);
+pub const REAP_GRACE: Duration = Duration::from_millis(100);
 
 /// Seam over the parts of [`std::process::Child`] the reaper uses, so tests can
 /// supply a child whose `wait` never returns without spawning a real process.
@@ -503,7 +503,22 @@ enum Reaped {
 /// error follows the existing immediate-detach path; it is not collection proof.
 fn reap(mut child: impl Reap, grace: Duration) -> Reaped {
     let _ = child.kill();
-    let deadline = Instant::now() + grace;
+    collect(child, Instant::now() + grace)
+}
+
+/// [`reap`] for an owner about to exit without destructors: nothing waits past
+/// `ceiling`, however late this runs. With none of it left the child is stopped
+/// and checked once, and no thread starts. True only when it was collected.
+fn reap_until(mut child: impl Reap, ceiling: Instant) -> bool {
+    let _ = child.kill();
+    if Instant::now() >= ceiling {
+        return matches!(child.try_wait(), Ok(Some(_)));
+    }
+    collect(child, ceiling) == Reaped::Exited
+}
+
+/// Wait for a stopped child until `deadline`, as [`reap`] describes.
+fn collect(mut child: impl Reap, deadline: Instant) -> Reaped {
     let await_result = match child.try_wait() {
         Ok(Some(_)) => return Reaped::Exited,
         Ok(None) => true,
@@ -550,6 +565,9 @@ pub struct Client {
     pub connection: Connection,
     child: Option<Child>,
     next_id: u64,
+    /// Requests that may have reached the provider and have no matching answer.
+    /// Counted before the send, so a failed or unwound call stays counted.
+    unanswered: u64,
     /// Welcome.
     pub welcome: Welcome,
 }
@@ -562,6 +580,22 @@ impl Drop for Client {
     }
 }
 impl Client {
+    /// Stop and collect an owned provider before its owner exits without
+    /// destructors, waiting no longer than `ceiling`. A provider that may still
+    /// be working on a request (a writer release, say) is left alone: it
+    /// finishes and exits by itself, as it does without this call.
+    pub fn stop_idle(&mut self, ceiling: Instant) {
+        if self.unanswered != 0 {
+            return;
+        }
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        self.connection.invalidate();
+        if !reap_until(child, ceiling) {
+            tracing::warn!(role = %self.welcome.role, "stopped provider was not collected");
+        }
+    }
     /// Move a fresh managed connection to the worker without shutting down its
     /// socket. The cleanup owner retains the independently stored child handle.
     /// No requests may have been sent after the handshake.
@@ -639,6 +673,7 @@ impl Client {
             connection,
             child: None,
             next_id: 1,
+            unanswered: 0,
             welcome,
         }
     }
@@ -650,6 +685,7 @@ impl Client {
             connection,
             child: Some(child),
             next_id: 1,
+            unanswered: 0,
             welcome,
         }
     }
@@ -815,6 +851,7 @@ impl Client {
             connection: Connection::new(stream, timeout),
             child: if managed { None } else { child_slot.take() },
             next_id: 1,
+            unanswered: 0,
             welcome,
         };
         client.connection.set_role(&descriptor.role);
@@ -894,10 +931,9 @@ impl Client {
             "span_id": crate::spec_trace::context::get("span_id")
         });
         self.connection.begin();
-        self.connection.send(&Frame::Request {
-            id,
-            payload: encode(request)?,
-        })?;
+        let payload = encode(request)?;
+        self.unanswered += 1;
+        self.connection.send(&Frame::Request { id, payload })?;
         crate::spec_event!("routed-request.Transmitted", {
             "connection": crate::spec_trace::context::get("connection"),
             "id": id, "class": crate::spec_trace::context::get("class"),
@@ -929,6 +965,7 @@ impl Client {
         };
         let response = match frame {
             Frame::Response { id: got, result } if id == got => {
+                self.unanswered -= 1;
                 #[cfg(feature = "spec-trace")]
                 if let Err(error) = &result {
                     crate::spec_event!("routed-request.OperationError", {
@@ -1718,6 +1755,134 @@ mod tests {
         )
     }
 
+    fn owning_client(timeout: Duration) -> (Client, Connection) {
+        use std::process::{Command, Stdio};
+        let (connection, peer) = pair(timeout);
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sleep");
+        let client = Client {
+            connection,
+            child: Some(child),
+            next_id: 1,
+            unanswered: 0,
+            welcome: welcome(),
+        };
+        (client, peer)
+    }
+    /// Whether the system still knows the process: gone means collected here.
+    fn known(pid: u32) -> bool {
+        std::process::Command::new("/bin/ps")
+            .args(["-o", "pid=", "-p", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[test]
+    fn fix_537_answered_provider_is_idle_whatever_its_connection_says() {
+        // A good answer, the provider's own error, and an answer whose body does
+        // not decode: the last marks the connection failed on an idle provider.
+        let answers: [(Result<Vec<u8>>, bool); 3] = [
+            (Ok(encode(&7u32).unwrap()), false),
+            (Err(unavailable("refused")), false),
+            (Ok(encode(&"text").unwrap()), true),
+        ];
+        for (result, failed) in answers {
+            let (mut client, mut peer) = owning_client(Duration::from_secs(10));
+            let pid = client.child.as_ref().unwrap().id();
+            let provider = std::thread::spawn(move || {
+                let _: Frame = peer.receive().unwrap();
+                peer.send(&Frame::Response { id: 1, result }).unwrap();
+                peer
+            });
+            let _ = client.call::<_, u32>(&1u32);
+            let _peer = provider.join().unwrap();
+            assert_eq!(client.connection.failed, failed);
+            client.stop_idle(Instant::now() + Duration::from_secs(10));
+            assert!(client.child.is_none());
+            assert!(!known(pid), "an idle provider was not collected");
+        }
+    }
+
+    #[test]
+    fn fix_537_unanswered_provider_is_left_running() {
+        let still_running = |client: &mut Client| {
+            let failed = client.connection.failed;
+            client.stop_idle(Instant::now() + Duration::from_secs(10));
+            assert_eq!(
+                client.connection.failed, failed,
+                "its connection was closed"
+            );
+            let child = client.child.as_mut().expect("its handle was given up");
+            assert!(child.try_wait().unwrap().is_none(), "it was stopped");
+        };
+        // Unwound between the send and the answer: the connection looks healthy.
+        let (mut client, _peer) = owning_client(Duration::from_secs(10));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.start(&1u32).unwrap();
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(unwound.is_err() && !client.connection.failed);
+        still_running(&mut client);
+
+        // No answer in time, and an answer to some other request.
+        let (mut client, _peer) = owning_client(Duration::from_millis(20));
+        assert!(client.call::<_, u32>(&1u32).is_err());
+        still_running(&mut client);
+        let (mut client, mut peer) = owning_client(Duration::from_secs(10));
+        peer.send(&Frame::Response {
+            id: 9,
+            result: Ok(encode(&7u32).unwrap()),
+        })
+        .unwrap();
+        assert!(client.call::<_, u32>(&1u32).is_err());
+        still_running(&mut client);
+    }
+
+    #[test]
+    fn fix_537_stop_never_waits_past_its_ceiling() {
+        // Nothing left: stopped and checked once, and no wait is started.
+        for exits in [false, true] {
+            let (child, control) = fake_child(exits, false);
+            assert_eq!(reap_until(child, Instant::now()), exits);
+            assert!(control.killed.load(Ordering::SeqCst));
+            assert_eq!(control.wait_calls.load(Ordering::SeqCst), 0);
+        }
+        // Some left when it was asked, spent before the wait could begin.
+        struct SlowStop(FakeChild, Instant);
+        impl Reap for SlowStop {
+            fn kill(&mut self) -> std::io::Result<()> {
+                std::thread::sleep(self.1.saturating_duration_since(Instant::now()));
+                self.0.kill()
+            }
+            fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+                self.0.try_wait()
+            }
+            fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+                self.0.wait()
+            }
+        }
+        let (child, control) = fake_child(false, false);
+        let ceiling = Instant::now() + Duration::from_millis(20);
+        assert!(!reap_until(SlowStop(child, ceiling), ceiling));
+        assert!(control.killed.load(Ordering::SeqCst));
+        assert_eq!(control.wait_calls.load(Ordering::SeqCst), 0);
+        // A short remainder ends the wait although the child has not exited.
+        let (child, control) = fake_child(false, false);
+        assert!(!reap_until(
+            child,
+            Instant::now() + Duration::from_millis(20)
+        ));
+        assert!(control.finished.try_recv().is_err());
+        control.release.send(()).unwrap();
+    }
+
     #[test]
     fn reap_collects_a_wait_ready_child_before_returning() {
         let (child, control) = fake_child(false, false);
@@ -1835,6 +2000,7 @@ mod tests {
             connection,
             child: Some(child),
             next_id: 1,
+            unanswered: 0,
             welcome: welcome(),
         };
         let start = Instant::now();

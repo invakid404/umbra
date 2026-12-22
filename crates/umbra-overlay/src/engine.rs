@@ -4746,6 +4746,16 @@ impl NamespaceSession for Overlay {
             .ok_or_else(|| error(ErrorKind::InvalidState, "custody generation not found"))
     }
 
+    fn stop_providers(&mut self, ceiling: std::time::Instant) {
+        // A panic while stopping one provider must not leave the other.
+        let storage = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.storage.stop_provider(ceiling);
+        }));
+        self.journal.stop_provider(ceiling);
+        if let Err(payload) = storage {
+            std::panic::resume_unwind(payload);
+        }
+    }
     fn arm_custody(&mut self, record: &umbra_core::CustodyRecord) -> Result<umbra_core::Sequence> {
         Overlay::arm_custody(self, record.clone())
     }

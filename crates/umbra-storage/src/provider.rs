@@ -208,6 +208,12 @@ impl Storage for Proxy {
             _ => Err(protocol_error("storage.flush response mismatch")),
         }
     }
+    fn stop_provider(&mut self, ceiling: std::time::Instant) {
+        self.client
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stop_idle(ceiling);
+    }
     fn close_run(&mut self) -> Result<()> {
         match self.call(&Request::CloseRun {})? {
             Response::CloseRun(value) => {

@@ -15,6 +15,8 @@ mod custody;
 
 #[derive(Default)]
 struct Log {
+    /// Ceilings the journal's provider was asked to stop under.
+    provider_stops: Vec<std::time::Instant>,
     records: Vec<JournalRecord>,
     fail_custody: bool,
     fail_flush: bool,
@@ -96,6 +98,9 @@ impl Journal for MemoryJournal {
     }
     fn write_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<CheckpointId> {
         Ok(checkpoint.id)
+    }
+    fn stop_provider(&mut self, ceiling: std::time::Instant) {
+        self.log.lock().unwrap().provider_stops.push(ceiling);
     }
     fn close(&mut self) -> Result<()> {
         let mut log = self.log.lock().unwrap();
@@ -9372,10 +9377,26 @@ fn unbound_journal() -> MemoryJournal {
     }
 }
 
+#[test]
+fn fix_537_storage_panic_does_not_skip_the_journal_provider() {
+    let journal = unbound_journal();
+    let log = journal.log.clone();
+    let mut overlay = Overlay::new(Box::new(SilentCapabilities), Box::new(journal));
+    let ceiling = std::time::Instant::now();
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        overlay.stop_providers(ceiling);
+    }));
+    assert!(stopped.is_err(), "the storage panic was hidden");
+    assert_eq!(log.lock().unwrap().provider_stops, [ceiling]);
+}
+
 /// A backend that advertises no features at all, for the degraded-mode half of
 /// the case above.
 struct SilentCapabilities;
 impl Storage for SilentCapabilities {
+    fn stop_provider(&mut self, _: std::time::Instant) {
+        std::panic::resume_unwind(Box::new("storage stop"));
+    }
     fn capabilities(&self) -> StorageCapabilities {
         StorageCapabilities {
             features: Default::default(),

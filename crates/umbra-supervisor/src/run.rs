@@ -1461,7 +1461,7 @@ mod unix {
                 unreachable!("namespace has not been armed yet");
             };
             let (owner, client, cleanup) =
-                crate::run_owner::RunOwner::arm_worker(run_id, raw, &mut startup)?;
+                crate::run_owner::RunOwner::arm_worker(run_id, raw, routed, &mut startup)?;
             stage("worker-armed");
             let mut namespace = crate::namespace_owner::NamespaceOwner::Managed(Box::new(owner));
             let exchange = startup.entry.take_exchange().map_err(|failure| {
