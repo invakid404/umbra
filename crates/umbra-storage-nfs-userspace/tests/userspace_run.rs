@@ -9352,7 +9352,7 @@ fn slate_launch(
         .unwrap();
     };
     let ledgered = watch.is_some_and(|w| w.ledger || w.directory_barrier.is_some());
-    // The #284 command's pre_exec creates and verifies a fresh session.
+    // The #284 and held exit commands' pre_exec creates and verifies a fresh session.
     // Making it a group leader first would make that setsid fail with EPERM.
     if !command.get_envs().any(|(key, value)| {
         key == "UMBRA_F284_OWN_SESSION" && value == Some(std::ffi::OsStr::new("1"))
@@ -9422,7 +9422,7 @@ fn slate_launch(
             }
         }
         if let Some(sampled) = watch.and_then(|watch| watch.sampled.as_ref()) {
-            sampled(&members);
+            sampled(group, &members);
         }
         if let Some(watch) = watch {
             watched.session = run_session;
@@ -9445,7 +9445,7 @@ fn slate_launch(
     // still waits for one.
     if let Some(sampled) = watch.and_then(|watch| watch.sampled.as_ref()) {
         if let Ok(found) = slate_run_members(group, deadline, &mut run_session) {
-            sampled(&found);
+            sampled(group, &found);
         }
     }
     if watch.is_some() {
@@ -9674,8 +9674,9 @@ fn slate_launch(
 //    child's exit and after cleanup -- never from the processes themselves;
 //  - a birth-identity ledger for fixture children that leave the group.
 // Group census, deadline, grace and the L26 taxonomy are the r10 code above.
-/// Told every group sample (`pid ppid ...` lines) as it is taken.
-type SampleWatch = Box<dyn Fn(&str)>;
+/// Told the launched process and every group sample (`pid ppid ...` lines) as it
+/// is taken.
+type SampleWatch = Box<dyn Fn(u32, &str)>;
 struct SlateWatch {
     sampled: Option<SampleWatch>,
     directory_barrier: Option<Box<dyn Fn() -> Result<(), String>>>,
@@ -11403,11 +11404,15 @@ struct ExitOrder {
     hold: &'static str,
     listener: std::os::unix::net::UnixListener,
     reports: std::cell::RefCell<Vec<ExitReport>>,
+    /// The launched `umbra` and its session, read at the first sample.
+    launched: std::cell::Cell<Option<(i32, i32)>>,
 }
 #[cfg(feature = "test-provider-exit-order")]
 struct ExitReport {
     /// `ready <role> <hold> <pid> <program>`.
     ready: Vec<String>,
+    /// The provider's session when it was accepted; -1 when it had gone.
+    session: i32,
     stream: std::os::unix::net::UnixStream,
     heard: Vec<u8>,
     sampled: bool,
@@ -11430,7 +11435,21 @@ impl ExitOrder {
         watch: &mut SlateWatch,
         command: &mut Command,
     ) -> Option<std::rc::Rc<ExitOrder>> {
+        use std::os::unix::process::CommandExt;
         let hold = EXIT_HOLD.get()?;
+        // In launchd's session the run would get a session of its own, and the
+        // guardian's sweep of it could end a held provider before a sample shows
+        // it. From a session made here the guardian leads none and sweeps none,
+        // in CI as in a local run.
+        // SAFETY: setsid and getsid are async-signal-safe and take no pointers.
+        unsafe {
+            command.env("UMBRA_F284_OWN_SESSION", "1").pre_exec(|| {
+                if libc::setsid() < 0 || libc::getsid(0) == 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let path = scratch.join("order");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -11441,9 +11460,12 @@ impl ExitOrder {
             hold,
             listener,
             reports: Default::default(),
+            launched: Default::default(),
         });
         let sampled = order.clone();
-        watch.sampled = Some(Box::new(move |members| sampled.sampled(members)));
+        watch.sampled = Some(Box::new(move |launched, members| {
+            sampled.sampled(launched, members)
+        }));
         Some(order)
     }
 
@@ -11472,8 +11494,12 @@ impl ExitOrder {
                 .read_line(&mut line)
                 .expect("exit order: a provider connected without its readiness");
             println!("routed: exit order {}", line.trim_end());
+            let ready: Vec<String> = line.trim_end().splitn(5, ' ').map(Into::into).collect();
+            // SAFETY: getsid reads no memory of ours.
+            let session = unsafe { libc::getsid(ready[3].parse().unwrap()) };
             self.reports.borrow_mut().push(ExitReport {
-                ready: line.trim_end().splitn(5, ' ').map(Into::into).collect(),
+                ready,
+                session,
                 stream,
                 heard: Vec::new(),
                 sampled: false,
@@ -11483,8 +11509,14 @@ impl ExitOrder {
 
     /// Answer a waiting provider once this sample shows it with parent PID 1.
     /// The sample itself stays in the census the case checks later.
-    fn sampled(&self, members: &str) {
+    fn sampled(&self, launched: u32, members: &str) {
         use std::io::{Read, Write};
+        if self.launched.get().is_none() {
+            let launched = launched as i32;
+            // SAFETY: getsid reads no memory of ours.
+            let session = unsafe { libc::getsid(launched) };
+            self.launched.set(Some((launched, session)));
+        }
         self.accept();
         for report in self.reports.borrow_mut().iter_mut() {
             report.stream.set_nonblocking(true).unwrap();
@@ -11504,12 +11536,32 @@ impl ExitOrder {
         }
     }
 
+    /// Record whether the run had a session of its own, apart from the one the
+    /// launched `umbra` leads, and refuse a run that did.
+    fn check_session(&self) {
+        let (launched, session) = self.launched.get().expect("exit order: no sample");
+        let providers: Vec<i32> = self.reports.borrow().iter().map(|r| r.session).collect();
+        let separate = providers.iter().any(|sid| *sid > 0 && *sid != launched);
+        let read = providers.iter().any(|sid| *sid > 0);
+        println!(
+            "routed: run session separate={} launched={launched} session={session} providers={providers:?}",
+            match (separate, read) {
+                (true, _) => "yes",
+                (false, true) => "no",
+                (false, false) => "unread",
+            }
+        );
+        assert_eq!(session, launched, "exit order: umbra leads no session");
+        assert!(!separate, "exit order: the run had a separate session");
+    }
+
     /// Judge the order before any other check. A missed order, a build without
     /// the reports or a lost report is a failure of its own: never a pass, and
     /// never the parent PID 1 failure.
     fn finish(&self, stderr: &str) {
         use std::io::Read;
         self.accept();
+        self.check_session();
         assert!(!stderr.contains("exit order:"), "{stderr}");
         let mut reports = self.reports.borrow_mut();
         assert_eq!(reports.len(), 2, "exit order: one report per provider");
