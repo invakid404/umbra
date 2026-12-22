@@ -51,6 +51,7 @@ pub(crate) mod client_counts {
             c.set(v);
         });
     }
+    #[cfg(feature = "test-park-order")]
     pub(crate) fn take() -> [u64; 6] {
         C.with(|c| c.replace([0; 6]))
     }
@@ -1190,7 +1191,7 @@ impl Rsp {
         (Self::test_on_stream(stream), peer)
     }
     /// Test-only: end an outstanding interrupt as if its stop had been consumed.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-park-order"))]
     pub(crate) fn test_clear_interrupt(&mut self) {
         self.interrupt = None;
     }

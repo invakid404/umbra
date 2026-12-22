@@ -2428,11 +2428,10 @@ pub(super) mod routed {
                             .filter(|r| r.starts_with('P'))
                             .count()
                             > 1;
-                    let reply = if m == 1
-                        && (body.starts_with("g;thread:") || body.starts_with('p'))
+                    let reply = if (m == 1
+                        && (body.starts_with("g;thread:") || body.starts_with('p')))
+                        || failed_write
                     {
-                        Some("E01".into())
-                    } else if failed_write {
                         Some("E01".into())
                     } else if body.starts_with("g;thread:") {
                         Some(if full_read_supported {
@@ -2643,7 +2642,7 @@ pub(super) mod routed {
     fn call_floor_complete_stop_packet_answer() {
         let c = floor_case(
             true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
+            |v| floor_stop(v, complete),
             false,
             false,
             |_, _| false,
@@ -2664,13 +2663,7 @@ pub(super) mod routed {
     }
     #[test]
     fn call_floor_complete_stop_packet_refusal() {
-        let c = floor_case(
-            true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
-            false,
-            true,
-            |_, _| false,
-        );
+        let c = floor_case(true, |v| floor_stop(v, complete), false, true, |_, _| false);
         floor_report("call_floor_complete_stop_packet_refusal", &c);
         assert_eq!(
             (c.count("g;thread:"), c.count("p")),
@@ -2690,13 +2683,7 @@ pub(super) mod routed {
     }
     #[test]
     fn call_floor_complete_stop_packet_full_read_supported() {
-        let c = floor_case(
-            true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
-            true,
-            false,
-            |_, _| false,
-        );
+        let c = floor_case(true, |v| floor_stop(v, complete), true, false, |_, _| false);
         floor_report("call_floor_complete_stop_packet_full_read_supported", &c);
         assert_eq!(
             c.count("g;thread:"),
@@ -2797,7 +2784,7 @@ pub(super) mod routed {
             |v| {
                 let mut w = v.to_vec();
                 w[5] ^= 0xff;
-                floor_stop(&w, |i, h| complete(i, h))
+                floor_stop(&w, complete)
             },
             false,
             false,
@@ -2827,7 +2814,7 @@ pub(super) mod routed {
         let c = floor_case_with(
             mode,
             true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
+            |v| floor_stop(v, complete),
             false,
             false,
             move |b, thread| {
@@ -2933,7 +2920,7 @@ pub(super) mod routed {
     fn call_floor_sibling_reads_as_master() {
         let c = floor_case(
             true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
+            |v| floor_stop(v, complete),
             false,
             false,
             |b, thread| {
@@ -2957,7 +2944,7 @@ pub(super) mod routed {
     fn call_floor_partial_stop_after_complete_reads_as_master() {
         let c = floor_case(
             true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
+            |v| floor_stop(v, complete),
             false,
             false,
             |b, thread| {
@@ -3003,7 +2990,7 @@ pub(super) mod routed {
         let c = floor_case_with(
             mode,
             true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
+            |v| floor_stop(v, complete),
             false,
             false,
             move |b, thread| {
@@ -3044,7 +3031,7 @@ pub(super) mod routed {
         let c = floor_case_with(
             mode,
             true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
+            |v| floor_stop(v, complete),
             false,
             false,
             move |b, thread| {
@@ -3078,7 +3065,7 @@ pub(super) mod routed {
     fn call_floor_interrupt_then_cleared_reads_as_master() {
         let c = floor_case(
             true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
+            |v| floor_stop(v, complete),
             false,
             false,
             |b, thread| {
@@ -3107,7 +3094,7 @@ pub(super) mod routed {
         // resume's entry check must read the thread.
         let c = floor_case(
             true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
+            |v| floor_stop(v, complete),
             false,
             false,
             |b, thread| {
@@ -3257,7 +3244,7 @@ pub(super) mod routed {
         saved: (usize, usize),
         scenario: FloorScenario,
     ) {
-        let complete_stop = floor_stop(values, |i, h| complete(i, h));
+        let complete_stop = floor_stop(values, complete);
         let (r, rlog) = floor_drive(
             &format!("T{signal}{}", &complete_stop[3..]),
             values,
@@ -3302,10 +3289,6 @@ pub(super) mod routed {
         );
         floor_client_agrees(&r);
         floor_client_agrees(&m);
-    }
-    fn floor_complete(signal: &str) -> String {
-        let s = floor_stop(&floor_values(3, false), |i, h| complete(i, h));
-        format!("T{signal}{}", &s[3..])
     }
     fn floor_answer_regs(b: &mut MacosTraceBackend, thread: ThreadId, carry: bool) -> RegisterSet {
         let _ = b;
@@ -3459,7 +3442,7 @@ pub(super) mod routed {
             (1, 34),
             |b, thread, _, log, _first| {
                 let token = b.events.iter().find_map(|e| match e {
-                    TraceEvent::Signal { token, .. } => Some(token.clone()),
+                    TraceEvent::Signal { token, .. } => Some(*token),
                     _ => None,
                 });
                 log.push(format!("token present: {}", token.is_some()));
@@ -3823,7 +3806,7 @@ pub(super) mod routed {
             cwire.len(),
             mwire.len()
         );
-        for l in clog.iter().chain(cwire.iter().map(|w| w)) {
+        for l in clog.iter().chain(cwire.iter()) {
             eprintln!(
                 "routed: {name} log {}",
                 l.chars().take(140).collect::<String>()
@@ -3988,7 +3971,7 @@ pub(super) mod routed {
     fn call_floor_not_routed_reads_as_master() {
         let c = floor_case(
             false,
-            |v| floor_stop(v, |i, h| complete(i, h)),
+            |v| floor_stop(v, complete),
             false,
             false,
             |_, _| false,
@@ -4016,7 +3999,7 @@ pub(super) mod routed {
     fn call_floor_interrupt_clears_stop_values() {
         let c = floor_case(
             true,
-            |v| floor_stop(v, |i, h| complete(i, h)),
+            |v| floor_stop(v, complete),
             false,
             false,
             |b, thread| {
