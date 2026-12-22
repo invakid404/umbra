@@ -197,6 +197,13 @@ The staged order is fixed, and each stage's failure decides what may be released
    Complete before releasing writer authority. The unarmed path retains
    `finish_run` and its completion record.
 
+Before a routed worker ends itself, because its run owner was abandoned or arming
+failed, it makes one attempt to stop and collect its idle storage and journal
+providers. Both share one 100 ms ceiling, never past the guardian's cutoff. A
+provider with a request outstanding, a pending writer release for example, is left
+to finish. Local development and mounted runs make no such attempt, and no code in
+the worker runs when something else ends it.
+
 When the worker ends abruptly in a dedicated guardian session, the guardian
 first collects its managed children, then applies the existing session drain and
 sweep to ordinary journal and storage clients. Their sweep outcome is separate

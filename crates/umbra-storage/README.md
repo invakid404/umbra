@@ -63,7 +63,10 @@ mutations. Close surfaces persistence failures and must not silently discard an
 active writer lease.
 
 Writer authority is distinct from managed process custody. These methods do not
-collect processes or validate a managed cleanup proof. The managed supervisor and
+collect processes or validate a managed cleanup proof. The exception is
+`stop_provider`, which does nothing by default. The provider client uses it to stop
+and collect its own provider process, only while no request is outstanding, for a
+caller about to exit without destructors. It establishes no cleanup proof either. The managed supervisor and
 namespace owner must establish quiescence and durable custody completion before
 requesting release; a storage reply alone cannot establish those facts.
 

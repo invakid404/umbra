@@ -25,8 +25,13 @@ pub trait Journal: Send {
     ) -> Result<Box<dyn Iterator<Item = Result<JournalRecord>> + Send + '_>>;
     fn write_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<CheckpointId>;
     fn close(&mut self) -> Result<()>;
+    fn stop_provider(&mut self, _ceiling: std::time::Instant) {}
 }
 ```
+
+`stop_provider` does nothing by default. The provider client uses it to stop and
+collect its own provider process, only while no request is outstanding, for a caller
+about to exit without destructors. It neither flushes nor closes the journal.
 
 Construct an implementation outside the trait and inject it as `Box<dyn Journal>`.
 One owner orders calls. An iterator borrows the session; dropping it must release
