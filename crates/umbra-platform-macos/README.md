@@ -366,7 +366,7 @@ Probe controls are listed under [Provider binary](#provider-binary).
   a passing alternate arm; the backend never calls this public seam.
 <!-- /memoria:section -->
 
-<!-- memoria:section id="shipped-mechanisms" files="src/interpose.rs src/rsp.rs src/native.rs src/native/script.rs src/abi.rs src/cache.rs" guidance="../../docs/guides/reviewing-syscall-coverage.md" -->
+<!-- memoria:section id="shipped-mechanisms" files="src/interpose.rs src/channel.rs src/rsp.rs src/native.rs src/native/script.rs src/abi.rs src/cache.rs" guidance="../../docs/guides/reviewing-syscall-coverage.md" -->
 ## Shipped mechanisms
 
 The M1 mechanisms named in the tracker spec are all present:
@@ -493,8 +493,9 @@ The M1 mechanisms named in the tracker spec are all present:
    spawn still rely on the caller passing it. A missing mapping stops the run.
    `LaunchPolicy::descriptor_limit` fences `RLIMIT_NOFILE` soft *and* hard before
    the exec. The library ships **inert** and is switched on by
-   `Session::arm_interposer`, which writes its `__DATA,__umbra_arm` control block
-   after `install_image` has breakpointed its traps — it has no constructor and
+   `Session::arm_interposer`, which writes its 40-byte `__DATA,__umbra_arm` control
+   block (magic, floor, slot page, bell page, process id; the last three stay zero
+   without a read channel) after `install_image` has breakpointed its traps — it has no constructor and
    reads no environment. Its public `fcntl` shim selects `F_GETFD`, `F_GETPATH` and
    `F_GETLK` on armed routed descriptors. On low aliases it also reads the
    integer argument for `F_SETFD`. Only the close-on-exec bit is supported.
@@ -534,7 +535,9 @@ The M1 mechanisms named in the tracker spec are all present:
     the load address in the child's own image list instead of running it to
     `main` — a forked child is past `main` and never reaches it again — and
     skips `arm_interposer`, whose zero-block precondition stays strict rather
-    than being relaxed for this path. Both halves are required and the first is
+    than being relaxed for this path. The copied block still names the parent's
+    slot page, which the child does not have: the interposer compares the process
+    id there and sends the child's reads to the stop path. Both halves are required and the first is
     the safety-critical one: running the child to an entry point it cannot reach
     resumed it with nothing breakpointed, so it executed **unmediated** until its
     first routed call became an `svc` the kernel does not know and took `SIGSYS`.
@@ -699,6 +702,53 @@ The M1 mechanisms named in the tracker spec are all present:
     alive in its new session remains untested. No test injects a rejected handshake reply;
     every real connection exercises the `OK` path. Other detach
     routes inside debugserver are unaudited (#200).
+### Routed sequential reads
+
+A sequential `read` of a routed descriptor does not stop the program (#564). When
+`Session::arm_interposer` arms a fresh image of a routed group, it first shares two
+pages with it (`channel.rs`): a slot page of that image and one bell page for the
+run. The interposer's `read` claims one of 64 slots, publishes its request, changes
+the bell and sleeps on the slot's word. One service thread turns the bell into a byte
+on a pipe, which the event thread polls beside its helper connections. The event
+thread accepts the request and queues an ordinary call entry, so the supervisor and
+the overlay handle it as before. `copyout_read` writes the bytes through the task
+port, one write per page, and the call's second resume answers the slot.
+
+The stop path stays for everything else. A read also uses it when:
+
+- there is no page: a forked child, or an image whose setup failed at any step;
+- the page is closed, or all 64 slots are taken;
+- its thread runs inside a return window or a child handler, which must not wait
+  for the window it holds open;
+- its destination is not mapped, so that the answer of #126 stands.
+
+A stopped read's bytes also take the task port. Its register writes and the continue are
+then the only packets, where the bytes and their register reads took 74 exchanges.
+
+These rules keep the order the supervisor relies on:
+
+- **No request is accepted while a call of any process in the run is between its
+  entry and its return.** It stays published, and `LiveSession::go` or an exit has
+  the pages looked at again. A program whose child handler waits for another
+  process's routed read therefore waits for good, like the handler case under
+  [Session lifetime](#session-lifetime-and-supervisor-loss) (#242).
+- **`LiveSession::go` sends every packet that lets a process run.** It sets first
+  whether the image's readers may publish.
+- **A slot changes owner only by compare-and-swap.** Close marks the page, then
+  retires each slot not yet accepted through its own word and wakes it. Accepted
+  work is answered once.
+- An accepted read belongs to one task, image, thread and slot. All are matched
+  before the copy, the register change, the resume and the answer.
+
+At a protected page the read fails with errno 14 and nothing is written at or past
+that page. Native can leave up to 15 bytes fewer just before it, because of its own
+copy steps; the routed read leaves the whole prefix. If the program removes the
+destination after its read was accepted, the read also fails with errno 14. If the
+process ends during the copy, no answer is sent.
+
+Signals wait from the claim to the answer. A handler runs when the read returns, as
+for a native read of a regular file. The pages use no descriptor of the program, so
+the numbers it sees do not change.
 <!-- /memoria:section -->
 
 <!-- memoria:section id="what-interception-does-not-cover" files="src/abi.rs src/interpose.rs src/native.rs" guidance="../../docs/guides/reviewing-syscall-coverage.md" -->
@@ -829,7 +879,8 @@ a later bulk call can use the same listed identities and file link counts.
 Routed opens and listings still trap on every call. The overlay can skip
 repeated checks for absent store names and clear whiteout markers without
 skipping device selection or the directory binding check.
-Every sequential read still traps and binds its own buffer. Only the overlay
+Every sequential read still reaches the supervisor and binds its own buffer,
+through a slot or a trap. Only the overlay
 can reuse the previous negative store lookup; the process never receives a
 host descriptor for a base file.
 

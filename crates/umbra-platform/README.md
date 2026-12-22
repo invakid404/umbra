@@ -22,6 +22,7 @@ pub trait TraceBackend {
     fn read_memory(&mut self, task: TaskId, address: u64, out: &mut [u8]) -> Result<()>;
     fn write_memory(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<()>;
     fn copyout_memory(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<()>;
+    fn copyout_read(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<ReadCopy>;
     fn registers(&mut self, thread: ThreadId) -> Result<RegisterSet>;
     fn set_registers(&mut self, thread: ThreadId, regs: &RegisterSet) -> Result<()>;
     fn resume(&mut self, command: ResumeCommand) -> Result<()>;
@@ -301,6 +302,13 @@ rewrite a stopped call. The default refuses with `UnsupportedCapability`;
 backends serving filesystem metadata must explicitly supply protection-respecting
 copyout. The Darwin backend uses Mach
 writes so read-only pages are not made writable by debugger behavior.
+
+`TraceBackend::copyout_read` carries a routed sequential read's bytes. It
+respects protections in the same way, and its typed `ReadCopy` answer says where
+the copy ended: complete, refused by a page after a known number of bytes, not
+mapped, or the task has gone. The supervisor needs that count for the file
+position, so it is never read out of an error's text. The default does one
+`copyout_memory`.
 Routed positional reads use the same checked copy. The reserved seek and
 pread requests use opcodes 9 and 10. Only pread has an output buffer; its
 fourth argument is the explicit signed file offset. The supervisor handles
