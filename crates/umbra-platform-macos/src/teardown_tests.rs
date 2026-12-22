@@ -2298,6 +2298,1750 @@ pub(super) mod routed {
         a[0] = 42;
         rsp::hex(&a.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
     }
+
+    // ---- Routed per-call floor: counted requests per answered call (no network) ----
+
+    /// What the scripted helper saw: every request body in order, acknowledgement
+    /// bytes it received, and packets it sent.
+    #[derive(Debug, Default)]
+    struct FloorCounts {
+        requests: Vec<String>,
+        acks_received: usize,
+        packets_sent: usize,
+        /// The client's own counts: sent, received, logical waits, completed exchanges,
+        /// acknowledgements sent, interrupt bytes sent.
+        client: [u64; 6],
+        /// The register values the helper holds when the connection ends.
+        final_values: Vec<u64>,
+    }
+    impl FloorCounts {
+        fn count(&self, prefix: &str) -> usize {
+            self.requests
+                .iter()
+                .filter(|r| r.starts_with(prefix))
+                .count()
+        }
+    }
+    const FLOOR_PC: u64 = 4096;
+    /// x0..x28, fp, lr, sp, pc at 8 bytes and the flags register at 4, as the
+    /// system's helper describes an arm64 thread.
+    fn floor_layout() -> Vec<(usize, usize)> {
+        (0..34)
+            .map(|i| (i * 8, if i == CPSR { 4 } else { 8 }))
+            .collect()
+    }
+    fn floor_values(fd: u64, carry: bool) -> Vec<u64> {
+        let mut v: Vec<u64> = (0..34).map(|i| 0x1000 + i as u64).collect();
+        v[0] = fd;
+        v[16] = 6; // close
+        v[PC] = FLOOR_PC;
+        v[CPSR] = 0x6000_0000 | if carry { 1 << 29 } else { 0 };
+        v
+    }
+    fn floor_hex(v: u64, len: usize) -> String {
+        rsp::hex(&v.to_le_bytes()[..len])
+    }
+    /// A stop packet for thread 7. `fields` picks which register fields it carries
+    /// and how each is written (None leaves a register out).
+    fn floor_stop(values: &[u64], field: impl Fn(usize, String) -> Option<String>) -> String {
+        let layout = floor_layout();
+        let mut s = String::from("T05thread:7;");
+        for i in 0..34 {
+            if let Some(f) = field(i, floor_hex(values[i], layout[i].1)) {
+                s.push_str(&f);
+            }
+        }
+        s
+    }
+    fn floor_frame(body: &str) -> Vec<u8> {
+        let sum = body.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+        format!("${body}#{sum:02x}").into_bytes()
+    }
+    /// The scripted helper: answers each request as it arrives. A full read gets
+    /// `full_read` (empty: unsupported, as the system's helper answers today), a
+    /// single-register read gets the current value, a write is applied and gets OK,
+    /// a continue gets nothing. Ends at end of stream.
+    /// 0 answers as the system's helper; 1 fails reads; 2 fails every register write
+    /// after the first; 3 closes the connection at the next request.
+    type FloorMode = std::sync::Arc<std::sync::atomic::AtomicU8>;
+    fn floor_helper(
+        mut peer: std::os::unix::net::UnixStream,
+        values: Vec<u64>,
+        full_read_supported: bool,
+        mode: FloorMode,
+    ) -> std::thread::JoinHandle<FloorCounts> {
+        std::thread::spawn(move || {
+            let layout = floor_layout();
+            let mut values = values;
+            let mut counts = FloorCounts::default();
+            let mut buf = Vec::new();
+            let mut bytes = [0u8; 4096];
+            loop {
+                let n = match peer.read(&mut bytes) {
+                    Ok(0) | Err(_) => {
+                        counts.final_values = values;
+                        return counts;
+                    }
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&bytes[..n]);
+                loop {
+                    while let Some(&b) = buf.first() {
+                        match b {
+                            b'+' | b'-' => {
+                                counts.acks_received += 1;
+                                buf.remove(0);
+                            }
+                            3 => {
+                                counts.requests.push("!".into());
+                                buf.remove(0);
+                            }
+                            b'$' => break,
+                            _ => {
+                                buf.remove(0);
+                            }
+                        }
+                    }
+                    let Some(end) = buf.iter().position(|b| *b == b'#') else {
+                        break;
+                    };
+                    if buf.len() < end + 3 {
+                        break;
+                    }
+                    let body = String::from_utf8(buf[1..end].to_vec()).unwrap();
+                    buf.drain(..end + 3);
+                    counts.requests.push(body.clone());
+                    let m = mode.load(std::sync::atomic::Ordering::SeqCst);
+                    if m == 3 {
+                        counts.final_values = values;
+                        return counts;
+                    }
+                    if m == 4 {
+                        values[5] ^= 0xff;
+                        mode.store(0, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let failed_write = m == 2
+                        && body.starts_with('P')
+                        && counts
+                            .requests
+                            .iter()
+                            .filter(|r| r.starts_with('P'))
+                            .count()
+                            > 1;
+                    let reply = if m == 1
+                        && (body.starts_with("g;thread:") || body.starts_with('p'))
+                    {
+                        Some("E01".into())
+                    } else if failed_write {
+                        Some("E01".into())
+                    } else if body.starts_with("g;thread:") {
+                        Some(if full_read_supported {
+                            let mut raw = vec![0u8; 34 * 8];
+                            for (i, (off, len)) in layout.iter().enumerate() {
+                                raw[*off..off + len]
+                                    .copy_from_slice(&values[i].to_le_bytes()[..*len]);
+                            }
+                            rsp::hex(&raw)
+                        } else {
+                            String::new()
+                        })
+                    } else if let Some(rest) = body.strip_prefix('p') {
+                        let i = usize::from_str_radix(rest.split(';').next().unwrap(), 16).unwrap();
+                        Some(floor_hex(values[i], layout[i].1))
+                    } else if let Some(rest) = body.strip_prefix('P') {
+                        let (i, v) = rest.split(';').next().unwrap().split_once('=').unwrap();
+                        let i = usize::from_str_radix(i, 16).unwrap();
+                        let mut b = [0u8; 8];
+                        let raw = rsp::unhex(v).unwrap();
+                        b[..raw.len()].copy_from_slice(&raw);
+                        values[i] = u64::from_le_bytes(b);
+                        Some("OK".into())
+                    } else if body.starts_with('z') || body.starts_with('Z') {
+                        Some("OK".to_string())
+                    } else if body == "c" || body.starts_with("vCont") {
+                        None
+                    } else {
+                        Some(String::new())
+                    };
+                    if let Some(reply) = reply {
+                        peer.write_all(&floor_frame(&reply)).unwrap();
+                        counts.packets_sent += 1;
+                    }
+                }
+            }
+        })
+    }
+    /// One answered call through the call stop and resume path: the stop, the
+    /// register write that answers it (success, or a refusal with the carry flag),
+    /// the resume that queues its exit, and the resume that continues the program.
+    /// Returns what the helper saw.
+    fn floor_case(
+        routed: bool,
+        stop: impl FnOnce(&[u64]) -> String,
+        full_read_supported: bool,
+        refusal: bool,
+        between: impl FnOnce(&mut MacosTraceBackend, ThreadId) -> bool,
+    ) -> FloorCounts {
+        floor_case_with(
+            FloorMode::default(),
+            routed,
+            stop,
+            full_read_supported,
+            refusal,
+            between,
+        )
+    }
+    fn floor_case_with(
+        mode: FloorMode,
+        routed: bool,
+        stop: impl FnOnce(&[u64]) -> String,
+        full_read_supported: bool,
+        refusal: bool,
+        between: impl FnOnce(&mut MacosTraceBackend, ThreadId) -> bool,
+    ) -> FloorCounts {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(ours));
+        let values = floor_values(3, refusal);
+        let helper = floor_helper(theirs, values.clone(), full_read_supported, mode);
+        crate::rsp::client_counts::take();
+        let mut b = MacosTraceBackend::default();
+        b.routed_group = routed;
+        let mut s = session(i32::MAX, Rsp::test_on_stream(stream));
+        s.task = Arc::new(Task(0, None, None));
+        s.registers.extend(floor_layout());
+        s.breaks.insert(
+            FLOOR_PC,
+            Breakpoint {
+                original: [1, 16, 0, 212],
+                interposer: false,
+            },
+        );
+        b.sessions.push(s);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.stop(0, stop(&values), false).unwrap();
+            let Some(TraceEvent::SyscallEntry {
+                thread,
+                mut registers,
+                ..
+            }) = b.events.pop_front()
+            else {
+                panic!("routed: no call entry event");
+            };
+            if between(&mut b, thread) {
+                return;
+            }
+            let outcome = if refusal {
+                OperationOutcome::Failure(umbra_core::Errno(9))
+            } else {
+                OperationOutcome::Success { return_value: 0 }
+            };
+            use umbra_platform::SyscallAbi as _;
+            abi::DarwinArm64Abi
+                .emulate_result(
+                    &mut registers,
+                    &EmulatedResult {
+                        outcome,
+                        memory_writes: vec![],
+                    },
+                )
+                .unwrap();
+            b.set_registers(thread, &registers).unwrap();
+            let resume = ResumeCommand {
+                thread,
+                mode: ResumeMode::Syscall,
+                signal: None,
+            };
+            b.resume(resume.clone()).unwrap();
+            assert!(matches!(
+                b.events.pop_front(),
+                Some(TraceEvent::SyscallExit { .. })
+            ));
+            b.resume(resume).unwrap();
+        }));
+        let client = crate::rsp::client_counts::take();
+        for s in &mut b.sessions {
+            s.torn_down = true;
+        }
+        drop(b);
+        let mut counts = helper.join().unwrap();
+        counts.client = client;
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        counts
+    }
+    fn floor_report(name: &str, c: &FloorCounts) {
+        eprintln!(
+            "routed: {name} full_reads={} single_reads={} writes={} continues={} interrupts={} other={} requests={} helper_packets={} acks_received={} client_sent={} client_received={} client_waits={} client_completed={} client_acks_sent={} client_interrupts={}",
+            c.count("g;thread:"),
+            c.count("p"),
+            c.count("P"),
+            c.requests.iter().filter(|r| *r == "c" || r.starts_with("vCont")).count(),
+            c.count("!"),
+            c.requests.iter().filter(|r| !["g", "p", "P", "c", "vCont", "!"].iter().any(|p| r.starts_with(p))).count(),
+            c.requests.len(),
+            c.packets_sent,
+            c.acks_received,
+            c.client[0], c.client[1], c.client[2], c.client[3], c.client[4], c.client[5],
+        );
+    }
+    /// The client and the helper agree: every packet the client sent arrived, every
+    /// reply the helper sent was received, completed and waited for once.
+    fn floor_client_agrees(c: &FloorCounts) {
+        let packets = c.requests.iter().filter(|r| *r != "!").count() as u64;
+        assert_eq!(
+            c.client[0], packets,
+            "routed: client packets sent vs helper requests"
+        );
+        assert_eq!(
+            c.client[1], c.packets_sent as u64,
+            "routed: client packets received vs helper replies"
+        );
+        assert_eq!(
+            c.client[3], c.packets_sent as u64,
+            "routed: completed exchanges vs helper replies"
+        );
+        assert_eq!(
+            c.client[2], c.client[3],
+            "routed: a logical wait without a completed exchange"
+        );
+        assert_eq!(
+            (c.client[4], c.acks_received),
+            (0, 0),
+            "routed: acknowledgements"
+        );
+    }
+    /// A reduced call: only `writes` register writes are exchanged, then one continue.
+    fn floor_reduced(c: &FloorCounts, writes: u64) {
+        floor_client_agrees(c);
+        assert_eq!(
+            c.client,
+            [writes + 1, writes, writes, writes, 0, 0],
+            "routed: sent, received, waits, completed, acks, interrupts"
+        );
+        assert_eq!(c.packets_sent as u64, writes);
+        floor_ends_with_one_continue(c);
+    }
+    /// Asserts the call ended with exactly one continue, sent last.
+    fn floor_ends_with_one_continue(c: &FloorCounts) {
+        let continues = c
+            .requests
+            .iter()
+            .filter(|r| *r == "c" || r.starts_with("vCont"))
+            .count();
+        assert_eq!(continues, 1, "routed: continues {:?}", c.requests);
+        assert!(
+            matches!(c.requests.last().map(String::as_str), Some("c")),
+            "routed: trailing requests after the continue"
+        );
+    }
+    fn complete(i: usize, hex: String) -> Option<String> {
+        Some(format!("{i:02x}:{hex};"))
+    }
+
+    #[test]
+    fn call_floor_complete_stop_packet_answer() {
+        let c = floor_case(
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            false,
+            |_, _| false,
+        );
+        floor_report("call_floor_complete_stop_packet_answer", &c);
+        assert_eq!(
+            (c.count("g;thread:"), c.count("p")),
+            (0, 0),
+            "routed: register reads asked of the helper on an answered call"
+        );
+        assert_eq!(c.count("P"), 3, "routed: x0, flags and PC change");
+        assert_eq!(c.requests.len(), 4);
+        assert_eq!(c.packets_sent, 3);
+        assert_eq!(c.acks_received, 0);
+        floor_ends_with_one_continue(&c);
+        floor_reduced(&c, 3);
+        eprintln!("routed: call_floor_complete_stop_packet_answer verified");
+    }
+    #[test]
+    fn call_floor_complete_stop_packet_refusal() {
+        let c = floor_case(
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            true,
+            |_, _| false,
+        );
+        floor_report("call_floor_complete_stop_packet_refusal", &c);
+        assert_eq!(
+            (c.count("g;thread:"), c.count("p")),
+            (0, 0),
+            "routed: register reads asked of the helper on a refused call"
+        );
+        assert_eq!(
+            c.count("P"),
+            2,
+            "routed: x0 and PC change; the carry was already set"
+        );
+        assert_eq!(c.requests.len(), 3);
+        assert_eq!(c.acks_received, 0);
+        floor_ends_with_one_continue(&c);
+        floor_reduced(&c, 2);
+        eprintln!("routed: call_floor_complete_stop_packet_refusal verified");
+    }
+    #[test]
+    fn call_floor_complete_stop_packet_full_read_supported() {
+        let c = floor_case(
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            true,
+            false,
+            |_, _| false,
+        );
+        floor_report("call_floor_complete_stop_packet_full_read_supported", &c);
+        assert_eq!(
+            c.count("g;thread:"),
+            0,
+            "routed: full reads asked of the helper on an answered call"
+        );
+        assert_eq!(c.count("P"), 3);
+        floor_ends_with_one_continue(&c);
+        floor_reduced(&c, 3);
+        eprintln!("routed: call_floor_complete_stop_packet_full_read_supported verified");
+    }
+    /// Guards: every case the stop values do not cover reads exactly as master.
+    fn reads_as_master(name: &str, c: &FloorCounts, full_read_supported: bool) {
+        floor_report(name, c);
+        assert_eq!(
+            c.count("g;thread:"),
+            3,
+            "routed: master reads at the stop, before the write and at resume"
+        );
+        assert_eq!(c.count("p"), if full_read_supported { 0 } else { 3 * 34 });
+        assert_eq!(c.count("P"), 3);
+        floor_ends_with_one_continue(c);
+        floor_client_agrees(c);
+    }
+    #[test]
+    fn call_floor_partial_stop_packet_reads_as_master() {
+        let c = floor_case(
+            true,
+            |v| floor_stop(v, |i, h| (i != CPSR).then(|| complete(i, h)).flatten()),
+            false,
+            false,
+            |_, _| false,
+        );
+        reads_as_master("call_floor_partial_stop_packet_reads_as_master", &c, false);
+        eprintln!("routed: call_floor_partial_stop_packet_reads_as_master verified");
+    }
+
+    fn floor_regs(values: &[u64]) -> RegisterSet {
+        let mut r = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
+        for (i, v) in values.iter().enumerate() {
+            set(&mut r, i, *v).unwrap();
+        }
+        r
+    }
+    /// Requests after the last one matching `mark` (or after the start).
+    fn floor_after<'a>(c: &'a FloorCounts, mark: &str) -> &'a [String] {
+        let at = c
+            .requests
+            .iter()
+            .rposition(|r| r.starts_with(mark))
+            .map_or(0, |i| i + 1);
+        &c.requests[at..]
+    }
+    fn floor_reads_in(rs: &[String], thread: &str) -> (usize, usize) {
+        (
+            rs.iter()
+                .filter(|r| r.starts_with("g;thread:") && r.ends_with(&format!("thread:{thread};")))
+                .count(),
+            rs.iter()
+                .filter(|r| r.starts_with('p') && r.ends_with(&format!("thread:{thread};")))
+                .count(),
+        )
+    }
+    /// Answer the call the stop reported and continue it, as `floor_case` does.
+    fn floor_answer(b: &mut MacosTraceBackend, thread: ThreadId, registers: &mut RegisterSet) {
+        use umbra_platform::SyscallAbi as _;
+        abi::DarwinArm64Abi
+            .emulate_result(
+                registers,
+                &EmulatedResult {
+                    outcome: OperationOutcome::Success { return_value: 0 },
+                    memory_writes: vec![],
+                },
+            )
+            .unwrap();
+        b.set_registers(thread, registers).unwrap();
+        let resume = ResumeCommand {
+            thread,
+            mode: ResumeMode::Syscall,
+            signal: None,
+        };
+        b.resume(resume.clone()).unwrap();
+        assert!(matches!(
+            b.events.pop_front(),
+            Some(TraceEvent::SyscallExit { .. })
+        ));
+        b.resume(resume).unwrap();
+    }
+
+    #[test]
+    fn call_floor_explicit_read_after_complete_stop_is_fresh() {
+        // The stop carried x5 one value; the thread now holds another. The explicit
+        // control read (the held-stat recheck, the address-fault health check) must
+        // report the thread's value, so a changed stop is still refused.
+        let helper_x5 = floor_values(3, false)[5];
+        let c = floor_case(
+            true,
+            |v| {
+                let mut w = v.to_vec();
+                w[5] ^= 0xff;
+                floor_stop(&w, |i, h| complete(i, h))
+            },
+            false,
+            false,
+            |b, thread| {
+                let r = b.registers(thread).unwrap();
+                assert_eq!(
+                    get(&r, 5).unwrap(),
+                    helper_x5,
+                    "routed: the explicit read reported the stop's value"
+                );
+                true
+            },
+        );
+        floor_report("call_floor_explicit_read_after_complete_stop_is_fresh", &c);
+        assert_eq!(
+            floor_reads_in(&c.requests[c.requests.len() - 35..], "7"),
+            (1, 34),
+            "routed: the explicit read asks the helper"
+        );
+        floor_client_agrees(&c);
+        eprintln!("routed: call_floor_explicit_read_after_complete_stop_is_fresh verified");
+    }
+    #[test]
+    fn call_floor_explicit_read_failure_is_reported() {
+        let mode = FloorMode::default();
+        let m = mode.clone();
+        let c = floor_case_with(
+            mode,
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            false,
+            move |b, thread| {
+                m.store(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    b.registers(thread).is_err(),
+                    "routed: a failed explicit read must not be answered from the stop"
+                );
+                true
+            },
+        );
+        floor_report("call_floor_explicit_read_failure_is_reported", &c);
+        assert_eq!(c.requests.last().map(String::as_str), Some("g;thread:7;"));
+        eprintln!("routed: call_floor_explicit_read_failure_is_reported verified");
+    }
+    #[test]
+    fn call_floor_ambiguous_case_reads_as_master() {
+        // 0a and 0A name the same register.
+        let c = floor_case(
+            true,
+            |v| {
+                floor_stop(v, |i, h| {
+                    complete(i, h).map(|f| {
+                        if i == 10 {
+                            format!("{f}0A:{};", floor_hex(1, 8))
+                        } else {
+                            f
+                        }
+                    })
+                })
+            },
+            false,
+            false,
+            |_, _| false,
+        );
+        reads_as_master("call_floor_ambiguous_case_reads_as_master", &c, false);
+        eprintln!("routed: call_floor_ambiguous_case_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_ambiguous_width_reads_as_master() {
+        // 0 and 00 name the same register.
+        let c = floor_case(
+            true,
+            |v| {
+                floor_stop(v, |i, h| {
+                    complete(i, h).map(|f| {
+                        if i == 0 {
+                            format!("0:{};{f}", floor_hex(9, 8))
+                        } else {
+                            f
+                        }
+                    })
+                })
+            },
+            false,
+            false,
+            |_, _| false,
+        );
+        reads_as_master("call_floor_ambiguous_width_reads_as_master", &c, false);
+        eprintln!("routed: call_floor_ambiguous_width_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_signed_key_reads_as_master() {
+        let c = floor_case(
+            true,
+            |v| {
+                floor_stop(v, |i, h| {
+                    if i == 1 {
+                        Some(format!("+1:{h};"))
+                    } else {
+                        complete(i, h)
+                    }
+                })
+            },
+            false,
+            false,
+            |_, _| false,
+        );
+        reads_as_master("call_floor_signed_key_reads_as_master", &c, false);
+        eprintln!("routed: call_floor_signed_key_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_signed_value_reads_as_master() {
+        let c = floor_case(
+            true,
+            |v| {
+                floor_stop(v, |i, h| {
+                    if i == 1 {
+                        Some(format!("01:+{};", &h[1..]))
+                    } else {
+                        complete(i, h)
+                    }
+                })
+            },
+            false,
+            false,
+            |_, _| false,
+        );
+        reads_as_master("call_floor_signed_value_reads_as_master", &c, false);
+        eprintln!("routed: call_floor_signed_value_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_sibling_reads_as_master() {
+        let c = floor_case(
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            false,
+            |b, thread| {
+                let sibling = tid(8, thread.0.generation);
+                b.sessions[0].entry.insert(sibling, FLOOR_PC);
+                b.set_registers(sibling, &floor_regs(&floor_values(3, false)))
+                    .unwrap();
+                true
+            },
+        );
+        floor_report("call_floor_sibling_reads_as_master", &c);
+        assert_eq!(
+            floor_reads_in(&c.requests, "8"),
+            (1, 34),
+            "routed: a sibling's register write reads the sibling"
+        );
+        floor_client_agrees(&c);
+        eprintln!("routed: call_floor_sibling_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_partial_stop_after_complete_reads_as_master() {
+        let c = floor_case(
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            false,
+            |b, thread| {
+                let mut regs = floor_regs(&floor_values(3, false));
+                floor_answer(b, thread, &mut regs);
+                // The same thread stops again; this stop leaves x5 out.
+                let mut next = floor_values(3, false);
+                next[PC] += 4;
+                b.sessions[0].breaks.insert(
+                    next[PC],
+                    Breakpoint {
+                        original: [1, 16, 0, 212],
+                        interposer: false,
+                    },
+                );
+                b.stop(
+                    0,
+                    floor_stop(&next, |i, h| if i == 5 { None } else { complete(i, h) }),
+                    false,
+                )
+                .unwrap();
+                let Some(TraceEvent::SyscallEntry { thread, .. }) = b.events.pop_front() else {
+                    panic!("routed: no second call entry event");
+                };
+                b.set_registers(thread, &floor_regs(&next)).unwrap();
+                true
+            },
+        );
+        floor_report("call_floor_partial_stop_after_complete_reads_as_master", &c);
+        let second = floor_after(&c, "c");
+        assert_eq!(
+            floor_reads_in(second, "7"),
+            (2, 68),
+            "routed: after a partial stop, the stop and the write read as master"
+        );
+        floor_client_agrees(&c);
+        eprintln!("routed: call_floor_partial_stop_after_complete_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_partially_failed_write_reads_as_master() {
+        let mode = FloorMode::default();
+        let m = mode.clone();
+        let c = floor_case_with(
+            mode,
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            false,
+            move |b, thread| {
+                m.store(2, std::sync::atomic::Ordering::SeqCst);
+                let mut regs = floor_regs(&floor_values(3, false));
+                use umbra_platform::SyscallAbi as _;
+                abi::DarwinArm64Abi
+                    .emulate_result(
+                        &mut regs,
+                        &EmulatedResult {
+                            outcome: OperationOutcome::Success { return_value: 0 },
+                            memory_writes: vec![],
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    b.set_registers(thread, &regs).is_err(),
+                    "routed: the second write fails"
+                );
+                m.store(0, std::sync::atomic::Ordering::SeqCst);
+                let _ = b.set_registers(thread, &regs);
+                true
+            },
+        );
+        floor_report("call_floor_partially_failed_write_reads_as_master", &c);
+        let first_p = c.requests.iter().position(|r| r.starts_with('P')).unwrap();
+        assert_eq!(
+            floor_reads_in(&c.requests[first_p..], "7"),
+            (1, 34),
+            "routed: after a partially failed write the next write reads as master"
+        );
+        eprintln!("routed: call_floor_partially_failed_write_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_lost_control_fails_the_call() {
+        let mode = FloorMode::default();
+        let m = mode.clone();
+        let c = floor_case_with(
+            mode,
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            false,
+            move |b, thread| {
+                m.store(3, std::sync::atomic::Ordering::SeqCst);
+                let mut regs = floor_regs(&floor_values(3, false));
+                use umbra_platform::SyscallAbi as _;
+                abi::DarwinArm64Abi
+                    .emulate_result(
+                        &mut regs,
+                        &EmulatedResult {
+                            outcome: OperationOutcome::Success { return_value: 0 },
+                            memory_writes: vec![],
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    b.set_registers(thread, &regs).is_err(),
+                    "routed: the answer is not reported written"
+                );
+                assert!(
+                    b.registers(thread).is_err(),
+                    "routed: no read is answered from the stop after control is lost"
+                );
+                true
+            },
+        );
+        floor_report("call_floor_lost_control_fails_the_call", &c);
+        eprintln!("routed: call_floor_lost_control_fails_the_call verified");
+    }
+    #[test]
+    fn call_floor_interrupt_then_cleared_reads_as_master() {
+        let c = floor_case(
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            false,
+            |b, thread| {
+                b.sessions[0]
+                    .rsp
+                    .interrupt_until(crate::clock::now() + Duration::from_secs(1))
+                    .unwrap();
+                b.sessions[0].rsp.test_clear_interrupt();
+                b.set_registers(thread, &floor_regs(&floor_values(3, false)))
+                    .unwrap();
+                true
+            },
+        );
+        floor_report("call_floor_interrupt_then_cleared_reads_as_master", &c);
+        let after = floor_after(&c, "!");
+        assert_eq!(
+            floor_reads_in(after, "7"),
+            (1, 34),
+            "routed: once the interrupt has cleared, the stop's values are gone"
+        );
+        eprintln!("routed: call_floor_interrupt_then_cleared_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_other_write_shape_reads_as_master() {
+        // A register write that is not an answer (here x1 changes, PC does not):
+        // resume's entry check must read the thread.
+        let c = floor_case(
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            false,
+            |b, thread| {
+                let mut v = floor_values(3, false);
+                v[1] ^= 0x10;
+                b.set_registers(thread, &floor_regs(&v)).unwrap();
+                let _ = b.resume(ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Syscall,
+                    signal: None,
+                });
+                true
+            },
+        );
+        floor_report("call_floor_other_write_shape_reads_as_master", &c);
+        let after = floor_after(&c, "P");
+        assert_eq!(floor_reads_in(after, "7"), (2, 68), "routed: after another write shape, both of resume's reads ask the helper, as on master");
+        eprintln!("routed: call_floor_other_write_shape_reads_as_master verified");
+    }
+
+    type FloorScenario =
+        fn(&mut MacosTraceBackend, ThreadId, &FloorMode, &mut Vec<String>, &[TraceEvent]);
+    /// One stop and a scenario after it, logging every result and event.
+    fn floor_drive(
+        stop: &str,
+        values: &[u64],
+        at_break: bool,
+        child: bool,
+        scenario: FloorScenario,
+    ) -> (FloorCounts, Vec<String>) {
+        let mode = FloorMode::default();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(ours));
+        let helper = floor_helper(theirs, values.to_vec(), false, mode.clone());
+        crate::rsp::client_counts::take();
+        let mut b = MacosTraceBackend::default();
+        b.routed_group = true;
+        let mut s = session(i32::MAX, Rsp::test_on_stream(stream));
+        s.task = Arc::new(Task(0, None, None));
+        s.registers.extend(floor_layout());
+        if at_break {
+            s.breaks.insert(
+                FLOOR_PC,
+                Breakpoint {
+                    original: [1, 16, 0, 212],
+                    interposer: false,
+                },
+            );
+        }
+        b.sessions.push(s);
+        // A child whose helper stays silent: no exit is ready, so a WNOHANG wait is answered directly.
+        let mut _child_peer = None;
+        if child {
+            let (c_ours, c_theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let c_stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(c_ours));
+            let mut c = session(i32::MAX - 1, Rsp::test_on_stream(c_stream));
+            c.task = Arc::new(Task(0, None, None));
+            c.parent = Some(0);
+            b.sessions.push(c);
+            _child_peer = Some(c_theirs);
+        }
+        let mut log = Vec::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let r = b.stop(0, stop.to_string(), FLOOR_INTERRUPTED.with(|c| c.get()));
+            log.push(format!(
+                "stop: {:?}",
+                r.as_ref().map(|_| ()).map_err(|e| e.to_string())
+            ));
+            let first: Vec<_> = b.events.drain(..).collect();
+            log.push(format!("events: {first:?}"));
+            // Keep a signal event queued: delivery needs its token. Pass the others to the scenario.
+            let (signals, others): (Vec<_>, Vec<_>) = first
+                .into_iter()
+                .partition(|e| matches!(e, TraceEvent::Signal { .. }));
+            b.events.extend(signals);
+            let thread = b.sessions[0].thread;
+            scenario(&mut b, thread, &mode, &mut log, &others);
+            log.push(format!(
+                "events at end: {:?}",
+                b.events.drain(..).collect::<Vec<_>>()
+            ));
+        }));
+        let client = crate::rsp::client_counts::take();
+        for s in &mut b.sessions {
+            s.torn_down = true;
+        }
+        drop(b);
+        let mut counts = helper.join().unwrap();
+        counts.client = client;
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        (counts, log)
+    }
+    fn floor_log<T: std::fmt::Debug>(log: &mut Vec<String>, what: &str, r: Result<T>) {
+        log.push(format!("{what}: {:?}", r.map_err(|e| e.to_string())));
+    }
+    fn floor_non_reads(c: &FloorCounts) -> Vec<String> {
+        c.requests
+            .iter()
+            .filter(|r| !r.starts_with("g;thread:") && !r.starts_with('p'))
+            .cloned()
+            .collect()
+    }
+    /// The scenario routed and on master's path: same outcome, same order, same registers; the routed
+    /// run saves exactly `saved` (full, single) reads.
+    /// Refusals echo the stop packet, which differs between the two runs by construction.
+    fn floor_without_packet(log: Vec<String>) -> Vec<String> {
+        log.into_iter()
+            .map(|l| match (l.find("stop=T"), l.find(" (errno")) {
+                (Some(a), Some(z)) if a < z => format!("{}stop=<packet>{}", &l[..a], &l[z..]),
+                _ => l,
+            })
+            .collect()
+    }
+    fn floor_same_as_master(
+        name: &str,
+        signal: &str,
+        saved: (usize, usize),
+        scenario: FloorScenario,
+    ) {
+        floor_same_as_master_at(name, signal, true, saved, scenario)
+    }
+    fn floor_same_as_master_at(
+        name: &str,
+        signal: &str,
+        at_break: bool,
+        saved: (usize, usize),
+        scenario: FloorScenario,
+    ) {
+        floor_same_as_master_full(
+            name,
+            signal,
+            &floor_values(3, false),
+            at_break,
+            false,
+            saved,
+            scenario,
+        )
+    }
+    fn floor_same_as_master_full(
+        name: &str,
+        signal: &str,
+        values: &[u64],
+        at_break: bool,
+        child: bool,
+        saved: (usize, usize),
+        scenario: FloorScenario,
+    ) {
+        let complete_stop = floor_stop(values, |i, h| complete(i, h));
+        let (r, rlog) = floor_drive(
+            &format!("T{signal}{}", &complete_stop[3..]),
+            values,
+            at_break,
+            child,
+            scenario,
+        );
+        let (m, mlog) = floor_drive(
+            &format!("T{signal}thread:7;"),
+            values,
+            at_break,
+            child,
+            scenario,
+        );
+        let (rlog, mlog) = (floor_without_packet(rlog), floor_without_packet(mlog));
+        for l in &rlog {
+            eprintln!(
+                "routed: {name} log {}",
+                l.chars().take(150).collect::<String>()
+            );
+        }
+        floor_report(name, &r);
+        floor_report(&format!("{name}_master"), &m);
+        assert_eq!(
+            rlog, mlog,
+            "routed: outcome, events and entry registers differ from master"
+        );
+        assert_eq!(
+            floor_non_reads(&r),
+            floor_non_reads(&m),
+            "routed: writes, continues or their order differ from master"
+        );
+        assert_eq!(
+            r.final_values, m.final_values,
+            "routed: the thread's registers differ from master"
+        );
+        let reads = |c: &FloorCounts| (c.count("g;thread:"), c.count("p"));
+        assert_eq!(
+            (reads(&m).0 - reads(&r).0, reads(&m).1 - reads(&r).1),
+            saved,
+            "routed: reads saved beyond the allowed ones"
+        );
+        floor_client_agrees(&r);
+        floor_client_agrees(&m);
+    }
+    fn floor_complete(signal: &str) -> String {
+        let s = floor_stop(&floor_values(3, false), |i, h| complete(i, h));
+        format!("T{signal}{}", &s[3..])
+    }
+    fn floor_answer_regs(b: &mut MacosTraceBackend, thread: ThreadId, carry: bool) -> RegisterSet {
+        let _ = b;
+        let mut regs = floor_regs(&floor_values(3, false));
+        use umbra_platform::SyscallAbi as _;
+        let outcome = if carry {
+            OperationOutcome::Failure(umbra_core::Errno(9))
+        } else {
+            OperationOutcome::Success { return_value: 0 }
+        };
+        abi::DarwinArm64Abi
+            .emulate_result(
+                &mut regs,
+                &EmulatedResult {
+                    outcome,
+                    memory_writes: vec![],
+                },
+            )
+            .unwrap();
+        let _ = thread;
+        regs
+    }
+
+    #[test]
+    fn call_floor_answer_same_as_master() {
+        floor_same_as_master(
+            "call_floor_answer_same_as_master",
+            "05",
+            (3, 102),
+            |b, thread, _, log, _first| {
+                let regs = floor_answer_regs(b, thread, false);
+                floor_log(log, "write", b.set_registers(thread, &regs));
+                let resume = ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Syscall,
+                    signal: None,
+                };
+                floor_log(log, "resume", b.resume(resume.clone()));
+                log.push(format!(
+                    "events: {:?}",
+                    b.events.drain(..).collect::<Vec<_>>()
+                ));
+                floor_log(log, "resume", b.resume(resume));
+            },
+        );
+        eprintln!("routed: call_floor_answer_same_as_master verified");
+    }
+    #[test]
+    fn call_floor_refusal_same_as_master() {
+        floor_same_as_master(
+            "call_floor_refusal_same_as_master",
+            "05",
+            (3, 102),
+            |b, thread, _, log, _first| {
+                let regs = floor_answer_regs(b, thread, true);
+                floor_log(log, "write", b.set_registers(thread, &regs));
+                let resume = ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Syscall,
+                    signal: None,
+                };
+                floor_log(log, "resume", b.resume(resume.clone()));
+                log.push(format!(
+                    "events: {:?}",
+                    b.events.drain(..).collect::<Vec<_>>()
+                ));
+                floor_log(log, "resume", b.resume(resume));
+            },
+        );
+        eprintln!("routed: call_floor_refusal_same_as_master verified");
+    }
+    #[test]
+    fn call_floor_unanswered_resume_same_as_master() {
+        // A call entry resumed without an answer: PC unchanged, so the real call runs.
+        floor_same_as_master(
+            "call_floor_unanswered_resume_same_as_master",
+            "05",
+            (1, 34),
+            |b, thread, _, log, _first| {
+                let resume = ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Syscall,
+                    signal: None,
+                };
+                floor_log(log, "resume", b.resume(resume.clone()));
+                log.push(format!(
+                    "events: {:?}",
+                    b.events.drain(..).collect::<Vec<_>>()
+                ));
+                floor_log(log, "resume", b.resume(resume));
+            },
+        );
+        eprintln!("routed: call_floor_unanswered_resume_same_as_master verified");
+    }
+    #[test]
+    fn call_floor_other_write_shape_same_as_master() {
+        // Saved: the stop handler's read and the write's own read (values present, nothing written yet).
+        floor_same_as_master(
+            "call_floor_other_write_shape_same_as_master",
+            "05",
+            (2, 68),
+            |b, thread, _, log, _first| {
+                let mut v = floor_values(3, false);
+                v[1] ^= 0x10;
+                floor_log(log, "write", b.set_registers(thread, &floor_regs(&v)));
+                let resume = ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Syscall,
+                    signal: None,
+                };
+                floor_log(log, "resume", b.resume(resume.clone()));
+                log.push(format!(
+                    "events: {:?}",
+                    b.events.drain(..).collect::<Vec<_>>()
+                ));
+                floor_log(log, "resume", b.resume(resume));
+            },
+        );
+        eprintln!("routed: call_floor_other_write_shape_same_as_master verified");
+    }
+    #[test]
+    fn call_floor_signal_stop_same_as_master() {
+        // A complete stop for a signal (SIGUSR1) at the breakpoint: the signal path, then delivery.
+        floor_same_as_master(
+            "call_floor_signal_stop_same_as_master",
+            "1e",
+            (1, 34),
+            |b, thread, _, log, _first| {
+                floor_log(
+                    log,
+                    "write",
+                    b.set_registers(thread, &floor_regs(&floor_values(3, false))),
+                );
+                let resume = ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Continue,
+                    signal: Some(30),
+                };
+                floor_log(log, "resume", b.resume(resume));
+            },
+        );
+        eprintln!("routed: call_floor_signal_stop_same_as_master verified");
+    }
+    #[test]
+    fn call_floor_signal_delivery_same_as_master() {
+        // The same signal stop away from any breakpoint: the signal event, then delivery on resume.
+        floor_same_as_master_at(
+            "call_floor_signal_delivery_same_as_master",
+            "1e",
+            false,
+            (1, 34),
+            |b, thread, _, log, _first| {
+                let token = b.events.iter().find_map(|e| match e {
+                    TraceEvent::Signal { token, .. } => Some(token.clone()),
+                    _ => None,
+                });
+                log.push(format!("token present: {}", token.is_some()));
+                let mode = match token {
+                    Some(t) => ResumeMode::Signal(t),
+                    None => ResumeMode::Continue,
+                };
+                floor_log(
+                    log,
+                    "resume",
+                    b.resume(ResumeCommand {
+                        thread,
+                        mode,
+                        signal: Some(30),
+                    }),
+                );
+            },
+        );
+        eprintln!("routed: call_floor_signal_delivery_same_as_master verified");
+    }
+    #[test]
+    fn call_floor_sigchld_stop_same_as_master() {
+        // A complete SIGCHLD stop with no wait or handler pending: the held-owner/park branches.
+        floor_same_as_master(
+            "call_floor_sigchld_stop_same_as_master",
+            "14",
+            (1, 34),
+            |b, thread, _, log, _first| {
+                floor_log(
+                    log,
+                    "write",
+                    b.set_registers(thread, &floor_regs(&floor_values(3, false))),
+                );
+                let resume = ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Continue,
+                    signal: Some(20),
+                };
+                floor_log(log, "resume", b.resume(resume));
+            },
+        );
+        eprintln!("routed: call_floor_sigchld_stop_same_as_master verified");
+    }
+    #[test]
+    fn call_floor_later_change_same_held_decision_as_master() {
+        // The held-stat recheck (events.rs:485-493) compares the entry event's register snapshot with a
+        // fresh read of every register. At entry the comparison finds no difference; after a later
+        // change of x5 it finds exactly that change. Both paths log the same snapshot and decisions.
+        floor_same_as_master(
+            "call_floor_later_change_same_held_decision_as_master",
+            "05",
+            (1, 34),
+            |b, thread, mode, log, first| {
+                let snapshot = first
+                    .iter()
+                    .find_map(|e| match e {
+                        TraceEvent::SyscallEntry { registers, .. } => Some(registers.clone()),
+                        _ => None,
+                    })
+                    .expect("routed: no call entry event");
+                let at_entry = b.registers(thread).unwrap();
+                assert!(
+                    at_entry == snapshot,
+                    "routed: the entry snapshot differs from a fresh read at entry"
+                );
+                log.push(format!(
+                    "held decision at entry: {}",
+                    if at_entry != snapshot {
+                        "changed stop"
+                    } else {
+                        "same"
+                    }
+                ));
+                mode.store(4, std::sync::atomic::Ordering::SeqCst);
+                let later = b.registers(thread).unwrap();
+                assert!(later != snapshot, "routed: the later change was not seen");
+                let differing: Vec<usize> = (0..34)
+                    .filter(|&i| get(&later, i).unwrap() != get(&snapshot, i).unwrap())
+                    .collect();
+                assert_eq!(differing, vec![5], "routed: only x5 was changed");
+                log.push(format!(
+                    "held decision after the change: {} (registers {differing:?})",
+                    if later != snapshot {
+                        "changed stop"
+                    } else {
+                        "same"
+                    }
+                ));
+            },
+        );
+        eprintln!("routed: call_floor_later_change_same_held_decision_as_master verified");
+    }
+    fn floor_wait_values() -> Vec<u64> {
+        // wait4(-1, status, WNOHANG, 0) at the call's breakpoint.
+        let mut v = floor_values(3, false);
+        v[0] = u64::MAX;
+        v[2] = 1;
+        v[16] = 7;
+        v
+    }
+    #[test]
+    fn call_floor_wait_poll_same_as_master() {
+        // A complete wait stop with a running child and no exit ready: the wait arm answers directly
+        // (x0 = 0, carry cleared, PC + 4) and continues. The values were set aside at the stop and are
+        // not handed back on this arm, so the write's own read is master's.
+        floor_same_as_master_full(
+            "call_floor_wait_poll_same_as_master",
+            "05",
+            &floor_wait_values(),
+            true,
+            true,
+            (1, 34),
+            |b, thread, _, log, _first| {
+                let _ = (b, thread, log);
+            },
+        );
+        eprintln!("routed: call_floor_wait_poll_same_as_master verified");
+    }
+    #[test]
+    fn call_floor_wait_no_child_same_as_master() {
+        // A complete wait stop with no child: the wait is left to the system (the real call runs).
+        floor_same_as_master_full(
+            "call_floor_wait_no_child_same_as_master",
+            "05",
+            &floor_wait_values(),
+            true,
+            false,
+            (1, 34),
+            |b, thread, _, log, _first| {
+                let resume = ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Syscall,
+                    signal: None,
+                };
+                floor_log(log, "resume", b.resume(resume));
+            },
+        );
+        eprintln!("routed: call_floor_wait_no_child_same_as_master verified");
+    }
+
+    thread_local! {
+        static FLOOR_INTERRUPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// A test Rsp over a Unix socket pair, and the peer's end (as a stream for the existing helpers).
+    fn unix_rsp() -> (Rsp, std::net::TcpStream) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(ours));
+        let peer = std::net::TcpStream::from(std::os::fd::OwnedFd::from(theirs));
+        (Rsp::test_on_stream(stream), peer)
+    }
+    /// Everything the client wrote, read to end of stream: `$body#xx` → body, 0x03 → "!", acks → "+".
+    fn drain_wire(p: &mut std::net::TcpStream) -> Vec<String> {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match p.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                Err(_) => {
+                    bytes.extend_from_slice(b"?");
+                    break;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'$' => {
+                    let end = bytes[i..]
+                        .iter()
+                        .position(|&c| c == b'#')
+                        .map_or(bytes.len(), |e| i + e);
+                    out.push(String::from_utf8_lossy(&bytes[i + 1..end]).into_owned());
+                    i = (end + 3).min(bytes.len().max(end + 3));
+                }
+                3 => {
+                    out.push("!".into());
+                    i += 1;
+                }
+                b'+' | b'-' => {
+                    out.push("+".into());
+                    i += 1;
+                }
+                b'?' => {
+                    out.push("(read error before end of stream)".into());
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        out
+    }
+    fn wire_reads(w: &[String]) -> (usize, usize) {
+        (
+            w.iter()
+                .filter(|b| b.starts_with("g;thread:") || b.as_str() == "g")
+                .count(),
+            w.iter()
+                .filter(|b| {
+                    b.starts_with('p')
+                        && b[1..].chars().next().is_some_and(|c| c.is_ascii_hexdigit())
+                })
+                .count(),
+        )
+    }
+    /// The scripted parent and child of `peer_case`, both over Unix pairs. Returns the case's log and
+    /// the whole wire the client wrote to the parent's peer.
+    fn unix_peer_run(
+        f: impl FnOnce(&mut MacosTraceBackend, &mut std::net::TcpStream, &mut Vec<String>),
+    ) -> (Vec<String>, Vec<String>) {
+        let (rsp, mut p) = unix_rsp();
+        p.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut b = MacosTraceBackend::default();
+        b.routed_group = true;
+        let mut s = session(i32::MAX, rsp);
+        s.task = Arc::new(Task(0, None, None));
+        s.registers.extend((0..34).map(|i| (i * 8, 8)));
+        s.breaks.insert(
+            4096,
+            Breakpoint {
+                original: [1, 16, 0, 212],
+                interposer: false,
+            },
+        );
+        let w = park::Wait {
+            child: 1,
+            call: [4096, 7, 42, 0, 0, 0],
+            ..Default::default()
+        };
+        s.parked.insert(tid(7, 1), w);
+        b.sessions.push(s);
+        let (r, _child_peer) = unix_rsp();
+        let mut c = session(42, r);
+        c.parent = Some(0);
+        c.stopped = true;
+        c.torn_down = true;
+        b.sessions.push(c);
+        let mut log = Vec::new();
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut b, &mut p, &mut log)));
+        for s in &mut b.sessions {
+            s.torn_down = true;
+        }
+        drop(b);
+        let wire = drain_wire(&mut p);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        (log, wire)
+    }
+    /// A T11 stop carrying every register of `context(4096)` (34 x 8 bytes).
+    fn complete_t11() -> String {
+        let mut a = [0u64; 34];
+        a[PC] = 4096;
+        a[16] = 7;
+        a[0] = 42;
+        let mut s = String::from("T11thread:7;");
+        for (i, v) in a.iter().enumerate() {
+            s.push_str(&format!("{i:02x}:{};", rsp::hex(&v.to_le_bytes())));
+        }
+        s
+    }
+    fn interrupted_log(b: &mut MacosTraceBackend, r: Result<()>, log: &mut Vec<String>) {
+        log.push(format!("dispatch: {:?}", r.map_err(|e| e.to_string())));
+        log.push(format!(
+            "events: {:?}",
+            b.events.drain(..).collect::<Vec<_>>()
+        ));
+        let s0 = &b.sessions[0];
+        log.push(format!(
+            "stopped={} owner={:?} pending={}",
+            s0.stopped,
+            s0.parked.keys().collect::<Vec<_>>(),
+            s0.pending.len()
+        ));
+    }
+    /// The wake path with no wire reads: the interrupt is sent, the stop polled, the deadline taken,
+    /// and the stop dispatched with the handler told it was interrupted.
+    fn wake_unix(
+        b: &mut MacosTraceBackend,
+        p: &mut std::net::TcpStream,
+        stop: &str,
+        log: &mut Vec<String>,
+    ) {
+        b.sessions[1].done = true;
+        b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().ready = true;
+        log.push(format!(
+            "service: {:?}",
+            b.service_waiters(0).map_err(|e| e.to_string())
+        ));
+        log.push(format!(
+            "service: {:?}",
+            b.service_waiters(0).map_err(|e| e.to_string())
+        ));
+        packet(p, stop);
+        packet(p, &context(4096));
+        let s = &mut b.sessions[0];
+        let Ok(Some(reply)) = s.rsp.poll(Duration::from_secs(1)) else {
+            log.push("wake: no stop polled".into());
+            return;
+        };
+        log.push(format!(
+            "client flag clear at dispatch: {}",
+            !s.rsp.interrupt_outstanding()
+        ));
+        log.push(format!(
+            "wake deadline taken: {}",
+            s.wake_deadline.take().is_some()
+        ));
+        let r = b.stop(0, reply, true);
+        interrupted_log(b, r, log);
+    }
+    fn wake_unix_case(stop: String) -> (Vec<String>, Vec<String>) {
+        unix_peer_run(|b, p, log| {
+            packet(p, &context(4096));
+            actions(p);
+            log.push(format!(
+                "first stop: {:?}",
+                b.stop(0, "T14thread:7;".into(), false)
+                    .map_err(|e| e.to_string())
+            ));
+            wake_unix(b, p, &stop, log);
+        })
+    }
+    fn quiesce_unix_case(stop: String) -> (Vec<String>, Vec<String>) {
+        unix_peer_run(|b, p, log| {
+            packet(p, &stop);
+            log.push(format!(
+                "quiesce: {:?}",
+                b.quiesce(ProcessHandle(b.sessions[0].id))
+                    .map_err(|e| e.to_string())
+            ));
+            let Some((i, r)) = b.quiesced_stops.pop_front() else {
+                log.push("quiesce: no queued stop".into());
+                return;
+            };
+            packet(p, &context(4096));
+            actions(p);
+            log.push(format!(
+                "client flag clear at dispatch: {}",
+                !b.sessions[i].rsp.interrupt_outstanding()
+            ));
+            let res = b.stop(i, r, true);
+            interrupted_log(b, res, log);
+            wake_unix(b, p, &stop, log);
+        })
+    }
+    /// Counts first, then the wire, then the outcome.
+    fn interrupted_same_as_master(
+        name: &str,
+        complete: (Vec<String>, Vec<String>),
+        master: (Vec<String>, Vec<String>),
+    ) {
+        let (clog, cwire) = complete;
+        let (mlog, mwire) = master;
+        eprintln!(
+            "routed: {name} reads complete={:?} master={:?} wire_complete={} wire_master={}",
+            wire_reads(&cwire),
+            wire_reads(&mwire),
+            cwire.len(),
+            mwire.len()
+        );
+        for l in clog.iter().chain(cwire.iter().map(|w| w)) {
+            eprintln!(
+                "routed: {name} log {}",
+                l.chars().take(140).collect::<String>()
+            );
+        }
+        let (c, m) = (wire_reads(&cwire), wire_reads(&mwire));
+        assert_eq!(
+            (m.0 - c.0.min(m.0), m.1 - c.1.min(m.1)),
+            (0, 0),
+            "routed: reads saved on an interrupted stop"
+        );
+        assert_eq!(c, m, "routed: read counts differ from master");
+        assert_eq!(
+            cwire, mwire,
+            "routed: writes, continues or the continuing thread differ from master"
+        );
+        assert!(
+            clog.iter()
+                .filter(|l| l.starts_with("client flag clear at dispatch"))
+                .all(|l| l.ends_with("true")),
+            "routed: the client flag was not clear"
+        );
+        assert!(
+            clog.iter()
+                .any(|l| l.starts_with("client flag clear at dispatch")),
+            "routed: no interrupted dispatch reached"
+        );
+        assert_eq!(
+            clog, mlog,
+            "routed: dispatch, events, owner or pending gates differ from master"
+        );
+    }
+    #[test]
+    fn call_floor_wake_complete_interrupted_stop_reads_as_master() {
+        interrupted_same_as_master(
+            "call_floor_wake_complete_interrupted_stop_reads_as_master",
+            wake_unix_case(complete_t11()),
+            wake_unix_case("T11thread:7;".into()),
+        );
+        eprintln!("routed: call_floor_wake_complete_interrupted_stop_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_quiesce_complete_interrupted_stop_reads_as_master() {
+        interrupted_same_as_master(
+            "call_floor_quiesce_complete_interrupted_stop_reads_as_master",
+            quiesce_unix_case(complete_t11()),
+            quiesce_unix_case("T11thread:7;".into()),
+        );
+        eprintln!("routed: call_floor_quiesce_complete_interrupted_stop_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_interrupted_entry_stop_reads_as_master() {
+        // A non-parked thread: a complete T11 at the entry breakpoint, dispatched with the handler told
+        // it was interrupted (no interrupt is outstanding at the client). It reaches the namespace entry.
+        FLOOR_INTERRUPTED.with(|c| c.set(true));
+        floor_same_as_master_full(
+            "call_floor_interrupted_entry_stop_reads_as_master",
+            "11",
+            &floor_values(3, false),
+            true,
+            false,
+            (0, 0),
+            |b, thread, _, log, first| {
+                log.push(format!(
+                    "client flag clear at dispatch: {}",
+                    !b.sessions[0].rsp.interrupt_outstanding()
+                ));
+                let snapshot = first.iter().find_map(|e| match e {
+                    TraceEvent::SyscallEntry { registers, .. } => Some(registers.clone()),
+                    _ => None,
+                });
+                let snapshot = snapshot.expect("routed: no namespace entry queued");
+                assert!(
+                    snapshot == floor_regs(&floor_values(3, false)),
+                    "routed: the entry snapshot is not the stopped thread's registers"
+                );
+                log.push("entry snapshot: the stopped thread's registers".into());
+                let regs = floor_answer_regs(b, thread, false);
+                floor_log(log, "write", b.set_registers(thread, &regs));
+                let resume = ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Syscall,
+                    signal: None,
+                };
+                floor_log(log, "resume", b.resume(resume.clone()));
+                log.push(format!(
+                    "events: {:?}",
+                    b.events.drain(..).collect::<Vec<_>>()
+                ));
+                floor_log(log, "resume", b.resume(resume));
+            },
+        );
+        FLOOR_INTERRUPTED.with(|c| c.set(false));
+        eprintln!("routed: call_floor_interrupted_entry_stop_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_repeated_other_key_answer() {
+        // Keys other than the thread and register fields may repeat (one per
+        // exception datum); the stop values are still used.
+        let c = floor_case(
+            true,
+            |v| {
+                floor_stop(v, |i, h| {
+                    complete(i, h).map(|f| {
+                        if i == 0 {
+                            format!("medata:1;medata:2;{f}")
+                        } else {
+                            f
+                        }
+                    })
+                })
+            },
+            false,
+            false,
+            |_, _| false,
+        );
+        floor_report("call_floor_repeated_other_key_answer", &c);
+        assert_eq!(
+            (c.count("g;thread:"), c.count("p")),
+            (0, 0),
+            "routed: register reads asked of the helper with a repeated exception field"
+        );
+        assert_eq!(c.count("P"), 3, "routed: x0, flags and PC change");
+        assert_eq!(c.requests.len(), 4);
+        floor_ends_with_one_continue(&c);
+        floor_reduced(&c, 3);
+        eprintln!("routed: call_floor_repeated_other_key_answer verified");
+    }
+    #[test]
+    fn call_floor_duplicate_field_reads_as_master() {
+        let c = floor_case(
+            true,
+            |v| {
+                floor_stop(v, |i, h| {
+                    complete(i, h.clone()).map(|f| if i == 0 { format!("{f}00:{h};") } else { f })
+                })
+            },
+            false,
+            false,
+            |_, _| false,
+        );
+        reads_as_master("call_floor_duplicate_field_reads_as_master", &c, false);
+        eprintln!("routed: call_floor_duplicate_field_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_wrong_width_reads_as_master() {
+        let c = floor_case(
+            true,
+            |v| {
+                floor_stop(v, |i, h| {
+                    complete(i, if i == CPSR { format!("{h}00000000") } else { h })
+                })
+            },
+            false,
+            false,
+            |_, _| false,
+        );
+        reads_as_master("call_floor_wrong_width_reads_as_master", &c, false);
+        eprintln!("routed: call_floor_wrong_width_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_not_routed_reads_as_master() {
+        let c = floor_case(
+            false,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            false,
+            |_, _| false,
+        );
+        reads_as_master("call_floor_not_routed_reads_as_master", &c, false);
+        eprintln!("routed: call_floor_not_routed_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_partial_full_read_supported_reads_as_master() {
+        let c = floor_case(
+            true,
+            |v| floor_stop(v, |i, h| (i != 0).then(|| complete(i, h)).flatten()),
+            true,
+            false,
+            |_, _| false,
+        );
+        reads_as_master(
+            "call_floor_partial_full_read_supported_reads_as_master",
+            &c,
+            true,
+        );
+        eprintln!("routed: call_floor_partial_full_read_supported_reads_as_master verified");
+    }
+    #[test]
+    fn call_floor_interrupt_clears_stop_values() {
+        let c = floor_case(
+            true,
+            |v| floor_stop(v, |i, h| complete(i, h)),
+            false,
+            false,
+            |b, thread| {
+                b.sessions[0]
+                    .rsp
+                    .interrupt_until(crate::clock::now() + Duration::from_secs(1))
+                    .unwrap();
+                b.set_registers(thread, &floor_regs(&floor_values(3, false)))
+                    .unwrap();
+                true
+            },
+        );
+        floor_report("call_floor_interrupt_clears_stop_values", &c);
+        assert_eq!(c.count("!"), 1);
+        let after = c.requests.iter().position(|r| r == "!").unwrap();
+        assert_eq!(
+            c.requests[after..]
+                .iter()
+                .filter(|r| r.starts_with("g;thread:"))
+                .count(),
+            1,
+            "routed: the read after an interrupt asks the helper"
+        );
+        eprintln!("routed: call_floor_interrupt_clears_stop_values verified");
+    }
     fn peer_case(f: impl FnOnce(&mut MacosTraceBackend, &mut std::net::TcpStream)) {
         let (rsp, mut p) = Rsp::retirement_test_pair();
         p.set_read_timeout(Some(Duration::from_secs(1))).unwrap();

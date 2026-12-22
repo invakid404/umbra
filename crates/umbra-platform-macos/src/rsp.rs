@@ -31,6 +31,30 @@ pub fn number(s: &str) -> Result<u64> {
 pub fn fields(s: &str) -> BTreeMap<&str, &str> {
     s.split(';').filter_map(|f| f.split_once(':')).collect()
 }
+/// Test-only counts of what this client did (the call floor's counted tests).
+#[cfg(test)]
+pub(crate) mod client_counts {
+    use std::cell::Cell;
+    thread_local! {
+        static C: Cell<[u64; 6]> = const { Cell::new([0; 6]) };
+    }
+    pub(crate) const SENT: usize = 0;
+    pub(crate) const RECEIVED: usize = 1;
+    pub(crate) const WAITS: usize = 2;
+    pub(crate) const COMPLETED: usize = 3;
+    pub(crate) const ACKS_SENT: usize = 4;
+    pub(crate) const INTERRUPTS: usize = 5;
+    pub(crate) fn bump(i: usize) {
+        C.with(|c| {
+            let mut v = c.get();
+            v[i] += 1;
+            c.set(v);
+        });
+    }
+    pub(crate) fn take() -> [u64; 6] {
+        C.with(|c| c.replace([0; 6]))
+    }
+}
 pub(crate) struct Wakeup {
     reader: std::os::unix::net::UnixStream,
     writer: std::os::unix::net::UnixStream,
@@ -604,6 +628,13 @@ impl Rsp {
         }
     }
     fn write_packet(&mut self, bytes: &[u8], limit: Instant) -> Result<()> {
+        #[cfg(test)]
+        match bytes.first() {
+            Some(b'$') => client_counts::bump(client_counts::SENT),
+            Some(b'+' | b'-') => client_counts::bump(client_counts::ACKS_SENT),
+            Some(3) => client_counts::bump(client_counts::INTERRUPTS),
+            _ => {}
+        }
         #[cfg(feature = "signal-witness")]
         if !self.signal_fault_fired
             && bytes.starts_with(b"$vCont;C")
@@ -735,6 +766,10 @@ impl Rsp {
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<String>> {
         let packet = self.poll_until(self.limit(timeout))?;
+        #[cfg(test)]
+        if packet.is_some() {
+            client_counts::bump(client_counts::RECEIVED);
+        }
         if let (Some(kind @ (Interrupt::Waiting | Interrupt::Waking)), Some(stop)) = (
             &self.interrupt,
             packet.as_deref().filter(|s| !s.starts_with('O')),
@@ -956,6 +991,8 @@ impl Rsp {
         self.send(body)?;
         let limit = self.limit(Duration::from_secs(5));
         loop {
+            #[cfg(test)]
+            client_counts::bump(client_counts::WAITS);
             let reply = self
                 .poll(limit.saturating_duration_since(crate::clock::now()))?
                 .ok_or_else(|| error("rsp request", format!("timeout: {body}")))?;
@@ -974,6 +1011,8 @@ impl Rsp {
                     self.interrupt = Some(Interrupt::Racing);
                 }
             }
+            #[cfg(test)]
+            client_counts::bump(client_counts::COMPLETED);
             return Ok(reply);
         }
     }
@@ -1129,34 +1168,41 @@ impl Rsp {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
+        (Self::test_on_stream(stream), peer)
+    }
+    /// Test-only: end an outstanding interrupt as if its stop had been consumed.
+    #[cfg(test)]
+    pub(crate) fn test_clear_interrupt(&mut self) {
+        self.interrupt = None;
+    }
+    /// A client on a stream the test supplies. With one end of a Unix socket pair
+    /// (`TcpStream::from(OwnedFd)`) the test uses no network.
+    pub(crate) fn test_on_stream(stream: TcpStream) -> Self {
         stream.set_nonblocking(true).unwrap();
         let mut child = Command::new("/usr/bin/true").spawn().unwrap();
         child.wait().unwrap();
-        (
-            Self {
-                wakeup: Wakeup::new().unwrap(),
-                teardown: false,
-                aligned: true,
-                attach_sent: false,
-                ownership: None,
-                id: 0,
-                stream,
-                child,
-                reaped: true,
-                buffer: Vec::new(),
-                no_ack: true,
-                request_active: false,
-                interrupt: None,
-                teardown_packet: None,
-                stop_evidence: false,
-                deadline: None,
-                setup_deadline: None,
-                torn_down: false,
-                #[cfg(feature = "signal-witness")]
-                signal_fault_fired: false,
-            },
-            peer,
-        )
+        Self {
+            wakeup: Wakeup::new().unwrap(),
+            teardown: false,
+            aligned: true,
+            attach_sent: false,
+            ownership: None,
+            id: 0,
+            stream,
+            child,
+            reaped: true,
+            buffer: Vec::new(),
+            no_ack: true,
+            request_active: false,
+            interrupt: None,
+            teardown_packet: None,
+            stop_evidence: false,
+            deadline: None,
+            setup_deadline: None,
+            torn_down: false,
+            #[cfg(feature = "signal-witness")]
+            signal_fault_fired: false,
+        }
     }
 }
 #[cfg(test)]
