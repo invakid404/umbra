@@ -1017,22 +1017,26 @@ fn routed_channel_window_order() {
     println!("routed: routed_channel_window_order checked=1");
 }
 
-/// Another process's path stat has its return window open while a child publishes,
-/// before it (`stat-before`) or during it (`stat-during`). Nothing is accepted in
-/// the window; the read takes the stop path and is answered once.
+/// Another process's path stat has its return window open with a child's request
+/// published before it (`stat-before`) or during it (`stat-during`). The request
+/// waits: nothing is accepted in the window, the stat keeps its answer, and each
+/// read is then served once.
 #[cfg(feature = "read-path-witness")]
 #[test]
 fn routed_channel_other_process_window() {
-    for order in ["stat-before", "stat-during"] {
-        let Some(r) = read_same(&["stat"], order) else {
-            return;
-        };
-        let fallback = r.total("other-window");
+    let Some(native) = read_run(&["stat"], false, "") else {
+        return;
+    };
+    for (order, args) in [
+        ("stat-before", &["stat"][..]),
+        ("stat-during", &["stat", "held"][..]),
+    ] {
+        let r = read_run(args, true, order).unwrap();
         assert_eq!(r.total(order), 1, "routed: the order was not reached");
-        assert!(fallback > 0, "routed: no request met the window");
+        assert!(r.total("held") > 0, "routed: no request met the window");
         assert_eq!(r.total("served-in-window"), 0);
-        r.paths(400 - r.total("stopped"), r.total("stopped"));
-        assert!(r.total("served") > 0 && r.total("stopped") >= fallback);
+        assert_eq!((&r.lines, r.code), (&native.lines, Some(0)), "{}", r.stderr);
+        r.paths(400, 0);
     }
     println!("routed: routed_channel_other_process_window checked=1");
 }

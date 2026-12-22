@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -189,8 +190,10 @@ int main(int c, char **v) {
         int r = close(173);
         SAY("owner close=%d hits=%d wrong=%d\n", r, hits, handler_bad);
     } else if (!strcmp(m, "stat")) {
-        /* One process's path stats against a fresh child image's reads. */
-        char *a[] = {v[0], "leaf", v[2], "400", 0};
+        /* One process's path stats against a fresh child image's reads. With a
+         * fourth argument the child reads nothing until its priority changes,
+         * which a test build does once the parent's return window is open. */
+        char *a[] = {v[0], c > 3 ? "leaf-held" : "leaf", v[2], "400", 0};
         CHECK(!posix_spawn(&child, v[0], 0, 0, a, environ));
         int st = 0, bad = 0;
         struct stat s;
@@ -268,6 +271,7 @@ int main(int c, char **v) {
         execl(v[0], v[0], "leaf", v[2], "15", (char *)0);
         return 97;
     } else if (!strncmp(m, "leaf", 4)) {
+        if (!strcmp(m, "leaf-held")) while (!getpriority(PRIO_PROCESS, 0)) sched_yield();
         some(fd, c > 3 ? atoi(v[3]) : 15, &at);
         SAY("leaf reads=%d wrong=%d\n", total, wrong);
         return wrong ? 96 : 11;
