@@ -575,10 +575,11 @@ static void nested(int f, int a, int r) {
 static void sel_notice(int sig) { (void)sig; }
 static void selection(const char *name, const char *file, int native) {
     int nullstatus = !strcmp(name, "sel_null"),
-        nested = !strcmp(name, "sel_nested") || !strcmp(name, "sel_recorded") || nullstatus,
+        nested = !strcmp(name, "sel_queued") || !strcmp(name, "sel_nested") || !strcmp(name, "sel_recorded") || nullstatus,
         st = 123;
     int ignore = !strcmp(name, "sel_ignore"), nowait = !strcmp(name, "sel_nowait"),
-        killed = !strcmp(name, "sel_signal");
+        sig = !strcmp(name, "sel_signal") ? SIGKILL : !strcmp(name, "sel_term") ? SIGTERM :
+              (!strcmp(name, "sel_pipe") || !strcmp(name, "sel_queued") || !strcmp(name, "sel_x_report")) ? SIGPIPE : 0;
     if (ignore || nowait) {
         struct sigaction sa = {0};
         sa.sa_handler = ignore ? SIG_IGN : SIG_DFL;
@@ -625,8 +626,8 @@ static void selection(const char *name, const char *file, int native) {
             int f = open(file, O_WRONLY | O_CREAT | O_EXCL, 0600);
             CHECK(f >= 0 && write(f, "ABCD", 4) == 4 && !close(f));
         }
-        if (killed) {
-            raise(SIGKILL);
+        if (sig) {
+            raise(sig);
             _exit(41);
         }
         _exit(37);
@@ -638,7 +639,7 @@ static void selection(const char *name, const char *file, int native) {
     siginfo_t info = {0};
     if (native && !live && !ignore && !nowait)
         CHECK(!waitid(P_PID, pid, &info, WEXITED | WNOWAIT) && info.si_pid == pid &&
-              info.si_status == (killed ? SIGKILL : 37));
+              info.si_status == (sig ? sig : 37));
     if (native && (ignore || nowait)) {
         CHECK(waitid(P_PID, pid, &info, WEXITED | WNOWAIT) == -1 && errno == ECHILD);
         fprintf(stderr, "routed: no waitable child confirmed\n");
@@ -649,6 +650,19 @@ static void selection(const char *name, const char *file, int native) {
         CHECK(wait4(getpid(), &st, 19, NULL) == -1 && errno == ECHILD && st == 123);
         fprintf(stderr, "routed: positive miss ECHILD unchanged\n");
         CHECK(waitpid(pid, &st, 0) == pid && st == 9472);
+        return;
+    }
+    if (sig) {
+        int opts = WNOHANG | WUNTRACED | WCONTINUED;
+        fprintf(stderr, "routed: %s terminal entry signal=%d\n", name, sig);
+        pid_t got = wait4(-1, &st, opts, NULL);
+        fprintf(stderr, "routed: answer matched=%d status=%d\n", got == pid, st);
+        CHECK(got == pid && st == sig && WIFSIGNALED(st) && WTERMSIG(st) == sig);
+        st = 123;
+        got = wait4(-1, &st, opts, NULL);
+        int err = errno;
+        fprintf(stderr, "routed: repeat result=%d errno=%d status=%d\n", got, err, st);
+        CHECK(got == -1 && err == ECHILD && st == 123);
         return;
     }
     if (strncmp(name, "sel_any", 7) && !nested && strcmp(name, "sel_stub")) {
@@ -669,10 +683,6 @@ static void selection(const char *name, const char *file, int native) {
         }
         if (ignore || nowait) {
             CHECK(r == -1 && err == ECHILD && st == 123);
-            return;
-        }
-        if (killed) {
-            CHECK(r == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
             return;
         }
         // With two exited children either can be selected first.

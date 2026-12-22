@@ -716,7 +716,7 @@ enum WaitPlan {
     /// Selections the tracer refuses to virtualize rather than mis-emulate.
     Unsupported,
 }
-// Only this routed poll can reduce to WNOHANG after proving a normal exit.
+// Only this routed poll can reduce to WNOHANG after proving a normal exit or signal end.
 fn terminal_case(routed: bool, wanted: i32, options: u64, count: usize) -> bool {
     routed
         && wanted == -1
@@ -742,6 +742,11 @@ fn wait_plan(wanted: i32, x2: u64, children: bool, ready: bool) -> WaitPlan {
         (false, false) => WaitPlan::Park,
     }
 }
+enum ChildEnd {
+    Exit,
+    Signal,
+}
+
 /// One intercepted syscall between its entry `svc` and its return gate.
 ///
 /// **The window is per thread and names its own thread.** `return_stop` releases
@@ -750,8 +755,8 @@ fn wait_plan(wanted: i32, x2: u64, children: bool, ready: bool) -> WaitPlan {
 /// debugserver `Z0` is process-wide. `thread` is who is inside that window; every
 /// sibling is held stopped until `finish_return` re-arms the entry.
 struct Pending {
-    // Expected child PID and status address for a reduced wait only.
-    terminal: Option<(u64, u64)>,
+    // Expected child PID, status address and proven end kind for a reduced wait only.
+    terminal: Option<(u64, u64, ChildEnd)>,
     // Ordinary SIGCHLD only. This guard belongs to the original call and
     // never participates in parked-owner overlap or action selection.
     forwarded: Option<(u64, u64, u64, u64)>, // entry, gate, stopped pc, sp
@@ -4677,7 +4682,7 @@ impl MacosTraceBackend {
                 );
                 let outcome = abi::outcome(&regs)?;
                 // Check the kernel answer before recording a reap or resuming the parent.
-                if let Some((pid, addr)) = pending.terminal {
+                if let Some((pid, addr, ref end)) = pending.terminal {
                     #[cfg(feature = "test-park-order")]
                     let outcome = if park::fixture::selected() && park::test("sel_echild") {
                         OperationOutcome::Failure(umbra_core::Errno(libc::ECHILD))
@@ -4712,10 +4717,20 @@ impl MacosTraceBackend {
                         let mut bytes = [0; 4];
                         s.task.read(addr, &mut bytes)?;
                         #[cfg(feature = "test-park-order")]
+                        if park::fixture::selected() && park::test("sel_x_report") {
+                            bytes = 9472i32.to_ne_bytes();
+                            eprintln!("routed: supplied normal status 9472");
+                        }
+                        #[cfg(feature = "test-park-order")]
                         if park::fixture::selected() && park::test("sel_report") {
                             bytes = 4479i32.to_ne_bytes();
                         }
-                        if !libc::WIFEXITED(i32::from_ne_bytes(bytes)) {
+                        let status = i32::from_ne_bytes(bytes);
+                        let matches_end = match end {
+                            ChildEnd::Exit => libc::WIFEXITED(status),
+                            ChildEnd::Signal => libc::WIFSIGNALED(status),
+                        };
+                        if !matches_end {
                             return Err(unsupported("selection unexpected report"));
                         }
                     }
@@ -4994,6 +5009,10 @@ impl MacosTraceBackend {
                             "sel_wrong",
                             "sel_report",
                             "sel_signal",
+                            "sel_pipe",
+                            "sel_term",
+                            "sel_queued",
+                            "sel_x_report",
                             "sel_ignore",
                             "sel_nowait",
                             "sel_unavailable",
@@ -5005,7 +5024,7 @@ impl MacosTraceBackend {
                     {
                         park::fixture::POLLED.set(true);
                         let i = children[0];
-                        let recorded = !park::test("sel_nested");
+                        let recorded = !park::test("sel_nested") && !park::test("sel_queued");
                         if !self.sessions[i].done {
                             self.sessions[i].rsp.buffer_test_packets(1);
                             if recorded {
@@ -5026,7 +5045,7 @@ impl MacosTraceBackend {
                 }
                 let mut ready = children.iter().any(|i| self.sessions[*i].done);
                 // Check ownership before looking up SIGCHLD or consuming a report.
-                // Signal exits (X) stay unsupported: ordinary routed delivery stops before this wait.
+                // Only a normal exit (W) or signal end (X) proves the child has ended.
                 // A concurrent birth can change the answer: we reject another PID, but
                 // cannot report a new child's stop or continuation in this window.
                 let mut terminal = None;
@@ -5064,13 +5083,23 @@ impl MacosTraceBackend {
                             eprintln!("routed: selection consumed exit={ready}");
                         }
                     }
-                    if ready
-                        && self.sessions[i]
-                            .exit_report
-                            .as_deref()
-                            .is_some_and(|r| r.starts_with('W'))
-                    {
-                        terminal = Some((self.sessions[i].id.0.native_id, get(&regs, 1)?));
+                    #[cfg(feature = "test-park-order")]
+                    if ready && park::fixture::selected() {
+                        if let Some(report) = self.sessions[i].exit_report.as_deref() {
+                            eprintln!(
+                                "routed: proof child={i} kind={} number={}",
+                                &report[..1],
+                                rsp::number(&report[1..3])?
+                            );
+                        }
+                    }
+                    let end = match self.sessions[i].exit_report.as_deref() {
+                        Some(r) if ready && r.starts_with('W') => Some(ChildEnd::Exit),
+                        Some(r) if ready && r.starts_with('X') => Some(ChildEnd::Signal),
+                        _ => None,
+                    };
+                    if let Some(end) = end {
+                        terminal = Some((self.sessions[i].id.0.native_id, get(&regs, 1)?, end));
                         options = WNOHANG as u64;
                         set(&mut regs, 2, options)?;
                         self.sessions[index].set_regs(thread, &regs)?;
@@ -7835,7 +7864,7 @@ impl TraceBackend for MacosTraceBackend {
                         && !self.sessions[1].done
                         && !park::fixture::POLLED.get()
                         && park::fixture::selected()
-                        && park::test("sel_nested"),
+                        && (park::test("sel_nested") || park::test("sel_queued")),
                 );
                 let session = &mut self.sessions[i];
                 let until = session

@@ -10794,9 +10794,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // the complete Fork and Park arms match 9e586010 byte for byte. The native
     // run wrote, the routed run refused before the child wrote and the writer
     // reopened; the same runtime-witness limitation applies.
+    // For #559, single_thread and the Fork and Park arms match 40bb6df0.
+    // The native child wrote, the routed run refused before the child wrote,
+    // and the writer reopened. The same runtime-witness limitation applies.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("0c8aa5d1b2bfcf4b417c2cfc48efc8d75d8b7e2b33f1834f3bc47e31bf609b03"),
+        Some("dcc9162732bfae34beb3a2a960b7dc27960b5448b71d870c50bbcfca68b35d13"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20697,7 +20700,10 @@ fn selection_pair(case: &str, refusal: Option<&str>) {
     assert_workspace_pristine(&run);
     assert!(!run.destination.exists());
     assert_host_write_root_empty(&run);
-    let nested = matches!(case, "sel_nested" | "sel_recorded" | "sel_null");
+    let nested = matches!(
+        case,
+        "sel_queued" | "sel_nested" | "sel_recorded" | "sel_null"
+    );
     let stub = if case == "sel_stub" { 7 } else { 400 };
     let count = match case {
         "sel_multi" | "sel_mixed" => 2,
@@ -20767,9 +20773,59 @@ fn selection_pair(case: &str, refusal: Option<&str>) {
         "sel_multi" => require("multiple done=true true"),
         "sel_ignore" => assert!(log.contains("action ignore=1 nowait=0")),
         "sel_nowait" => assert!(log.contains("action ignore=0 nowait=1")),
-        "sel_signal" => {
-            assert!(log.contains("test forwarding T09"));
-            require("target=1 recorded=true kind=X");
+        "sel_signal" | "sel_pipe" | "sel_term" | "sel_queued" | "sel_x_report" => {
+            let number = match case {
+                "sel_signal" => {
+                    assert!(log.contains("test forwarding T09"));
+                    9
+                }
+                "sel_term" => 15,
+                _ => 13,
+            };
+            let (child, ordered) = if case == "sel_queued" {
+                let mut rest = tail;
+                for mark in [
+                    "target=2 recorded=false kind=queued",
+                    "ready=false caught=true",
+                    "selection exit check",
+                    "selection consumed exit=true",
+                ] {
+                    rest = rest.split_once(mark).unwrap().1;
+                }
+                (2, rest)
+            } else {
+                (
+                    1,
+                    tail.split_once("target=1 recorded=true kind=X").unwrap().1,
+                )
+            };
+            let proof = format!("proof child={child} kind=X number={number}\n");
+            let after = ordered.split_once(&proof).unwrap().1;
+            assert!(control.contains(&format!("answer matched=1 status={number}\n")));
+            assert!(control.contains("repeat result=-1 errno=10 status=123"));
+            if run.status == Some(1)
+                && after.contains("wait process-group/stopped/continued selection")
+            {
+                assert!(!log.contains("routed: answer") && !tail.contains("terminal reap"));
+                assert_eq!(
+                    tail.matches("selection exit check").count(),
+                    usize::from(child == 2)
+                );
+                assert_eq!(
+                    tail.matches("selection consumed").count(),
+                    usize::from(child == 2)
+                );
+                panic!("{case}: wait process-group/stopped/continued selection after X{number}");
+            }
+            if case == "sel_x_report" {
+                assert!(after
+                    .split_once("supplied normal status 9472")
+                    .unwrap()
+                    .1
+                    .contains("selection unexpected report"));
+            } else {
+                assert!(after.contains("answer matched=1"));
+            }
         }
         "sel_nested" => {
             require("target=2 recorded=false kind=queued");
@@ -20785,13 +20841,16 @@ fn selection_pair(case: &str, refusal: Option<&str>) {
     }
     assert_eq!(
         tail.matches("selection exit check").count(),
-        usize::from(matches!(case, "sel_nested" | "sel_empty"))
+        usize::from(matches!(case, "sel_nested" | "sel_queued" | "sel_empty"))
     );
     assert_eq!(
         tail.matches("selection consumed").count(),
-        usize::from(case == "sel_nested")
+        usize::from(matches!(case, "sel_nested" | "sel_queued"))
     );
-    let forced = matches!(case, "sel_echild" | "sel_zero" | "sel_wrong" | "sel_report");
+    let forced = matches!(
+        case,
+        "sel_echild" | "sel_zero" | "sel_wrong" | "sel_report" | "sel_x_report"
+    );
     if forced || (refusal.is_none() && case != "sel_miss") {
         require(&format!("checking terminal null={}", case == "sel_null"));
     }
@@ -20903,6 +20962,7 @@ fn routed_wait_return_checks() {
         ("sel_zero", "selection unexpected PID or zero"),
         ("sel_wrong", "selection unexpected PID or zero"),
         ("sel_report", "selection unexpected report"),
+        ("sel_x_report", "selection unexpected report"),
     ] {
         selection_pair(c, Some(r));
     }
@@ -20929,11 +20989,26 @@ fn routed_wait_sixteen() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_wait_signal() {
-    selection_pair(
-        "sel_signal",
-        Some("wait process-group/stopped/continued selection"),
-    );
+    selection_pair("sel_signal", None);
     eprintln!("routed: routed_wait_signal verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_signal_pipe() {
+    selection_pair("sel_pipe", None);
+    eprintln!("routed: routed_wait_signal_pipe verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_signal_term() {
+    selection_pair("sel_term", None);
+    eprintln!("routed: routed_wait_signal_term verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_wait_signal_queued() {
+    selection_pair("sel_queued", None);
+    eprintln!("routed: routed_wait_signal_queued verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]

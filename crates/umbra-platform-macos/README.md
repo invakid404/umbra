@@ -479,7 +479,8 @@ The M1 mechanisms named in the tracker spec are all present:
    holds a blocking caller at the armed entry until a matching child exits.
    The kernel answers the wait; the return breakpoint tracks a successful reap.
    A routed poll requesting stop and continue reports can also reap one
-   proven normal exit. See `native.rs::ReturnKind::Wait` and **Wait decisions** below.
+   child after a proven normal exit or signal end. See `native.rs::ReturnKind::Wait`
+   and **Wait decisions** below.
 7. **SIGHUP suppression** on newly attached children.
 8. **Owner monitor and opt-in watchdog**: a kqueue worker terminates held Mach
    tasks on authenticated supervisor exit or transport EOF. A lifetime deadline
@@ -1030,14 +1031,16 @@ For either wait stub, a routed `wait4(-1, status, WNOHANG | WUNTRACED |
 WCONTINUED, usage)` can reap exactly one unreaped direct child. Before
 `wait_plan`, the platform rules out a saved handler call, delivery guard,
 wake deadline, waiting or parked caller and pending calls in the parent
-session. It requires default or caught `SIGCHLD` and a recorded normal
-exit, or one found by a single nonblocking check on a running child.
-It refuses an unproved exit, including a signal exit. Umbra's own stops
-and wakes never supply a report.
+session. It requires default or caught `SIGCHLD` and proof that the child
+exited normally or ended by a signal. The report must already be recorded
+or available in a single nonblocking check on a running child. Umbra's
+own stops and wakes never supply a report.
 
 The kernel receives `WNOHANG` with the original selector and pointers.
-The platform checks the PID and, if requested, normal exit status before
-recording a reap. Zero, another PID, `ECHILD` or a non-exit report ends
+Before recording a reap, the platform checks the PID and, if requested,
+that the status matches the proven kind of end. It keeps the kernel's
+full status word, including the signal number and core flag.
+Zero, another PID, `ECHILD` or a mismatched report ends
 the run; other errors pass through. With no new child, a repeat goes
 straight to the kernel and can return `ECHILD`. This assumes null or
 stable, valid, non-overlapping buffers and readable status. A concurrent
