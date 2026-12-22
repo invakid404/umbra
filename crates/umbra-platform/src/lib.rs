@@ -81,7 +81,7 @@ pub enum ReadCopy {
         /// Bytes written before the page.
         copied: u64,
     },
-    /// The destination has an unmapped page. Bytes before it may be written.
+    /// The destination already had an unmapped page. Nothing was written.
     Unmapped,
     /// The task or its image has gone, so no answer can reach the call.
     Exited,

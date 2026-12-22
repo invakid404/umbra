@@ -14,11 +14,11 @@
  *
  * It is not a security boundary and does not claim to be one. See LIMITS.
  *
- * HOW A REQUEST REACHES UMBRA
- * ---------------------------
- * A request uses `svc #0x80` with UMBRA_TRAP_NUMBER in x16. Umbra scans both
- * the main image and the interposer for `svc` instructions. The trap number
- * alone does not identify the image. For `fchmod`, native dispatch also
+ * HOW A REQUEST REACHES UMBRA: THE STOP PATH
+ * ------------------------------------------
+ * A request that stops the program uses `svc #0x80` with UMBRA_TRAP_NUMBER in
+ * x16. Umbra scans both the main image and the interposer for `svc`
+ * instructions. The trap number alone does not identify the image. For `fchmod`, native dispatch also
  * requires routing and a breakpoint in the current interposer.
  * Arguments go in x0..x3 as for a syscall. Umbra answers like the kernel:
  * x0 holds the result, and the carry flag distinguishes errno from a value.

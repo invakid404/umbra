@@ -11,11 +11,11 @@
 //! thread polls beside its helper connections. The thread only does that: it never
 //! looks at a request.
 //!
-//! **A slot changes owner only by compare-and-swap on its word**, so each request is
-//! answered or retired once. Closing sets the page's state first and then retires
-//! every slot not yet accepted, through that slot's word. A reader checks the state
-//! after it claims, so a late one sees the close or is seen by it, and a sleeping
-//! one always has its word changed before it is woken.
+//! **Where two sides can change a slot's word, both use compare-and-swap**, so each
+//! request is answered or retired once. The reader alone frees its finished slot, by
+//! a store. Closing sets the page's state first, then goes slot by slot: it changes
+//! the word of one not yet accepted before it wakes that reader. A reader checks the
+//! state after it claims, so a late one sees the close or is seen by it.
 //!
 //! The layout is a wire format, mirrored by `umbra_interpose.c`.
 use crate::error;
@@ -23,7 +23,7 @@ use mach2::traps::mach_task_self;
 use std::cell::Cell;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use umbra_core::Result;
 
 extern "C" {
@@ -243,9 +243,29 @@ impl Drop for Service {
     }
 }
 
+/// The run's service, if any image has a page. The pages keep it: it goes with the
+/// last one, and at once when a setup fails that no other page needs it for.
+#[derive(Clone, Default)]
+pub(crate) struct SharedService(Arc<Mutex<Weak<Service>>>);
+impl SharedService {
+    pub(crate) fn current(&self) -> Option<Arc<Service>> {
+        self.0.lock().unwrap().upgrade()
+    }
+    fn obtain(&self) -> Result<Arc<Service>> {
+        let mut kept = self.0.lock().unwrap();
+        if let Some(service) = kept.upgrade() {
+            return Ok(service);
+        }
+        let service = Arc::new(Service::new()?);
+        *kept = Arc::downgrade(&service);
+        Ok(service)
+    }
+}
+
 /// One image's slot page.
 pub(crate) struct Channel {
     page: Page,
+    _service: Arc<Service>,
     next: Cell<u32>,
     /// Where the image has the slot page and the bell page.
     pub(crate) slots: u64,
@@ -253,7 +273,8 @@ pub(crate) struct Channel {
 }
 impl Channel {
     /// Map both pages into `task`. A failure leaves nothing behind.
-    pub(crate) fn open(task: u32, service: &Service) -> Result<Self> {
+    pub(crate) fn open(task: u32, run: &SharedService) -> Result<Self> {
+        let service = run.obtain()?;
         step(5)?;
         let page = Page::new()?;
         page.word(COUNT).store(SLOTS, SeqCst);
@@ -265,6 +286,7 @@ impl Channel {
             .inspect_err(|_| unmap(task, slots))?;
         Ok(Self {
             page,
+            _service: service,
             next: Cell::new(0),
             slots,
             bell,
@@ -278,7 +300,7 @@ impl Channel {
     pub(crate) fn clear_step() -> Result<()> {
         step(9)
     }
-    /// Undo `open` for an image that was never told of it.
+    /// Undo `open` for an image that does not run with it.
     pub(crate) fn withdraw(self, task: u32) {
         unmap(task, self.slots);
         unmap(task, self.bell);
@@ -340,6 +362,12 @@ impl Channel {
     /// Send an accepted request, which has had no effect, to the stop path.
     pub(crate) fn retire(&self, slot: u32) {
         self.finish(slot, ACCEPTED, RETIRED);
+    }
+    /// Send every waiting request to the stop path. None is accepted on the way.
+    pub(crate) fn release(&self) {
+        for slot in 0..SLOTS {
+            self.finish(slot, PUBLISHED, RETIRED);
+        }
     }
     /// Stop taking requests. Accepted ones are still answered.
     pub(crate) fn close(&self) {

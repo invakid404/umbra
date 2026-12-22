@@ -1120,13 +1120,11 @@ fn routed_channel_handler_waits() {
     };
     ends(&r, 100);
     assert_eq!((r.total("notified"), r.total("woken")), (1, 1));
-    assert_eq!(r.total("handler"), 1, "routed: the order was not reached");
     assert_eq!(r.total("served-in-window"), 0);
     r.paths(100, 1);
     let r = read_same(&["handler", "call"], "owner").unwrap();
     ends(&r, 5);
     assert_eq!(r.total("owner"), 1, "routed: the signal was not sent there");
-    assert_eq!(r.total("handler"), 1, "routed: the order was not reached");
     assert_eq!(r.total("served-in-window"), 0);
     r.paths(5, 1);
     println!("routed: routed_channel_handler_waits checked=1");

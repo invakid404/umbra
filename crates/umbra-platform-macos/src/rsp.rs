@@ -131,7 +131,7 @@ pub struct Rsp {
     /// Values set aside after the stop handler's read, with the write count then.
     pub(crate) set_aside: Option<(StopRegisters, u64)>,
     /// The read channel's bell, watched only while waiting for a stop.
-    pub(crate) channel_service: Option<std::sync::Arc<crate::channel::Service>>,
+    pub(crate) channel_service: Option<crate::channel::SharedService>,
     ownership: Option<umbra_platform::shutdown::Reservation>,
     /// Debug aid: distinguishes concurrent connections in UMBRA_RSP_LOG output.
     pub id: u32,
@@ -602,6 +602,13 @@ impl Rsp {
             if remaining.is_zero() {
                 return Ok(false);
             }
+            let watched = event == libc::POLLIN
+                && !self.request_active
+                && !self.teardown
+                && !finish_frame
+                && self.interrupt.is_none();
+            let run = self.channel_service.as_ref().filter(|_| watched);
+            let service = run.and_then(|run| run.current());
             let mut fds = [
                 libc::pollfd {
                     fd: self.stream.as_raw_fd(),
@@ -618,18 +625,7 @@ impl Rsp {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: match &self.channel_service {
-                        Some(service)
-                            if event == libc::POLLIN
-                                && !self.request_active
-                                && !self.teardown
-                                && !finish_frame
-                                && self.interrupt.is_none() =>
-                        {
-                            service.fd()
-                        }
-                        _ => -1,
-                    },
+                    fd: service.as_ref().map_or(-1, |service| service.fd()),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -685,6 +681,13 @@ impl Rsp {
             if fds[2].revents != 0 {
                 return Ok(false);
             }
+        }
+    }
+    /// What held a waiting read of this run may have ended.
+    pub(crate) fn rescan_requests(&self) {
+        let run = self.channel_service.as_ref();
+        if let Some(service) = run.and_then(|run| run.current()) {
+            service.rescan();
         }
     }
     fn write_packet(&mut self, bytes: &[u8], limit: Instant) -> Result<()> {
