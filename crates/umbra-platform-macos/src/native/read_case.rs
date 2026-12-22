@@ -26,6 +26,17 @@ pub(super) fn lookup_fails() -> bool {
     }
     fails
 }
+/// Where a channel's setup writes its names, the page's address and the clearing
+/// zeros. A case sends one of the first two, and the zeros, to an unmapped address,
+/// so that the helper itself refuses them.
+pub(super) fn setup_writes([names, slots, clear]: [u64; 3]) -> [u64; 3] {
+    const UNMAPPED: u64 = 4096;
+    match case() {
+        "write-names" => [UNMAPPED, slots, UNMAPPED],
+        "write-slots" => [names, UNMAPPED, UNMAPPED],
+        _ => [names, slots, clear],
+    }
+}
 impl Session {
     fn image(&self, index: usize) -> (usize, u64) {
         (index, self.exec_generation)
@@ -48,6 +59,28 @@ impl Session {
             "waiting-at-close",
             channel.waiting() as u64,
         );
+    }
+    /// The packets from the start of a held waiter's handler until the request that
+    /// waited through it is accepted, by the threads they let run.
+    pub(super) fn case_packet(&self, packet: &str) {
+        let waiter = self.parked.keys().next().map(|t| t.0.native_id);
+        let (Some(waiter), "notice") = (waiter, case()) else {
+            return;
+        };
+        if get("handler-with-request") == 0 || get("served-after-handler") > 0 {
+            return;
+        }
+        let reader = get("reader-thread");
+        let name = if packet == format!("vCont;C14:{waiter:x}") {
+            "packet-handler"
+        } else if packet == format!("vCont;c:{waiter:x}") && self.window_open() {
+            "packet-waiter"
+        } else if packet == format!("vCont;c:{reader:x}") && !self.window_open() {
+            "packet-reader"
+        } else {
+            "packet-other"
+        };
+        add((0, 0), name, 1);
     }
     /// A held wait's own handler is about to run.
     pub(super) fn case_handler_runs(&self, index: usize) {
@@ -186,6 +219,9 @@ impl MacosTraceBackend {
             "busy" if get("slots-full") == 0 => {
                 let full = requests == 64 && get("stopped") > 0;
                 add((0, 0), "slots-full", u64::from(full));
+                if full {
+                    add((0, 0), "stopped-when-full", get("stopped"));
+                }
                 !full
             }
             "exit" if served >= 40 => {
@@ -232,6 +268,12 @@ impl MacosTraceBackend {
             add(image, "served-while-parked", 1);
         }
         let pid = s.id.0.native_id;
+        if call.index == 0 && get("reader-thread") == 0 {
+            add((0, 0), "reader-thread", call.thread.0.native_id);
+        }
+        if call.index == 0 && get("handler-with-request") > 0 {
+            add((0, 0), "served-after-handler", 1);
+        }
         match case() {
             "signal-accepted" if once() => {
                 send(pid, libc::SIGUSR1);

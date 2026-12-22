@@ -2030,6 +2030,9 @@ impl Session {
         if handler {
             live.rsp.rescan_requests();
         }
+        #[cfg(feature = "read-path-witness")]
+        self.case_packet(packet);
+        let live = self.live.as_mut().unwrap();
         live.go(packet, window)
     }
     /// The channel of a running image whose requests can be answered now.
@@ -2934,16 +2937,20 @@ impl Session {
         };
         let mut named = channel.bell.to_le_bytes().to_vec();
         named.extend(self.id.0.native_id.to_le_bytes());
+        let writes = [control + 24, control + 16, control + 16];
+        #[cfg(feature = "read-path-witness")]
+        let writes = read_case::setup_writes(writes);
+        let [names, slots, clear] = writes;
         // The library looks for the slot page's address, so it is written last.
         let written = self
-            .write(control + 24, &named)
+            .write(names, &named)
             .and_then(|()| Channel::publish_step())
-            .and_then(|()| self.write(control + 16, &channel.slots.to_le_bytes()));
+            .and_then(|()| self.write(slots, &channel.slots.to_le_bytes()));
         if written.is_ok() {
             return Ok(Some(channel));
         }
         let cleared = self
-            .write(control + 16, &[0; 24])
+            .write(clear, &[0; 24])
             .and_then(|()| Channel::clear_step());
         #[cfg(feature = "read-path-witness")]
         let pages = [channel.slots, channel.bell];

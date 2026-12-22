@@ -1960,7 +1960,7 @@ jobs:
           done
           # Routed sequential reads (#564), driven through the real interposer
           # library and its slot page. The feature adds counts and forced steps.
-          for case_name in call_floor_sequential_read_task_port read_channel_no_stop read_channel_gate_at_every_resume read_channel_slots_busy read_channel_close_wakes_readers read_channel_partial_setup read_channel_stale_image; do
+          for case_name in call_floor_sequential_read_task_port read_channel_no_stop read_channel_gate_at_every_resume read_channel_slots_busy read_channel_close_wakes_readers read_channel_partial_setup read_channel_refused_writes read_channel_stale_image; do
             name="native::teardown_tests::routed::$case_name" log="$RUNNER_TEMP/$case_name.log"
             cargo test -p umbra-platform-macos --features test-park-order,read-path-witness --lib -- --exact --nocapture --test-threads=1 "$name" 2>&1 | tee "$log"
             grep -Fq "test $name ..." "$log"

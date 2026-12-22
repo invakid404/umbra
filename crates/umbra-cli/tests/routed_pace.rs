@@ -988,7 +988,8 @@ fn routed_channel_answers() {
 }
 
 /// Four readers never fall back. With a hundred, nothing is accepted until every
-/// slot is taken and one more reader has stopped; each read is then answered once.
+/// slot is taken and 36 reads have stopped, which the 36 readers without a slot make
+/// in any order they run. Each read is then answered once.
 #[cfg(feature = "read-path-witness")]
 #[test]
 fn routed_channel_readers() {
@@ -1003,7 +1004,9 @@ fn routed_channel_readers() {
         1,
         "routed: the order was not reached"
     );
-    assert!(busy >= 36, "routed: busy={busy}");
+    let forced = r.total("stopped-when-full");
+    assert!(forced >= 36, "routed: accepted after {forced} stops");
+    assert!(busy >= forced, "routed: busy={busy}");
     r.paths(2000 - busy, busy);
     println!("routed: routed_channel_readers checked=1");
 }
@@ -1090,6 +1093,10 @@ fn routed_channel_parked_wait() {
     // One notification, then one wake, in that order.
     assert_eq!((r.total("notified"), r.total("woken")), (1, 1));
     assert_eq!(r.total("woken-after-notice"), 1);
+    // The handler's packet names the waiter alone. The one after it names the other
+    // thread alone, and the waiting request is accepted before any further packet.
+    let packets = ["packet-handler", "packet-reader", "packet-other"].map(|name| r.total(name));
+    assert_eq!(packets, [1, 1, 0], "routed: resumes {:?}", r.images);
     assert_eq!(r.total("stopped"), 0);
     println!("routed: routed_channel_parked_wait checked=1");
 }
@@ -1237,6 +1244,13 @@ fn routed_channel_unavailable() {
             r.stderr
         );
         assert_eq!(r.total("left-behind"), 0, "routed: step {step}");
+        r.paths(0, 400);
+    }
+    // The helper itself refuses one of the optional writes, and the one that would
+    // clear them. The page's address was never written, so the program runs.
+    for order in ["write-names", "write-slots"] {
+        let r = read_same(&args, order).unwrap();
+        assert_eq!(r.total("left-behind"), 0, "routed: {order}");
         r.paths(0, 400);
     }
     println!("routed: routed_channel_unavailable checked=1");

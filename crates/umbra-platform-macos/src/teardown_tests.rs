@@ -2376,6 +2376,7 @@ pub(super) mod routed {
             let layout = floor_layout();
             let mut values = values;
             let mut counts = FloorCounts::default();
+            let mut memory_writes = 0;
             let mut buf = Vec::new();
             let mut bytes = [0u8; 4096];
             loop {
@@ -2414,6 +2415,9 @@ pub(super) mod routed {
                     buf.drain(..end + 3);
                     counts.requests.push(body.clone());
                     let m = mode.load(std::sync::atomic::Ordering::SeqCst);
+                    // Bits 3 to 6: the memory writes that get an error, in order.
+                    // Bit 7: they are made all the same.
+                    let (refused, lands, m) = (m >> 3 & 15, m & 128 != 0, m & 7);
                     if m == 3 {
                         counts.final_values = values;
                         return counts;
@@ -2462,8 +2466,13 @@ pub(super) mod routed {
                     } else if body == "c" || body.starts_with("vCont") {
                         None
                     } else if m == 5 && body.starts_with('M') {
-                        floor_write_memory(&body);
-                        Some("OK".into())
+                        let refused = memory_writes < 4 && refused >> memory_writes & 1 == 1;
+                        memory_writes += 1;
+                        // Only the address is ever written before an error.
+                        if !refused || (lands && body.contains(",8:")) {
+                            floor_write_memory(&body);
+                        }
+                        Some(if refused { "E01" } else { "OK" }.into())
                     } else {
                         Some(String::new())
                     };
@@ -5231,11 +5240,19 @@ pub(super) mod routed {
         name: &str,
         f: impl FnOnce(&mut MacosTraceBackend, &Library, Result<()>),
     ) -> FloorCounts {
+        refused_case(name, 0, f)
+    }
+    /// The same, where the helper refuses some of the arming writes.
+    fn refused_case(
+        name: &str,
+        refused: u8,
+        f: impl FnOnce(&mut MacosTraceBackend, &Library, Result<()>),
+    ) -> FloorCounts {
         let mut library = Library::load(name);
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(ours));
         let mode = FloorMode::default();
-        mode.store(5, Ordering::SeqCst);
+        mode.store(5 | refused, Ordering::SeqCst);
         let helper = floor_helper(theirs, floor_values(3, false), false, mode);
         let mut b = MacosTraceBackend::default();
         b.routed_group = true;
@@ -5534,8 +5551,8 @@ pub(super) mod routed {
     }
 
     /// Every failing setup step leaves the original control block and, at once, no
-    /// descriptor of the service, whose page and thread go with them. In the last
-    /// one the control block cannot be cleared, which is an error.
+    /// descriptor of the service, whose page and thread go with them. The image is
+    /// armed each time. In the last one the clearing write reports an error too.
     #[cfg(feature = "read-path-witness")]
     #[test]
     fn read_channel_partial_setup() {
@@ -5562,7 +5579,7 @@ pub(super) mod routed {
             std::env::set_var("UMBRA_READ_PATH_CASE", order);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 arm_case("partial", |b, library, armed| {
-                    assert_eq!(armed.is_err(), step == "9", "routed: step {step}");
+                    assert!(armed.is_ok(), "routed: step {step}: {armed:?}");
                     let now = open_files();
                     if without == 0 {
                         without = now;
@@ -5574,9 +5591,8 @@ pub(super) mod routed {
                         [0; 3],
                         "routed: step {step}"
                     );
-                    if armed.is_ok() {
-                        b.sessions[0].continue_run().unwrap();
-                    }
+                    assert_eq!(library.word(0), interpose::ARM_MAGIC);
+                    b.sessions[0].continue_run().unwrap();
                 })
             }));
             std::env::remove_var("UMBRA_READ_PATH_CASE");
@@ -5585,16 +5601,95 @@ pub(super) mod routed {
             }
             assert_eq!(open_files(), files, "routed: step {step} left a descriptor");
         }
-        channel_case("whole", |_, library| {
-            reader(library);
+        // A second image's failed setup takes nothing from the first, which is
+        // served before it and after it by the same service.
+        let mut out = [[0u8; 8]; 2];
+        channel_case("whole", |b, library| {
+            let r = reader(library);
+            b.sessions[0].continue_run().unwrap();
+            let service = b.channel_service.current().map(|s| s.fd());
+            let now = open_files();
+            for (i, out) in out.iter_mut().enumerate() {
+                r.publish(i as u64, out);
+                let (task, thread, regs) =
+                    next_read(b).expect("routed: channel reads 0, expected 1");
+                copy_read(b, task, get(&regs, 2).unwrap(), &[7; 8]);
+                answer_read(b, thread, regs, 8);
+                assert_eq!(r.status(i as u64).load(Ordering::SeqCst), ANSWERED);
+                for step in 5..9 {
+                    std::env::set_var("UMBRA_READ_PATH_CASE", format!("setup-{step}"));
+                    second_image(b);
+                    std::env::remove_var("UMBRA_READ_PATH_CASE");
+                    assert_eq!(open_files(), now, "routed: step {step}");
+                    assert_eq!(b.channel_service.current().map(|s| s.fd()), service);
+                }
+            }
         });
+        assert_eq!(out, [[7; 8]; 2]);
         eprintln!("\nrouted: read_channel_partial_setup verified");
     }
 
-    /// An accepted read whose image was replaced writes nothing and gets no answer.
+    /// Arm one more image of the run, whose channel's setup fails, and drop it.
+    #[cfg(feature = "read-path-witness")]
+    fn second_image(b: &MacosTraceBackend) {
+        let mut library = Library::load("second");
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(ours));
+        let mode = FloorMode::default();
+        mode.store(5, Ordering::SeqCst);
+        let helper = floor_helper(theirs, floor_values(3, false), false, mode);
+        let mut s = session(std::process::id() as i32, Rsp::test_on_stream(stream));
+        s.stopped = true;
+        s.rsp.channel_service = b.read_service();
+        let section = s.image_section(library.base, ARM_SEGMENT, ARM_SECTION);
+        library.control = section.unwrap().unwrap().0;
+        s.arm_interposer(library.base, READ_FLOOR).unwrap();
+        assert_eq!([0, 2].map(|i| library.word(i)), [interpose::ARM_MAGIC, 0]);
+        s.torn_down = true;
+        drop(s);
+        helper.join().unwrap();
+    }
+
+    /// The helper refuses arming writes: the names, the page's address, the zeros
+    /// that would clear them, and the ordinary write that arms. What stands in the
+    /// control block decides. Without the page's address the image is armed and its
+    /// reads stop. With it, or without the ordinary write, the image never runs.
+    #[test]
+    fn read_channel_refused_writes() {
+        let files = open_files();
+        const NAMES: u8 = 1 << 3;
+        const SECOND: u8 = 1 << 4;
+        const THIRD: u8 = 1 << 5;
+        const LANDS: u8 = 1 << 7;
+        for (order, refused, runs) in [
+            ("names", NAMES, true),
+            ("names and zeros", NAMES | SECOND, true),
+            ("address", SECOND, true),
+            ("address and zeros", SECOND | THIRD, true),
+            ("written address and zeros", SECOND | THIRD | LANDS, false),
+            ("ordinary write", THIRD, false),
+        ] {
+            refused_case("refused", refused, |b, library, armed| {
+                assert_eq!(armed.is_ok(), runs, "routed: {order}: {armed:?}");
+                assert!(b.sessions[0].channel.is_none(), "routed: {order}");
+                assert!(b.channel_service.current().is_none(), "routed: {order}");
+                let magic = if runs { interpose::ARM_MAGIC } else { 0 };
+                assert_eq!(library.word(0), magic, "routed: {order}");
+                if runs {
+                    assert_eq!(library.word(2), 0, "routed: {order}");
+                }
+            });
+            assert_eq!(open_files(), files, "routed: {order}");
+        }
+        eprintln!("\nrouted: read_channel_refused_writes verified");
+    }
+
+    /// An accepted read whose image was replaced gets no answer, whether that was
+    /// before the copy, the register change, the first resume or the second. Only
+    /// the first leaves its buffer alone. Another thread has no hold on the call.
     #[test]
     fn read_channel_stale_image() {
-        for before_copy in [true, false] {
+        for before in 0..4 {
             let mut out = vec![0u8; 8];
             channel_case("stale", |b, library| {
                 let r = reader(library);
@@ -5603,11 +5698,13 @@ pub(super) mod routed {
                 let (task, thread, regs) =
                     next_read(b).expect("routed: channel reads 0, expected 1");
                 let buffer = get(&regs, 2).unwrap();
-                if !before_copy {
+                let replace = |b: &mut MacosTraceBackend, step| {
+                    b.sessions[0].exec_generation += u64::from(step == before);
+                };
+                replace(b, 0);
+                if before > 0 {
                     copy_read(b, task, buffer, &[7; 8]);
-                }
-                b.sessions[0].exec_generation += 1;
-                if before_copy {
+                } else {
                     assert_eq!(
                         b.copyout_read(task, buffer, &[7; 8]).unwrap(),
                         ReadCopy::Exited
@@ -5615,14 +5712,34 @@ pub(super) mod routed {
                     assert!(b.copyout_memory(task, buffer, &[7; 8]).is_err());
                     assert!(b.write_memory(task, buffer, &[7; 8]).is_err());
                 }
-                answer_read(b, thread, regs, 8);
+                replace(b, 1);
+                let resume = |thread| ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Syscall,
+                    signal: None,
+                };
+                let other = tid(thread.0.native_id + 1, thread.0.generation);
+                assert!(b.set_registers(other, &regs).is_err());
+                b.set_registers(thread, &regs).unwrap();
+                replace(b, 2);
+                assert!(b.resume(resume(other)).is_err());
+                b.resume(resume(thread)).unwrap();
+                assert!(matches!(
+                    b.events.pop_front(),
+                    Some(TraceEvent::SyscallExit { thread: t, .. }) if t == thread
+                ));
+                replace(b, 3);
+                assert!(b.resume(resume(other)).is_err());
+                assert!(b.channel_call.is_some());
+                b.resume(resume(thread)).unwrap();
+                assert!(b.channel_call.is_none());
                 assert_eq!(
                     r.status(0).load(Ordering::SeqCst),
                     ACCEPTED,
-                    "routed: answered"
+                    "routed: answered, replaced before step {before}"
                 );
             });
-            assert_eq!(out, vec![if before_copy { 0 } else { 7 }; 8]);
+            assert_eq!(out, vec![if before == 0 { 0 } else { 7 }; 8]);
         }
         eprintln!("\nrouted: read_channel_stale_image verified");
     }
