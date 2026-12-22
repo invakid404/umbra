@@ -12496,7 +12496,14 @@ fn fix_243_refuses_session_combination() {
     fix_243_refusal("fix-243-refuse-combination", SLATE_SPAWN_REFUSAL);
 }
 fn group_case(case: &str, phase: &str) {
-    let Some(mut sp) = slate_spawn(&format!("group-{case}-{phase}")) else {
+    #[allow(unused_mut)]
+    let mut directory = format!("group-{case}-{phase}");
+    // Cases that hold different providers keep separate samples.
+    #[cfg(feature = "test-provider-exit-order")]
+    if let Some(hold) = EXIT_HOLD.get() {
+        directory = format!("{directory}-{}", hold.replace(':', "-"));
+    }
+    let Some(mut sp) = slate_spawn(&directory) else {
         return;
     };
     let fenced = matches!(phase, "acquired" | "lost" | "conflict" | "setup-conflict");
