@@ -4,7 +4,7 @@ Synchronous journal contract with `umbra-core` and `serde` dependencies. Shared 
 record, recovery and checkpoint types are owned by core. This crate contains no
 journal-file I/O, CRC implementation, storage backend or lease service.
 Its `provider` module implements the journal server harness and IPC proxy.
-The workspace uses edition 2021 and pins Rust 1.100.0 for build validation.
+The workspace uses edition 2021 and pins Rust 1.100.1 for build validation.
 
 <!-- memoria:section id="public-contract" files="src/lib.rs" -->
 ## Public contract
