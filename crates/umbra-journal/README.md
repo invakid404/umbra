@@ -31,7 +31,9 @@ pub trait Journal: Send {
 
 `stop_provider` does nothing by default. The provider client uses it to stop and
 collect its own provider process, only while no request is outstanding, for a caller
-about to exit without destructors. It neither flushes nor closes the journal.
+about to exit without destructors. It neither flushes nor closes the journal. The
+supervisor's `TerminalJournal` wrapper forwards it, except while the journal is in use
+elsewhere, which counts as a request outstanding.
 
 Construct an implementation outside the trait and inject it as `Box<dyn Journal>`.
 One owner orders calls. An iterator borrows the session; dropping it must release
