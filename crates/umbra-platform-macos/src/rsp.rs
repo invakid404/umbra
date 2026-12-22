@@ -113,6 +113,9 @@ impl Wakeups {
         }
     }
 }
+/// Register values a routed stop packet carried for one thread, in register-number
+/// order, and whether an answer-shape register write has since refreshed them.
+pub(crate) type StopRegisters = (umbra_core::ThreadId, Vec<u64>, bool);
 pub struct Rsp {
     wakeup: std::sync::Arc<Wakeup>,
     teardown: bool,
@@ -121,11 +124,11 @@ pub struct Rsp {
     pub(crate) attach_sent: bool,
     /// Register values a routed stop packet carried for its thread, valid for that
     /// stop only; the flag marks values refreshed by an answer-shape write.
-    pub(crate) stop_registers: Option<(umbra_core::ThreadId, Vec<u64>, bool)>,
+    pub(crate) stop_registers: Option<StopRegisters>,
     /// Writes to the helper that were not pure reads.
     pub(crate) non_read_writes: u64,
     /// Values set aside after the stop handler's read, with the write count then.
-    pub(crate) set_aside: Option<((umbra_core::ThreadId, Vec<u64>, bool), u64)>,
+    pub(crate) set_aside: Option<(StopRegisters, u64)>,
     ownership: Option<umbra_platform::shutdown::Reservation>,
     /// Debug aid: distinguishes concurrent connections in UMBRA_RSP_LOG output.
     pub id: u32,
