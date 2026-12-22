@@ -642,6 +642,8 @@ impl Rsp {
         }
     }
     fn write_packet(&mut self, bytes: &[u8], limit: Instant) -> Result<()> {
+        #[cfg(feature = "read-path-witness")]
+        crate::read_witness::packet(bytes);
         // Anything but a read may change the thread: drop the stop's values.
         if !matches!(bytes, [b'$', b'g' | b'p' | b'm' | b'x' | b'q', ..]) {
             self.stop_registers = None;

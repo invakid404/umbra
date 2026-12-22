@@ -2362,7 +2362,8 @@ pub(super) mod routed {
     /// single-register read gets the current value, a write is applied and gets OK,
     /// a continue gets nothing. Ends at end of stream.
     /// 0 answers as the system's helper; 1 fails reads; 2 fails every register write
-    /// after the first; 3 closes the connection at the next request.
+    /// after the first; 3 closes the connection at the next request; 5 also performs
+    /// memory writes, which the read cases direct at this process's own memory.
     type FloorMode = std::sync::Arc<std::sync::atomic::AtomicU8>;
     fn floor_helper(
         mut peer: std::os::unix::net::UnixStream,
@@ -2459,6 +2460,9 @@ pub(super) mod routed {
                         Some("OK".to_string())
                     } else if body == "c" || body.starts_with("vCont") {
                         None
+                    } else if m == 5 && body.starts_with('M') {
+                        floor_write_memory(&body);
+                        Some("OK".into())
                     } else {
                         Some(String::new())
                     };
@@ -2469,6 +2473,13 @@ pub(super) mod routed {
                 }
             }
         })
+    }
+    fn floor_write_memory(body: &str) {
+        let (at, data) = body[1..].split_once(':').unwrap();
+        let address = u64::from_str_radix(at.split(',').next().unwrap(), 16).unwrap();
+        let data = rsp::unhex(data).unwrap();
+        // SAFETY: the cases below name only live, writable memory of this process.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), address as *mut u8, data.len()) };
     }
     /// One answered call through the call stop and resume path: the stop, the
     /// register write that answers it (success, or a refusal with the carry flag),
@@ -5099,5 +5110,465 @@ pub(super) mod routed {
             assert_eq!(b.sessions[0].parked.len(), 1);
         });
         eprintln!("\nrouted: routed_park_second_owner verified");
+    }
+
+    // ---- The read channel, driven as the interposer library drives it (no network) ----
+
+    const READ_FLOOR: u32 = 4096;
+    const READ_BYTES: usize = 65536;
+    /// What the supervisor calls for a sequential read's bytes.
+    fn copy_read(b: &mut MacosTraceBackend, task: TaskId, address: u64, bytes: &[u8]) {
+        b.write_memory(task, address, bytes).unwrap();
+    }
+    /// The interposer library itself, loaded inert into this process, and its
+    /// control block: magic, floor, slot page, bell page, process id.
+    struct Library {
+        handle: *mut libc::c_void,
+        base: u64,
+        control: u64,
+        _file: std::path::PathBuf,
+    }
+    impl Library {
+        fn load(name: &str) -> Self {
+            let file = std::env::temp_dir().join(format!("{name}-{}.dylib", std::process::id()));
+            std::fs::write(&file, interpose::DYLIB).unwrap();
+            let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path; the library has no initializer.
+            let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            assert!(!handle.is_null(), "routed: the library did not load");
+            // SAFETY: read-only queries over this process's own image list.
+            let base = unsafe {
+                (0..mach2::dyld::_dyld_image_count())
+                    .find(|&i| {
+                        let name = std::ffi::CStr::from_ptr(mach2::dyld::_dyld_get_image_name(i));
+                        name.to_bytes()
+                            .ends_with(file.file_name().unwrap().as_bytes())
+                    })
+                    .map(|i| mach2::dyld::_dyld_get_image_header(i) as u64)
+                    .unwrap()
+            };
+            std::fs::remove_file(&file).unwrap();
+            Self {
+                handle,
+                base,
+                control: 0,
+                _file: file,
+            }
+        }
+        fn word(&self, i: u64) -> u64 {
+            // SAFETY: five words of the loaded library's control block.
+            unsafe { ((self.control + 8 * i) as *const u64).read_volatile() }
+        }
+    }
+    impl Drop for Library {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from dlopen above.
+            unsafe { libc::dlclose(self.handle) };
+        }
+    }
+    /// A reader's side of the slot page. The layout is a wire format, shared with
+    /// `umbra_interpose.c`: state, gate, slot count, unused, busy and gated counts,
+    /// then 64-byte slots of a status word, four arguments, the value and a flag.
+    struct Reader(u64);
+    const PUBLISHED: u32 = 2;
+    const ACCEPTED: u32 = 3;
+    const ANSWERED: u32 = 4;
+    const RETIRED: u32 = 5;
+    impl Reader {
+        fn header(&self, i: u64) -> &std::sync::atomic::AtomicU32 {
+            // SAFETY: the slot page stays mapped in this process.
+            unsafe { &*((self.0 + 4 * i) as *const _) }
+        }
+        fn status(&self, slot: u64) -> &std::sync::atomic::AtomicU32 {
+            self.header(16 + 16 * slot)
+        }
+        fn field(&self, slot: u64, i: u64) -> *mut u64 {
+            (self.0 + 64 + 64 * slot + 8 + 8 * i) as *mut u64
+        }
+        fn publish(&self, slot: u64, buffer: &mut [u8]) {
+            for (i, v) in [
+                9 + slot,
+                4096,
+                buffer.as_mut_ptr() as u64,
+                buffer.len() as u64,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: a free slot of the live page.
+                unsafe { self.field(slot, i as u64).write_volatile(v) };
+            }
+            self.status(slot).store(PUBLISHED, Ordering::SeqCst);
+        }
+        fn value(&self, slot: u64) -> (u64, u64) {
+            // SAFETY: as above.
+            unsafe {
+                (
+                    self.field(slot, 4).read_volatile(),
+                    self.field(slot, 5).read_volatile(),
+                )
+            }
+        }
+    }
+    fn open_files() -> usize {
+        std::fs::read_dir("/dev/fd").unwrap().count()
+    }
+    /// One running routed session, armed through the library's real control block.
+    fn channel_case(name: &str, f: impl FnOnce(&mut MacosTraceBackend, &Library)) -> FloorCounts {
+        let mut library = Library::load(name);
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(ours));
+        let mode = FloorMode::default();
+        mode.store(5, Ordering::SeqCst);
+        let helper = floor_helper(theirs, floor_values(3, false), false, mode);
+        let mut b = MacosTraceBackend::default();
+        b.routed_group = true;
+        let mut s = session(std::process::id() as i32, Rsp::test_on_stream(stream));
+        s.registers.extend(floor_layout());
+        s.stopped = true;
+        b.sessions.push(s);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let section = b.sessions[0]
+                .image_section(library.base, ARM_SEGMENT, ARM_SECTION)
+                .unwrap()
+                .unwrap();
+            library.control = section.0;
+            b.sessions[0]
+                .arm_interposer(library.base, READ_FLOOR)
+                .unwrap();
+            assert_eq!(library.word(0), interpose::ARM_MAGIC);
+            assert_eq!(library.word(1), u64::from(READ_FLOOR));
+            assert!(
+                section.1 >= 40,
+                "routed: channel reads 0, expected some: the control block has no channel"
+            );
+            f(&mut b, &library);
+        }));
+        for s in &mut b.sessions {
+            s.torn_down = true;
+        }
+        drop(b);
+        let counts = helper.join().unwrap();
+        // SAFETY: leaves the library as it was loaded, for the next case.
+        unsafe { std::ptr::write_bytes(library.control as *mut u8, 0, 16) };
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        counts
+    }
+    fn reader(library: &Library) -> Reader {
+        assert_ne!(library.word(2), 0, "routed: no slot page");
+        assert_eq!(library.word(4), u64::from(std::process::id()));
+        Reader(library.word(2))
+    }
+    /// The next entry, taken by the ordinary event loop.
+    fn next_read(b: &mut MacosTraceBackend) -> Option<(TaskId, ThreadId, RegisterSet)> {
+        for _ in 0..50 {
+            match b.poll_event(Duration::from_millis(20)).unwrap() {
+                umbra_platform::EventPoll::Event(TraceEvent::SyscallEntry {
+                    task,
+                    thread,
+                    registers,
+                }) => return Some((task, thread, registers)),
+                umbra_platform::EventPoll::Idle => {}
+                other => panic!("routed: unexpected {other:?}"),
+            }
+        }
+        None
+    }
+    fn answer_read(b: &mut MacosTraceBackend, thread: ThreadId, mut regs: RegisterSet, n: u64) {
+        use umbra_platform::SyscallAbi as _;
+        abi::DarwinArm64Abi
+            .emulate_result(
+                &mut regs,
+                &EmulatedResult {
+                    outcome: OperationOutcome::Success { return_value: n },
+                    memory_writes: vec![],
+                },
+            )
+            .unwrap();
+        let resume = ResumeCommand {
+            thread,
+            mode: ResumeMode::Syscall,
+            signal: None,
+        };
+        b.set_registers(thread, &regs).unwrap();
+        b.resume(resume.clone()).unwrap();
+        assert!(matches!(
+            b.events.pop_front(),
+            Some(TraceEvent::SyscallExit { thread: t, .. }) if t == thread
+        ));
+        b.resume(resume).unwrap();
+    }
+
+    #[test]
+    fn call_floor_sequential_read_task_port() {
+        for size in [64, READ_BYTES] {
+            let mode = FloorMode::default();
+            mode.store(5, Ordering::SeqCst);
+            let mut out = vec![0u8; size];
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let address = out.as_mut_ptr() as u64;
+            let c = floor_case_with(
+                mode,
+                true,
+                |values| {
+                    let mut values = values.to_vec();
+                    values[0] = abi::INTERPOSE_READ;
+                    values[16] = abi::INTERPOSE_TRAP;
+                    floor_stop(&values, complete)
+                },
+                false,
+                false,
+                |b, _| {
+                    b.sessions[0].task =
+                        Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+                    let task = b.sessions[0].id;
+                    copy_read(b, task, address, &bytes);
+                    false
+                },
+            );
+            assert_eq!(out, bytes);
+            floor_report(&format!("read-{size}"), &c);
+            let exchanges = c.requests.len() - 1;
+            assert!(
+                exchanges <= 3,
+                "routed: size={size} exchanges={exchanges}, expected at most 3"
+            );
+            floor_ends_with_one_continue(&c);
+        }
+        eprintln!("\nrouted: call_floor_sequential_read_task_port verified");
+    }
+
+    #[test]
+    fn read_channel_no_stop() {
+        let mut out = vec![0u8; 64];
+        let mut before = 0;
+        let c = channel_case("no_stop", |b, library| {
+            let r = reader(library);
+            b.sessions[0].continue_run().unwrap();
+            before = 1;
+            r.publish(0, &mut out);
+            let (task, thread, regs) = next_read(b).expect("routed: channel reads 0, expected 1");
+            assert_eq!(thread.0.native_id, 9);
+            assert_eq!(get(&regs, 16).unwrap(), abi::INTERPOSE_TRAP);
+            assert_eq!(get(&regs, 0).unwrap(), abi::INTERPOSE_READ);
+            assert_eq!(r.status(0).load(Ordering::SeqCst), ACCEPTED);
+            copy_read(b, task, get(&regs, 2).unwrap(), &[7; 64]);
+            answer_read(b, thread, regs, 64);
+            assert_eq!(r.status(0).load(Ordering::SeqCst), ANSWERED);
+            assert_eq!(r.value(0), (64, 0));
+            assert!(!b.sessions[0].stopped && b.events.is_empty());
+        });
+        assert_eq!((out, before), (vec![7; 64], 1));
+        // Everything after the one continue would be this read's: there is nothing.
+        floor_ends_with_one_continue(&c);
+        eprintln!("\nrouted: read_channel_no_stop verified");
+    }
+
+    /// The gate a window's owner reads is right at every packet that lets the
+    /// process run, and one function sends them all.
+    #[test]
+    fn read_channel_gate_at_every_resume() {
+        channel_case("gate", |b, library| {
+            let r = reader(library);
+            let gate = || r.header(1).load(Ordering::SeqCst);
+            let owner = tid(9, 1);
+            let window = |s: &mut Session, kind| {
+                s.pending.insert(
+                    owner,
+                    Pending {
+                        terminal: None,
+                        forwarded: None,
+                        thread: owner,
+                        creation: None,
+                        entry: 4096,
+                        gate: 4100,
+                        entry_breakpoint: Breakpoint {
+                            original: [1, 16, 0, 212],
+                            interposer: false,
+                        },
+                        kind,
+                        hardware: false,
+                    },
+                );
+            };
+            let s = &mut b.sessions[0];
+            s.continue_run().unwrap();
+            assert_eq!(gate(), 1, "routed: closed with no window");
+            for kind in [
+                ReturnKind::Syscall,
+                ReturnKind::Wait,
+                ReturnKind::WaitAfterSignal { handler_sp: None },
+            ] {
+                window(s, kind);
+                s.continue_absorbed().unwrap();
+                assert_eq!(gate(), 0, "routed: open for a window's owner");
+                s.pending.clear();
+                s.continue_run().unwrap();
+                assert_eq!(gate(), 1, "routed: closed after the window");
+            }
+            // A held wait whose own handler runs, then returns.
+            s.parked.insert(
+                owner,
+                park::Wait {
+                    handler_sp: Some(1),
+                    ..park_wait_for_test()
+                },
+            );
+            s.continue_thread(owner).unwrap();
+            assert_eq!(gate(), 0, "routed: open during a held wait's handler");
+            s.parked.clear();
+        });
+        let source = include_str!("native.rs");
+        let product = source.split("\nmod tests {").next().unwrap();
+        let sends = product.matches("rsp.send(").count()
+            + product.matches(".send(&format!(\"vCont").count();
+        assert_eq!(
+            sends, 1,
+            "routed: a packet that lets the process run skips the gate"
+        );
+        eprintln!("\nrouted: read_channel_gate_at_every_resume verified");
+    }
+    fn park_wait_for_test() -> park::Wait {
+        park::Wait {
+            child: 1,
+            ready: false,
+            handled: false,
+            notify: false,
+            handler_sp: None,
+            exec: 0,
+            call: [4096, 7, 42, 0, 0, 0],
+        }
+    }
+
+    /// The slot count is fixed, and each of a full page's requests is taken once.
+    #[test]
+    fn read_channel_slots_busy() {
+        let mut out = vec![vec![0u8; 8]; 64];
+        channel_case("slots", |b, library| {
+            let r = reader(library);
+            assert_eq!(r.header(2).load(Ordering::SeqCst), 64, "routed: slots");
+            b.sessions[0].continue_run().unwrap();
+            for (i, buffer) in out.iter_mut().enumerate() {
+                r.publish(i as u64, buffer);
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..64 {
+                let (task, thread, regs) =
+                    next_read(b).expect("routed: channel reads, expected 64");
+                assert!(seen.insert(thread.0.native_id));
+                copy_read(
+                    b,
+                    task,
+                    get(&regs, 2).unwrap(),
+                    &thread.0.native_id.to_le_bytes(),
+                );
+                answer_read(b, thread, regs, 8);
+            }
+            assert!(b.events.is_empty());
+            assert!((0..64).all(|i| r.status(i).load(Ordering::SeqCst) == ANSWERED));
+        });
+        assert!(out.iter().zip(9u64..).all(|(o, i)| **o == i.to_le_bytes()));
+        eprintln!("\nrouted: read_channel_slots_busy verified");
+    }
+
+    /// Close changes the word each reader sleeps on, whatever step it had reached.
+    /// Accepted work is not touched, and nothing is accepted from a closed page.
+    #[test]
+    fn read_channel_close_wakes_readers() {
+        let files = open_files();
+        let mut out = vec![vec![0u8; 8]; 4];
+        channel_case("close", |b, library| {
+            let r = reader(library);
+            b.sessions[0].continue_run().unwrap();
+            r.publish(0, &mut out[0]);
+            let (_, thread, regs) = next_read(b).expect("routed: channel reads 0, expected 1");
+            r.publish(1, &mut out[1]);
+            r.status(2).store(1, Ordering::SeqCst);
+            b.stop(0, "W00".into(), false).unwrap();
+            let status = |i| r.status(i).load(Ordering::SeqCst);
+            assert_eq!(r.header(0).load(Ordering::SeqCst), 2, "routed: still open");
+            assert_eq!(status(0), ACCEPTED, "routed: accepted work was changed");
+            assert_eq!(
+                status(1),
+                RETIRED,
+                "routed: a published request can sleep for ever"
+            );
+            assert_eq!(
+                status(2),
+                RETIRED,
+                "routed: a claimed slot can still be published"
+            );
+            // The call ends without an answer: its process has gone.
+            answer_read(b, thread, regs, 8);
+            assert_eq!(status(0), ACCEPTED);
+        });
+        assert_eq!(
+            open_files(),
+            files,
+            "routed: the service's pipe was left behind"
+        );
+        eprintln!("\nrouted: read_channel_close_wakes_readers verified");
+    }
+
+    /// Every failing setup step leaves the original control block and no descriptor.
+    #[test]
+    fn read_channel_partial_setup() {
+        let files = open_files();
+        for step in 0..9 {
+            std::env::set_var("UMBRA_READ_PATH_CASE", format!("setup-{step}"));
+            let result = std::panic::catch_unwind(|| {
+                channel_case("partial", |b, library| {
+                    assert_eq!(
+                        [2, 3, 4].map(|i| library.word(i)),
+                        [0; 3],
+                        "routed: step {step}"
+                    );
+                    b.sessions[0].continue_run().unwrap();
+                })
+            });
+            std::env::remove_var("UMBRA_READ_PATH_CASE");
+            if let Err(e) = result {
+                std::panic::resume_unwind(e)
+            }
+            assert_eq!(open_files(), files, "routed: step {step} left a descriptor");
+        }
+        channel_case("whole", |_, library| {
+            reader(library);
+        });
+        eprintln!("\nrouted: read_channel_partial_setup verified");
+    }
+
+    /// An accepted read whose image was replaced writes nothing and gets no answer.
+    #[test]
+    fn read_channel_stale_image() {
+        for before_copy in [true, false] {
+            let mut out = vec![0u8; 8];
+            channel_case("stale", |b, library| {
+                let r = reader(library);
+                b.sessions[0].continue_run().unwrap();
+                r.publish(0, &mut out);
+                let (task, thread, regs) =
+                    next_read(b).expect("routed: channel reads 0, expected 1");
+                let buffer = get(&regs, 2).unwrap();
+                if !before_copy {
+                    copy_read(b, task, buffer, &[7; 8]);
+                }
+                b.sessions[0].exec_generation += 1;
+                if before_copy {
+                    assert!(b.copyout_memory(task, buffer, &[7; 8]).is_err());
+                    assert!(b.write_memory(task, buffer, &[7; 8]).is_err());
+                }
+                answer_read(b, thread, regs, 8);
+                assert_eq!(
+                    r.status(0).load(Ordering::SeqCst),
+                    ACCEPTED,
+                    "routed: answered"
+                );
+            });
+            assert_eq!(out, vec![if before_copy { 0 } else { 7 }; 8]);
+        }
+        eprintln!("\nrouted: read_channel_stale_image verified");
     }
 }

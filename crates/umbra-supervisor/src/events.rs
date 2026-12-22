@@ -3549,7 +3549,21 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
         OperationOutcome,
         bool,
+        /// The platform call that carried each copy.
+        std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
     );
+    impl Pace {
+        fn copy(&mut self, call: &'static str, addr: u64, data: &[u8]) -> Result<()> {
+            assert_eq!(addr, 4096);
+            assert_eq!(data, &[123; 4097]);
+            self.0.lock().unwrap().push(data.len());
+            self.3.lock().unwrap().push(call);
+            if self.2 {
+                return Err(error(ErrorKind::Io, "test.write", "failed write"));
+            }
+            Ok(())
+        }
+    }
     impl TraceBackend for Pace {
         fn prepare_spawn_directories(
             &mut self,
@@ -3574,16 +3588,10 @@ mod tests {
             panic!("renewal failure must precede memory read")
         }
         fn write_memory(&mut self, _: TaskId, addr: u64, data: &[u8]) -> Result<()> {
-            assert_eq!(addr, 4096);
-            assert_eq!(data, &[123; 4097]);
-            self.0.lock().unwrap().push(data.len());
-            if self.2 {
-                return Err(error(ErrorKind::Io, "test.write", "failed write"));
-            }
-            Ok(())
+            self.copy("write", addr, data)
         }
-        fn copyout_memory(&mut self, task: TaskId, addr: u64, bytes: &[u8]) -> Result<()> {
-            self.write_memory(task, addr, bytes)
+        fn copyout_memory(&mut self, _: TaskId, addr: u64, data: &[u8]) -> Result<()> {
+            self.copy("copyout", addr, data)
         }
         fn registers(&mut self, _: ThreadId) -> Result<RegisterSet> {
             unreachable!()
@@ -3682,9 +3690,20 @@ mod tests {
         fail_write: bool,
         offset: Option<u64>,
     ) -> Vec<usize> {
+        pace_copies(abi, routed, outcome, fail_write, offset).0
+    }
+    /// The bytes sent, then the platform call that carried each copy.
+    fn pace_copies(
+        abi: &str,
+        routed: bool,
+        outcome: OperationOutcome,
+        fail_write: bool,
+        offset: Option<u64>,
+    ) -> (Vec<usize>, Vec<&'static str>) {
         let mut s = supervisor();
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backend = Pace(log.clone(), outcome, fail_write);
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Pace(log.clone(), outcome, fail_write, calls.clone());
         s.platform.control = Box::new(backend.clone());
         s.platform.abi = Box::new(backend.clone());
         s.namespace = crate::namespace_owner::NamespaceOwner::Unmanaged(Box::new(backend));
@@ -3709,8 +3728,9 @@ mod tests {
         );
         assert_eq!(result.is_err(), fail_write);
         let answer = log.lock().unwrap().clone();
-        println!("routed: {abi} routed={routed} bytes={answer:?}");
-        answer
+        let calls = calls.lock().unwrap().clone();
+        println!("routed: {abi} routed={routed} bytes={answer:?} copies={calls:?}");
+        (answer, calls)
     }
     #[test]
     fn routed_pace_abi() {
@@ -3762,6 +3782,39 @@ mod tests {
             pace_dispatch(umbra_platform::dirents::DARWIN_ARM64_ABI, false),
             [4097, 4097]
         );
+        // A routed sequential read's bytes go in one copy that respects the
+        // destination's protection, like a positioned read's.
+        let (_, calls) = pace_copies(
+            umbra_platform::dirents::DARWIN_ARM64_ABI,
+            true,
+            OperationOutcome::Success { return_value: 4097 },
+            false,
+            None,
+        );
+        assert_eq!(calls, ["copyout"], "routed: sequential read copies");
+    }
+    /// Every other caller keeps the copy it had, and that copy's errors.
+    #[test]
+    fn routed_read_copy_modes() {
+        let darwin = umbra_platform::dirents::DARWIN_ARM64_ABI;
+        for (abi, routed, offset, call) in [
+            (darwin, false, None, "write"),
+            ("other", true, None, "write"),
+            (darwin, false, Some(0), "copyout"),
+            (darwin, true, Some(0), "copyout"),
+        ] {
+            for fail in [false, true] {
+                let (_, calls) = pace_copies(
+                    abi,
+                    routed,
+                    OperationOutcome::Success { return_value: 4097 },
+                    fail,
+                    offset,
+                );
+                assert_eq!(calls, [call], "routed: {abi} {routed} {offset:?}");
+            }
+        }
+        println!("routed: routed_read_copy_modes verified");
     }
     #[test]
     fn routed_pace_request_bytes() {

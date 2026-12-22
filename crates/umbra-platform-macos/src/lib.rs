@@ -24,6 +24,12 @@ pub mod interpose;
 mod native;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod ownership;
+#[cfg(all(
+    feature = "read-path-witness",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+mod read_witness;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod retirement;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

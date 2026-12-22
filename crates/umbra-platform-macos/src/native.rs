@@ -4902,6 +4902,10 @@ impl MacosTraceBackend {
                         }
                     }
                 }
+                #[cfg(feature = "read-path-witness")]
+                if number == abi::INTERPOSE_TRAP && get(&regs, 0)? == abi::INTERPOSE_READ {
+                    crate::read_witness::stopped((index, s.exec_generation));
+                }
                 s.entry.insert(thread, pc);
                 self.events.push_back(TraceEvent::SyscallEntry {
                     task: s.id,
@@ -7682,6 +7686,8 @@ impl Drop for MacosTraceBackend {
         }
         self.tear_down_sessions();
         self.finalize_failed_retirements();
+        #[cfg(feature = "read-path-witness")]
+        crate::read_witness::report();
         #[cfg(test)]
         retirement_controls::capture_drop(&self.teardown_reports);
     }
@@ -8199,6 +8205,8 @@ impl TraceBackend for MacosTraceBackend {
                 // whoever stopped last, for the reason [`Pending::thread`]
                 // records: the caller keys its in-flight operation by this
                 // thread and a miss on it abandons the rewrite in silence.
+                #[cfg(feature = "read-path-witness")]
+                crate::read_witness::returned();
                 self.events.push_back(TraceEvent::SyscallExit {
                     task: s.id,
                     thread: command.thread,
