@@ -280,8 +280,9 @@ protected page gives native's errno 14, bytes and position, while a routed read
 into an unmapped page ends the run.
 
 Its `routed_channel_*` cases check routed sequential reads by the path that
-answered them (#564): 14 cases over answers, 4 and 100 readers, return windows of
-the same and of another process, a held wait and its handler, signals, forked,
+answered them (#564): 15 cases over answers, 4 and 100 readers, return windows of
+the same and of another process, a held wait and its handler, a handler that waits
+for another process's read, signals, forked,
 spawned and replaced images, exit with requests waiting, descriptor numbers, a
 missing or closed channel, and bad destinations. Each pairs the program's answers
 with counts, never with a time. Build the platform with

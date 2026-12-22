@@ -3764,7 +3764,8 @@ impl MacosTraceBackend {
     /// None is accepted while a call of any process in the run is between its entry
     /// and its return: the supervisor handles one call at a time, and its routed
     /// effects rely on that order. A request that cannot be taken now stays
-    /// published, and the next `go` or exit looks at it again.
+    /// published, and the next `go` or exit looks at it again. The exception is
+    /// `release_requests`.
     fn take_request(&mut self) -> Result<()> {
         let Some(service) = self.channel_service.clone() else {
             return Ok(());
