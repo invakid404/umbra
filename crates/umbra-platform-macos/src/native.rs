@@ -2936,23 +2936,10 @@ impl Session {
         let Ok(channel) = Channel::open(self.task.0, run) else {
             return Ok(None);
         };
-        let mut named = channel.bell.to_le_bytes().to_vec();
-        named.extend(self.id.0.native_id.to_le_bytes());
-        let writes = [control + 24, control + 16, control + 16];
-        #[cfg(feature = "read-path-witness")]
-        let writes = read_case::setup_writes(writes);
-        let [names, slots, clear] = writes;
-        // The library looks for the slot page's address, so it is written last.
-        let written = self
-            .write(names, &named)
-            .and_then(|()| Channel::publish_step())
-            .and_then(|()| self.write(slots, &channel.slots.to_le_bytes()));
-        let Err(failed) = written else {
+        let published = self.publish_channel(control, &channel);
+        if let Ok(true) = published {
             return Ok(Some(channel));
-        };
-        let cleared = self
-            .write(clear, &[0; 24])
-            .and_then(|()| Channel::clear_step());
+        }
         #[cfg(feature = "read-path-witness")]
         let pages = [channel.slots, channel.bell];
         channel.withdraw(self.task.0);
@@ -2961,21 +2948,56 @@ impl Session {
             let left = u64::from(self.task.region(page).is_some());
             crate::read_witness::add((0, 0), "left-behind", left);
         }
-        // A write the helper refused is over. One it never answered can still take
-        // effect after the address is read here.
-        let unanswered = |e: &UmbraError| e.operation == "rsp request";
-        if unanswered(&failed) {
-            return Err(failed);
-        }
-        let Err(kept) = cleared else {
-            return Ok(None);
-        };
-        let mut slots = [0u8; 8];
-        if unanswered(&kept) || self.task.read(control + 16, &mut slots).is_err() || slots != [0; 8]
+        published.map(|_| None)
+    }
+
+    /// Name the channel's pages in the control block: true once it is done, false if
+    /// a step failed and the block names no slot page. Any error ends arming, and
+    /// nothing more is sent.
+    fn publish_channel(&mut self, control: u64, channel: &Channel) -> Result<bool> {
+        let mut named = channel.bell.to_le_bytes().to_vec();
+        named.extend(self.id.0.native_id.to_le_bytes());
+        let writes = [control + 24, control + 16, control + 16];
+        #[cfg(feature = "read-path-witness")]
+        let writes = read_case::setup_writes(writes);
+        let [names, slots, clear] = writes;
+        // The library looks for the slot page's address, so it is written last.
+        if self.setup_write(names, &named)?
+            && Channel::publish_step().is_ok()
+            && self.setup_write(slots, &channel.slots.to_le_bytes())?
         {
-            return Err(kept);
+            return Ok(true);
         }
-        Ok(None)
+        if self.setup_write(clear, &[0; 24])? && Channel::clear_step().is_ok() {
+            return Ok(false);
+        }
+        let mut address = [0u8; 8];
+        self.task.read(control + 16, &mut address)?;
+        if address != [0; 8] {
+            return Err(error(
+                "interposer",
+                "the control block still names a slot page that was withdrawn",
+            ));
+        }
+        Ok(false)
+    }
+
+    /// One write of the channel's setup: true once made, false if the helper refused
+    /// it. After anything else the reply may still come, and would be taken for the
+    /// answer to the next request, so that is an error.
+    fn setup_write(&mut self, address: u64, bytes: &[u8]) -> Result<bool> {
+        let length = bytes.len();
+        let reply = self
+            .rsp
+            .request(&format!("M{address:x},{length:x}:{}", rsp::hex(bytes)))?;
+        match reply.as_bytes() {
+            b"OK" => Ok(true),
+            [b'E', a, b] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => Ok(false),
+            _ => Err(error(
+                "interposer",
+                format!("no answer to a setup write: {reply}"),
+            )),
+        }
     }
 
     /// Breakpoint every `svc #0x80` in one mapped image's executable sections.

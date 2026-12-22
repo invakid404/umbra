@@ -329,8 +329,9 @@
  * `interpose::ARM_MAGIC` and `Session::arm_interposer` in `native.rs`. `magic`
  * and `floor` are written in one 16-byte poke, last. Before them come the bell
  * page and the process id, then the slot page, so a nonzero `slots` is always
- * complete. They stay zero in an image that has no channel. Adding a field means
- * changing both sides.
+ * complete. In an image that has no channel `slots` is zero, and the other two mean
+ * nothing: a failed setup can leave them behind. Adding a field means changing both
+ * sides.
  */
 struct umbra_control {
     volatile uint64_t magic;

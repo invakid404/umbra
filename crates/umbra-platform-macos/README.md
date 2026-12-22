@@ -494,7 +494,7 @@ The M1 mechanisms named in the tracker spec are all present:
    `LaunchPolicy::descriptor_limit` fences `RLIMIT_NOFILE` soft *and* hard before
    the exec. The library ships **inert** and is switched on by
    `Session::arm_interposer`, which writes its 40-byte `__DATA,__umbra_arm` control
-   block (magic, floor, slot page, bell page, process id; the last three stay zero
+   block (magic, floor, slot page, bell page, process id; the slot page stays zero
    without a read channel) after `install_image` has breakpointed its traps — it has no constructor and
    reads no environment. Its public `fcntl` shim selects `F_GETFD`, `F_GETPATH` and
    `F_GETLK` on armed routed descriptors. On low aliases it also reads the
@@ -718,8 +718,10 @@ The images that have a page keep the bell, its pipe and its thread. A setup step
 that fails is undone at once, and the service goes too if no other image uses it.
 The image is then armed as before, without a page. If the platform cannot show that
 the control block names no slot page after a failed setup, arming fails and the image
-never runs: the address was written and could not be cleared, or debugserver never
-answered one of those writes.
+never runs. That is so when the address was written and could not be cleared, and when
+one of those writes ended without debugserver's answer. Such an answer may still come
+and pass for the next one, so nothing more is sent. Only a write that debugserver
+refused counts as not made.
 
 The stop path stays for everything else. A read also uses it when:
 
