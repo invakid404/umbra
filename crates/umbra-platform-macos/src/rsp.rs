@@ -510,7 +510,7 @@ impl Rsp {
         r.write_packet(b"+", r.limit(Duration::from_secs(2)))?;
         r.ok("QStartNoAckMode")?;
         r.no_ack = true;
-        r.request("qSupported:xmlRegisters=arm64")?;
+        r.query_supported()?;
         r.ok("QThreadSuffixSupported")?;
         r.request("QListThreadsInStopReply")?;
         // Kill, never detach, the inferior if this connection is lost
@@ -523,6 +523,10 @@ impl Rsp {
         // than leaving a traced process able to outlive its tracer.
         r.ok("QSetDetachOnError:0")?;
         Ok(r)
+    }
+    pub(crate) fn query_supported(&mut self) -> Result<()> {
+        self.request("qSupported:xmlRegisters=arm64")?;
+        Ok(())
     }
     pub(crate) fn wakeup(&self) -> std::sync::Weak<Wakeup> {
         std::sync::Arc::downgrade(&self.wakeup)
@@ -752,6 +756,10 @@ impl Rsp {
             self.attach_sent = true;
         }
         if body == "c" || body.starts_with('C') || body.starts_with("vCont;") {
+            #[cfg(feature = "test-park-order")]
+            if std::env::var("UMBRA_PARK_HELPER").as_deref() == Ok("park-resume") {
+                eprintln!("routed: resume {} sent {body}", self.id);
+            }
             self.interrupt = None;
         }
         Ok(())
