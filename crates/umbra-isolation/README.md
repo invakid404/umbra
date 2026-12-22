@@ -44,8 +44,9 @@ abandonment stops the worker; custodians retain their children through their
 original cleanup opportunities. In a routed run the worker first makes one attempt
 to stop and collect its own idle storage and journal providers. Both share one
 100 ms ceiling, which never passes the guardian's cutoff for the worker; when that
-cutoff cannot be read, nothing waits. A provider with a request outstanding is left
-to finish. Ordinary programs have no default age or
+cutoff cannot be read, nothing waits. The worker leaves alone a provider with a
+request outstanding. When the guardian leads a session of its own, its sweep of that
+session can still stop that provider before the request finishes. Ordinary programs have no default age or
 inactivity limit.
 
 Runtime construction failures retain actual-parent custody: the owner closes

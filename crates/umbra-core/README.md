@@ -229,8 +229,8 @@ wait — a child still stuck in the kernel is handed to a detached reaper thread
 than blocking the caller, so teardown proceeds and at worst a zombie outlives the drop.
 An owner about to exit without destructors calls `Client::stop_idle` instead. It
 stops and waits for the provider only when every request sent has its matching
-answer, and never waits past the instant the caller gives. A provider that may still
-be working on a request keeps running and exits by itself. Collection can still go
+answer, and never waits past the instant the caller gives. This call leaves alone a
+provider that may still be working on a request. Collection can still go
 unconfirmed: the call then logs a warning and the owner exits.
 Managed connection setup places the child in the cleanup owner's custody and
 hands the stream to the worker separately. Dropping that worker connection
