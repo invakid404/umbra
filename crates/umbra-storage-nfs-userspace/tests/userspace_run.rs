@@ -6394,9 +6394,15 @@ fn routed_host_map_copy_swap() {
         if swapped {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            // macOS refuses the bound once the peer has closed, and then no read
+            // can wait: what it sent is there, followed by the end.
+            if let Err(error) = stream.set_read_timeout(Some(std::time::Duration::from_secs(30))) {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidInput,
+                    "exit order: {error}"
+                );
+            }
             let mut byte = [0];
             stream.read_exact(&mut byte).unwrap();
             assert_eq!(byte, *b"R");
