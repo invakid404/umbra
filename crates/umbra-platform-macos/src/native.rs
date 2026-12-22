@@ -1969,6 +1969,13 @@ impl Session {
     fn continue_thread(&mut self, thread: ThreadId) -> Result<()> {
         self.returned_syscall = None;
         self.stopped = false;
+        #[cfg(feature = "test-park-order")]
+        if park::case("park-resume") {
+            eprintln!(
+                "routed: resume {} window {:x}",
+                self.rsp.id, thread.0.native_id
+            );
+        }
         self.rsp
             .send(&format!("vCont;c:{:x}", thread.0.native_id))?;
         Ok(())
@@ -5460,7 +5467,13 @@ impl MacosTraceBackend {
                         && parent.stopped
                         && !parent.parked.is_empty()
                         && parent.can_wake()
-                        && parent.sibling_actions(None)?.is_none()
+                        && {
+                            #[cfg(feature = "test-park-order")]
+                            if park::case("park-resume") {
+                                eprintln!("routed: resume {} probe", parent.rsp.id);
+                            }
+                            parent.sibling_actions(None)?.is_none()
+                        }
                         && park::child_action(parent.id.0.native_id as i32)?
                     {
                         let owner = *parent.parked.keys().next().unwrap();
