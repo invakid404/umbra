@@ -716,7 +716,7 @@ enum WaitPlan {
     /// Selections the tracer refuses to virtualize rather than mis-emulate.
     Unsupported,
 }
-// Only this routed poll can reduce to WNOHANG after proving a normal exit.
+// Only this routed poll can reduce to WNOHANG after proving a normal exit or signal end.
 fn terminal_case(routed: bool, wanted: i32, options: u64, count: usize) -> bool {
     routed
         && wanted == -1
@@ -755,7 +755,7 @@ enum ChildEnd {
 /// debugserver `Z0` is process-wide. `thread` is who is inside that window; every
 /// sibling is held stopped until `finish_return` re-arms the entry.
 struct Pending {
-    // Expected child PID and status address for a reduced wait only.
+    // Expected child PID, status address and proven end kind for a reduced wait only.
     terminal: Option<(u64, u64, ChildEnd)>,
     // Ordinary SIGCHLD only. This guard belongs to the original call and
     // never participates in parked-owner overlap or action selection.
@@ -5045,7 +5045,7 @@ impl MacosTraceBackend {
                 }
                 let mut ready = children.iter().any(|i| self.sessions[*i].done);
                 // Check ownership before looking up SIGCHLD or consuming a report.
-                // Signal exits (X) stay unsupported: ordinary routed delivery stops before this wait.
+                // Only a normal exit (W) or signal end (X) proves the child has ended.
                 // A concurrent birth can change the answer: we reject another PID, but
                 // cannot report a new child's stop or continuation in this window.
                 let mut terminal = None;
