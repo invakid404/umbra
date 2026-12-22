@@ -53,17 +53,19 @@ Register reads: the platform's helper process does not implement the full
 register read, so a `g` request gets an empty reply and the client then reads
 the 34 registers with one `p` request each. A routed call's stop packet already
 carries every register value. In routed groups the backend keeps those values
-(`Session::regs_at_stop`) and lets them answer only the reads of an answered
-call that nothing can have changed: the stop handler's own read, the register
-write's read of the old values, and resume's entry check after a write that
-changed only x0, the carry bit and PC + 4. Values are kept only from a complete
-stop (a `T` packet naming the stopping thread, every register number once, in
-hex digits, at its width) and never from a stop that was interrupted. After the
-stop handler's read, only a plain call entry queued for the supervisor gets
-them back. Every stop, every write to the helper that is not a read, and every
-explicit register read drops them; every other read, including an unchanged-PC
-resume, asks the helper as before. A trivial answered call therefore needs only
-its register writes and the continue (#545).
+(`Session::regs_at_stop`) only from a complete stop (a `T` packet naming the
+stopping thread, every register number once, in hex digits, at its width), and
+never from a stop that was interrupted. They answer the stop handler's own read
+of any such stop, including a signal stop and a call the backend answers
+directly, such as a wait poll. After that read they are set aside, and only a
+plain call entry queued for the supervisor gets them back: for the register
+write's read of the old values, and for resume's entry check after a write that
+changed only x0, the carry bit and PC + 4. Only such a queued answer saves all
+three reads and needs just its register writes and the continue (#545). Every
+other path, including a direct wait answer, signal delivery and an
+unchanged-PC resume, reads the helper for each later read, as does every read
+after an incomplete or interrupted stop. Every stop, every write to the helper
+that is not a read, and every explicit register read drops the values.
 Positive fractional-millisecond readiness waits round up to a whole millisecond,
 with the existing managed and integer caps. Readiness at or beyond the absolute
 deadline expires; rounding does not extend the caller's deadline.

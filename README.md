@@ -266,12 +266,14 @@ is checked before the hold) are refused with the full message, and each
 refusal is checked. A hosted step checks the hold's bound and run modes with supervisor
 unit tests.
 
-The routed job also counts the exchanges each answered routed call makes with
-the platform's helper process (#545). The counted cases drive calls against a
-scripted helper over Unix socket pairs and compare every affected path with
-the same stop read the old way, one case at a time by exact name. A fixture run
-against the NFS fixture checks that trivial fstatfs and close calls, their
-failures, their order and a signal handler's own calls answer as natively.
+The routed job also counts the exchanges with the platform's helper process
+for selected routed calls (#545). The counted cases are scripted: they drive
+selected calls against a scripted helper over Unix socket pairs and compare
+each affected path with the same stop read the old way, one case at a time by
+exact name. A fixture run against the NFS fixture checks that fstatfs and close
+succeed and fail as they do natively, in the same order, with values kept in
+callee-saved registers and a signal handler's own calls; the routed fstatfs
+answer describes the run's store, not the host's.
 <!-- /memoria:section -->
 
 If you're contributing, [the Memoria guide](docs/memoria.md) explains how we keep
