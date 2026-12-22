@@ -1930,6 +1930,15 @@ Further #205 coverage:
 is the barrier's decision table. It is a pure unit test that needs no
 debugger, fixture or environment variable.
 
+### Routed read qualification
+
+**Qualify routed call floor counts** runs the library cases of the read channel
+(#564) against a scripted helper and the real interposer library. Proof 1 runs the
+CLI's `routed_channel_*` cases on a platform built with `read-path-witness`. That
+feature is for tests only: it counts reads by the path that answered them, prints
+one `routed: reads` line for each image, and forces the order or the failed setup
+step named by `UMBRA_READ_PATH_CASE`.
+
 ### Parked wait qualification
 
 For routed runs use **Qualify routed parked waits** in the self-hosted
