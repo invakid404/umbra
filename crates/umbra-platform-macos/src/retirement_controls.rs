@@ -17,11 +17,7 @@ pub(super) fn capture_drop(reports: &[TeardownReport]) {
 fn slot(generation: u64, done: bool) -> (Session, std::net::TcpStream) {
     slot_with_pair(generation, done, Rsp::retirement_test_pair())
 }
-fn slot_with_pair(
-    generation: u64,
-    done: bool,
-    (rsp, peer): (Rsp, std::net::TcpStream),
-) -> (Session, std::net::TcpStream) {
+fn slot_with_pair<P>(generation: u64, done: bool, (rsp, peer): (Rsp, P)) -> (Session, P) {
     let pid = std::process::id() as u64;
     (
         Session {
@@ -992,15 +988,14 @@ fn b_wire_reported_limit() {
         let sum = text.bytes().fold(0u8, u8::wrapping_add);
         format!("${text}#{sum:02x}")
     }
-    fn connect(report: &str) -> (Session, TcpStream) {
-        let (client, peer) = UnixStream::pair().unwrap();
-        let mut peer = TcpStream::from(OwnedFd::from(peer));
+    fn connect(report: &str) -> (Session, UnixStream) {
+        let (client, mut peer) = UnixStream::pair().unwrap();
         let mut rsp = Rsp::test_on_stream(TcpStream::from(OwnedFd::from(client)));
         peer.write_all(frame(report).as_bytes()).unwrap();
         rsp.query_supported().unwrap();
         slot_with_pair(100, false, (rsp, peer))
     }
-    fn check((mut s, mut peer): (Session, TcpStream), size: usize) -> bool {
+    fn check((mut s, mut peer): (Session, UnixStream), size: usize) -> bool {
         // Seven bytes per four-digit ID, plus one entry to set the exact length.
         let (count, extra) = match size {
             1024 => (144, "3"),
@@ -1043,7 +1038,7 @@ fn b_wire_reported_limit() {
             want += &frame(&expected);
         }
         drop(backend);
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.set_nonblocking(true).unwrap();
         let mut wire = String::new();
         peer.read_to_string(&mut wire).unwrap();
         assert_eq!(wire, want);
