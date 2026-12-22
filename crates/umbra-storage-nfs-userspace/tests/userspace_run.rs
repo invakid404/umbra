@@ -12795,7 +12795,7 @@ fn fix_502_held_journal_exit() {
 #[cfg(feature = "test-provider-exit-order")]
 fn held_startup_exit(hold: &'static str) {
     EXIT_HOLD.set(Some(hold));
-    let mut sp = slate_spawn(&hold.replace(':', "-startup-")).unwrap();
+    let mut sp = slate_spawn(&format!("group-startup-{}", hold.replace(':', "-"))).unwrap();
     sp.helper = PathBuf::from("routed");
     let r = slate_spawn_routed(&sp, "new", &["group-answer"]);
     println!("routed: startup status={:?} {}", r.run.status, r.run.stderr);
@@ -12825,7 +12825,7 @@ fn fix_537_held_startup_journal_exit() {
 #[test]
 fn pending_storage_request() {
     EXIT_HOLD.set(Some("storage:request"));
-    let mut sp = slate_spawn("pending-storage").unwrap();
+    let mut sp = slate_spawn("group-pending-storage").unwrap();
     sp.helper = PathBuf::from("routed");
     let r = slate_spawn_routed(&sp, "new", &["group-answer"]);
     println!("routed: pending status={:?} {}", r.run.status, r.run.stderr);
