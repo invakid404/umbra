@@ -1,8 +1,9 @@
 /* Sequential reads by the path that answers them. Every mode prints lines that
  * are compared with a native run, or with the numbers the test names. A test
  * build of the platform can force the order a mode needs; see
- * crates/umbra-platform-macos/src/read_witness.rs. No mode waits for time, but
- * "handler" gives up after ten seconds, so a read that never ends is a result. */
+ * crates/umbra-platform-macos/src/read_witness.rs. No mode waits for time. A
+ * test build tells a process to go on by setting its priority to 19; "handler"
+ * is told so when its read was left waiting, which is then its result. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -16,7 +17,6 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 extern char **environ;
 enum { SIZE = 1 << 17 };
@@ -86,9 +86,8 @@ static void on_child_waits(int s) {
     int saved = errno;
     char b;
     on_waiter = pthread_equal(pthread_self(), held_waiter);
-    time_t end = time(0) + 10;
     unanswered = write(ask[1], "a", 1) != 1;
-    while (!unanswered && read(told[0], &b, 1) != 1) unanswered = time(0) > end;
+    while (!unanswered && read(told[0], &b, 1) != 1) unanswered = getpriority(PRIO_PROCESS, 0) == 19;
     hits++;
     errno = saved;
 }
@@ -391,17 +390,26 @@ int main(int c, char **v) {
         SAY("lost n=%zd errno=%d prefix=%d position=%lld\n", n, n < 0 ? errno : 0, memcmp(p, want, page),
             (long long)lseek(fd, 0, SEEK_CUR));
     } else if (!strcmp(m, "departed")) {
-        /* The test build releases the exit once this read is accepted. */
+        /* The test build releases the exit once this read is accepted, or once
+         * its bytes are written. With a fourth argument it is at the file's end. */
+        if (c > 3) CHECK(lseek(fd, 0, SEEK_END) == SIZE);
         CHECK(!pthread_create(&t[0], 0, departs, 0));
         some(fd, 1, &at);
         return 93;
     } else if (!strcmp(m, "hole")) {
+        /* Two processes share the page before the hole. The parent reads across
+         * it or, with a fourth argument, the forked child, which has no slot page. */
         size_t page = getpagesize();
-        unsigned char *p = mmap(0, 2 * page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        unsigned char *p = mmap(0, 2 * page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
         CHECK(p != MAP_FAILED && !munmap(p + page, page));
+        memset(p, 0xee, page);
         SAY("hole next\n");
+        pid_t k = fork();
+        if (!k && c == 3) for (;;) pause();
+        if (k && c > 3) return waitpid(k, 0, 0) != k;
         ssize_t n = read(fd, p + page - 10, 100);
         SAY("hole n=%zd errno=%d\n", n, errno);
+        if (k) CHECK(!kill(k, SIGKILL));
     } else {
         return 94;
     }

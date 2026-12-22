@@ -63,7 +63,9 @@ const RETIRED: u32 = 5;
 /// Fail a setup step when a test asks for it. The steps are numbered in order.
 fn step(_number: u32) -> Result<()> {
     #[cfg(feature = "read-path-witness")]
-    if crate::read_witness::case() == format!("setup-{_number}") {
+    if crate::read_witness::case() == format!("setup-{_number}")
+        || (_number == 8 && crate::read_witness::case() == "setup-9")
+    {
         crate::read_witness::add((0, 0), "setup-failed", 1);
         return Err(error("read channel", format!("test: step {_number}")));
     }
@@ -272,6 +274,10 @@ impl Channel {
     pub(crate) fn publish_step() -> Result<()> {
         step(8)
     }
+    /// A test can also fail the write that clears the names after step 8.
+    pub(crate) fn clear_step() -> Result<()> {
+        step(9)
+    }
     /// Undo `open` for an image that was never told of it.
     pub(crate) fn withdraw(self, task: u32) {
         unmap(task, self.slots);
@@ -309,7 +315,12 @@ impl Channel {
     }
     fn change(&self, slot: u32, from: u32, to: u32) -> bool {
         let word = self.page.word(self.slot(slot));
-        word.compare_exchange(from, to, SeqCst, SeqCst).is_ok()
+        let changed = word.compare_exchange(from, to, SeqCst, SeqCst).is_ok();
+        #[cfg(feature = "read-path-witness")]
+        if changed {
+            crate::read_witness::add((0, 0), &format!("slot-{from}-{to}"), 1);
+        }
+        changed
     }
     fn finish(&self, slot: u32, from: u32, to: u32) {
         if self.change(slot, from, to) {

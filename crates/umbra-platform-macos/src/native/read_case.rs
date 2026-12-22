@@ -2,13 +2,27 @@
 //!
 //! `UMBRA_READ_PATH_CASE` names one order. Each is reached by holding acceptance
 //! until the state it needs exists, never by a delay, and is counted when reached.
-//! The waits below end by themselves only so that a broken case fails its count.
+//! A wrong order is counted too, and the program is told of it, so the run ends.
 use super::*;
 use crate::read_witness::{add, case, get, once};
 
 fn send(pid: u64, signal: i32) {
     // SAFETY: signals only the run's own fixture.
     assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
+}
+/// Tell a process of the run's own fixture, which looks at its priority, to go on.
+fn tell(pid: u64) {
+    // SAFETY: an integer change to the run's own fixture.
+    let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as u32, 19) };
+    assert_eq!(result, 0);
+}
+/// Whether the lookup after a failed copy is to fail as well.
+pub(super) fn lookup_fails() -> bool {
+    let fails = case() == "lookup";
+    if fails {
+        add((0, 0), "lookup-failed", 1);
+    }
+    fails
 }
 impl Session {
     fn image(&self, index: usize) -> (usize, u64) {
@@ -55,18 +69,78 @@ impl MacosTraceBackend {
         };
         child.readable_channel().is_some() && get("child-open") > 0 && child.entry.is_empty()
     }
+    /// The running child has reads left and only this thread answers them, so it
+    /// publishes one or ends.
     fn wait_for_child_request(&self) -> bool {
-        let end = crate::clock::now() + Duration::from_secs(5);
-        while self.sessions[1].requests() == 0 && crate::clock::now() < end {
+        let child = &self.sessions[1];
+        while child.requests() == 0 {
+            if !child.task.identifies(child.id.0.native_id as i32) {
+                return false;
+            }
             std::thread::yield_now();
         }
-        self.sessions[1].requests() > 0
+        true
+    }
+    /// Tell the process to end, and wait until it has.
+    fn depart(&self, index: usize) {
+        let s = &self.sessions[index];
+        tell(s.id.0.native_id);
+        while s.task.identifies(s.id.0.native_id as i32) {
+            std::thread::yield_now();
+        }
+        add(s.image(index), "departed", 1);
+    }
+    /// The requests a child handler of another process may be waiting for.
+    pub(super) fn case_handler_requests(&self) -> usize {
+        if !self.sessions.iter().any(Session::handler_open) {
+            return 0;
+        }
+        let free = self.sessions.iter().filter(|s| !s.call_open());
+        free.map(Session::requests).sum()
+    }
+    /// A look during a handler left the requests it found. The handler is told, so
+    /// that it ends without its answer.
+    pub(super) fn case_handler_looked(&self, before: usize) {
+        if before > 0 && self.case_handler_requests() > 0 {
+            add((0, 0), "kept-in-handler", 1);
+            let s = self.sessions.iter().find(|s| s.handler_open()).unwrap();
+            tell(s.id.0.native_id);
+        }
+    }
+    /// A stopped read is about to be written through the helper: how much of it
+    /// another process, which shares the page, can already see.
+    pub(super) fn case_helper_write(&self, index: usize, address: u64) {
+        if case() == "hole" && self.sessions.len() == 2 {
+            let mut seen = [0; 10];
+            self.sessions[1 - index]
+                .task
+                .read(address, &mut seen)
+                .unwrap();
+            let early = seen.iter().filter(|&&b| b != 0xee).count() as u64;
+            add((0, 0), "shared-before-write", early);
+            add((0, 0), "helper-write", 1);
+        }
+    }
+    /// An accepted read's effect is done, and its reader is next.
+    pub(super) fn case_replies(&self, call: &ChannelCall) {
+        let s = &self.sessions[call.index];
+        let pid = s.id.0.native_id;
+        if case() == "departed-copied" && once() {
+            self.depart(call.index);
+        }
+        // Nothing would wake this reader again, so end its program.
+        if call.gone && s.exec_generation == call.exec && s.task.identifies(pid as i32) {
+            add(s.image(call.index), "live-unanswered", 1);
+            send(pid, libc::SIGKILL);
+        }
     }
     /// Just before the return window of an ordinary call opens.
     pub(super) fn case_window_opens(&self, index: usize, number: u64) {
         match case() {
             "stat-before" if index == 0 && number == 470 && self.child_reads() => {
-                if get("served") > 0 && get("stat-before") == 0 && self.wait_for_child_request() {
+                // The child makes 400 reads.
+                let reading = (1..400).contains(&get("served"));
+                if reading && get("stat-before") == 0 && self.wait_for_child_request() {
                     add((0, 0), "stat-before", 1);
                 }
             }
@@ -86,9 +160,7 @@ impl MacosTraceBackend {
             "stat-before" if get("stat-before") == 1 && once() => {}
             "stat-during" if index == 0 && number == 470 && self.child_reads() && once() => {
                 assert_eq!(self.sessions[1].requests(), 0);
-                let pid = self.sessions[1].id.0.native_id as u32;
-                // SAFETY: an integer change to the run's own fixture.
-                assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, pid, 19) }, 0);
+                tell(self.sessions[1].id.0.native_id);
                 if self.wait_for_child_request() {
                     add((0, 0), "stat-during", 1);
                 }
@@ -108,6 +180,12 @@ impl MacosTraceBackend {
         }
         match case() {
             "window" => get("window-opened-with-request") == 0,
+            // Until every slot has a request and a further reader has stopped.
+            "busy" if get("slots-full") == 0 => {
+                let full = requests == 64 && get("stopped") > 0;
+                add((0, 0), "slots-full", u64::from(full));
+                !full
+            }
             "exit" if served >= 40 => {
                 if requests == 4 && once() {
                     send(root.id.0.native_id, libc::SIGUSR1);
@@ -123,9 +201,7 @@ impl MacosTraceBackend {
             }
             "notice" if served >= 100 && !root.parked.is_empty() && requests > 0 => {
                 if get("released") == 0 {
-                    let pid = self.sessions.last().unwrap().id.0.native_id as u32;
-                    // SAFETY: an integer change to the run's own fixture.
-                    assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, pid, 19) }, 0);
+                    tell(self.sessions.last().unwrap().id.0.native_id);
                     add((0, 0), "released", 1);
                 }
                 get("handler-with-request") == 0
@@ -166,18 +242,7 @@ impl MacosTraceBackend {
                 assert_eq!(result, 0);
                 add(image, "lost", 1);
             }
-            "departed" if once() => {
-                // SAFETY: an integer change to the run's own fixture.
-                assert_eq!(
-                    unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as u32, 19) },
-                    0
-                );
-                let end = crate::clock::now() + Duration::from_secs(5);
-                while s.task.identifies(pid as i32) && crate::clock::now() < end {
-                    std::thread::yield_now();
-                }
-                add(image, "departed", u64::from(!s.task.identifies(pid as i32)));
-            }
+            "departed" if once() => self.depart(call.index),
             _ => {}
         }
     }

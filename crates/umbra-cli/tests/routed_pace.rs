@@ -876,24 +876,24 @@ mod read_path {
         fs::create_dir(&workspace).unwrap();
         fs::create_dir(&state).unwrap();
         fs::write(workspace.join("data"), contents()).unwrap();
-        let mut cmd = if routed {
-            let mut cmd = Command::new(binaries().join("umbra"));
+        // Every order ends by its own counts. The alarm only ends a run that hangs.
+        let mut cmd = Command::new("/usr/bin/perl");
+        cmd.args(["-e", "alarm shift; exec @ARGV", "600"]);
+        if routed {
             cmd.env("UMBRA_READ_PATH_CASE", order)
+                .arg(binaries().join("umbra"))
                 .args(["run", "--registry"])
                 .arg(registry(&root, host, port.parse().unwrap()))
                 .arg("--workspace")
                 .arg(&workspace)
                 .arg("--state-dir")
                 .arg(&state)
-                .args(["--experimental", "--"])
-                .arg(&program);
-            cmd
+                .args(["--experimental", "--"]);
         } else {
-            let mut cmd = Command::new(&program);
             cmd.current_dir(&workspace);
-            cmd
-        };
+        }
         let output = cmd
+            .arg(&program)
             .arg(args[0])
             .arg("data")
             .args(&args[1..])
@@ -987,7 +987,8 @@ fn routed_channel_answers() {
     println!("routed: routed_channel_answers checked=1");
 }
 
-/// Four readers never fall back; with a hundred, each read is served or counted busy.
+/// Four readers never fall back. With a hundred, nothing is accepted until every
+/// slot is taken and one more reader has stopped; each read is then answered once.
 #[cfg(feature = "read-path-witness")]
 #[test]
 fn routed_channel_readers() {
@@ -997,7 +998,12 @@ fn routed_channel_readers() {
     r.paths(400, 0);
     let r = read_same(&["readers", "100", "20"], "busy").unwrap();
     let busy = r.total("busy");
-    assert!(busy > 0 && r.total("served") > 0, "routed: busy={busy}");
+    assert_eq!(
+        r.total("slots-full"),
+        1,
+        "routed: the order was not reached"
+    );
+    assert!(busy >= 36, "routed: busy={busy}");
     r.paths(2000 - busy, busy);
     println!("routed: routed_channel_readers checked=1");
 }
@@ -1090,18 +1096,35 @@ fn routed_channel_parked_wait() {
 
 /// A child handler waits for another process's read, on a held waiter and in the
 /// window of an ordinary call. That read takes the stop path, as it did before
-/// there was a page, so the handler ends. Nothing is accepted in the window.
+/// there was a page, so the handler ends. Its slot goes straight from published to
+/// retired: only the reads outside the window were ever accepted.
 #[cfg(feature = "read-path-witness")]
 #[test]
 fn routed_channel_handler_waits() {
+    let ends = |r: &read_path::Run, served: u64| {
+        assert!(
+            r.lines[0].contains(" unanswered=0 "),
+            "routed: {:?}",
+            r.lines
+        );
+        assert_eq!(r.total("kept-in-handler"), 0);
+        let slots = ["slot-2-3", "slot-2-5", "slot-3-5"].map(|name| r.total(name));
+        assert_eq!(
+            slots,
+            [served, 1, 0],
+            "routed: accepted, retired from each word"
+        );
+    };
     let Some(r) = read_same(&["handler"], "") else {
         return;
     };
+    ends(&r, 100);
     assert_eq!((r.total("notified"), r.total("woken")), (1, 1));
     assert_eq!(r.total("handler"), 1, "routed: the order was not reached");
     assert_eq!(r.total("served-in-window"), 0);
     r.paths(100, 1);
     let r = read_same(&["handler", "call"], "owner").unwrap();
+    ends(&r, 5);
     assert_eq!(r.total("owner"), 1, "routed: the signal was not sent there");
     assert_eq!(r.total("handler"), 1, "routed: the order was not reached");
     assert_eq!(r.total("served-in-window"), 0);
@@ -1223,15 +1246,19 @@ fn routed_channel_unavailable() {
 
 /// Protected pages at several alignments. Native's errno and position are exact.
 /// Native may leave up to 15 bytes fewer just before the protected page, because
-/// of its own copy steps; those extra routed bytes are the file's.
+/// of its own copy steps; those extra routed bytes are the file's. In the last run
+/// the lookup that asks whether the process has gone fails, which is not an exit.
 #[cfg(feature = "read-path-witness")]
 #[test]
 fn routed_channel_faults() {
     let Some(native) = read_run(&["faults"], false, "") else {
         return;
     };
-    for (order, served) in [("", 7), ("no-channel", 0)] {
+    for (order, served) in [("", 7), ("no-channel", 0), ("lookup", 7)] {
         let r = read_run(&["faults"], true, order).unwrap();
+        assert_eq!(r.total("live-unanswered"), 0, "routed: a live reader waits");
+        let failed = if order == "lookup" { 7 } else { 0 };
+        assert_eq!(r.total("lookup-failed"), failed);
         assert_eq!((r.code, native.code), (Some(0), Some(0)), "{}", r.stderr);
         assert_eq!((r.lines.len(), native.lines.len()), (7, 7));
         let mut longer = 0;
@@ -1250,17 +1277,23 @@ fn routed_channel_faults() {
 }
 
 /// Three ways a destination can be missing: already unmapped, lost after the read
-/// was accepted, and the whole task gone.
+/// was accepted, and the whole task gone. For the first, only the helper's one write
+/// is made, as before there was a page: another process that shares the buffer sees
+/// no byte ahead of it. A task can go before the copy, after it, or with no copy.
 #[cfg(feature = "read-path-witness")]
 #[test]
 fn routed_channel_lost_destination() {
-    let Some(r) = read_run(&["hole"], true, "") else {
-        return;
-    };
-    assert_eq!(r.lines, ["routed: hole next"]);
-    assert!(r.stderr.contains("rsp") && r.stderr.contains(": E"));
-    assert_eq!((r.total("unmapped"), r.total("stopped")), (1, 1));
-    assert_eq!(r.total("served"), 0);
+    for (args, unmapped) in [(&["hole"][..], 1), (&["hole", "forked"][..], 0)] {
+        let Some(r) = read_run(args, true, "hole") else {
+            return;
+        };
+        assert_eq!(r.lines, ["routed: hole next"]);
+        assert!(r.stderr.contains("rsp") && r.stderr.contains(": E"));
+        assert_eq!((r.total("unmapped"), r.total("stopped")), (unmapped, 1));
+        assert_eq!(r.total("served"), 0);
+        assert_eq!((r.total("helper-write"), r.total("exchange-M")), (1, 1));
+        assert_eq!(r.total("shared-before-write"), 0, "routed: {:?}", r.images);
+    }
     let r = read_run(&["lost"], true, "lost").unwrap();
     assert_eq!(
         r.lines,
@@ -1268,13 +1301,22 @@ fn routed_channel_lost_destination() {
     );
     assert_eq!((r.code, r.total("lost")), (Some(0), 1), "{}", r.stderr);
     r.paths(1, 0);
-    let r = read_run(&["departed"], true, "departed").unwrap();
-    assert_eq!(
-        (r.total("departed"), r.total("served"), r.total("stopped")),
-        (1, 0, 0),
-        "{}",
-        r.stderr
-    );
-    assert_eq!(r.code, Some(9), "{}", r.stderr);
+    // Only a failed copy tells that the process has gone. In the other two the read
+    // is complete, and its answer goes to a page that nobody reads.
+    for (args, order, served) in [
+        (&["departed"][..], "departed", 0),
+        (&["departed"][..], "departed-copied", 1),
+        (&["departed", "end"][..], "departed", 1),
+    ] {
+        let r = read_run(args, true, order).unwrap();
+        assert_eq!(
+            (r.total("departed"), r.total("served"), r.total("stopped")),
+            (1, served, 0),
+            "{}",
+            r.stderr
+        );
+        assert_eq!(r.total("live-unanswered"), 0);
+        assert_eq!(r.code, Some(9), "{}", r.stderr);
+    }
     println!("routed: routed_channel_lost_destination checked=1");
 }

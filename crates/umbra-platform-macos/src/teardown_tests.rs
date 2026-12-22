@@ -5219,6 +5219,18 @@ pub(super) mod routed {
     }
     /// One running routed session, armed through the library's real control block.
     fn channel_case(name: &str, f: impl FnOnce(&mut MacosTraceBackend, &Library)) -> FloorCounts {
+        arm_case(name, |b, library, armed| {
+            armed.unwrap();
+            assert_eq!(library.word(0), interpose::ARM_MAGIC);
+            assert_eq!(library.word(1), u64::from(READ_FLOOR));
+            f(b, library);
+        })
+    }
+    /// The same, with the result of arming.
+    fn arm_case(
+        name: &str,
+        f: impl FnOnce(&mut MacosTraceBackend, &Library, Result<()>),
+    ) -> FloorCounts {
         let mut library = Library::load(name);
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(ours));
@@ -5238,16 +5250,12 @@ pub(super) mod routed {
                 .unwrap()
                 .unwrap();
             library.control = section.0;
-            b.sessions[0]
-                .arm_interposer(library.base, READ_FLOOR)
-                .unwrap();
-            assert_eq!(library.word(0), interpose::ARM_MAGIC);
-            assert_eq!(library.word(1), u64::from(READ_FLOOR));
             assert!(
                 section.1 >= 40,
                 "routed: channel reads 0, expected some: the control block has no channel"
             );
-            f(&mut b, &library);
+            let armed = b.sessions[0].arm_interposer(library.base, READ_FLOOR);
+            f(&mut b, &library, armed);
         }));
         for s in &mut b.sessions {
             s.torn_down = true;
@@ -5266,20 +5274,25 @@ pub(super) mod routed {
         assert_eq!(library.word(4), u64::from(std::process::id()));
         Reader(library.word(2))
     }
-    /// The next entry, taken by the ordinary event loop.
+    /// The next entry, taken by the ordinary event loop. None once a look at the
+    /// published requests has left them, however long the loop took to get to it.
     fn next_read(b: &mut MacosTraceBackend) -> Option<(TaskId, ThreadId, RegisterSet)> {
-        for _ in 0..50 {
+        loop {
             match b.poll_event(Duration::from_millis(20)).unwrap() {
                 umbra_platform::EventPoll::Event(TraceEvent::SyscallEntry {
                     task,
                     thread,
                     registers,
                 }) => return Some((task, thread, registers)),
-                umbra_platform::EventPoll::Idle => {}
+                umbra_platform::EventPoll::Idle => {
+                    b.take_request().unwrap();
+                    if b.events.is_empty() {
+                        return None;
+                    }
+                }
                 other => panic!("routed: unexpected {other:?}"),
             }
         }
-        None
     }
     fn answer_read(b: &mut MacosTraceBackend, thread: ThreadId, mut regs: RegisterSet, n: u64) {
         use umbra_platform::SyscallAbi as _;
@@ -5520,23 +5533,52 @@ pub(super) mod routed {
         eprintln!("\nrouted: read_channel_close_wakes_readers verified");
     }
 
-    /// Every failing setup step leaves the original control block and no descriptor.
+    /// Every failing setup step leaves the original control block and, at once, no
+    /// descriptor of the service, whose page and thread go with them. In the last
+    /// one the control block cannot be cleared, which is an error.
     #[cfg(feature = "read-path-witness")]
     #[test]
     fn read_channel_partial_setup() {
         let files = open_files();
-        for step in 0..9 {
-            std::env::set_var("UMBRA_READ_PATH_CASE", format!("setup-{step}"));
-            let result = std::panic::catch_unwind(|| {
-                channel_case("partial", |b, library| {
+        let mut without = 0;
+        for step in [
+            "no-channel",
+            "0",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+        ] {
+            let order = if without == 0 {
+                step.into()
+            } else {
+                format!("setup-{step}")
+            };
+            std::env::set_var("UMBRA_READ_PATH_CASE", order);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                arm_case("partial", |b, library, armed| {
+                    assert_eq!(armed.is_err(), step == "9", "routed: step {step}");
+                    let now = open_files();
+                    if without == 0 {
+                        without = now;
+                    }
+                    assert_eq!(now, without, "routed: step {step} keeps the service");
+                    assert_eq!(crate::read_witness::get("left-behind"), 0);
                     assert_eq!(
                         [2, 3, 4].map(|i| library.word(i)),
                         [0; 3],
                         "routed: step {step}"
                     );
-                    b.sessions[0].continue_run().unwrap();
+                    if armed.is_ok() {
+                        b.sessions[0].continue_run().unwrap();
+                    }
                 })
-            });
+            }));
             std::env::remove_var("UMBRA_READ_PATH_CASE");
             if let Err(e) = result {
                 std::panic::resume_unwind(e)

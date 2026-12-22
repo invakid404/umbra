@@ -184,6 +184,10 @@ impl Task {
     fn exiting(&self, pid: i32) -> bool {
         /// `PROC_FLAG_INEXIT`
         const EXITING: u32 = 4;
+        #[cfg(feature = "read-path-witness")]
+        if read_case::lookup_fails() {
+            return true;
+        }
         !self.identifies(pid)
             || bsd_info(pid)
                 .is_none_or(|i| i.pbi_flags & EXITING != 0 || i.pbi_status == libc::SZOMB)
@@ -2907,7 +2911,8 @@ impl Session {
         if written.is_ok() {
             return Ok(Some(channel));
         }
-        self.write(control + 16, &[0; 24])?;
+        self.write(control + 16, &[0; 24])
+            .and_then(|()| Channel::clear_step())?;
         #[cfg(feature = "read-path-witness")]
         let pages = [channel.slots, channel.bell];
         channel.withdraw(self.task.0);
@@ -3792,7 +3797,11 @@ impl MacosTraceBackend {
             return Ok(false);
         }
         if self.sessions.iter().any(Session::call_open) {
+            #[cfg(feature = "read-path-witness")]
+            let before = self.case_handler_requests();
             self.release_requests();
+            #[cfg(feature = "read-path-witness")]
+            self.case_handler_looked(before);
             return Ok(false);
         }
         let count = self.sessions.len();
@@ -3880,6 +3889,8 @@ impl MacosTraceBackend {
             self.channel_call = Some(call);
             return Ok(());
         }
+        #[cfg(feature = "read-path-witness")]
+        self.case_replies(&call);
         let s = &self.sessions[call.index];
         let same = s.exec_generation == call.exec && !call.gone;
         let live = s.live.as_ref().filter(|_| same);
@@ -8287,6 +8298,8 @@ impl TraceBackend for MacosTraceBackend {
     }
     fn write_memory(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<()> {
         let i = self.task_index(task)?;
+        #[cfg(feature = "read-path-witness")]
+        self.case_helper_write(i, address);
         self.sessions[i].write(address, bytes)
     }
     fn copyout_memory(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<()> {
