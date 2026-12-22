@@ -10811,9 +10811,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #559, single_thread and the Fork and Park arms match 40bb6df0.
     // The native child wrote, the routed run refused before the child wrote,
     // and the writer reopened. The same runtime-witness limitation applies.
+    // For #465, only test traces of protected returns and thread list checks
+    // changed in native.rs. single_thread and the Fork and Park arms match 7e327578.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("dcc9162732bfae34beb3a2a960b7dc27960b5448b71d870c50bbcfca68b35d13"),
+        Some("a4aa459ab39c871a622514bf61be9a094f1fbf46d111a63a418045d1cfbc41cb"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
