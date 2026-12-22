@@ -204,8 +204,9 @@ provider with a request outstanding, a pending writer release for example, is le
 to finish. The overlay forwards the request to both sessions. The supervisor's
 `TerminalJournal`, which shares the journal with the terminal recovery marker,
 forwards it on to the journal's provider client. It never waits for a journal in use
-elsewhere: that provider counts as busy and is left to finish. Local development and mounted runs make no such attempt, and no code in
-the worker runs when something else ends it.
+elsewhere: that provider counts as busy and is left to finish. Local development
+and mounted runs make no such attempt, and no code in the worker runs when
+something else ends it.
 
 When the worker ends abruptly in a dedicated guardian session, the guardian
 first collects its managed children, then applies the existing session drain and
