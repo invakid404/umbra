@@ -305,8 +305,8 @@ writes so read-only pages are not made writable by debugger behavior.
 
 `TraceBackend::copyout_read` carries a routed sequential read's bytes. It
 respects protections in the same way, and its typed `ReadCopy` answer says where
-the copy ended: complete, refused by a page after a known number of bytes, not
-mapped, or the task has gone. The supervisor needs that count for the file
+the copy ended: complete, refused by a page after a known number of bytes, already
+unmapped with nothing written, or the task has gone. The supervisor needs that count for the file
 position, so it is never read out of an error's text. The default does one
 `copyout_memory`.
 Routed positional reads use the same checked copy. The reserved seek and

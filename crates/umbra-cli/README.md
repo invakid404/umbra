@@ -276,8 +276,8 @@ compiler; the self-hosted Readlink local answers step supplies these prerequisit
 sync, including the user lookup and a missing key's forced status.
 `tests/routed_pace.rs` uses `UMBRA_NFS_RAW_FIXTURE` to compare native and
 routed file reads, shared offsets and directory records. For bad buffers, a
-protected page gives native's errno 14, bytes and position, while a routed read
-into an unmapped page ends the run.
+protected page gives native's errno 14 and position, and native's bytes with the
+exception named below, while a routed read into an unmapped page ends the run.
 
 Its `routed_channel_*` cases check routed sequential reads by the path that
 answered them (#564): 15 cases over answers, 4 and 100 readers, return windows of
@@ -285,7 +285,8 @@ the same and of another process, a held wait and its handler, a handler that wai
 for another process's read, signals, forked,
 spawned and replaced images, exit with requests waiting, descriptor numbers, a
 missing or closed channel, and bad destinations. Each pairs the program's answers
-with counts, never with a time. Build the platform with
+with counts, never with a time. An order that goes wrong is counted and ends the
+run; an alarm of ten minutes only stops a run that hangs. Build the platform with
 `--features read-path-witness` and run
 `cargo test -p umbra-cli --features read-path-witness --test routed_pace -- routed_channel_ --nocapture --test-threads=1`.
 The feature prints one `routed: reads` line for each image and reads

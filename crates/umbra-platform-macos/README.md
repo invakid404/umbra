@@ -714,6 +714,8 @@ on a pipe, which the event thread polls beside its helper connections. The event
 thread accepts the request and queues an ordinary call entry, so the supervisor and
 the overlay handle it as before. `copyout_read` writes the bytes through the task
 port, one write per page, and the call's second resume answers the slot.
+The images that have a page keep the bell, its pipe and its thread. A setup step
+that fails is undone at once, and the service goes too if no other image uses it.
 
 The stop path stays for everything else. A read also uses it when:
 
@@ -723,9 +725,11 @@ The stop path stays for everything else. A read also uses it when:
   for the window it holds open;
 - a child handler of another process runs in a window that process holds open. The
   handler may be waiting for this read, and the stop path works in that window;
-- its destination is not mapped, so that the answer of #126 stands.
+- part of its destination is already unmapped, so that the answer of #126 stands.
 
-A stopped read's bytes also take the task port. Its register writes and the continue are
+A stopped read's bytes also take the task port, unless its destination already has
+an unmapped part: then nothing is copied first, and the helper's one write gives
+the answer of #126. Its register writes and the continue are
 then the only packets, where the bytes and their register reads took 74 exchanges.
 
 These rules keep the order the supervisor relies on:
@@ -733,21 +737,27 @@ These rules keep the order the supervisor relies on:
 - **No request is accepted while a call of any process in the run is between its
   entry and its return.** It stays published, and `LiveSession::go` or an exit has
   the pages looked at again. While a child handler runs in such a window,
-  `release_requests` sends the other processes' requests to the stop path instead.
+  `release_requests` sends the other processes' requests to the stop path instead:
+  their slots go from published to retired and are never accepted.
   Requests of the handler's own process stay, as its other threads are held (#242).
 - **`LiveSession::go` sends every packet that lets a process run.** It sets first
   whether the image's readers may publish.
-- **A slot changes owner only by compare-and-swap.** Close marks the page, then
-  retires each slot not yet accepted through its own word and wakes it. Accepted
-  work is answered once.
-- An accepted read belongs to one task, image, thread and slot. All are matched
-  before the copy, the register change, the resume and the answer.
+- **Where two sides can change a slot's word, both use compare-and-swap.** Close
+  marks the page, then changes each waiting slot's word before waking that reader.
+  A live reader whose read took effect gets one answer.
+- An accepted read belongs to one task, image, thread and slot. The copy checks the
+  task and the image, the register change and the resume check the thread, and the
+  answer checks the image. The rest holds by construction: only one read is
+  accepted at a time, and its slot leaves the accepted state only with its answer.
 
 At a protected page the read fails with errno 14 and nothing is written at or past
 that page. Native can leave up to 15 bytes fewer just before it, because of its own
 copy steps; the routed read leaves the whole prefix. If the program removes the
 destination after its read was accepted, the read also fails with errno 14. If the
-process ends during the copy, no answer is sent.
+copy fails because the process has ended, no answer is sent. That takes proof: a
+dead task right, an exiting, collected or reused process id. A lookup that fails
+proves nothing, and the reader then gets errno 14. A process that ends after the
+copy, or during a read of no bytes, is answered in a page that nobody reads.
 
 Signals wait from the claim to the answer. A handler runs when the read returns, as
 for a native read of a regular file. The pages use no descriptor of the program, so
