@@ -15,8 +15,10 @@ pub(super) fn capture_drop(reports: &[TeardownReport]) {
 }
 
 fn slot(generation: u64, done: bool) -> (Session, std::net::TcpStream) {
+    slot_with_pair(generation, done, Rsp::retirement_test_pair())
+}
+fn slot_with_pair<P>(generation: u64, done: bool, (rsp, peer): (Rsp, P)) -> (Session, P) {
     let pid = std::process::id() as u64;
-    let (rsp, peer) = Rsp::retirement_test_pair();
     (
         Session {
             ownership: None,
@@ -973,4 +975,106 @@ fn b_wire() {
         eprintln!("fork: {name} wire={got}");
         assert_eq!(got, want);
     }
+}
+
+#[cfg(feature = "test-park-order")]
+#[test]
+fn b_wire_reported_limit() {
+    use std::{
+        io::Write,
+        net::TcpStream,
+        os::{fd::OwnedFd, unix::net::UnixStream},
+    };
+    fn frame(text: &str) -> String {
+        let sum = text.bytes().fold(0u8, u8::wrapping_add);
+        format!("${text}#{sum:02x}")
+    }
+    fn connect(report: &str) -> (Session, UnixStream) {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let mut rsp = Rsp::test_on_stream(TcpStream::from(OwnedFd::from(client)));
+        peer.write_all(frame(report).as_bytes()).unwrap();
+        rsp.query_supported().unwrap();
+        slot_with_pair(100, false, (rsp, peer))
+    }
+    fn check((mut s, mut peer): (Session, UnixStream), size: usize) -> bool {
+        // Seven bytes per four-digit ID, plus one entry to set the exact length.
+        let (count, extra) = match size {
+            1024 => (144, "3"),
+            1025 => (144, "33"),
+            1280 => (180, "10000"),
+            1281 => (180, "100000"),
+            _ => unreachable!(),
+        };
+        let mut ids = (0x1000..0x1000 + count)
+            .map(|id| format!("{id:x}"))
+            .collect::<Vec<_>>();
+        ids.push(extra.into());
+        let page = format!("m1,2,64,{}", ids.join(","));
+        ids.sort_by_key(|x| u64::from_str_radix(x, 16).unwrap());
+        let expected = format!("vCont;C1e:64;c:{}", ids.join(";c:"));
+        assert_eq!(expected.len(), size);
+        for id in [1, 2] {
+            s.parked.insert(tid(id, 100), park::Wait::default());
+        }
+        let thread = s.thread;
+        let token = s.signals.issue(s.id, thread, 0, 30).unwrap();
+        let mut backend = SelfTaskBackend(MacosTraceBackend::default());
+        backend.0.sessions.push(s);
+        peer.write_all((frame(&page) + &frame("l")).as_bytes())
+            .unwrap();
+        let result = backend.0.resume(ResumeCommand {
+            thread,
+            mode: ResumeMode::Signal(token),
+            signal: Some(30),
+        });
+        let mut want = frame("qSupported:xmlRegisters=arm64")
+            + &frame("qfThreadInfo")
+            + &frame("qsThreadInfo");
+        if let Err(e) = &result {
+            assert_eq!(
+                e.to_string(),
+                unsupported("park: oversize wait resume").to_string()
+            );
+        } else {
+            want += &frame(&expected);
+        }
+        drop(backend);
+        peer.set_nonblocking(true).unwrap();
+        let mut wire = String::new();
+        peer.read_to_string(&mut wire).unwrap();
+        assert_eq!(wire, want);
+        result.is_ok()
+    }
+    let good = "other+;PacketSize=500;more-";
+    assert!(check(connect(good), 1024));
+    let large = connect(good);
+    let small = connect("PacketSize=400");
+    let above = check(large, 1025);
+    let exact = check(connect(good), 1280);
+    assert!(!check(small, 1025));
+    assert!(!check(connect(good), 1281));
+    for bad in [
+        "",
+        "other+",
+        "PacketSize",
+        "PacketSize=",
+        "PacketSize=+500",
+        "PacketSize=-500",
+        "PacketSize=500g",
+        "PacketSize= 500",
+        "PacketSize=0x500",
+        "PacketSize=0",
+        "PacketSize=3ff",
+        "PacketSize=500;PacketSize=500",
+        "PacketSize=500;PacketSize=600",
+        "PacketSize=500;PacketSize=",
+        "PacketSize;PacketSize=500",
+        "PacketSize=10000000000000000",
+    ] {
+        assert!(check(connect(bad), 1024), "{bad}");
+        assert!(!check(connect(bad), 1025), "{bad}");
+    }
+    eprintln!("routed: accepted 1025={above} 1280={exact}");
+    assert!(above && exact, "1025={above} 1280={exact}");
+    eprintln!("routed: b_wire_reported_limit verified");
 }

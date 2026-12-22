@@ -1116,7 +1116,11 @@ Otherwise it says `diagnostic unavailable`.
 While the entry stays armed, the backend reads the thread list through its final
 packet and sends one `vCont` naming only runnable siblings. It refuses missing
 waiters, invalid or duplicate IDs, more than 64 data pages, or an action list
-over 1024 bytes. No runnable sibling means the parent stays stopped.
+larger than the connection's `PacketSize`. This counts command data only,
+excluding framing and checksum. The platform's helper process reported
+131,072 bytes (`PacketSize=20000` in hex). Umbra keeps the 1,024-byte limit
+unless the reply gives exactly one unsigned hexadecimal size that fits and
+is at least 1,024. No runnable sibling means the parent stays stopped.
 
 Child exit makes matching waiters ready. If needed, the backend interrupts the
 running parent and handles the actual stop first. The interrupt has one

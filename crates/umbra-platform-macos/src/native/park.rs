@@ -157,7 +157,16 @@ impl Session {
         #[cfg(feature = "signal-witness")]
         self.signal_probe("park")?;
         #[cfg(feature = "test-park-order")]
-        fixture::saved(self, get(regs, 1)?, *child)?;
+        if case("park-resume") {
+            assert!(self.interposer.is_some());
+            eprintln!(
+                "routed: resume {} parked {:x}",
+                self.rsp.id, thread.0.native_id
+            );
+            self.write(get(regs, 1)? + 4, &1i32.to_le_bytes())?;
+        } else {
+            fixture::saved(self, get(regs, 1)?, *child)?;
+        }
         self.continue_run()
     }
 
@@ -250,6 +259,14 @@ impl Session {
             return Err(unsupported("park: sibling resume during SIGCHLD handler"));
         }
         let mut ids = self.park_threads(false)?;
+        #[cfg(feature = "test-park-order")]
+        if case("park-resume") {
+            let list = ids
+                .iter()
+                .map(|t| format!("{:x}", t.0.native_id))
+                .collect::<Vec<_>>();
+            eprintln!("routed: resume {} list {}", self.rsp.id, list.join(","));
+        }
         for waiter in self.parked.keys() {
             if !ids.remove(waiter) {
                 return Err(unsupported("park: waiter missing"));
@@ -265,7 +282,7 @@ impl Session {
         for thread in ids {
             cmd.push_str(&format!(";c:{:x}", thread.0.native_id));
         }
-        if cmd.len() > 1024 {
+        if cmd.len() > self.rsp.packet_size {
             return Err(unsupported("park: oversize wait resume"));
         }
         Ok((cmd != "vCont").then_some(cmd))
@@ -287,6 +304,10 @@ impl Session {
     }
 
     pub(super) fn wake_waiter(&mut self, thread: ThreadId, routed: Option<bool>) -> Result<()> {
+        #[cfg(feature = "test-park-order")]
+        if case("park-resume") {
+            eprintln!("routed: resume {} wake", self.rsp.id);
+        }
         let wait = self
             .parked
             .remove(&thread)
