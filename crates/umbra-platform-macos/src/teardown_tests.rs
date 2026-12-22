@@ -2365,7 +2365,7 @@ pub(super) mod routed {
     /// 0 answers as the system's helper; 1 fails reads; 2 fails every register write
     /// after the first; 3 closes the connection at the next request; 5 also performs
     /// memory writes, which the read cases direct at this process's own memory.
-    type FloorMode = std::sync::Arc<std::sync::atomic::AtomicU8>;
+    type FloorMode = std::sync::Arc<std::sync::atomic::AtomicU16>;
     fn floor_helper(
         mut peer: std::os::unix::net::UnixStream,
         values: Vec<u64>,
@@ -2377,6 +2377,7 @@ pub(super) mod routed {
             let mut values = values;
             let mut counts = FloorCounts::default();
             let mut memory_writes = 0;
+            let mut late: Option<String> = None;
             let mut buf = Vec::new();
             let mut bytes = [0u8; 4096];
             loop {
@@ -2415,10 +2416,16 @@ pub(super) mod routed {
                     buf.drain(..end + 3);
                     counts.requests.push(body.clone());
                     let m = mode.load(std::sync::atomic::Ordering::SeqCst);
-                    // Bits 3 to 5: the memory writes that get an error, in order.
-                    // Bit 6: they get no reply instead. Bit 7: they are made anyway.
-                    let (silent, lands) = (m & 64 != 0, m & 128 != 0);
-                    let (refused, m) = (m >> 3 & 7, m & 7);
+                    // Bits 3 to 6: the memory writes that go wrong, in order. They get
+                    // an error. With bit 7 the first address, or else the last of them,
+                    // gets no reply. With bit 8 an address is written anyway. With both
+                    // it is written and answered once the next request is here.
+                    let (silent, lands) = (m & 128 != 0, m & 256 != 0);
+                    let (refused, m) = (m >> 3 & 15, m & 7);
+                    if let Some(late) = late.take() {
+                        floor_write_memory(&late);
+                        peer.write_all(&floor_frame("OK")).unwrap();
+                    }
                     if m == 3 {
                         counts.final_values = values;
                         return counts;
@@ -2467,16 +2474,20 @@ pub(super) mod routed {
                     } else if body == "c" || body.starts_with("vCont") {
                         None
                     } else if m == 5 && body.starts_with('M') {
-                        let refused = memory_writes < 3 && refused >> memory_writes & 1 == 1;
+                        let left = refused.checked_shr(memory_writes).unwrap_or(0);
                         memory_writes += 1;
-                        // Only the address is ever written before an error.
-                        if !refused || (lands && body.contains(",8:")) {
+                        let address = body.contains(",8:");
+                        if left & 1 == 0 {
                             floor_write_memory(&body);
-                        }
-                        match (refused, silent) {
-                            (true, true) => None,
-                            (true, false) => Some("E01".into()),
-                            _ => Some("OK".into()),
+                            Some("OK".into())
+                        } else if silent && (address || left == 1) {
+                            late = (lands && address).then_some(body);
+                            None
+                        } else {
+                            if lands && address {
+                                floor_write_memory(&body);
+                            }
+                            Some("E01".into())
                         }
                     } else {
                         Some(String::new())
@@ -5250,7 +5261,7 @@ pub(super) mod routed {
     /// The same, where the helper refuses some of the arming writes.
     fn refused_case(
         name: &str,
-        refused: u8,
+        refused: u16,
         f: impl FnOnce(&mut MacosTraceBackend, &Library, Result<()>),
     ) -> FloorCounts {
         let mut library = Library::load(name);
@@ -5655,40 +5666,101 @@ pub(super) mod routed {
         helper.join().unwrap();
     }
 
-    /// The helper refuses arming writes: the names, the page's address, the zeros
-    /// that would clear them, and the ordinary write that arms. What stands in the
-    /// control block decides. Without the page's address the image is armed and its
-    /// reads stop. With it, with a write the helper never answered, or without the
-    /// ordinary write, the image never runs.
+    /// The arming writes go wrong: the names, the page's address, the zeros that
+    /// would clear them, and the ordinary write that arms. After a completed refusal
+    /// the control block decides: without the page's address the image is armed and
+    /// its reads stop. A write whose reply may still come ends arming at once, with
+    /// nothing more sent, so that no later write is taken for made by that reply.
     #[test]
     fn read_channel_refused_writes() {
+        const FIRST: u16 = 1 << 3;
+        const SECOND: u16 = 1 << 4;
+        const THIRD: u16 = 1 << 5;
+        const FOURTH: u16 = 1 << 6;
+        const SILENT: u16 = 1 << 7;
+        const LANDS: u16 = 1 << 8;
+        const LATE: u16 = SILENT | LANDS;
+        let (sending, waiting) = (libc::POLLOUT, libc::POLLIN);
+        let (address, zeros) = (",8:", ",18:");
         let files = open_files();
-        const NAMES: u8 = 1 << 3;
-        const SECOND: u8 = 1 << 4;
-        const THIRD: u8 = 1 << 5;
-        const SILENT: u8 = 1 << 6;
-        const LANDS: u8 = 1 << 7;
-        for (order, refused, runs) in [
-            ("names", NAMES, true),
-            ("names and zeros", NAMES | SECOND, true),
-            ("address", SECOND, true),
-            ("address and zeros", SECOND | THIRD, true),
-            ("written address and zeros", SECOND | THIRD | LANDS, false),
-            ("unanswered address", SECOND | SILENT, false),
-            ("ordinary write", THIRD, false),
-        ] {
-            refused_case("refused", refused, |b, library, armed| {
-                assert_eq!(armed.is_ok(), runs, "routed: {order}: {armed:?}");
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        // The helper's part, the polls that fail, whether the image is armed, and the
+        // number of writes sent.
+        type Poll = (&'static str, i16);
+        let cases: [(&str, u16, Vec<Poll>, bool, usize); 12] = [
+            ("names", FIRST, vec![], true, 3),
+            ("names, zeros", FIRST | SECOND, vec![], true, 3),
+            ("address", SECOND, vec![], true, 4),
+            ("address, zeros", SECOND | THIRD, vec![], true, 4),
+            (
+                "made address, zeros",
+                SECOND | THIRD | LANDS,
+                vec![],
+                false,
+                3,
+            ),
+            ("ordinary", THIRD, vec![], false, 3),
+            ("no reply to names", FIRST | SILENT, vec![], false, 1),
+            ("no reply to address", SECOND | SILENT, vec![], false, 2),
+            (
+                "no reply to zeros",
+                FIRST | SECOND | SILENT,
+                vec![],
+                false,
+                2,
+            ),
+            ("address not sent", 0, vec![(address, sending)], false, 1),
+            (
+                "late address, zeros not sent",
+                SECOND | LATE,
+                vec![(address, waiting), (zeros, sending)],
+                false,
+                2,
+            ),
+            (
+                "late address, ordinary",
+                SECOND | FOURTH | LATE,
+                vec![(address, waiting)],
+                false,
+                2,
+            ),
+        ];
+        for (order, refused, polls, runs, writes) in cases {
+            let mut request = String::new();
+            rsp::F306_HOOK.with(|hook| {
+                hook.replace(Some(Box::new(move |event| {
+                    match event {
+                        rsp::F306Event::Request(body) => request = body.into(),
+                        rsp::F306Event::Ready { event, .. }
+                            if polls.iter().any(|p| request.contains(p.0) && p.1 == event) =>
+                        {
+                            return Err(error("rsp poll", "test"));
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })))
+            });
+            let mut now = (false, 0, 0);
+            let counts = refused_case("refused", refused, |b, library, armed| {
+                now = (armed.is_ok(), library.word(0), library.word(2));
                 assert!(b.sessions[0].channel.is_none(), "routed: {order}");
                 assert!(b.channel_service.current().is_none(), "routed: {order}");
-                let magic = if runs { interpose::ARM_MAGIC } else { 0 };
-                assert_eq!(library.word(0), magic, "routed: {order}");
-                if runs {
-                    assert_eq!(library.word(2), 0, "routed: {order}");
-                }
             });
+            rsp::F306_HOOK.with(|hook| hook.replace(None));
             assert_eq!(open_files(), files, "routed: {order}");
+            let sent = counts.requests.iter().filter(|r| r.starts_with('M'));
+            let armed = now.1 == interpose::ARM_MAGIC;
+            // The page's address matters only in an image that is armed.
+            let named = now.0 && now.2 != 0;
+            seen.push((order, now.0, armed, named, sent.count()));
+            expected.push((order, runs, runs, false, writes));
         }
+        assert_eq!(
+            seen, expected,
+            "routed: order, arming succeeded, block armed, page named, writes sent"
+        );
         eprintln!("\nrouted: read_channel_refused_writes verified");
     }
 

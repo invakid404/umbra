@@ -1093,10 +1093,9 @@ fn routed_channel_parked_wait() {
     // One notification, then one wake, in that order.
     assert_eq!((r.total("notified"), r.total("woken")), (1, 1));
     assert_eq!(r.total("woken-after-notice"), 1);
-    // The handler's packet names the waiter alone. The one after it names the other
-    // thread alone, and the waiting request is accepted before any further packet.
-    let packets = ["packet-handler", "packet-reader", "packet-other"].map(|name| r.total(name));
-    assert_eq!(packets, [1, 1, 0], "routed: resumes {:?}", r.images);
+    // The handler's packet names the waiter alone. The next names the other thread
+    // alone, and the waiting request is accepted before any further packet.
+    assert_eq!(r.total("packets"), 13, "routed: resumes {:?}", r.images);
     assert_eq!(r.total("stopped"), 0);
     println!("routed: routed_channel_parked_wait checked=1");
 }

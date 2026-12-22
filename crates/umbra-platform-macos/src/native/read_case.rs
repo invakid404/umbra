@@ -61,7 +61,9 @@ impl Session {
         );
     }
     /// The packets from the start of a held waiter's handler until the request that
-    /// waited through it is accepted, by the threads they let run.
+    /// waited through it is accepted, as one number with a digit for each: 1 starts
+    /// the handler, 2 runs the waiter alone in a window, 3 runs the reader alone
+    /// outside one, and 9 is any other packet.
     pub(super) fn case_packet(&self, packet: &str) {
         let waiter = self.parked.keys().next().map(|t| t.0.native_id);
         let (Some(waiter), "notice") = (waiter, case()) else {
@@ -71,16 +73,20 @@ impl Session {
             return;
         }
         let reader = get("reader-thread");
-        let name = if packet == format!("vCont;C14:{waiter:x}") {
-            "packet-handler"
+        let digit = if packet == format!("vCont;C14:{waiter:x}") {
+            1
         } else if packet == format!("vCont;c:{waiter:x}") && self.window_open() {
-            "packet-waiter"
+            2
         } else if packet == format!("vCont;c:{reader:x}") && !self.window_open() {
-            "packet-reader"
+            3
         } else {
-            "packet-other"
+            9
         };
-        add((0, 0), name, 1);
+        let before = get("packets");
+        // Far more digits than an expected order has.
+        if before < 10_u64.pow(12) {
+            add((0, 0), "packets", before * 9 + digit);
+        }
     }
     /// A held wait's own handler is about to run.
     pub(super) fn case_handler_runs(&self, index: usize) {
