@@ -282,7 +282,7 @@ impl Session {
         for thread in ids {
             cmd.push_str(&format!(";c:{:x}", thread.0.native_id));
         }
-        if cmd.len() > 1024 {
+        if cmd.len() > self.rsp.packet_size {
             return Err(unsupported("park: oversize wait resume"));
         }
         Ok((cmd != "vCont").then_some(cmd))

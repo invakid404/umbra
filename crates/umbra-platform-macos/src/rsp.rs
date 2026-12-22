@@ -138,6 +138,7 @@ pub struct Rsp {
     reaped: bool,
     buffer: Vec<u8>,
     no_ack: bool,
+    pub(crate) packet_size: usize,
     request_active: bool,
     interrupt: Option<Interrupt>,
     teardown_packet: Option<String>,
@@ -496,6 +497,7 @@ impl Rsp {
             child: child.child.take().unwrap(),
             reaped: false,
             buffer: Vec::new(),
+            packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: false,
             request_active: false,
             interrupt: None,
@@ -524,8 +526,25 @@ impl Rsp {
         r.ok("QSetDetachOnError:0")?;
         Ok(r)
     }
+    const DEFAULT_PACKET_SIZE: usize = 1024;
+
     pub(crate) fn query_supported(&mut self) -> Result<()> {
-        self.request("qSupported:xmlRegisters=arm64")?;
+        let reply = self.request("qSupported:xmlRegisters=arm64")?;
+        // Count malformed occurrences too: a second claim makes the size ambiguous.
+        let mut sizes = reply.split(';').filter(|field| {
+            matches!(
+                *field,
+                "PacketSize" | "PacketSize+" | "PacketSize-" | "PacketSize?"
+            ) || field.starts_with("PacketSize=")
+        });
+        self.packet_size = sizes
+            .next()
+            .filter(|_| sizes.next().is_none())
+            .and_then(|field| field.strip_prefix("PacketSize="))
+            .filter(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+            .filter(|size| *size >= Self::DEFAULT_PACKET_SIZE)
+            .unwrap_or(Self::DEFAULT_PACKET_SIZE);
         Ok(())
     }
     pub(crate) fn wakeup(&self) -> std::sync::Weak<Wakeup> {
@@ -1223,6 +1242,7 @@ impl Rsp {
             child,
             reaped: true,
             buffer: Vec::new(),
+            packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: true,
             request_active: false,
             interrupt: None,
@@ -2048,6 +2068,7 @@ mod poll_bound_tests {
             child,
             reaped: true,
             buffer: Vec::new(),
+            packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: true,
             request_active: false,
             interrupt: None,
@@ -2113,6 +2134,7 @@ mod early_packet_test {
             child,
             reaped: true,
             buffer: vec![],
+            packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: true,
             request_active: false,
             interrupt: None,
