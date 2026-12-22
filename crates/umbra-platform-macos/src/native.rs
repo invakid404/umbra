@@ -4712,6 +4712,11 @@ impl MacosTraceBackend {
                         let mut bytes = [0; 4];
                         s.task.read(addr, &mut bytes)?;
                         #[cfg(feature = "test-park-order")]
+                        if park::fixture::selected() && park::test("sel_x_report") {
+                            bytes = 9472i32.to_ne_bytes();
+                            eprintln!("routed: supplied normal status 9472");
+                        }
+                        #[cfg(feature = "test-park-order")]
                         if park::fixture::selected() && park::test("sel_report") {
                             bytes = 4479i32.to_ne_bytes();
                         }
@@ -4994,6 +4999,10 @@ impl MacosTraceBackend {
                             "sel_wrong",
                             "sel_report",
                             "sel_signal",
+                            "sel_pipe",
+                            "sel_term",
+                            "sel_queued",
+                            "sel_x_report",
                             "sel_ignore",
                             "sel_nowait",
                             "sel_unavailable",
@@ -5005,7 +5014,7 @@ impl MacosTraceBackend {
                     {
                         park::fixture::POLLED.set(true);
                         let i = children[0];
-                        let recorded = !park::test("sel_nested");
+                        let recorded = !park::test("sel_nested") && !park::test("sel_queued");
                         if !self.sessions[i].done {
                             self.sessions[i].rsp.buffer_test_packets(1);
                             if recorded {
@@ -5062,6 +5071,16 @@ impl MacosTraceBackend {
                             ready = self.sessions[i].done;
                             #[cfg(feature = "test-park-order")]
                             eprintln!("routed: selection consumed exit={ready}");
+                        }
+                    }
+                    #[cfg(feature = "test-park-order")]
+                    if ready && park::fixture::selected() {
+                        if let Some(report) = self.sessions[i].exit_report.as_deref() {
+                            eprintln!(
+                                "routed: proof child={i} kind={} number={}",
+                                &report[..1],
+                                rsp::number(&report[1..3])?
+                            );
                         }
                     }
                     if ready
@@ -7835,7 +7854,7 @@ impl TraceBackend for MacosTraceBackend {
                         && !self.sessions[1].done
                         && !park::fixture::POLLED.get()
                         && park::fixture::selected()
-                        && park::test("sel_nested"),
+                        && (park::test("sel_nested") || park::test("sel_queued")),
                 );
                 let session = &mut self.sessions[i];
                 let until = session
