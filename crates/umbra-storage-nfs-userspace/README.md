@@ -130,6 +130,10 @@ counts as detection.
 it with parent PID 1, unless its owner stops it first. A sample showing the held
 provider with parent PID 1 fails the group check. `pending_storage_request` keeps a writer release
 unanswered instead: that provider must finish by itself and the run must reopen.
+All of these cases, and the two startup cases below, start their run in a new session
+made by the test. In launchd's session, a guardian's session sweep could otherwise end
+a held provider first. Each case prints a `routed: run session` line and fails if the
+run still had a separate session.
 Build this crate's tests and `umbra-journal-file` with `test-provider-exit-order`,
 which implies the lifecycle feature here. The three cases above that hold an exit also
 need `umbra-platform-macos` built with `mutation-probe-spawn-lifecycle`. The two
