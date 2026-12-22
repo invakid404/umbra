@@ -202,12 +202,12 @@ failed, it makes one attempt to stop and collect its idle storage and journal
 providers. Both share one 100 ms ceiling, never past the guardian's cutoff. The
 worker leaves alone a provider with a request outstanding, a pending writer release
 for example. That provider can finish or fail on its own. In a dedicated guardian
-session, the session sweep described below can stop it first. The overlay forwards the request to both sessions. The supervisor's
-`TerminalJournal`, which shares the journal with the terminal recovery marker,
-forwards it on to the journal's provider client. It never waits for a journal in use
-elsewhere: that provider counts as busy and is left alone. Local development
-and mounted runs make no such attempt, and no code in the worker runs when
-something else ends it.
+session, the session sweep described below can stop it first. The overlay forwards
+the stop to both sessions. The supervisor's `TerminalJournal`, which shares the
+journal with the terminal recovery marker, forwards it on to the journal's provider
+client. It never waits for a journal in use elsewhere: that provider counts as busy
+and is left alone. Local development and mounted runs make no such attempt, and no
+code in the worker runs when something else ends it.
 
 When the worker ends abruptly in a dedicated guardian session, the guardian
 first collects its managed children, then applies the existing session drain and
