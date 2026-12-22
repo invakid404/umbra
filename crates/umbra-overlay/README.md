@@ -1188,6 +1188,11 @@ crate's `standard_namespace` and never opens a namespace descriptor.
   writer marker is retained and the session is poisoned, so a later writer cannot
   take over a run whose effects are uncertain.
 
+`stop_providers` is separate and does nothing by default. The overlay forwards it to its
+storage session, then to its journal, even if the first panics. The supervisor calls it
+in its own process just before a routed worker ends itself, so `Proxy` does not forward
+it. It neither closes the journal nor releases the writer.
+
 The `arm_custody`, `prepare_finish`, `commit_custody` and `fail_custody`
 operations are exposed through `NamespaceSession` and its provider protocol.
 The managed supervisor uses them to retain writer authority until cleanup and

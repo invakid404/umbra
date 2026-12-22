@@ -131,9 +131,11 @@ it with parent PID 1, so an owner that exits without collecting an idle provider
 fails the group check every time. `pending_storage_request` keeps a writer release
 unanswered instead: that provider must finish by itself and the run must reopen.
 Build this crate's tests and `umbra-journal-file` with `test-provider-exit-order`,
-which implies the lifecycle feature here. The two `fix_537_held_startup_` cases also
-need `umbra` built with `umbra-supervisor/probe-managed-arm-reply-loss`. A missed
-order fails with a line starting `exit order`.
+which implies the lifecycle feature here. The three cases above that hold an exit also
+need `umbra-platform-macos` built with `mutation-probe-spawn-lifecycle`. The two
+`fix_537_held_startup_` cases need `umbra` built with
+`umbra-supervisor/probe-managed-arm-reply-loss`. A missed order fails with a message
+containing `exit order`.
 
 The three guardian provider-loss
 arms are blocked by [#303](https://github.com/invakid404/umbra/issues/303)
