@@ -4,7 +4,9 @@ mod park;
 mod script;
 use crate::{
     abi::{self, get, set, CPSR, PC},
-    cache, error, interpose,
+    cache,
+    channel::{Channel, SharedService},
+    error, interpose,
     rsp::{self, Rsp},
     spawn, spawn_host, unsupported, Options,
 };
@@ -24,10 +26,12 @@ use std::{
     time::{Duration, Instant},
 };
 use umbra_core::*;
-use umbra_platform::{TraceBackend, TraceControl, TraceMemory};
+use umbra_platform::{ReadCopy, TraceBackend, TraceControl, TraceMemory};
 
 mod device;
 mod mapping;
+#[cfg(feature = "read-path-witness")]
+mod read_case;
 
 fn mach(code: i32, operation: &str) -> Result<()> {
     if code == 0 {
@@ -127,10 +131,16 @@ impl Task {
         Ok(task)
     }
     fn writable_pid_slot(&self, pointer: u64) -> bool {
-        use mach2::vm_region::{vm_region_basic_info_64, VM_REGION_BASIC_INFO_64};
         let Some(end) = pointer.checked_add(4) else {
             return false;
         };
+        self.region(pointer).is_some_and(|(limit, protection)| {
+            end <= limit && protection & mach2::vm_prot::VM_PROT_WRITE != 0
+        })
+    }
+    /// The end and protection of the mapping that holds `pointer`, if any does.
+    fn region(&self, pointer: u64) -> Option<(u64, i32)> {
+        use mach2::vm_region::{vm_region_basic_info_64, VM_REGION_BASIC_INFO_64};
         let mut address = pointer;
         let mut size = 0;
         let mut object = 0;
@@ -150,11 +160,81 @@ impl Task {
             if object != 0 {
                 mach2::mach_port::mach_port_deallocate(mach_task_self(), object);
             }
-            result == 0
-                && address <= pointer
-                && address.checked_add(size).is_some_and(|limit| end <= limit)
-                && info.protection & mach2::vm_prot::VM_PROT_WRITE != 0
+            (result == 0 && address <= pointer)
+                .then(|| Some((address.checked_add(size)?, info.protection)))
+                .flatten()
         }
+    }
+    /// Whether every byte of the range is in some mapping, whatever its protection.
+    fn mapped(&self, address: u64, length: u64) -> bool {
+        let Some(end) = address.checked_add(length) else {
+            return false;
+        };
+        let mut at = address;
+        while at < end {
+            let Some((limit, _)) = self.region(at) else {
+                return false;
+            };
+            at = limit;
+        }
+        true
+    }
+    /// Whether the task has ended: this send right is then a dead name.
+    fn ended(&self) -> bool {
+        unsafe extern "C" {
+            fn mach_port_type(task: u32, name: u32, kinds: *mut u32) -> i32;
+        }
+        /// `MACH_PORT_TYPE_DEAD_NAME`
+        const DEAD_NAME: u32 = 1 << 20;
+        let mut kinds = 0;
+        // SAFETY: a query of this process's own right; kinds is writable.
+        let result = unsafe { mach_port_type(mach_task_self(), self.0, &mut kinds) };
+        result == 0 && kinds & DEAD_NAME != 0
+    }
+    /// Whether the process is known to have gone or to be on its way out, so that
+    /// nobody waits for an answer. A lookup that fails says nothing about that.
+    fn exiting(&self, pid: i32) -> bool {
+        /// `PROC_FLAG_INEXIT`
+        const EXITING: u32 = 4;
+        let found = process_record(pid);
+        #[cfg(feature = "read-path-witness")]
+        let found = if read_case::lookup_fails() {
+            Err(Lookup::Error("test: lookup".into()))
+        } else {
+            found
+        };
+        self.ended()
+            || match found {
+                Ok(i) => {
+                    let start = (i.pbi_start_tvsec, i.pbi_start_tvusec);
+                    i.pbi_flags & EXITING != 0
+                        || i.pbi_status == SZOMB
+                        || self.2.is_some_and(|birth| birth != start)
+                }
+                Err(lookup) => lookup == Lookup::Absent,
+            }
+    }
+    /// Write `bytes` page by page, each page once, respecting its protection: how
+    /// many were written, and the status of the write that stopped there.
+    fn copy_pages(&self, address: u64, bytes: &[u8]) -> (u64, i32) {
+        const PAGE: u64 = 16384;
+        let mut copied = 0;
+        while copied < bytes.len() {
+            let at = address + copied as u64;
+            let part = &bytes[copied..];
+            let part = &part[..part.len().min((PAGE - at % PAGE) as usize)];
+            // SAFETY: part is readable for its length and the task send right is
+            // live. Mach validates the destination and its protection, and does
+            // not make a read-only page writable.
+            let result = unsafe {
+                mach2::vm::mach_vm_write(self.0, at, part.as_ptr() as _, part.len() as _)
+            };
+            if result != 0 {
+                return (copied as u64, result);
+            }
+            copied += part.len();
+        }
+        (copied as u64, 0)
     }
     fn acquire(pid: i32) -> Result<Self> {
         let mut port = 0;
@@ -1042,6 +1122,8 @@ struct LiveSession {
     /// loaded with the same interposer and must have its trap sites breakpointed
     /// too, or its routed calls would reach the kernel unmediated.
     interposer: Option<(PathBuf, PathBuf, u32)>,
+    /// This image's read channel. None sends every read to the stop path.
+    channel: Option<Channel>,
 }
 
 impl std::ops::Deref for Session {
@@ -1085,7 +1167,19 @@ impl LiveSession {
             registers: crate::ownership::Owned::new(registers, pid as u64, "registers"),
             scratch: crate::ownership::Owned::new(vec![], pid as u64, "scratch"),
             interposer,
+            channel: None,
         }
+    }
+    /// The one place a packet that lets the process run is sent: the read
+    /// channel's gate is set first, and requests the ended window held are seen.
+    fn go(&mut self, packet: &str, window: bool) -> Result<()> {
+        if let Some(channel) = &self.channel {
+            channel.gate(!window);
+        }
+        if !window {
+            self.rsp.rescan_requests();
+        }
+        self.rsp.send(packet)
     }
 }
 
@@ -1876,7 +1970,7 @@ impl Session {
             }
             self.returned_syscall = None;
             self.stopped = false;
-            return self.rsp.send(&format!("vCont;s:{:x}", thread.0.native_id));
+            return self.go(&format!("vCont;s:{:x}", thread.0.native_id));
         }
         self.install_breakpoint(gate, saved)?;
         let call = self.handler_call.take().unwrap();
@@ -1908,6 +2002,49 @@ impl Session {
         self.continue_thread(owner)
     }
 
+    /// A return window or a child handler of this process is open.
+    fn window_open(&self) -> bool {
+        !self.pending.is_empty() || self.handler_call.is_some() || self.in_child_handler()
+    }
+    /// A child handler of this process runs, or is about to, in a window it holds
+    /// open. It is the program's own code, so it can wait for another process.
+    fn handler_open(&self) -> bool {
+        self.live.is_some()
+            && !self.done
+            && (self.handler_call.is_some()
+                || self.in_child_handler()
+                || self.pending.values().any(|p| p.forwarded.is_some()))
+    }
+    /// A call of this process is between its entry and its return.
+    fn call_open(&self) -> bool {
+        self.live.is_some()
+            && !self.done
+            && (self.window_open()
+                || !self.entry.is_empty()
+                || self.spawn.is_some()
+                || self.script.is_some())
+    }
+    fn go(&mut self, packet: &str) -> Result<()> {
+        let (window, handler) = (self.window_open(), self.handler_open());
+        let live = self.live.as_mut().unwrap();
+        if handler {
+            live.rsp.rescan_requests();
+        }
+        #[cfg(feature = "read-path-witness")]
+        self.case_packet(packet);
+        let live = self.live.as_mut().unwrap();
+        live.go(packet, window)
+    }
+    /// The channel of a running image whose requests can be answered now.
+    fn readable_channel(&self) -> Option<&Channel> {
+        let running = !self.stopped
+            && !self.done
+            && !self.torn_down
+            && !self.signals.pending()
+            && !self.signals.closed();
+        self.live.as_ref()?.channel.as_ref().filter(|_| running)
+    }
+
     /// Resume runnable threads when no return window is open.
     fn continue_run(&mut self) -> Result<()> {
         if self.handler_call.is_some() {
@@ -1933,7 +2070,7 @@ impl Session {
         // A failed write may still have resumed the peer; its stop is outstanding.
         self.returned_syscall = None;
         self.stopped = false;
-        self.rsp.send(packet.as_deref().unwrap_or("c"))?;
+        self.go(packet.as_deref().unwrap_or("c"))?;
         #[cfg(feature = "test-park-order")]
         if let Some(packet) = packet {
             eprintln!("fork: sibling packet={packet}");
@@ -1976,9 +2113,7 @@ impl Session {
                 self.rsp.id, thread.0.native_id
             );
         }
-        self.rsp
-            .send(&format!("vCont;c:{:x}", thread.0.native_id))?;
-        Ok(())
+        self.go(&format!("vCont;c:{:x}", thread.0.native_id))
     }
     /// Resume from a stop this backend absorbed without opening a transaction,
     /// leaving an open return window's freeze intact.
@@ -2721,9 +2856,9 @@ impl Session {
     ///
     /// So umbra owns the arming instant, and it is one 16-byte poke into
     /// `__DATA,__umbra_arm`: the magic that switches the library on, and the
-    /// descriptor floor it routes above. The block is required to read back as
-    /// zeroes first, which is what says this is the library this build shipped
-    /// and that nothing has armed it already.
+    /// descriptor floor it routes above. Those 16 bytes, not the channel's words
+    /// after them, are required to read back as zeroes first, which is what says
+    /// this is the library this build shipped and that nothing has armed it already.
     /// Is this mapped interposer already armed?
     ///
     /// True only for an address space a routed process forked: `fork` copies
@@ -2756,10 +2891,10 @@ impl Session {
                      is not the library this build shipped",
                 )
             })?;
-        if length < 16 {
+        if length < 40 {
             return Err(error(
                 "interposer",
-                format!("the interposer's control block is {length} bytes, not 16"),
+                format!("the interposer's control block is {length} bytes, not 40"),
             ));
         }
         let mut current = [0u8; 16];
@@ -2774,10 +2909,95 @@ impl Session {
                 ),
             ));
         }
+        let channel = self.open_channel(address)?;
         let mut block = [0u8; 16];
         block[..8].copy_from_slice(&interpose::ARM_MAGIC.to_le_bytes());
         block[8..].copy_from_slice(&u64::from(floor).to_le_bytes());
-        self.write(address, &block)
+        let armed = self.write(address, &block);
+        match channel {
+            Some(channel) if armed.is_err() => channel.withdraw(self.task.0),
+            channel => self.channel = channel,
+        }
+        armed
+    }
+
+    /// Give this image its read channel, before the write that arms it. The channel
+    /// is optional: a step that fails is undone, and reads use the stop path. That
+    /// takes a control block that names no slot page. If this cannot be shown, it is
+    /// an error, and the image never runs.
+    fn open_channel(&mut self, control: u64) -> Result<Option<Channel>> {
+        let Some(run) = &self.rsp.channel_service else {
+            return Ok(None);
+        };
+        #[cfg(feature = "read-path-witness")]
+        if crate::read_witness::case() == "no-channel" {
+            return Ok(None);
+        }
+        let Ok(channel) = Channel::open(self.task.0, run) else {
+            return Ok(None);
+        };
+        let published = self.publish_channel(control, &channel);
+        if let Ok(true) = published {
+            return Ok(Some(channel));
+        }
+        #[cfg(feature = "read-path-witness")]
+        let pages = [channel.slots, channel.bell];
+        channel.withdraw(self.task.0);
+        #[cfg(feature = "read-path-witness")]
+        for page in pages {
+            let left = u64::from(self.task.region(page).is_some());
+            crate::read_witness::add((0, 0), "left-behind", left);
+        }
+        published.map(|_| None)
+    }
+
+    /// Name the channel's pages in the control block: true once it is done, false if
+    /// a step failed and the block names no slot page. Any error ends arming, and
+    /// nothing more is sent.
+    fn publish_channel(&mut self, control: u64, channel: &Channel) -> Result<bool> {
+        let mut named = channel.bell.to_le_bytes().to_vec();
+        named.extend(self.id.0.native_id.to_le_bytes());
+        let writes = [control + 24, control + 16, control + 16];
+        #[cfg(feature = "read-path-witness")]
+        let writes = read_case::setup_writes(writes);
+        let [names, slots, clear] = writes;
+        // The library looks for the slot page's address, so it is written last.
+        if self.setup_write(names, &named)?
+            && Channel::publish_step().is_ok()
+            && self.setup_write(slots, &channel.slots.to_le_bytes())?
+        {
+            return Ok(true);
+        }
+        if self.setup_write(clear, &[0; 24])? && Channel::clear_step().is_ok() {
+            return Ok(false);
+        }
+        let mut address = [0u8; 8];
+        self.task.read(control + 16, &mut address)?;
+        if address != [0; 8] {
+            return Err(error(
+                "interposer",
+                "the control block still names a slot page that was withdrawn",
+            ));
+        }
+        Ok(false)
+    }
+
+    /// One write of the channel's setup: true once made, false if the helper refused
+    /// it. After anything else the reply may still come, and would be taken for the
+    /// answer to the next request, so that is an error.
+    fn setup_write(&mut self, address: u64, bytes: &[u8]) -> Result<bool> {
+        let length = bytes.len();
+        let reply = self
+            .rsp
+            .request(&format!("M{address:x},{length:x}:{}", rsp::hex(bytes)))?;
+        match reply.as_bytes() {
+            b"OK" => Ok(true),
+            [b'E', a, b] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => Ok(false),
+            _ => Err(error(
+                "interposer",
+                format!("no answer to a setup write: {reply}"),
+            )),
+        }
     }
 
     /// Breakpoint every `svc #0x80` in one mapped image's executable sections.
@@ -3065,6 +3285,20 @@ impl SpawnQualification {
     }
 }
 
+/// A read accepted from a channel. No thread is stopped for it, so its registers
+/// are kept here. An image that has since gone gets neither bytes nor an answer.
+struct ChannelCall {
+    task: TaskId,
+    index: usize,
+    exec: u64,
+    slot: u32,
+    thread: ThreadId,
+    registers: RegisterSet,
+    returned: bool,
+    /// The process ended during the copy: no answer is sent.
+    gone: bool,
+}
+
 /// Native prototype control, deliberately !Send/!Sync. Construct on the provider thread.
 pub struct MacosTraceBackend {
     cancellation: Option<ManagedCancellation>,
@@ -3073,6 +3307,9 @@ pub struct MacosTraceBackend {
     stdio_consumed: bool,
     ledger: umbra_platform::shutdown::Ledger,
     poll_cursor: usize,
+    /// The accepted read the supervisor is handling, if any.
+    channel_call: Option<ChannelCall>,
+    channel_service: SharedService,
     spawn_sequence: u64,
     spawn_profile: SpawnQualification,
     local_development: bool,
@@ -3167,6 +3404,8 @@ impl MacosTraceBackend {
             stdio_consumed: false,
             ledger: umbra_platform::shutdown::Ledger::new(),
             poll_cursor: 0,
+            channel_call: None,
+            channel_service: SharedService::default(),
             spawn_sequence: 0,
             spawn_profile: SpawnQualification::default(),
             local_development: false,
@@ -3589,6 +3828,164 @@ impl MacosTraceBackend {
         }
         self.sessions[index].continue_run()
     }
+    /// The run's channel service, which only the images of a routed group use.
+    fn read_service(&self) -> Option<SharedService> {
+        self.routed_group.then(|| self.channel_service.clone())
+    }
+    /// Queue at most one waiting read as an ordinary call entry.
+    ///
+    /// None is accepted while a call of any process in the run is between its entry
+    /// and its return: the supervisor handles one call at a time, and its routed
+    /// effects rely on that order. A request that cannot be taken now stays
+    /// published, and the next `go` or exit looks at it again. The exception is
+    /// `release_requests`.
+    fn take_request(&mut self) -> Result<()> {
+        #[cfg(feature = "test-park-order")]
+        if park::stat_order::holds_read(self) {
+            return Ok(());
+        }
+        let Some(service) = self.channel_service.current() else {
+            return Ok(());
+        };
+        if self.channel_call.is_some() || !self.events.is_empty() || self.accept_request()? {
+            return Ok(());
+        }
+        // Look again after the bell is cleared, for a request it announced.
+        service.drain();
+        if !self.accept_request()?
+            && self.sessions.iter().any(|s| {
+                let live = s.live.as_ref();
+                live.and_then(|l| l.channel.as_ref())
+                    .is_some_and(|c| c.waiting() > 0)
+            })
+        {
+            service.hold();
+        }
+        Ok(())
+    }
+    fn accept_request(&mut self) -> Result<bool> {
+        #[cfg(feature = "read-path-witness")]
+        if self.case_holds() {
+            return Ok(false);
+        }
+        if self.sessions.iter().any(Session::call_open) {
+            #[cfg(feature = "read-path-witness")]
+            let before = self.case_handler_requests();
+            self.release_requests();
+            #[cfg(feature = "read-path-witness")]
+            self.case_handler_looked(before);
+            return Ok(false);
+        }
+        let count = self.sessions.len();
+        for index in (0..count).map(|k| (self.poll_cursor + k) % count) {
+            let s = &self.sessions[index];
+            let Some(channel) = s.readable_channel() else {
+                continue;
+            };
+            while let Some((slot, [thread, fd, buffer, length])) = channel.take() {
+                let thread = tid(thread, s.id.0.generation);
+                // An unmapped destination has the stop path's own answer (#126).
+                if s.parked.contains_key(&thread) || !s.task.mapped(buffer, length) {
+                    channel.retire(slot);
+                    #[cfg(feature = "read-path-witness")]
+                    crate::read_witness::add((index, s.exec_generation), "unmapped", 1);
+                    continue;
+                }
+                let mut registers = RegisterSet::new(Architecture::Aarch64, vec![0; 272])?;
+                for (register, value) in [
+                    (0, abi::INTERPOSE_READ),
+                    (1, fd),
+                    (2, buffer),
+                    (3, length),
+                    (16, abi::INTERPOSE_TRAP),
+                ] {
+                    set(&mut registers, register, value)?;
+                }
+                self.events.push_back(TraceEvent::SyscallEntry {
+                    task: s.id,
+                    thread,
+                    registers: registers.clone(),
+                });
+                #[cfg(feature = "test-park-order")]
+                park::page_read(self, index, Some(fd));
+                #[cfg(feature = "test-park-order")]
+                park::stat_order::accepted(thread);
+                self.channel_call = Some(ChannelCall {
+                    task: s.id,
+                    index,
+                    exec: s.exec_generation,
+                    slot,
+                    thread,
+                    registers,
+                    returned: false,
+                    gone: false,
+                });
+                #[cfg(feature = "read-path-witness")]
+                self.case_accepted();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// While a child handler holds a window open, send the requests of the other
+    /// processes to the stop path, which works in that window: the handler may be
+    /// waiting for one of them.
+    fn release_requests(&self) {
+        if !self.sessions.iter().any(Session::handler_open) {
+            return;
+        }
+        for s in &self.sessions {
+            if s.call_open() {
+                continue;
+            }
+            let Some(channel) = s.readable_channel() else {
+                continue;
+            };
+            channel.release();
+        }
+    }
+    /// The first resume of an accepted read queues its return, as for a stopped
+    /// one. The second answers its reader.
+    fn resume_read(&mut self, mut call: ChannelCall, command: ResumeCommand) -> Result<()> {
+        if command.mode != ResumeMode::Syscall || command.signal.is_some() {
+            return Err(unsupported("read channel: unexpected resume"));
+        }
+        let outcome = abi::outcome(&call.registers)?;
+        if !call.returned {
+            self.events.push_back(TraceEvent::SyscallExit {
+                task: call.task,
+                thread: call.thread,
+                outcome,
+            });
+            call.returned = true;
+            self.channel_call = Some(call);
+            return Ok(());
+        }
+        #[cfg(feature = "read-path-witness")]
+        self.case_replies(&call);
+        let s = &self.sessions[call.index];
+        let same = s.exec_generation == call.exec && !call.gone;
+        let live = s.live.as_ref().filter(|_| same);
+        if let Some(channel) = live.and_then(|l| l.channel.as_ref()) {
+            #[cfg(feature = "test-park-order")]
+            park::page_read(self, call.index, None);
+            #[cfg(feature = "read-path-witness")]
+            {
+                self.case_answers(&call);
+                crate::read_witness::add((call.index, call.exec), "served", 1);
+            }
+            match outcome {
+                OperationOutcome::Success { return_value } => {
+                    channel.answer(call.slot, return_value, false);
+                }
+                OperationOutcome::Failure(errno) => {
+                    channel.answer(call.slot, errno.0 as u64, true);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve the session a caller-named thread belongs to.
     ///
     /// **The per-thread slots are consulted first, and `Session::thread` is only
@@ -4069,6 +4466,7 @@ impl MacosTraceBackend {
         };
         let handle = ProcessHandle(session.id);
         self.sessions.push(session);
+        self.sessions[0].rsp.channel_service = self.read_service();
         self.sessions[0].install()?;
         self.events.push_back(TraceEvent::ThreadStarted {
             task: handle.0,
@@ -4447,6 +4845,7 @@ impl MacosTraceBackend {
         }
         // The parent supplied memory repairs, not breakpoints owned by this RSP.
         debug_assert!(child.breaks.is_empty());
+        child.rsp.channel_service = self.read_service();
         if let Some(restore) = restore {
             for (address, bytes) in restore {
                 child.write(address, &bytes)?;
@@ -4898,6 +5297,10 @@ impl MacosTraceBackend {
                     && get(&regs, 0)? == abi::INTERPOSE_OPEN
                 {
                     s.signals.open_entries.insert(thread);
+                    #[cfg(feature = "read-path-witness")]
+                    if index == 1 {
+                        crate::read_witness::add((1, s.exec_generation), "child-open", 1);
+                    }
                 }
                 // A plain call entry queued for the supervisor: the values set aside at
                 // its stop come back for the register write and resume, if nothing but
@@ -4908,6 +5311,10 @@ impl MacosTraceBackend {
                             live.rsp.stop_registers = Some(kept);
                         }
                     }
+                }
+                #[cfg(feature = "read-path-witness")]
+                if number == abi::INTERPOSE_TRAP && get(&regs, 0)? == abi::INTERPOSE_READ {
+                    crate::read_witness::stopped((index, s.exec_generation));
                 }
                 s.entry.insert(thread, pc);
                 self.events.push_back(TraceEvent::SyscallEntry {
@@ -5401,6 +5808,11 @@ impl MacosTraceBackend {
             s.device = None;
             s.stopped = false;
             s.exit_report = Some(reply.clone());
+            #[cfg(feature = "read-path-witness")]
+            s.case_channel_ends(index);
+            s.channel = None;
+            // A window this process had open has ended with it.
+            s.rsp.rescan_requests();
             #[cfg(feature = "shutdown-witness")]
             if s.parent.is_some() && std::env::var_os("UMBRA_SESSION_WATCH").is_some() {
                 umbra_platform::shutdown::witness(serde_json::json!({
@@ -5580,6 +5992,9 @@ impl MacosTraceBackend {
             s.returned_syscall = None;
             s.parked.clear();
             s.wake_deadline = None;
+            #[cfg(feature = "read-path-witness")]
+            s.case_channel_ends(index);
+            s.channel = None;
             s.exec_generation += 1;
             s.policy_exec_generation = s.exec_generation;
             let owner = s
@@ -5726,7 +6141,9 @@ impl MacosTraceBackend {
                 }
                 s.returned_syscall = None;
                 s.stopped = false;
-                return s.rsp.send(&format!("vCont;C14:{:x}", thread.0.native_id));
+                #[cfg(feature = "read-path-witness")]
+                s.case_handler_runs(index);
+                return s.go(&format!("vCont;C14:{:x}", thread.0.native_id));
             }
             // Before the selected child exits, a SIGCHLD on any thread
             // belongs to another child. Defer delivery across a disarmed
@@ -6010,7 +6427,7 @@ impl MacosTraceBackend {
         {
             eprintln!("routed: test forwarding T09");
             s.stopped = false;
-            return s.rsp.send(&format!("vCont;C09:{:x}", thread.0.native_id));
+            return s.go(&format!("vCont;C09:{:x}", thread.0.native_id));
         }
         // Continuing with no signal number suppresses these attach transients.
         // Through `continue_absorbed` rather than `continue_run`, so absorbing a
@@ -6295,6 +6712,17 @@ enum Lookup {
 /// exit is labelled `TracerReportedExit`, and one without a report
 /// `ReapedProven`.
 fn lookup(pid: i32) -> Lookup {
+    match process_record(pid) {
+        Ok(info) => Lookup::Found {
+            status: info.pbi_status,
+            start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+            ppid: info.pbi_ppid as i32,
+        },
+        Err(other) => other,
+    }
+}
+/// The record behind [`lookup`]. The error is `Absent` or `Error`.
+fn process_record(pid: i32) -> std::result::Result<libc::proc_bsdinfo, Lookup> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
     // SAFETY: `info` is a writable buffer of exactly `size` bytes.
@@ -6308,20 +6736,16 @@ fn lookup(pid: i32) -> Lookup {
         )
     };
     if got == size {
-        return Lookup::Found {
-            status: info.pbi_status,
-            start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
-            ppid: info.pbi_ppid as i32,
-        };
+        return Ok(info);
     }
     let error = std::io::Error::last_os_error();
-    if got <= 0 && error.raw_os_error() == Some(libc::ESRCH) {
+    Err(if got <= 0 && error.raw_os_error() == Some(libc::ESRCH) {
         Lookup::Absent
     } else if got <= 0 {
         Lookup::Error(error.to_string())
     } else {
         Lookup::Error(format!("short record: {got} of {size} bytes"))
-    }
+    })
 }
 
 /// The barrier's lookup after the launchd-zombie settle (#205 A1(a)): a
@@ -7601,6 +8025,10 @@ impl MacosTraceBackend {
         // reports it.
         let _ = self.end_unenrolled_fork_children();
         self.drain_retirements();
+        #[cfg(feature = "read-path-witness")]
+        for (index, session) in self.sessions.iter().enumerate() {
+            session.case_channel_ends(index);
+        }
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         if std::env::var_os("UMBRA_FIX_243_OWNER_TRACE").is_some() {
             let owners: Vec<_> = self
@@ -7695,6 +8123,8 @@ impl Drop for MacosTraceBackend {
         }
         self.tear_down_sessions();
         self.finalize_failed_retirements();
+        #[cfg(feature = "read-path-witness")]
+        crate::read_witness::report();
         #[cfg(test)]
         retirement_controls::capture_drop(&self.teardown_reports);
     }
@@ -7912,6 +8342,7 @@ impl TraceBackend for MacosTraceBackend {
                     }
                     self.stop(i, reply, interrupted)?;
                 }
+                self.take_request()?;
                 if !self.events.is_empty() {
                     break;
                 }
@@ -7946,6 +8377,8 @@ impl TraceBackend for MacosTraceBackend {
     }
     fn write_memory(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<()> {
         let i = self.task_index(task)?;
+        #[cfg(feature = "read-path-witness")]
+        self.case_helper_write(i, address);
         self.sessions[i].write(address, bytes)
     }
     fn copyout_memory(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<()> {
@@ -7977,10 +8410,58 @@ impl TraceBackend for MacosTraceBackend {
         }
         mach(result, "copyout")
     }
+    fn copyout_read(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<ReadCopy> {
+        let call = self.channel_call.as_ref().filter(|call| call.task == task);
+        let i = match call {
+            Some(call) => call.index,
+            None => self.task_index(task)?,
+        };
+        let session = &self.sessions[i];
+        let accepted = call.is_some();
+        // The image the read was accepted from is still the one running.
+        let same = call.is_none_or(|c| !session.done && session.exec_generation == c.exec);
+        if (!accepted && (!session.stopped || session.done)) || bytes.len() > MAX_IO_BYTES {
+            return Err(error("copyout", "invalid task state or byte count"));
+        }
+        // A stopped read whose buffer already has a hole keeps the answer #126
+        // records. The helper's write gives it, so nothing is written here first.
+        let length = bytes.len() as u64;
+        if address == 0
+            || address.checked_add(length).is_none()
+            || (!accepted && !session.task.mapped(address, length))
+        {
+            return Ok(ReadCopy::Unmapped);
+        }
+        let (copied, result) = if same {
+            session.task.copy_pages(address, bytes)
+        } else {
+            (0, mach2::kern_return::KERN_TERMINATED)
+        };
+        if result == 0 {
+            return Ok(ReadCopy::Complete);
+        }
+        // Nothing holds an accepted read's process, so it can end during the copy.
+        if accepted && (!same || session.task.exiting(task.0.native_id as i32)) {
+            self.channel_call.as_mut().unwrap().gone = true;
+            return Ok(ReadCopy::Exited);
+        }
+        if result != mach2::kern_return::KERN_INVALID_ADDRESS
+            && result != mach2::kern_return::KERN_PROTECTION_FAILURE
+        {
+            mach(result, "copyout")?;
+        }
+        // The destination was mapped when a stopped read began, or when an accepted
+        // one was accepted. So the page is protected, or the program has removed it
+        // since. This is native's answer for both.
+        Ok(ReadCopy::Fault { copied })
+    }
     fn registers(&mut self, thread: ThreadId) -> Result<RegisterSet> {
         #[cfg(feature = "test-park-order")]
         if park::stat_order::lost() {
             return Err(error("registers", "check point stop lost"));
+        }
+        if let Some(call) = self.channel_call.as_ref().filter(|c| c.thread == thread) {
+            return Ok(call.registers.clone());
         }
         let i = self.thread_index(thread)?;
         // An explicit read always asks the helper, and drops what the stop carried.
@@ -7991,6 +8472,10 @@ impl TraceBackend for MacosTraceBackend {
         self.sessions[i].regs(thread)
     }
     fn set_registers(&mut self, thread: ThreadId, regs: &RegisterSet) -> Result<()> {
+        if let Some(call) = self.channel_call.as_mut().filter(|c| c.thread == thread) {
+            call.registers = regs.clone();
+            return Ok(());
+        }
         let i = self.thread_index(thread)?;
         self.sessions[i].set_regs(thread, regs)
     }
@@ -8035,6 +8520,11 @@ impl TraceBackend for MacosTraceBackend {
         self.ledger.admit()?;
         self.service_retirements();
         self.check_deadline()?;
+        if let Some(call) = self.channel_call.take_if(|c| c.thread == command.thread) {
+            #[cfg(feature = "test-park-order")]
+            park::stat_order::resumed(command.thread);
+            return self.resume_read(call, command);
+        }
         let i = self.thread_index(command.thread)?;
         #[cfg(feature = "test-park-order")]
         park::stat_order::resumed(command.thread);
@@ -8131,10 +8621,11 @@ impl TraceBackend for MacosTraceBackend {
                         .ok_or_else(|| unsupported("park: no signal action"))?,
                 )
             };
-            let live = s
-                .live
-                .as_mut()
-                .ok_or_else(|| unsupported("signal-stop-identity: retired task"))?;
+            if s.live.is_none() {
+                return Err(unsupported("signal-stop-identity: retired task"));
+            }
+            let window = s.window_open();
+            let live = s.live.as_mut().unwrap();
             s.signals.send(
                 token,
                 s.id,
@@ -8144,7 +8635,7 @@ impl TraceBackend for MacosTraceBackend {
                 |packet| {
                     // Validation has succeeded; even an error can mean delivery.
                     s.stopped = false;
-                    live.rsp.send(specific.as_deref().unwrap_or(packet))
+                    live.go(specific.as_deref().unwrap_or(packet), window)
                 },
             )?;
             return Ok(());
@@ -8161,6 +8652,8 @@ impl TraceBackend for MacosTraceBackend {
             let interposed_open = s.signals.open_entries.remove(&command.thread);
             let regs = s.regs_at_stop(command.thread, true)?;
             if get(&regs, PC)? == pc {
+                #[cfg(feature = "read-path-witness")]
+                let number = get(&regs, 16)?;
                 #[cfg(feature = "test-park-order")]
                 if park::handler_notice::at_entry(
                     s.id.0.native_id as i32,
@@ -8178,7 +8671,14 @@ impl TraceBackend for MacosTraceBackend {
                     let pin = open.pin(command.thread, regs)?;
                     s.set_regs(command.thread, &pin)?;
                 }
+                #[cfg(feature = "read-path-witness")]
+                self.case_window_opens(i, number);
+                let s = &mut self.sessions[i];
                 s.return_stop(command.thread, ReturnKind::Syscall)?;
+                #[cfg(feature = "read-path-witness")]
+                self.case_window_open(i, number)?;
+                #[cfg(feature = "test-park-order")]
+                let s = &mut self.sessions[i];
                 #[cfg(feature = "test-park-order")]
                 if park::fixture::PAUSED.replace(false) {
                     let a = *s.parked.keys().next().unwrap();
@@ -8212,6 +8712,8 @@ impl TraceBackend for MacosTraceBackend {
                 // whoever stopped last, for the reason [`Pending::thread`]
                 // records: the caller keys its in-flight operation by this
                 // thread and a miss on it abandons the rewrite in silence.
+                #[cfg(feature = "read-path-witness")]
+                crate::read_witness::returned();
                 self.events.push_back(TraceEvent::SyscallExit {
                     task: s.id,
                     thread: command.thread,
@@ -9418,6 +9920,7 @@ mod tests {
                     rsp: Rsp::retirement_test(),
                     twin: PathBuf::new(),
                     interposer: None,
+                    channel: None,
                     script: None,
                     spawn: None,
                     breaks: crate::ownership::Owned::new(

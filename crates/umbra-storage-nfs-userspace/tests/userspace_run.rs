@@ -10814,9 +10814,13 @@ fn slate_c10_10_fork_helper_refusal() {
     // and the writer reopened. The same runtime-witness limitation applies.
     // For #465, only test traces of protected returns and thread list checks
     // changed in native.rs. single_thread and the Fork and Park arms match 7e327578.
+    // For #564 (routed sequential reads answered through a shared page), merged
+    // with #465, single_thread and the complete Fork and Park arms match bc1c0bc7
+    // byte for byte. The native child wrote, the routed run refused before the
+    // child wrote, and the writer reopened. The same limitation applies.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("a4aa459ab39c871a622514bf61be9a094f1fbf46d111a63a418045d1cfbc41cb"),
+        Some("875bb2fa9c2892a9a30315c3bde44b0a3a4457599cdfcdeaeab2e3ca1c85014d"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20414,10 +20418,14 @@ fn park_pair(case: &str, refusal: Option<&str>) {
                 (2, 1, 4096),
                 (4, 1, 4096),
             ] {
-                require(&format!(
-                    "op={op} task={task} exec={} held=1 fd={fd}",
-                    usize::from(task == 0)
-                ));
+                let exec = usize::from(task == 0);
+                let call = format!("op={op} task={task} exec={exec} held=1 fd={fd}");
+                if op == 2 && task != 2 {
+                    page_read(&mut require, &call);
+                } else {
+                    // Task 2 was forked, so it has no page and its reads stop.
+                    require(&format!("{call}\n"));
+                }
             }
         } else {
             if case == "exec_reply" {
@@ -20438,7 +20446,12 @@ fn park_pair(case: &str, refusal: Option<&str>) {
                 (2, 1),
                 (4, 1),
             ] {
-                require(&format!("op={op} task={task} exec=1 held={owners} "));
+                let call = format!("op={op} task={task} exec=1 held={owners} fd=4096");
+                if op == 2 {
+                    page_read(&mut require, &call);
+                } else {
+                    require(call.strip_suffix("fd=4096").unwrap());
+                }
             }
             require("exec inherited C reopen ABCD");
         }
@@ -20450,6 +20463,16 @@ fn park_pair(case: &str, refusal: Option<&str>) {
     }
     assert_eq!(log.matches("routed: finished ECHILD").count(), 1);
     assert_park_completion(&run, &host, port, root);
+}
+
+/// A read of an image that has a slot page. It is accepted and answered while the
+/// wait is held, before the program's next call.
+#[cfg(feature = "test-routed-park")]
+fn page_read(require: &mut impl FnMut(&str), call: &str) {
+    require(&format!("{call} page\n"));
+    let reader = call.strip_prefix("op=2 ").unwrap();
+    let reader = reader.strip_suffix(" fd=4096").unwrap();
+    require(&format!("routed: page read answered {reader}\n"));
 }
 
 #[cfg(feature = "test-routed-park")]
@@ -20736,6 +20759,10 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
         &parent,
         "routed: check point child return",
     ];
+    assert_eq!(
+        log.contains("call=read waits in its slot"),
+        case == "stat_order_read"
+    );
     if refusal.is_some_and(|r| r.starts_with(PENDING)) {
         assert!(!log.contains(marks.pop().unwrap()));
     }
@@ -20842,7 +20869,10 @@ stat_order_tests! {
     // Any other routed call from another process is held the same way: a
     // directory read on the traced stub, a read through the interposer.
     routed_stat_order_getdirentries: "stat_order_getdirentries", None;
+    // The read waits in its slot page until the child's return. With the page
+    // closed it stops at its call site and its entry is held.
     routed_stat_order_read: "stat_order_read", None;
+    routed_stat_order_stopped_read: "stat_order_stopped_read", None;
     // A stat on the current directory with flags 0 or no-follow (0x20) is
     // held behind, so another process's stat or no-cancel close waits for
     // its return and gets the native answer (#520).

@@ -275,9 +275,26 @@ compiler; the self-hosted Readlink local answers step supplies these prerequisit
 `tests/preference_sync.rs` compares native and supervised test-domain preference
 sync, including the user lookup and a missing key's forced status.
 `tests/routed_pace.rs` uses `UMBRA_NFS_RAW_FIXTURE` to compare native and
-routed file reads, shared offsets and directory records. It checks bad buffers
-against each mode's own answers: a routed write into an unmapped page ends
-the run, while a protected page can receive bytes.
+routed file reads, shared offsets and directory records. For bad buffers, a
+protected page gives native's errno 14 and position, and native's bytes with the
+exception named below, while a routed read into an unmapped page ends the run.
+
+Its `routed_channel_*` cases check routed sequential reads by the path that
+answered them (#564): 15 cases over answers, 4 and 100 readers, return windows of
+the same and of another process, a held wait and its handler, a handler that waits
+for another process's read, signals, forked,
+spawned and replaced images, exit with requests waiting, descriptor numbers, a
+missing or closed channel, and bad destinations. Each pairs the program's answers
+with counts, never with a time. A handler's request left waiting, and a live reader
+left without an answer, are counted and end the run; an alarm of ten minutes only
+stops a run that hangs. Build the platform with
+`--features read-path-witness` and run
+`cargo test -p umbra-cli --features read-path-witness --test routed_pace -- routed_channel_ --nocapture --test-threads=1`.
+The feature prints one `routed: reads` line for each image and reads
+`UMBRA_READ_PATH_CASE`, which names the order a case forces. Normal builds have
+neither. Before a protected page native can leave up to 15 bytes fewer than the
+routed read; `routed_channel_faults` allows that much, only when the extra bytes
+are the file's.
 For the descriptor cases on Apple silicon, build the workspace binaries,
 then build `umbra-storage-nfs-userspace` separately with
 `--features transport-raw,descriptor-work`. Building it with the test CLI

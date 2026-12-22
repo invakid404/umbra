@@ -14,6 +14,9 @@ path = "src/main.rs"
 # Test only: count provider registrations during descriptor calls.
 descriptor-work = ["umbra-supervisor/descriptor-work", "umbra-core/descriptor-work"]
 probe-copy-swap = ["umbra-supervisor/probe-copy-swap"]
+# Test only: the routed read path cases, which need a platform built with its own
+# feature of the same name.
+read-path-witness = []
 # Test hook: exercise the dedicated guardian session without running in SID 1.
 test-managed-session = ["umbra-isolation/test-managed-session"]
 # Force the guardian notification before worker parent-wait readiness.

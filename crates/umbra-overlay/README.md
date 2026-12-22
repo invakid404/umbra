@@ -372,6 +372,12 @@ to answer an `Open` with, the tracee buffer a `Read` fills, and the bytes a
 `routed_descriptor` after `prepare` and inserts it only on observed success,
 because a creating open has no object identity until `prepare` makes one.
 
+An emulated answer must be observed as it was prepared, with one exception: a
+read's bytes can meet a bad page after the answer is ready. `observe_result` then
+admits errno 14 in its place, and the call is aborted without a change. This
+applies to positioned reads, and to sequential reads only when the run routes them
+(`set_routed_chdir`).
+
 On interposed NFS without a physical root, a committed sequential read of a
 regular base file proves the store had neither a copy nor a hiding marker.
 Only the next resolution can use that answer. It must read at the positive end

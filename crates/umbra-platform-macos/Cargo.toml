@@ -21,6 +21,9 @@ managed-watch-probe = []
 test-native-cleanup-order = ["shutdown-witness"]
 # Hold a real debugger during preaccepted setup; no normal-build controls.
 managed-cancel-probe = ["shutdown-witness", "umbra-isolation/probe-cancellation-ticket"]
+# Counts of routed reads by the path that answered them, and forced orders for
+# the tests that need one. Absent from normal builds.
+read-path-witness = []
 # Independent acquisition and Final-to-exit qualification records.
 shutdown-witness = ["umbra-platform/shutdown-witness", "umbra-isolation/shutdown-witness"]
 # Mutation probes for the two syscall decode arms this crate owns, on the same

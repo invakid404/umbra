@@ -130,6 +130,8 @@ pub struct Rsp {
     pub(crate) non_read_writes: u64,
     /// Values set aside after the stop handler's read, with the write count then.
     pub(crate) set_aside: Option<(StopRegisters, u64)>,
+    /// The read channel's bell, watched only while waiting for a stop.
+    pub(crate) channel_service: Option<crate::channel::SharedService>,
     ownership: Option<umbra_platform::shutdown::Reservation>,
     /// Debug aid: distinguishes concurrent connections in UMBRA_RSP_LOG output.
     pub id: u32,
@@ -491,6 +493,7 @@ impl Rsp {
             stop_registers: None,
             non_read_writes: 0,
             set_aside: None,
+            channel_service: None,
             ownership,
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             stream,
@@ -599,6 +602,13 @@ impl Rsp {
             if remaining.is_zero() {
                 return Ok(false);
             }
+            let watched = event == libc::POLLIN
+                && !self.request_active
+                && !self.teardown
+                && !finish_frame
+                && self.interrupt.is_none();
+            let run = self.channel_service.as_ref().filter(|_| watched);
+            let service = run.and_then(|run| run.current());
             let mut fds = [
                 libc::pollfd {
                     fd: self.stream.as_raw_fd(),
@@ -611,6 +621,11 @@ impl Rsp {
                     } else {
                         self.wakeup.reader.as_raw_fd()
                     },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: service.as_ref().map_or(-1, |service| service.fd()),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -641,7 +656,7 @@ impl Rsp {
                     }
                     1
                 } else {
-                    unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) }
+                    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, millis) }
                 }
             };
             if rc < 0 {
@@ -662,9 +677,22 @@ impl Rsp {
                 }
                 return Ok(true);
             }
+            // No stop to read, and a reader has published.
+            if fds[2].revents != 0 {
+                return Ok(false);
+            }
+        }
+    }
+    /// What held a waiting read of this run may have ended.
+    pub(crate) fn rescan_requests(&self) {
+        let run = self.channel_service.as_ref();
+        if let Some(service) = run.and_then(|run| run.current()) {
+            service.rescan();
         }
     }
     fn write_packet(&mut self, bytes: &[u8], limit: Instant) -> Result<()> {
+        #[cfg(feature = "read-path-witness")]
+        crate::read_witness::packet(bytes);
         // Anything but a read may change the thread: drop the stop's values.
         if !matches!(bytes, [b'$', b'g' | b'p' | b'm' | b'x' | b'q', ..]) {
             self.stop_registers = None;
@@ -1236,6 +1264,7 @@ impl Rsp {
             stop_registers: None,
             non_read_writes: 0,
             set_aside: None,
+            channel_service: None,
             ownership: None,
             id: 0,
             stream,
@@ -2062,6 +2091,7 @@ mod poll_bound_tests {
             stop_registers: None,
             non_read_writes: 0,
             set_aside: None,
+            channel_service: None,
             ownership: None,
             id: 0,
             stream,
@@ -2128,6 +2158,7 @@ mod early_packet_test {
             stop_registers: None,
             non_read_writes: 0,
             set_aside: None,
+            channel_service: None,
             ownership: None,
             id: 0,
             stream,

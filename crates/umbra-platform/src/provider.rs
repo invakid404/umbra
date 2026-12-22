@@ -176,6 +176,15 @@ pub enum Request {
     PrepareSpawnDirectories(umbra_core::SpawnDirectories),
     /// Share a checked read-only host view.
     MapHost(TaskId, super::HostMapping),
+    /// A routed sequential read's bytes, respecting memory protection.
+    CopyoutRead {
+        /// Task.
+        task: TaskId,
+        /// Output address.
+        address: u64,
+        /// Result bytes.
+        bytes: Vec<u8>,
+    },
 }
 /// Owned method results, including buffers copied only after response validation.
 #[derive(Serialize, Deserialize)]
@@ -224,6 +233,8 @@ pub enum Response {
     KernelDescriptors(Vec<i32>),
     /// Address of the new view in the stopped task.
     HostAddr(u64),
+    /// Where a routed read's copy ended.
+    ReadCopy(super::ReadCopy),
 }
 /// Callback bound to the stopped task by the caller's TraceMemory adapter.
 #[derive(Serialize, Deserialize)]
@@ -585,6 +596,25 @@ impl TraceBackend for Control {
                 bytes: bytes.to_vec(),
             },
         )?)
+    }
+    fn copyout_read(
+        &mut self,
+        task: TaskId,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<super::ReadCopy> {
+        bounds(address, bytes.len())?;
+        match call(
+            &self.client,
+            &Request::CopyoutRead {
+                task,
+                address,
+                bytes: bytes.to_vec(),
+            },
+        )? {
+            Response::ReadCopy(copy) => Ok(copy),
+            _ => Err(protocol_error("platform.copyout_read response")),
+        }
     }
     fn set_registers(&mut self, thread: ThreadId, regs: &RegisterSet) -> Result<()> {
         unit(call(
@@ -961,6 +991,16 @@ fn control_request(control: &mut dyn TraceControl, request: Request) -> Result<R
             control
                 .copyout_memory(task, address, &bytes)
                 .map(|()| Response::Unit)
+        }
+        Request::CopyoutRead {
+            task,
+            address,
+            bytes,
+        } => {
+            bounds(address, bytes.len())?;
+            control
+                .copyout_read(task, address, &bytes)
+                .map(Response::ReadCopy)
         }
         Request::Registers(thread) => control.registers(thread).map(Response::Registers),
         Request::SetRegisters { thread, regs } => control

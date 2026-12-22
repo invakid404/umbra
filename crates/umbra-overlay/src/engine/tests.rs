@@ -1160,6 +1160,45 @@ fn revision_stale_binding() {
     }
 }
 
+/// Errno 14 after a prepared answer is admitted for a sequential read only in a
+/// run whose platform reports where its copy ended.
+#[test]
+fn routed_read_copy_fault() {
+    let mut admitted = vec![];
+    for routed in [true, false] {
+        let mut f = positioned_fixture();
+        f.overlay.set_routed_chdir(routed);
+        f.overlay
+            .set_routed_request(RoutedRequest {
+                read_buffer: Some(Ok(IoBuffer {
+                    address: 1024,
+                    length: 1,
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = f
+            .prepare(&FsOp::Read {
+                fd: TracedFd(4096),
+                length: 1,
+                offset: None,
+            })
+            .operation_id;
+        for errno in [9, 14] {
+            let failure = OperationOutcome::Failure(Errno(errno));
+            if f.overlay.observe_result(id, &failure).is_ok() {
+                admitted.push((routed, errno));
+                f.overlay
+                    .abort(id, &AbortReason::KernelRefused(Errno(errno)))
+                    .unwrap();
+                assert!(f.overlay.pending.is_none());
+            }
+        }
+    }
+    assert_eq!(admitted, [(true, 14)]);
+    println!("routed: routed_read_copy_fault verified");
+}
+
 #[test]
 fn positional_copy_fault_releases_prepared_read() {
     let mut f = positioned_fixture();

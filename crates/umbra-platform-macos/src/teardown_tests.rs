@@ -58,6 +58,7 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             rsp,
             twin: PathBuf::new(),
             interposer: None,
+            channel: None,
             spawn: None,
             breaks: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "breaks"),
             pending: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "pending"),
@@ -2362,8 +2363,9 @@ pub(super) mod routed {
     /// single-register read gets the current value, a write is applied and gets OK,
     /// a continue gets nothing. Ends at end of stream.
     /// 0 answers as the system's helper; 1 fails reads; 2 fails every register write
-    /// after the first; 3 closes the connection at the next request.
-    type FloorMode = std::sync::Arc<std::sync::atomic::AtomicU8>;
+    /// after the first; 3 closes the connection at the next request; 5 also performs
+    /// memory writes, which the read cases direct at this process's own memory.
+    type FloorMode = std::sync::Arc<std::sync::atomic::AtomicU16>;
     fn floor_helper(
         mut peer: std::os::unix::net::UnixStream,
         values: Vec<u64>,
@@ -2374,6 +2376,8 @@ pub(super) mod routed {
             let layout = floor_layout();
             let mut values = values;
             let mut counts = FloorCounts::default();
+            let mut memory_writes = 0;
+            let mut late: Option<String> = None;
             let mut buf = Vec::new();
             let mut bytes = [0u8; 4096];
             loop {
@@ -2412,6 +2416,16 @@ pub(super) mod routed {
                     buf.drain(..end + 3);
                     counts.requests.push(body.clone());
                     let m = mode.load(std::sync::atomic::Ordering::SeqCst);
+                    // Bits 3 to 6: the memory writes that go wrong, in order. They get
+                    // an error. With bit 7 the first address, or else the last of them,
+                    // gets no reply. With bit 8 an address is written anyway. With both
+                    // it is written and answered once the next request is here.
+                    let (silent, lands) = (m & 128 != 0, m & 256 != 0);
+                    let (refused, m) = (m >> 3 & 15, m & 7);
+                    if let Some(late) = late.take() {
+                        floor_write_memory(&late);
+                        peer.write_all(&floor_frame("OK")).unwrap();
+                    }
                     if m == 3 {
                         counts.final_values = values;
                         return counts;
@@ -2459,6 +2473,22 @@ pub(super) mod routed {
                         Some("OK".to_string())
                     } else if body == "c" || body.starts_with("vCont") {
                         None
+                    } else if m == 5 && body.starts_with('M') {
+                        let left = refused.checked_shr(memory_writes).unwrap_or(0);
+                        memory_writes += 1;
+                        let address = body.contains(",8:");
+                        if left & 1 == 0 {
+                            floor_write_memory(&body);
+                            Some("OK".into())
+                        } else if silent && (address || left == 1) {
+                            late = (lands && address).then_some(body);
+                            None
+                        } else {
+                            if lands && address {
+                                floor_write_memory(&body);
+                            }
+                            Some("E01".into())
+                        }
                     } else {
                         Some(String::new())
                     };
@@ -2469,6 +2499,13 @@ pub(super) mod routed {
                 }
             }
         })
+    }
+    fn floor_write_memory(body: &str) {
+        let (at, data) = body[1..].split_once(':').unwrap();
+        let address = u64::from_str_radix(at.split(',').next().unwrap(), 16).unwrap();
+        let data = rsp::unhex(data).unwrap();
+        // SAFETY: the cases below name only live, writable memory of this process.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), address as *mut u8, data.len()) };
     }
     /// One answered call through the call stop and resume path: the stop, the
     /// register write that answers it (success, or a refusal with the carry flag),
@@ -5099,5 +5136,691 @@ pub(super) mod routed {
             assert_eq!(b.sessions[0].parked.len(), 1);
         });
         eprintln!("\nrouted: routed_park_second_owner verified");
+    }
+
+    // ---- The read channel, driven as the interposer library drives it (no network) ----
+
+    const READ_FLOOR: u32 = 4096;
+    const READ_BYTES: usize = 65536;
+    /// What the supervisor calls for a sequential read's bytes.
+    fn copy_read(b: &mut MacosTraceBackend, task: TaskId, address: u64, bytes: &[u8]) {
+        assert_eq!(
+            b.copyout_read(task, address, bytes).unwrap(),
+            ReadCopy::Complete
+        );
+    }
+    /// The interposer library itself, loaded inert into this process, and its
+    /// control block: magic, floor, slot page, bell page, process id.
+    struct Library {
+        handle: *mut libc::c_void,
+        base: u64,
+        control: u64,
+        _file: std::path::PathBuf,
+    }
+    impl Library {
+        fn load(name: &str) -> Self {
+            let file = std::env::temp_dir().join(format!("{name}-{}.dylib", std::process::id()));
+            std::fs::write(&file, interpose::DYLIB).unwrap();
+            let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path; the library has no initializer.
+            let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            assert!(!handle.is_null(), "routed: the library did not load");
+            // SAFETY: read-only queries over this process's own image list.
+            let base = unsafe {
+                (0..mach2::dyld::_dyld_image_count())
+                    .find(|&i| {
+                        let name = std::ffi::CStr::from_ptr(mach2::dyld::_dyld_get_image_name(i));
+                        name.to_bytes()
+                            .ends_with(file.file_name().unwrap().as_bytes())
+                    })
+                    .map(|i| mach2::dyld::_dyld_get_image_header(i) as u64)
+                    .unwrap()
+            };
+            std::fs::remove_file(&file).unwrap();
+            Self {
+                handle,
+                base,
+                control: 0,
+                _file: file,
+            }
+        }
+        fn word(&self, i: u64) -> u64 {
+            // SAFETY: five words of the loaded library's control block.
+            unsafe { ((self.control + 8 * i) as *const u64).read_volatile() }
+        }
+    }
+    impl Drop for Library {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from dlopen above.
+            unsafe { libc::dlclose(self.handle) };
+        }
+    }
+    /// A reader's side of the slot page. The layout is a wire format, shared with
+    /// `umbra_interpose.c`: state, gate, slot count, unused, busy and gated counts,
+    /// then 64-byte slots of a status word, four arguments, the value and a flag.
+    struct Reader(u64);
+    const PUBLISHED: u32 = 2;
+    const ACCEPTED: u32 = 3;
+    const ANSWERED: u32 = 4;
+    const RETIRED: u32 = 5;
+    impl Reader {
+        fn header(&self, i: u64) -> &std::sync::atomic::AtomicU32 {
+            // SAFETY: the slot page stays mapped in this process.
+            unsafe { &*((self.0 + 4 * i) as *const _) }
+        }
+        fn status(&self, slot: u64) -> &std::sync::atomic::AtomicU32 {
+            self.header(16 + 16 * slot)
+        }
+        fn field(&self, slot: u64, i: u64) -> *mut u64 {
+            (self.0 + 64 + 64 * slot + 8 + 8 * i) as *mut u64
+        }
+        fn publish(&self, slot: u64, buffer: &mut [u8]) {
+            for (i, v) in [
+                9 + slot,
+                4096,
+                buffer.as_mut_ptr() as u64,
+                buffer.len() as u64,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: a free slot of the live page.
+                unsafe { self.field(slot, i as u64).write_volatile(v) };
+            }
+            self.status(slot).store(PUBLISHED, Ordering::SeqCst);
+        }
+        fn value(&self, slot: u64) -> (u64, u64) {
+            // SAFETY: as above.
+            unsafe {
+                (
+                    self.field(slot, 4).read_volatile(),
+                    self.field(slot, 5).read_volatile(),
+                )
+            }
+        }
+    }
+    fn open_files() -> usize {
+        std::fs::read_dir("/dev/fd").unwrap().count()
+    }
+    /// One running routed session, armed through the library's real control block.
+    fn channel_case(name: &str, f: impl FnOnce(&mut MacosTraceBackend, &Library)) -> FloorCounts {
+        arm_case(name, |b, library, armed| {
+            armed.unwrap();
+            assert_eq!(library.word(0), interpose::ARM_MAGIC);
+            assert_eq!(library.word(1), u64::from(READ_FLOOR));
+            f(b, library);
+        })
+    }
+    /// The same, with the result of arming.
+    fn arm_case(
+        name: &str,
+        f: impl FnOnce(&mut MacosTraceBackend, &Library, Result<()>),
+    ) -> FloorCounts {
+        refused_case(name, 0, f)
+    }
+    /// The same, where the helper refuses some of the arming writes.
+    fn refused_case(
+        name: &str,
+        refused: u16,
+        f: impl FnOnce(&mut MacosTraceBackend, &Library, Result<()>),
+    ) -> FloorCounts {
+        let mut library = Library::load(name);
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(ours));
+        let mode = FloorMode::default();
+        mode.store(5 | refused, Ordering::SeqCst);
+        let helper = floor_helper(theirs, floor_values(3, false), false, mode);
+        let mut b = MacosTraceBackend::default();
+        b.routed_group = true;
+        let mut s = session(std::process::id() as i32, Rsp::test_on_stream(stream));
+        s.registers.extend(floor_layout());
+        s.stopped = true;
+        s.rsp.channel_service = b.read_service();
+        b.sessions.push(s);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let section = b.sessions[0]
+                .image_section(library.base, ARM_SEGMENT, ARM_SECTION)
+                .unwrap()
+                .unwrap();
+            library.control = section.0;
+            assert!(
+                section.1 >= 40,
+                "routed: channel reads 0, expected some: the control block has no channel"
+            );
+            let armed = b.sessions[0].arm_interposer(library.base, READ_FLOOR);
+            f(&mut b, &library, armed);
+        }));
+        for s in &mut b.sessions {
+            s.torn_down = true;
+        }
+        drop(b);
+        let counts = helper.join().unwrap();
+        // SAFETY: leaves the library as it was loaded, for the next case.
+        unsafe { std::ptr::write_bytes(library.control as *mut u8, 0, 16) };
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        counts
+    }
+    fn reader(library: &Library) -> Reader {
+        assert_ne!(library.word(2), 0, "routed: no slot page");
+        assert_eq!(library.word(4), u64::from(std::process::id()));
+        Reader(library.word(2))
+    }
+    /// The next entry, taken by the ordinary event loop. None once a look at the
+    /// published requests has left them, however long the loop took to get to it.
+    fn next_read(b: &mut MacosTraceBackend) -> Option<(TaskId, ThreadId, RegisterSet)> {
+        loop {
+            match b.poll_event(Duration::from_millis(20)).unwrap() {
+                umbra_platform::EventPoll::Event(TraceEvent::SyscallEntry {
+                    task,
+                    thread,
+                    registers,
+                }) => return Some((task, thread, registers)),
+                umbra_platform::EventPoll::Idle => {
+                    b.take_request().unwrap();
+                    if b.events.is_empty() {
+                        return None;
+                    }
+                }
+                other => panic!("routed: unexpected {other:?}"),
+            }
+        }
+    }
+    fn answer_read(b: &mut MacosTraceBackend, thread: ThreadId, mut regs: RegisterSet, n: u64) {
+        use umbra_platform::SyscallAbi as _;
+        abi::DarwinArm64Abi
+            .emulate_result(
+                &mut regs,
+                &EmulatedResult {
+                    outcome: OperationOutcome::Success { return_value: n },
+                    memory_writes: vec![],
+                },
+            )
+            .unwrap();
+        let resume = ResumeCommand {
+            thread,
+            mode: ResumeMode::Syscall,
+            signal: None,
+        };
+        b.set_registers(thread, &regs).unwrap();
+        b.resume(resume.clone()).unwrap();
+        assert!(matches!(
+            b.events.pop_front(),
+            Some(TraceEvent::SyscallExit { thread: t, .. }) if t == thread
+        ));
+        b.resume(resume).unwrap();
+    }
+
+    #[test]
+    fn call_floor_sequential_read_task_port() {
+        for size in [64, READ_BYTES] {
+            let mode = FloorMode::default();
+            mode.store(5, Ordering::SeqCst);
+            let mut out = vec![0u8; size];
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let address = out.as_mut_ptr() as u64;
+            let c = floor_case_with(
+                mode,
+                true,
+                |values| {
+                    let mut values = values.to_vec();
+                    values[0] = abi::INTERPOSE_READ;
+                    values[16] = abi::INTERPOSE_TRAP;
+                    floor_stop(&values, complete)
+                },
+                false,
+                false,
+                |b, _| {
+                    b.sessions[0].task =
+                        Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+                    let task = b.sessions[0].id;
+                    copy_read(b, task, address, &bytes);
+                    false
+                },
+            );
+            assert_eq!(out, bytes);
+            floor_report(&format!("read-{size}"), &c);
+            let exchanges = c.requests.len() - 1;
+            assert!(
+                exchanges <= 3,
+                "routed: size={size} exchanges={exchanges}, expected at most 3"
+            );
+            floor_ends_with_one_continue(&c);
+        }
+        eprintln!("\nrouted: call_floor_sequential_read_task_port verified");
+    }
+
+    #[test]
+    fn read_channel_no_stop() {
+        let mut out = vec![0u8; 64];
+        let mut before = 0;
+        let c = channel_case("no_stop", |b, library| {
+            let r = reader(library);
+            b.sessions[0].continue_run().unwrap();
+            before = 1;
+            r.publish(0, &mut out);
+            let (task, thread, regs) = next_read(b).expect("routed: channel reads 0, expected 1");
+            assert_eq!(thread.0.native_id, 9);
+            assert_eq!(get(&regs, 16).unwrap(), abi::INTERPOSE_TRAP);
+            assert_eq!(get(&regs, 0).unwrap(), abi::INTERPOSE_READ);
+            assert_eq!(r.status(0).load(Ordering::SeqCst), ACCEPTED);
+            copy_read(b, task, get(&regs, 2).unwrap(), &[7; 64]);
+            answer_read(b, thread, regs, 64);
+            assert_eq!(r.status(0).load(Ordering::SeqCst), ANSWERED);
+            assert_eq!(r.value(0), (64, 0));
+            assert!(!b.sessions[0].stopped && b.events.is_empty());
+        });
+        assert_eq!((out, before), (vec![7; 64], 1));
+        // Everything after the one continue would be this read's: there is nothing.
+        floor_ends_with_one_continue(&c);
+        eprintln!("\nrouted: read_channel_no_stop verified");
+    }
+
+    /// The gate a window's owner reads is right at every packet that lets the
+    /// process run, and one function sends them all.
+    #[test]
+    fn read_channel_gate_at_every_resume() {
+        channel_case("gate", |b, library| {
+            let r = reader(library);
+            let gate = || r.header(1).load(Ordering::SeqCst);
+            let owner = tid(9, 1);
+            let window = |s: &mut Session, kind| {
+                s.pending.insert(
+                    owner,
+                    Pending {
+                        terminal: None,
+                        forwarded: None,
+                        thread: owner,
+                        creation: None,
+                        entry: 4096,
+                        gate: 4100,
+                        entry_breakpoint: Breakpoint {
+                            original: [1, 16, 0, 212],
+                            interposer: false,
+                        },
+                        kind,
+                        hardware: false,
+                    },
+                );
+            };
+            let s = &mut b.sessions[0];
+            s.continue_run().unwrap();
+            assert_eq!(gate(), 1, "routed: closed with no window");
+            for kind in [
+                ReturnKind::Syscall,
+                ReturnKind::Wait,
+                ReturnKind::WaitAfterSignal { handler_sp: None },
+            ] {
+                window(s, kind);
+                s.continue_absorbed().unwrap();
+                assert_eq!(gate(), 0, "routed: open for a window's owner");
+                s.pending.clear();
+                s.continue_run().unwrap();
+                assert_eq!(gate(), 1, "routed: closed after the window");
+            }
+            // A held wait whose own handler runs, then returns.
+            s.parked.insert(
+                owner,
+                park::Wait {
+                    handler_sp: Some(1),
+                    ..park_wait_for_test()
+                },
+            );
+            s.continue_thread(owner).unwrap();
+            assert_eq!(gate(), 0, "routed: open during a held wait's handler");
+            s.parked.clear();
+        });
+        let source = include_str!("native.rs");
+        let product = source.split("\nmod tests {").next().unwrap();
+        // The attach requests start no program that has a channel.
+        let sends = product.matches("rsp.send(").count()
+            - product.matches("rsp.send(&format!(\"vAttach").count()
+            + product.matches(".send(&format!(\"vCont").count();
+        assert_eq!(
+            sends, 1,
+            "routed: a packet that lets the process run skips the gate"
+        );
+        eprintln!("\nrouted: read_channel_gate_at_every_resume verified");
+    }
+    fn park_wait_for_test() -> park::Wait {
+        park::Wait {
+            child: 1,
+            ready: false,
+            handled: false,
+            notify: false,
+            handler_sp: None,
+            exec: 0,
+            call: [4096, 7, 42, 0, 0, 0],
+        }
+    }
+
+    /// The slot count is fixed, and each of a full page's requests is taken once.
+    #[test]
+    fn read_channel_slots_busy() {
+        let mut out = vec![vec![0u8; 8]; 64];
+        channel_case("slots", |b, library| {
+            let r = reader(library);
+            assert_eq!(r.header(2).load(Ordering::SeqCst), 64, "routed: slots");
+            b.sessions[0].continue_run().unwrap();
+            for (i, buffer) in out.iter_mut().enumerate() {
+                r.publish(i as u64, buffer);
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..64 {
+                let (task, thread, regs) =
+                    next_read(b).expect("routed: channel reads, expected 64");
+                assert!(seen.insert(thread.0.native_id));
+                copy_read(
+                    b,
+                    task,
+                    get(&regs, 2).unwrap(),
+                    &thread.0.native_id.to_le_bytes(),
+                );
+                answer_read(b, thread, regs, 8);
+            }
+            assert!(b.events.is_empty());
+            assert!((0..64).all(|i| r.status(i).load(Ordering::SeqCst) == ANSWERED));
+        });
+        assert!(out.iter().zip(9u64..).all(|(o, i)| **o == i.to_le_bytes()));
+        eprintln!("\nrouted: read_channel_slots_busy verified");
+    }
+
+    /// Close changes the word each reader sleeps on, whatever step it had reached.
+    /// Accepted work is not touched, and nothing is accepted from a closed page.
+    #[test]
+    fn read_channel_close_wakes_readers() {
+        let files = open_files();
+        let mut out = vec![vec![0u8; 8]; 4];
+        channel_case("close", |b, library| {
+            let r = reader(library);
+            b.sessions[0].continue_run().unwrap();
+            r.publish(0, &mut out[0]);
+            let (_, thread, regs) = next_read(b).expect("routed: channel reads 0, expected 1");
+            r.publish(1, &mut out[1]);
+            r.status(2).store(1, Ordering::SeqCst);
+            b.stop(0, "W00".into(), false).unwrap();
+            b.events.clear();
+            let status = |i| r.status(i).load(Ordering::SeqCst);
+            assert_eq!(r.header(0).load(Ordering::SeqCst), 2, "routed: still open");
+            assert_eq!(status(0), ACCEPTED, "routed: accepted work was changed");
+            assert_eq!(
+                status(1),
+                RETIRED,
+                "routed: a published request can sleep for ever"
+            );
+            assert_eq!(
+                status(2),
+                RETIRED,
+                "routed: a claimed slot can still be published"
+            );
+            // The call ends without an answer: its process has gone.
+            answer_read(b, thread, regs, 8);
+            assert_eq!(status(0), ACCEPTED);
+        });
+        assert_eq!(
+            open_files(),
+            files,
+            "routed: the service's pipe was left behind"
+        );
+        eprintln!("\nrouted: read_channel_close_wakes_readers verified");
+    }
+
+    /// Every failing setup step leaves the original control block and, at once, no
+    /// descriptor of the service, whose page and thread go with them. The image is
+    /// armed each time. In the last one the clearing write reports an error too.
+    #[cfg(feature = "read-path-witness")]
+    #[test]
+    fn read_channel_partial_setup() {
+        let files = open_files();
+        let mut without = 0;
+        for step in [
+            "no-channel",
+            "0",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+        ] {
+            let order = if without == 0 {
+                step.into()
+            } else {
+                format!("setup-{step}")
+            };
+            std::env::set_var("UMBRA_READ_PATH_CASE", order);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                arm_case("partial", |b, library, armed| {
+                    assert!(armed.is_ok(), "routed: step {step}: {armed:?}");
+                    let now = open_files();
+                    if without == 0 {
+                        without = now;
+                    }
+                    assert_eq!(now, without, "routed: step {step} keeps the service");
+                    assert_eq!(crate::read_witness::get("left-behind"), 0);
+                    assert_eq!(
+                        [2, 3, 4].map(|i| library.word(i)),
+                        [0; 3],
+                        "routed: step {step}"
+                    );
+                    assert_eq!(library.word(0), interpose::ARM_MAGIC);
+                    b.sessions[0].continue_run().unwrap();
+                })
+            }));
+            std::env::remove_var("UMBRA_READ_PATH_CASE");
+            if let Err(e) = result {
+                std::panic::resume_unwind(e)
+            }
+            assert_eq!(open_files(), files, "routed: step {step} left a descriptor");
+        }
+        // A second image's failed setup takes nothing from the first, which is
+        // served before it and after it by the same service.
+        let mut out = [[0u8; 8]; 2];
+        channel_case("whole", |b, library| {
+            let r = reader(library);
+            b.sessions[0].continue_run().unwrap();
+            let service = b.channel_service.current().map(|s| s.fd());
+            let now = open_files();
+            for (i, out) in out.iter_mut().enumerate() {
+                r.publish(i as u64, out);
+                let (task, thread, regs) =
+                    next_read(b).expect("routed: channel reads 0, expected 1");
+                copy_read(b, task, get(&regs, 2).unwrap(), &[7; 8]);
+                answer_read(b, thread, regs, 8);
+                assert_eq!(r.status(i as u64).load(Ordering::SeqCst), ANSWERED);
+                for step in 5..9 {
+                    std::env::set_var("UMBRA_READ_PATH_CASE", format!("setup-{step}"));
+                    second_image(b);
+                    std::env::remove_var("UMBRA_READ_PATH_CASE");
+                    assert_eq!(open_files(), now, "routed: step {step}");
+                    assert_eq!(b.channel_service.current().map(|s| s.fd()), service);
+                }
+            }
+        });
+        assert_eq!(out, [[7; 8]; 2]);
+        eprintln!("\nrouted: read_channel_partial_setup verified");
+    }
+
+    /// Arm one more image of the run, whose channel's setup fails, and drop it.
+    #[cfg(feature = "read-path-witness")]
+    fn second_image(b: &MacosTraceBackend) {
+        let mut library = Library::load("second");
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stream = std::net::TcpStream::from(std::os::fd::OwnedFd::from(ours));
+        let mode = FloorMode::default();
+        mode.store(5, Ordering::SeqCst);
+        let helper = floor_helper(theirs, floor_values(3, false), false, mode);
+        let mut s = session(std::process::id() as i32, Rsp::test_on_stream(stream));
+        s.stopped = true;
+        s.rsp.channel_service = b.read_service();
+        let section = s.image_section(library.base, ARM_SEGMENT, ARM_SECTION);
+        library.control = section.unwrap().unwrap().0;
+        s.arm_interposer(library.base, READ_FLOOR).unwrap();
+        assert_eq!([0, 2].map(|i| library.word(i)), [interpose::ARM_MAGIC, 0]);
+        s.torn_down = true;
+        drop(s);
+        helper.join().unwrap();
+    }
+
+    /// The arming writes go wrong: the names, the page's address, the zeros that
+    /// would clear them, and the ordinary write that arms. After a completed refusal
+    /// the control block decides: without the page's address the image is armed and
+    /// its reads stop. A write whose reply may still come ends arming at once, with
+    /// nothing more sent, so that no later write is taken for made by that reply.
+    #[test]
+    fn read_channel_refused_writes() {
+        const FIRST: u16 = 1 << 3;
+        const SECOND: u16 = 1 << 4;
+        const THIRD: u16 = 1 << 5;
+        const FOURTH: u16 = 1 << 6;
+        const SILENT: u16 = 1 << 7;
+        const LANDS: u16 = 1 << 8;
+        const LATE: u16 = SILENT | LANDS;
+        let (sending, waiting) = (libc::POLLOUT, libc::POLLIN);
+        let (address, zeros) = (",8:", ",18:");
+        let files = open_files();
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        // The helper's part, the polls that fail, whether the image is armed, and the
+        // number of writes sent.
+        type Poll = (&'static str, i16);
+        let cases: [(&str, u16, Vec<Poll>, bool, usize); 12] = [
+            ("names", FIRST, vec![], true, 3),
+            ("names, zeros", FIRST | SECOND, vec![], true, 3),
+            ("address", SECOND, vec![], true, 4),
+            ("address, zeros", SECOND | THIRD, vec![], true, 4),
+            (
+                "made address, zeros",
+                SECOND | THIRD | LANDS,
+                vec![],
+                false,
+                3,
+            ),
+            ("ordinary", THIRD, vec![], false, 3),
+            ("no reply to names", FIRST | SILENT, vec![], false, 1),
+            ("no reply to address", SECOND | SILENT, vec![], false, 2),
+            (
+                "no reply to zeros",
+                FIRST | SECOND | SILENT,
+                vec![],
+                false,
+                2,
+            ),
+            ("address not sent", 0, vec![(address, sending)], false, 1),
+            (
+                "late address, zeros not sent",
+                SECOND | LATE,
+                vec![(address, waiting), (zeros, sending)],
+                false,
+                2,
+            ),
+            (
+                "late address, ordinary",
+                SECOND | FOURTH | LATE,
+                vec![(address, waiting)],
+                false,
+                2,
+            ),
+        ];
+        for (order, refused, polls, runs, writes) in cases {
+            let mut request = String::new();
+            rsp::F306_HOOK.with(|hook| {
+                hook.replace(Some(Box::new(move |event| {
+                    match event {
+                        rsp::F306Event::Request(body) => request = body.into(),
+                        rsp::F306Event::Ready { event, .. }
+                            if polls.iter().any(|p| request.contains(p.0) && p.1 == event) =>
+                        {
+                            return Err(error("rsp poll", "test"));
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })))
+            });
+            let mut now = (false, 0, 0);
+            let counts = refused_case("refused", refused, |b, library, armed| {
+                now = (armed.is_ok(), library.word(0), library.word(2));
+                assert!(b.sessions[0].channel.is_none(), "routed: {order}");
+                assert!(b.channel_service.current().is_none(), "routed: {order}");
+            });
+            rsp::F306_HOOK.with(|hook| hook.replace(None));
+            assert_eq!(open_files(), files, "routed: {order}");
+            let sent = counts.requests.iter().filter(|r| r.starts_with('M'));
+            let armed = now.1 == interpose::ARM_MAGIC;
+            // The page's address matters only in an image that is armed.
+            let named = now.0 && now.2 != 0;
+            seen.push((order, now.0, armed, named, sent.count()));
+            expected.push((order, runs, runs, false, writes));
+        }
+        assert_eq!(
+            seen, expected,
+            "routed: order, arming succeeded, block armed, page named, writes sent"
+        );
+        eprintln!("\nrouted: read_channel_refused_writes verified");
+    }
+
+    /// An accepted read whose image was replaced gets no answer, whether that was
+    /// before the copy, the register change, the first resume or the second. Only
+    /// the first leaves its buffer alone. Another thread has no hold on the call.
+    #[test]
+    fn read_channel_stale_image() {
+        for before in 0..4 {
+            let mut out = vec![0u8; 8];
+            channel_case("stale", |b, library| {
+                let r = reader(library);
+                b.sessions[0].continue_run().unwrap();
+                r.publish(0, &mut out);
+                let (task, thread, regs) =
+                    next_read(b).expect("routed: channel reads 0, expected 1");
+                let buffer = get(&regs, 2).unwrap();
+                let replace = |b: &mut MacosTraceBackend, step| {
+                    b.sessions[0].exec_generation += u64::from(step == before);
+                };
+                replace(b, 0);
+                if before > 0 {
+                    copy_read(b, task, buffer, &[7; 8]);
+                } else {
+                    assert_eq!(
+                        b.copyout_read(task, buffer, &[7; 8]).unwrap(),
+                        ReadCopy::Exited
+                    );
+                    assert!(b.copyout_memory(task, buffer, &[7; 8]).is_err());
+                    assert!(b.write_memory(task, buffer, &[7; 8]).is_err());
+                }
+                replace(b, 1);
+                let resume = |thread| ResumeCommand {
+                    thread,
+                    mode: ResumeMode::Syscall,
+                    signal: None,
+                };
+                let other = tid(thread.0.native_id + 1, thread.0.generation);
+                assert!(b.set_registers(other, &regs).is_err());
+                b.set_registers(thread, &regs).unwrap();
+                replace(b, 2);
+                assert!(b.resume(resume(other)).is_err());
+                b.resume(resume(thread)).unwrap();
+                assert!(matches!(
+                    b.events.pop_front(),
+                    Some(TraceEvent::SyscallExit { thread: t, .. }) if t == thread
+                ));
+                replace(b, 3);
+                assert!(b.resume(resume(other)).is_err());
+                assert!(b.channel_call.is_some());
+                b.resume(resume(thread)).unwrap();
+                assert!(b.channel_call.is_none());
+                assert_eq!(
+                    r.status(0).load(Ordering::SeqCst),
+                    ACCEPTED,
+                    "routed: answered, replaced before step {before}"
+                );
+            });
+            assert_eq!(out, vec![if before == 0 { 0 } else { 7 }; 8]);
+        }
+        eprintln!("\nrouted: read_channel_stale_image verified");
     }
 }

@@ -38,6 +38,16 @@ For a successful sequential read over routed NFS with `darwin-arm64-abi-v1`,
 the supervisor sends only the outcome to `emulate_result` after all writes
 succeed. The bytes are already in the program's buffer. A failed write stops
 before that register request. Positioned reads keep the full answer.
+
+Those bytes go through `copyout_read`, which reports where the copy ended. At a
+protected page the read fails with errno 14. The position of the open file
+description, shared by every descriptor that refers to it, then moves to the last
+whole 16 KiB file page copied, and never behind the start, as native's does. The
+move is a routed effect like any other: it is recorded at the entry and applied
+after the failure is observed. An unmapped destination ends the run as before
+(#126). If the task has gone, the call is aborted and the position stays.
+The supervisor cannot tell whether a read's thread was stopped: the platform sends
+the same entry and return events for a read it took from a shared page.
 A successful routed `dup` or `dup2` calls `descriptor_alias_changed` on the
 overlay. Replacing a descriptor can leave its path, object and offset equal
 even though the next read uses a different open description.
