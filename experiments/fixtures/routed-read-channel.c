@@ -1,7 +1,8 @@
 /* Sequential reads by the path that answers them. Every mode prints lines that
  * are compared with a native run, or with the numbers the test names. A test
  * build of the platform can force the order a mode needs; see
- * crates/umbra-platform-macos/src/read_witness.rs. No mode waits for time. */
+ * crates/umbra-platform-macos/src/read_witness.rs. No mode waits for time, but
+ * "handler" gives up after ten seconds, so a read that never ends is a result. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -15,6 +16,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 extern char **environ;
 enum { SIZE = 1 << 17 };
@@ -73,6 +75,23 @@ static void on_signal(int s) {
 }
 static void on_exit_signal(int s) { (void)s; _exit(6); }
 static void on_child(int s) { (void)s; hits++; }
+/* Asks the other process for one read, over pipes no call Umbra traces uses, and
+ * waits for its word that the read returned. */
+static int ask[2], told[2];
+static pthread_t held_waiter;
+static int unanswered, on_waiter;
+static void on_child_waits(int s) {
+    (void)s;
+    if (hits) return;
+    int saved = errno;
+    char b;
+    on_waiter = pthread_equal(pthread_self(), held_waiter);
+    time_t end = time(0) + 10;
+    unanswered = write(ask[1], "a", 1) != 1;
+    while (!unanswered && read(told[0], &b, 1) != 1) unanswered = time(0) > end;
+    hits++;
+    errno = saved;
+}
 static void *departs(void *x) {
     (void)x;
     while (getpriority(PRIO_PROCESS, 0) < 19) sched_yield();
@@ -236,6 +255,50 @@ int main(int c, char **v) {
         if (notice) CHECK(waitpid(other, &st, 0) == other);
         SAY("%s early=%d wrong=%d status=%d other=%d position=%d\n", m, early, wrong, wait_status, WEXITSTATUS(st),
             lseek(fd, 0, SEEK_CUR) == at);
+    } else if (!strcmp(m, "handler")) {
+        /* A child handler waits for a read of another process, a fresh image with
+         * its own page. It runs on the held waiter, or, with a fourth argument, in
+         * the window of a close, where a test build sends the signal. */
+        int q[2], st = 0;
+        CHECK(!pipe(ask) && !pipe(told) && !pipe(q) && !fcntl(told[0], F_SETFL, O_NONBLOCK));
+        struct sigaction a = {.sa_handler = on_child_waits, .sa_flags = SA_RESTART};
+        CHECK(!sigaction(SIGCHLD, &a, 0));
+        int fds[] = {ask[0], told[1], ask[1], q[1]};
+        char ends[4][12];
+        for (int i = 0; i < 4; i++) snprintf(ends[i], sizeof ends[i], "%d", fds[i]);
+        char *args[] = {v[0], "asked", v[2], ends[0], ends[1], ends[2], ends[3], 0};
+        CHECK(!posix_spawn(&child, v[0], 0, 0, args, environ));
+        if (c > 3) {
+            some(fd, 5, &at);
+            int r = dup2(0, 173) != 173 || close(173);
+            if (!hits) raise(SIGCHLD);
+            close(ask[1]);
+            CHECK(waitpid(child, &st, 0) == child);
+            SAY("handler close=%d unanswered=%d wrong=%d status=%d\n", r, unanswered, wrong, WEXITSTATUS(st));
+            return 0;
+        }
+        pid_t other = fork();
+        if (!other) { char b; close(ask[1]); close(q[1]); _exit(read(q[0], &b, 1) == 1 ? 8 : 95); }
+        CHECK(!pthread_create(&held_waiter, 0, waiter, 0));
+        some(fd, 100, &at);
+        /* No traced call from here, so the signal meets no window but the wait's. */
+        CHECK(write(q[1], "e", 1) == 1);
+        while (!hits) sched_yield();
+        close(ask[1]);
+        pthread_join(held_waiter, 0);
+        CHECK(waitpid(other, &st, 0) == other);
+        SAY("handler unanswered=%d wrong=%d status=%d other=%d\n", unanswered, wrong, wait_status, WEXITSTATUS(st));
+        printf("note: handler on waiter=%d\n", on_waiter);
+    } else if (!strcmp(m, "asked")) {
+        char b;
+        close(atoi(v[5]));
+        close(atoi(v[6]));
+        /* Ends without the read if the asking process is gone. */
+        if (read(atoi(v[3]), &b, 1) != 1) return 95;
+        one(fd, &at);
+        CHECK(write(atoi(v[4]), "t", 1) == 1);
+        until_closed(atoi(v[3]));
+        return wrong ? 96 : 11;
     } else if (!strcmp(m, "signal")) {
         /* v[3]: restart. v[4]: 1 when no test build sends the signal. A signal
          * during a native regular-file read runs its handler as it returns. */

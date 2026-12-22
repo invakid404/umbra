@@ -2017,7 +2017,7 @@ jobs:
           # Reads by the path that answered them (#564). This platform build counts
           # each path and forces the orders the cases name, so it is replaced after.
           cargo build -p umbra-platform-macos --bin umbra-platform-macos --features signal-witness,shutdown-witness,read-path-witness
-          for name in answers readers window_order other_process_window window_owner_read parked_wait signal_order images busy_images exit_pending descriptors unavailable faults lost_destination; do
+          for name in answers readers window_order other_process_window window_owner_read parked_wait handler_waits signal_order images busy_images exit_pending descriptors unavailable faults lost_destination; do
             name="routed_channel_$name"
             log="$RUNNER_TEMP/$name.log"
             cargo test -p umbra-cli --features probe-idle-renewal,probe-copy-swap,read-path-witness --test routed_pace -- --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$log"

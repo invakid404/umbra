@@ -1088,6 +1088,27 @@ fn routed_channel_parked_wait() {
     println!("routed: routed_channel_parked_wait checked=1");
 }
 
+/// A child handler waits for another process's read, on a held waiter and in the
+/// window of an ordinary call. That read takes the stop path, as it did before
+/// there was a page, so the handler ends. Nothing is accepted in the window.
+#[cfg(feature = "read-path-witness")]
+#[test]
+fn routed_channel_handler_waits() {
+    let Some(r) = read_same(&["handler"], "") else {
+        return;
+    };
+    assert_eq!((r.total("notified"), r.total("woken")), (1, 1));
+    assert_eq!(r.total("handler"), 1, "routed: the order was not reached");
+    assert_eq!(r.total("served-in-window"), 0);
+    r.paths(100, 1);
+    let r = read_same(&["handler", "call"], "owner").unwrap();
+    assert_eq!(r.total("owner"), 1, "routed: the signal was not sent there");
+    assert_eq!(r.total("handler"), 1, "routed: the order was not reached");
+    assert_eq!(r.total("served-in-window"), 0);
+    r.paths(5, 1);
+    println!("routed: routed_channel_handler_waits checked=1");
+}
+
 /// A signal sent while the read is published, once it is accepted, and after its
 /// effect: the handler runs once, when the read returns, and its own read follows on.
 #[cfg(feature = "read-path-witness")]
