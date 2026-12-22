@@ -11090,6 +11090,9 @@ struct SlateSpawn {
     provider_environment: Vec<(String, String)>,
     platform_timeout_ms: Option<u64>,
     guardian: bool,
+    /// The worker is meant to end before the run is announced.
+    #[cfg(feature = "test-provider-exit-order")]
+    startup_exit: bool,
     session_fixture: bool,
 }
 fn slate_spawn(case: &str) -> Option<SlateSpawn> {
@@ -11138,6 +11141,8 @@ fn slate_spawn(case: &str) -> Option<SlateSpawn> {
         provider_environment: Vec::new(),
         platform_timeout_ms: None,
         guardian: false,
+        #[cfg(feature = "test-provider-exit-order")]
+        startup_exit: false,
     })
 }
 
@@ -11333,9 +11338,13 @@ fn slate_spawn_with_tree(
     if let Some(order) = order {
         order.finish(&stderr);
     }
-    // A worker that loses the Armed response (a test build) ends before the run
-    // is announced, so there is no id to read.
-    let id = if stderr.contains(ARMED_RESPONSE_LOST) {
+    // Only the held startup cases may end before the run is announced.
+    #[cfg(feature = "test-provider-exit-order")]
+    let unannounced = spawn.startup_exit && stderr.contains(ARMED_RESPONSE_LOST);
+    #[cfg(not(feature = "test-provider-exit-order"))]
+    let unannounced = false;
+    let id = if unannounced {
+        assert!(!cleanup.contains("UNMEASURABLE"), "{cleanup}");
         uuid::Uuid::nil()
     } else {
         uuid::Uuid::parse_str(slate_prepared_run(&stderr, &cleanup)).unwrap()
@@ -11384,6 +11393,7 @@ fn slate_spawn_with_tree(
     }
 }
 
+#[cfg(feature = "test-provider-exit-order")]
 const ARMED_RESPONSE_LOST: &str = "order: Armed response lost";
 
 /// The provider executables' reports of one held order (#537), as
@@ -12799,6 +12809,7 @@ fn held_startup_exit(hold: &'static str) {
     EXIT_HOLD.set(Some(hold));
     let mut sp = slate_spawn(&format!("group-startup-{}", hold.replace(':', "-"))).unwrap();
     sp.helper = PathBuf::from("routed");
+    sp.startup_exit = true;
     let r = slate_spawn_routed(&sp, "new", &["group-answer"]);
     println!("routed: startup status={:?} {}", r.run.status, r.run.stderr);
     assert!(
@@ -15998,6 +16009,8 @@ fn f214_native_mount_identity_preserved() {
         provider_environment: Vec::new(),
         platform_timeout_ms: None,
         guardian: false,
+        #[cfg(feature = "test-provider-exit-order")]
+        startup_exit: false,
     };
     let native_root = spawn.scratch.path().join("native");
     std::fs::create_dir(&native_root).unwrap();
@@ -16047,6 +16060,8 @@ fn f214_metadata_case(mode: &str) -> Option<RunId> {
         provider_environment: Vec::new(),
         platform_timeout_ms: None,
         guardian: false,
+        #[cfg(feature = "test-provider-exit-order")]
+        startup_exit: false,
     };
     let native_root = spawn.scratch.path().join("native");
     std::fs::create_dir(&native_root).unwrap();
