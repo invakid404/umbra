@@ -1,7 +1,7 @@
 # umbra-overlay
 
 Storage-independent MVP overlay. Runtime dependencies are `umbra-core`,
-`umbra-storage`, `umbra-journal`, `serde`, `tracing`, and `uuid`.
+`umbra-storage`, `umbra-journal`, `rustix`, `serde`, `tracing`, and `uuid`.
 `umbra-storage-local`, `umbra-journal-file`, and `tempfile` are dev-dependencies
 for real-filesystem tests. This document covers the manifest, namespace contract,
 engine, provider protocol, and tests. The library selects no backend and performs
@@ -969,7 +969,7 @@ three fails. See the rollback-list section above for the ordering rule.
 
 The iterative resolver expands at most **40 symlinks per lookup**, including cwd
 or dirfd anchor expansion, and returns structured `SymlinkLoop` on overflow — a
-distinct `ErrorKind` (`umbra-core/src/lib.rs:81`), kept separate so a caller can
+distinct `ErrorKind` in `umbra-core/src/lib.rs`, kept separate so a caller can
 tell a link loop from a containment failure without reading an error message;
 containment failures stay `InvalidPath`.
 
@@ -1193,6 +1193,11 @@ crate's `standard_namespace` and never opens a namespace descriptor.
   custody remains. Without that evidence the
   writer marker is retained and the session is poisoned, so a later writer cannot
   take over a run whose effects are uncertain.
+
+`stop_providers` is separate and does nothing by default. The overlay forwards it to its
+storage session, then to its journal, even if the first panics. The supervisor calls it
+in its own process just before a routed worker ends itself, so `Proxy` does not forward
+it. It neither closes the journal nor releases the writer.
 
 The `arm_custody`, `prepare_finish`, `commit_custody` and `fail_custody`
 operations are exposed through `NamespaceSession` and its provider protocol.

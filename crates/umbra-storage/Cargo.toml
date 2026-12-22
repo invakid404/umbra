@@ -6,6 +6,10 @@ license.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+# Test only: hold one writer release until the owner is gone.
+test-provider-exit-order = ["umbra-core/test-provider-exit-order"]
+
 [dependencies]
 umbra-core = { path = "../umbra-core" }
 

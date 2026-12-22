@@ -262,6 +262,14 @@ The routed job compares native and routed spawn groups and sessions. It checks
 child cleanup even when a child leaves the run’s session. Dropping a stopped child's receipt must fail the count check even
 when the program succeeds and the run drains cleanly.
 
+The routed job also holds a storage or journal provider's exit until a sample of
+the run's group shows it still present after its owner is gone. A sample showing
+the held provider with parent PID 1 fails the group check.
+In a control case, a provider still answering a writer release must finish by
+itself instead, and the finished run must reopen. These cases start their run in
+a session made by the test, so the control says nothing about a run started from
+launchd's session.
+
 The routed job also forces a second process's call (a stat, a close, a
 directory read or a file read) while a rewritten stat awaits its return,
 and compares the held pair with native. Behind a no-follow pending stat it

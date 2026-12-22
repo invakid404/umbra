@@ -187,6 +187,8 @@ pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|e| protocol_error(e.to_string()))
 }
 
+#[cfg(all(unix, feature = "test-provider-exit-order"))]
+pub mod exit_order;
 #[cfg(unix)]
 mod transport;
 #[cfg(unix)]

@@ -117,6 +117,11 @@ pub trait Journal: Send {
     /// remains the supervisor/storage owner's responsibility; dropping an object
     /// cannot substitute for observing this method's result.
     fn close(&mut self) -> Result<()>;
+
+    /// Stop and collect an owned provider process that has no request
+    /// outstanding, waiting no longer than `ceiling`, because the caller is about
+    /// to exit without destructors. The default owns no process.
+    fn stop_provider(&mut self, _ceiling: std::time::Instant) {}
 }
 
 const _: Option<&dyn Journal> = None;

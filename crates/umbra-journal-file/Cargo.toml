@@ -6,6 +6,10 @@ license.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+# Test only: report and hold this provider's exit until a group sample sees it.
+test-provider-exit-order = ["umbra-core/test-provider-exit-order"]
+
 [dependencies]
 umbra-core = { path = "../umbra-core" }
 umbra-journal = { path = "../umbra-journal" }

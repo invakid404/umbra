@@ -104,6 +104,9 @@ impl Journal for Proxy {
             _ => Err(protocol_error("journal.checkpoint response")),
         }
     }
+    fn stop_provider(&mut self, ceiling: std::time::Instant) {
+        self.client.stop_idle(ceiling);
+    }
     fn close(&mut self) -> Result<()> {
         match self.call(&Request::Close)? {
             Response::Unit => Ok(()),

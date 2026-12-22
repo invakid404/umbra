@@ -4,7 +4,7 @@ Synchronous journal contract with `umbra-core` and `serde` dependencies. Shared 
 record, recovery and checkpoint types are owned by core. This crate contains no
 journal-file I/O, CRC implementation, storage backend or lease service.
 Its `provider` module implements the journal server harness and IPC proxy.
-The workspace uses edition 2021 and pins Rust 1.100.0 for build validation.
+The workspace uses edition 2021 and pins Rust 1.100.1 for build validation.
 
 <!-- memoria:section id="public-contract" files="src/lib.rs" -->
 ## Public contract
@@ -25,8 +25,15 @@ pub trait Journal: Send {
     ) -> Result<Box<dyn Iterator<Item = Result<JournalRecord>> + Send + '_>>;
     fn write_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<CheckpointId>;
     fn close(&mut self) -> Result<()>;
+    fn stop_provider(&mut self, _ceiling: std::time::Instant) {}
 }
 ```
+
+`stop_provider` does nothing by default. The provider client uses it to stop and
+collect its own provider process, only while no request is outstanding, for a caller
+about to exit without destructors. It neither flushes nor closes the journal. The
+supervisor's `TerminalJournal` wrapper forwards it, except while the journal is in use
+elsewhere, which counts as a request outstanding.
 
 Construct an implementation outside the trait and inject it as `Box<dyn Journal>`.
 One owner orders calls. An iterator borrows the session; dropping it must release
@@ -119,7 +126,8 @@ mount root, and launches a new agent process; there is no live process migration
    target-specific dependencies. External implementation libraries may be inherited
    from the workspace; keep CRC and native I/O dependencies in the backend.
 
-2. Implement the six signatures above for your concrete session type and provide a
+2. Implement the six required signatures above for your concrete session type, leave
+   `stop_provider` at its default, and provide a
    constructor outside the trait. Track open mode, supplied authority, accepted and
    durable sequences, replay position and checkpoint publication state. Reject
    calls in invalid lifecycle states with structured core errors. Document frame

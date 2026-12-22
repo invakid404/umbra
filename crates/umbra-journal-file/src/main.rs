@@ -25,7 +25,12 @@ fn run() -> umbra_core::Result<()> {
     ))
 }
 fn main() {
-    if let Err(error) = run() {
+    #[cfg(feature = "test-provider-exit-order")]
+    umbra_core::provider::exit_order::started("journal");
+    let result = run();
+    #[cfg(feature = "test-provider-exit-order")]
+    umbra_core::provider::exit_order::ended("journal", result.is_err());
+    if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
     }

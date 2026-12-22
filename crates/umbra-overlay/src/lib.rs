@@ -205,6 +205,10 @@ pub trait NamespaceSession: NamespaceResolver {
     /// Enable native directory records only for local development sessions.
     fn set_local_descriptors(&mut self, _enabled: bool) {}
 
+    /// Forward [`Storage::stop_provider`] and [`Journal::stop_provider`] under one
+    /// `ceiling`. The run's store and journal keep what they hold.
+    fn stop_providers(&mut self, _ceiling: std::time::Instant) {}
+
     /// Versioned metadata contracts implemented by this namespace session.
     fn filesystem_metadata_capabilities(&self) -> &'static [&'static str] {
         &[]

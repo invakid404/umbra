@@ -73,6 +73,11 @@ pub trait Storage: Send {
     /// close as clean. After successful close this object can open another run.
     fn close_run(&mut self) -> Result<()>;
 
+    /// Stop and collect an owned provider process that has no request
+    /// outstanding, waiting no longer than `ceiling`, because the caller is about
+    /// to exit without destructors. The default owns no process.
+    fn stop_provider(&mut self, _ceiling: std::time::Instant) {}
+
     /// Read at an absolute blob offset without changing any shared seek position.
     /// Short reads are allowed; zero on a nonempty buffer denotes EOF. The output
     /// remains untouched when a malformed response is rejected.

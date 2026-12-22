@@ -69,6 +69,16 @@ impl Journal for TerminalJournal {
     fn write_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<CheckpointId> {
         self.lock()?.write_checkpoint(checkpoint)
     }
+    fn stop_provider(&mut self, ceiling: std::time::Instant) {
+        use std::sync::TryLockError;
+        // A holder may have a request outstanding, and waiting for it has no
+        // bound: leave that provider alone.
+        match self.journal.try_lock() {
+            Ok(mut journal) => journal.stop_provider(ceiling),
+            Err(TryLockError::Poisoned(journal)) => journal.into_inner().stop_provider(ceiling),
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
     fn close(&mut self) -> Result<()> {
         self.lock()?.close()
     }
@@ -112,5 +122,61 @@ impl Iterator for Replay {
             }
         }
         Some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    struct Stops(Arc<Mutex<Vec<Instant>>>);
+    impl Journal for Stops {
+        fn open(&mut self, _: &JournalOpenRequest) -> Result<RecoveryState> {
+            unreachable!()
+        }
+        fn append(&mut self, _: &JournalRecord) -> Result<Sequence> {
+            unreachable!()
+        }
+        fn flush(&mut self, _: Sequence) -> Result<DurableSequence> {
+            unreachable!()
+        }
+        fn replay(
+            &mut self,
+            _: Sequence,
+        ) -> Result<Box<dyn Iterator<Item = Result<JournalRecord>> + Send + '_>> {
+            unreachable!()
+        }
+        fn write_checkpoint(&mut self, _: &Checkpoint) -> Result<CheckpointId> {
+            unreachable!()
+        }
+        fn close(&mut self) -> Result<()> {
+            unreachable!()
+        }
+        fn stop_provider(&mut self, ceiling: Instant) {
+            self.0.lock().unwrap().push(ceiling);
+        }
+    }
+
+    #[test]
+    fn fix_537_journal_in_use_is_left_alone() {
+        let stops = Arc::new(Mutex::new(Vec::new()));
+        let (mut journal, terminal) =
+            TerminalJournal::wrap(Box::new(Stops(stops.clone())), LeaseEpoch(1));
+        let ceiling = Instant::now();
+        let held = terminal.lock().unwrap();
+        journal.stop_provider(ceiling);
+        assert!(stops.lock().unwrap().is_empty());
+        drop(held);
+        journal.stop_provider(ceiling);
+        assert_eq!(*stops.lock().unwrap(), [ceiling]);
+        // A holder that unwound no longer uses it; the client knows what it left.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = terminal.lock().unwrap();
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(unwound.is_err());
+        journal.stop_provider(ceiling);
+        assert_eq!(*stops.lock().unwrap(), [ceiling, ceiling]);
     }
 }

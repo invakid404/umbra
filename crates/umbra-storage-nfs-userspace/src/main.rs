@@ -17,7 +17,12 @@ fn run() -> umbra_core::Result<()> {
     ))
 }
 fn main() {
-    if let Err(error) = run() {
+    #[cfg(feature = "test-provider-exit-order")]
+    umbra_core::provider::exit_order::started("storage");
+    let result = run();
+    #[cfg(feature = "test-provider-exit-order")]
+    umbra_core::provider::exit_order::ended("storage", result.is_err());
+    if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
     }
