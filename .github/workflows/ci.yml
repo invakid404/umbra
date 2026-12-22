@@ -2208,6 +2208,41 @@ jobs:
           cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
             --test userspace_run fix_243_setup_conflict_group_exit -- --exact --nocapture --test-threads=1
 
+      - name: Packed spawn -- provider exits held past the owner
+        env:
+          UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-provider-exits
+        run: |
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          # The programs this step changes go back to this job's ordinary builds
+          # however it ends, and none of its test text may remain in them.
+          restore() {
+            status=$?
+            trap - EXIT
+            cargo build -p umbra-cli --features probe-idle-renewal,probe-copy-swap || status=1
+            cargo build -p umbra-journal-file --bins || status=1
+            cargo build -p umbra-storage-nfs-userspace --features transport-raw --bins || status=1
+            for program in umbra umbra-journal-file umbra-storage-nfs-userspace; do
+              test -x "target/debug/$program" || status=1
+              if grep -aqF -e UMBRA_PROVIDER_EXIT_SOCKET -e 'order: Armed response lost' "target/debug/$program"; then
+                echo "$program still holds this step's test build"
+                status=1
+              fi
+            done
+            exit "$status"
+          }
+          trap restore EXIT
+          log="$RUNNER_TEMP/provider-exits.log"
+          cargo build -p umbra-journal-file --bins --features test-provider-exit-order
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw,test-provider-exit-order \
+            --test userspace_run -- --exact fix_537_held_storage_exit fix_537_held_journal_exit \
+            fix_502_held_journal_exit pending_storage_request --nocapture --test-threads=1 2>&1 | tee "$log"
+          grep -q '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$log"
+          cargo build -p umbra-cli --features probe-idle-renewal,probe-copy-swap,umbra-supervisor/probe-managed-arm-reply-loss
+          cargo test -p umbra-storage-nfs-userspace --features transport-raw,test-provider-exit-order \
+            --test userspace_run -- --exact fix_537_held_startup_storage_exit fix_537_held_startup_journal_exit \
+            --nocapture --test-threads=1 2>&1 | tee "$log"
+          grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$log"
+
       - name: Packed spawn -- dropping a stopped birth must fail after clean drain
         env:
           UMBRA_SLATE_EVIDENCE: /tmp/slate-evidence-${{ github.run_id }}-${{ github.run_attempt }}/spawn-drop
