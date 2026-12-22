@@ -12,7 +12,7 @@ spec-trace = ["dep:umbra-spec-trace"]
 # Explicit owned-child adapter for protocol contract tests only.
 test-owned-exit = []
 # Test only: provider executables report and hold their exit.
-test-provider-exit-order = []
+test-provider-exit-order = ["rustix/process"]
 # Explicit startup descriptor/process census; absent from ordinary builds.
 cost-witness = []
 # Explicit transport-stage durations for startup qualification.
@@ -29,3 +29,6 @@ tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "net", "stdio", "event"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "=1.1.6", features = ["process"] }

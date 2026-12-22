@@ -39,7 +39,7 @@ fn chosen(role: &str, kind: &str) -> Option<&'static Witness> {
         .filter(|witness| witness.hold == format!("{role}:{kind}"))
 }
 
-/// Report this executable, its role and the hold it was given.
+/// Report this executable, its role, the hold it was given and its session.
 pub fn started(role: &str) {
     let Some(path) = std::env::var_os("UMBRA_PROVIDER_EXIT_SOCKET") else {
         return;
@@ -51,12 +51,14 @@ pub fn started(role: &str) {
         .expect("exit order: no bound");
     let witness = WITNESS.get_or_init(|| Witness { stream, hold });
     let program = std::env::current_exe().expect("exit order: no program path");
+    let session = rustix::process::getsid(None).expect("exit order: no session");
     say(
         witness,
         &format!(
-            "ready {role} {} {} {}",
+            "ready {role} {} {} {} {}",
             witness.hold,
             std::process::id(),
+            session.as_raw_nonzero(),
             program.display()
         ),
     );

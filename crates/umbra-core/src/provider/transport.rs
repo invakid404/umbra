@@ -583,8 +583,8 @@ impl Drop for Client {
 impl Client {
     /// Stop and collect an owned provider before its owner exits without
     /// destructors, waiting no longer than `ceiling`. A provider that may still
-    /// be working on a request (a writer release, say) is left alone: it
-    /// finishes and exits by itself, as it does without this call.
+    /// be working on a request (a writer release, say) is left alone by this
+    /// call.
     pub fn stop_idle(&mut self, ceiling: Instant) {
         if self.unanswered != 0 {
             return;
@@ -1779,12 +1779,8 @@ mod tests {
     }
     /// Whether the system still knows the process: gone means collected here.
     fn known(pid: u32) -> bool {
-        std::process::Command::new("/bin/ps")
-            .args(["-o", "pid=", "-p", &pid.to_string()])
-            .output()
-            .unwrap()
-            .status
-            .success()
+        let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
+        rustix::process::test_kill_process(pid).is_ok()
     }
 
     #[test]
@@ -1807,6 +1803,7 @@ mod tests {
             let _ = client.call::<_, u32>(&1u32);
             let _peer = provider.join().unwrap();
             assert_eq!(client.connection.failed, failed);
+            assert!(known(pid));
             client.stop_idle(Instant::now() + Duration::from_secs(10));
             assert!(client.child.is_none());
             assert!(!known(pid), "an idle provider was not collected");

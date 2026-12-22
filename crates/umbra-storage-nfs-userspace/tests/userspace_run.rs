@@ -11409,10 +11409,8 @@ struct ExitOrder {
 }
 #[cfg(feature = "test-provider-exit-order")]
 struct ExitReport {
-    /// `ready <role> <hold> <pid> <program>`.
+    /// `ready <role> <hold> <pid> <session> <program>`.
     ready: Vec<String>,
-    /// The provider's session when it was accepted; -1 when it had gone.
-    session: i32,
     stream: std::os::unix::net::UnixStream,
     heard: Vec<u8>,
     sampled: bool,
@@ -11494,12 +11492,8 @@ impl ExitOrder {
                 .read_line(&mut line)
                 .expect("exit order: a provider connected without its readiness");
             println!("routed: exit order {}", line.trim_end());
-            let ready: Vec<String> = line.trim_end().splitn(5, ' ').map(Into::into).collect();
-            // SAFETY: getsid reads no memory of ours.
-            let session = unsafe { libc::getsid(ready[3].parse().unwrap()) };
             self.reports.borrow_mut().push(ExitReport {
-                ready,
-                session,
+                ready: line.trim_end().splitn(6, ' ').map(Into::into).collect(),
                 stream,
                 heard: Vec::new(),
                 sampled: false,
@@ -11537,19 +11531,20 @@ impl ExitOrder {
     }
 
     /// Record whether the run had a session of its own, apart from the one the
-    /// launched `umbra` leads, and refuse a run that did.
+    /// launched `umbra` leads, and refuse a run that did. Each provider reported
+    /// its session itself, so one that has gone still counts.
     fn check_session(&self) {
         let (launched, session) = self.launched.get().expect("exit order: no sample");
-        let providers: Vec<i32> = self.reports.borrow().iter().map(|r| r.session).collect();
-        let separate = providers.iter().any(|sid| *sid > 0 && *sid != launched);
-        let read = providers.iter().any(|sid| *sid > 0);
+        let reports = self.reports.borrow();
+        let providers: Vec<i32> = reports
+            .iter()
+            .map(|report| report.ready[4].parse().expect("exit order: no session"))
+            .collect();
+        assert_eq!(providers.len(), 2, "exit order: one report per provider");
+        let separate = providers.iter().any(|sid| *sid != launched);
         println!(
             "routed: run session separate={} launched={launched} session={session} providers={providers:?}",
-            match (separate, read) {
-                (true, _) => "yes",
-                (false, true) => "no",
-                (false, false) => "unread",
-            }
+            if separate { "yes" } else { "no" }
         );
         assert_eq!(session, launched, "exit order: umbra leads no session");
         assert!(!separate, "exit order: the run had a separate session");
@@ -11561,10 +11556,9 @@ impl ExitOrder {
     fn finish(&self, stderr: &str) {
         use std::io::Read;
         self.accept();
-        self.check_session();
         assert!(!stderr.contains("exit order:"), "{stderr}");
+        self.check_session();
         let mut reports = self.reports.borrow_mut();
-        assert_eq!(reports.len(), 2, "exit order: one report per provider");
         for (role, program) in [
             ("storage", "umbra-storage-nfs-userspace"),
             ("journal", "umbra-journal-file"),
@@ -11575,7 +11569,7 @@ impl ExitOrder {
                 .unwrap_or_else(|| panic!("exit order: no readiness from {role}"));
             assert_eq!(report.ready[2], self.hold, "exit order: another hold");
             assert_eq!(
-                Path::new(&report.ready[4]).canonicalize().unwrap(),
+                Path::new(&report.ready[5]).canonicalize().unwrap(),
                 binaries().join(program).canonicalize().unwrap(),
                 "exit order: another {role} build ran"
             );
@@ -11602,7 +11596,7 @@ impl ExitOrder {
                 if report.sampled {
                     "outlived its owner"
                 } else {
-                    "ended with its owner"
+                    "not seen with parent PID 1"
                 }
             );
             assert!(
@@ -12891,8 +12885,8 @@ fn fix_537_held_startup_storage_exit() {
 fn fix_537_held_startup_journal_exit() {
     held_startup_exit("journal:exit");
 }
-/// A writer release still pending when the owner leaves completes on its own,
-/// so the finished run reopens (#537).
+/// In a session made by the test, a writer release still pending when the owner
+/// leaves completes on its own, so the finished run reopens (#537).
 #[cfg(feature = "test-provider-exit-order")]
 #[test]
 fn pending_storage_request() {
