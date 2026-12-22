@@ -3796,6 +3796,10 @@ impl MacosTraceBackend {
     /// published, and the next `go` or exit looks at it again. The exception is
     /// `release_requests`.
     fn take_request(&mut self) -> Result<()> {
+        #[cfg(feature = "test-park-order")]
+        if park::stat_order::holds_read(self) {
+            return Ok(());
+        }
         let Some(service) = self.channel_service.current() else {
             return Ok(());
         };
@@ -3858,6 +3862,10 @@ impl MacosTraceBackend {
                     thread,
                     registers: registers.clone(),
                 });
+                #[cfg(feature = "test-park-order")]
+                park::page_read(self, index, Some(fd));
+                #[cfg(feature = "test-park-order")]
+                park::stat_order::accepted(thread);
                 self.channel_call = Some(ChannelCall {
                     task: s.id,
                     index,
@@ -3915,6 +3923,8 @@ impl MacosTraceBackend {
         let same = s.exec_generation == call.exec && !call.gone;
         let live = s.live.as_ref().filter(|_| same);
         if let Some(channel) = live.and_then(|l| l.channel.as_ref()) {
+            #[cfg(feature = "test-park-order")]
+            park::page_read(self, call.index, None);
             #[cfg(feature = "read-path-witness")]
             {
                 self.case_answers(&call);
@@ -8467,6 +8477,8 @@ impl TraceBackend for MacosTraceBackend {
         self.service_retirements();
         self.check_deadline()?;
         if let Some(call) = self.channel_call.take_if(|c| c.thread == command.thread) {
+            #[cfg(feature = "test-park-order")]
+            park::stat_order::resumed(command.thread);
             return self.resume_read(call, command);
         }
         let i = self.thread_index(command.thread)?;
