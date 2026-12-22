@@ -702,6 +702,7 @@ The M1 mechanisms named in the tracker spec are all present:
     alive in its new session remains untested. No test injects a rejected handshake reply;
     every real connection exercises the `OK` path. Other detach
     routes inside debugserver are unaudited (#200).
+
 ### Routed sequential reads
 
 A sequential `read` of a routed descriptor does not stop the program (#564). When
