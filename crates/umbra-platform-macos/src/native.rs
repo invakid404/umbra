@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use umbra_core::*;
-use umbra_platform::{TraceBackend, TraceControl, TraceMemory};
+use umbra_platform::{ReadCopy, TraceBackend, TraceControl, TraceMemory};
 
 mod device;
 mod mapping;
@@ -127,10 +127,16 @@ impl Task {
         Ok(task)
     }
     fn writable_pid_slot(&self, pointer: u64) -> bool {
-        use mach2::vm_region::{vm_region_basic_info_64, VM_REGION_BASIC_INFO_64};
         let Some(end) = pointer.checked_add(4) else {
             return false;
         };
+        self.region(pointer).is_some_and(|(limit, protection)| {
+            end <= limit && protection & mach2::vm_prot::VM_PROT_WRITE != 0
+        })
+    }
+    /// The end and protection of the mapping that holds `pointer`, if any does.
+    fn region(&self, pointer: u64) -> Option<(u64, i32)> {
+        use mach2::vm_region::{vm_region_basic_info_64, VM_REGION_BASIC_INFO_64};
         let mut address = pointer;
         let mut size = 0;
         let mut object = 0;
@@ -150,11 +156,40 @@ impl Task {
             if object != 0 {
                 mach2::mach_port::mach_port_deallocate(mach_task_self(), object);
             }
-            result == 0
-                && address <= pointer
-                && address.checked_add(size).is_some_and(|limit| end <= limit)
-                && info.protection & mach2::vm_prot::VM_PROT_WRITE != 0
+            (result == 0 && address <= pointer)
+                .then(|| Some((address.checked_add(size)?, info.protection)))
+                .flatten()
         }
+    }
+    /// Write `bytes` page by page, each page once, respecting its protection.
+    fn copy_pages(&self, address: u64, bytes: &[u8]) -> Result<ReadCopy> {
+        const PAGE: u64 = 16384;
+        let mut copied = 0;
+        while copied < bytes.len() {
+            let at = address + copied as u64;
+            let part = &bytes[copied..];
+            let part = &part[..part.len().min((PAGE - at % PAGE) as usize)];
+            // SAFETY: part is readable for its length and the task send right is
+            // live. Mach validates the destination and its protection, and does
+            // not make a read-only page writable.
+            let result = unsafe {
+                mach2::vm::mach_vm_write(self.0, at, part.as_ptr() as _, part.len() as _)
+            };
+            // Both statuses can mean either kind of page, so ask which it is.
+            if result == mach2::kern_return::KERN_INVALID_ADDRESS
+                || result == mach2::kern_return::KERN_PROTECTION_FAILURE
+            {
+                return Ok(match self.region(at) {
+                    Some(_) => ReadCopy::Fault {
+                        copied: copied as u64,
+                    },
+                    None => ReadCopy::Unmapped,
+                });
+            }
+            mach(result, "copyout")?;
+            copied += part.len();
+        }
+        Ok(ReadCopy::Complete)
     }
     fn acquire(pid: i32) -> Result<Self> {
         let mut port = 0;
@@ -7969,6 +8004,17 @@ impl TraceBackend for MacosTraceBackend {
             return Err(error("copyout", "inaccessible output").with_errno(umbra_core::Errno(14)));
         }
         mach(result, "copyout")
+    }
+    fn copyout_read(&mut self, task: TaskId, address: u64, bytes: &[u8]) -> Result<ReadCopy> {
+        let i = self.task_index(task)?;
+        let session = &self.sessions[i];
+        if !session.stopped || session.done || bytes.len() > MAX_IO_BYTES {
+            return Err(error("copyout", "invalid task state or byte count"));
+        }
+        if address == 0 || address.checked_add(bytes.len() as u64).is_none() {
+            return Ok(ReadCopy::Unmapped);
+        }
+        session.task.copy_pages(address, bytes)
     }
     fn registers(&mut self, thread: ThreadId) -> Result<RegisterSet> {
         #[cfg(feature = "test-park-order")]

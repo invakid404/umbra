@@ -19,7 +19,7 @@ use umbra_core::{
     OperationOutcome, ProcessContext, ProcessHandle, ResolvedAction, Result, ResumeCommand,
     ResumeMode, TaskId, TerminationPolicy, ThreadId, TraceEvent, UmbraError,
 };
-use umbra_platform::{TraceControl, TraceMemory};
+use umbra_platform::{ReadCopy, TraceControl, TraceMemory};
 use uuid::Uuid;
 
 use crate::{
@@ -2008,12 +2008,47 @@ impl Supervisor {
             // path, in the ordinary order, and `self.operations` is drained there
             // like every other intercepted call's.
             ResolvedAction::Emulate(result) => {
+                let sequential = match &operation {
+                    FsOp::Read {
+                        fd, offset: None, ..
+                    } if self.budget.as_ref().is_some_and(|b| {
+                        b.routed_chdir && b.abi == umbra_platform::dirents::DARWIN_ARM64_ABI
+                    }) =>
+                    {
+                        Some(*fd)
+                    }
+                    _ => None,
+                };
                 for write in self
                     .routed_stat_write(&operation, stat_buffer)?
                     .iter()
                     .chain(&result.memory_writes)
                 {
                     self.service_renewal()?;
+                    if let Some(fd) = sequential {
+                        let copied = match self.platform.control.copyout_read(
+                            task,
+                            write.address,
+                            &write.bytes,
+                        )? {
+                            ReadCopy::Complete => continue,
+                            ReadCopy::Unmapped => {
+                                // The answer #126 records for an unmapped page.
+                                self.platform.control.write_memory(
+                                    task,
+                                    write.address,
+                                    &write.bytes,
+                                )?;
+                                continue;
+                            }
+                            ReadCopy::Fault { copied } => copied,
+                            // No answer can arrive, so the position stays.
+                            ReadCopy::Exited => 0,
+                        };
+                        self.routed
+                            .insert(thread, RoutedEffect::Faulted(fd, copied));
+                        return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(14));
+                    }
                     if matches!(
                         operation,
                         FsOp::Read {
@@ -2098,9 +2133,7 @@ impl Supervisor {
                 // The writes above already delivered the bytes. This ABI needs only
                 // the count for a sequential read; keep the prepared answer intact.
                 let registers_only;
-                let result = if self.budget.as_ref().is_some_and(|b| {
-                    b.routed_chdir && b.abi == umbra_platform::dirents::DARWIN_ARM64_ABI
-                }) && matches!(operation, FsOp::Read { offset: None, .. })
+                let result = if sequential.is_some()
                     && matches!(result.outcome, OperationOutcome::Success { .. })
                 {
                     registers_only = EmulatedResult {
@@ -2770,7 +2803,29 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Apply a routed operation's descriptor effect, after its success.
+    /// Show an open file description's position in every table that names it.
+    fn move_views(
+        &mut self,
+        position: u64,
+        views: Vec<(TaskId, umbra_core::TracedFd)>,
+    ) -> Result<()> {
+        for (holder, number) in views {
+            let view = self
+                .state
+                .processes
+                .processes
+                .get_mut(&holder)
+                .and_then(|process| process.context.fds.get_mut(&number))
+                .ok_or_else(|| {
+                    ofd_error("an open file description names a descriptor no process holds")
+                })?;
+            view.offset = position;
+        }
+        Ok(())
+    }
+
+    /// Apply a routed operation's descriptor effect, after its success, or after
+    /// the one failure that moves a position.
     fn apply_routed_effect(
         &mut self,
         task: TaskId,
@@ -2780,6 +2835,20 @@ impl Supervisor {
         let Some(effect) = self.routed.remove(&thread) else {
             return Ok(());
         };
+        if let RoutedEffect::Faulted(fd, copied) = effect {
+            // Native leaves the position after the last whole 16 KiB file page it
+            // copied, and never behind where the read started.
+            let start = self
+                .process(task)?
+                .context
+                .fds
+                .get(&fd)
+                .ok_or_else(|| ofd_error("a faulted read's descriptor is no longer bound"))?
+                .offset;
+            let by = ((start + copied) & !0x3fff).saturating_sub(start);
+            let (position, views) = self.ofds.advance((task, fd), by).map_err(ofd_error)?;
+            return self.move_views(position, views);
+        }
         let OperationOutcome::Success { return_value } = outcome else {
             // A refused routed operation changes nothing: no descriptor was
             // issued, no position moved, no binding was released.
@@ -2825,21 +2894,9 @@ impl Supervisor {
                     self.ofds.advance((task, fd), *return_value)
                 }
                 .map_err(ofd_error)?;
-                for (holder, number) in views {
-                    let view = self
-                        .state
-                        .processes
-                        .processes
-                        .get_mut(&holder)
-                        .and_then(|process| process.context.fds.get_mut(&number))
-                        .ok_or_else(|| {
-                            ofd_error(
-                                "an open file description names a descriptor no process holds",
-                            )
-                        })?;
-                    view.offset = position;
-                }
+                self.move_views(position, views)?;
             }
+            RoutedEffect::Faulted(..) => unreachable!("returned above"),
             RoutedEffect::Closed(fd) => {
                 if context.fds.remove(&fd).is_some() {
                     self.ofds.release((task, fd)).map_err(ofd_error)?;

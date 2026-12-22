@@ -5118,7 +5118,10 @@ pub(super) mod routed {
     const READ_BYTES: usize = 65536;
     /// What the supervisor calls for a sequential read's bytes.
     fn copy_read(b: &mut MacosTraceBackend, task: TaskId, address: u64, bytes: &[u8]) {
-        b.write_memory(task, address, bytes).unwrap();
+        assert_eq!(
+            b.copyout_read(task, address, bytes).unwrap(),
+            ReadCopy::Complete
+        );
     }
     /// The interposer library itself, loaded inert into this process, and its
     /// control block: magic, floor, slot page, bell page, process id.

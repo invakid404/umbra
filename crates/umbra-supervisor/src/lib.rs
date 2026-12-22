@@ -425,6 +425,9 @@ enum RoutedEffect {
     /// A routed `read` or `write` succeeded: advance the position by the byte
     /// count the *outcome* reported, never by the count the call requested.
     Advanced(umbra_core::TracedFd),
+    /// A routed sequential `read` failed with errno 14 after this many bytes
+    /// reached the caller: move the position as the native call does.
+    Faulted(umbra_core::TracedFd, u64),
     Sought(umbra_core::TracedFd),
     /// A routed `close` succeeded: release the binding.
     Closed(umbra_core::TracedFd),

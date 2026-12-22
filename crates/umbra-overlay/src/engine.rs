@@ -5702,22 +5702,21 @@ impl NamespaceSession for Overlay {
     }
     fn observe_result(&mut self, operation: OperationId, result: &OperationOutcome) -> Result<()> {
         let candidate = self.planned_base_read.take();
+        let routed = self.routed_chdir;
         let pending = self.pending_for(operation)?;
         if pending.outcome.is_some() {
             return Err(error(ErrorKind::InvalidState, "result already observed"));
         }
         if let ResolvedAction::Emulate(expected) = &pending.plan.action {
             // A positional read can still fail while copying its resolved
-            // bytes to the caller. Only this non-mutating reply admits that
-            // failure; the observed errno then corroborates the normal abort.
+            // bytes to the caller, and so can a routed sequential one. Only
+            // these non-mutating replies admit that failure; the observed errno
+            // then corroborates the normal abort.
             let copy_fault = !pending.plan.mutation
-                && matches!(
-                    pending.plan.operation,
-                    FsOp::Read {
-                        offset: Some(_),
-                        ..
-                    }
-                )
+                && match pending.plan.operation {
+                    FsOp::Read { offset, .. } => offset.is_some() || routed,
+                    _ => false,
+                }
                 && !expected.memory_writes.is_empty()
                 && matches!(result, OperationOutcome::Failure(Errno(14)));
             if &expected.outcome != result && !copy_fault {
