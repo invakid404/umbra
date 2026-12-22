@@ -54,6 +54,7 @@ fn slot(generation: u64, done: bool) -> (Session, std::net::TcpStream) {
                 rsp,
                 twin: PathBuf::new(),
                 interposer: None,
+                channel: None,
                 spawn: None,
                 breaks: Owned::new(BTreeMap::new(), pid, "breaks"),
                 pending: Owned::new(BTreeMap::new(), pid, "pending"),

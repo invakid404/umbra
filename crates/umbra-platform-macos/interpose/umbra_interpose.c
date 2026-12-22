@@ -22,19 +22,31 @@
  * requires routing and a breakpoint in the current interposer.
  * Arguments go in x0..x3 as for a syscall. Umbra answers like the kernel:
  * x0 holds the result, and the carry flag distinguishes errno from a value.
- * Bytes for a read are written straight into the caller's buffer by umbra, while
- * the thread is stopped at the `svc`, before it steps past it.
+ * Bytes for a read are written straight into the caller's buffer by umbra,
+ * before the thread leaves the `svc` or the slot it waits on.
  *
- * There is deliberately no socket, no shared memory and no file. A descriptor
- * would have to be kept out of the tracee's own descriptor space, hidden from
- * this file's own `close`, and reasoned about across fork and exec; a shared
- * region would have to be found by umbra; and either one would need a thread in
- * the supervisor to service it, because the supervisor's event loop is otherwise
- * blocked waiting for the very tracee that is waiting for it. One trap
- * instruction has none of those problems, costs no descriptor, and is already
- * exactly what the tracer knows how to intercept -- the request arrives as an
- * ordinary syscall entry and is answered by the ordinary resolve / prepare /
- * emulate / observe / commit sequence, on the thread that owns the namespace.
+ * READS THAT DO NOT STOP THE PROGRAM
+ * ----------------------------------
+ * A sequential `read` of a routed descriptor first tries a page of slots that
+ * umbra shares with this image. The reader claims a slot, writes its request,
+ * publishes it, rings a second shared page and sleeps on the slot's own word.
+ * Umbra answers through the same resolve / prepare / emulate / observe / commit
+ * sequence, on the thread that owns the namespace, writes the bytes into the
+ * caller's buffer and changes the slot's word. No thread is stopped. Umbra's
+ * event loop can be waiting for this program at that moment, so one small thread
+ * in umbra does nothing but turn the bell into something the loop polls.
+ *
+ * Everything else uses the trap, and so does a read when umbra shared no page,
+ * the page is closed, every slot is taken, the calling thread runs inside a
+ * return window, or umbra hands the request back unserved. A forked child has
+ * its parent's control block but not the pages, so it compares its process id
+ * and uses the trap. Signals wait from the claim to the answer: a handler then
+ * runs when the read returns, as it does for a native read of a regular file.
+ *
+ * There is still no socket and no file. A descriptor would have to be kept out
+ * of the program's own descriptor space, hidden from this file's own `close`,
+ * and reasoned about across fork and exec. The pages use no descriptor, and umbra
+ * writes their addresses here itself.
  *
  * ARMING, AND WHY THIS LIBRARY CANNOT ARM ITSELF
  * ----------------------------------------------
@@ -313,18 +325,23 @@
  * compiler from caching a pre-arming read of `magic` across a call, because the
  * write comes from outside this process's own instruction stream.
  *
- * The layout is a wire format: two little-endian `uint64_t`, `magic` then
- * `floor`, mirrored by `interpose::ARM_MAGIC` and `Session::arm_interposer` in
- * `native.rs`, which writes both in one 16-byte poke. Adding a field means
+ * The layout is a wire format of little-endian `uint64_t`, mirrored by
+ * `interpose::ARM_MAGIC` and `Session::arm_interposer` in `native.rs`. `magic`
+ * and `floor` are written in one 16-byte poke, last. Before them come the bell
+ * page and the process id, then the slot page, so a nonzero `slots` is always
+ * complete. They stay zero in an image that has no channel. Adding a field means
  * changing both sides.
  */
 struct umbra_control {
     volatile uint64_t magic;
     volatile uint64_t floor;
+    volatile uint64_t slots;
+    volatile uint64_t bell;
+    volatile uint64_t pid;
 };
 
 __attribute__((used)) static struct umbra_control umbra_control
-    __attribute__((section("__DATA,__umbra_arm"))) = {0, 0};
+    __attribute__((section("__DATA,__umbra_arm"))) = {0, 0, 0, 0, 0};
 
 /*
  * Written by umbra, never here. `'UMBRARM1'` big-endian as a 64-bit literal, so
@@ -440,8 +457,8 @@ static int umbra_owns(int fd) {
  * read-only host base -- is a question only umbra can answer, and answering it
  * here would be a second resolver free to disagree with the real one. A path the
  * run's shadow does not cover is still resolved by umbra, which reads it from the
- * base and hands the bytes back. Every read still traps. Only the overlay can
- * skip a store lookup between consecutive pieces of the same base file.
+ * base and hands the bytes back. Every read still reaches umbra. Only the overlay
+ * can skip a store lookup between consecutive pieces of the same base file.
  *
  * The exception is timing rather than policy: an `open` that runs before umbra
  * arms this library passes through. Those are dyld's own image loads and the
@@ -529,13 +546,97 @@ static int umbra_dup(int fd) {
     return (int)umbra_finish(result, failed);
 }
 
+/*
+ * The slot page, a wire format mirrored by `channel.rs`: six words (state, gate,
+ * slot count, unused, reads that found no slot, reads that met the gate), then
+ * 64-byte slots from offset 64.
+ */
+extern int getpid(void);
+extern int pthread_threadid_np(void *, uint64_t *);
+extern int pthread_sigmask(int, const unsigned *, unsigned *);
+extern int __ulock_wait(uint32_t, void *, uint64_t, uint32_t);
+extern int __ulock_wake(uint32_t, void *, uint64_t);
+typedef _Atomic uint32_t umbra_word;
+struct umbra_slot {
+    umbra_word word;
+    uint32_t unused;
+    volatile uint64_t thread, fd, buffer, length, value, failed, spare;
+};
+struct umbra_slots {
+    umbra_word state, gate, count, unused, busy, gated;
+    char pad[40];
+    struct umbra_slot slot[];
+};
+enum { SLOTS_OPEN = 1 };
+enum { SLOT_FREE, SLOT_CLAIMED, SLOT_PUBLISHED, SLOT_ACCEPTED, SLOT_ANSWERED, SLOT_RETIRED };
+#define UMBRA_SHARED_WAIT 3 /* UL_COMPARE_AND_WAIT_SHARED */
+
+static int umbra_swap(umbra_word *word, uint32_t from, uint32_t to) {
+    return __c11_atomic_compare_exchange_strong(word, &from, to, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+static uint32_t umbra_load(umbra_word *word) {
+    return __c11_atomic_load(word, __ATOMIC_SEQ_CST);
+}
+
+/* 1 when umbra answered through a slot; 0 when the read must use the trap, and
+ * nothing has happened to it. */
+static int umbra_slot_read(int fd, void *buffer, size_t count, long *value, int *failed) {
+    struct umbra_slots *page = (struct umbra_slots *)umbra_control.slots;
+    if (!page || (uint64_t)getpid() != umbra_control.pid) return 0;
+    int saved = errno, answered = 0;
+    unsigned all = ~0u, before = 0;
+    pthread_sigmask(1 /* SIG_BLOCK */, &all, &before);
+    struct umbra_slot *slot = 0;
+    if (umbra_load(&page->state) != SLOTS_OPEN) goto out;
+    if (!umbra_load(&page->gate)) {
+        __c11_atomic_fetch_add(&page->gated, 1, __ATOMIC_RELAXED);
+        goto out;
+    }
+    uint32_t slots = umbra_load(&page->count);
+    for (uint32_t i = 0; i < slots && !slot; i++)
+        if (umbra_swap(&page->slot[i].word, SLOT_FREE, SLOT_CLAIMED)) slot = &page->slot[i];
+    if (!slot) {
+        __c11_atomic_fetch_add(&page->busy, 1, __ATOMIC_RELAXED);
+        goto out;
+    }
+    uint64_t thread = 0;
+    pthread_threadid_np(0, &thread);
+    slot->thread = thread;
+    slot->fd = (uint64_t)fd;
+    slot->buffer = (uint64_t)buffer;
+    slot->length = count;
+    /* A close that missed this claim has already changed the state. One that
+     * comes later finds the slot and retires it, so the swap fails or the
+     * word changes before the sleep below. */
+    if (umbra_load(&page->state) == SLOTS_OPEN &&
+        umbra_swap(&slot->word, SLOT_CLAIMED, SLOT_PUBLISHED)) {
+        umbra_word *bell = (umbra_word *)umbra_control.bell;
+        __c11_atomic_fetch_add(bell, 1, __ATOMIC_SEQ_CST);
+        __ulock_wake(UMBRA_SHARED_WAIT, bell, 0);
+        uint32_t now;
+        while ((now = umbra_load(&slot->word)) != SLOT_ANSWERED && now != SLOT_RETIRED)
+            __ulock_wait(UMBRA_SHARED_WAIT, &slot->word, now, 0);
+        if (now == SLOT_ANSWERED) {
+            *value = (long)slot->value;
+            *failed = (int)slot->failed;
+            answered = 1;
+        }
+    }
+    __c11_atomic_store(&slot->word, SLOT_FREE, __ATOMIC_SEQ_CST);
+out:
+    errno = saved;
+    pthread_sigmask(3 /* SIG_SETMASK */, &before, 0);
+    return answered;
+}
+
 static ssize_t umbra_read(int fd, void *buffer, size_t count) {
     if (!umbra_owns(fd)) {
         return read(fd, buffer, count);
     }
     int failed = 0;
-    long value =
-        umbra_trap(UMBRA_OP_READ, (long)fd, (long)buffer, (long)count, &failed);
+    long value;
+    if (!umbra_slot_read(fd, buffer, count, &value, &failed))
+        value = umbra_trap(UMBRA_OP_READ, (long)fd, (long)buffer, (long)count, &failed);
     return (ssize_t)umbra_finish(value, failed);
 }
 

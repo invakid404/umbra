@@ -73,6 +73,11 @@ static void on_signal(int s) {
 }
 static void on_exit_signal(int s) { (void)s; _exit(6); }
 static void on_child(int s) { (void)s; hits++; }
+static void *departs(void *x) {
+    (void)x;
+    while (getpriority(PRIO_PROCESS, 0) < 19) sched_yield();
+    _exit(9);
+}
 static int launch(const char *mode) {
     char *a[] = {(char *)self, (char *)mode, (char *)file, 0};
     pid_t p;
@@ -208,7 +213,14 @@ int main(int c, char **v) {
         child = fork();
         if (!child) { close(p[1]); close(q[1]); until_closed(p[0]); _exit(7); }
         pid_t other = 0;
-        if (notice && !(other = fork())) { close(p[1]); close(q[1]); until_closed(q[0]); _exit(8); }
+        if (notice && !(other = fork())) {
+            close(p[1]);
+            close(q[1]);
+            /* With a fourth argument, a test build says when to end. */
+            while (c > 3 && getpriority(PRIO_PROCESS, 0) < 19) sched_yield();
+            until_closed(q[0]);
+            _exit(8);
+        }
         CHECK(!pthread_create(&t[0], 0, waiter, 0));
         some(fd, 100, &at);
         if (notice) {
@@ -288,7 +300,7 @@ int main(int c, char **v) {
         int d = dup(0), p[2], o = open(file, O_RDONLY);
         CHECK(!pipe(p));
         SAY("numbers open=%d dup=%d pipe=%d,%d next=%d\n", fd, d, p[0], p[1], o);
-        for (int i = 3; i < 4096; i++) if (i != fd) close(i);
+        for (int i = 3; i < 64; i++) close(i);
         some(fd, 5, &at);
         int high = dup2(0, 4095);
         some(fd, 5, &at);
@@ -315,6 +327,11 @@ int main(int c, char **v) {
         ssize_t n = read(fd, p, page + 78);
         SAY("lost n=%zd errno=%d prefix=%d position=%lld\n", n, n < 0 ? errno : 0, memcmp(p, want, page),
             (long long)lseek(fd, 0, SEEK_CUR));
+    } else if (!strcmp(m, "departed")) {
+        /* The test build releases the exit once this read is accepted. */
+        CHECK(!pthread_create(&t[0], 0, departs, 0));
+        some(fd, 1, &at);
+        return 93;
     } else if (!strcmp(m, "hole")) {
         size_t page = getpagesize();
         unsigned char *p = mmap(0, 2 * page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);

@@ -130,6 +130,8 @@ pub struct Rsp {
     pub(crate) non_read_writes: u64,
     /// Values set aside after the stop handler's read, with the write count then.
     pub(crate) set_aside: Option<(StopRegisters, u64)>,
+    /// The read channel's bell, watched only while waiting for a stop.
+    pub(crate) channel_service: Option<std::sync::Arc<crate::channel::Service>>,
     ownership: Option<umbra_platform::shutdown::Reservation>,
     /// Debug aid: distinguishes concurrent connections in UMBRA_RSP_LOG output.
     pub id: u32,
@@ -490,6 +492,7 @@ impl Rsp {
             stop_registers: None,
             non_read_writes: 0,
             set_aside: None,
+            channel_service: None,
             ownership,
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             stream,
@@ -591,6 +594,22 @@ impl Rsp {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: match &self.channel_service {
+                        Some(service)
+                            if event == libc::POLLIN
+                                && !self.request_active
+                                && !self.teardown
+                                && !finish_frame
+                                && self.interrupt.is_none() =>
+                        {
+                            service.fd()
+                        }
+                        _ => -1,
+                    },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
             // Re-read a managed cutoff while blocked: an independent Start
             // can shorten it without making the debugger socket readable.
@@ -618,7 +637,7 @@ impl Rsp {
                     }
                     1
                 } else {
-                    unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) }
+                    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, millis) }
                 }
             };
             if rc < 0 {
@@ -638,6 +657,10 @@ impl Rsp {
                     return Ok(false);
                 }
                 return Ok(true);
+            }
+            // No stop to read, and a reader has published.
+            if fds[2].revents != 0 {
+                return Ok(false);
             }
         }
     }
@@ -1211,6 +1234,7 @@ impl Rsp {
             stop_registers: None,
             non_read_writes: 0,
             set_aside: None,
+            channel_service: None,
             ownership: None,
             id: 0,
             stream,
@@ -2036,6 +2060,7 @@ mod poll_bound_tests {
             stop_registers: None,
             non_read_writes: 0,
             set_aside: None,
+            channel_service: None,
             ownership: None,
             id: 0,
             stream,
@@ -2101,6 +2126,7 @@ mod early_packet_test {
             stop_registers: None,
             non_read_writes: 0,
             set_aside: None,
+            channel_service: None,
             ownership: None,
             id: 0,
             stream,

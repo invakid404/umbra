@@ -319,6 +319,8 @@ impl Session {
                 "park: wrong owner before edits or parked call changed",
             ));
         }
+        #[cfg(feature = "read-path-witness")]
+        super::read_case::waiter("woken");
         if let Some(first) = routed {
             if thread.0.generation != self.id.0.generation
                 || !self.breaks.contains_key(&wait.call[0])
@@ -357,6 +359,8 @@ impl Session {
         let regs = self.regs(thread)?;
         self.validate_park(thread, &regs)?;
         self.parked.get_mut(&thread).unwrap().notify = false;
+        #[cfg(feature = "read-path-witness")]
+        super::read_case::waiter("notified");
         self.query_child_action(thread)
     }
 

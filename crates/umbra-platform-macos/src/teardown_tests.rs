@@ -58,6 +58,7 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             rsp,
             twin: PathBuf::new(),
             interposer: None,
+            channel: None,
             spawn: None,
             breaks: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "breaks"),
             pending: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "pending"),
@@ -5229,6 +5230,7 @@ pub(super) mod routed {
         let mut s = session(std::process::id() as i32, Rsp::test_on_stream(stream));
         s.registers.extend(floor_layout());
         s.stopped = true;
+        s.rsp.channel_service = b.read_service();
         b.sessions.push(s);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let section = b.sessions[0]
@@ -5425,7 +5427,9 @@ pub(super) mod routed {
         });
         let source = include_str!("native.rs");
         let product = source.split("\nmod tests {").next().unwrap();
+        // The attach requests start no program that has a channel.
         let sends = product.matches("rsp.send(").count()
+            - product.matches("rsp.send(&format!(\"vAttach").count()
             + product.matches(".send(&format!(\"vCont").count();
         assert_eq!(
             sends, 1,
@@ -5490,6 +5494,7 @@ pub(super) mod routed {
             r.publish(1, &mut out[1]);
             r.status(2).store(1, Ordering::SeqCst);
             b.stop(0, "W00".into(), false).unwrap();
+            b.events.clear();
             let status = |i| r.status(i).load(Ordering::SeqCst);
             assert_eq!(r.header(0).load(Ordering::SeqCst), 2, "routed: still open");
             assert_eq!(status(0), ACCEPTED, "routed: accepted work was changed");
@@ -5516,6 +5521,7 @@ pub(super) mod routed {
     }
 
     /// Every failing setup step leaves the original control block and no descriptor.
+    #[cfg(feature = "read-path-witness")]
     #[test]
     fn read_channel_partial_setup() {
         let files = open_files();
@@ -5560,6 +5566,10 @@ pub(super) mod routed {
                 }
                 b.sessions[0].exec_generation += 1;
                 if before_copy {
+                    assert_eq!(
+                        b.copyout_read(task, buffer, &[7; 8]).unwrap(),
+                        ReadCopy::Exited
+                    );
                     assert!(b.copyout_memory(task, buffer, &[7; 8]).is_err());
                     assert!(b.write_memory(task, buffer, &[7; 8]).is_err());
                 }

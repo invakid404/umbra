@@ -1072,7 +1072,9 @@ fn routed_channel_parked_wait() {
     assert!(r.total("served-while-parked") > 0);
     assert_eq!(r.total("stopped"), 0);
     assert_eq!((r.total("notified"), r.total("woken")), (0, 1));
-    let r = read_same(&["notice"], "notice").unwrap();
+    let native = read_run(&["notice"], false, "").unwrap();
+    let r = read_run(&["notice", "held"], true, "notice").unwrap();
+    assert_eq!((&r.lines, r.code), (&native.lines, Some(0)), "{}", r.stderr);
     assert_eq!(
         r.total("handler-with-request"),
         1,
@@ -1245,17 +1247,13 @@ fn routed_channel_lost_destination() {
     );
     assert_eq!((r.code, r.total("lost")), (Some(0), 1), "{}", r.stderr);
     r.paths(1, 0);
-    let r = read_run(&["leaf", "15"], true, "departed").unwrap();
+    let r = read_run(&["departed"], true, "departed").unwrap();
     assert_eq!(
-        (r.total("departed"), r.total("stopped")),
-        (1, 0),
+        (r.total("departed"), r.total("served"), r.total("stopped")),
+        (1, 0, 0),
         "{}",
         r.stderr
     );
-    assert!(
-        r.stderr.contains("finished: Some(Signal(9))"),
-        "{}",
-        r.stderr
-    );
+    assert_eq!(r.code, Some(9), "{}", r.stderr);
     println!("routed: routed_channel_lost_destination checked=1");
 }

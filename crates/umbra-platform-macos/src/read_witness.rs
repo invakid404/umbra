@@ -31,6 +31,29 @@ pub(crate) fn add(image: Image, name: &str, by: u64) {
             .or_default() += by
     });
 }
+/// The order the run asked for, if any.
+pub(crate) fn case() -> &'static str {
+    static CASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    #[cfg(not(test))]
+    return CASE.get_or_init(|| std::env::var("UMBRA_READ_PATH_CASE").unwrap_or_default());
+    // The library cases set it for one test at a time.
+    #[cfg(test)]
+    {
+        let _ = &CASE;
+        std::env::var("UMBRA_READ_PATH_CASE")
+            .unwrap_or_default()
+            .leak()
+    }
+}
+/// True once in a run, for the case's single forced step.
+pub(crate) fn once() -> bool {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    !DONE.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+/// One count over every image.
+pub(crate) fn get(name: &str) -> u64 {
+    with(|c| c.images.values().filter_map(|i| i.get(name)).sum())
+}
 /// The helper reported a sequential read's call site.
 pub(crate) fn stopped(image: Image) {
     add(image, "stopped", 1);
