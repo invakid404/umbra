@@ -8,6 +8,8 @@
 //! exactly. Nothing here touches the filesystem or installs a policy: this module
 //! validates *representation*, preparation validates the run binding, and the
 //! platform backend owns installation.
+//! All modes share the certificate database counter grant. The counter is
+//! system-wide shared memory, independent of the run's file write root.
 
 use umbra_core::{
     BytePath, ErrorKind, Result, SandboxProfile, UmbraError, MAX_SANDBOX_PROFILE_BYTES,

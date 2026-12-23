@@ -644,6 +644,12 @@ separators, control characters and non-UTF-8 bytes, and escapes quotes and
 backslashes. The module is pure: it validates representation only. Preparation
 resolves the run root first, because Seatbelt matches `subpath` against resolved
 paths. Installation belongs to the platform backend.
+
+In every mode the program and its children can read, create and write one
+POSIX shared memory object, `com.apple.AppleDatabaseChanged`. The certificate
+framework checks it to avoid rereading an unchanged database. The counter is
+system-wide, outside the store, and can outlast a run. The profile grants no
+removal right and no access to other shared memory names.
 <!-- /memoria:section -->
 
 <!-- memoria:section id="base" files="src/base.rs" -->
