@@ -235,13 +235,20 @@ pub(super) fn spawn_environment(
     mut room: usize,
     deadline: Instant,
 ) -> Option<Vec<Vec<u8>>> {
+    check_time(deadline).ok()?;
     let mut first = [0; 8];
     if args == 0 || memory.read(args, &mut first).is_err() || first == [0; 8] {
         return None;
     }
-    let mut vars = vector(memory, env, &mut room, deadline).ok()?;
+    let vars = vector(memory, env, &mut room, deadline).ok()?;
     // The last read can end after the deadline.
-    check_time(deadline).ok()?;
+    add_setting(vars, check_time(deadline), lib)
+}
+
+/// The list with the setting added, if it was read in time and has no entry of
+/// that name.
+fn add_setting(mut vars: Vec<Vec<u8>>, in_time: Result<()>, lib: &Path) -> Option<Vec<Vec<u8>>> {
+    in_time.ok()?;
     let mut entry = format!("{}=", interpose::INSERT_VARIABLE).into_bytes();
     if vars.iter().any(|var| var.starts_with(&entry)) {
         return None;
@@ -668,19 +675,6 @@ mod tests {
         assert!(expand_at(&mut mem, 8, 0).is_err());
     }
 
-    /// Memory whose read of the word at `late` ends only after the deadline.
-    struct Late(Memory, u64, Instant);
-    impl TraceMemory for Late {
-        fn read(&mut self, address: u64, out: &mut [u8]) -> Result<()> {
-            if address == self.1 {
-                while Instant::now() < self.2 {
-                    std::thread::yield_now();
-                }
-            }
-            self.0.read(address, out)
-        }
-    }
-
     #[test]
     fn routed_spawn_env_lists() {
         const ARGS: u64 = 8;
@@ -703,9 +697,10 @@ mod tests {
             }
             Memory(bytes)
         };
-        let soon = || Instant::now() + Duration::from_secs(10);
+        // Over a century away: these cases do not depend on time.
+        let never = Instant::now() + Duration::from_secs(u32::MAX.into());
         let read = |entries: &[&[u8]], args| {
-            spawn_environment(&mut build(entries), (args, LIST), lib, 1024, soon())
+            spawn_environment(&mut build(entries), (args, LIST), lib, 1024, never)
         };
         for entries in [
             &[][..],
@@ -716,25 +711,31 @@ mod tests {
         ] {
             let mut expected: Vec<Vec<u8>> = entries.iter().map(|e| e.to_vec()).collect();
             expected.push(setting.clone());
+            println!("routed: list of {} gets the setting", entries.len());
             assert_eq!(read(entries, ARGS), Some(expected));
         }
+        println!("routed: list with the setting is left alone");
         assert_eq!(read(&[b"A=1".as_slice(), &setting, b"B=2"], ARGS), None);
         // Null, empty and unreadable arguments.
         for args in [0, LIST + 8, 1 << 20] {
+            println!("routed: arguments at {args} leave the list alone");
             assert_eq!(read(&[b"A=1"], args), None);
         }
         // Arguments longer than the room do not count against it.
+        println!("routed: long arguments take no room");
         let mut memory = build(&[b"A=1"]);
         memory.0.resize(8192, 1);
         memory.0[ARGS as usize..ARGS as usize + 8].copy_from_slice(&4096u64.to_le_bytes());
-        assert!(spawn_environment(&mut memory, (ARGS, LIST), lib, 64, soon()).is_some());
-        // The list's terminator is its last read. It ends after the deadline.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut late = Late(build(&[b"A=1"]), LIST + 8, deadline);
-        assert_eq!(
-            spawn_environment(&mut late, (ARGS, LIST), lib, 1024, deadline),
-            None
-        );
+        assert!(spawn_environment(&mut memory, (ARGS, LIST), lib, 64, never).is_some());
+        // The time check after the last read decides whether the list is used.
+        let vars = vec![b"A=1".to_vec()];
+        println!("routed: list read in time gets the setting");
+        let expected = vec![b"A=1".to_vec(), setting];
+        assert_eq!(add_setting(vars.clone(), Ok(()), lib), Some(expected));
+        println!("routed: list read too late is dropped");
+        let spent = check_time(Instant::now());
+        assert!(spent.is_err());
+        assert_eq!(add_setting(vars, spent, lib), None);
         println!("routed: spawn-env-lists checked=1");
     }
 }
