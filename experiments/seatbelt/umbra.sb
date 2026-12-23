@@ -4,6 +4,10 @@
 
 ;; No read exclusions. Includes executable mappings and metadata reads.
 (allow file-read*)
+;; The certificate database uses this counter to detect changes.
+;; Mirror the system application profile for this name alone.
+(allow ipc-posix-shm-read-data ipc-posix-shm-write-create ipc-posix-shm-write-data
+    (ipc-posix-name "com.apple.AppleDatabaseChanged"))
 ;; The UMBRA_RUN_ROOT token below is a template placeholder, not policy syntax.
 ;; The supervisor replaces it with one complete, quoted Seatbelt literal naming the
 ;; opened run's own root binding (`<store>/<run-id>/root`). This grant never
