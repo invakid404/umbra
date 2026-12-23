@@ -20423,11 +20423,13 @@ fn routed_spawn_env_invalid() {
 }
 
 /// Lists around the size of the free tail pass unchanged with the setting
-/// present. Without it, one byte too many leaves the call as it was.
+/// present. Without it, a large list that fits gets the setting, and one byte
+/// too many leaves the call as it was.
 #[test]
 fn routed_spawn_env_region() {
     for (mode, files, ends) in [
         ("region", &["below", "at", "over"][..], false),
+        ("region-large", &["answer"], false),
         ("region-over", &["answer"], true),
     ] {
         if spawn_env_pair(mode, mode, files, ends, &[]).is_none() {

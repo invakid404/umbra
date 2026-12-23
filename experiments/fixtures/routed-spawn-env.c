@@ -194,6 +194,9 @@ static int run(const char *mode, const char *dir, const char *missing) {
         }
         return 0;
     }
+    // Half the tail is left over once the setting is added.
+    if (!strcmp(mode, "region-large"))
+        return launch((struct launch){"answer", (char *[]){padding(rest, -TAIL / 2), NULL}, dir, FLAGS}, 0);
     if (!strcmp(mode, "region-over"))
         return launch((struct launch){"answer", (char *[]){padding(rest, 1), NULL}, dir, FLAGS}, 0);
     if (!strcmp(mode, "lifetime")) {
