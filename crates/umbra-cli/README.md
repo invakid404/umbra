@@ -279,6 +279,11 @@ routed file reads, shared offsets and directory records. For bad buffers, a
 protected page gives native's errno 14 and position, and native's bytes with the
 exception named below, while a routed read into an unmapped page ends the run.
 
+The `routed_certificate_*` cases require a loopback fixture. They compare the
+certificate database counter open and each domain's certificate status and
+count with native answers on the same Mac. An unrelated shared memory name
+must still return `EPERM` under the profile.
+
 Its `routed_channel_*` cases check routed sequential reads by the path that
 answered them (#564): 15 cases over answers, 4 and 100 readers, return windows of
 the same and of another process, a held wait and its handler, a handler that waits

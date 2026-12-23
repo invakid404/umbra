@@ -82,6 +82,7 @@ operation or durability; inspect the recorded mount table.
 | System information | `sysctl-read` |
 | Mach lookups | Named system services listed explicitly in the profile, including `com.apple.system.opendirectoryd.libinfo` for user and group lookups |
 | Network | `network*`, permissive for M0 agent APIs, downloads, and debugger transport |
+| POSIX shared memory | Read, create and write `com.apple.AppleDatabaseChanged`, the certificate database change counter. No removal or other name. |
 | Everything else | Denied by default |
 
 The shared template grants devfs writes in both modes. It has no debugger

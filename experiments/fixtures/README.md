@@ -315,6 +315,14 @@ accepted inventory and matching Final, so the fixture remains compatible with
 the supervisor's pre-launch capability requirement. It accepts and drops the
 `launch-stdio-v1` descriptor payload before failed preparation.
 
+## Routed certificate answers
+
+`routed-certificates.c` links Security and CoreFoundation. `counter` opens
+the database change counter without changing its contents. `domains` reports
+the status and count for user, admin and system certificates. `other` requests
+a new, unrelated shared memory name. The CLI compares the first two cases with
+native answers and requires `EPERM` for the third under the launch profile.
+
 ## Routed descriptor calls
 
 The CLI's `routed_pace` tests compile `routed-descriptors.c` with `cc` on

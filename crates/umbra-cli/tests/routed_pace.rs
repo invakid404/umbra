@@ -82,6 +82,83 @@ fn registry(scratch: &Path, host: &str, port: u16) -> PathBuf {
     path
 }
 
+fn certificate_answers(case: &str) {
+    let Ok(target) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
+        assert!(std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none());
+        return;
+    };
+    let (host, port) = target.rsplit_once(':').unwrap();
+    assert_eq!(host, "127.0.0.1");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let program = root.join("certificates");
+    assert!(Command::new("cc")
+        .arg(repository().join("experiments/fixtures/routed-certificates.c"))
+        .args([
+            "-framework",
+            "Security",
+            "-framework",
+            "CoreFoundation",
+            "-o"
+        ])
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let answers = |cmd: &mut Command| {
+        let output = cmd.arg(case).output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<_> = stdout
+            .lines()
+            .filter(|l| l.starts_with("routed:"))
+            .map(str::to_owned)
+            .collect();
+        println!("routed: {case} {} {lines:?}", output.status);
+        assert!(output.status.success());
+        lines
+    };
+    let expected = if case == "other" {
+        vec!["routed: open -1 errno 1".to_owned()]
+    } else {
+        let native = answers(&mut Command::new(&program));
+        if case == "counter" {
+            assert_eq!(native, ["routed: open 0 errno 0"]);
+        } else {
+            assert_eq!(native.len(), 3);
+        }
+        native
+    };
+    let routed = answers(
+        Command::new(binaries().join("umbra"))
+            .args(["run", "--registry"])
+            .arg(registry(&root, host, port.parse().unwrap()))
+            .arg("--workspace")
+            .arg(workspace)
+            .arg("--state-dir")
+            .arg(root.join("state"))
+            .args(["--experimental", "--"])
+            .arg(program),
+    );
+    assert_eq!(routed, expected);
+}
+
+#[test]
+fn routed_certificate_counter() {
+    certificate_answers("counter");
+}
+
+#[test]
+fn routed_certificate_domains() {
+    certificate_answers("domains");
+}
+
+#[test]
+fn routed_certificate_other_name() {
+    certificate_answers("other");
+}
+
 fn compare(cases: &[&str], name: &str) {
     let Ok(target) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
         assert!(std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none());

@@ -789,11 +789,16 @@ same property.
 
 What this bounds is the *claim*: "filesystem operations issued through libc, or
 through the umbra interposer, are mediated" — not "all syscalls are mediated".
-What fail-closes host writes is the **kernel-enforced Seatbelt profile** this
+What fail-closes host file writes is the **kernel-enforced Seatbelt profile** this
 backend installs before the target's first instruction, never the interception.
 Closing the gap needs kernel-assisted whole-process syscall filtering, which is
 outside the accepted setup (Command Line Tools plus developer debugging
 authorization, and nothing else).
+
+The profile lets the program and its children read, create and write the
+system-wide certificate change counter `com.apple.AppleDatabaseChanged` in
+every mode. This shared memory object lives outside the run store. Changes
+are visible to other users of that object and can outlast the run.
 
 **Writable shared file mappings are unreachable in principle.** A store to a
 resident page is not a call of any kind, so neither a breakpoint nor an
