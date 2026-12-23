@@ -492,8 +492,8 @@ The M1 mechanisms named in the tracker spec are all present:
    ordinary routed exec makes this setting visible again. A packed spawn of a
    program that is not a script does the same on the 26B131 layout: the child's
    list and its pointers go in the free tail of the spawn region, after the
-   actions. An entry of that name, an unreadable list or one that does not fit
-   leaves the call as it was. Plain spawn still relies on the caller passing
+   actions. An entry of that name, an unreadable list, a spent lookup deadline
+   or a list that does not fit leaves the call as it was. Plain spawn still relies on the caller passing
    the setting (#586). A missing mapping stops the run.
    `LaunchPolicy::descriptor_limit` fences `RLIMIT_NOFILE` soft *and* hard before
    the exec. The library ships **inert** and is switched on by
