@@ -9715,12 +9715,7 @@ fn an_fstat_on_a_descriptor_umbra_never_issued_is_denied_rather_than_fatal() {
     assert!(!f.overlay.poisoned);
 }
 
-/// `routed_stat` describes the resolution that produced it and no other.
-///
-/// It is cleared at the head of every `resolve` beside `routed_descriptor`, so a
-/// later operation cannot pick up an earlier `fstat`'s metadata. Without this a
-/// caller reading it after the wrong operation would write a stale `struct stat`
-/// into a tracee that asked about something else entirely.
+/// File type bits do not affect ownership or mapping checks. Special bits stop first.
 #[test]
 fn routed_fchmod_authority() {
     let mut f = Fixture::build(
@@ -9730,19 +9725,55 @@ fn routed_fchmod_authority() {
             ..Setup::default()
         },
     );
-    let op = bind_chmod(&mut f);
+    let op = bind_chmod(&mut f, 0o755);
     let action = f.overlay.resolve(&f.process, &op);
     eprintln!("routed: non-owner fchmod {action:?}");
     if action.is_err() {
         eprintln!("routed: routed_fchmod_authority base failure observed");
     }
     assert_eq!(action.unwrap(), ResolvedAction::Deny(Errno(1)));
+    let FsOp::Fchmod { fd, .. } = op else {
+        unreachable!()
+    };
+    let tagged = FsOp::Fchmod { fd, mode: 0o100755 };
+    assert_eq!(
+        f.overlay.resolve(&f.process, &tagged).unwrap(),
+        ResolvedAction::Deny(Errno(1))
+    );
+    for bits in [0o4000, 0o2000, 0o1000, 0o7000] {
+        let op = FsOp::Fchmod {
+            fd,
+            mode: 0o100755 | bits,
+        };
+        let err = f.overlay.resolve(&f.process, &op).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::UnsupportedCapability);
+        assert!(err
+            .to_string()
+            .contains(&format!("fchmod special bits 0{bits:o}")));
+    }
     assert!(f.log.lock().unwrap().records.is_empty());
     assert!(!f.shadow_root.join("file").exists());
+
+    let mut mapped = positioned_fixture();
+    let fd = TracedFd(4096);
+    mapped
+        .overlay
+        .register_host_mapping(&mapped.process.fds[&fd], true, 0, 1)
+        .unwrap();
+    for mode in [0o755, 0o100755] {
+        let err = mapped
+            .overlay
+            .resolve(&mapped.process, &FsOp::Fchmod { fd, mode })
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::UnsupportedCapability);
+        assert_eq!(err.context, "shadow of shared mapped file");
+    }
+    assert!(mapped.log.lock().unwrap().records.is_empty());
+    assert!(!mapped.shadow_root.join("seed").exists());
     eprintln!("routed: routed_fchmod_authority verified");
 }
 
-fn bind_chmod(f: &mut Fixture) -> FsOp {
+fn bind_chmod(f: &mut Fixture, mode: u32) -> FsOp {
     let fd = TracedFd(4096);
     let (stat, _) = f.overlay.lookup(&root(b"file").unwrap()).unwrap();
     f.process.fds.insert(
@@ -9759,44 +9790,52 @@ fn bind_chmod(f: &mut Fixture) -> FsOp {
             offset: 4,
         },
     );
-    FsOp::Fchmod { fd, mode: 0o755 }
+    FsOp::Fchmod { fd, mode }
 }
 
 #[test]
 fn routed_fchmod_incomplete_prepare() {
-    let mut f = Fixture::new(&[(b"file", b"seed")]);
-    f.run(&open(
-        b"file",
-        OpenFlags {
-            write: true,
-            ..Default::default()
-        },
-    ));
-    let op = bind_chmod(&mut f);
-    let action = f.overlay.resolve(&f.process, &op);
-    eprintln!("routed: owner fchmod {action:?}");
-    if action.is_err() {
-        eprintln!("routed: routed_fchmod_incomplete_prepare base failure observed");
+    for (request, expected) in [(0o755, 0o755), (0o100600, 0o600)] {
+        let mut f = Fixture::new(&[(b"file", b"seed")]);
+        f.run(&open(
+            b"file",
+            OpenFlags {
+                write: true,
+                ..Default::default()
+            },
+        ));
+        let op = bind_chmod(&mut f, request);
+        let action = f.overlay.resolve(&f.process, &op);
+        eprintln!("routed: owner fchmod {action:?}");
+        if action.is_err() {
+            eprintln!("routed: routed_fchmod_incomplete_prepare base failure observed");
+        }
+        f.overlay
+            .prepare(OperationId(Uuid::new_v4()), &action.unwrap())
+            .unwrap();
+        let pending = inventory(&f.log.lock().unwrap().records);
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending[0].intent,
+            JournalIntent::Chmod { mode, .. } if mode == expected
+        ));
+        assert_poisoned_open(
+            reopen(|r| {
+                r.clean = false;
+                r.pending = pending;
+            }),
+            "interrupted fchmod",
+        );
     }
-    f.overlay
-        .prepare(OperationId(Uuid::new_v4()), &action.unwrap())
-        .unwrap();
-    let pending = inventory(&f.log.lock().unwrap().records);
-    assert_eq!(pending.len(), 1);
-    assert!(matches!(
-        pending[0].intent,
-        JournalIntent::Chmod { mode: 0o755, .. }
-    ));
-    assert_poisoned_open(
-        reopen(|r| {
-            r.clean = false;
-            r.pending = pending;
-        }),
-        "interrupted fchmod",
-    );
     eprintln!("routed: routed_fchmod_incomplete_prepare verified");
 }
 
+/// `routed_stat` describes the resolution that produced it and no other.
+///
+/// It is cleared at the head of every `resolve` beside `routed_descriptor`, so a
+/// later operation cannot pick up an earlier `fstat`'s metadata. Without this a
+/// caller reading it after the wrong operation would write a stale `struct stat`
+/// into a tracee that asked about something else entirely.
 #[test]
 fn routed_stat_does_not_survive_into_the_next_resolution() {
     let mut f = Fixture::new(&[(b"seed.txt", b"seed\n")]);

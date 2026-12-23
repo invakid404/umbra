@@ -6174,6 +6174,16 @@ fn routed_fchmod_entry() {
 }
 
 #[test]
+fn routed_fchmod_regular_tag() {
+    check_chmod("routed_fchmod_regular_tag", "chmod_regular_tag");
+}
+
+#[test]
+fn routed_fchmod_directory_tag() {
+    check_chmod("routed_fchmod_directory_tag", "chmod_directory_tag");
+}
+
+#[test]
 fn routed_fchmod_mode_limits() {
     check_chmod("routed_fchmod_mode_limits", "chmod_special");
 }
@@ -6194,9 +6204,11 @@ fn check_chmod(name: &str, case: &str) {
     let path = workspace.join("out.txt");
     let seed = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let existing = case != "chmod_new";
+    let tagged = matches!(case, "chmod_regular_tag" | "chmod_directory_tag");
+    let source_mode = if tagged { 0o600 } else { 0o644 };
     if existing {
         std::fs::write(&path, seed).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(source_mode)).unwrap();
     }
     let binary = if case == "chmod" {
         rust_fixture_binary(
@@ -6209,6 +6221,10 @@ fn check_chmod(name: &str, case: &str) {
     };
     let run = launch_seeded(root, &host, port, &binary, &[case], &[]);
     eprintln!("routed: {name} status {:?}: {}", run.status, run.stderr);
+    let refusal = "fchmod special bits are unsupported";
+    if tagged && run.status == Some(1) && run.stderr.contains(refusal) {
+        eprintln!("routed: {name} base failure observed: {refusal}");
+    }
     let shadow = shadow_path(&run);
     let mode = attributes_through_client(&host, port, &shadow).and_then(|a| a.mode);
     let stored = read_through_client(&host, port, &shadow);
@@ -6223,17 +6239,24 @@ fn check_chmod(name: &str, case: &str) {
     }
     assert_no_nfs_mount(&host, port, &[root], "after fchmod");
     assert_host_write_root_empty(&run);
-    assert_eq!(host_mode, existing.then_some(0o644));
+    assert_eq!(host_mode, existing.then_some(source_mode));
     assert_eq!(host_bytes.as_deref(), existing.then_some(seed.as_slice()));
     assert_eq!(stored.as_deref(), Some(seed.as_slice()));
     if case == "chmod_special" {
         assert_eq!(run.status, Some(1));
-        assert!(run.stderr.contains("fchmod special bits"));
+        assert!(run
+            .stderr
+            .contains("fchmod special bits 04000 are unsupported"));
         assert_eq!(mode, Some(0o744));
     } else {
         assert_eq!(run.child_exit(), 0);
         assert_eq!(run.status, Some(0));
-        assert_eq!(mode, Some(if case == "chmod" { 0o755 } else { 0o644 }));
+        let expected = match case {
+            "chmod" => 0o755,
+            "chmod_regular_tag" | "chmod_directory_tag" => 0o600,
+            _ => 0o644,
+        };
+        assert_eq!(mode, Some(expected));
         check_map_resume(&run);
     }
     eprintln!("routed: {name} verified");

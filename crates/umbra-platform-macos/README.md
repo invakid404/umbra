@@ -524,6 +524,7 @@ The M1 mechanisms named in the tracker spec are all present:
    `routed_fchmod_dispatch` checks that boundary with routing off and on.
    `routed_descriptor_entry_modes` checks the
    descriptor and mode decode and the refusal to decode raw syscall 124.
+   The overlay ignores the file type field (`0170000`) in the decoded mode.
    Kernel descriptors go to libc. The separate `fchmodat` limits are below.
    The armed library also routes public `getcwd` and public `flock` on routed
    descriptors, including low aliases. Shared and exclusive locks belong to
@@ -995,6 +996,8 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
   refusal covers the pathname operations. `fchownat` does execute. Public
   `fchmod` on a routed regular file sets ordinary permission bits in the
   run's store when the owner matches the supervisor's effective uid.
+  Both `0100600` and `040600` set `0600`. Special bits stop the run before
+  the owner check; the refusal names them in octal.
 
   `fchmodat` also refuses `AT_SYMLINK_NOFOLLOW_ANY` (0x800) before reading the
   path or constructing `Chmod`, including on paths without symlinks. Its flag

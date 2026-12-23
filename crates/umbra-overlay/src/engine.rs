@@ -3786,8 +3786,14 @@ impl Overlay {
                 if stat.kind != ObjectKind::File {
                     return Err(unsupported("fchmod requires a regular file"));
                 }
-                if mode & !0o777 != 0 {
-                    return Err(unsupported("fchmod special bits are unsupported"));
+                // Native fchmod ignores the file type in a copied st_mode.
+                // Plan the same permissions the journal and store must see.
+                let mode = mode & !0o170000;
+                let special = mode & !0o777;
+                if special != 0 {
+                    return Err(unsupported(&format!(
+                        "fchmod special bits 0{special:o} are unsupported"
+                    )));
                 }
                 // Use the same owner the descriptor's fstat reports. A
                 // read-only descriptor is enough to change an owned file.
@@ -3803,7 +3809,7 @@ impl Overlay {
                     }),
                     local_open: None,
                     action: action.clone(),
-                    operation: operation.clone(),
+                    operation: FsOp::Fchmod { fd: *fd, mode },
                     path,
                     destination: None,
                     mutation: true,
