@@ -71,6 +71,10 @@ pub(super) struct Vectors {
     env: Option<u64>,
 }
 impl Vectors {
+    #[cfg(test)]
+    pub(super) fn test(args: u64, env: Option<u64>) -> Self {
+        Self { args, env }
+    }
     pub(super) fn save(regs: &RegisterSet) -> Result<[u64; 4]> {
         Ok([get(regs, 1)?, get(regs, 2)?, get(regs, 3)?, get(regs, 4)?])
     }
@@ -218,17 +222,26 @@ fn ensure_insert(
 }
 
 /// A spawned child's environment: the caller's entries, then the interposer
-/// setting. `None` leaves the call as it is. That covers an entry of that name,
-/// whatever its value, and a list that is unreadable, larger than `room` or not
-/// read before the deadline. The kernel answers those.
+/// setting. `None` leaves the call as it is, and the kernel answers it. That
+/// covers an entry of the setting's name, whatever its value; a list that is
+/// null, unreadable or larger than `room`; an argument list that is null, empty
+/// or unreadable at its start; and lists not read before the deadline. Entries
+/// that are not `name=value` are passed on as they are, because the kernel takes
+/// them. The arguments take no part of `room`.
 pub(super) fn spawn_environment(
     memory: &mut dyn TraceMemory,
-    list: u64,
+    (args, env): (u64, u64),
     lib: &Path,
     mut room: usize,
     deadline: Instant,
 ) -> Option<Vec<Vec<u8>>> {
-    let mut vars = vector(memory, list, &mut room, deadline).ok()?;
+    let mut first = [0; 8];
+    if args == 0 || memory.read(args, &mut first).is_err() || first == [0; 8] {
+        return None;
+    }
+    let mut vars = vector(memory, env, &mut room, deadline).ok()?;
+    // The last read can end after the deadline.
+    check_time(deadline).ok()?;
     let mut entry = format!("{}=", interpose::INSERT_VARIABLE).into_bytes();
     if vars.iter().any(|var| var.starts_with(&entry)) {
         return None;
@@ -653,5 +666,75 @@ mod tests {
         assert!(expand_at(&mut mem, 8, 0).is_err());
         mem.0[8191] = 0;
         assert!(expand_at(&mut mem, 8, 0).is_err());
+    }
+
+    /// Memory whose read of the word at `late` ends only after the deadline.
+    struct Late(Memory, u64, Instant);
+    impl TraceMemory for Late {
+        fn read(&mut self, address: u64, out: &mut [u8]) -> Result<()> {
+            if address == self.1 {
+                while Instant::now() < self.2 {
+                    std::thread::yield_now();
+                }
+            }
+            self.0.read(address, out)
+        }
+    }
+
+    #[test]
+    fn routed_spawn_env_lists() {
+        const ARGS: u64 = 8;
+        const LIST: u64 = 64;
+        const TEXT: u64 = 512;
+        let lib = Path::new("/lib");
+        let setting = format!("{}=/lib", interpose::INSERT_VARIABLE).into_bytes();
+        // One argument at ARGS, then `entries` at LIST with their text.
+        let build = |entries: &[&[u8]]| {
+            let mut bytes = vec![0; 4096];
+            let mut put = |at: u64, value: &[u8]| {
+                bytes[at as usize..at as usize + value.len()].copy_from_slice(value)
+            };
+            put(ARGS, &TEXT.to_le_bytes());
+            let mut text = TEXT;
+            for (i, entry) in entries.iter().enumerate() {
+                put(LIST + 8 * i as u64, &text.to_le_bytes());
+                put(text, entry);
+                text += entry.len() as u64 + 1;
+            }
+            Memory(bytes)
+        };
+        let soon = || Instant::now() + Duration::from_secs(10);
+        let read = |entries: &[&[u8]], args| {
+            spawn_environment(&mut build(entries), (args, LIST), lib, 1024, soon())
+        };
+        for entries in [
+            &[][..],
+            &[b"SAME=1".as_slice(), b"SAME=2"],
+            &[b"EMPTY="],
+            &[b"PAIR=a=b="],
+            &[b"A=1".as_slice(), b"BROKEN", b"=value", b"", b"B=2"],
+        ] {
+            let mut expected: Vec<Vec<u8>> = entries.iter().map(|e| e.to_vec()).collect();
+            expected.push(setting.clone());
+            assert_eq!(read(entries, ARGS), Some(expected));
+        }
+        assert_eq!(read(&[b"A=1".as_slice(), &setting, b"B=2"], ARGS), None);
+        // Null, empty and unreadable arguments.
+        for args in [0, LIST + 8, 1 << 20] {
+            assert_eq!(read(&[b"A=1"], args), None);
+        }
+        // Arguments longer than the room do not count against it.
+        let mut memory = build(&[b"A=1"]);
+        memory.0.resize(8192, 1);
+        memory.0[ARGS as usize..ARGS as usize + 8].copy_from_slice(&4096u64.to_le_bytes());
+        assert!(spawn_environment(&mut memory, (ARGS, LIST), lib, 64, soon()).is_some());
+        // The list's terminator is its last read. It ends after the deadline.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut late = Late(build(&[b"A=1"]), LIST + 8, deadline);
+        assert_eq!(
+            spawn_environment(&mut late, (ARGS, LIST), lib, 1024, deadline),
+            None
+        );
+        println!("routed: spawn-env-lists checked=1");
     }
 }

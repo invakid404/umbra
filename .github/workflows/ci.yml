@@ -315,6 +315,12 @@ jobs:
             grep -Fq "test spawn::tests::pgroup_env_$case ... " "$log"
             test "$(grep -Fxc "routed: spawn-env-$case checked=1" "$log")" -eq 1
           done
+          log="$RUNNER_TEMP/spawn-env-lists.log"
+          cargo test -p umbra-platform-macos --lib routed_spawn_env_ -- --nocapture --test-threads=1 2>&1 | tee "$log"
+          for case in native::tests::routed_spawn_env_registers native::script::tests::routed_spawn_env_lists; do
+            grep -Fq "test $case ... " "$log"
+            test "$(grep -Fxc "routed: spawn-env-${case##*_} checked=1" "$log")" -eq 1
+          done
       - name: Check packed spawn session answers
         if: runner.os == 'macOS'
         run: cargo test -p umbra-platform-macos --lib spawn::tests::session_ -- --nocapture
