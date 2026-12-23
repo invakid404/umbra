@@ -118,6 +118,30 @@ mod tests {
     }
 
     #[test]
+    fn certificate_counter_is_the_only_profile_addition() {
+        use sha2::{Digest, Sha256};
+
+        let profile = render(&spec(b"/mnt/store/2f/root")).unwrap();
+        let source = std::str::from_utf8(profile.source()).unwrap();
+        let addition = concat!(
+            ";; The certificate database uses this counter to detect changes.\n",
+            ";; Mirror the system application profile for this name alone.\n",
+            "(allow ipc-posix-shm-read-data ipc-posix-shm-write-create ipc-posix-shm-write-data\n",
+            "    (ipc-posix-name \"com.apple.AppleDatabaseChanged\"))\n",
+        );
+        // Pin the original render, accepting at most one exact insertion.
+        let original = source.replacen(addition, "", 1);
+        let digest = Sha256::digest(original.as_bytes());
+        assert_eq!(
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            "ea1759b11d32d371f8c503d74607701f8c0640792330c626023739c757d22e78"
+        );
+    }
+
+    #[test]
     fn rendering_binds_writes_to_exactly_the_supplied_run_root() {
         let profile = render(&spec(b"/mnt/store/2f/root")).unwrap();
         let source = String::from_utf8(profile.source().to_vec()).unwrap();
