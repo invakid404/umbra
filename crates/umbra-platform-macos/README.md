@@ -361,8 +361,8 @@ Probe controls are listed under [Provider binary](#provider-binary).
   binary calls it before its handshake.
 - `spawn_profile_qualified()` answers whether this host's packed-spawn ABI is
   the qualified profile, by the exact predicate packed-spawn capture refuses
-  on. It is a read-only, `#[doc(hidden)]` seam for the userspace suite's
-  diagnostics. The positive userspace cases no longer turn profile refusal into
+  on. It is a read-only, `#[doc(hidden)]` seam that nothing in the workspace
+  calls now. The positive userspace cases no longer turn profile refusal into
   a passing alternate arm; the backend never calls this public seam.
 <!-- /memoria:section -->
 
@@ -487,14 +487,20 @@ The M1 mechanisms named in the tracker spec are all present:
    exists only with an explicit `Options::timeout_ms` (`native.rs::Watchdog`).
 9. **Userspace-routing interposer**: `interpose/umbra_interpose.c`, compiled
    universal (arm64 + arm64e) by `build.rs`, embedded in this binary and
-   published into the twin cache at launch. `LaunchPolicy::interpose` loads it
+   published at launch under `$HOME/Library/Caches/umbra/interpose`, or under
+   `interpose` in `twin_cache` when that is set. `LaunchPolicy::interpose` loads it
    into the target image through `DYLD_INSERT_LIBRARIES`. After a reset,
    ordinary routed exec makes this setting visible again. A packed spawn of a
    program that is not a script does the same on the 26B131 layout: the child's
    list and its pointers go in the free tail of the spawn region, after the
-   actions. An entry of that name, an unreadable list, a spent lookup deadline
-   or a list that does not fit leaves the call as it was. Plain spawn still relies on the caller passing
-   the setting (#586). A missing mapping stops the run.
+   actions. The call is left as it was if the environment list is null or
+   unreadable, has an entry of that name, or does not fit with the setting
+   added. The same holds if the argument list is null, empty or unreadable at
+   its start, or if the lookup deadline is spent before both are read. Entries
+   that are not `name=value` are passed on unchanged. On return the caller gets back
+   only the argument registers the spawn replaced. Plain spawn (no descriptor) of
+   a program that is not a script still relies on the caller passing the setting
+   (#586). A missing mapping stops the run.
    `LaunchPolicy::descriptor_limit` fences `RLIMIT_NOFILE` soft *and* hard before
    the exec. The library ships **inert** and is switched on by
    `Session::arm_interposer`, which writes its 40-byte `__DATA,__umbra_arm` control
@@ -655,7 +661,8 @@ The M1 mechanisms named in the tracker spec are all present:
       after confirmation or, if confirmation fails, with the warning below.
 
     The barrier accepts only these:
-    - a zombie with the tracee's attach-time start identity;
+    - a zombie with the tracee's attach-time start identity, unless launchd is
+      its parent;
     - a reap by this process, or by its traced parent;
     - a lookup finding no process at the pid, or a different process
       (`ReapedProven`, or `TracerReportedExit` when debugserver also reported
@@ -666,7 +673,7 @@ The M1 mechanisms named in the tracker spec are all present:
     refusal's teardown killed debugserver while it held the tracee, and in
     launchd's session the kernel's orphaned-process-group SIGHUP killed the
     supervisor. The bounds, the timeout warning and the residuals are under
-    `Request::Terminate` above.
+    `Request::Terminate` in [Provider binary](#provider-binary) below.
 
     Completed children now retire resources while their parent remains alive
     (#274). A stable slot keeps identity, parent/wait indices, exit status and
@@ -751,8 +758,10 @@ These rules keep the order the supervisor relies on:
   `release_requests` sends the other processes' requests to the stop path instead:
   their slots go from published to retired and are never accepted.
   Requests of the handler's own process stay, as its other threads are held (#242).
-- **`LiveSession::go` sends every packet that lets a process run.** It sets first
-  whether the image's readers may publish.
+- **`LiveSession::go` sends every packet that lets a process run once its image is
+  set up.** It sets first whether the image's readers may publish. While a fresh
+  image is set up, `run_to` and `run_to_dyld_notification` send their own
+  continue; that image has no slot page yet.
 - **Publication and retirement use compare-and-swap.** Close marks the page, then
   changes each waiting slot's word before waking that reader. A live reader whose
   read took effect gets one answer.
@@ -1052,13 +1061,13 @@ runs. Reads are answered from that metadata. Three ABI pieces make that work:
 - **Link loops.** `umbra_core::ErrorKind::SymlinkLoop` is a distinct kind, so a
   caller can tell loop exhaustion from a containment failure without reading an
   error message, and containment failures stay `InvalidPath`. The overlay's
-  overflow (`engine.rs:1022`) attaches `Errno(62)` to that kind and
+  overflow (in `Overlay::walk`) attaches `Errno(62)` to that kind and
   `Overlay::hidden_or` translates the pair into
   `Ok(ResolvedAction::Deny(Errno(62)))`. **Which paths that reaches is the
   whole of it.** A tracee whose operand resolves through `hidden_or` —
-  `chdir`'s own resolver at `engine.rs:2222`, `resolve`'s main operand
-  resolution at `:2594`, which is the ordinary `open`/`stat` route, and a
-  `rename`'s *destination* operand at `:2867`, which
+  `chdir`'s own resolver in `resolve_routed_chdir`, the main operand
+  resolution in `resolve_operation`, which is the ordinary `open`/`stat`
+  route, and a `rename`'s *destination* operand in the same function, which
   [#180](https://github.com/invakid404/umbra/issues/180) rewired from a bare
   `?` to that same translator — is answered `ELOOP` and continues:
   [#177](https://github.com/invakid404/umbra/issues/177) item (a). #180 stays
@@ -1067,8 +1076,8 @@ runs. Reads are answered from that metadata. Three ABI pieces make that work:
   link loop. The kind is still not itself a wired errno path: nothing in
   production maps it to a number, and the translation is gated on the kind while
   the errno supplies the value. Tracee errnos are produced by
-  `Ok(ResolvedAction::Deny(Errno(N)))` at the refusal site, per the idiom at
-  `engine.rs:2615`, `:2853` and `:3049`. The overlay's 40-expansion bound is
+  `Ok(ResolvedAction::Deny(Errno(N)))` at the refusal site, as in
+  `resolve_seek` and `resolve_routed_chdir`. The overlay's 40-expansion bound is
   unchanged. There is no fallback to native symlink traversal when logical
   resolution fails. Local native cwd calls are separate: lookup supplies only a
   candidate, and the kernel supplies their answer.
@@ -1330,8 +1339,10 @@ The separate `umbra-core/cost-witness` feature uses `UMBRA_COST_OBSERVER` and
 no output. Startup allocation hooks do not invoke that observer; managed
 snapshots run after worker readiness. Cost builds must not supply latency samples.
 
-The `managed-endpoint-probe` feature observes inherited descriptor identities
-at root and debugger pre-exec boundaries; it has no environment switch.
+The `managed-endpoint-probe` feature observes inherited socket identities just
+before the debugger's exec. It also lets tests inspect the sockets of the
+debugger, the held root and its children from outside. It has no environment
+switch.
 `managed-watch-probe` exposes test barriers around native process-watch
 registration. These support the `managed_cleanup` integration target, whose
 live cases require `UMBRA_INTEGRATION_REQUIRED=1` and debugger permission.
@@ -1452,8 +1463,8 @@ with `TerminationPolicy::Immediate`. Supervised closure then uses
 the provider process before recording completion.
 
 Termination first ends every fork child the platform has not enrolled yet
-(#205). A fork entry opens a return window: the platform writes a
-branch-to-self at the return gate, reserves the child's ledger slot and resumes
+(#205). A fork entry opens a return window: the platform reserves the child's ledger slot, writes a
+branch-to-self at the return gate and resumes
 the parent, and the child spins at that gate, running and untraced, until the
 parent's fork return is processed and enrolls it. A termination that comes
 first (another session's refused spawn) used to leave that child running after
@@ -1568,7 +1579,7 @@ an injected send error, and confirmation after the answering T05.
 If a routed attach request was fully written but its stop is still pending,
 teardown accepts one answering stop before or after `k`. Unsolicited and
 duplicate stops fail closed, except for one ignored interrupt race reply
-after kill authorization. At most one interrupt and two `k` packets
+after kill authorization. At most one interrupt and one `k` packet
 are permitted. Ordinary-work
 cancellation wakes a separate fd and hands the same RSP stream and incremental
 decoder to teardown; an incomplete outgoing frame fails closed.
@@ -1591,10 +1602,12 @@ and runs one post-kill barrier inside the 250 ms tracer reap:
   last resort for a debugserver that is hung rather than stopped (#205 R3); it
   can leave such a zombie, and `Terminate` fails rather than reporting success.
 
-Set `UMBRA_TEARDOWN_LOG` to log every session's barrier outcome (and any
+Set `UMBRA_TEARDOWN_LOG` to log every session's teardown report (and any
 `task_terminate` result other than success), or
-`UMBRA_RSP_LOG` to log sent packets and received bytes to stderr. Both are off
-when unset and enabled by any value. `UMBRA_DEBUGSERVER` overrides debugger
+`UMBRA_RSP_LOG` to log sent requests and received bytes to stderr. The second
+omits interrupts, acknowledgements and the teardown's `k`. Both are off
+when unset and enabled by any value. Ordered teardown always writes
+`tracee exit confirmed` to stderr when its barrier confirms. `UMBRA_DEBUGSERVER` overrides debugger
 discovery when `Options.debugserver` is absent; `HOME` supplies the default
 twin and interposer cache roots when `Options.twin_cache` is absent.
 
@@ -1982,7 +1995,8 @@ For routed runs use **Qualify routed parked waits** in the self-hosted
 helper waits for the platform to save each owner before releasing a sibling.
 The exec case inserts a stop during the sibling's pipe close. The peer tests
 check the resume packets, queued stops and shutdown. Each named case must run
-once and emit its `routed:` verification line. A page read stops nothing, so this
+once. Each except the `native::tests` cases and `expired_wake_after_drain`
+must also emit its `routed:` verification line. A page read stops nothing, so this
 platform prints one line when it is accepted and one when it is answered, each with
 the number of held waits. The single-thread control uses
 `SIGUSR2` to release the child after the session wait is set.
@@ -2278,8 +2292,8 @@ prefix the kernel reads — but the descriptor's length is not measurable from
 userspace and is only assumed to fit `SPAWN_BUFFER_BYTES`. Rather than assert
 remembered offsets, the test builds both buffers through the helpers the
 tracer uses and invokes `posix_spawn` directly, so the live kernel judges
-them. It needs no debugger, fixture or environment variable and runs anywhere
-the crate compiles. Mutation-checked in both directions: shrinking the
+them. It needs no debugger, fixture or environment variable and runs on
+any macOS arm64 host. Mutation-checked in both directions: shrinking the
 descriptor below the kernel's struct fails with `EINVAL`, and clearing the
 suspend flag fails on the marker the child then leaves behind. The marker
 command is exec'd directly rather than through a shell, so a temporary
@@ -2321,8 +2335,8 @@ gone. See the `reason:exec` branch in `src/native.rs`.
 `src/rsp.rs::tests::debugserver_reverse_connect_no_ack_handshake` spawns a
 real debugserver and asserts the negotiated `qHostInfo.ostype` is
 `macosx`, guarding the reverse-connect nonblocking-inheritance fix from
-regressing. It resolves the binary through the same `discover_debugserver`
-helper `connect` uses — `UMBRA_DEBUGSERVER` first, then the path below
+regressing. It resolves the binary through the same
+`discover_debugserver_owned` helper `connect` uses — `UMBRA_DEBUGSERVER` first, then the path below
 `xcode-select -p` — and checks that the resolved path is a file before
 connecting; missing tools print `SKIP` and return. Sharing that helper is
 what stops the test from skipping on a host where only the environment

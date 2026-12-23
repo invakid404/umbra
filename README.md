@@ -257,10 +257,12 @@ for the historical stall.
 Ordinary routed exec restores the interposer setting after an environment
 reset. So does a routed spawn of a program that is not a script, on the
 current macOS spawn layout, when the call has a descriptor (attributes or file
-actions), its environment has no entry of that name and the longer list fits.
-The new image can see the setting. Without a descriptor, a program that is not
-a script still needs its caller to pass it (#586); a missing interposer stops
-the run.
+actions) and the longer list fits. Its environment list must be non-null and
+readable within the lookup budget, and have no entry of the setting's name;
+other entries are passed on unchanged. Its argument list must not be null or
+empty. The new image can see the setting. Without a descriptor, a program that
+is not a script still needs its caller to pass it (#586); a missing interposer
+stops the run.
 
 The routed job compares native and routed spawn groups and sessions. It checks
 child cleanup even when a child leaves the run’s session. Dropping a stopped child's receipt must fail the count check even

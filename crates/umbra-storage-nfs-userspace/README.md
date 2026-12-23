@@ -1248,10 +1248,12 @@ setup and compile `experiments/fixtures/routed-spawn-env.c`. They cover spawns
 with a descriptor of a program that is not a script, on the 26B131 layout. When
 the list leaves the setting out, it is added at the end of the child's list, and
 the caller's own entries stay as they are. The call is left alone if the list
-has an entry of that name, is null or cannot be read, if the lookup budget is
-spent, or if the longer list does not fit after the file actions. `routed_spawn_env_lifetime` runs in
-the packed spawn completion step, because it needs
-`mutation-probe-spawn-lifecycle` in both the platform and the test build.
+has an entry of that name, is null or cannot be read, if the argument list is
+null, empty or cannot be read at its start, if the lookup budget is spent, or if
+the longer list does not fit after the file actions. `routed_spawn_env_lifetime` and `routed_spawn_env_overlap` run in the
+packed spawn completion step, because they need
+`mutation-probe-spawn-lifecycle` in both the platform and the test build. The
+second holds two spawns at once and compares both regions, added list included.
 
 The slate thread/fork/spawn tests also require `UMBRA_SLATE_EVIDENCE`, an absolute
 writable evidence directory, and so does
