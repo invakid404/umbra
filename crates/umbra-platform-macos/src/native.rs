@@ -3007,7 +3007,7 @@ impl Session {
     /// means, and its bound is exactly these images: a tracee that writes an
     /// `svc` into memory it allocated itself has no site here to breakpoint, and
     /// that syscall is not intercepted. That limit is architectural rather than an
-    /// oversight -- see `README.md` -- and what fail-closes host writes under it is
+    /// oversight -- see `README.md` -- and what fail-closes host file writes under it is
     /// the kernel-enforced Seatbelt profile, never this scan.
     fn install_image(&mut self, base: u64, scan_deadline: Instant, interposer: bool) -> Result<()> {
         #[cfg(feature = "test-native-cleanup-order")]
