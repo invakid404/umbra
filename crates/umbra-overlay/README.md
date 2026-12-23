@@ -309,9 +309,11 @@ new resolutions are blocked while a transaction is pending.
   shrug off and which used to end the whole run. `FsOp::Chmod`
   and `FsOp::Link` remain unimplemented at `resolve`.
 - Routed `FsOp::Fchmod` resolves the descriptor's name as `Write` does. A
-  missing descriptor gets `EBADF`. The regular file's `fstat` owner must
-  match the supervisor's effective uid or the caller gets `EPERM`. Special
-  bits and non-regular files stop the run. With the writer lease, `prepare`
+  missing descriptor gets `EBADF`. A non-regular file stops the run. On a
+  regular file the overlay ignores the file type bits (`0170000`) in the
+  request. Set-user-ID, set-group-ID or sticky bits stop the run with their
+  octal value. The `fstat` owner must match the supervisor's effective uid
+  or the caller gets `EPERM`. With the writer lease, `prepare`
   flushes `Chmod`, copies up if necessary, then asks the store to set and
   confirm the exact permission bits. An unfinished `Chmod` poisons recovery
   because the mode may already have changed.
@@ -1097,7 +1099,8 @@ one walk until a possible mutation. The tests check the next walk and its
 answers after copy-up, moves, replacement, removal and recreation.
 
 `cargo test -p umbra-overlay --lib routed_fchmod` requires `EPERM` without
-copy-up for a different owner and refuses recovery after an interrupted
+copy-up for a different owner with or without file type bits. It checks
+special bits before ownership and refuses recovery after an interrupted
 mode change. Both cases use the in-process storage fixture.
 
 `cargo test -p umbra-overlay --lib custody::cleanup_` uses local files and a

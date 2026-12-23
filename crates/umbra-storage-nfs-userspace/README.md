@@ -1073,8 +1073,10 @@ and bytes through host and effective userspace views. The separate pass-through
 fixture is a native-equivalence control, not evidence of pathname chmod support.
 
 Public `fchmod` on a routed regular file sets any mode from `0000` through
-`0777` exactly, without changing the open position. The run stops on special
-bits or a non-regular file. A different owner gets `EPERM`: the comparison
+`0777` exactly, without changing the open position. The overlay discards
+file type bits (`0170000`) before it records the change and asks the store
+to confirm it. A non-regular file stops the run, as do special bits
+(`0104755` reports `04000`). A different owner gets `EPERM`: the comparison
 uses the owner reported by routed `fstat` and the supervisor's effective uid.
 It assumes the child keeps that uid. As with `write`, the descriptor's name
 is resolved again. Unlinking and recreating the file can redirect the change
