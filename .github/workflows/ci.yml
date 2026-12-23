@@ -1943,6 +1943,20 @@ jobs:
           restore
           trap - EXIT
 
+      - name: Routed certificate database counter answers
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${UMBRA_NFS_RAW_FIXTURE:?}"
+          test "$UMBRA_INTEGRATION_REQUIRED" = 1
+          cargo build -p umbra-storage-nfs-userspace --features transport-raw --bins
+          for name in routed_certificate_counter routed_certificate_domains routed_certificate_other_name; do
+            log="$RUNNER_TEMP/$name.log"
+            cargo test -p umbra-cli --test routed_pace -- --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$log"
+            grep -Fq "test $name ..." "$log"
+            grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
+
       # The routed call floor (#545): each answered call's register reads and
       # exchanges with the platform's helper process, counted against a scripted
       # helper over Unix socket pairs, and each affected path compared with the
