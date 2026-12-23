@@ -894,6 +894,8 @@ struct SpawnInFlight {
     plan: SpawnPlan,
     authorization: Option<SpawnAuthorization>,
     argv: Option<script::Vectors>,
+    /// The child's list with the interposer setting added, if it gets one.
+    environment: Option<Vec<Vec<u8>>>,
     original: RegisterSet,
     returned: Option<RegisterSet>,
     caller_pid: u64,
@@ -3443,6 +3445,7 @@ impl MacosTraceBackend {
         regs: RegisterSet,
         twin: PathBuf,
         argv: Option<script::Vectors>,
+        deadline: Instant,
     ) -> Result<()> {
         let layout = self.spawn_profile.get(|| spawn_host::qualify().ok());
         let layout = layout.ok_or_else(|| unsupported("spawn ABI profile mismatch"))?;
@@ -3478,6 +3481,17 @@ impl MacosTraceBackend {
                 snapshot.actions.len()
             );
         }
+        // As for an ordinary exec, a routed child needs the setting back when
+        // the caller's new environment left it out.
+        let environment = match (
+            snapshot.environment_room(self.routed_group),
+            &self.interposer,
+        ) {
+            (Some(room), Some((lib, _, _))) if argv.is_none() => {
+                script::spawn_environment(&mut &*s.task, get(&regs, 4)?, lib, room, deadline)
+            }
+            _ => None,
+        };
         let plan = SpawnPlan {
             digest: spawn_host::digest(&snapshot.canonical_plan()?)?,
             actions: snapshot.actions.clone(),
@@ -3533,6 +3547,7 @@ impl MacosTraceBackend {
             plan: plan.clone(),
             authorization: None,
             argv,
+            environment,
             original: regs,
             returned: None,
             caller_pid,
@@ -3601,12 +3616,18 @@ impl MacosTraceBackend {
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         crate::spawn_probe::region("allocated", pending.token, address, 0);
         // Store ownership before any write can fail.
-        let backing = pending.execution().backing(address)?;
+        let mut backing = pending.execution().backing(address)?;
         let check_directory = pending.directories.is_some();
         let pid_offset = pending.snapshot.layout().pid_offset;
         let mut regs = pending.original.clone();
         if let Some(argv) = pending.argv {
             argv.apply(&mut regs, 3)?;
+        }
+        if let Some(vars) = &pending.environment {
+            let image = pending.execution();
+            if let Some(list) = image.add_environment(&mut backing, address, vars) {
+                set(&mut regs, 4, list)?;
+            }
         }
         let mut path = pending.twin.as_os_str().as_bytes().to_vec();
         path.push(0);
@@ -3806,7 +3827,7 @@ impl MacosTraceBackend {
                 }
             }
         }
-        if pending.argv.is_some() {
+        if pending.argv.is_some() || pending.environment.is_some() {
             script::Vectors::restore(&mut regs, script::Vectors::save(&pending.original)?)?;
         } else {
             set(&mut regs, 1, get(&pending.original, 1)?)?;
@@ -5699,7 +5720,7 @@ impl MacosTraceBackend {
         let number = get(&regs, 16)?;
         let slot = abi::path_slot(number)?;
         if number == 244 && get(&regs, 2)? != 0 {
-            return self.capture_spawn(index, thread, regs, twin, argv);
+            return self.capture_spawn(index, thread, regs, twin, argv, deadline);
         }
         let ordinary = number != 244 && argv.is_none() && self.routed_group;
         let s = &mut self.sessions[index];
@@ -9268,6 +9289,7 @@ mod tests {
         let mut parent = make();
         parent.spawn = Some(SpawnInFlight {
             argv: None,
+            environment: None,
             creation: None,
             token: barrier.token,
             snapshot,

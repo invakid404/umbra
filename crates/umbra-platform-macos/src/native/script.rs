@@ -217,6 +217,27 @@ fn ensure_insert(
     Ok(env_data)
 }
 
+/// A spawned child's environment: the caller's entries, then the interposer
+/// setting. `None` leaves the call as it is. That covers an entry of that name,
+/// whatever its value, and a list that is unreadable, larger than `room` or not
+/// read before the deadline. The kernel answers those.
+pub(super) fn spawn_environment(
+    memory: &mut dyn TraceMemory,
+    list: u64,
+    lib: &Path,
+    mut room: usize,
+    deadline: Instant,
+) -> Option<Vec<Vec<u8>>> {
+    let mut vars = vector(memory, list, &mut room, deadline).ok()?;
+    let mut entry = format!("{}=", interpose::INSERT_VARIABLE).into_bytes();
+    if vars.iter().any(|var| var.starts_with(&entry)) {
+        return None;
+    }
+    entry.extend_from_slice(lib.as_os_str().as_bytes());
+    vars.push(entry);
+    Some(vars)
+}
+
 // Only ordinary routed exec reaches here. Leave unreadable vectors to the
 // kernel; a spent lookup budget, however, must still stop the run.
 pub(super) fn ordinary(

@@ -279,6 +279,42 @@ impl Snapshot {
         }
         Ok(bytes)
     }
+
+    /// Where the bytes after the actions start. Aligned for pointers, because
+    /// the action offset, header and stride all are.
+    fn free_tail(&self) -> usize {
+        self.layout.action_offset + self.action_bytes.len()
+    }
+
+    /// The room for a child's environment, in a routed run with the current
+    /// layout only.
+    pub fn environment_room(&self, routed: bool) -> Option<usize> {
+        (routed && self.layout.id == CURRENT.id)
+            .then(|| self.layout.region_bytes - self.free_tail())
+    }
+
+    /// Put `vars` and their pointer table in the free tail of `backing` and
+    /// return the table's address, or change nothing if they do not fit.
+    pub fn add_environment(
+        &self,
+        backing: &mut [u8],
+        address: u64,
+        vars: &[Vec<u8>],
+    ) -> Option<u64> {
+        let table = self.free_tail();
+        let mut text = table + 8 * (vars.len() + 1);
+        if text + vars.iter().map(|var| var.len() + 1).sum::<usize>() > backing.len() {
+            return None;
+        }
+        // The backing is zero here, so the terminators are already in place.
+        for (index, var) in vars.iter().enumerate() {
+            let slot = table + 8 * index;
+            backing[slot..slot + 8].copy_from_slice(&(address + text as u64).to_le_bytes());
+            backing[text..text + var.len()].copy_from_slice(var);
+            text += var.len() + 1;
+        }
+        Some(address + table as u64)
+    }
 }
 
 fn malformed() -> umbra_core::UmbraError {
@@ -605,6 +641,64 @@ mod tests {
                 assert_eq!(snapshot.attributes, expected);
             }
         }
+    }
+
+    #[test]
+    fn pgroup_env_layout() {
+        use umbra_core::PersistencePolicy::{LocalDevelopment, NfsClientFsync};
+        for layout in [&LEGACY, &CURRENT] {
+            for (policy, interpose) in [
+                (LocalDevelopment, false),
+                (LocalDevelopment, true),
+                (NfsClientFsync, false),
+                (NfsClientFsync, true),
+            ] {
+                let routed = routed_group(policy, interpose);
+                let local = local_development(policy, interpose);
+                let snapshot = mode_request(routed, layout, local, 0x4004, 0, None).unwrap();
+                let room = snapshot.environment_room(routed);
+                println!("routed: {} {policy:?} {interpose} {room:?}", layout.id);
+                let gets_entry = layout == &CURRENT && routed;
+                assert_eq!(room, gets_entry.then_some(REGION_BYTES - ACTION_OFFSET));
+            }
+        }
+        println!("routed: spawn-env-layout checked=1");
+    }
+
+    #[test]
+    fn pgroup_env_bounds() {
+        let base = 0x100000;
+        for count in [4, MAX_ACTIONS] {
+            let mut snapshot = actions(&action_plan(&vec![(2, 4, 1); count])).unwrap();
+            snapshot.layout = &CURRENT;
+            let plain = snapshot.backing(base).unwrap();
+            let table = ACTION_OFFSET + 8 + count * ACTION_STRIDE;
+            let room = snapshot.environment_room(true).unwrap();
+            assert_eq!(room, REGION_BYTES - table);
+            // Three pointers and two terminators; the second entry fills up.
+            let first = b"A=b=c".to_vec();
+            let exact = room - 3 * 8 - 2 - first.len();
+            for (len, fits) in [(exact - 1, true), (exact, true), (exact + 1, false)] {
+                let vars = [first.clone(), vec![b'x'; len]];
+                let mut backing = plain.clone();
+                let list = snapshot.add_environment(&mut backing, base, &vars);
+                println!("routed: actions={count} length={len} list={list:?}");
+                assert_eq!(list, fits.then_some(base + table as u64));
+                if !fits {
+                    assert_eq!(backing, plain);
+                    continue;
+                }
+                assert_eq!(backing.len(), REGION_BYTES);
+                assert_eq!(backing[..table], plain[..table]);
+                for (index, var) in vars.iter().enumerate() {
+                    let at = (u64_at(&backing, table + 8 * index) - base) as usize;
+                    assert_eq!(&backing[at..at + var.len()], var);
+                    assert_eq!(backing[at + var.len()], 0);
+                }
+                assert_eq!(u64_at(&backing, table + 16), 0);
+            }
+        }
+        println!("routed: spawn-env-bounds checked=1");
     }
 
     #[test]

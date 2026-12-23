@@ -307,7 +307,14 @@ jobs:
         run: cargo test -p umbra-overlay -p umbra-supervisor -p umbra-platform-macos --lib chdir_ -- --nocapture
       - name: Check packed spawn process group answers
         if: runner.os == 'macOS'
-        run: cargo test -p umbra-platform-macos --lib spawn::tests::pgroup_ -- --nocapture
+        run: |
+          set -eo pipefail
+          log="$RUNNER_TEMP/spawn-pgroup.log"
+          cargo test -p umbra-platform-macos --lib spawn::tests::pgroup_ -- --nocapture --test-threads=1 2>&1 | tee "$log"
+          for case in layout bounds; do
+            grep -Fq "test spawn::tests::pgroup_env_$case ... " "$log"
+            test "$(grep -Fxc "routed: spawn-env-$case checked=1" "$log")" -eq 1
+          done
       - name: Check packed spawn session answers
         if: runner.os == 'macOS'
         run: cargo test -p umbra-platform-macos --lib spawn::tests::session_ -- --nocapture

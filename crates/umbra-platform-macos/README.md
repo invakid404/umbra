@@ -489,8 +489,12 @@ The M1 mechanisms named in the tracker spec are all present:
    universal (arm64 + arm64e) by `build.rs`, embedded in this binary and
    published into the twin cache at launch. `LaunchPolicy::interpose` loads it
    into the target image through `DYLD_INSERT_LIBRARIES`. After a reset,
-   ordinary routed exec makes this setting visible again. Plain and packed
-   spawn still rely on the caller passing it. A missing mapping stops the run.
+   ordinary routed exec makes this setting visible again. A packed spawn of a
+   program that is not a script does the same on the 26B131 layout: the child's
+   list and its pointers go in the free tail of the spawn region, after the
+   actions. An entry of that name, an unreadable list or one that does not fit
+   leaves the call as it was. Plain spawn still relies on the caller passing
+   the setting (#586). A missing mapping stops the run.
    `LaunchPolicy::descriptor_limit` fences `RLIMIT_NOFILE` soft *and* hard before
    the exec. The library ships **inert** and is switched on by
    `Session::arm_interposer`, which writes its 40-byte `__DATA,__umbra_arm` control
