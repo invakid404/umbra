@@ -2073,8 +2073,8 @@ jobs:
             grep -Fq "test routed_exec_env_$mode ... " "$proof"
             test "$(grep -Fxc "routed: exec-env-$mode checked=1" "$proof")" -eq 1
           done
-          for mode in drop entries keep actions invalid region expired; do
-            name="routed_spawn_env_$mode"
+          for mode in drop entries keep actions invalid region expired entry-no-equals entry-no-name entry-empty args-null args-empty; do
+            name="routed_spawn_env_${mode//-/_}"
             if [ "$mode" = drop ]; then name=routed_spawn_replaced_env; fi
             grep -Fq "test $name ... " "$proof"
             test "$(grep -Fxc "routed: spawn-env-$mode checked=1" "$proof")" -eq 1
@@ -2222,12 +2222,14 @@ jobs:
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
             --test userspace_run fix_243_completion_ -- --nocapture --test-threads=1
-          log="$RUNNER_TEMP/routed-spawn-env-lifetime.log"
-          cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
-            --test userspace_run routed_spawn_env_lifetime -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"
-          grep -Fq "test routed_spawn_env_lifetime ... " "$log"
-          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
-          test "$(grep -Fxc "routed: spawn-env-lifetime checked=1" "$log")" -eq 1
+          for case in lifetime overlap; do
+            log="$RUNNER_TEMP/routed-spawn-env-$case.log"
+            cargo test -p umbra-storage-nfs-userspace --features transport-raw,mutation-probe-spawn-lifecycle \
+              --test userspace_run "routed_spawn_env_$case" -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"
+            grep -Fq "test routed_spawn_env_$case ... " "$log"
+            grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+            test "$(grep -Fxc "routed: spawn-env-$case checked=1" "$log")" -eq 1
+          done
 
       - name: Packed spawn -- inserted child teardown triggers
         env:

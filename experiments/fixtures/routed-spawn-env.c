@@ -34,7 +34,8 @@ struct launch {
     short flags;
     int closed;     // Start with a DUP2 from a closed descriptor.
     int unreadable; // The list cannot be read back.
-    int nested;     // The child starts a child with the same list.
+    int nested;     // The child starts a child: 1 with the same list, 2 with its own.
+    int args;       // The child's arguments: 1 null, 2 none, 3 cannot be read.
 };
 
 static int has_setting(char **list) {
@@ -43,16 +44,17 @@ static int has_setting(char **list) {
     return 0;
 }
 
+// Without CLOEXEC_DEFAULT in its flags a call has attributes and no actions.
 // Returns 0 when the call answers `expected` and a started child succeeds.
 static int launch(struct launch l, int expected) {
     char group[32], flags[32], cwd[PATH_MAX];
-    int count = 0, p[3][2], extra[2], status = 0;
+    int count = 0, p[3][2], extra[2], status = 0, piped = l.flags & POSIX_SPAWN_CLOEXEC_DEFAULT;
     while (!l.unreadable && l.list && l.list[count]) count++;
     char **args = calloc(count + 11, sizeof *args), **before = calloc(count + 1, sizeof *before);
     if (!args || !before || !getcwd(cwd, sizeof cwd)) return 10;
     snprintf(group, sizeof group, "%d", getpgrp());
     snprintf(flags, sizeof flags, "%d", l.flags);
-    char *fixed[] = {(char *)self, "child", (char *)root, (char *)l.file, l.nested ? "1" : "0", flags, group,
+    char *fixed[] = {(char *)self, "child", (char *)root, (char *)l.file, l.nested == 2 ? "2" : l.nested ? "1" : "0", flags, group,
                      (char *)(l.dir ? l.dir : cwd), routed && !has_setting(l.unreadable ? NULL : l.list) ? setting : ""};
     memcpy(args, fixed, sizeof fixed);
     for (int i = 0; i < count; i++) {
@@ -68,7 +70,7 @@ static int launch(struct launch l, int expected) {
     if (l.dir && posix_spawn_file_actions_addchdir_np(&actions, l.dir)) return 11;
     for (int i = 0; i < 3; i++) {
         if (pipe(p[i]) || fcntl(p[i][0], F_SETFD, FD_CLOEXEC) || fcntl(p[i][1], F_SETFD, FD_CLOEXEC) ||
-            posix_spawn_file_actions_adddup2(&actions, p[i][i != 0], i)) return 12;
+            (piped && posix_spawn_file_actions_adddup2(&actions, p[i][i != 0], i))) return 12;
     }
     // Only CLOEXEC_DEFAULT keeps this descriptor from the child.
     if (pipe(extra) || dup2(extra[0], EXTRA_FD) != EXTRA_FD || close(extra[0]) || close(extra[1])) return 12;
@@ -78,19 +80,20 @@ static int launch(struct launch l, int expected) {
         posix_spawnattr_setsigdefault(&attr, &defaults) || posix_spawnattr_setflags(&attr, l.flags) ||
         write(p[0][1], "i", 1) != 1) return 13;
 
+    char *none[] = {NULL}, **sent[] = {args, NULL, none, (char **)8};
     pid_t pid = -1;
     errno = 0;
-    int answer = posix_spawn(&pid, self, &actions, &attr, args, l.list), error = errno;
+    int answer = posix_spawn(&pid, self, piped ? &actions : NULL, &attr, sent[l.args], l.list), error = errno;
     for (int i = 0; i < 3; i++) close(p[i][i != 0]);
     close(p[0][1]);
     if (!answer) {
         if (pid <= 0 || waitpid(pid, &status, 0) != pid) return 14;
         char out = 0, err = 0;
-        if (!status && (read(p[1][0], &out, 1) != 1 || out != 'o' || read(p[2][0], &err, 1) != 1 || err != 'e'))
+        if (!status && piped && (read(p[1][0], &out, 1) != 1 || out != 'o' || read(p[2][0], &err, 1) != 1 || err != 'e'))
             return 15;
     }
-    snprintf(answers + strlen(answers), sizeof answers - strlen(answers), "%s answer=%d errno=%d wait=%d\n",
-             l.file, answer, error, status);
+    snprintf(answers + strlen(answers), sizeof answers - strlen(answers), "%s answer=%d errno=%d wait=%d child id kept=%d\n",
+             l.file, answer, error, status, pid == -1);
     close(p[1][0]);
     close(p[2][0]);
     close(EXTRA_FD);
@@ -122,15 +125,45 @@ static int child(int argc, char **argv) {
     if (getpgrp() != (flags & POSIX_SPAWN_SETPGROUP ? getpid() : atoi(argv[6]))) return 34;
     struct sigaction action;
     if (sigaction(SIGPIPE, NULL, &action) || action.sa_handler != SIG_DFL) return 35;
-    if (fcntl(EXTRA_FD, F_GETFD) != -1 || errno != EBADF) return 36;
-    if (read(0, &c, 1) != 1 || c != 'i' || write(1, "o", 1) != 1 || write(2, "e", 1) != 1) return 37;
+    int piped = flags & POSIX_SPAWN_CLOEXEC_DEFAULT;
+    if (piped && (fcntl(EXTRA_FD, F_GETFD) != -1 || errno != EBADF)) return 36;
+    if (piped && (read(0, &c, 1) != 1 || c != 'i' || write(1, "o", 1) != 1 || write(2, "e", 1) != 1)) return 37;
     if (atoi(argv[4])) {
-        // Pass the same list again, without the restored entry.
-        return launch((struct launch){argv[3], argv + 9, argv[7], flags, 0, 0, 0}, 0);
+        // Pass the same list again, without the restored entry, or pass on
+        // this child's own environment as it is.
+        char **list = atoi(argv[4]) == 2 ? environ : argv + 9;
+        return launch((struct launch){argv[3], list, piped ? argv[7] : NULL, flags}, 0);
     }
     snprintf(path, sizeof path, "%s/%s", root, argv[3]);
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
     return fd < 0 || write(fd, "X", 1) != 1 || close(fd) ? 38 : 0;
+}
+
+// A child started without arguments finds its root in its environment.
+static int bare_child(void) {
+    char path[PATH_MAX], c;
+    const char *at = getenv("SPAWN_ROOT");
+    if (!at || read(0, &c, 1) != 1 || c != 'i' || write(1, "o", 1) != 1 || write(2, "e", 1) != 1) return 40;
+    snprintf(path, sizeof path, "%s/answer", at);
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    return fd < 0 || write(fd, "X", 1) != 1 || close(fd) ? 41 : 0;
+}
+
+// Two parents that start a child at the same time.
+static int overlap(char **list, const char *dir) {
+    const char *names[] = {"first", "second"};
+    pid_t parents[2];
+    int bad = 0;
+    for (int i = 0; i < 2; i++) {
+        if ((parents[i] = fork()) < 0) return 22;
+        if (!parents[i]) _exit(launch((struct launch){names[i], list, dir, FLAGS}, 0));
+    }
+    for (int i = 0; i < 2; i++) {
+        int status = 0;
+        if (waitpid(parents[i], &status, 0) != parents[i] || status) bad = 23;
+    }
+    snprintf(answers, sizeof answers, "overlap parents=2 bad=%d\n", bad);
+    return bad;
 }
 
 // An entry that brings `rest` bytes of list to `over` more than TAIL.
@@ -155,6 +188,9 @@ static int run(const char *mode, const char *dir, const char *missing) {
         if ((bad = launch((struct launch){"empty", empty, dir, FLAGS, .nested = 1}, 0))) return bad;
         if ((bad = launch((struct launch){"repeated", repeated, dir, FLAGS, .nested = 1}, 0))) return bad;
         if ((bad = launch((struct launch){"no-chdir", marker, NULL, FLAGS, .nested = 1}, 0))) return bad;
+        if ((bad = launch((struct launch){"inherits", marker, dir, FLAGS, .nested = 2}, 0))) return bad;
+        short plain = FLAGS & ~POSIX_SPAWN_CLOEXEC_DEFAULT;
+        if ((bad = launch((struct launch){"attributes", marker, NULL, plain, .nested = 1}, 0))) return bad;
         return launch((struct launch){"no-group", marker, dir, FLAGS & ~POSIX_SPAWN_SETPGROUP, .nested = 1}, 0);
     }
     if (!strncmp(mode, "keep-", 5)) {
@@ -184,8 +220,22 @@ static int run(const char *mode, const char *dir, const char *missing) {
         if ((bad = launch((struct launch){"table", (char **)8, dir, FLAGS, .unreadable = 1}, EFAULT))) return bad;
         if ((bad = launch((struct launch){"entry", entry, dir, FLAGS, .unreadable = 1}, EFAULT))) return bad;
         if ((bad = launch((struct launch){"open-end", open_end, dir, FLAGS, .unreadable = 1}, EFAULT))) return bad;
+        if ((bad = launch((struct launch){"arguments", marker, dir, FLAGS, .args = 3}, EFAULT))) return bad;
         return launch((struct launch){"answer", exact, dir, FLAGS}, 0);
     }
+    if (!strncmp(mode, "entry-", 6)) {
+        char *list[] = {"CASE_MARK=ok", "BROKEN", "LAST=1", NULL};
+        if (!strcmp(mode, "entry-no-name")) list[1] = "=value";
+        if (!strcmp(mode, "entry-empty")) list[1] = "";
+        return launch((struct launch){"answer", list, dir, FLAGS}, 0);
+    }
+    if (!strncmp(mode, "args-", 5)) {
+        char at[PATH_MAX + 16];
+        snprintf(at, sizeof at, "SPAWN_ROOT=%s", root);
+        int args = strcmp(mode, "args-null") ? 2 : 1;
+        return launch((struct launch){"answer", (char *[]){at, NULL}, dir, FLAGS, .args = args}, 0);
+    }
+    if (!strcmp(mode, "overlap")) return overlap(marker, dir);
     if (!strcmp(mode, "region")) {
         const char *names[] = {"below", "at", "over"};
         for (int over = -1; over <= 1; over++) {
@@ -210,6 +260,7 @@ static int run(const char *mode, const char *dir, const char *missing) {
 }
 
 int main(int argc, char **argv) {
+    if (!argc) return bare_child();
     if (argc < 4) return 2;
     const char *lib = getenv("DYLD_INSERT_LIBRARIES");
     snprintf(setting, sizeof setting, KEY "%s", lib ? lib : "");
@@ -223,7 +274,7 @@ int main(int argc, char **argv) {
     snprintf(missing, sizeof missing, "%s/missing", root);
     snprintf(path, sizeof path, "%s/parent", root);
     int bad = run(argv[1], dir, missing);
-    fprintf(stderr, "spawn-env %s step=%d\n%s", argv[1], bad, answers);
+    fprintf(stderr, "routed: spawn-env %s step=%d\n", argv[1], bad);
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
     size_t len = strlen(answers);
     if (fd < 0 || write(fd, answers, len) != (ssize_t)len || close(fd)) return 4;

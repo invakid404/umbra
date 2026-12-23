@@ -20305,12 +20305,13 @@ fn spawn_env_pair(
     mode: &str,
     files: &[&str],
     ends: bool,
-    settings: &[&str],
+    settings: &[(&str, &str)],
 ) -> Option<SlateRouted> {
     let mut sp = slate_spawn(&format!("spawn-env-{case}"))?;
     sp.helper = sp.program.canonicalize().unwrap();
-    for name in settings {
-        sp.provider_environment.push((name.to_string(), "1".into()));
+    for (name, value) in settings {
+        sp.provider_environment
+            .push((name.to_string(), value.to_string()));
     }
     routed_session_count();
     let (root, native) = slate_spawn_native(&sp, mode);
@@ -20380,7 +20381,14 @@ fn routed_spawn_replaced_env() {
 
 #[test]
 fn routed_spawn_env_entries() {
-    let files = ["empty", "repeated", "no-chdir", "no-group"];
+    let files = [
+        "empty",
+        "repeated",
+        "no-chdir",
+        "inherits",
+        "attributes",
+        "no-group",
+    ];
     if spawn_env_pair("entries", "entries", &files, false, &[]).is_some() {
         println!("routed: spawn-env-entries checked=1");
     }
@@ -20422,6 +20430,40 @@ fn routed_spawn_env_invalid() {
     println!("routed: spawn-env-invalid checked=1");
 }
 
+/// Lists the kernel takes as they are, so the native child runs. An entry that
+/// is not `name=value` reaches the child unchanged, before the setting. Without
+/// arguments the call is left alone (`ends`), and the run ends as without it.
+fn spawn_env_unusual(mode: &str, ends: bool) {
+    if spawn_env_pair(mode, mode, &["answer"], ends, &[]).is_some() {
+        println!("routed: spawn-env-{mode} checked=1");
+    }
+}
+
+#[test]
+fn routed_spawn_env_entry_no_equals() {
+    spawn_env_unusual("entry-no-equals", false);
+}
+
+#[test]
+fn routed_spawn_env_entry_no_name() {
+    spawn_env_unusual("entry-no-name", false);
+}
+
+#[test]
+fn routed_spawn_env_entry_empty() {
+    spawn_env_unusual("entry-empty", false);
+}
+
+#[test]
+fn routed_spawn_env_args_null() {
+    spawn_env_unusual("args-null", true);
+}
+
+#[test]
+fn routed_spawn_env_args_empty() {
+    spawn_env_unusual("args-empty", true);
+}
+
 /// Lists around the size of the free tail pass unchanged with the setting
 /// present. Without it, a large list that fits gets the setting, and one byte
 /// too many leaves the call as it was.
@@ -20442,7 +20484,7 @@ fn routed_spawn_env_region() {
 /// A spent lookup budget leaves the call as it was; it is not a new refusal.
 #[test]
 fn routed_spawn_env_expired() {
-    let expired = ["UMBRA_TEST_EXEC_LOOKUP_EXPIRED"];
+    let expired = [("UMBRA_TEST_EXEC_LOOKUP_EXPIRED", "1")];
     if let Some(r) = spawn_env_pair("expired", "drop", &["answer"], true, &expired) {
         assert!(!r.run.stderr.contains("script preparation timed out"));
         println!("routed: spawn-env-expired checked=1");
@@ -20454,7 +20496,7 @@ fn routed_spawn_env_expired() {
 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
 #[test]
 fn routed_spawn_env_lifetime() {
-    let trace = ["UMBRA_FIX_243_REGION_TRACE"];
+    let trace = [("UMBRA_FIX_243_REGION_TRACE", "1")];
     let Some(r) = spawn_env_pair("lifetime", "lifetime", &["answer", "keep"], false, &trace) else {
         return;
     };
@@ -20484,6 +20526,30 @@ fn routed_spawn_env_lifetime() {
         assert_eq!(events, &["allocated", "release-result", "mapping"]);
     }
     println!("routed: spawn-env-lifetime checked=1");
+}
+
+/// The overlap probe reads both held regions back and expects the added list.
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_spawn_env_overlap() {
+    let probe = [
+        ("UMBRA_FIX_243_REGION_TRACE", "1"),
+        ("UMBRA_FIX_243_OVERLAP_PARENTS", "2"),
+    ];
+    let files = ["first", "second"];
+    let Some(r) = spawn_env_pair("overlap", "overlap", &files, false, &probe) else {
+        return;
+    };
+    let verified = r
+        .run
+        .stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("spawn-region "))
+        .map(|json| serde_json::from_str::<serde_json::Value>(json).unwrap())
+        .filter(|region| region["event"] == "overlap-verified")
+        .count();
+    assert_eq!(verified, 2);
+    println!("routed: spawn-env-overlap checked=1");
 }
 
 #[cfg(feature = "test-routed-park")]
