@@ -60,7 +60,7 @@ umbra-agent = { path = "../umbra-agent" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "=0.2.192"
-rustix = { version = "=1.1.6", features = ["fs"] }
+rustix = { version = "=1.1.7", features = ["fs"] }
 umbra-isolation = { path = "../umbra-isolation" }
 
 [dev-dependencies]
