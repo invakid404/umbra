@@ -9715,12 +9715,7 @@ fn an_fstat_on_a_descriptor_umbra_never_issued_is_denied_rather_than_fatal() {
     assert!(!f.overlay.poisoned);
 }
 
-/// `routed_stat` describes the resolution that produced it and no other.
-///
-/// It is cleared at the head of every `resolve` beside `routed_descriptor`, so a
-/// later operation cannot pick up an earlier `fstat`'s metadata. Without this a
-/// caller reading it after the wrong operation would write a stale `struct stat`
-/// into a tracee that asked about something else entirely.
+/// File type bits do not affect ownership checks. Special bits stop before them.
 #[test]
 fn routed_fchmod_authority() {
     let mut f = Fixture::build(
@@ -9737,6 +9732,25 @@ fn routed_fchmod_authority() {
         eprintln!("routed: routed_fchmod_authority base failure observed");
     }
     assert_eq!(action.unwrap(), ResolvedAction::Deny(Errno(1)));
+    let FsOp::Fchmod { fd, .. } = op else {
+        unreachable!()
+    };
+    let tagged = FsOp::Fchmod { fd, mode: 0o100755 };
+    assert_eq!(
+        f.overlay.resolve(&f.process, &tagged).unwrap(),
+        ResolvedAction::Deny(Errno(1))
+    );
+    for bits in [0o4000, 0o2000, 0o1000, 0o7000] {
+        let op = FsOp::Fchmod {
+            fd,
+            mode: 0o100755 | bits,
+        };
+        let err = f.overlay.resolve(&f.process, &op).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::UnsupportedCapability);
+        assert!(err
+            .to_string()
+            .contains(&format!("fchmod special bits 0{bits:o}")));
+    }
     assert!(f.log.lock().unwrap().records.is_empty());
     assert!(!f.shadow_root.join("file").exists());
     eprintln!("routed: routed_fchmod_authority verified");

@@ -6,7 +6,8 @@
  * After a whiteout, the run must stop before END returns to the caller.
  * device_case() instead requires a kernel descriptor below the fence.
  * chmod_new and chmod_existing check fchmod, position and alias lifetime;
- * chmod_special must end the run before the call returns.
+ * chmod_special must end the run before the call returns. Both type tags
+ * must leave a regular file with just the requested permissions.
  *
  * Four calls still reach a kernel that cannot use a routed descriptor:
  * F_DUPFD, ftruncate, fsync and pwrite. Their shared reporting path checks
@@ -855,6 +856,8 @@ static int chmod_case(const char *case_name, const char *path) {
     CHECK(read(fd, buf, 32) == 0 && !fstat(fd, &st));
     mode_t before = st.st_mode & 07777;
     mode_t mode = !strcmp(case_name, "chmod_special") ? 04755 : 0644;
+    if (!strcmp(case_name, "chmod_regular_tag")) mode = 0100600;
+    if (!strcmp(case_name, "chmod_directory_tag")) mode = 040600;
     errno = 0;
     int rc = fchmod(fd, mode), saved = errno;
     CHECK(!fstat(fd, &st));
@@ -862,6 +865,12 @@ static int chmod_case(const char *case_name, const char *path) {
     dprintf(2, "routed: fchmod fd=%d request=%04o rc=%d errno=%d mode=%04o->%04o pos=%lld\n",
             fd, mode, rc, saved, before, st.st_mode & 07777, (long long)pos);
     if (rc) return saved;
+    if (mode & S_IFMT) {
+        CHECK(rc == 0 && saved == 0 && pos == 36);
+        CHECK(S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0600);
+        CHECK(!close(fd));
+        return 0;
+    }
     CHECK(pos == 36 && (st.st_mode & 07777) == mode);
     int alias = dup(fd);
     CHECK(alias >= 0 && !close(fd));
