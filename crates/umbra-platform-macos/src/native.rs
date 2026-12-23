@@ -894,6 +894,9 @@ struct SpawnInFlight {
     plan: SpawnPlan,
     authorization: Option<SpawnAuthorization>,
     argv: Option<script::Vectors>,
+    /// The child's list with the interposer setting added, if it gets one.
+    /// Once the call is armed, only a list that was installed is still here.
+    environment: Option<Vec<Vec<u8>>>,
     original: RegisterSet,
     returned: Option<RegisterSet>,
     caller_pid: u64,
@@ -926,6 +929,36 @@ impl SpawnInFlight {
         self.directories
             .as_ref()
             .map_or(&self.snapshot, |d| &d.image)
+    }
+
+    /// Put the longer list in `backing` and point the call at it. If it does
+    /// not fit, drop it: the call keeps the caller's list.
+    fn install_environment(
+        &mut self,
+        backing: &mut [u8],
+        address: u64,
+        regs: &mut RegisterSet,
+    ) -> Result<()> {
+        if let Some(vars) = &self.environment {
+            match self.execution().add_environment(backing, address, vars) {
+                Some(list) => set(regs, 4, list)?,
+                None => self.environment = None,
+            }
+        }
+        Ok(())
+    }
+
+    /// Put back the caller's argument registers this call replaced.
+    fn restore_arguments(&self, regs: &mut RegisterSet) -> Result<()> {
+        if self.argv.is_some() {
+            return script::Vectors::restore(regs, script::Vectors::save(&self.original)?);
+        }
+        set(regs, 1, get(&self.original, 1)?)?;
+        set(regs, 2, get(&self.original, 2)?)?;
+        if self.environment.is_some() {
+            set(regs, 4, get(&self.original, 4)?)?;
+        }
+        Ok(())
     }
 
     fn barrier(&self) -> SpawnBarrier {
@@ -3443,6 +3476,7 @@ impl MacosTraceBackend {
         regs: RegisterSet,
         twin: PathBuf,
         argv: Option<script::Vectors>,
+        deadline: Instant,
     ) -> Result<()> {
         let layout = self.spawn_profile.get(|| spawn_host::qualify().ok());
         let layout = layout.ok_or_else(|| unsupported("spawn ABI profile mismatch"))?;
@@ -3487,6 +3521,18 @@ impl MacosTraceBackend {
         if caller_pid != 0 && !s.task.writable_pid_slot(caller_pid) {
             return Err(unsupported("spawn invalid caller PID pointer"));
         }
+        // As for an ordinary exec, a routed child needs the setting back when
+        // the caller's new environment left it out.
+        let environment = match (
+            snapshot.environment_room(self.routed_group),
+            &self.interposer,
+        ) {
+            (Some(room), Some((lib, _, _))) if argv.is_none() => {
+                let lists = (get(&regs, 3)?, get(&regs, 4)?);
+                script::spawn_environment(&mut &*s.task, lists, lib, room, deadline)
+            }
+            _ => None,
+        };
         // Reserve queue and child-session capacity before the kernel can
         // create a child; attach adds no allocation for new token bookkeeping.
         let owner = s
@@ -3533,6 +3579,7 @@ impl MacosTraceBackend {
             plan: plan.clone(),
             authorization: None,
             argv,
+            environment,
             original: regs,
             returned: None,
             caller_pid,
@@ -3601,13 +3648,14 @@ impl MacosTraceBackend {
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         crate::spawn_probe::region("allocated", pending.token, address, 0);
         // Store ownership before any write can fail.
-        let backing = pending.execution().backing(address)?;
+        let mut backing = pending.execution().backing(address)?;
         let check_directory = pending.directories.is_some();
         let pid_offset = pending.snapshot.layout().pid_offset;
         let mut regs = pending.original.clone();
         if let Some(argv) = pending.argv {
             argv.apply(&mut regs, 3)?;
         }
+        pending.install_environment(&mut backing, address, &mut regs)?;
         let mut path = pending.twin.as_os_str().as_bytes().to_vec();
         path.push(0);
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -3661,7 +3709,10 @@ impl MacosTraceBackend {
             for (i, thread) in held {
                 let p = self.sessions[i].spawn.as_ref().unwrap();
                 let address = p.region.unwrap();
-                let expected = p.execution().backing(address)?;
+                let mut expected = p.execution().backing(address)?;
+                if let Some(vars) = &p.environment {
+                    p.execution().add_environment(&mut expected, address, vars);
+                }
                 let mut actual = vec![0; expected.len()];
                 self.sessions[i].task.read(address, &mut actual)?;
                 if actual != expected {
@@ -3806,12 +3857,7 @@ impl MacosTraceBackend {
                 }
             }
         }
-        if pending.argv.is_some() {
-            script::Vectors::restore(&mut regs, script::Vectors::save(&pending.original)?)?;
-        } else {
-            set(&mut regs, 1, get(&pending.original, 1)?)?;
-            set(&mut regs, 2, get(&pending.original, 2)?)?;
-        }
+        pending.restore_arguments(&mut regs)?;
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         if self.probe_spawn_completion(index, "register-commit")? {
             return Err(error("spawn", "injected final register commit failure"));
@@ -5699,7 +5745,7 @@ impl MacosTraceBackend {
         let number = get(&regs, 16)?;
         let slot = abi::path_slot(number)?;
         if number == 244 && get(&regs, 2)? != 0 {
-            return self.capture_spawn(index, thread, regs, twin, argv);
+            return self.capture_spawn(index, thread, regs, twin, argv, deadline);
         }
         let ordinary = number != 244 && argv.is_none() && self.routed_group;
         let s = &mut self.sessions[index];
@@ -9242,6 +9288,85 @@ mod tests {
             },
         )
     }
+    fn spawn_in_flight_fixture(
+        auth: umbra_core::SpawnAuthorization,
+        caller_pid: u64,
+    ) -> super::SpawnInFlight {
+        use super::*;
+        let descriptor = [0; spawn::DESCRIPTOR_BYTES];
+        SpawnInFlight {
+            argv: None,
+            environment: None,
+            creation: None,
+            token: auth.token,
+            snapshot: spawn::decode(false, &spawn::CURRENT, &descriptor, |_, _| unreachable!())
+                .unwrap(),
+            directories: None,
+            plan: SpawnPlan {
+                digest: auth.digest,
+                actions: vec![],
+                close_on_exec_default: false,
+            },
+            authorization: Some(auth),
+            original: RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap(),
+            returned: None,
+            caller_pid,
+            region: None,
+            twin: PathBuf::new(),
+            child: None,
+            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
+            cancel_before_attach: false,
+        }
+    }
+    /// Which argument registers a returned spawn gets back: 1 and 2 always, 4
+    /// only for an added list that was installed, all four for a script.
+    #[test]
+    fn routed_spawn_env_registers() {
+        use super::*;
+        let (_, auth) = spawn_barrier_fixture();
+        let fits = vec![b"A=1".to_vec()];
+        let too_long = vec![vec![b'x'; spawn::REGION_BYTES]];
+        let script = script::Vectors::test(7, Some(8));
+        for (case, argv, list, back) in [
+            ("installed", None, Some(fits), &[1, 2, 4][..]),
+            ("no fit", None, Some(too_long), &[1, 2]),
+            ("no list", None, None, &[1, 2]),
+            ("script", Some(script), None, &[1, 2, 3, 4]),
+        ] {
+            let installed = case == "installed";
+            // A successful answer, then a failed one with the carry flag.
+            for (answer, flags) in [(0, 0), (2, 1 << 29)] {
+                let mut spawn = spawn_in_flight_fixture(auth, 0);
+                spawn.argv = argv;
+                spawn.environment = list.clone();
+                for i in 1..=4 {
+                    set(&mut spawn.original, i, 100 + i as u64).unwrap();
+                }
+                let mut regs = spawn.original.clone();
+                let mut backing = spawn.execution().backing(0x100000).unwrap();
+                spawn
+                    .install_environment(&mut backing, 0x100000, &mut regs)
+                    .unwrap();
+                assert_eq!(get(&regs, 4).unwrap() != 104, installed, "{case}");
+                assert_eq!(spawn.environment.is_some(), installed, "{case}");
+                // Distinct values show which registers are written on return.
+                for i in 1..=4 {
+                    set(&mut regs, i, 900 + i as u64).unwrap();
+                }
+                set(&mut regs, 0, answer).unwrap();
+                set(&mut regs, CPSR, flags).unwrap();
+                spawn.restore_arguments(&mut regs).unwrap();
+                let written: Vec<usize> = (1..=4)
+                    .filter(|&i| get(&regs, i).unwrap() == 100 + i as u64)
+                    .collect();
+                println!("routed: {case} answer={answer} put back={written:?}");
+                assert_eq!(written, back, "{case}");
+                assert_eq!(get(&regs, 0).unwrap(), answer);
+                assert_eq!(get(&regs, CPSR).unwrap(), flags);
+            }
+        }
+        println!("routed: spawn-env-registers checked=1");
+    }
     #[test]
     fn f247_child_has_no_inherited_pending_snapshot() {
         use super::*;
@@ -9257,36 +9382,9 @@ mod tests {
                 None,
             )
         };
-        let (barrier, auth) = spawn_barrier_fixture();
-        let snapshot = spawn::decode(
-            false,
-            &spawn::CURRENT,
-            &[0; spawn::DESCRIPTOR_BYTES],
-            |_, _| unreachable!(),
-        )
-        .unwrap();
+        let (_, auth) = spawn_barrier_fixture();
         let mut parent = make();
-        parent.spawn = Some(SpawnInFlight {
-            argv: None,
-            creation: None,
-            token: barrier.token,
-            snapshot,
-            directories: None,
-            plan: SpawnPlan {
-                digest: auth.digest,
-                actions: vec![],
-                close_on_exec_default: false,
-            },
-            authorization: Some(auth),
-            original: RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap(),
-            returned: None,
-            caller_pid: pid as u64,
-            region: None,
-            twin: PathBuf::new(),
-            child: None,
-            #[cfg(feature = "mutation-probe-spawn-lifecycle")]
-            cancel_before_attach: false,
-        });
+        parent.spawn = Some(spawn_in_flight_fixture(auth, pid as u64));
         let before = parent.spawn.as_ref().unwrap() as *const SpawnInFlight;
         let child = make();
         for fixture in [&parent, &child] {
