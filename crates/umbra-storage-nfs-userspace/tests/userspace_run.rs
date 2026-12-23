@@ -11134,6 +11134,12 @@ fn slate_spawn(case: &str) -> Option<SlateSpawn> {
     let group = case.starts_with("group-");
     let program = if case.starts_with("exec-env-") {
         fixture_binary(scratch.path(), "routed-exec", "UMBRA_ROUTED_EXEC_PATH")
+    } else if case.starts_with("spawn-env-") {
+        fixture_binary(
+            scratch.path(),
+            "routed-spawn-env",
+            "UMBRA_ROUTED_SPAWN_ENV_PATH",
+        )
     } else if case.starts_with("session-") {
         fixture_binary(
             scratch.path(),
@@ -11165,7 +11171,9 @@ fn slate_spawn(case: &str) -> Option<SlateSpawn> {
     }
     std::fs::write(evidence.join("fixture-hashes.txt"), hashes).unwrap();
     Some(SlateSpawn {
-        session_fixture: case.starts_with("session-") || case.starts_with("exec-env-"),
+        session_fixture: ["session-", "exec-env-", "spawn-env-"]
+            .iter()
+            .any(|prefix| case.starts_with(prefix)),
         evidence,
         scratch,
         program,
@@ -20282,6 +20290,194 @@ fn routed_exec_env_spawn() {
 #[test]
 fn routed_exec_env_deadline() {
     routed_exec_pair("deadline");
+}
+
+/// One native and one routed run of a routed-spawn-env mode. `files` are the
+/// objects its children write. Where the child cannot get the interposer the
+/// routed run ends before the parent has an answer, so none of them exists.
+/// `None` without an evidence directory: the caller then prints no marker.
+fn spawn_env_pair(
+    case: &str,
+    mode: &str,
+    files: &[&str],
+    ends: bool,
+    settings: &[&str],
+) -> Option<SlateRouted> {
+    let mut sp = slate_spawn(&format!("spawn-env-{case}"))?;
+    sp.helper = sp.program.canonicalize().unwrap();
+    for name in settings {
+        sp.provider_environment.push((name.to_string(), "1".into()));
+    }
+    routed_session_count();
+    let (root, native) = slate_spawn_native(&sp, mode);
+    assert!(
+        native.status.success(),
+        "{case}: {}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let answers = std::fs::read_to_string(root.join("parent")).unwrap();
+    for file in files {
+        assert_eq!(std::fs::read(root.join(file)).unwrap(), b"X", "{file}");
+    }
+    let names: Vec<&str> = files.iter().copied().chain(["parent"]).collect();
+    let r = slate_spawn_routed(&sp, mode, &names);
+    routed_session_count();
+    let missing = r
+        .run
+        .stderr
+        .lines()
+        .any(|l| l.contains("was never mapped into") && l.contains("/routed-spawn-env"));
+    println!(
+        "routed: spawn-env {case} missing interposer={} exit={:?} parent={}",
+        u8::from(missing),
+        r.run.status,
+        u8::from(r.object("parent").is_some())
+    );
+    for name in &names {
+        assert!(!r.run.workspace.join(name).exists(), "{name} on the host");
+    }
+    assert_eq!(
+        std::fs::read(r.run.workspace.join("seed.txt")).unwrap(),
+        b"ABCDEF"
+    );
+    assert_eq!(
+        std::fs::read_dir(r.run.workspace.join("target"))
+            .unwrap()
+            .count(),
+        0
+    );
+    slate_spawn_finish(&sp, &r);
+    slate_finish_cleanup();
+    assert_eq!(missing, ends, "{case}: {}", r.run.stderr);
+    if ends {
+        assert_eq!(r.run.status, Some(1), "{case}");
+        for name in &names {
+            assert_eq!(r.object(name), None, "{case}: {name}");
+        }
+    } else {
+        assert_eq!(r.run.status, Some(0), "{case}: {}", r.run.stderr);
+        for file in files {
+            assert_eq!(r.object(file), Some(b"X".as_slice()), "{case}: {file}");
+        }
+        // Every answer, errno and wait status is the native one.
+        assert_eq!(r.text("parent"), answers, "{case}");
+    }
+    Some(r)
+}
+
+/// The shape of #582: CHDIR, three DUP2 records, a new group, SIGPIPE back to
+/// its default and an environment holding one unrelated entry.
+#[test]
+fn routed_spawn_replaced_env() {
+    if spawn_env_pair("drop", "drop", &["answer"], false, &[]).is_some() {
+        println!("routed: spawn-env-drop checked=1");
+    }
+}
+
+#[test]
+fn routed_spawn_env_entries() {
+    let files = ["empty", "repeated", "no-chdir", "no-group"];
+    if spawn_env_pair("entries", "entries", &files, false, &[]).is_some() {
+        println!("routed: spawn-env-entries checked=1");
+    }
+}
+
+/// An entry of the setting's name stays the caller's, whatever its value.
+#[test]
+fn routed_spawn_env_keep() {
+    for (mode, ends) in [
+        ("keep-exact", false),
+        ("keep-empty", true),
+        ("keep-repeated", false),
+        ("keep-different", true),
+        ("keep-list", false),
+    ] {
+        if spawn_env_pair(mode, mode, &["answer"], ends, &[]).is_none() {
+            return;
+        }
+    }
+    println!("routed: spawn-env-keep checked=1");
+}
+
+#[test]
+fn routed_spawn_env_actions() {
+    if spawn_env_pair("actions", "actions", &["answer"], false, &[]).is_some() {
+        println!("routed: spawn-env-actions checked=1");
+    }
+}
+
+/// The kernel answers a list Umbra cannot read. A null list has no entries, and
+/// its child gets no setting.
+#[test]
+fn routed_spawn_env_invalid() {
+    for (mode, ends) in [("malformed", false), ("null", true)] {
+        if spawn_env_pair(mode, mode, &["answer"], ends, &[]).is_none() {
+            return;
+        }
+    }
+    println!("routed: spawn-env-invalid checked=1");
+}
+
+/// Lists around the size of the free tail pass unchanged with the setting
+/// present. Without it, one byte too many leaves the call as it was.
+#[test]
+fn routed_spawn_env_region() {
+    for (mode, files, ends) in [
+        ("region", &["below", "at", "over"][..], false),
+        ("region-over", &["answer"], true),
+    ] {
+        if spawn_env_pair(mode, mode, files, ends, &[]).is_none() {
+            return;
+        }
+    }
+    println!("routed: spawn-env-region checked=1");
+}
+
+/// A spent lookup budget leaves the call as it was; it is not a new refusal.
+#[test]
+fn routed_spawn_env_expired() {
+    let expired = ["UMBRA_TEST_EXEC_LOOKUP_EXPIRED"];
+    if let Some(r) = spawn_env_pair("expired", "drop", &["answer"], true, &expired) {
+        assert!(!r.run.stderr.contains("script preparation timed out"));
+        println!("routed: spawn-env-expired checked=1");
+    }
+}
+
+/// One allocation and one release for each spawn: with the setting added, with
+/// a failed action, with the setting kept, and with a list that does not fit.
+#[cfg(feature = "mutation-probe-spawn-lifecycle")]
+#[test]
+fn routed_spawn_env_lifetime() {
+    let trace = ["UMBRA_FIX_243_REGION_TRACE"];
+    let Some(r) = spawn_env_pair("lifetime", "lifetime", &["answer", "keep"], false, &trace) else {
+        return;
+    };
+    let mut spawns = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for line in r.run.stderr.lines() {
+        let (json, event) = if let Some(json) = line.strip_prefix("spawn-region ") {
+            (json, None)
+        } else if let Some(json) = line.strip_prefix("spawn-mapping ") {
+            (json, Some("mapping"))
+        } else {
+            continue;
+        };
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        let event = event.unwrap_or_else(|| v["event"].as_str().unwrap());
+        match event {
+            "release-result" => assert_eq!(v["result"], 0),
+            "mapping" => assert_eq!(v["absent"], true),
+            _ => (),
+        }
+        spawns
+            .entry(format!("{} {}", v["parent"], v["sequence"]))
+            .or_default()
+            .push(event.to_owned());
+    }
+    assert_eq!(spawns.len(), 4, "{spawns:?}");
+    for events in spawns.values() {
+        assert_eq!(events, &["allocated", "release-result", "mapping"]);
+    }
+    println!("routed: spawn-env-lifetime checked=1");
 }
 
 #[cfg(feature = "test-routed-park")]
