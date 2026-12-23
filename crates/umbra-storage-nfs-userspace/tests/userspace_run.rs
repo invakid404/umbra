@@ -6221,6 +6221,10 @@ fn check_chmod(name: &str, case: &str) {
     };
     let run = launch_seeded(root, &host, port, &binary, &[case], &[]);
     eprintln!("routed: {name} status {:?}: {}", run.status, run.stderr);
+    let refusal = "fchmod special bits are unsupported";
+    if tagged && run.status == Some(1) && run.stderr.contains(refusal) {
+        eprintln!("routed: {name} base failure observed: {refusal}");
+    }
     let shadow = shadow_path(&run);
     let mode = attributes_through_client(&host, port, &shadow).and_then(|a| a.mode);
     let stored = read_through_client(&host, port, &shadow);

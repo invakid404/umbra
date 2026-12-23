@@ -9725,7 +9725,7 @@ fn routed_fchmod_authority() {
             ..Setup::default()
         },
     );
-    let op = bind_chmod(&mut f);
+    let op = bind_chmod(&mut f, 0o755);
     let action = f.overlay.resolve(&f.process, &op);
     eprintln!("routed: non-owner fchmod {action:?}");
     if action.is_err() {
@@ -9773,7 +9773,7 @@ fn routed_fchmod_authority() {
     eprintln!("routed: routed_fchmod_authority verified");
 }
 
-fn bind_chmod(f: &mut Fixture) -> FsOp {
+fn bind_chmod(f: &mut Fixture, mode: u32) -> FsOp {
     let fd = TracedFd(4096);
     let (stat, _) = f.overlay.lookup(&root(b"file").unwrap()).unwrap();
     f.process.fds.insert(
@@ -9790,41 +9790,43 @@ fn bind_chmod(f: &mut Fixture) -> FsOp {
             offset: 4,
         },
     );
-    FsOp::Fchmod { fd, mode: 0o755 }
+    FsOp::Fchmod { fd, mode }
 }
 
 #[test]
 fn routed_fchmod_incomplete_prepare() {
-    let mut f = Fixture::new(&[(b"file", b"seed")]);
-    f.run(&open(
-        b"file",
-        OpenFlags {
-            write: true,
-            ..Default::default()
-        },
-    ));
-    let op = bind_chmod(&mut f);
-    let action = f.overlay.resolve(&f.process, &op);
-    eprintln!("routed: owner fchmod {action:?}");
-    if action.is_err() {
-        eprintln!("routed: routed_fchmod_incomplete_prepare base failure observed");
+    for (request, expected) in [(0o755, 0o755), (0o100600, 0o600)] {
+        let mut f = Fixture::new(&[(b"file", b"seed")]);
+        f.run(&open(
+            b"file",
+            OpenFlags {
+                write: true,
+                ..Default::default()
+            },
+        ));
+        let op = bind_chmod(&mut f, request);
+        let action = f.overlay.resolve(&f.process, &op);
+        eprintln!("routed: owner fchmod {action:?}");
+        if action.is_err() {
+            eprintln!("routed: routed_fchmod_incomplete_prepare base failure observed");
+        }
+        f.overlay
+            .prepare(OperationId(Uuid::new_v4()), &action.unwrap())
+            .unwrap();
+        let pending = inventory(&f.log.lock().unwrap().records);
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending[0].intent,
+            JournalIntent::Chmod { mode, .. } if mode == expected
+        ));
+        assert_poisoned_open(
+            reopen(|r| {
+                r.clean = false;
+                r.pending = pending;
+            }),
+            "interrupted fchmod",
+        );
     }
-    f.overlay
-        .prepare(OperationId(Uuid::new_v4()), &action.unwrap())
-        .unwrap();
-    let pending = inventory(&f.log.lock().unwrap().records);
-    assert_eq!(pending.len(), 1);
-    assert!(matches!(
-        pending[0].intent,
-        JournalIntent::Chmod { mode: 0o755, .. }
-    ));
-    assert_poisoned_open(
-        reopen(|r| {
-            r.clean = false;
-            r.pending = pending;
-        }),
-        "interrupted fchmod",
-    );
     eprintln!("routed: routed_fchmod_incomplete_prepare verified");
 }
 

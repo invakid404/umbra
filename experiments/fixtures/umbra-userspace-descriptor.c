@@ -858,6 +858,7 @@ static int chmod_case(const char *case_name, const char *path) {
     mode_t mode = !strcmp(case_name, "chmod_special") ? 04755 : 0644;
     if (!strcmp(case_name, "chmod_regular_tag")) mode = 0100600;
     if (!strcmp(case_name, "chmod_directory_tag")) mode = 040600;
+    if (mode & S_IFMT) dprintf(2, "routed: fchmod request=0%o\n", mode);
     errno = 0;
     int rc = fchmod(fd, mode), saved = errno;
     CHECK(!fstat(fd, &st));
@@ -868,7 +869,11 @@ static int chmod_case(const char *case_name, const char *path) {
     if (mode & S_IFMT) {
         CHECK(rc == 0 && saved == 0 && pos == 36);
         CHECK(S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0600);
-        CHECK(!close(fd));
+        int alias = dup(fd);
+        CHECK(alias >= 0 && !close(fd));
+        CHECK(!fstat(alias, &st));
+        CHECK(S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0600);
+        CHECK(lseek(alias, 0, SEEK_CUR) == 36 && !close(alias));
         return 0;
     }
     CHECK(pos == 36 && (st.st_mode & 07777) == mode);
