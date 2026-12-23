@@ -9715,7 +9715,7 @@ fn an_fstat_on_a_descriptor_umbra_never_issued_is_denied_rather_than_fatal() {
     assert!(!f.overlay.poisoned);
 }
 
-/// File type bits do not affect ownership checks. Special bits stop before them.
+/// File type bits do not affect ownership or mapping checks. Special bits stop first.
 #[test]
 fn routed_fchmod_authority() {
     let mut f = Fixture::build(
@@ -9753,6 +9753,23 @@ fn routed_fchmod_authority() {
     }
     assert!(f.log.lock().unwrap().records.is_empty());
     assert!(!f.shadow_root.join("file").exists());
+
+    let mut mapped = positioned_fixture();
+    let fd = TracedFd(4096);
+    mapped
+        .overlay
+        .register_host_mapping(&mapped.process.fds[&fd], true, 0, 1)
+        .unwrap();
+    for mode in [0o755, 0o100755] {
+        let err = mapped
+            .overlay
+            .resolve(&mapped.process, &FsOp::Fchmod { fd, mode })
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::UnsupportedCapability);
+        assert_eq!(err.context, "shadow of shared mapped file");
+    }
+    assert!(mapped.log.lock().unwrap().records.is_empty());
+    assert!(!mapped.shadow_root.join("seed").exists());
     eprintln!("routed: routed_fchmod_authority verified");
 }
 
