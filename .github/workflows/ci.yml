@@ -2089,7 +2089,8 @@ jobs:
             grep -Fq "test $name ... " "$proof"
             test "$(grep -Fxc "routed: directory-$case verified" "$proof")" -eq 1
           done
-          for case in routed_app_start_fchmod routed_fchmod_existing routed_fchmod_entry routed_fchmod_mode_limits; do
+          for case in routed_app_start_fchmod routed_fchmod_existing routed_fchmod_entry routed_fchmod_mode_limits \
+              routed_fchmod_regular_tag routed_fchmod_directory_tag; do
             grep -Fq "test $case ... " "$proof"
             test "$(grep -Fxc "routed: $case verified" "$proof")" -eq 1
           done
