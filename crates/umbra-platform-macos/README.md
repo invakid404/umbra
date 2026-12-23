@@ -1463,8 +1463,8 @@ with `TerminationPolicy::Immediate`. Supervised closure then uses
 the provider process before recording completion.
 
 Termination first ends every fork child the platform has not enrolled yet
-(#205). A fork entry opens a return window: the platform reserves the child's ledger slot, writes a
-branch-to-self at the return gate and resumes
+(#205). A fork entry opens a return window: the platform reserves
+the child's ledger slot, writes a branch-to-self at the return gate and resumes
 the parent, and the child spins at that gate, running and untraced, until the
 parent's fork return is processed and enrolls it. A termination that comes
 first (another session's refused spawn) used to leave that child running after
