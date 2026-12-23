@@ -9811,6 +9811,12 @@ fn routed_fchmod_incomplete_prepare() {
     eprintln!("routed: routed_fchmod_incomplete_prepare verified");
 }
 
+/// `routed_stat` describes the resolution that produced it and no other.
+///
+/// It is cleared at the head of every `resolve` beside `routed_descriptor`, so a
+/// later operation cannot pick up an earlier `fstat`'s metadata. Without this a
+/// caller reading it after the wrong operation would write a stale `struct stat`
+/// into a tracee that asked about something else entirely.
 #[test]
 fn routed_stat_does_not_survive_into_the_next_resolution() {
     let mut f = Fixture::new(&[(b"seed.txt", b"seed\n")]);
