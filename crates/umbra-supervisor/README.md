@@ -543,7 +543,7 @@ the proved order; it is not a validator for a backend that misattributes them.
 A future backend must re-establish the same order, and until it does, a
 violation is refused, never tolerated.
 
-A rewritten stat has no descriptor effect, and its exit comes from the
+A rewritten stat or access check has no descriptor effect, and its exit comes from the
 kernel, not synchronously, so another process can stop at entry first. When
 that entry reaches the ordinary overlay binding and would meet its
 pending-operation refusal there, the supervisor holds it in measured cases
@@ -572,8 +572,8 @@ The held thread is checked (still stopped, same registers), the owner's
 return is handled once, renewal runs, and the held call is bound and handled
 once. Anything else while one is held stops the run through the ordinary
 failure handling: a wrong return, a third entry, a signal, an idle poll, an
-expired bound, a changed or lost stop, or a poll error. These messages say
-"stat return" for a pending existence check too. A failure after the owner's
+expired bound, a changed or lost stop, or a poll error. The hold's own
+messages say "stat return" for a pending existence check too. A failure after the owner's
 return has been handled, in renewal or in the held call's own handling, also
 stops the run; the owner's call may have answered by then. An entry from the
 same process, or any entry while another kind of operation is pending,
