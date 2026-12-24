@@ -2005,7 +2005,7 @@ platform prints one line when it is accepted and one when it is answered, each w
 the number of held waits. The single-thread control uses
 `SIGUSR2` to release the child after the session wait is set.
 
-The same step runs the `routed_stat_order*` cases (#520, #597). For them the
+The same step runs the `routed_stat_order*` cases (#520, #597, #601). For all but the `root_third` cases the
 `test-park-order` platform holds the parent's entry (a stat, a descriptor
 path query, a direct `close` or `close_nocancel`, an `fstatfs`, a direct directory read,
 a stopped read through the interposer, or a working-directory query or a close
@@ -2019,6 +2019,14 @@ stop, the parent from its entry. The fault cases replace that return, or the
 poll that would deliver it, so each refusal can be checked. The supervisor's
 own held bound is checked by the `held_stat_bound_expired_*` unit tests, not
 by a routed case.
+
+The three `routed_stat_order_root_third_*` cases (#601) use three processes: the
+root's existence check, one child's close through the interposer and another
+child's `fstat64` of the run's file or of a pipe. The platform holds all three
+entries back from their first arrival, runs the check in the kernel, and then
+delivers the close, the `fstat64` and the check's return in that order, starting
+at a poll with the full wait. The signal case replaces that return with a signal
+stop. The test requires each delivery and release once and in order.
 
 On macOS ARM64 with debugger permission, use the self-hosted **Qualify
 multithreaded parked waits** step in `.github/workflows/ci.yml` for the exact

@@ -570,10 +570,26 @@ entry keeps the bound of the poll that
 delivered it; that bound limits only accepting the owner's matching return.
 The held thread is checked (still stopped, same registers), the owner's
 return is handled once, renewal runs, and the held call is bound and handled
-once. Anything else while one is held stops the run through the ordinary
-failure handling: a wrong return, a third entry, a signal, an idle poll, an
-expired bound, a changed or lost stop, or a poll error. The hold's own
-messages say "stat return" for a pending existence check too. A failure after the owner's
+once.
+
+One further entry can wait, in one measured order (#601): while the root
+process's existence check waits for its return and a second process's close
+through the interposer is held, a third process's `fstat64` (339) is kept as
+it arrived. The check's return is handled, then the close, then the close's own
+return, and only then the kept entry, through the ordinary entry path. That
+wait may pass the first bound, which is not reset; no other bound, sleep or
+retry is added. A failure or another event while the entry is kept ends the run
+as below, and the kept call does not answer. The check, and then the close,
+may have answered by then.
+
+Anything else while an entry is held or kept stops the run through the ordinary
+failure handling: a wrong return, another entry, a signal, an idle poll, an
+expired bound, a changed or lost stop, or a poll error. The refusal of
+another entry ("third entry") names the pending call as above, the waiting entry's call
+and the new entry's call, and says whether the new entry's process is the pending call's, the
+held call's or another. The hold's own
+messages say "stat return" for a pending existence check too, and for the
+close's return while an entry is kept. A failure after the owner's
 return has been handled, in renewal or in the held call's own handling, also
 stops the run; the owner's call may have answered by then. An entry from the
 same process, or any entry while another kind of operation is pending,

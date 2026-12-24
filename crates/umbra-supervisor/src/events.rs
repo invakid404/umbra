@@ -41,7 +41,8 @@ struct TaskMemory<'a> {
 /// (#597) still waits for its kernel return, or its fstatfs on a routed
 /// descriptor held before the filesystem query.
 /// Its handling resumes from that binding (or that query), once, after the
-/// first call's matching return has been handled.
+/// first call's matching return has been handled. While it waits, one more
+/// entry may be kept behind it; see [`ThirdEntry`].
 pub(super) struct HeldStat {
     task: TaskId,
     thread: ThreadId,
@@ -56,6 +57,20 @@ pub(super) struct HeldStat {
     /// It limits only how long the hold waits to accept the matching return;
     /// handling that return and the held call afterwards is not timed by it.
     end: Instant,
+}
+
+/// One more entry that arrived while a call was held (#601): a third process's
+/// fstat64, while a second process's close through the interposer is held
+/// behind the root process's existence check. No other caller or call is kept.
+/// It is kept as it arrived, not decoded. The held call's own operation is
+/// pending once that call resumes, so this entry is handled, through the
+/// ordinary entry path, only after the held call's return.
+pub(super) struct ThirdEntry {
+    task: TaskId,
+    thread: ThreadId,
+    registers: umbra_core::RegisterSet,
+    /// The held call's process and thread.
+    after: (TaskId, ThreadId),
 }
 
 /// A call's number for refusal messages; a call through the interposer's trap
@@ -284,10 +299,15 @@ impl Supervisor {
             ));
         }
         let result = self.poll_once();
-        // A held call never answered: any failure while one is held ends the
-        // run exactly as a failed event does.
-        if result.is_err() && self.held_stat.take().is_some() && !self.poisoned {
-            self.fail_event();
+        // Neither a held call nor the entry kept behind it is answered after a
+        // failure: one while either waits ends the run exactly as a failed
+        // event does.
+        if result.is_err() {
+            let held = self.held_stat.take().is_some();
+            let third = self.third_entry.take().is_some();
+            if (held || third) && !self.poisoned {
+                self.fail_event();
+            }
         }
         result
     }
@@ -327,7 +347,9 @@ impl Supervisor {
             })?;
         match event {
             umbra_platform::EventPoll::Event(event) => self.handle_event(event),
-            umbra_platform::EventPoll::Idle if self.held_stat.is_some() => {
+            umbra_platform::EventPoll::Idle
+                if self.held_stat.is_some() || self.third_entry.is_some() =>
+            {
                 self.service_renewal()?;
                 Err(held_refusal("idle"))
             }
@@ -336,7 +358,8 @@ impl Supervisor {
     }
 
     /// Dispatch one event and issue at most one resume for it, except that the
-    /// matching return of a held call's owner also resumes the held call.
+    /// matching return of a held call's owner also resumes the held call, and
+    /// the held call's own return also handles the entry kept behind it (#601).
     pub fn handle_event(&mut self, event: TraceEvent) -> Result<()> {
         #[cfg(feature = "descriptor-work")]
         umbra_overlay::descriptor_mark("event");
@@ -350,6 +373,7 @@ impl Supervisor {
     }
 
     fn fail_event(&mut self) {
+        self.third_entry = None;
         self.filesystem_queries.clear();
         self.native_admission.slot = crate::native_admission::Slot::Closing;
         self.native_admission.held.clear();
@@ -472,11 +496,59 @@ impl Supervisor {
         self.poll_end.ok_or(rule("no poll bound"))
     }
 
+    /// The refusal of an entry that arrives while another one waits (#601). It
+    /// names the pending call, the waiting entry's call and the new one's, and
+    /// whether the new one's process is one of theirs.
+    fn third_refusal(
+        &self,
+        pending: TaskId,
+        held: (TaskId, &umbra_core::RegisterSet),
+        new: (TaskId, &umbra_core::RegisterSet),
+    ) -> UmbraError {
+        let call = match &self.pending_call {
+            Some((task, _, _, call)) if *task == pending => call.as_str(),
+            _ => "unknown",
+        };
+        let process = match new.0 {
+            task if task == pending => "the pending call's process",
+            task if task == held.0 => "the held call's process",
+            _ => "another process",
+        };
+        let mut refusal = held_refusal("third entry");
+        refusal.context.push_str(&format!(
+            "; pending call {call}, held call {}, new call {} from {process}",
+            call_name(held.1),
+            call_name(new.1),
+        ));
+        refusal
+    }
+
     /// Dispatch `event`. While a call is held, accept only the matching
     /// return of the stat or existence check it waits for, then resume the
-    /// held call's handling once; anything else ends the run before either call answers.
+    /// held call's handling once. One further entry is kept, only in the
+    /// measured order of [`ThirdEntry`] (#601), and handled once the held
+    /// call's own return has been. Anything else ends the run.
     fn ordered(&mut self, event: TraceEvent) -> Result<()> {
         let Some(held) = self.held_stat.take() else {
+            let third = self.third_entry.take();
+            if let Some(third) = &third {
+                match &event {
+                    TraceEvent::SyscallExit { task, thread, .. }
+                        if (*task, *thread) == third.after => {}
+                    TraceEvent::SyscallExit { .. } => return Err(held_refusal("wrong return")),
+                    TraceEvent::SyscallEntry {
+                        task, registers, ..
+                    } => {
+                        return Err(self.third_refusal(
+                            third.after.0,
+                            (third.task, &third.registers),
+                            (*task, registers),
+                        ))
+                    }
+                    TraceEvent::Signal { .. } => return Err(held_refusal("signal")),
+                    _ => return Err(held_refusal("other event")),
+                }
+            }
             if let (Some(owner), TraceEvent::SyscallExit { task, thread, .. }) =
                 (self.stat_owner, &event)
             {
@@ -484,9 +556,19 @@ impl Supervisor {
                     self.stat_owner = None;
                 }
             }
-            return self.dispatch(event);
+            self.dispatch(event)?;
+            let Some(third) = third else { return Ok(()) };
+            self.service_renewal()?;
+            if self.platform.control.registers(third.thread)? != third.registers {
+                return Err(held_refusal("changed stop"));
+            }
+            return self.dispatch(TraceEvent::SyscallEntry {
+                task: third.task,
+                thread: third.thread,
+                registers: third.registers,
+            });
         };
-        let (task, thread, id, _) = self
+        let (task, thread, id, access) = self
             .stat_owner
             .take()
             .ok_or_else(|| held_refusal("missing owner"))?;
@@ -495,7 +577,34 @@ impl Supervisor {
                 task: t, thread: u, ..
             } if (*t, *u) == (task, thread) && self.operations.get(&thread) == Some(&id) => {}
             TraceEvent::SyscallExit { .. } => return Err(held_refusal("wrong return")),
-            TraceEvent::SyscallEntry { .. } => return Err(held_refusal("third entry")),
+            TraceEvent::SyscallEntry {
+                task: t,
+                thread: u,
+                registers,
+            } if access
+                && self.state.processes.root == Some(ProcessHandle(task))
+                && matches!(held.operation, FsOp::Close { .. })
+                && darwin_word(&held.registers, 16) == Some(umbra_platform::INTERPOSE_TRAP)
+                && self.third_entry.is_none()
+                && *t != task
+                && *t != held.task
+                && darwin_word(registers, 16) == Some(339) =>
+            {
+                self.third_entry = Some(ThirdEntry {
+                    task: *t,
+                    thread: *u,
+                    registers: registers.clone(),
+                    after: (held.task, held.thread),
+                });
+                self.stat_owner = Some((task, thread, id, access));
+                self.held_stat = Some(held);
+                return Ok(());
+            }
+            TraceEvent::SyscallEntry {
+                task: t, registers, ..
+            } => {
+                return Err(self.third_refusal(task, (held.task, &held.registers), (*t, registers)))
+            }
             TraceEvent::Signal { .. } => return Err(held_refusal("signal")),
             _ => return Err(held_refusal("other event")),
         }
@@ -4548,6 +4657,525 @@ mod tests {
         );
         assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(s.held_stat.is_none());
+    }
+
+    /// An entry of task `id`'s own thread.
+    fn entry(id: u64, number: u64) -> TraceEvent {
+        TraceEvent::SyscallEntry {
+            task: task(id),
+            thread: ThreadId(task(id).0),
+            registers: stat_registers(number, 0),
+        }
+    }
+
+    /// A platform, ABI and namespace for one run of the kept entry. Polls answer
+    /// from a script, and resuming an answered call queues its return, as the
+    /// macOS backend does. `fail` names the one step that fails.
+    #[derive(Clone)]
+    struct Kept(Arc<std::sync::Mutex<KeptState>>);
+    #[derive(Default)]
+    struct KeptState {
+        polls: std::collections::VecDeque<umbra_platform::EventPoll>,
+        log: Vec<String>,
+        fail: &'static str,
+    }
+    impl Kept {
+        fn step(&self, name: &str) -> Result<()> {
+            let mut state = self.0.lock().unwrap();
+            state.log.push(name.to_owned());
+            if state.fail == name {
+                return Err(error(ErrorKind::Io, "test", format!("failed {name}")));
+            }
+            Ok(())
+        }
+    }
+    fn close_registers() -> RegisterSet {
+        let mut bytes = vec![0; 272];
+        bytes[..8].copy_from_slice(&4_u64.to_le_bytes());
+        bytes[128..136].copy_from_slice(&umbra_platform::INTERPOSE_TRAP.to_le_bytes());
+        RegisterSet::new(Architecture::Aarch64, bytes).unwrap()
+    }
+    impl TraceBackend for Kept {
+        fn prepare_spawn_directories(&mut self, _: umbra_core::SpawnDirectories) -> Result<()> {
+            unreachable!()
+        }
+        fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
+            unreachable!()
+        }
+        fn next_event(&mut self) -> Result<TraceEvent> {
+            unreachable!()
+        }
+        fn poll_event(&mut self, _: std::time::Duration) -> Result<umbra_platform::EventPoll> {
+            self.step("poll")?;
+            Ok(self.0.lock().unwrap().polls.pop_front().expect("a poll"))
+        }
+        fn read_memory(&mut self, _: TaskId, _: u64, _: &mut [u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn write_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn copyout_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn registers(&mut self, thread: ThreadId) -> Result<RegisterSet> {
+            let id = thread.0.native_id;
+            self.step(&format!("registers {id}"))?;
+            let changed = self.0.lock().unwrap().fail == format!("changed {id}");
+            Ok(match id {
+                2 if !changed => close_registers(),
+                _ => stat_registers(339, u64::from(changed)),
+            })
+        }
+        fn set_registers(&mut self, _: ThreadId, _: &RegisterSet) -> Result<()> {
+            Ok(())
+        }
+        fn resume(&mut self, command: ResumeCommand) -> Result<()> {
+            // The held call's first resume answers it and queues its return;
+            // the second releases it.
+            let id = command.thread.0.native_id;
+            let again = self.0.lock().unwrap().log.iter().any(|l| l == "resume 2");
+            if id == 2 && again {
+                return self.step("release 2");
+            }
+            self.step(&format!("resume {id}"))?;
+            if id == 2 {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .polls
+                    .push_front(umbra_platform::EventPoll::Event(call_return(2)));
+            }
+            Ok(())
+        }
+    }
+    impl TraceControl for Kept {
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities::default()
+        }
+        fn quiesce(&mut self, _: ProcessHandle) -> Result<QuiescedTree> {
+            unreachable!()
+        }
+        fn terminate(&mut self, _: ProcessHandle, _: TerminationPolicy) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl SyscallAbi for Kept {
+        fn decode_entry(&self, _: &RegisterSet, _: &mut dyn TraceMemory) -> Result<Option<FsOp>> {
+            self.step("decode 3")?;
+            Ok(Some(FsOp::Fstat { fd: TracedFd(5) }))
+        }
+        fn apply_rewrite(&self, _: &mut RegisterSet, _: &PreparedRewrite) -> Result<()> {
+            unreachable!()
+        }
+        fn emulate_result(&self, _: &mut RegisterSet, _: &EmulatedResult) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl NamespaceResolver for Kept {
+        fn resolve(&mut self, _: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
+            assert!(matches!(operation, FsOp::Close { .. }));
+            self.step("close")?;
+            Ok(ResolvedAction::Emulate(EmulatedResult {
+                outcome: OperationOutcome::Success { return_value: 0 },
+                memory_writes: vec![],
+            }))
+        }
+    }
+    impl NamespaceSession for Kept {
+        fn renew_writer(&mut self) -> Result<WriterLease> {
+            let state = self.0.lock().unwrap();
+            let last = state.log.last().map(String::as_str).unwrap_or_default();
+            if state.fail.strip_prefix("renewal after ") == Some(last) {
+                return Err(error(ErrorKind::LeaseLost, "test", "failed renewal"));
+            }
+            Ok(WriterLease {
+                run_id: RunId(Uuid::nil()),
+                writer_id: umbra_core::WriterId("test".into()),
+                epoch: umbra_core::LeaseEpoch(1),
+                renewal_token: vec![],
+                renew_after_millis: 1,
+            })
+        }
+        fn set_routed_request(&mut self, _: RoutedRequest) -> Result<()> {
+            Ok(())
+        }
+        fn prepare(&mut self, id: OperationId, action: &ResolvedAction) -> Result<PreparedAction> {
+            Ok(PreparedAction {
+                operation_id: id,
+                action: action.clone(),
+                local_open: None,
+            })
+        }
+        fn observe_result(&mut self, _: OperationId, _: &OperationOutcome) -> Result<()> {
+            Ok(())
+        }
+        fn commit(&mut self, operation_id: OperationId) -> Result<CommitReceipt> {
+            let first = !self.0.lock().unwrap().log.iter().any(|l| l == "commit 1");
+            self.step(if first { "commit 1" } else { "commit 2" })?;
+            Ok(CommitReceipt {
+                operation_id,
+                sequence: umbra_core::Sequence(1),
+            })
+        }
+        fn abort(&mut self, _: OperationId, _: &AbortReason) -> Result<()> {
+            unreachable!()
+        }
+        fn checkpoint(&mut self, _: &CheckpointRequest) -> Result<Checkpoint> {
+            unreachable!()
+        }
+    }
+
+    fn call_return(id: u64) -> TraceEvent {
+        TraceEvent::SyscallExit {
+            task: task(id),
+            thread: ThreadId(task(id).0),
+            outcome: OperationOutcome::Success { return_value: 0 },
+        }
+    }
+
+    /// The root's existence check is pending, task 2's close through the
+    /// interposer is held, and task 3's fstat64 arrives.
+    fn kept_third(fail: &'static str) -> (Supervisor, Kept, OperationId, Result<()>) {
+        let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
+        s.budget = Some(routed_budget(100));
+        s.track_process(task(3), Some(task(1)));
+        s.stat_owner = Some((task(1), owner, id, true));
+        open_routed(&mut s, task(2), TracedFd(4096), bound_fd(b"/seed.txt"));
+        let context = s.process(task(2)).unwrap().context.clone();
+        let held = s.held_stat.as_mut().unwrap();
+        held.registers = close_registers();
+        held.operation = FsOp::Close { fd: TracedFd(4096) };
+        held.context = context;
+        let kept = Kept(Arc::new(std::sync::Mutex::new(KeptState {
+            fail,
+            ..KeptState::default()
+        })));
+        s.platform.control = Box::new(kept.clone());
+        s.platform.abi = Box::new(kept.clone());
+        s.namespace = crate::namespace_owner::NamespaceOwner::Unmanaged(Box::new(kept.clone()));
+        let result = s.handle_event(entry(3, 339));
+        (s, kept, id, result)
+    }
+
+    #[test]
+    fn held_stat_third_runs_after_the_held_calls_return() {
+        let (mut s, kept, _, result) = kept_third("");
+        result.unwrap();
+        assert!(s.held_stat.is_some() && s.third_entry.is_some());
+        assert!(kept.0.lock().unwrap().log.is_empty(), "nothing is answered");
+        kept.0
+            .lock()
+            .unwrap()
+            .polls
+            .push_back(umbra_platform::EventPoll::Event(call_return(1)));
+        s.step().unwrap();
+        assert!(s.held_stat.is_none() && s.third_entry.is_some());
+        s.step().unwrap();
+        assert!(s.third_entry.is_none() && s.stat_owner.is_none() && !s.poisoned);
+        assert!(!s
+            .process(task(2))
+            .unwrap()
+            .context
+            .fds
+            .contains_key(&TracedFd(4096)));
+        assert_eq!(
+            kept.0.lock().unwrap().log,
+            [
+                "poll",
+                "registers 2",
+                "commit 1",
+                "resume 1",
+                "close",
+                "resume 2",
+                "poll",
+                "commit 2",
+                "release 2",
+                "registers 3",
+                "decode 3",
+                "resume 3"
+            ]
+        );
+    }
+
+    #[test]
+    fn held_stat_third_refusal_names_the_calls() {
+        const TEXT: &str = "pending stat: third entry while a held call waits for another process's stat return; pending call ";
+        const CHECK: &str = "466 (directory current, flags 0x30)";
+        const CLOSE: &str = "interposer operation 4";
+        // What waits when the entry arrives: the close; also the kept fstat64;
+        // the kept fstat64 after the check's return.
+        for (waiting, id, number, pending, held, new, process) in [
+            (0, 3, 470, CHECK, CLOSE, "470", "another process"),
+            (0, 1, 339, CHECK, CLOSE, "339", "the pending call's process"),
+            (0, 2, 339, CHECK, CLOSE, "339", "the held call's process"),
+            (1, 4, 339, CHECK, CLOSE, "339", "another process"),
+            (2, 4, 5, CLOSE, "339", "5", "another process"),
+            (2, 2, 5, CLOSE, "339", "5", "the pending call's process"),
+            (2, 3, 5, CLOSE, "339", "5", "the held call's process"),
+        ] {
+            let (mut s, _, id_, first) = kept_third("");
+            first.unwrap();
+            let detail = call_detail(&existence(DirRef::Cwd, 0), &stat_registers(466, 0x30));
+            s.pending_call = Some((task(1), ThreadId(task(1).0), id_, detail));
+            match waiting {
+                0 => s.third_entry = None,
+                1 => {}
+                _ => s.handle_event(call_return(1)).unwrap(),
+            }
+            let error = s.handle_event(entry(id, number)).unwrap_err();
+            let text = format!("{TEXT}{pending}, held call {held}, new call {new} from {process}");
+            assert!(
+                error.to_string().contains(&text) && error.context.ends_with(process),
+                "{error}"
+            );
+            assert!(s.poisoned && s.held_stat.is_none() && s.third_entry.is_none());
+        }
+        // The other refusals keep their text.
+        for (poll, reason) in ending_events() {
+            let umbra_platform::EventPoll::Event(event) = poll else {
+                continue;
+            };
+            if reason == "third entry" {
+                continue;
+            }
+            let (mut s, _, _, first) = kept_third("");
+            first.unwrap();
+            let error = s.handle_event(event).unwrap_err();
+            assert!(
+                error.context.ends_with(&format!(
+                    "{reason} while a held call waits for another process's stat return"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn held_stat_third_keeps_only_the_measured_order() {
+        type Change = fn(&mut Supervisor);
+        let same: Change = |_| {};
+        for (what, change, id, number, reason) in [
+            // The pending call is a stat, or belongs to a child process.
+            (
+                "stat",
+                (|s| s.stat_owner.as_mut().unwrap().3 = false) as Change,
+                3,
+                339,
+                "third entry",
+            ),
+            (
+                "not root",
+                |s| s.state.processes.root = Some(ProcessHandle(task(9))),
+                3,
+                339,
+                "third entry",
+            ),
+            // The held call is not a close, or not one through the interposer.
+            (
+                "held fstat",
+                |s| {
+                    let held = s.held_stat.as_mut().unwrap();
+                    held.operation = FsOp::Fstat { fd: TracedFd(4096) };
+                    held.registers = stat_registers(339, 0);
+                },
+                3,
+                339,
+                "third entry",
+            ),
+            (
+                "direct close",
+                |s| s.held_stat.as_mut().unwrap().registers = stat_registers(6, 0),
+                3,
+                339,
+                "third entry",
+            ),
+            // The entry is another call, or comes from one of the two processes.
+            ("stat third", same, 3, 470, "third entry"),
+            ("pending process", same, 1, 339, "third entry"),
+            ("held process", same, 2, 339, "third entry"),
+            // The reverse order: an fstat64 is held and a close comes third.
+            (
+                "reverse",
+                |s| {
+                    let held = s.held_stat.as_mut().unwrap();
+                    held.operation = FsOp::Fstat { fd: TracedFd(4096) };
+                    held.registers = stat_registers(339, 0);
+                },
+                3,
+                umbra_platform::INTERPOSE_TRAP,
+                "third entry",
+            ),
+        ] {
+            let (mut s, kept, operation, first) = kept_third("");
+            first.unwrap();
+            s.third_entry = None;
+            change(&mut s);
+            let result = s.handle_event(entry(id, number));
+            assert_held_refusal(&s, result, reason);
+            assert!(s.third_entry.is_none(), "{what}");
+            assert_eq!(s.operations.get(&ThreadId(task(1).0)), Some(&operation));
+            assert!(kept.0.lock().unwrap().log.is_empty(), "{what}");
+        }
+    }
+
+    fn ending_events() -> [(umbra_platform::EventPoll, &'static str); 5] {
+        use umbra_platform::EventPoll::{Event, Idle};
+        let thread = ThreadId(task(2).0);
+        [
+            (Event(entry(4, 339)), "third entry"),
+            (Event(call_return(4)), "wrong return"),
+            (
+                Event(TraceEvent::Signal {
+                    task: task(2),
+                    thread,
+                    signal: 30,
+                    token: umbra_core::SignalToken {
+                        task: task(2),
+                        thread,
+                        exec_generation: 0,
+                        sequence: 1,
+                        signal: 30,
+                    },
+                }),
+                "signal",
+            ),
+            (
+                Event(TraceEvent::Exit {
+                    task: task(2),
+                    status: ExitStatus::Code(0),
+                }),
+                "other event",
+            ),
+            (Idle, "idle"),
+        ]
+    }
+
+    #[test]
+    fn held_stat_third_is_dropped_when_the_run_ends() {
+        for released in [false, true] {
+            for (poll, reason) in ending_events() {
+                let (mut s, kept, _, result) = kept_third("");
+                result.unwrap();
+                if released {
+                    kept.0
+                        .lock()
+                        .unwrap()
+                        .polls
+                        .push_back(umbra_platform::EventPoll::Event(call_return(1)));
+                    s.step().unwrap();
+                }
+                kept.0.lock().unwrap().polls = [poll].into();
+                let result = s.step();
+                assert_held_refusal(&s, result, reason);
+                assert!(s.third_entry.is_none());
+                assert!(s.step().unwrap_err().to_string().contains("poisoned"));
+                let state = kept.0.lock().unwrap();
+                assert_eq!(state.log.contains(&"resume 1".to_owned()), released);
+                assert!(!state.log.contains(&"resume 3".to_owned()));
+            }
+        }
+        // A failed poll or renewal after the pending return.
+        for renewal in [false, true] {
+            let (mut s, kept, _, result) = kept_third("");
+            result.unwrap();
+            kept.0
+                .lock()
+                .unwrap()
+                .polls
+                .push_back(umbra_platform::EventPoll::Event(call_return(1)));
+            s.step().unwrap();
+            assert!(s.third_entry.is_some());
+            if renewal {
+                kept.0.lock().unwrap().fail = "renewal after resume 2";
+                s.renew_at = Some(Instant::now());
+            } else {
+                kept.0.lock().unwrap().fail = "poll";
+            }
+            s.step().unwrap_err();
+            assert!(s.poisoned && s.third_entry.is_none());
+            assert!(!kept.0.lock().unwrap().log.contains(&"resume 3".to_owned()));
+        }
+        // The first bound still ends the wait with an entry kept.
+        let (mut s, kept, _, result) = kept_third("");
+        result.unwrap();
+        s.held_stat.as_mut().unwrap().end = Instant::now() - Duration::from_millis(1);
+        let result = s.step();
+        assert_held_refusal(&s, result, "bound expired");
+        assert!(s.third_entry.is_none() && kept.0.lock().unwrap().log.is_empty());
+    }
+
+    #[test]
+    fn held_stat_third_failures_drop_it() {
+        // Each step from the pending return to the kept entry's own handling
+        // fails once. The second field counts the calls that had answered: the
+        // root's check, then the close.
+        for (fail, released, text) in [
+            ("poll", 0, "failed poll"),
+            ("registers 2", 0, "failed registers 2"),
+            ("changed 2", 0, "pending stat: changed stop"),
+            ("lost stop 2", 0, "pending stat: changed stop"),
+            ("lost process 2", 0, "unknown supervised task"),
+            ("lost owner", 0, "pending stat: missing owner"),
+            ("commit 1", 0, "failed commit 1"),
+            ("resume 1", 0, "failed resume 1"),
+            ("renewal after resume 1", 1, "failed renewal"),
+            ("close", 1, "failed close"),
+            ("resume 2", 1, "failed resume 2"),
+            ("commit 2", 1, "failed commit 2"),
+            ("release 2", 1, "failed release 2"),
+            ("renewal after release 2", 2, "failed renewal"),
+            ("registers 3", 2, "failed registers 3"),
+            ("changed 3", 2, "pending stat: changed stop"),
+            ("decode 3", 2, "failed decode 3"),
+            ("resume 3", 2, "failed resume 3"),
+        ] {
+            let (mut s, kept, _, result) = kept_third(fail);
+            result.unwrap();
+            match fail {
+                "lost stop 2" => {
+                    let threads = &mut s.process_mut(task(2)).unwrap().threads;
+                    threads.values_mut().next().unwrap().stop_reason = None;
+                }
+                "lost process 2" => {
+                    s.state.processes.processes.remove(&task(2));
+                }
+                "lost owner" => s.stat_owner = None,
+                _ => {}
+            }
+            let renewal = fail.starts_with("renewal");
+            if renewal {
+                // Every renewal check from here on renews.
+                s.budget.as_mut().unwrap().renew_after = Duration::ZERO;
+                s.renew_at = Some(Instant::now());
+            }
+            let result = if fail == "poll" {
+                s.step()
+            } else {
+                s.handle_event(call_return(1))
+                    .and_then(|()| s.handle_event(call_return(2)))
+            };
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(text), "{fail}: {error}");
+            // A failed step clears what waits, as the loop around it does.
+            assert!(
+                s.poisoned && s.held_stat.is_none() && s.third_entry.is_none(),
+                "{fail}"
+            );
+            assert_eq!(s.state.lifecycle, RunLifecycle::RecoveryRequired);
+            let before = kept.0.lock().unwrap().log.len();
+            assert!(s.step().unwrap_err().to_string().contains("poisoned"));
+            let log = &kept.0.lock().unwrap().log;
+            assert_eq!(log.len(), before, "{fail}: nothing runs afterwards");
+            // The failed step is the last one; what it names did not happen.
+            let done = |name: &str| fail != name && log.iter().any(|l| l == name);
+            assert_eq!(
+                usize::from(done("resume 1")) + usize::from(done("release 2")),
+                released,
+                "{fail}: {log:?}"
+            );
+            assert!(!done("resume 3"), "{fail}");
+        }
     }
 
     #[test]

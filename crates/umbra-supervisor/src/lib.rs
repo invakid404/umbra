@@ -372,6 +372,8 @@ pub struct Supervisor {
     /// the refusal text of an entry that is not held.
     stat_owner: Option<(TaskId, ThreadId, OperationId, bool)>,
     held_stat: Option<events::HeldStat>,
+    /// One more entry kept until the held call has returned (#601).
+    third_entry: Option<events::ThirdEntry>,
     /// The newest pending operation's task, thread, id and call, so the
     /// overlay's pending-operation refusal can name it (#520).
     pending_call: Option<(TaskId, ThreadId, OperationId, String)>,
@@ -541,6 +543,7 @@ impl Supervisor {
             renew_at: None,
             stat_owner: None,
             held_stat: None,
+            third_entry: None,
             pending_call: None,
             poll_end: None,
             operations: BTreeMap::new(),
