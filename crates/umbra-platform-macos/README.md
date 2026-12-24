@@ -2005,12 +2005,12 @@ platform prints one line when it is accepted and one when it is answered, each w
 the number of held waits. The single-thread control uses
 `SIGUSR2` to release the child after the session wait is set.
 
-The same step runs the `routed_stat_order*` cases (#520). For them the
+The same step runs the `routed_stat_order*` cases (#520, #597). For them the
 `test-park-order` platform holds the parent's entry (a stat, a descriptor
 path query, a direct `close` or `close_nocancel`, an `fstatfs`, a direct directory read,
-a stopped read through the interposer, or a working-directory query through the
-interposer) until the child's entry (`fstatat64`, or `faccessat` for the
-access case) is delivered, then holds the child's return until the
+a stopped read through the interposer, or a working-directory query or a close
+through the interposer) until the child's entry (`fstatat64`, or `faccessat` for the
+access cases) is delivered, then holds the child's return until the
 parent's entry is delivered. A read that waits in its slot page has no entry yet:
 its published request counts as the parent's step, and it is accepted after the
 child's return. The platform prints a `routed: check point` line for each

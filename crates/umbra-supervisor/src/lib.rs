@@ -366,14 +366,16 @@ pub struct Supervisor {
     exited: u64,
     root_status: Option<ExitStatus>,
     renew_at: Option<Instant>,
-    /// The rewritten path stat awaiting its kernel return that a second
-    /// process's routed entry, of any call, may be held behind (#520).
-    stat_owner: Option<(TaskId, ThreadId, OperationId)>,
+    /// The rewritten path stat (#520) or existence check (#597) awaiting its
+    /// kernel return that a second process's routed entry, of any call, may
+    /// be held behind. The flag says it is an access check; it only keeps
+    /// the refusal text of an entry that is not held.
+    stat_owner: Option<(TaskId, ThreadId, OperationId, bool)>,
     held_stat: Option<events::HeldStat>,
     /// The newest pending operation's task, thread, id and call, so the
     /// overlay's pending-operation refusal can name it (#520).
     pending_call: Option<(TaskId, ThreadId, OperationId, String)>,
-    /// The bound of the current poll; a stat held during it keeps this bound.
+    /// The bound of the current poll; a call held during it keeps this bound.
     poll_end: Option<Instant>,
     operations: BTreeMap<ThreadId, OperationId>,
     local_descriptors: BTreeMap<TaskId, BTreeMap<umbra_core::TracedFd, local_descriptors::Record>>,

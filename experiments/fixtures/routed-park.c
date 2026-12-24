@@ -722,14 +722,16 @@ static void selection(const char *name, const char *file, int native) {
 // stats `seed.txt` beside the destination (or that directory, or with a bad
 // buffer, or without following links, or with `_atfd` relative to an open
 // descriptor for that directory), or with `_access` checks it with
-// faccessat instead; the parent then stats the same file
+// faccessat instead (for reading, or with `_existence_access` for existence
+// with flags 0x30, #597); the parent then stats the same file
 // (without following links for `_parent_nofollow`), or with `_free` only asks
 // an open descriptor for its path, or with `_close` closes that descriptor
 // through the close stub (6), or with `_close_nocancel` through
 // `__close_nocancel` (399), neither through the interposer; with
 // `_getdirentries` reads the open directory through the traced
 // `__getdirentries64` (344); with `_read` reads the open file through the
-// interposer's read; with `_getcwd` asks for the working directory through
+// interposer's read; with `_release` closes it through the interposer's
+// close; with `_getcwd` asks for the working directory through
 // the interposer; with `_fstatfs` (after the child's no-follow stat) asks
 // for the open file's filesystem through libc's fstatfs (346). Each answer is printed the moment its call
 // returns; then one reap and the ECHILD after it, for comparison with native.
@@ -773,11 +775,12 @@ static void stat_order(const char *c, const char *dest) {
     int entries = !!strstr(c, "_getdirentries"), read_case = !!strstr(c, "_read");
     int atfd = !!strstr(c, "_atfd"), access_case = !!strstr(c, "_access");
     int cwd_case = !!strstr(c, "_getcwd"), fstatfs_case = !!strstr(c, "_fstatfs");
+    int release_case = !!strstr(c, "_release");
     if (cwd_case) alarm(50);
     int g = -1, d = -1, p[2], status = -1;
     if (atfd) CHECK((d = open(dir, O_RDONLY | O_DIRECTORY)) >= 0);
     if (close_case || entries || read_case || fstatfs_case) alarm(50);
-    if (free_case || close_case || read_case || fstatfs_case) CHECK((g = open(file, O_RDONLY)) >= 0);
+    if (free_case || close_case || release_case || read_case || fstatfs_case) CHECK((g = open(file, O_RDONLY)) >= 0);
     if (entries) CHECK((g = open(dir, O_RDONLY | O_DIRECTORY)) >= 0);
     CHECK(!pipe(p));
     pid_t k = fork();
@@ -786,7 +789,10 @@ static void stat_order(const char *c, const char *dest) {
         struct stat st;
         CHECK(write(p[1], "!", 1) == 1);
         if (access_case) {
-            int rc = faccessat(AT_FDCWD, file, R_OK, 0), e = rc ? errno : 0;
+            int exists = !!strstr(c, "_existence");
+            int rc = faccessat(AT_FDCWD, file, exists ? F_OK : R_OK,
+                               exists ? AT_EACCESS | AT_SYMLINK_NOFOLLOW : 0),
+                e = rc ? errno : 0;
             fprintf(stderr, "routed: stat_order child access rc=%d errno=%d\n", rc, e);
             _exit(0);
         }
@@ -829,6 +835,12 @@ static void stat_order(const char *c, const char *dest) {
                                     : close_stub();
         CHECK(stub);
         int rc = stub(g), e = rc ? errno : 0;
+        fprintf(stderr, "routed: stat_order parent close rc=%d errno=%d\n", rc, e);
+        CHECK(!rc);
+    } else if (release_case) {
+        // The interposer's `close` (operation 4 of its trap), as a program's
+        // own call to close reaches it.
+        int rc = close(g), e = rc ? errno : 0;
         fprintf(stderr, "routed: stat_order parent close rc=%d errno=%d\n", rc, e);
         CHECK(!rc);
     } else if (fstatfs_case) {

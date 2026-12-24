@@ -651,7 +651,7 @@ pub(super) fn page_read(backend: &MacosTraceBackend, index: usize, fd: Option<u6
 }
 
 /// Forced order for the routed-park fixture's `stat_order*` cases (#520). A
-/// child's rewritten path stat stops at its entry, the parent then stops at an
+/// child's rewritten path stat or access check stops at its entry, the parent then stops at an
 /// entry of its own, and only after that is the child's matching return
 /// delivered. A read that waits in its slot page has no entry yet: its published
 /// request is then the parent's step, and it is accepted only later. The fault
@@ -682,7 +682,8 @@ pub(super) mod stat_order {
     /// `_close_nocancel`, a direct getdirentries64 (344) for
     /// `_getdirentries`, a read through the interposer (operation 2) for
     /// `_read`, a working-directory query through the interposer
-    /// (operation 6) for `_getcwd`, a direct fstatfs64 (346) for `_fstatfs`,
+    /// (operation 6) for `_getcwd`, a close through the interposer
+    /// (operation 4) for `_release`, a direct fstatfs64 (346) for `_fstatfs`,
     /// otherwise a direct fstatat64 (470).
     fn parent_call(case: &str, registers: &RegisterSet) -> Option<&'static str> {
         let number = get(registers, 16).ok()?;
@@ -700,15 +701,17 @@ pub(super) mod stat_order {
             (number == 399).then_some("399")
         } else if case.ends_with("_close") {
             (number == 6).then_some("6")
+        } else if case.ends_with("_release") {
+            (number == 0x554d4252 && get(registers, 0).ok()? == 4).then_some("close")
         } else {
             (number == 470).then_some("470")
         }
     }
 
-    /// The child's call the order starts from: faccessat (466) for
-    /// `_access`, otherwise fstatat64 (470).
+    /// The child's call the order starts from: faccessat (466) for a case
+    /// with `_access` in its name, otherwise fstatat64 (470).
     fn child_call(case: &str) -> u64 {
-        if case.ends_with("_access") {
+        if case.contains("_access") {
             466
         } else {
             470
