@@ -4418,6 +4418,12 @@ impl Overlay {
                 mutation || existing.as_ref().is_some_and(|(_, shadow)| *shadow),
             )?,
         };
+        // A routed rewrite names a base object, which no call of the run
+        // changes: the kernel answers it and there is nothing to prepare,
+        // observe or commit, so no plan is kept, as for a denial.
+        if self.routed_chdir && self.routed()? && matches!(action, ResolvedAction::Rewrite(_)) {
+            return Ok(action);
+        }
         let local_open = if self.local_descriptors && matches!(operation, FsOp::Open { .. }) {
             Some(umbra_core::PreparedOpen {
                 logical_path: logical(&path)?,

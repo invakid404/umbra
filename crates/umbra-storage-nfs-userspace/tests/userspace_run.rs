@@ -20996,14 +20996,14 @@ handler_tests! {
 /// A child's rewritten path stat or access check stops at its entry, its
 /// parent then stops at an entry of its own, and only after that does the
 /// child's return arrive
-/// (#520). An answered case prints the native run's lines exactly (in either
-/// order), with one reap and ECHILD after it. A refusal case ends the run with
-/// `refusal` before either call answers: neither the child nor the parent
-/// prints the line it prints the moment its call returns. Neither the host's
-/// workspace nor the store changes.
+/// (#520). The parent's call is served as if nothing were pending (#608). An
+/// answered case prints the native run's lines exactly (in either order), with
+/// one reap and ECHILD after it. An ended case stops with `refusal` at the
+/// child's return: the child prints no answer, and the parent's call has been
+/// handled by then, so its line may be there. Neither the host's workspace nor
+/// the store changes.
 #[cfg(feature = "test-routed-park")]
 fn stat_order_pair(case: &str, refusal: Option<&str>) {
-    const PENDING: &str = "transaction pending or recovery required";
     let (host, port) = fixture().expect("routed stat order needs the NFS fixture");
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
@@ -21040,19 +21040,11 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
         eprintln!("routed: {line}");
     }
     eprintln!("routed: {case} run exit {:?}", run.status);
-    // The base ends the run on the overlay's own refusal at the parent's
-    // entry. A refusal of this order's own names its reason first; the
-    // overlay's words may then follow in its cleanup clause.
-    let base_refusal = log
+    let busy = log
         .lines()
-        .find(|l| l.starts_with(&format!("InvalidState during overlay: {PENDING}")));
-    assert_eq!(
-        base_refusal.is_some(),
-        refusal.is_some_and(|r| r.starts_with(PENDING)),
-        "the parent's call met the pending stat refusal: {base_refusal:?}"
-    );
-    // The forced order was reached, once each and in this order. Without the
-    // hold the run ends at the parent's entry, before the child's return.
+        .find(|l| l.contains("transaction pending") || l.contains("during pending stat"));
+    assert_eq!(busy, None, "the parent's call was refused");
+    // The forced order was reached, once each and in this order.
     // The parent's entry is the call the case names: a descriptor path query
     // for `_free`, a direct close or close_nocancel for the close cases, an
     // fstatfs for `_fstatfs`, a direct directory read, a read through the interposer, a close
@@ -21071,7 +21063,7 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
             _ => "470",
         }
     );
-    let mut marks = vec![
+    let marks = [
         "routed: check point child stat entry",
         &parent,
         "routed: check point child return",
@@ -21080,9 +21072,6 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
         log.contains("call=read waits in its slot"),
         case == "stat_order_read"
     );
-    if refusal.is_some_and(|r| r.starts_with(PENDING)) {
-        assert!(!log.contains(marks.pop().unwrap()));
-    }
     let at: Vec<usize> = marks
         .iter()
         .map(|mark| {
@@ -21119,29 +21108,16 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
     let parent_release = "routed: check point parent resumed from entry";
     if let Some(reason) = refusal {
         assert_eq!(run.status, Some(1));
-        // `*` stands for a value the run chooses, such as a descriptor number.
-        let matches = |line: &str| {
-            let mut rest = line;
-            reason.split('*').all(|part| match rest.find(part) {
-                Some(at) => {
-                    rest = &rest[at + part.len()..];
-                    true
-                }
-                None => false,
-            })
-        };
-        assert!(log.lines().any(matches), "{reason}");
-        for release in [child_release, parent_release] {
-            assert!(
-                !log.contains(release),
-                "released before the refusal: {release}"
-            );
-        }
-        for answer in [
-            "routed: stat_order child ",
-            "routed: stat_order parent ",
-            "routed: stat_order case=",
-        ] {
+        assert!(log.lines().any(|l| l.contains(reason)), "{reason}");
+        // The parent's call was served before the child's return was due.
+        let served = log.find(parent_release).expect("the parent was not served");
+        assert_eq!(log.matches(parent_release).count(), 1);
+        assert!(served < log.find(marks[2]).unwrap(), "release order");
+        // The made-up signal is refused inside the resume that would deliver
+        // it, which the control has already printed. The others never get there.
+        let asked = usize::from(case.ends_with("_signal"));
+        assert_eq!(log.matches(child_release).count(), asked, "{child_release}");
+        for answer in ["routed: stat_order child ", "routed: stat_order case="] {
             assert!(
                 !log.contains(answer),
                 "answered after the refusal: {answer}"
@@ -21149,19 +21125,22 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
         }
         return;
     }
-    // Each thread is released once. A held stat is released after the
-    // child's return; `_free`'s descriptor query is never held, so it is
-    // answered while the child's return is still withheld.
+    // Each thread is released once: the parent from its entry while the
+    // child's return is still withheld. Only a read that waits in its slot page
+    // comes after it, because the platform accepts none while a call is open.
     for release in [child_release, parent_release] {
         assert_eq!(log.matches(release).count(), 1, "{release}");
     }
     let child_first = log.find(child_release) < log.find(parent_release);
-    assert_eq!(child_first, !case.ends_with("_free"), "release order");
+    assert_eq!(child_first, case == "stat_order_read", "release order");
     assert_eq!(run.status, Some(0));
     assert_eq!(run.child_exit(), 0);
     assert_eq!(answers(log), native_answers);
     assert!(journal_records_completion(&run));
 }
+
+#[cfg(feature = "test-routed-park")]
+const NO_AUTHORITY: &str = "signal-stop-identity: missing, stale, or consumed delivery authority";
 
 macro_rules! stat_order_tests {
     ($($name:ident: $case:literal, $refusal:expr;)*) => {$(
@@ -21180,74 +21159,68 @@ stat_order_tests! {
     routed_stat_order_dir: "stat_order_dir", None;
     routed_stat_order_free: "stat_order_free", None;
     // Another process closes a routed descriptor while the child's stat
-    // waits for its return; the close is held like a stat (#520).
+    // waits for its return (#520).
     routed_stat_order_close: "stat_order_close", None;
     routed_stat_order_close_nocancel: "stat_order_close_nocancel", None;
-    // Any other routed call from another process is held the same way: a
-    // directory read on the traced stub, a read through the interposer.
+    // Any other routed call from another process: a directory read on the
+    // traced stub, a read through the interposer.
     routed_stat_order_getdirentries: "stat_order_getdirentries", None;
     // The read waits in its slot page until the child's return. With the page
-    // closed it stops at its call site and its entry is held.
+    // closed it stops at its call site and is served there.
     routed_stat_order_read: "stat_order_read", None;
     routed_stat_order_stopped_read: "stat_order_stopped_read", None;
-    // A stat on the current directory with flags 0 or no-follow (0x20) is
-    // held behind, so another process's stat or no-cancel close waits for
-    // its return and gets the native answer (#520).
+    // The pending stat does not follow links (0x20), or is relative to an open
+    // directory descriptor.
     routed_stat_order_nofollow: "stat_order_nofollow", None;
     routed_stat_order_nofollow_close_nocancel: "stat_order_nofollow_close_nocancel", None;
-    // Another process's fstatfs on a routed descriptor is held the same way
-    // (#520).
     routed_stat_order_nofollow_fstatfs: "stat_order_nofollow_fstatfs", None;
-    // A stat relative to an open directory descriptor and an access check
-    // for reading (`routed_stat_order_access`, below) are not, so the parent's stat meets the refusal, which names both
-    // calls, the pending call's directory and flags, the processes and the
-    // rule (#520).
-    routed_stat_order_atfd: "stat_order_atfd", Some(
-        // The descriptor's number is the run's own choice.
-        "transaction pending or recovery required; pending call 470 (directory descriptor *, flags 0x0), new entry call 470, different processes; outside the held case: the pending call is not the measured stat"
-    );
-    // A working-directory query is answered by a check that runs before the
-    // hold. It is not held; its refusal names the pair and that rule.
-    routed_stat_order_getcwd: "stat_order_getcwd", Some(
-        "transaction pending or recovery required; pending call 470 (directory current, flags 0x0), new entry call interposer operation 6, different processes; outside the held case: before the hold"
-    );
-    // An existence check with flags 0x30 on the current directory is held
-    // behind the same way: another process's stat, or its close through the
-    // interposer, waits for the check's return. The fault cases end the run
-    // before either call answers (#597).
+    routed_stat_order_atfd: "stat_order_atfd", None;
+    // A working-directory query asks the overlay before the ordinary binding.
+    routed_stat_order_getcwd: "stat_order_getcwd", None;
+    // The pending call is an existence check with flags 0x30, or a check for
+    // reading (`_access`) (#597).
     routed_stat_order_existence_access: "stat_order_existence_access", None;
     routed_stat_order_existence_access_release: "stat_order_existence_access_release", None;
-    routed_stat_order_existence_access_wrong: "stat_order_existence_access_wrong", Some("pending stat: wrong return");
-    routed_stat_order_existence_access_third: "stat_order_existence_access_third", Some("pending stat: third entry while a held call waits for another process's stat return; pending call 466 (directory current, flags 0x30) from a child process, held call 470, new call 466 from the pending call's process");
-    routed_stat_order_existence_access_signal: "stat_order_existence_access_signal", Some("pending stat: signal");
-    routed_stat_order_existence_access_idle: "stat_order_existence_access_idle", Some("pending stat: idle");
-    routed_stat_order_existence_access_lost: "stat_order_existence_access_lost", Some("check point stop lost");
-    routed_stat_order_access: "stat_order_access", Some(
-        "transaction pending or recovery required; pending call 466 (directory current, flags 0x0), new entry call 470, different processes; outside the held case: the pending call is not the measured stat"
-    );
-    // The parent's call shape does not matter while the child's measured
-    // stat is pending.
+    routed_stat_order_access: "stat_order_access", None;
     routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", None;
-    routed_stat_order_wrong: "stat_order_wrong", Some("pending stat: wrong return");
-    routed_stat_order_task: "stat_order_task", Some("pending stat: wrong return");
-    routed_stat_order_third: "stat_order_third", Some("pending stat: third entry while a held call waits for another process's stat return; pending call 470 (directory current, flags 0x0) from a child process, held call 470, new call 470 from the pending call's process");
-    routed_stat_order_signal: "stat_order_signal", Some("pending stat: signal");
-    routed_stat_order_idle: "stat_order_idle", Some("pending stat: idle");
+    // An idle poll while the check is pending means nothing (#600).
+    routed_stat_order_idle: "stat_order_idle", None;
+    routed_stat_order_existence_access_idle: "stat_order_existence_access_idle", None;
+    // The control makes every register read fail once the return is due. None
+    // is made for the return of a call the kernel answered, so nothing fails.
+    routed_stat_order_lost: "stat_order_lost", None;
+    routed_stat_order_existence_access_lost: "stat_order_existence_access_lost", None;
+    // Events the control makes up; the kernel sends none of these. A return
+    // from an unknown thread cannot be resumed.
+    routed_stat_order_wrong: "stat_order_wrong", Some("unknown or exited thread");
+    routed_stat_order_existence_access_wrong: "stat_order_existence_access_wrong", Some("unknown or exited thread");
+    // A return with the right thread and the root's task: the thread is found.
+    // This says nothing about ownership, only that the event is not misused.
+    routed_stat_order_task: "stat_order_task", None;
+    // The return is replaced with a second entry of the same call, with the
+    // return's registers. After an answer of 0 the kernel leaves 0 where the
+    // path was, and a null path ends the run (#126). A real third process is in
+    // the `routed_entries_*` cases.
+    routed_stat_order_third: "stat_order_third", Some("null or overflowing pointer");
+    routed_stat_order_existence_access_third: "stat_order_existence_access_third", Some(
+        "null or overflowing pointer"
+    );
+    // A signal stop for which the platform issued no delivery authority.
+    routed_stat_order_signal: "stat_order_signal", Some(NO_AUTHORITY);
+    routed_stat_order_existence_access_signal: "stat_order_existence_access_signal", Some(NO_AUTHORITY);
+    // The platform's own failures end the run as before.
     routed_stat_order_poll: "stat_order_poll", Some("check point poll failure");
-    // The provider's own stop deadline ends the run while a call is held.
-    // The supervisor's held bound is covered by the held_stat_bound_expired_*
-    // unit tests.
     routed_stat_order_provider_deadline: "stat_order_provider_deadline", Some(
         "check point stop deadline expired"
     );
-    routed_stat_order_lost: "stat_order_lost", Some("check point stop lost");
 }
 
 /// The root's existence check runs in the kernel while one child's close through
 /// the interposer and then another child's fstat64 arrive, or the fstat64 and
 /// then the close (`root_third_reverse*`) (#601). The platform forces that
-/// order. An answered case prints the native run's lines, each once;
-/// a refusal ends the run before any of the three calls answers.
+/// order. Each child's call is served when it arrives (#608). An answered case
+/// prints the native run's lines, each once. The made-up signal ends the run at
+/// the check's return: the check has no answer, the children's stand.
 #[cfg(feature = "test-routed-park")]
 fn root_third(case: &str, refusal: Option<&str>) {
     let (host, port) = fixture().expect("routed root third needs the NFS fixture");
@@ -21312,21 +21285,43 @@ fn root_third(case: &str, refusal: Option<&str>) {
         "check runs".to_owned(),
         "check ran in the kernel".to_owned(),
     ];
-    order.extend(calls.map(|call| format!("deliver {call} entry")));
-    if refusal != Some("third entry") {
-        order.push("deliver check return".to_owned());
+    for call in calls {
+        order.push(format!("deliver {call} entry"));
+        order.push(format!("{call} runs"));
+        order.push(format!("{call} is released"));
     }
-    if refusal.is_none() {
-        order.push("check is released".to_owned());
-        for call in calls {
-            order.extend([format!("{call} runs"), format!("{call} is released")]);
-        }
+    order.push("deliver check return".to_owned());
+    // The made-up signal is refused inside this resume, once it is printed.
+    order.push("check is released".to_owned());
+    // The kernel answers for a pipe, so that return may come after the check's.
+    let own = |points: &mut Vec<String>| {
+        let released = |p: &String| case.ends_with("_pipe") && p == "fstat is released";
+        let at = points.iter().position(released);
+        at.map(|at| (at, points.remove(at)))
+    };
+    let mut points: Vec<_> = points.into_iter().map(str::to_owned).collect();
+    let (seen, asked) = (own(&mut points), own(&mut order));
+    assert_eq!(
+        seen.is_some(),
+        asked.is_some(),
+        "the pipe's fstat was released"
+    );
+    if let Some((at, _)) = seen {
+        let runs = points.iter().position(|p| p == "fstat runs");
+        assert!(
+            runs.is_some_and(|runs| runs < at),
+            "the pipe's fstat ran first"
+        );
     }
     if let Some(reason) = refusal {
-        let text = format!("InvalidState during pending stat: {reason} while a held call waits for another process's stat return");
-        assert_eq!(log.matches(&text).count(), 1, "{text}");
+        assert!(log.lines().any(|l| l.contains(reason)), "{reason}");
         assert_eq!(run.status, Some(1));
-        assert!(answers(log).is_empty(), "answered before the refusal");
+        let seen = answers(log);
+        assert!(
+            seen.iter()
+                .all(|line| expected[1..].contains(line) && !line.ends_with(" done")),
+            "answered after the refusal: {seen:?}"
+        );
     } else {
         assert_eq!(run.status, Some(0));
         assert_eq!(run.child_exit(), 0);
@@ -21367,9 +21362,9 @@ macro_rules! root_third_tests {
 root_third_tests! {
     routed_stat_order_root_third_file: "root_third_file", None;
     routed_stat_order_root_third_pipe: "root_third_pipe", None;
-    routed_stat_order_root_third_signal: "root_third_signal", Some("signal");
+    routed_stat_order_root_third_signal: "root_third_signal", Some(NO_AUTHORITY);
     routed_stat_order_root_third_reverse_file: "root_third_reverse_file", None;
-    routed_stat_order_root_third_reverse_signal: "root_third_reverse_signal", Some("signal");
+    routed_stat_order_root_third_reverse_signal: "root_third_reverse_signal", Some(NO_AUTHORITY);
 }
 
 /// Calls of other processes that arrive while one process's path check is
