@@ -21237,8 +21237,9 @@ stat_order_tests! {
 }
 
 /// The root's existence check runs in the kernel while one child's close through
-/// the interposer and then another child's fstat64 arrive (#601). The platform
-/// forces that order. An answered case prints the native run's lines, each once;
+/// the interposer and then another child's fstat64 arrive, or the fstat64 and
+/// then the close (`root_third_reverse*`) (#601). The platform forces that
+/// order. An answered case prints the native run's lines, each once;
 /// a refusal ends the run before any of the three calls answers.
 #[cfg(feature = "test-routed-park")]
 fn root_third(case: &str, refusal: Option<&str>) {
@@ -21294,24 +21295,25 @@ fn root_third(case: &str, refusal: Option<&str>) {
         .lines()
         .filter_map(|l| l.strip_prefix("routed: check point "))
         .collect();
+    let calls = if case.starts_with("root_third_reverse") {
+        ["fstat", "close"]
+    } else {
+        ["close", "fstat"]
+    };
     let mut order = vec![
-        "deliver check entry",
-        "check runs",
-        "check ran in the kernel",
-        "deliver close entry",
-        "deliver fstat entry",
+        "deliver check entry".to_owned(),
+        "check runs".to_owned(),
+        "check ran in the kernel".to_owned(),
     ];
+    order.extend(calls.map(|call| format!("deliver {call} entry")));
     if refusal != Some("third entry") {
-        order.push("deliver check return");
+        order.push("deliver check return".to_owned());
     }
     if refusal.is_none() {
-        order.extend([
-            "check is released",
-            "close runs",
-            "close is released",
-            "fstat runs",
-            "fstat is released",
-        ]);
+        order.push("check is released".to_owned());
+        for call in calls {
+            order.extend([format!("{call} runs"), format!("{call} is released")]);
+        }
     }
     if let Some(reason) = refusal {
         let text = format!("InvalidState during pending stat: {reason} while a held call waits for another process's stat return");
@@ -21359,6 +21361,8 @@ root_third_tests! {
     routed_stat_order_root_third_file: "root_third_file", None;
     routed_stat_order_root_third_pipe: "root_third_pipe", None;
     routed_stat_order_root_third_signal: "root_third_signal", Some("signal");
+    routed_stat_order_root_third_reverse_file: "root_third_reverse_file", None;
+    routed_stat_order_root_third_reverse_signal: "root_third_reverse_signal", Some("signal");
 }
 
 #[cfg(feature = "test-routed-park")]

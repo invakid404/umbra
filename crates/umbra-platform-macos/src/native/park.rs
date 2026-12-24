@@ -888,19 +888,20 @@ pub(super) mod stat_order {
 
 /// Forced order for the routed-park fixture's `root_third*` cases (#601): the
 /// root's existence check, one child's close through the interposer, another
-/// child's fstat64. All of them are held back from their first arrival,
+/// child's fstat64; a `root_third_reverse*` case delivers the fstat64 before
+/// the close. All of them are held back from their first arrival,
 /// whichever comes first and however many processes exist, and delivered by
 /// step. Once the check has run in the kernel all three processes are stopped,
-/// so nothing else can arrive. The close is then the first event of a poll with
-/// the full wait, and its followers are queued already.
+/// so nothing else can arrive. The first child's call is then the first event of
+/// a poll with the full wait, and its followers are queued already.
 #[cfg(feature = "test-park-order")]
 pub(super) mod root_third {
     use super::*;
     use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 
     /// 0: collect the three entries. 1: deliver the check. 2: wait for its
-    /// kernel return. 3: wait for a full poll. 4, 5, 6: deliver the close, the
-    /// fstat64, the return. 7: done.
+    /// kernel return. 3: wait for a full poll. 4, 5, 6: deliver the first
+    /// child's call, the second one's, the return. 7: done.
     static STEP: AtomicU8 = AtomicU8::new(0);
     /// The root's, the closing child's and the reading child's threads, each
     /// with the number of resumes asked for since its entry was delivered.
@@ -920,10 +921,11 @@ pub(super) mod root_third {
             } => {
                 let word = |slot| get(registers, slot).ok();
                 let child = Some(*task) != root;
+                let reverse = case().is_some_and(|c| c.starts_with("root_third_reverse"));
                 match word(16)? {
                     466 if !child && word(3) == Some(0x30) => Some(1),
-                    0x554d4252 if child && word(0) == Some(4) => Some(4),
-                    339 if child => Some(5),
+                    0x554d4252 if child && word(0) == Some(4) => Some(4 + u8::from(reverse)),
+                    339 if child => Some(5 - u8::from(reverse)),
                     _ => None,
                 }
             }
@@ -934,8 +936,8 @@ pub(super) mod root_third {
         }
     }
 
-    /// The start of a poll. The close waits for one whose wait is not cut
-    /// short by the writer renewal.
+    /// The start of a poll. The first child's call waits for one whose wait is
+    /// not cut short by the writer renewal.
     pub(in crate::native) fn poll(max_wait: Duration) {
         if case().is_some() && STEP.load(SeqCst) == 3 && max_wait == Duration::from_millis(100) {
             STEP.store(4, SeqCst);
@@ -976,10 +978,12 @@ pub(super) mod root_third {
         if now == 7 || step_of(event, root) != Some(now) {
             return;
         }
-        let (index, name) = match now {
-            1 => (0, "check entry"),
-            4 => (1, "close entry"),
-            5 => (2, "fstat entry"),
+        let (index, name) = match event {
+            TraceEvent::SyscallEntry { .. } if now == 1 => (0, "check entry"),
+            TraceEvent::SyscallEntry { registers, .. } if get(registers, 16).ok() == Some(339) => {
+                (2, "fstat entry")
+            }
+            TraceEvent::SyscallEntry { .. } => (1, "close entry"),
             _ => (0, "check return"),
         };
         eprintln!("routed: check point deliver {name}");
