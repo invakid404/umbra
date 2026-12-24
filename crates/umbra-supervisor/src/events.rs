@@ -4130,6 +4130,44 @@ mod tests {
         assert_eq!(named.context, "transaction pending or recovery required");
     }
 
+    fn existence(dir: DirRef, bits: u32) -> FsOp {
+        FsOp::Access {
+            dir,
+            path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
+            mode: umbra_core::AccessMode {
+                read: bits & 4 != 0,
+                write: bits & 2 != 0,
+                execute: bits & 1 != 0,
+            },
+            flags: umbra_core::AccessFlags {
+                effective_ids: true,
+                follow: false,
+            },
+        }
+    }
+
+    #[test]
+    fn held_stat_access_only_the_measured_check_may_be_pending() {
+        let mut s = supervisor();
+        s.budget = Some(routed_budget(100));
+        s.budget.as_mut().unwrap().routed_chdir = true;
+        let check = existence(DirRef::Cwd, 0);
+        let registers = stat_registers(466, 0x30);
+        assert!(s.measured_stat(false, &check, &registers));
+        assert!(!s.measured_stat(true, &check, &registers));
+        for bits in 1..8 {
+            assert!(!s.measured_stat(false, &existence(DirRef::Cwd, bits), &registers));
+        }
+        for flags in [0, 0x10, 0x20] {
+            assert!(!s.measured_stat(false, &check, &stat_registers(466, flags)));
+        }
+        assert!(!s.measured_stat(false, &existence(DirRef::Fd(TracedFd(3)), 0), &registers));
+        assert!(!s.measured_stat(false, &check, &stat_registers(470, 0)));
+        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &registers));
+        s.budget.as_mut().unwrap().routed_chdir = false;
+        assert!(!s.measured_stat(false, &check, &registers));
+    }
+
     #[test]
     fn held_stat_any_call_from_another_process() {
         let end = Instant::now() + Duration::from_secs(60);

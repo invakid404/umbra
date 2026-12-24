@@ -21005,6 +21005,14 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
     let control = String::from_utf8_lossy(&native.stderr);
     eprintln!("\nrouted: native {case}\n{control}");
     assert!(native.status.success());
+    // The child exits 0 whatever its check answers, so a check the host
+    // refuses is told apart here from a wrong routed answer.
+    if case.contains("_existence") {
+        assert!(
+            control.contains("routed: stat_order child access rc=0 errno=0\n"),
+            "precondition not met: the native existence check did not answer 0"
+        );
+    }
     let answers = |log: &str| {
         log.lines()
             .filter(|l| l.starts_with("routed: stat_order "))
@@ -21019,6 +21027,7 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
     for line in log.lines() {
         eprintln!("routed: {line}");
     }
+    eprintln!("routed: {case} run exit {:?}", run.status);
     // The base ends the run on the overlay's own refusal at the parent's
     // entry. A refusal of this order's own names its reason first; the
     // overlay's words may then follow in its cleanup clause.
@@ -21034,8 +21043,8 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
     // hold the run ends at the parent's entry, before the child's return.
     // The parent's entry is the call the case names: a descriptor path query
     // for `_free`, a direct close or close_nocancel for the close cases, an
-    // fstatfs for `_fstatfs`, a direct directory read, a read through the interposer, otherwise a
-    // direct stat.
+    // fstatfs for `_fstatfs`, a direct directory read, a read through the interposer, a close
+    // through the interposer for `_release`, otherwise a direct stat.
     let parent = format!(
         "routed: check point parent entry call={}",
         match case {
@@ -21043,6 +21052,7 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
             c if c.ends_with("_fstatfs") => "346",
             c if c.ends_with("_close_nocancel") => "399",
             c if c.ends_with("_close") => "6",
+            c if c.ends_with("_release") => "close",
             c if c.ends_with("_getdirentries") => "344",
             c if c.ends_with("_read") => "read",
             c if c.ends_with("_getcwd") => "getcwd",
@@ -21189,6 +21199,17 @@ stat_order_tests! {
     routed_stat_order_getcwd: "stat_order_getcwd", Some(
         "transaction pending or recovery required; pending call 470 (directory current, flags 0x0), new entry call interposer operation 6, different processes; outside the held case: before the hold"
     );
+    // An existence check with flags 0x30 on the current directory is held
+    // behind the same way: another process's stat, or its close through the
+    // interposer, waits for the check's return. The fault cases end the run
+    // before either call answers (#597).
+    routed_stat_order_existence_access: "stat_order_existence_access", None;
+    routed_stat_order_existence_access_release: "stat_order_existence_access_release", None;
+    routed_stat_order_existence_access_wrong: "stat_order_existence_access_wrong", Some("pending stat: wrong return");
+    routed_stat_order_existence_access_third: "stat_order_existence_access_third", Some("pending stat: third entry");
+    routed_stat_order_existence_access_signal: "stat_order_existence_access_signal", Some("pending stat: signal");
+    routed_stat_order_existence_access_idle: "stat_order_existence_access_idle", Some("pending stat: idle");
+    routed_stat_order_existence_access_lost: "stat_order_existence_access_lost", Some("check point stop lost");
     routed_stat_order_access: "stat_order_access", Some(
         "transaction pending or recovery required; pending call 466 (directory current, flags 0x0), new entry call 470, different processes; outside the held case: the pending call is not the measured stat"
     );
