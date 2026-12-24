@@ -996,7 +996,9 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
   `0xffffffff`; each decodes independently to `None`, never to a literal ID
   4294967295. Both reach the kernel against a path the namespace rewrote, so
   the probe and the ownership change act on the overlay's own object rather
-  than on the tracee's host path.
+  than on the tracee's host path. A routed run has no kernel path for an object in
+  its store: there the namespace answers a bare `F_OK` probe itself and refuses the
+  other access checks and the ownership change with `ENOTSUP`.
 - **Only the `*at` forms are mediated.** `access` (33), `chown` (16), `lchown`
   (364) and `fchown` (123) are absent from the breakpoint list above and from
   `decode_entry`, so a tracee calling them runs natively against its own host
