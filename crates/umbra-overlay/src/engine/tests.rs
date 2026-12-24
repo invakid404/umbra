@@ -12753,3 +12753,183 @@ fn routed_prefix_invalidation() {
     );
     assert_eq!(fs::read(f.shadow_root.join("b")).unwrap(), b"a");
 }
+
+/// A stored folder `dir`, stored files `a` and `dir/f`, a stored link `up` to
+/// `/../dir`, and one base file, in a store without a physical path.
+fn parent_fixture() -> Fixture {
+    let mut f = local_parent_fixture();
+    f.overlay
+        .config
+        .as_mut()
+        .unwrap()
+        .binding
+        .root
+        .physical_path = None;
+    f.overlay.set_routed_chdir(true);
+    f
+}
+/// The same names in a store with a physical path.
+fn local_parent_fixture() -> Fixture {
+    let mut f = Fixture::new(&[(b"base", b"b")]);
+    for name in [b"a".as_slice(), b"dir/f"] {
+        f.run(&open(
+            name,
+            OpenFlags {
+                create: true,
+                write: true,
+                ..Default::default()
+            },
+        ));
+    }
+    f.run(&symlink(b"up", b"/../dir"));
+    f
+}
+fn operand(f: &mut Fixture, dir: DirRef, path: &[u8]) -> Result<StoragePath> {
+    f.overlay
+        .resolve_path_follow(&f.process, dir, &bytes(path), false, true)
+}
+fn stored_directory(f: &mut Fixture, name: &[u8]) -> FdState {
+    let path = root(name.strip_prefix(b"/").unwrap()).unwrap();
+    FdState {
+        filesystem: None,
+        object: f.overlay.lookup(&path).unwrap().0.object_id,
+        logical_path: Some(bytes(name)),
+        directory: true,
+        flags: OpenFlags::default(),
+        offset: 0,
+    }
+}
+
+#[test]
+fn routed_exists_answer() {
+    let mut f = parent_fixture();
+    for path in [b"/a".as_slice(), b"/dir", b"/dir/f", b"/"] {
+        for follow in [false, true] {
+            for mask in 0..8u8 {
+                let mode = AccessMode {
+                    read: mask & 4 != 0,
+                    write: mask & 2 != 0,
+                    execute: mask & 1 != 0,
+                };
+                let answer = f
+                    .overlay
+                    .resolve(&f.process, &access(path, mode, follow))
+                    .unwrap();
+                if mask == 0 {
+                    let ResolvedAction::Emulate(result) = answer else {
+                        panic!("{path:?}: {answer:?}")
+                    };
+                    assert_eq!(
+                        result.outcome,
+                        OperationOutcome::Success { return_value: 0 }
+                    );
+                    assert!(result.memory_writes.is_empty());
+                } else {
+                    assert_eq!(answer, ResolvedAction::Deny(Errno(45)), "{path:?} {mask}");
+                }
+            }
+        }
+    }
+    let exists = |f: &mut Fixture, path: &[u8]| {
+        f.overlay
+            .resolve(&f.process, &access(path, AccessMode::default(), true))
+    };
+    // A missing name and an object only the base has still go to the kernel. A
+    // name the run removed is answered here.
+    assert_eq!(
+        exists(&mut f, b"/missing").unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    assert!(matches!(
+        exists(&mut f, b"/base").unwrap(),
+        ResolvedAction::Rewrite(_)
+    ));
+    f.overlay
+        .set_whiteout(&root(b"base").unwrap(), true)
+        .unwrap();
+    assert_eq!(
+        exists(&mut f, b"/base").unwrap(),
+        ResolvedAction::Deny(Errno::ENOENT)
+    );
+}
+
+#[test]
+fn routed_exists_local() {
+    let mut f = local_parent_fixture();
+    for path in [b"/a".as_slice(), b"/dir", b"/"] {
+        assert!(matches!(
+            f.overlay
+                .resolve(&f.process, &access(path, AccessMode::default(), true))
+                .unwrap(),
+            ResolvedAction::Rewrite(_)
+        ));
+    }
+}
+
+#[test]
+fn routed_parent_operand() {
+    let mut f = parent_fixture();
+    let dir = stored_directory(&mut f, b"/dir");
+    f.process.fds.insert(TracedFd(8), dir);
+    f.process.cwd = bytes(b"/dir");
+    let held = DirRef::Fd(TracedFd(8));
+    for (dir, path, want) in [
+        (DirRef::Cwd, b"/..".as_slice(), b"".as_slice()),
+        (DirRef::Cwd, b"/../..", b""),
+        (DirRef::Cwd, b"/../a", b"a"),
+        (DirRef::Cwd, b"/dir/../../a", b"a"),
+        (DirRef::Cwd, b"../../a", b"a"),
+        (held, b"../../a", b"a"),
+        (DirRef::Cwd, b"/up/f", b"dir/f"),
+    ] {
+        assert_eq!(
+            operand(&mut f, dir, path).unwrap(),
+            root(want).unwrap(),
+            "{path:?}"
+        );
+    }
+    // A lower process root still refuses, as before.
+    f.process.root = bytes(b"/dir");
+    let refused = operand(&mut f, DirRef::Cwd, b"/../a").unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::InvalidPath);
+}
+
+#[test]
+fn routed_parent_strict() {
+    fn refused<T: std::fmt::Debug>(answer: Result<T>) {
+        let error = answer.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidPath);
+        assert_eq!(error.context, "parent escapes logical root");
+    }
+    let mut f = parent_fixture();
+    // The public resolver.
+    for path in [b"/..".as_slice(), b"/../a", b"/up/f"] {
+        refused(
+            f.overlay
+                .resolve_path(&f.process, DirRef::Cwd, &bytes(path), false),
+        );
+    }
+    // Typed calls, which reach `..` only through a link.
+    refused(f.read(b"up/f"));
+    // The recheck of an open file's saved name, after its folder became a link.
+    let mut saved = stored_directory(&mut f, b"/dir/f");
+    saved.directory = false;
+    saved.logical_path = Some(bytes(b"/up/f"));
+    f.process.fds.insert(TracedFd(9), saved);
+    refused(f.overlay.routed_binding(&f.process, TracedFd(9), false));
+    // The start folder of a relative operand.
+    f.process.cwd = bytes(b"/up");
+    refused(operand(&mut f, DirRef::Cwd, b"f"));
+}
+
+#[test]
+fn routed_parent_local() {
+    let mut f = local_parent_fixture();
+    for path in [b"/..".as_slice(), b"/../a", b"../a", b"/up/f"] {
+        assert_eq!(
+            f.overlay.resolve(&f.process, &stat(path)).unwrap_err().kind,
+            ErrorKind::InvalidPath,
+            "{path:?}"
+        );
+    }
+}

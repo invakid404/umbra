@@ -159,6 +159,476 @@ fn routed_certificate_other_name() {
     certificate_answers("other");
 }
 
+/// One run of a check program from `experiments/fixtures`, native or routed.
+struct Checked {
+    lines: Vec<String>,
+    /// Each distinct refusal line on the run's stderr.
+    refusals: Vec<String>,
+    code: Option<i32>,
+    stderr: String,
+}
+
+impl Checked {
+    fn finished(&self) -> &[String] {
+        assert_eq!(self.code, Some(0), "{}", self.stderr);
+        assert!(self.refusals.is_empty(), "{:?}", self.refusals);
+        let (last, lines) = self.lines.split_last().expect("no answers");
+        assert_eq!(last, "routed: done");
+        lines
+    }
+    /// The run ended at this refusal, before the call returned.
+    fn refused(&self, refusal: &str) {
+        assert_eq!(self.refusals, [refusal]);
+        assert_eq!(self.code, Some(1), "{}", self.stderr);
+        assert!(self.lines.is_empty(), "{:?}", self.lines);
+    }
+}
+
+/// Every entry below `folder`: path, mode, and contents or link target.
+fn snapshot(folder: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(next) = folders.pop() {
+        for entry in fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let contents = if meta.is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                target.as_os_str().as_bytes().to_vec()
+            } else if meta.is_dir() {
+                folders.push(path.clone());
+                vec![]
+            } else {
+                fs::read(&path).unwrap()
+            };
+            found.push((path, meta.permissions().mode(), contents));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A compiled check program. Each run gets a fresh host folder from `fill`, and
+/// a routed run must leave that folder as it was.
+struct Checks {
+    root: tempfile::TempDir,
+    program: PathBuf,
+    host: String,
+    port: u16,
+}
+
+impl Checks {
+    fn new(source: &str, libraries: &[&str]) -> Option<Self> {
+        let Ok(target) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
+            assert!(std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none());
+            return None;
+        };
+        let (host, port) = target.rsplit_once(':').unwrap();
+        assert_eq!(host, "127.0.0.1");
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().canonicalize().unwrap().join("check");
+        assert!(Command::new("cc")
+            .arg(repository().join("experiments/fixtures").join(source))
+            .args(libraries)
+            .arg("-o")
+            .arg(&program)
+            .status()
+            .unwrap()
+            .success());
+        Some(Self {
+            root,
+            program,
+            host: host.into(),
+            port: port.parse().unwrap(),
+        })
+    }
+    fn run(
+        &self,
+        routed: bool,
+        fill: impl Fn(&Path),
+        args: impl Fn(&Path) -> Vec<PathBuf>,
+    ) -> Checked {
+        let scratch = tempfile::tempdir_in(self.root.path()).unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let folder = scratch.join("folder");
+        let workspace = scratch.join("workspace");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        fill(&folder);
+        let before = snapshot(&folder);
+        let mut command = if routed {
+            let mut command = Command::new(binaries().join("umbra"));
+            command
+                .args(["run", "--registry"])
+                .arg(registry(&scratch, &self.host, self.port))
+                .arg("--workspace")
+                .arg(&workspace)
+                .arg("--state-dir")
+                .arg(scratch.join("state"))
+                .args(["--experimental", "--"])
+                .arg(&self.program);
+            command
+        } else {
+            Command::new(&self.program)
+        };
+        let args = args(&folder);
+        let output = command.args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let lines: Vec<_> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("routed:"))
+            .map(str::to_owned)
+            .collect();
+        let mut refusals: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains(" during ") && line.contains("(errno: "))
+            .map(str::to_owned)
+            .collect();
+        refusals.sort();
+        refusals.dedup();
+        println!(
+            "routed: supervised={routed} {} {:?} {refusals:?}",
+            output.status, args[0]
+        );
+        for line in &lines {
+            println!("{line}");
+        }
+        if routed {
+            assert_eq!(snapshot(&folder), before, "the host folder changed");
+            assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+        }
+        Checked {
+            lines,
+            refusals,
+            code: output.status.code(),
+            stderr,
+        }
+    }
+    fn exists(&self, routed: bool, case: &str) -> Checked {
+        self.run(
+            routed,
+            |folder| {
+                fs::write(folder.join("hostfile"), b"h").unwrap();
+                fs::write(folder.join("gone"), b"g").unwrap();
+                fs::create_dir(folder.join("hostdir")).unwrap();
+                std::os::unix::fs::symlink("hostfile", folder.join("hostlink")).unwrap();
+            },
+            |folder| vec![case.into(), folder.into()],
+        )
+    }
+    fn parent(&self, case: &str, parent: bool) -> Checked {
+        let (form, prefix) = if parent {
+            ("parent", "/..")
+        } else {
+            ("plain", "")
+        };
+        self.run(
+            true,
+            |folder| {
+                fs::write(folder.join("host"), b"h").unwrap();
+                for (name, target) in [("usr", "/usr"), ("null", "/dev/null"), ("fd", "/dev/fd/0")]
+                {
+                    std::os::unix::fs::symlink(format!("{prefix}{target}"), folder.join(name))
+                        .unwrap();
+                }
+            },
+            |folder| vec![case.into(), form.into(), folder.into()],
+        )
+    }
+}
+
+const NOT_A_FOLDER: &str =
+    "InvalidPath during overlay: path component is not a directory (errno: None)";
+
+#[test]
+fn routed_exists_store() {
+    let Some(checks) = Checks::new("routed-exists.c", &[]) else {
+        return;
+    };
+    let native = checks.exists(false, "rows");
+    let routed = checks.exists(true, "rows");
+    assert_eq!(native.finished().len(), 48);
+    assert_eq!(routed.finished(), native.finished());
+    let masks = checks.exists(true, "masks");
+    assert_eq!(masks.finished().len(), 42);
+    for line in masks.finished() {
+        assert!(line.ends_with(" rc=-1 errno=45"), "{line}");
+    }
+    println!("routed: routed_exists_store checked=1");
+}
+
+#[test]
+fn routed_exists_root() {
+    let Some(checks) = Checks::new("routed-exists.c", &[]) else {
+        return;
+    };
+    let mut expected = Vec::new();
+    for mask in 0..8 {
+        let answer = if mask == 0 {
+            "rc=0 errno=0"
+        } else {
+            "rc=-1 errno=45"
+        };
+        for flags in ["0x30", "0"] {
+            expected.push(format!("routed: / mask={mask} flags={flags} {answer}"));
+        }
+    }
+    assert_eq!(checks.exists(true, "root").finished(), expected);
+    println!("routed: routed_exists_root checked=1");
+}
+
+#[test]
+fn routed_exists_controls() {
+    let Some(checks) = Checks::new("routed-exists.c", &[]) else {
+        return;
+    };
+    let expected = [
+        "routed: missing mask=0 flags=0x30 rc=-1 errno=2",
+        "routed: missing mask=0 flags=0 rc=-1 errno=2",
+        "routed: lm mask=0 flags=0x30 rc=0 errno=0",
+        "routed: lm mask=0 flags=0 rc=-1 errno=2",
+        "routed: gone mask=0 flags=0x30 rc=-1 errno=2",
+        "routed: gone mask=0 flags=0 rc=-1 errno=2",
+        "routed: hostdir mask=0 flags=0x30 rc=0 errno=0",
+        "routed: hostdir mask=0 flags=0 rc=0 errno=0",
+    ];
+    for routed in [false, true] {
+        assert_eq!(checks.exists(routed, "controls").finished(), expected);
+    }
+    // Natively both give ENOTDIR. A routed run ends in the walk instead.
+    for case in ["below", "slash"] {
+        checks.exists(true, case).refused(NOT_A_FOLDER);
+    }
+    println!("routed: routed_exists_controls checked=1");
+}
+
+#[test]
+fn routed_climb_start() {
+    let Some(checks) = Checks::new("routed-climb.c", &["-framework", "CoreFoundation"]) else {
+        return;
+    };
+    // Storing one file puts its folder, and every folder above it, in the store.
+    for from_parent in [false, true] {
+        let climb = |routed| {
+            checks.run(
+                routed,
+                |folder| fs::create_dir(folder.join("inner")).unwrap(),
+                |folder| {
+                    let inner = folder.join("inner");
+                    let stored = inner.join("stored");
+                    vec![stored, if from_parent { folder.into() } else { inner }]
+                },
+            )
+        };
+        let expected = [
+            "routed: stored=1 errno=0",
+            "routed: step=0 at-start=1 reachable=1 error=0",
+            "routed: file reference made=1 error=0",
+        ];
+        assert_eq!(climb(false).finished(), expected);
+        assert_eq!(climb(true).finished(), expected);
+    }
+    println!("routed: routed_climb_start checked=1");
+}
+
+#[test]
+fn routed_parent_access_root() {
+    let Some(checks) = Checks::new("routed-parent.c", &[]) else {
+        return;
+    };
+    let mut expected = Vec::new();
+    for flags in ["0", "0x30"] {
+        for mask in 0..8 {
+            let answer = if mask == 0 {
+                "rc=0 errno=0"
+            } else {
+                "rc=-1 errno=45"
+            };
+            expected.push(format!(
+                "routed: access / mask={mask} flags={flags} {answer}"
+            ));
+        }
+    }
+    assert_eq!(checks.parent("access", true).finished(), expected);
+    assert_eq!(checks.parent("access", false).finished(), expected);
+    println!("routed: routed_parent_access_root checked=1");
+}
+
+#[test]
+fn routed_parent_answers() {
+    let Some(checks) = Checks::new("routed-parent.c", &[]) else {
+        return;
+    };
+    // The routed answers. ENOTSUP (45) stands for a call on a stored object that
+    // a routed run does not answer yet.
+    let expected = [
+        "routed: stat / rc=-1 errno=45",
+        "routed: stat usr rc=0 type=40000",
+        "routed: stat missing rc=-1 errno=2",
+        "routed: exists / rc=0 errno=0",
+        "routed: exists usr rc=0 errno=0",
+        "routed: exists missing rc=-1 errno=2",
+        "routed: exists / rc=0 errno=0",
+        "routed: exists usr rc=0 errno=0",
+        "routed: exists missing rc=-1 errno=2",
+        "routed: read host rc=1 byte=h",
+        "routed: open / rc=0 errno=0",
+        "routed: create / rc=-1 errno=17",
+        "routed: mkdir / rc=-1 errno=17",
+        "routed: symlink / rc=-1 errno=17",
+        "routed: unlink host rc=0 errno=0",
+        "routed: stat removed rc=-1 errno=2",
+        "routed: exists removed rc=-1 errno=2",
+        "routed: mkdir new rc=0 errno=0",
+        "routed: create new rc=0 errno=0",
+        "routed: stat stored rc=-1 errno=45",
+        "routed: exists stored rc=0 errno=0",
+        "routed: read mask stored rc=-1 errno=45",
+        "routed: symlink new rc=0 errno=0",
+        "routed: readlink stored rc=7 target=/../usr",
+        "routed: exists through stored link rc=0 errno=0",
+        "routed: chown stored rc=-1 errno=45",
+        "routed: times stored rc=0 errno=0",
+    ];
+    for (case, expected) in [
+        ("answers", &expected[..]),
+        // Natively ENOENT; a routed mkdir makes the missing folder as well.
+        ("prefix", &["routed: prefix rc=0 errno=0"]),
+    ] {
+        let parent = checks.parent(case, true);
+        let plain = checks.parent(case, false);
+        assert_eq!(parent.finished(), plain.finished());
+        assert_eq!(plain.finished(), expected);
+    }
+    println!("routed: routed_parent_answers checked=1");
+}
+
+#[test]
+fn routed_parent_starts() {
+    let Some(checks) = Checks::new("routed-parent.c", &[]) else {
+        return;
+    };
+    let expected = [
+        "routed: open usr rc=0 errno=0",
+        "routed: from descriptor rc=0 type=40000",
+        "routed: followed link rc=0 type=40000",
+        "routed: chdir rc=0 errno=0",
+        "routed: cwd=/usr",
+        "routed: from cwd rc=0 type=40000",
+    ];
+    assert_eq!(checks.parent("starts", true).finished(), expected);
+    assert_eq!(checks.parent("starts", false).finished(), expected);
+    println!("routed: routed_parent_starts checked=1");
+}
+
+#[test]
+fn routed_parent_endings() {
+    let Some(checks) = Checks::new("routed-parent.c", &[]) else {
+        return;
+    };
+    let root = "Denied during overlay: cannot mutate namespace root (errno: None)";
+    for (case, refusal) in [
+        ("unlink", root),
+        ("times", root),
+        ("write", root),
+        (
+            "rename",
+            "Denied during overlay: cannot replace root (errno: None)",
+        ),
+        ("below-file", NOT_A_FOLDER),
+    ] {
+        checks.parent(case, true).refused(refusal);
+        checks.parent(case, false).refused(refusal);
+    }
+    println!("routed: routed_parent_endings checked=1");
+}
+
+const LITERAL_FD: &str = "UnsupportedCapability during overlay: \
+    routed descriptor open requires literal /dev/fd/N (errno: None)";
+const DEVICE_SUFFIX: &str =
+    "UnsupportedCapability during overlay: routed device suffix (errno: None)";
+const DEVICE_STAT: &str = "UnsupportedCapability during base.stat: /dev/null: \
+    special host entry (character device) is unsupported (errno: None)";
+
+#[test]
+fn routed_parent_devices() {
+    let Some(checks) = Checks::new("routed-parent.c", &[]) else {
+        return;
+    };
+    for (case, answer) in [
+        ("null", "rc=0 errno=0"),
+        ("null-link", "rc=0 errno=0"),
+        ("no-device", "rc=-1 errno=2"),
+    ] {
+        assert_eq!(
+            checks.parent(case, true).finished(),
+            [format!("routed: {case} {answer}")]
+        );
+    }
+    // The spelling check comes first, so with `/..` in front every `/dev/fd` form
+    // ends with the literal-name text, whatever its plain form does.
+    for case in ["fd", "fd-zeros", "fd-directory", "fd-held", "fd-link"] {
+        checks.parent(case, true).refused(LITERAL_FD);
+    }
+    checks.parent("suffix", true).refused(DEVICE_SUFFIX);
+    for case in ["stat-device", "exists-device"] {
+        checks.parent(case, true).refused(DEVICE_STAT);
+    }
+    println!("routed: routed_parent_devices checked=1");
+}
+
+#[test]
+fn routed_parent_controls() {
+    let Some(checks) = Checks::new("routed-parent.c", &[]) else {
+        return;
+    };
+    assert_eq!(
+        checks.parent("within", false).finished(),
+        [
+            "routed: stat usr rc=0 type=40000",
+            "routed: stat within rc=0 type=40000",
+            "routed: exists within rc=0 errno=0",
+            "routed: symlink within rc=0 errno=0",
+            "routed: stat link within rc=0 type=40000",
+        ]
+    );
+    for case in ["null", "null-link", "fd"] {
+        assert_eq!(
+            checks.parent(case, false).finished(),
+            [format!("routed: {case} rc=0 errno=0")]
+        );
+    }
+    assert_eq!(
+        checks.parent("no-device", false).finished(),
+        ["routed: no-device rc=-1 errno=2"]
+    );
+    for (case, refusal) in [
+        (
+            "fd-zeros",
+            "UnsupportedCapability during overlay: \
+             routed descriptor open requires canonical decimal (errno: None)",
+        ),
+        (
+            "fd-directory",
+            "UnsupportedCapability during overlay: \
+             routed descriptor openat requires AT_FDCWD (errno: None)",
+        ),
+        (
+            "fd-held",
+            "UnsupportedCapability during overlay: \
+             cannot open a routed descriptor binding through /dev/fd (errno: None)",
+        ),
+        ("fd-link", LITERAL_FD),
+        ("suffix", DEVICE_SUFFIX),
+        ("stat-device", DEVICE_STAT),
+        ("exists-device", DEVICE_STAT),
+    ] {
+        checks.parent(case, false).refused(refusal);
+    }
+    println!("routed: routed_parent_controls checked=1");
+}
+
 fn compare(cases: &[&str], name: &str) {
     let Ok(target) = std::env::var("UMBRA_NFS_RAW_FIXTURE") else {
         assert!(std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none());
