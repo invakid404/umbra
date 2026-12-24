@@ -572,25 +572,29 @@ The held thread is checked (still stopped, same registers), the owner's
 return is handled once, renewal runs, and the held call is bound and handled
 once.
 
-One further entry can wait, in one measured order (#601): while the root
-process's existence check waits for its return and a second process's close
-through the interposer is held, a third process's `fstat64` (339) is kept as
-it arrived. The check's return is handled, then the close, then the close's own
-return, and only then the kept entry, through the ordinary entry path. That
+One further entry can wait, in two measured orders (#601). In both, the root
+process's existence check waits for its return. Either a second process's close
+through the interposer is held and a third process's `fstat64` (339) arrives,
+or the `fstat64` is held and the close arrives. The third call is kept as
+it arrived. The check's return is handled, then the held call, then the held
+call's own return, and only then the kept entry, through the ordinary entry
+path. The three calls overlap in three processes, and the close changes only its
+own process's descriptors, so either order can happen natively. An `fstat64` on a
+host descriptor goes to the kernel and is never held. That
 wait may pass the first bound, which is not reset; no other bound, sleep or
 retry is added. A failure or another event while the entry is kept ends the run
-as below, and the kept call does not answer. The check, and then the close,
+as below, and the kept call does not answer. The check, and then the held call,
 may have answered by then.
 
 Anything else while an entry is held or kept stops the run through the ordinary
 failure handling: a wrong return, another entry, a signal, an idle poll, an
 expired bound, a changed or lost stop, or a poll error. The refusal of
 another entry ("third entry") names the pending call (with its directory
-argument and flags for a stat or an access check), the waiting entry's call and
-the new entry's call. It also says whether the new entry's process is the
+argument and flags for a stat or an access check) and whether the root process
+or a child made it, the waiting entry's call and the new entry's call. It also says whether the new entry's process is the
 pending call's, the waiting call's or another. The hold's own
 messages say "stat return" for a pending existence check too, and for the
-close's return while an entry is kept. A failure after the owner's
+held call's return while an entry is kept. A failure after the owner's
 return has been handled, in renewal or in the held call's own handling, also
 stops the run; the owner's call may have answered by then. An entry from the
 same process, or any entry while another kind of operation is pending,

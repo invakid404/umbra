@@ -2020,12 +2020,13 @@ poll that would deliver it, so each refusal can be checked. The supervisor's
 own held bound is checked by the `held_stat_bound_expired_*` unit tests, not
 by a routed case.
 
-The three `routed_stat_order_root_third_*` cases (#601) use three processes: the
+The five `routed_stat_order_root_third_*` cases (#601) use three processes: the
 root's existence check, one child's close through the interposer and another
 child's `fstat64` of the run's file or of a pipe. The platform holds all three
 entries back from their first arrival, runs the check in the kernel, and then
 delivers the close, the `fstat64` and the check's return in that order, starting
-at a poll with the full wait. The signal case replaces that return with a signal
+at a poll with the full wait. The two `reverse` cases deliver the `fstat64` before
+the close. A signal case replaces that return with a signal
 stop. The test requires each delivery and release once and in order.
 
 On macOS ARM64 with debugger permission, use the self-hosted **Qualify

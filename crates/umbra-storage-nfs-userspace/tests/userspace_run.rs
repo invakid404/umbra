@@ -21211,7 +21211,7 @@ stat_order_tests! {
     routed_stat_order_existence_access: "stat_order_existence_access", None;
     routed_stat_order_existence_access_release: "stat_order_existence_access_release", None;
     routed_stat_order_existence_access_wrong: "stat_order_existence_access_wrong", Some("pending stat: wrong return");
-    routed_stat_order_existence_access_third: "stat_order_existence_access_third", Some("pending stat: third entry while a held call waits for another process's stat return; pending call 466 (directory current, flags 0x30), held call 470, new call 466 from the pending call's process");
+    routed_stat_order_existence_access_third: "stat_order_existence_access_third", Some("pending stat: third entry while a held call waits for another process's stat return; pending call 466 (directory current, flags 0x30) from a child process, held call 470, new call 466 from the pending call's process");
     routed_stat_order_existence_access_signal: "stat_order_existence_access_signal", Some("pending stat: signal");
     routed_stat_order_existence_access_idle: "stat_order_existence_access_idle", Some("pending stat: idle");
     routed_stat_order_existence_access_lost: "stat_order_existence_access_lost", Some("check point stop lost");
@@ -21223,7 +21223,7 @@ stat_order_tests! {
     routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", None;
     routed_stat_order_wrong: "stat_order_wrong", Some("pending stat: wrong return");
     routed_stat_order_task: "stat_order_task", Some("pending stat: wrong return");
-    routed_stat_order_third: "stat_order_third", Some("pending stat: third entry while a held call waits for another process's stat return; pending call 470 (directory current, flags 0x0), held call 470, new call 470 from the pending call's process");
+    routed_stat_order_third: "stat_order_third", Some("pending stat: third entry while a held call waits for another process's stat return; pending call 470 (directory current, flags 0x0) from a child process, held call 470, new call 470 from the pending call's process");
     routed_stat_order_signal: "stat_order_signal", Some("pending stat: signal");
     routed_stat_order_idle: "stat_order_idle", Some("pending stat: idle");
     routed_stat_order_poll: "stat_order_poll", Some("check point poll failure");
