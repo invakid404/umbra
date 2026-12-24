@@ -8251,4 +8251,406 @@ mod tests {
         assert!(s.operations.is_empty());
         assert!(!s.is_poisoned());
     }
+
+    /// A platform, ABI and namespace with the overlay's one slot: resolving,
+    /// binding or preparing while an operation is pending is refused, as the
+    /// overlay does. Polls answer from a script, and resuming a call answered
+    /// here queues its return, as the macOS backend does. No step reads a clock.
+    #[derive(Clone)]
+    struct OneSlot(Arc<std::sync::Mutex<OneSlotState>>);
+    #[derive(Default)]
+    struct OneSlotState {
+        polls: std::collections::VecDeque<umbra_platform::EventPoll>,
+        log: Vec<String>,
+        pending: Option<OperationId>,
+        answered: bool,
+        /// The next poll uses up its whole wait before it answers.
+        late: bool,
+    }
+    impl OneSlot {
+        fn free(&self) -> Result<()> {
+            match self.0.lock().unwrap().pending {
+                None => Ok(()),
+                Some(_) => Err(error(
+                    ErrorKind::InvalidState,
+                    "overlay",
+                    "transaction pending or recovery required",
+                )),
+            }
+        }
+        fn note(&self, line: String) {
+            self.0.lock().unwrap().log.push(line);
+        }
+    }
+    impl TraceBackend for OneSlot {
+        fn prepare_spawn_directories(&mut self, _: umbra_core::SpawnDirectories) -> Result<()> {
+            unreachable!()
+        }
+        fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
+            unreachable!()
+        }
+        fn next_event(&mut self) -> Result<TraceEvent> {
+            unreachable!()
+        }
+        fn poll_event(&mut self, wait: std::time::Duration) -> Result<umbra_platform::EventPoll> {
+            let mut state = self.0.lock().unwrap();
+            if std::mem::take(&mut state.late) {
+                let end = Instant::now() + wait;
+                while Instant::now() < end {
+                    std::thread::yield_now();
+                }
+            }
+            Ok(state.polls.pop_front().expect("a poll"))
+        }
+        fn read_memory(&mut self, _: TaskId, _: u64, _: &mut [u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn write_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn copyout_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn registers(&mut self, thread: ThreadId) -> Result<RegisterSet> {
+            Ok(match thread.0.native_id {
+                1 => stat_registers(466, 0x30),
+                10 => stat_registers(346, 0),
+                _ => close_registers(),
+            })
+        }
+        fn set_registers(&mut self, _: ThreadId, _: &RegisterSet) -> Result<()> {
+            Ok(())
+        }
+        fn resume(&mut self, command: ResumeCommand) -> Result<()> {
+            let id = command.thread.0.native_id;
+            let mut state = self.0.lock().unwrap();
+            state.log.push(format!("resume {id}"));
+            if std::mem::take(&mut state.answered) {
+                let event = umbra_platform::EventPoll::Event(call_return(id));
+                state.polls.push_front(event);
+            }
+            Ok(())
+        }
+    }
+    impl TraceControl for OneSlot {
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities::default()
+        }
+        fn prepare_rewrite(
+            &mut self,
+            _: ThreadId,
+            _: &BytePath,
+            operation: FsOp,
+        ) -> Result<PreparedRewrite> {
+            Ok(PreparedRewrite {
+                operation: PhysicalOperation {
+                    operation,
+                    paths: vec![],
+                },
+                arguments: vec![],
+                memory_writes: vec![],
+            })
+        }
+        fn quiesce(&mut self, _: ProcessHandle) -> Result<QuiescedTree> {
+            unreachable!()
+        }
+        fn terminate(&mut self, _: ProcessHandle, _: TerminationPolicy) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl SyscallAbi for OneSlot {
+        fn decode_entry(
+            &self,
+            registers: &RegisterSet,
+            _: &mut dyn TraceMemory,
+        ) -> Result<Option<FsOp>> {
+            Ok(Some(match darwin_word(registers, 16) {
+                Some(466) => existence(DirRef::Cwd, 0),
+                Some(346) => FsOp::FstatFs { fd: TracedFd(4096) },
+                _ => FsOp::Close { fd: TracedFd(4096) },
+            }))
+        }
+        fn encode_stat(&self, _: &umbra_core::BlobStat) -> Result<Vec<u8>> {
+            unreachable!()
+        }
+        fn io_buffer(&self, _: &RegisterSet) -> Result<Option<IoBuffer>> {
+            Ok(Some(IoBuffer {
+                address: 1,
+                length: 2168,
+            }))
+        }
+        fn apply_rewrite(&self, _: &mut RegisterSet, _: &PreparedRewrite) -> Result<()> {
+            Ok(())
+        }
+        fn emulate_result(&self, _: &mut RegisterSet, _: &EmulatedResult) -> Result<()> {
+            self.0.lock().unwrap().answered = true;
+            Ok(())
+        }
+    }
+    impl NamespaceResolver for OneSlot {
+        fn resolve(&mut self, _: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
+            self.free()?;
+            Ok(match operation {
+                FsOp::Access { path, .. } => ResolvedAction::Rewrite(PhysicalOperation {
+                    operation: operation.clone(),
+                    paths: vec![PathRewrite {
+                        operand: PathOperand::Path,
+                        path: PhysicalPath(path.clone()),
+                    }],
+                }),
+                _ => ResolvedAction::Emulate(EmulatedResult {
+                    outcome: OperationOutcome::Success { return_value: 0 },
+                    memory_writes: vec![],
+                }),
+            })
+        }
+    }
+    impl NamespaceSession for OneSlot {
+        fn renew_writer(&mut self) -> Result<WriterLease> {
+            self.note("renew".into());
+            Ok(WriterLease {
+                run_id: RunId(Uuid::nil()),
+                writer_id: umbra_core::WriterId("test".into()),
+                epoch: umbra_core::LeaseEpoch(1),
+                renewal_token: vec![],
+                renew_after_millis: 3_600_000,
+            })
+        }
+        fn set_routed_request(&mut self, _: RoutedRequest) -> Result<()> {
+            self.free()
+        }
+        fn filesystem_metadata_capabilities(&self) -> &'static [&'static str] {
+            &[umbra_core::capabilities::NAMESPACE_FILESYSTEM_METADATA_V1]
+        }
+        fn filesystem_metadata(
+            &mut self,
+            _: &ProcessContext,
+            _: &FsOp,
+            _: FilesystemQueryToken,
+        ) -> Result<std::result::Result<FilesystemReply, Errno>> {
+            self.free()?;
+            self.note("query".into());
+            Ok(Err(Errno(5)))
+        }
+        fn prepare(&mut self, id: OperationId, action: &ResolvedAction) -> Result<PreparedAction> {
+            self.free()?;
+            self.0.lock().unwrap().pending = Some(id);
+            self.note("prepare".into());
+            Ok(PreparedAction {
+                operation_id: id,
+                action: action.clone(),
+                local_open: None,
+            })
+        }
+        fn observe_result(&mut self, _: OperationId, _: &OperationOutcome) -> Result<()> {
+            Ok(())
+        }
+        fn commit(&mut self, operation_id: OperationId) -> Result<CommitReceipt> {
+            assert_eq!(self.0.lock().unwrap().pending.take(), Some(operation_id));
+            self.note("commit".into());
+            Ok(CommitReceipt {
+                operation_id,
+                sequence: umbra_core::Sequence(1),
+            })
+        }
+        fn abort(&mut self, _: OperationId, _: &AbortReason) -> Result<()> {
+            unreachable!()
+        }
+        fn checkpoint(&mut self, _: &CheckpointRequest) -> Result<Checkpoint> {
+            unreachable!()
+        }
+    }
+    fn check_entry(id: u64) -> TraceEvent {
+        entry_with(id, stat_registers(466, 0x30))
+    }
+    fn entry_with(id: u64, registers: RegisterSet) -> TraceEvent {
+        TraceEvent::SyscallEntry {
+            task: task(id),
+            thread: ThreadId(task(id).0),
+            registers,
+        }
+    }
+    /// Tasks 2..=9 each own routed descriptor 4096; task 1 is the root.
+    fn one_slot() -> (Supervisor, OneSlot) {
+        let mut s = supervisor();
+        let mut budget = routed_budget(100);
+        budget.routed_chdir = true;
+        s.budget = Some(budget);
+        let slot = OneSlot(Arc::default());
+        s.platform.control = Box::new(slot.clone());
+        s.platform.abi = Box::new(slot.clone());
+        s.namespace = crate::namespace_owner::NamespaceOwner::Unmanaged(Box::new(slot.clone()));
+        for id in 2..=9 {
+            s.track_process(task(id), Some(task(1)));
+            open_routed(&mut s, task(id), TracedFd(4096), bound_fd(b"/seed.txt"));
+        }
+        s.live = 9;
+        (s, slot)
+    }
+    /// Deliver `polls` one step each, plus the returns the answers queue.
+    fn drive(s: &mut Supervisor, slot: &OneSlot, polls: Vec<umbra_platform::EventPoll>) {
+        slot.0.lock().unwrap().polls.extend(polls);
+        while !slot.0.lock().unwrap().polls.is_empty() {
+            s.step().unwrap();
+        }
+        assert!(!s.poisoned);
+    }
+    fn served(id: u64) -> Vec<String> {
+        let answer = format!("resume {id}");
+        vec!["prepare".into(), answer.clone(), "commit".into(), answer]
+    }
+
+    #[test]
+    fn held_stat_entries_are_served_while_the_check_is_pending() {
+        use umbra_platform::EventPoll::Event;
+        for count in 1..=8 {
+            for reverse in [false, true] {
+                let (mut s, slot) = one_slot();
+                let mut ids: Vec<u64> = (2..2 + count).collect();
+                if reverse {
+                    ids.reverse();
+                }
+                let mut polls = vec![Event(check_entry(1))];
+                polls.extend(ids.iter().map(|id| Event(close_entry(*id))));
+                polls.push(Event(call_return(1)));
+                drive(&mut s, &slot, polls);
+                let mut expected = vec!["resume 1".to_owned()];
+                expected.extend(ids.iter().flat_map(|id| served(*id)));
+                expected.push("resume 1".to_owned());
+                assert_eq!(slot.0.lock().unwrap().log, expected);
+                assert!(s.operations.is_empty());
+                for id in 2..=9 {
+                    let open = s
+                        .process(task(id))
+                        .unwrap()
+                        .context
+                        .fds
+                        .contains_key(&TracedFd(4096));
+                    assert_eq!(open, !ids.contains(&id), "task {id}");
+                }
+            }
+        }
+    }
+
+    /// #600: an idle poll while the check is pending, with a lease renewal
+    /// serviced in between.
+    #[test]
+    fn held_stat_renewal_and_idle_poll_change_nothing() {
+        use umbra_platform::EventPoll::{Event, Idle};
+        let (mut s, slot) = one_slot();
+        drive(&mut s, &slot, vec![Event(check_entry(1))]);
+        drive(&mut s, &slot, vec![Event(close_entry(2))]);
+        s.renew_at = Some(Instant::now());
+        drive(
+            &mut s,
+            &slot,
+            vec![Idle, Event(close_entry(3)), Idle, Event(call_return(1))],
+        );
+        let mut expected = vec!["resume 1".to_owned()];
+        expected.extend(served(2));
+        expected.push("renew".into());
+        expected.extend(served(3));
+        expected.push("resume 1".into());
+        assert_eq!(slot.0.lock().unwrap().log, expected);
+    }
+
+    /// #600: the renewal is so close that the poll which delivers the other
+    /// process's entry has only a short wait, and uses all of it. The check's
+    /// return comes later. Only the order of service is asserted, never a time.
+    #[test]
+    fn held_stat_short_poll_before_a_renewal_changes_nothing() {
+        use umbra_platform::EventPoll::Event;
+        let (mut s, slot) = one_slot();
+        drive(&mut s, &slot, vec![Event(check_entry(1))]);
+        s.renew_at = Some(Instant::now() + std::time::Duration::from_millis(1));
+        slot.0.lock().unwrap().late = true;
+        drive(&mut s, &slot, vec![Event(close_entry(2))]);
+        let polls = vec![Event(close_entry(3)), Event(call_return(1))];
+        drive(&mut s, &slot, polls);
+        let mut log = slot.0.lock().unwrap().log.clone();
+        log.retain(|line| line != "renew");
+        let mut expected = vec!["resume 1".to_owned()];
+        expected.extend(served(2));
+        expected.extend(served(3));
+        expected.push("resume 1".into());
+        assert_eq!(log, expected);
+    }
+
+    /// The check's own process ends before the check returns.
+    #[test]
+    fn held_stat_owner_end_leaves_nothing_pending() {
+        use umbra_platform::EventPoll::Event;
+        let (mut s, slot) = one_slot();
+        let end = TraceEvent::Exit {
+            task: task(4),
+            status: ExitStatus::Code(0),
+        };
+        let polls = vec![Event(check_entry(4)), Event(end), Event(close_entry(2))];
+        drive(&mut s, &slot, polls);
+        let mut expected = vec!["resume 4".to_owned()];
+        expected.extend(served(2));
+        assert_eq!(slot.0.lock().unwrap().log, expected);
+        assert!(s.operations.is_empty() && slot.0.lock().unwrap().pending.is_none());
+    }
+
+    /// #604, #605: another process's end and an unrelated kernel return.
+    #[test]
+    fn held_stat_other_events_while_pending() {
+        use umbra_platform::EventPoll::Event;
+        let (mut s, slot) = one_slot();
+        let end = TraceEvent::Exit {
+            task: task(3),
+            status: ExitStatus::Code(0),
+        };
+        let polls = vec![
+            Event(check_entry(1)),
+            Event(close_entry(2)),
+            Event(end),
+            Event(call_return(5)),
+            Event(check_entry(4)),
+            Event(close_entry(6)),
+            Event(call_return(4)),
+            Event(call_return(1)),
+        ];
+        drive(&mut s, &slot, polls);
+        let mut expected = vec!["resume 1".to_owned()];
+        expected.extend(served(2));
+        expected.extend(["resume 5".to_owned(), "resume 4".to_owned()]);
+        expected.extend(served(6));
+        expected.extend(["resume 4".to_owned(), "resume 1".to_owned()]);
+        assert_eq!(slot.0.lock().unwrap().log, expected);
+    }
+
+    /// A filesystem query on a routed descriptor is made while the check is
+    /// pending. The fake answers it with an errno.
+    #[test]
+    fn held_stat_fstatfs_is_queried_while_pending() {
+        use umbra_platform::EventPoll::Event;
+        let (mut s, slot) = one_slot();
+        let mut state = bound_fd(b"/seed.txt");
+        state.filesystem = Some(FilesystemBinding::overlay(RunId(Uuid::from_u128(1))));
+        s.track_process(task(10), Some(task(1)));
+        open_routed(&mut s, task(10), TracedFd(4096), state);
+        let polls = vec![
+            Event(check_entry(1)),
+            Event(entry_with(10, stat_registers(346, 0))),
+            Event(call_return(1)),
+        ];
+        drive(&mut s, &slot, polls);
+        let expected = ["resume 1", "query", "resume 10", "resume 10", "resume 1"];
+        assert_eq!(slot.0.lock().unwrap().log, expected);
+    }
+
+    /// Without routed NFS persistence the check keeps its transaction.
+    #[test]
+    fn held_stat_other_modes_keep_the_transaction() {
+        use umbra_platform::EventPoll::Event;
+        let (mut s, slot) = one_slot();
+        s.budget.as_mut().unwrap().routed_chdir = false;
+        drive(&mut s, &slot, vec![Event(check_entry(1))]);
+        assert_eq!(s.operations.len(), 1);
+        assert!(slot.0.lock().unwrap().pending.is_some());
+        drive(&mut s, &slot, vec![Event(call_return(1))]);
+        assert!(s.operations.is_empty() && slot.0.lock().unwrap().pending.is_none());
+    }
 }

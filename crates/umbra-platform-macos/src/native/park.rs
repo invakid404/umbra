@@ -671,7 +671,7 @@ pub(super) mod stat_order {
     static CHILD_RESUMES: AtomicU8 = AtomicU8::new(0);
     static PARENT_RESUMES: AtomicU8 = AtomicU8::new(0);
 
-    fn case() -> Option<String> {
+    pub(super) fn case() -> Option<String> {
         let case = std::env::var("UMBRA_PARK_TEST").ok()?;
         (super::fixture::selected() && case.starts_with("stat_order")).then_some(case)
     }
@@ -903,6 +903,10 @@ pub(super) mod root_third {
     /// kernel return. 3: wait for a full poll. 4, 5, 6: deliver the first
     /// child's call, the second one's, the return. 7: done.
     static STEP: AtomicU8 = AtomicU8::new(0);
+    /// The thread whose call Umbra answered itself, while that answer is queued.
+    /// In production it is the queue's only event, so it is delivered next here
+    /// too, ahead of the next entry or fault of either order.
+    static REPLY: std::sync::Mutex<Option<ThreadId>> = std::sync::Mutex::new(None);
     /// The root's, the closing child's and the reading child's threads, each
     /// with the number of resumes asked for since its entry was delivered.
     static THREADS: std::sync::Mutex<[Option<(ThreadId, u8)>; 3]> =
@@ -946,6 +950,17 @@ pub(super) mod root_third {
 
     /// Look at the queue before an event is chosen.
     pub(in crate::native) fn look(backend: &MacosTraceBackend) {
+        if case().is_none() && super::stat_order::case().is_none() {
+            return;
+        }
+        *REPLY.lock().unwrap() = backend.events.iter().find_map(|event| match event {
+            TraceEvent::SyscallExit { thread, .. } => {
+                let live = backend.sessions.iter().filter_map(|s| s.live.as_ref());
+                let mut kernel = live.map(|live| live.returned_syscall);
+                (!kernel.any(|returned| returned == Some(*thread))).then_some(*thread)
+            }
+            _ => None,
+        });
         if case().is_none() {
             return;
         }
@@ -968,6 +983,9 @@ pub(super) mod root_third {
     }
 
     pub(in crate::native) fn defer(event: &TraceEvent, root: Option<TaskId>) -> bool {
+        if let Some(owner) = *REPLY.lock().unwrap() {
+            return !matches!(event, TraceEvent::SyscallExit { thread, .. } if *thread == owner);
+        }
         let now = STEP.load(SeqCst);
         case().is_some() && now < 7 && step_of(event, root).is_some_and(|step| step != now)
     }

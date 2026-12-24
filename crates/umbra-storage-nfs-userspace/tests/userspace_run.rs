@@ -1363,10 +1363,12 @@ fn launch_seeded(
     }
     #[cfg(feature = "test-routed-park")]
     if let ["routed", case] = leading {
-        if program.ends_with("routed-park") {
-            command
-                .env("UMBRA_PARK_HELPER", "routed-park")
-                .env("UMBRA_PARK_TEST", case);
+        for helper in ["routed-park", "routed-entries"] {
+            if program.ends_with(helper) {
+                command
+                    .env("UMBRA_PARK_HELPER", helper)
+                    .env("UMBRA_PARK_TEST", case);
+            }
         }
     }
     let output =
@@ -10853,9 +10855,14 @@ fn slate_c10_10_fork_helper_refusal() {
     // behind test-park-order. single_thread and the Fork and Park arms match
     // 355b13e4 byte for byte. The native child wrote, the routed run refused
     // before the child wrote, and the writer reopened. The same limitation applies.
+    // For #608, native.rs gains only the entry_order module and one call into it
+    // in poll_event, behind test-park-order. single_thread and the Fork and Park
+    // arms match bd7970aa byte for byte. The native child wrote, the routed run
+    // refused before the child wrote, and the writer reopened. The same
+    // limitation applies.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("af3c80184e12ef50afc734da33c564aeb1dcbd7498e9bac17f9cd045af31faa4"),
+        Some("6cf0c4adf6fb6c1864aec765920569a586469cf331e6beb73313f1b854f64b3c"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -21363,6 +21370,273 @@ root_third_tests! {
     routed_stat_order_root_third_signal: "root_third_signal", Some("signal");
     routed_stat_order_root_third_reverse_file: "root_third_reverse_file", None;
     routed_stat_order_root_third_reverse_signal: "root_third_reverse_signal", Some("signal");
+}
+
+/// Calls of other processes that arrive while one process's path check is
+/// pending in the kernel (#608). A case is `<pending>[@child]:<kinds>:<turn>`,
+/// see `experiments/fixtures/routed-entries.c`: one more process per kind, all
+/// answered, printed and acknowledged before the pending call's return is
+/// delivered. `native/entry_order.rs` forces that order and checks each caller,
+/// its call and the pending call's arguments.
+#[cfg(feature = "test-routed-park")]
+fn entries(case: &str) {
+    let (host, port) = fixture().expect("routed entries need the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-entries", "UMBRA_ROUTED_ENTRIES");
+    const FILES: [(&str, &[u8]); 2] = [("data.txt", b"0123456789"), ("gate.txt", b"gate\n")];
+    let tree = |folder: &Path| {
+        std::fs::create_dir_all(folder.join("d")).unwrap();
+        for (name, bytes) in FILES {
+            std::fs::write(folder.join(name), bytes).unwrap();
+        }
+        for name in ["d/a", "d/b"] {
+            std::fs::write(folder.join(name), b"").unwrap();
+        }
+    };
+    // Every name with its size and change times: nothing may touch the tree.
+    let snapshot = |folder: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let mut seen: Vec<_> = [folder.to_owned(), folder.join("d")]
+            .iter()
+            .flat_map(|part| std::fs::read_dir(part).unwrap())
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let meta = path.symlink_metadata().unwrap();
+                let times = (
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                );
+                (path, meta.mode(), meta.len(), times)
+            })
+            .collect();
+        seen.sort();
+        seen
+    };
+    // Each of these lines is one write. A line that another process writes in
+    // pieces may surround it, so it is looked for anywhere in a line.
+    let lines = |log: &str| {
+        let mut found: Vec<_> = log
+            .lines()
+            .filter_map(|l| l.find("routed: entries ").map(|at| &l[at..]))
+            .map(|l| l.trim_end().to_owned())
+            .collect();
+        found.sort();
+        found
+    };
+
+    let mut parts = case.split(':');
+    let (owner, kinds, turn) = (
+        parts.next().unwrap(),
+        parts.next().map_or(vec![], |k| k.split('+').collect()),
+        parts.next(),
+    );
+    // The answers, written down here and not taken from either run.
+    let mut expected = Vec::new();
+    // The control's lines; `true` marks a call the kernel answers.
+    let mut calls = Vec::new();
+    for (at, kind) in kinds.iter().enumerate() {
+        let (label, kernel, answer) = match *kind {
+            "open" => ("i1", false, "rc=0 errno=0 reads 10 <0123456789>"),
+            "read" => ("i2", false, "rc=2 errno=0 <01>"),
+            "write" => ("i3", false, "rc=3 errno=0"),
+            "close" => ("i4", false, "rc=0 errno=0 then getfd=-1 errno=9"),
+            "getfd" => ("i5", false, "rc=0 errno=0"),
+            "getcwd" => ("i6", false, "rc=0 errno=0 absolute=1"),
+            "seek" => ("i9", false, "rc=3 errno=0 then 2 <34>"),
+            "fstat" => ("c339", false, "rc=0 errno=0 type=100000 size=10"),
+            "list" => ("c344", false, "rc=0 errno=0 entries=411"),
+            "readlink" => ("c58", false, "rc=8 errno=0 <data.txt>"),
+            "stat" => ("c470", true, "rc=0 errno=0 type=100000 size=10"),
+            "access" => ("c466", true, "rc=0 errno=0"),
+            "pipe" => ("c339", true, "rc=0 errno=0 type=10000 size=0"),
+            // Its call enters before the pending one; what arrives is the return.
+            "return" => ("return", false, "rc=0 errno=0 type=10000 size=0"),
+            "fork" => ("fork", false, "rc=0 errno=0 status=500"),
+            "spawn" => ("spawn", false, "rc=0 errno=0 status=500"),
+            "signal" => (
+                "signal",
+                false,
+                "rc=0 errno=0 handled=1 handler fstat rc=0 size=10",
+            ),
+            "end" => ("end", false, ""),
+            other => panic!("unknown kind {other}"),
+        };
+        let index = at + 1;
+        let status = if *kind == "end" { "700" } else { "0" };
+        expected.push(format!("routed: entries exit {index} status={status}"));
+        if *kind != "end" {
+            expected.push(format!("routed: entries other {index} {kind} {answer}"));
+        }
+        calls.push((index, label, kernel));
+    }
+    let shape = match owner.split_once('@') {
+        Some((shape, "child")) => shape,
+        _ => owner,
+    };
+    let mut order = Vec::new();
+    if turn.is_some() {
+        let (gate, answer) = match shape {
+            "exist" => ("c466 folder=current name=gate.txt flags=0x30 mask=0x0", ""),
+            "readok" => ("c466 folder=current name=gate.txt flags=0x0 mask=0x4", ""),
+            "execok" => ("c466 folder=current name=gate.txt flags=0x10 mask=0x1", ""),
+            "stat" => (
+                "c470 folder=current name=gate.txt flags=0x0 mask=0x0",
+                " type=100000 size=5",
+            ),
+            "dirstat" => (
+                "c470 folder=descriptor name=gate.txt flags=0x0 mask=0x0",
+                " type=100000 size=5",
+            ),
+            other => panic!("unknown pending call {other}"),
+        };
+        // gate.txt has mode 0644: the check for running it answers EACCES.
+        let result = if shape == "execok" {
+            "rc=-1 errno=13"
+        } else {
+            "rc=0 errno=0"
+        };
+        expected.push(format!("routed: entries pending {shape} {result}{answer}"));
+        expected.push("routed: entries done".to_owned());
+        let backward = turn == Some("b");
+        if backward {
+            calls.reverse();
+        }
+        order.push(format!("arm others={} backward={backward}", calls.len()));
+        order.push(format!("enter pending {gate}"));
+        for (index, label, kernel) in &calls {
+            order.push(format!("enter {index} {label}"));
+            // These three name an event, not a call that waits for an answer.
+            if !kernel && !matches!(*label, "return" | "fork" | "spawn" | "signal" | "end") {
+                order.push(format!("answer {index} by Umbra"));
+            }
+        }
+        for (index, ..) in calls.iter().rev().filter(|(_, _, kernel)| *kernel) {
+            order.push(format!("answer {index} by the kernel"));
+        }
+        order.push("answer pending by the kernel".to_owned());
+    } else {
+        expected.push("routed: entries last call follows".to_owned());
+    }
+    expected.sort();
+
+    let control = root.join("control");
+    tree(&control);
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(control.join("out.txt"))
+        .output()
+        .unwrap();
+    let native_log = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{native_log}");
+    assert!(
+        native.status.success() && lines(&native_log) == expected,
+        "precondition not met: the native run did not give the expected answers"
+    );
+
+    let workspace = root.join("workspace");
+    tree(&workspace);
+    let before = snapshot(&workspace.canonicalize().unwrap());
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch_seeded(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    eprintln!("routed: {case} run exit {:?}", run.status);
+    assert!(
+        !log.contains("precondition not met"),
+        "the order's setup failed"
+    );
+    let refusal = log
+        .lines()
+        .find(|l| l.contains("InvalidState during ") || l.contains("transaction pending"));
+    assert_eq!(refusal, None, "{case}: the run was refused");
+    let (acknowledged, points): (Vec<_>, Vec<_>) = log
+        .lines()
+        .filter_map(|l| Some(l.split_once("routed: entry order ")?.1))
+        .partition(|l| l.starts_with("acknowledged "));
+    assert_eq!(points, order, "{case}: order of calls and answers");
+    let answered = kinds.iter().filter(|kind| **kind != "end").count();
+    assert_eq!(acknowledged.len(), answered, "{case}: acknowledgements");
+    assert_eq!(run.status, Some(0), "{case}: run exit");
+    assert_eq!(run.child_exit(), 0, "{case}: program exit");
+    assert_eq!(lines(log), expected, "{case}: answers");
+    // The pending caller had no answer while the others printed theirs.
+    if let Some(pending) = log.find("routed: entries pending ") {
+        let last = log.rfind("routed: entries other ");
+        assert!(
+            last < Some(pending),
+            "{case}: the pending call answered early"
+        );
+    }
+    assert!(journal_records_completion(&run));
+
+    assert_eq!(snapshot(&run.workspace), before, "the workspace changed");
+    for (name, bytes) in FILES {
+        assert_eq!(std::fs::read(run.workspace.join(name)).unwrap(), bytes);
+    }
+    let made: Option<&[u8]> = match (turn, kinds.contains(&"write")) {
+        (None, _) => None,
+        (_, true) => Some(b"abce\n"),
+        _ => Some(b"made\n"),
+    };
+    for (name, bytes) in [("gate.txt", None), ("data.txt", None), ("made.txt", made)] {
+        let mut path = shadow_path(&run);
+        *path.last_mut().unwrap() = name.as_bytes().to_vec();
+        let stored = read_through_client(&host, port, &path);
+        assert_eq!(stored.as_deref(), bytes, "{name}");
+    }
+    assert_host_write_root_empty(&run);
+    assert_no_nfs_mount(&host, port, &[root], "after");
+}
+
+macro_rules! entries_tests {
+    ($($(#[$note:meta])* $name:ident: $($case:literal),+;)*) => {$(
+        $(#[$note])*
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            for case in [$($case),+] {
+                entries(case);
+            }
+            eprintln!(concat!("\nrouted: ", stringify!($name), " verified"));
+        }
+    )*};
+}
+
+entries_tests! {
+    routed_entries_seek_open: "exist:seek+open:f", "exist:seek+open:b";
+    routed_entries_open_close: "exist:open+close:f", "exist:open+close:b";
+    routed_entries_fstat_seek: "exist:fstat+seek:f", "exist:fstat+seek:b";
+    routed_entries_close_fstat_open: "exist:close+fstat+open:f";
+    routed_entries_fstat_close_open: "exist:fstat+close+open:f";
+    routed_entries_mixed:
+        "exist:open+read+write+seek+close+getfd+getcwd+fstat+stat+access+readlink+list:f";
+    routed_entries_mixed_reverse:
+        "exist:open+read+write+seek+close+getfd+getcwd+fstat+stat+access+readlink+list:b";
+    routed_entries_mixed_child_owner:
+        "dirstat@child:open+read+write+seek+close+getfd+getcwd+fstat+stat+access+readlink+list:f";
+    /// #604: a process starts.
+    routed_entries_start: "exist:open+fork:f", "exist:open+spawn:f";
+    /// #604: a process ends.
+    routed_entries_end: "exist:open+end:f";
+    /// #605: another process's kernel call returns.
+    routed_entries_return: "exist:open+return:f";
+    /// #606: a call on a host descriptor, which Umbra does not answer.
+    routed_entries_host_descriptor: "exist:open+pipe:f";
+    routed_entries_getcwd: "exist:getcwd:f";
+    /// Two processes in all.
+    routed_entries_two_processes: "exist:open:f", "stat:close:f";
+    routed_entries_folder_stat_counts: "dirstat:open:f", "dirstat:open+seek:f",
+        "dirstat:open+read+seek+close+fstat+getfd+stat+access:f";
+    routed_entries_access_mask_counts: "readok:open:f", "execok:open+seek:f",
+        "readok:open+read+seek+close+fstat+getfd+stat+access:f";
+    /// A real signal whose handler makes a call of its own.
+    routed_entries_signal: "exist:open+signal:f";
+    routed_entries_last_call: "last_call";
 }
 
 #[cfg(feature = "test-routed-park")]
