@@ -1854,11 +1854,11 @@ impl Supervisor {
         //    and `EMFILE` for an exhausted fenced descriptor range (the routed
         //    `FsOp::Open` arm of `Overlay::resolve`).
         // 5. `ENOTSUP` for an intercepted path operation on a routed run that
-        //    `rewrite` would have had to name a shadow path for -- `fstatat`,
-        //    `faccessat` with a read, write or execute bit, `renameat` and the
-        //    rest on a file or directory this run created or copied up. A bare
-        //    existence check there answers 0. The `_ if self.routed()?` fallthrough of
-        //    `Overlay::resolve`'s action match. Without it those stopped the run.
+        //    `rewrite` would have had to name a shadow path for. This includes
+        //    path stat and permission checks on stored files and directories,
+        //    and renames and ownership changes needing a rewrite even on base
+        //    objects. `Overlay::resolve` answers stored existence checks with
+        //    0 before reaching this refusal.
         // 6. `ENOTDIR` for a descriptor-relative call that needs a directory and
         //    did not get one -- `fchdir` onto a non-directory
         //    (`resolve_routed_fchdir`) and a directory read on one

@@ -4312,7 +4312,7 @@ impl Overlay {
             // An existence check (`F_OK`) asks only whether the walk finds the object,
             // and here it did. The answer depends on neither the identity flag nor the
             // object's mode, so it needs no kernel path. Read, write and execute checks
-            // do depend on them and are refused below. The walk does not check search
+            // on stored files and directories are refused below. The walk skips search
             // permission on a folder it leaves through `.` or `..`, so this can answer
             // 0 where macOS gives `EACCES`.
             FsOp::Access { mode, .. }
@@ -4373,20 +4373,13 @@ impl Overlay {
                     memory_writes: vec![],
                 })
             }
-            // A routed run has no kernel path for `rewrite` to name, so every
-            // operation that would need one is refused *to the tracee* rather
-            // than stopping the run.
-            //
-            // The guard is exactly `rewrite`'s own `shadow` argument, and that
-            // precision is the point: `physical()` fails only when the target
-            // lives in the shadow -- which is to say only when this run created
-            // or copied it up. A `stat` of a base object still rewrites to the
-            // *base's* host path and works as it always did, so this arm takes
-            // nothing away.
-            //
-            // What it covers is what the tracer still breakpoints and this slice
-            // does not route: `fstatat`, `faccessat`, `renameat`, `linkat`,
-            // `fchownat`, apart from the existence check answered above.
+            // A routed store has no kernel path. Refuse operations that reach
+            // this point and need one: mutations (`renameat`, `fchownat`) even
+            // on base objects, and path stat and permission checks on stored
+            // files and directories. Path stat and access checks on ordinary
+            // base-only files and directories still rewrite to the base path.
+            // The arms above already handled logical link stat and access,
+            // same-path rename and stored existence checks.
             // Measured before this arm existed: `create a file, then
             // fstatat it` -- what `cp`, `install`, and both the Rust and Go
             // standard libraries do -- ended the run with an internal

@@ -994,13 +994,13 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
   `fchownat` becomes `FsOp::Fchownat`. Its `uid`/`gid` operands are unsigned,
   so the caller spells "leave this one alone" as -1 and it arrives as
   `0xffffffff`; each decodes independently to `None`, never to a literal ID
-  4294967295. Both reach the kernel against a path the namespace rewrote, so
-  the probe and the ownership change act on the overlay's own object rather
-  than on the tracee's host path. A routed run has no kernel path for a stored file
-  or directory. The namespace answers `F_OK` there with 0 and refuses permission
-  checks and ownership changes with `ENOTSUP`. An access check on a logical
-  link itself succeeds even with permission bits. Host-only files and directories
-  still go to the kernel.
+  4294967295. When the store has a kernel path, the namespace can rewrite
+  paths for both calls and let the kernel perform them. A routed run has no
+  kernel path for a stored file or directory. The namespace answers `F_OK`
+  there with 0 and refuses permission checks and ownership changes that need
+  a rewrite with `ENOTSUP`. Access checks on host-only files and directories
+  still go to the kernel. Routed ownership changes never use the host path.
+  An access check on a logical link itself succeeds even with permission bits.
 - **Only the `*at` forms are mediated.** `access` (33), `chown` (16), `lchown`
   (364) and `fchown` (123) are absent from the breakpoint list above and from
   `decode_entry`, so a tracee calling them runs natively against its own host
