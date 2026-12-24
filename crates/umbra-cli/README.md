@@ -284,6 +284,14 @@ certificate database counter open and each domain's certificate status and
 count with native answers on the same Mac. An unrelated shared memory name
 must still return `EPERM` under the profile.
 
+The `routed_exists_*`, `routed_climb_start` and `routed_parent_*` cases also
+require a loopback fixture (#590). They check existence checks on stored
+objects, a file watcher's search for its start folder, and paths with a `..`
+part at `/`. The stored rows, the search and the missing-name controls are
+compared with a native run. The parent cases have fixed expected answers, and
+check the exact refusal and exit code where a run ends. Each run gets a new host
+folder, which a routed run must leave unchanged.
+
 Its `routed_channel_*` cases check routed sequential reads by the path that
 answered them (#564): 15 cases over answers, 4 and 100 readers, return windows of
 the same and of another process, a held wait and its handler, a handler that waits

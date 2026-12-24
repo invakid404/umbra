@@ -1112,6 +1112,13 @@ copy-up for a different owner with or without file type bits. It checks
 special bits before ownership and refuses recovery after an interrupted
 mode change. Both cases use the in-process storage fixture.
 
+`cargo test -p umbra-overlay --lib -- routed_exists_ routed_parent_` uses the
+in-process fixture. A routed existence check on a stored object must answer 0
+while the other access checks answer `ENOTSUP`. A `..` part at `/` must stay
+there for a routed operand, and must still be refused by the public resolver,
+typed reads, a saved name, a start folder, a lower process root and a store with a
+physical path.
+
 `cargo test -p umbra-overlay --lib custody::cleanup_` uses local files and a
 file journal. It checks bytes, rollback, replay and writer release after a
 known result, and no operation records for a cancelled read. Unknown changes
