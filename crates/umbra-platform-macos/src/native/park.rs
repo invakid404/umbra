@@ -885,3 +885,143 @@ pub(super) mod stat_order {
         case().is_some() && STEP.load(SeqCst) == LOST
     }
 }
+
+/// Forced order for the routed-park fixture's `root_third*` cases (#601): the
+/// root's existence check, one child's close through the interposer, another
+/// child's fstat64. All of them are held back from their first arrival,
+/// whichever comes first and however many processes exist, and delivered by
+/// step. Once the check has run in the kernel all three processes are stopped,
+/// so nothing else can arrive. The close is then the first event of a poll with
+/// the full wait, and its followers are queued already.
+#[cfg(feature = "test-park-order")]
+pub(super) mod root_third {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+    /// 0: collect the three entries. 1: deliver the check. 2: wait for its
+    /// kernel return. 3: wait for a full poll. 4, 5, 6: deliver the close, the
+    /// fstat64, the return. 7: done.
+    static STEP: AtomicU8 = AtomicU8::new(0);
+    /// The root's, the closing child's and the reading child's threads, each
+    /// with the number of resumes asked for since its entry was delivered.
+    static THREADS: std::sync::Mutex<[Option<(ThreadId, u8)>; 3]> =
+        std::sync::Mutex::new([None; 3]);
+
+    fn case() -> Option<String> {
+        let case = std::env::var("UMBRA_PARK_TEST").ok()?;
+        (super::fixture::selected() && case.starts_with("root_third")).then_some(case)
+    }
+
+    /// The step that delivers `event`, if it is one of the four.
+    fn step_of(event: &TraceEvent, root: Option<TaskId>) -> Option<u8> {
+        match event {
+            TraceEvent::SyscallEntry {
+                task, registers, ..
+            } => {
+                let word = |slot| get(registers, slot).ok();
+                let child = Some(*task) != root;
+                match word(16)? {
+                    466 if !child && word(3) == Some(0x30) => Some(1),
+                    0x554d4252 if child && word(0) == Some(4) => Some(4),
+                    339 if child => Some(5),
+                    _ => None,
+                }
+            }
+            TraceEvent::SyscallExit { thread, .. } if STEP.load(SeqCst) >= 2 => {
+                (THREADS.lock().unwrap()[0].map(|t| t.0) == Some(*thread)).then_some(6)
+            }
+            _ => None,
+        }
+    }
+
+    /// The start of a poll. The close waits for one whose wait is not cut
+    /// short by the writer renewal.
+    pub(in crate::native) fn poll(max_wait: Duration) {
+        if case().is_some() && STEP.load(SeqCst) == 3 && max_wait == Duration::from_millis(100) {
+            STEP.store(4, SeqCst);
+        }
+    }
+
+    /// Look at the queue before an event is chosen.
+    pub(in crate::native) fn look(backend: &MacosTraceBackend) {
+        if case().is_none() {
+            return;
+        }
+        let root = backend.sessions.first().map(|s| s.id);
+        let queued = |step| {
+            let of = |e: &&TraceEvent| step_of(e, root) == Some(step);
+            backend.events.iter().filter(of).count()
+        };
+        match STEP.load(SeqCst) {
+            0 if (queued(1), queued(4), queued(5)) == (1, 1, 1) => STEP.store(1, SeqCst),
+            2 if queued(6) == 1 => {
+                let thread = THREADS.lock().unwrap()[0].map(|t| t.0);
+                // Set only by a call that ran in the kernel.
+                assert_eq!(backend.sessions[0].returned_syscall, thread);
+                eprintln!("routed: check point check ran in the kernel");
+                STEP.store(3, SeqCst);
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::native) fn defer(event: &TraceEvent, root: Option<TaskId>) -> bool {
+        let now = STEP.load(SeqCst);
+        case().is_some() && now < 7 && step_of(event, root).is_some_and(|step| step != now)
+    }
+
+    pub(in crate::native) fn delivered(event: &mut TraceEvent, root: Option<TaskId>) {
+        let Some(case) = case() else { return };
+        let now = STEP.load(SeqCst);
+        if now == 7 || step_of(event, root) != Some(now) {
+            return;
+        }
+        let (index, name) = match now {
+            1 => (0, "check entry"),
+            4 => (1, "close entry"),
+            5 => (2, "fstat entry"),
+            _ => (0, "check return"),
+        };
+        eprintln!("routed: check point deliver {name}");
+        STEP.store(now + 1, SeqCst);
+        match event {
+            TraceEvent::SyscallEntry { thread, .. } => {
+                THREADS.lock().unwrap()[index] = Some((*thread, 0));
+            }
+            TraceEvent::SyscallExit { task, thread, .. } if case.ends_with("_signal") => {
+                let (task, thread) = (*task, *thread);
+                *event = TraceEvent::Signal {
+                    task,
+                    thread,
+                    signal: libc::SIGUSR1,
+                    token: umbra_core::SignalToken {
+                        task,
+                        thread,
+                        exec_generation: 0,
+                        sequence: 1,
+                        signal: libc::SIGUSR1,
+                    },
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// Each call's first resume runs or answers it; the second releases it
+    /// from its return.
+    pub(in crate::native) fn resumed(thread: ThreadId) {
+        if case().is_none() {
+            return;
+        }
+        let names = ["check", "close", "fstat"];
+        for (slot, name) in THREADS.lock().unwrap().iter_mut().zip(names) {
+            if let Some((owner, count)) = slot {
+                if *owner == thread && *count < 2 {
+                    *count += 1;
+                    let what = ["runs", "is released"][usize::from(*count) - 1];
+                    eprintln!("routed: check point {name} {what}");
+                }
+            }
+        }
+    }
+}
