@@ -323,7 +323,9 @@ ABI memory callbacks and before resuming), and process one syscall at a
 time: decode through the negotiated ABI, resolve through the namespace, prepare
 (which journals intent and performs copy-up or creation), ask the platform to
 prepare the physical rewrite, apply it, then resume to the matching exit, observe
-the outcome and commit or abort. Not every operation reaches the kernel: when the
+the outcome and commit or abort. In a run with routed NFS persistence a
+rewritten stat or access check skips these steps, as described at the end of this section.
+Not every operation reaches the kernel: when the
 namespace answers `resolve` with a refusal for the tracee, `deny_to_tracee`
 emulates that errno into the return register and resumes, so no intent is
 journalled, no rewrite is prepared and the syscall never executes. Its call sites share that implementation, and the refusals that reach it are

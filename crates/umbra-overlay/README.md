@@ -185,7 +185,10 @@ new resolutions are blocked while a transaction is pending.
 - `FsOp::Access` is a read-through probe of the merged namespace: it rewrites to
   the shadow object when one exists and to the base otherwise, and it never
   copies up, not even for a `W_OK` probe. Nothing is journaled, because a probe
-  reports current permissions rather than authorizing a later mutation. The
+  reports current permissions rather than authorizing a later mutation. In a
+  routed run with NFS persistence, a `Stat` or `Access` that resolves to a
+  `Rewrite` keeps no plan and starts no transaction (#608): it names a base
+  object, which no call of the run changes, and the kernel answers it. The
   resolver now separates the two absence shapes at its own boundary, and one
   ownership limit remains invisible from its answer alone:
   - A **truly-absent** target resolves to `NotFound`. The supervisor turns a
