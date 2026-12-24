@@ -722,14 +722,16 @@ static void selection(const char *name, const char *file, int native) {
 // stats `seed.txt` beside the destination (or that directory, or with a bad
 // buffer, or without following links, or with `_atfd` relative to an open
 // descriptor for that directory), or with `_access` checks it with
-// faccessat instead; the parent then stats the same file
+// faccessat instead (for reading, or with `_existence_access` for existence
+// with flags 0x30, #597); the parent then stats the same file
 // (without following links for `_parent_nofollow`), or with `_free` only asks
 // an open descriptor for its path, or with `_close` closes that descriptor
 // through the close stub (6), or with `_close_nocancel` through
 // `__close_nocancel` (399), neither through the interposer; with
 // `_getdirentries` reads the open directory through the traced
 // `__getdirentries64` (344); with `_read` reads the open file through the
-// interposer's read; with `_getcwd` asks for the working directory through
+// interposer's read; with `_release` closes it through the interposer's
+// close; with `_getcwd` asks for the working directory through
 // the interposer; with `_fstatfs` (after the child's no-follow stat) asks
 // for the open file's filesystem through libc's fstatfs (346). Each answer is printed the moment its call
 // returns; then one reap and the ECHILD after it, for comparison with native.

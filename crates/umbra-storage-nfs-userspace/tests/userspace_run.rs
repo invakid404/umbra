@@ -20982,8 +20982,9 @@ handler_tests! {
     routed_park_nest_open_free: "nest_open_free", None;
 }
 
-/// A child's rewritten path stat stops at its entry, its parent then stops at
-/// an entry of its own, and only after that does the child's return arrive
+/// A child's rewritten path stat or access check stops at its entry, its
+/// parent then stops at an entry of its own, and only after that does the
+/// child's return arrive
 /// (#520). An answered case prints the native run's lines exactly (in either
 /// order), with one reap and ECHILD after it. A refusal case ends the run with
 /// `refusal` before either call answers: neither the child nor the parent
@@ -21187,7 +21188,7 @@ stat_order_tests! {
     // (#520).
     routed_stat_order_nofollow_fstatfs: "stat_order_nofollow_fstatfs", None;
     // A stat relative to an open directory descriptor and an access check
-    // are not, so the parent's stat meets the refusal, which names both
+    // for reading (`routed_stat_order_access`, below) are not, so the parent's stat meets the refusal, which names both
     // calls, the pending call's directory and flags, the processes and the
     // rule (#520).
     routed_stat_order_atfd: "stat_order_atfd", Some(

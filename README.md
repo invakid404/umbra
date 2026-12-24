@@ -279,10 +279,12 @@ launchd's session.
 The routed job also forces a second process's call (a stat, a close, a
 directory read or a file read) while a rewritten stat awaits its return,
 and compares the held pair with native. Behind a no-follow pending stat it
-compares a stat, a no-cancel close and an fstatfs the same way. A descriptor-relative
-pending stat, a pending access check, and a working-directory query (which
-is checked before the hold) are refused with the full message, and each
-refusal is checked. A hosted step checks the hold's bound and run modes with supervisor
+compares a stat, a no-cancel close and an fstatfs the same way, and behind a
+pending existence check with flags 0x30 a stat and a close through the
+interposer. A descriptor-relative
+pending stat, any other pending access check, and a working-directory query
+(which is checked before the hold) are refused with the full message; the
+job checks each refusal, with a read check as the access case. A hosted step checks the hold's bound and run modes with supervisor
 unit tests.
 
 The routed job also counts the exchanges with the platform's helper process

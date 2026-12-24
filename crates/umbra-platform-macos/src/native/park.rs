@@ -651,7 +651,7 @@ pub(super) fn page_read(backend: &MacosTraceBackend, index: usize, fd: Option<u6
 }
 
 /// Forced order for the routed-park fixture's `stat_order*` cases (#520). A
-/// child's rewritten path stat stops at its entry, the parent then stops at an
+/// child's rewritten path stat or access check stops at its entry, the parent then stops at an
 /// entry of its own, and only after that is the child's matching return
 /// delivered. A read that waits in its slot page has no entry yet: its published
 /// request is then the parent's step, and it is accepted only later. The fault
@@ -708,8 +708,8 @@ pub(super) mod stat_order {
         }
     }
 
-    /// The child's call the order starts from: faccessat (466) for
-    /// `_access`, otherwise fstatat64 (470).
+    /// The child's call the order starts from: faccessat (466) for a case
+    /// with `_access` in its name, otherwise fstatat64 (470).
     fn child_call(case: &str) -> u64 {
         if case.contains("_access") {
             466
