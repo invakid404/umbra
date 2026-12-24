@@ -585,9 +585,10 @@ may have answered by then.
 Anything else while an entry is held or kept stops the run through the ordinary
 failure handling: a wrong return, another entry, a signal, an idle poll, an
 expired bound, a changed or lost stop, or a poll error. The refusal of
-another entry ("third entry") names the pending call as above, the waiting entry's call
-and the new entry's call, and says whether the new entry's process is the pending call's, the
-held call's or another. The hold's own
+another entry ("third entry") names the pending call (with its directory
+argument and flags for a stat or an access check), the waiting entry's call and
+the new entry's call. It also says whether the new entry's process is the
+pending call's, the waiting call's or another. The hold's own
 messages say "stat return" for a pending existence check too, and for the
 close's return while an entry is kept. A failure after the owner's
 return has been handled, in renewal or in the held call's own handling, also
