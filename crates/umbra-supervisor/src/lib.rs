@@ -368,10 +368,12 @@ pub struct Supervisor {
     renew_at: Option<Instant>,
     /// The rewritten path stat (#520) or existence check (#597) awaiting its
     /// kernel return that a second process's routed entry, of any call, may
-    /// be held behind. The flag says it is an access check; it only keeps
-    /// the refusal text of an entry that is not held.
+    /// be held behind. The flag identifies the existence check, for refusal
+    /// messages and for deciding whether a third entry can wait behind it (#601).
     stat_owner: Option<(TaskId, ThreadId, OperationId, bool)>,
     held_stat: Option<events::HeldStat>,
+    /// One more entry kept until the held call has returned (#601).
+    third_entry: Option<events::ThirdEntry>,
     /// The newest pending operation's task, thread, id and call, so the
     /// overlay's pending-operation refusal can name it (#520).
     pending_call: Option<(TaskId, ThreadId, OperationId, String)>,
@@ -541,6 +543,7 @@ impl Supervisor {
             renew_at: None,
             stat_owner: None,
             held_stat: None,
+            third_entry: None,
             pending_call: None,
             poll_end: None,
             operations: BTreeMap::new(),

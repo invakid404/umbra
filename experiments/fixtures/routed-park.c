@@ -872,6 +872,54 @@ static void stat_order(const char *c, const char *dest) {
     CHECK(again == -1 && again_errno == ECHILD);
 }
 
+// The root process checks an object no process has opened, child A closes a
+// descriptor of the run through the interposer, and child B reads the type of
+// the run's file or of a pipe. Each target call is the first of its kind, and
+// no child starts before both exist (#601).
+static void root_third(const char *c, const char *dest) {
+    char dir[1024], file[1100], object[1100], b;
+    CHECK(strlcpy(dir, dest, sizeof dir) < sizeof dir);
+    char *slash = strrchr(dir, '/');
+    CHECK(slash);
+    *slash = 0;
+    snprintf(file, sizeof file, "%s/seed.txt", dir);
+    snprintf(object, sizeof object, "%s/check.txt", dir);
+    int g = open(file, O_RDONLY), p[2], start[2], status = -1;
+    CHECK(g >= 0 && !pipe(p) && !pipe(start));
+    int fds = strstr(c, "_pipe") ? p[0] : g;
+    pid_t k[2];
+    for (int i = 0; i < 2; i++) {
+        CHECK((k[i] = fork()) >= 0);
+        if (k[i]) continue;
+        CHECK(read(start[0], &b, 1) == 1);
+        errno = 0;
+        if (!i) {
+            int rc = close(g), e = errno;
+            errno = 0;
+            int gone = fcntl(g, F_GETFD), gone_errno = errno;
+            fprintf(stderr, "routed: root_third close rc=%d errno=%d gone=%d errno=%d\n", rc, e,
+                    gone, gone_errno);
+        } else {
+            struct stat st;
+            memset(&st, 0, sizeof st);
+            int rc = fstat(fds, &st), e = errno;
+            fprintf(stderr, "routed: root_third fstat rc=%d errno=%d type=%o size=%lld\n", rc, e,
+                    st.st_mode & S_IFMT, (long long)st.st_size);
+        }
+        _exit(0);
+    }
+    CHECK(write(start[1], "!!", 2) == 2);
+    errno = 0;
+    int rc = faccessat(AT_FDCWD, object, F_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW), e = errno;
+    fprintf(stderr, "routed: root_third check rc=%d errno=%d\n", rc, e);
+    for (int i = 0; i < 2; i++) {
+        CHECK(waitpid(k[i], &status, 0) == k[i]);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+    fprintf(stderr, "routed: root_third done\n");
+}
+
 int main(int argc, char **v) {
     if (!strncmp(v[2], "sel_", 4)) {
         alarm(50);
@@ -879,6 +927,7 @@ int main(int argc, char **v) {
         return 0;
     }
     alarm(50);
+    if (!strncmp(v[2], "root_third", 10)) { root_third(v[2], v[argc - 1]); return 0; }
     if (!strncmp(v[2], "stat_order", 10)) { stat_order(v[2], v[argc - 1]); return 0; }
     if (!strncmp(v[2], H_PREFIX, strlen(H_PREFIX))) { handler_case(v[1], v[2], v[argc - 1]); return 0; }
     if (!strcmp(v[2],"ordinary_handler") || !strcmp(v[2],"seek") || !strcmp(v[2],"poll")) { ordinary_handler(!strcmp(v[2],"seek"),!strcmp(v[2],"poll"),v[argc-1]); return 0; }

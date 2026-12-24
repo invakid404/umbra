@@ -8207,6 +8207,8 @@ impl TraceBackend for MacosTraceBackend {
         if max_wait.is_zero() || max_wait > Duration::from_millis(100) {
             return Err(error("poll_event", "invalid wait budget"));
         }
+        #[cfg(feature = "test-park-order")]
+        park::root_third::poll(max_wait);
         let limit = crate::clock::now()
             .checked_add(max_wait)
             .ok_or_else(|| error("poll_event", "wait overflow"))?;
@@ -8220,9 +8222,13 @@ impl TraceBackend for MacosTraceBackend {
                     .is_some_and(|r| r.hold_root(crate::clock::now()))
             });
             let root = self.sessions.first().map(|s| s.id);
+            #[cfg(feature = "test-park-order")]
+            park::root_third::look(self);
             let deliver = self.events.iter().position(|event| {
                 #[cfg(feature = "test-park-order")]
-                if park::stat_order::defer(event, root, self.sessions.len()) {
+                if park::root_third::defer(event, root)
+                    || park::stat_order::defer(event, root, self.sessions.len())
+                {
                     return false;
                 }
                 !hold_root || !matches!(event, TraceEvent::Exit { task, .. } if Some(*task) == root)
@@ -8232,6 +8238,8 @@ impl TraceBackend for MacosTraceBackend {
                 if let Some(poll) = park::stat_order::delivered(self, index, root)? {
                     return Ok(poll);
                 }
+                #[cfg(feature = "test-park-order")]
+                park::root_third::delivered(&mut self.events[index], root);
                 return Ok(umbra_platform::EventPoll::Event(
                     self.events.remove(index).unwrap(),
                 ));
@@ -8573,7 +8581,10 @@ impl TraceBackend for MacosTraceBackend {
         }
         let i = self.thread_index(command.thread)?;
         #[cfg(feature = "test-park-order")]
-        park::stat_order::resumed(command.thread);
+        {
+            park::stat_order::resumed(command.thread);
+            park::root_third::resumed(command.thread);
+        }
         if self.sessions[i].script.is_some() || matches!(command.mode, ResumeMode::ScriptBase(_)) {
             if let (ResumeMode::ScriptBase(base), None, true) =
                 (command.mode, command.signal, self.sessions[i].stopped)

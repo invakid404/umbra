@@ -10849,9 +10849,13 @@ fn slate_c10_10_fork_helper_refusal() {
     // for byte. Only the spawn region and its argument registers changed. The
     // native child wrote, the routed run refused before the child wrote, and
     // the writer reopened. The same runtime-witness limitation applies.
+    // For #601, native.rs gains only calls into the root_third test order,
+    // behind test-park-order. single_thread and the Fork and Park arms match
+    // 355b13e4 byte for byte. The native child wrote, the routed run refused
+    // before the child wrote, and the writer reopened. The same limitation applies.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("cf334e94712acea75e04f2709804cbd80394739f517d6fd0c66abc43c7118ecf"),
+        Some("af3c80184e12ef50afc734da33c564aeb1dcbd7498e9bac17f9cd045af31faa4"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -21207,7 +21211,7 @@ stat_order_tests! {
     routed_stat_order_existence_access: "stat_order_existence_access", None;
     routed_stat_order_existence_access_release: "stat_order_existence_access_release", None;
     routed_stat_order_existence_access_wrong: "stat_order_existence_access_wrong", Some("pending stat: wrong return");
-    routed_stat_order_existence_access_third: "stat_order_existence_access_third", Some("pending stat: third entry");
+    routed_stat_order_existence_access_third: "stat_order_existence_access_third", Some("pending stat: third entry while a held call waits for another process's stat return; pending call 466 (directory current, flags 0x30) from a child process, held call 470, new call 466 from the pending call's process");
     routed_stat_order_existence_access_signal: "stat_order_existence_access_signal", Some("pending stat: signal");
     routed_stat_order_existence_access_idle: "stat_order_existence_access_idle", Some("pending stat: idle");
     routed_stat_order_existence_access_lost: "stat_order_existence_access_lost", Some("check point stop lost");
@@ -21219,7 +21223,7 @@ stat_order_tests! {
     routed_stat_order_parent_nofollow: "stat_order_parent_nofollow", None;
     routed_stat_order_wrong: "stat_order_wrong", Some("pending stat: wrong return");
     routed_stat_order_task: "stat_order_task", Some("pending stat: wrong return");
-    routed_stat_order_third: "stat_order_third", Some("pending stat: third entry");
+    routed_stat_order_third: "stat_order_third", Some("pending stat: third entry while a held call waits for another process's stat return; pending call 470 (directory current, flags 0x0) from a child process, held call 470, new call 470 from the pending call's process");
     routed_stat_order_signal: "stat_order_signal", Some("pending stat: signal");
     routed_stat_order_idle: "stat_order_idle", Some("pending stat: idle");
     routed_stat_order_poll: "stat_order_poll", Some("check point poll failure");
@@ -21230,6 +21234,135 @@ stat_order_tests! {
         "check point stop deadline expired"
     );
     routed_stat_order_lost: "stat_order_lost", Some("check point stop lost");
+}
+
+/// The root's existence check runs in the kernel while one child's close through
+/// the interposer and then another child's fstat64 arrive, or the fstat64 and
+/// then the close (`root_third_reverse*`) (#601). The platform forces that
+/// order. An answered case prints the native run's lines, each once;
+/// a refusal ends the run before any of the three calls answers.
+#[cfg(feature = "test-routed-park")]
+fn root_third(case: &str, refusal: Option<&str>) {
+    let (host, port) = fixture().expect("routed root third needs the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-park", "UMBRA_ROUTED_PARK");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    for folder in [root, workspace.as_path()] {
+        std::fs::write(folder.join("seed.txt"), b"seed\n").unwrap();
+        std::fs::write(folder.join("check.txt"), b"check\n").unwrap();
+    }
+    let answers = |log: &str| {
+        let mut lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.starts_with("routed: root_third "))
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(root.join("control"))
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    let kind = if case.ends_with("_pipe") {
+        "type=10000 size=0"
+    } else {
+        "type=100000 size=5"
+    };
+    let expected = [
+        "routed: root_third check rc=0 errno=0".to_owned(),
+        "routed: root_third close rc=0 errno=0 gone=-1 errno=9".to_owned(),
+        "routed: root_third done".to_owned(),
+        format!("routed: root_third fstat rc=0 errno=0 {kind}"),
+    ];
+    assert!(
+        native.status.success() && answers(&control) == expected,
+        "precondition not met: the native run did not give the expected answers"
+    );
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    eprintln!("routed: {case} run exit {:?}", run.status);
+    let points: Vec<_> = log
+        .lines()
+        .filter_map(|l| l.strip_prefix("routed: check point "))
+        .collect();
+    let calls = if case.starts_with("root_third_reverse") {
+        ["fstat", "close"]
+    } else {
+        ["close", "fstat"]
+    };
+    let mut order = vec![
+        "deliver check entry".to_owned(),
+        "check runs".to_owned(),
+        "check ran in the kernel".to_owned(),
+    ];
+    order.extend(calls.map(|call| format!("deliver {call} entry")));
+    if refusal != Some("third entry") {
+        order.push("deliver check return".to_owned());
+    }
+    if refusal.is_none() {
+        order.push("check is released".to_owned());
+        for call in calls {
+            order.extend([format!("{call} runs"), format!("{call} is released")]);
+        }
+    }
+    if let Some(reason) = refusal {
+        let text = format!("InvalidState during pending stat: {reason} while a held call waits for another process's stat return");
+        assert_eq!(log.matches(&text).count(), 1, "{text}");
+        assert_eq!(run.status, Some(1));
+        assert!(answers(log).is_empty(), "answered before the refusal");
+    } else {
+        assert_eq!(run.status, Some(0));
+        assert_eq!(run.child_exit(), 0);
+        assert_eq!(answers(log), expected);
+        assert!(journal_records_completion(&run));
+    }
+    assert_eq!(points, order, "check points");
+    let mut names: Vec<_> = std::fs::read_dir(&run.workspace)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["check.txt", "seed.txt"], "the workspace changed");
+    for (leaf, bytes) in [
+        ("seed.txt", b"seed\n".as_slice()),
+        ("check.txt", b"check\n"),
+    ] {
+        assert_eq!(std::fs::read(run.workspace.join(leaf)).unwrap(), bytes);
+        let mut path = shadow_path(&run);
+        *path.last_mut().unwrap() = leaf.as_bytes().to_vec();
+        assert_eq!(read_through_client(&host, port, &path), None, "{leaf}");
+    }
+    assert_host_write_root_empty(&run);
+    assert_no_nfs_mount(&host, port, &[root], "after");
+}
+
+macro_rules! root_third_tests {
+    ($($name:ident: $case:literal, $refusal:expr;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            root_third($case, $refusal);
+            eprintln!(concat!("\nrouted: ", stringify!($name), " verified"));
+        }
+    )*};
+}
+
+root_third_tests! {
+    routed_stat_order_root_third_file: "root_third_file", None;
+    routed_stat_order_root_third_pipe: "root_third_pipe", None;
+    routed_stat_order_root_third_signal: "root_third_signal", Some("signal");
+    routed_stat_order_root_third_reverse_file: "root_third_reverse_file", None;
+    routed_stat_order_root_third_reverse_signal: "root_third_reverse_signal", Some("signal");
 }
 
 #[cfg(feature = "test-routed-park")]
