@@ -580,7 +580,9 @@ it arrived. The check's return is handled, then the held call, then the held
 call's own return, and only then the kept entry, through the ordinary entry
 path. The three calls overlap in three processes, and the close changes only its
 own process's descriptors, so either order can happen natively. An `fstat64` on a
-host descriptor goes to the kernel and is never held. That
+host descriptor is never the held call, because it goes to the kernel before the
+hold is considered. It can be the kept third call, whose descriptor is not looked
+at until its turn. The kept entry's
 wait may pass the first bound, which is not reset; no other bound, sleep or
 retry is added. A failure or another event while the entry is kept ends the run
 as below, and the kept call does not answer. The check, and then the held call,

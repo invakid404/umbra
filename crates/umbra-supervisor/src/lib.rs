@@ -368,8 +368,8 @@ pub struct Supervisor {
     renew_at: Option<Instant>,
     /// The rewritten path stat (#520) or existence check (#597) awaiting its
     /// kernel return that a second process's routed entry, of any call, may
-    /// be held behind. The flag says it is an access check; it only keeps
-    /// the refusal text of an entry that is not held.
+    /// be held behind. The flag identifies the existence check, for refusal
+    /// messages and for deciding whether a third entry can wait behind it (#601).
     stat_owner: Option<(TaskId, ThreadId, OperationId, bool)>,
     held_stat: Option<events::HeldStat>,
     /// One more entry kept until the held call has returned (#601).
