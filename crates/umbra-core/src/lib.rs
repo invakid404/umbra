@@ -364,11 +364,11 @@ pub struct AccessMode {
 pub struct AccessFlags {
     /// Check against the effective identity rather than the real one.
     ///
-    /// No namespace reads this today, and that is deliberate rather than an
-    /// oversight: a rewrite replaces only the path operand, so the native flag
-    /// survives in its own register and the kernel honours it against the
-    /// rewritten path. A namespace that starts answering an access probe
-    /// without the kernel has to begin honouring this itself.
+    /// No namespace reads this flag today. When a path is rewritten, the kernel
+    /// still sees the original identity flag. For a stored file or directory a
+    /// routed run answers existence itself and refuses permission checks. On a
+    /// logical link itself, access succeeds for every permission mask. A namespace
+    /// that evaluates permissions based on the caller must honour this flag.
     pub effective_ids: bool,
     /// Follow.
     pub follow: bool,

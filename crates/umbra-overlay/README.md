@@ -34,7 +34,7 @@ operation uses the resolved name, so changing the original link cannot redirect 
 The other supported open is literal `/dev/fd/N` with `open` or
 `openat(AT_FDCWD, ...)`. N must be decimal without leading zeros (except `0`)
 and absent from the caller's routed table. Links such as `/dev/stdin`, relative
-spellings, real directory descriptors, high routed descriptors and low aliases
+spellings, `/../dev/fd/N`, real directory descriptors, high routed descriptors and low aliases
 cannot use this handoff.
 
 On routed regular files, seek and positional read check the open file against
@@ -928,7 +928,13 @@ supervisor can establish the broader clean-handoff conditions.
 Resolution walks raw byte components from `ProcessContext::cwd`, logical root, or
 tracked dirfd logical anchors. It checks directory prefixes, validates dirfd object
 identity, ignores dirfd for absolute paths, preserves non-UTF-8 names, and rejects
-`..` above the logical root. It does not use UTF-8 conversion or `canonicalize` to
+`..` above the logical root, with one exception. In a routed run whose process root
+is `/`, a `..` part in a program's own path operand, or in a link that operand
+follows, stays at `/`, as on macOS. This covers rename destinations, `chdir` and the
+device check on opens. The public resolver, the recheck of an open descriptor's
+saved name, the start folder of a relative operand, typed reads and directory
+pages, a lower process root, and local and mounted runs still refuse it.
+Resolution does not use UTF-8 conversion or `canonicalize` to
 establish containment. Runtime path composition happens only after anchored
 storage/base validation.
 
@@ -1021,14 +1027,17 @@ alone and so still ends the run on a link loop.
 Tracee-visible errnos are produced at the refusal site instead, as
 `Ok(ResolvedAction::Deny(Errno(N)))` — the dominant idiom inside
 `Overlay::resolve`: `Errno(62)` for the `O_NOFOLLOW` symlink leaf at
-the open check, and `Errno(45)` for unsupported timestamps and routed rewrites. Of `resolve`'s two
+the open check, and `Errno(45)` for unsupported timestamps and routed rewrites. An
+existence check (`F_OK`) on an object in a routed run's store is not refused: the walk
+found the object, so the answer is 0. Of `resolve`'s two
 outcomes only a `Deny` reaches `deny_to_tracee` and resumes the tracee; an `Err`
 does not.
 
 Absolute targets restart at `ProcessContext::root`; relative targets start at the
 link's containing logical directory. Expansion precedes `..` processing, and a
 parent above the logical root returns the existing containment error before any
-physical operation is prepared. Non-UTF-8 bytes, repeated separators, and dots are
+physical operation is prepared, except where a routed operand stays at `/` (see
+[Byte resolution](#byte-resolution)). Non-UTF-8 bytes, repeated separators, and dots are
 preserved in stored targets. Typed reads and directory pages use the same resolver
 from the storage logical root; native calls honor their process root and dirfd.
 
@@ -1102,6 +1111,14 @@ answers after copy-up, moves, replacement, removal and recreation.
 copy-up for a different owner with or without file type bits. It checks
 special bits before ownership and refuses recovery after an interrupted
 mode change. Both cases use the in-process storage fixture.
+
+`cargo test -p umbra-overlay --lib -- routed_exists_ routed_parent_` uses the
+in-process fixture. A routed existence check on a stored file or directory,
+including `/`, must answer 0 while permission checks on those paths answer
+`ENOTSUP`. A `..` part at `/` must stay
+there for a routed operand, and must still be refused by the public resolver,
+typed reads, a saved name, a start folder, a lower process root and a store with a
+physical path.
 
 `cargo test -p umbra-overlay --lib custody::cleanup_` uses local files and a
 file journal. It checks bytes, rollback, replay and writer release after a

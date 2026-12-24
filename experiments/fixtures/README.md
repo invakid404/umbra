@@ -345,6 +345,13 @@ reach 19, which the test build of the platform sets; none waits for a time. In
 that read waiting, its test build counts this and sets the priority, so the handler
 ends and reports the read as unanswered.
 
+`routed-exists.c` makes access checks on stored, host-only, removed and missing
+names, and `routed-parent.c` makes the same calls with and without `/..` in
+front. `routed-climb.c` links CoreFoundation and repeats the search a file
+watcher makes for a reachable start folder, capped at 64 steps. The CLI's
+`routed_exists_*`, `routed_parent_*` and `routed_climb_start` tests give each run
+a new host folder and check that a routed run leaves it unchanged.
+
 The listing cases use `routed-pace.c` with a workspace path. `markers`
 reads directories of one and 16 base files. `cont` reads 128 files across
 pages. Both check each name and type once and read again after EOF.
