@@ -2290,7 +2290,7 @@ fn a_routed_o_trunc_open_shortens_a_non_empty_object() {
 /// That is reachable by `create a file, then stat it`, which is what `cp`,
 /// `install` and both the Rust and Go standard libraries do.
 ///
-/// It is still unsupported — routing it properly means answering `Stat`/`Access`
+/// Path `Stat` on a stored file is still unsupported — routing it means answering `Stat`
 /// through an ABI encoder, a larger slice than the toy this one claims — but it
 /// is now a visible `ENOTSUP`, which is the discipline every other unsupported
 /// routed operation already holds.
@@ -8214,7 +8214,7 @@ fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
 ///
 /// **THIS IS THE CASE THAT GOES RED WHEN #152 IS FIXED PROPERLY**, and it is the
 /// only one of the four this slice adds that does. #152's residual is path
-/// `Stat`, and `Access` with a permission bit, on a shadow object, refused
+/// `Stat`, and `Access` with a permission bit, on a stored file or directory, refused
 /// `ENOTSUP` in `Overlay::resolve`; routing them properly means answering them through an ABI
 /// encoder the way `Fstat` already is, and a path `Stat` cannot be answered at
 /// all while the calls that issue it carry no breakpoint. So the fix must add

@@ -4409,7 +4409,7 @@ impl Overlay {
             // reports an honest exit code -- and it deliberately did **not**
             // widen this arm: `Fstat` names a descriptor, so it never reaches
             // the path resolution above, and `Stat` and an `Access` with a read,
-            // write or execute bit on a shadow object are still refused here.
+            // write or execute bit on a stored file or directory are still refused here.
             // Routing those is a further slice,
             // and until it happens this keeps the limit visible instead of
             // fatal.
