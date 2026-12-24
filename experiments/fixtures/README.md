@@ -345,6 +345,10 @@ reach 19, which the test build of the platform sets; none waits for a time. In
 that read waiting, its test build counts this and sets the priority, so the handler
 ends and reports the read as unanswered.
 
+`routed-entries.c` runs several processes whose calls arrive while one process's
+path check is pending (#608). The routed job compiles it and compares its lines
+with a native run; the order is forced by the platform's test control.
+
 `routed-exists.c` makes access checks on stored, host-only, removed and missing
 names, and `routed-parent.c` makes the same calls with and without `/..` in
 front. `routed-climb.c` links CoreFoundation and repeats the search a file

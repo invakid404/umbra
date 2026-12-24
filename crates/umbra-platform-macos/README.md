@@ -2013,21 +2013,33 @@ through the interposer) until the child's entry (`fstatat64`, or `faccessat` for
 access cases) is delivered, then holds the child's return until the
 parent's entry is delivered. A read that waits in its slot page has no entry yet:
 its published request counts as the parent's step, and it is accepted after the
-child's return. The platform prints a `routed: check point` line for each
+child's return. An answer Umbra gives itself is always delivered next, as when
+the queue holds nothing else. The platform prints a `routed: check point` line for each
 step and for each release the supervisor asks for: the child from its return
 stop, the parent from its entry. The fault cases replace that return, or the
-poll that would deliver it, so each refusal can be checked. The supervisor's
-own held bound is checked by the `held_stat_bound_expired_*` unit tests, not
-by a routed case.
+poll that would deliver it. The events they make up do not happen in the
+kernel; they check how the run ends.
 
 The five `routed_stat_order_root_third_*` cases (#601) use three processes: the
 root's existence check, one child's close through the interposer and another
 child's `fstat64` of the run's file or of a pipe. The platform holds all three
 entries back from their first arrival, runs the check in the kernel, and then
-delivers the close, the `fstat64` and the check's return in that order, starting
+delivers the close, the `fstat64` and the check's return in that order, each
+followed at once by the answer Umbra gives it, starting
 at a poll with the full wait. The two `reverse` cases deliver the `fstat64` before
 the close. A signal case replaces that return with a signal
 stop. The test requires each delivery and release once and in order.
+
+The `routed_entries_*` cases (#608) use the `routed-entries.c` fixture and the
+order control in `native/entry_order.rs`. Each process announces its next call,
+and acknowledges each answer it has printed, with an existence check of an absent
+`entries-*` name. The control delivers the pending check once every process
+waits at its announced call, then the other calls in the asked order after the
+kernel has run the check, and the check's return only when every other answer is
+acknowledged. It compares the check's call number, directory, name, flags and
+mask with the announced ones. A call other than the announced one is reported as
+"precondition not met", apart from a wrong answer. The control prints a
+`routed: entry order` line for each step, and the test requires the exact list.
 
 On macOS ARM64 with debugger permission, use the self-hosted **Qualify
 multithreaded parked waits** step in `.github/workflows/ci.yml` for the exact
