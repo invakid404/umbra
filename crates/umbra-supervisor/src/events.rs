@@ -37,11 +37,11 @@ struct TaskMemory<'a> {
 }
 
 /// A second process's routed entry, of any call, held at the overlay binding
-/// while another process's rewritten path stat still waits for its kernel
-/// return (#520), or its fstatfs on a routed descriptor held before the
-/// filesystem query.
+/// while another process's rewritten path stat (#520) or existence check
+/// (#597) still waits for its kernel return, or its fstatfs on a routed
+/// descriptor held before the filesystem query.
 /// Its handling resumes from that binding (or that query), once, after the
-/// first stat's matching return has been handled.
+/// first call's matching return has been handled.
 pub(super) struct HeldStat {
     task: TaskId,
     thread: ThreadId,
@@ -85,6 +85,8 @@ fn call_detail(operation: &FsOp, registers: &umbra_core::RegisterSet) -> String 
     }
 }
 
+/// A run that ends while a call is held. The wording is the same when the
+/// pending call is an existence check rather than a stat (#597).
 fn held_refusal(reason: &str) -> UmbraError {
     error(
         ErrorKind::InvalidState,
@@ -397,13 +399,17 @@ impl Supervisor {
         refusal
     }
 
-    /// The pending call a hold may wait behind (#520):
-    /// fstatat64(AT_FDCWD, path, buf, flags) with flags 0 or
-    /// AT_SYMLINK_NOFOLLOW (0x20), not a mutation, in a run with routed
-    /// storage and NFS persistence. Both flag values were measured in routed
-    /// Codex runs. Its caller also requires a kernel rewrite and no
-    /// descriptor effect. Local development with interposition also has a
-    /// descriptor floor, so the floor alone is not enough. A wider pending
+    /// The pending calls a hold may wait behind, neither one a mutation, in a
+    /// run with routed storage and NFS persistence:
+    /// - fstatat64(AT_FDCWD, path, buf, flags) with flags 0 or
+    ///   AT_SYMLINK_NOFOLLOW (0x20) (#520);
+    /// - the existence check faccessat(AT_FDCWD, path, F_OK, flags) with
+    ///   flags AT_EACCESS | AT_SYMLINK_NOFOLLOW (0x30) (#597).
+    ///
+    /// Each shape was measured in routed Codex runs; any other mask, flags or
+    /// directory argument stays outside. Its caller also requires a kernel
+    /// rewrite and no descriptor effect. Local development with interposition
+    /// also has a descriptor floor, so the floor alone is not enough. A wider pending
     /// case (any stat, any directory argument and flags) ended a routed Codex
     /// run earlier, at a refusal that was not reproduced, so it was
     /// withdrawn; a stat relative to a directory descriptor stays outside.
@@ -415,21 +421,31 @@ impl Supervisor {
     ) -> bool {
         self.budget.as_ref().is_some_and(|b| b.routed_chdir)
             && !mutation
-            && matches!(
-                operation,
+            && match operation {
                 FsOp::Stat {
                     dir: umbra_core::DirRef::Cwd,
                     ..
+                } => {
+                    darwin_word(registers, 16) == Some(470)
+                        && matches!(darwin_word(registers, 3), Some(0 | 0x20))
                 }
-            )
-            && darwin_word(registers, 16) == Some(470)
-            && matches!(darwin_word(registers, 3), Some(0 | 0x20))
+                FsOp::Access {
+                    dir: umbra_core::DirRef::Cwd,
+                    mode,
+                    ..
+                } => {
+                    !(mode.read || mode.write || mode.execute)
+                        && darwin_word(registers, 16) == Some(466)
+                        && darwin_word(registers, 3) == Some(0x30)
+                }
+                _ => false,
+            }
     }
 
     /// The bound to hold an entry from `task` to (#520), if it is held:
-    /// another process's measured stat still waits for its kernel return,
-    /// with no routed descriptor effect in flight. The entry's call does not
-    /// matter; it would otherwise meet the overlay's pending-operation
+    /// another process's measured stat or existence check still waits for its
+    /// kernel return, with no routed descriptor effect in flight. The entry's
+    /// call does not matter; it would otherwise meet the overlay's pending-operation
     /// refusal at the binding.
     fn hold_end(&self, task: TaskId) -> Option<Instant> {
         self.hold_check(task).ok()
@@ -437,24 +453,28 @@ impl Supervisor {
 
     /// [`Self::hold_end`], or the rule that keeps the entry from being held.
     fn hold_check(&self, task: TaskId) -> std::result::Result<Instant, &'static str> {
-        let Some((owner, owner_thread, id)) = self.stat_owner else {
-            return Err("the pending call is not the measured stat");
+        const OTHER: &str = "the pending call is not the measured stat";
+        let Some((owner, owner_thread, id, access)) = self.stat_owner else {
+            return Err(OTHER);
         };
         if self.operations.get(&owner_thread) != Some(&id) {
-            return Err("the pending call is not the measured stat");
+            return Err(OTHER);
         }
+        // Behind an access check, an entry that is not held keeps the
+        // refusal it met before any access check could own a hold (#597).
+        let rule = |rule| if access { OTHER } else { rule };
         if owner == task {
-            return Err("same process");
+            return Err(rule("same process"));
         }
         if !self.routed.is_empty() {
-            return Err("a descriptor effect is in flight");
+            return Err(rule("a descriptor effect is in flight"));
         }
-        self.poll_end.ok_or("no poll bound")
+        self.poll_end.ok_or(rule("no poll bound"))
     }
 
     /// Dispatch `event`. While a call is held, accept only the matching
-    /// return of the stat it waits for, then resume the held call's handling
-    /// once; anything else ends the run before either call answers.
+    /// return of the stat or existence check it waits for, then resume the
+    /// held call's handling once; anything else ends the run before either call answers.
     fn ordered(&mut self, event: TraceEvent) -> Result<()> {
         let Some(held) = self.held_stat.take() else {
             if let (Some(owner), TraceEvent::SyscallExit { task, thread, .. }) =
@@ -466,7 +486,7 @@ impl Supervisor {
             }
             return self.dispatch(event);
         };
-        let (task, thread, id) = self
+        let (task, thread, id, _) = self
             .stat_owner
             .take()
             .ok_or_else(|| held_refusal("missing owner"))?;
@@ -1706,10 +1726,10 @@ impl Supervisor {
                 self.platform.control.set_registers(thread, &registers)?;
                 return self.resume_thread(thread);
             }
-            // Another process's rewritten path stat still waits for its kernel
-            // return, so the binding below would be refused. Hold this entry,
-            // whatever its call, until that return instead (#520); any other
-            // pending operation meets the binding's refusal as before.
+            // Another process's rewritten path stat or existence check still
+            // waits for its kernel return, so the binding below would be
+            // refused. Hold this entry, whatever its call, until that return
+            // instead (#520, #597); any other pending operation meets the binding's refusal as before.
             if let Some(end) = self.hold_end(task) {
                 if Instant::now() >= end {
                     return Err(held_refusal("bound expired"));
@@ -1984,13 +2004,14 @@ impl Supervisor {
                 "native operation reached namespace preparation",
             )),
             ResolvedAction::Rewrite(physical) => {
-                // Only a measured stat with no descriptor effect can own a
-                // held stat; the kernel answers it.
+                // Only a measured stat or existence check with no descriptor
+                // effect can own a held call; the kernel answers it.
                 if routed
                     && self.routed.is_empty()
                     && self.measured_stat(mutation, &operation, &registers)
                 {
-                    self.stat_owner = Some((task, thread, id));
+                    let access = matches!(operation, FsOp::Access { .. });
+                    self.stat_owner = Some((task, thread, id, access));
                 }
                 self.apply_rewrite(task, thread, &mut registers, physical, &operation)?;
                 self.resume_thread(thread)
@@ -2482,10 +2503,10 @@ impl Supervisor {
                 let Some(binding) = state.filesystem.clone() else {
                     return self.deny_to_tracee(thread, registers, umbra_core::Errno(45));
                 };
-                // Another process's measured stat still waits for its kernel
-                // return, so the query below would be refused. Hold this
-                // fstatfs until that return, as the binding holds other
-                // entries (#520).
+                // Another process's measured stat or existence check still
+                // waits for its kernel return, so the query below would be
+                // refused. Hold this fstatfs until that return, as the
+                // binding holds other entries (#520).
                 if let Some(end) = self.hold_end(task) {
                     if Instant::now() >= end {
                         return Err(held_refusal("bound expired"));
@@ -3985,7 +4006,7 @@ mod tests {
         );
         let id = OperationId(Uuid::new_v4());
         s.operations.insert(owner, id);
-        s.stat_owner = Some((task(1), owner, id));
+        s.stat_owner = Some((task(1), owner, id, false));
         let context = s.process(task(2)).unwrap().context.clone();
         s.held_stat = Some(HeldStat {
             task: task(2),
@@ -4166,6 +4187,106 @@ mod tests {
         assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &registers));
         s.budget.as_mut().unwrap().routed_chdir = false;
         assert!(!s.measured_stat(false, &check, &registers));
+    }
+
+    #[test]
+    fn held_stat_access_outside_the_hold_keeps_its_refusal() {
+        let end = Instant::now() + Duration::from_secs(60);
+        let set = |access: bool| {
+            let (mut s, owner, id) = held_stat(end);
+            s.held_stat = None;
+            s.stat_owner = Some((task(1), owner, id, access));
+            let mut budget = routed_budget(100);
+            budget.routed_chdir = true;
+            s.budget = Some(budget);
+            s.poll_end = Some(end);
+            let detail = call_detail(&existence(DirRef::Cwd, 0), &stat_registers(466, 0x30));
+            s.pending_call = Some((task(1), owner, id, detail));
+            s
+        };
+        let named = |s: &Supervisor, from: u32, early: bool| {
+            let refusal = error(
+                ErrorKind::InvalidState,
+                "overlay",
+                "transaction pending or recovery required",
+            );
+            s.name_pending_pair(refusal, task(from.into()), &stat_registers(344, 0), early)
+                .context
+        };
+        const HEAD: &str = "transaction pending or recovery required; pending call 466 (directory current, flags 0x30), new entry call 344, ";
+        const TAIL: &str = "; outside the held case: the pending call is not the measured stat";
+        // The check's own process.
+        let s = set(true);
+        assert_eq!(s.hold_end(task(2)), Some(end));
+        assert_eq!(named(&s, 1, false), format!("{HEAD}same process{TAIL}"));
+        // No poll bound.
+        let mut s = set(true);
+        s.poll_end = None;
+        assert_eq!(
+            named(&s, 2, false),
+            format!("{HEAD}different processes{TAIL}")
+        );
+        // A descriptor effect in flight, at the binding and at the fstatfs
+        // query, which asks the overlay itself.
+        let mut s = set(true);
+        let (operation, context) = routed_fstatfs(&mut s);
+        s.budget.as_mut().unwrap().routed_chdir = true;
+        s.routed
+            .insert(ThreadId(task(2).0), RoutedEffect::Closed(TracedFd(4096)));
+        assert_eq!(s.hold_end(task(2)), None);
+        assert_eq!(
+            named(&s, 2, false),
+            format!("{HEAD}different processes{TAIL}")
+        );
+        let queries = counted_query(&mut s, true);
+        let refusal = s
+            .filesystem_query(
+                task(2),
+                ThreadId(task(2).0),
+                &mut stat_registers(346, 0),
+                &context,
+                &operation,
+            )
+            .unwrap_err();
+        assert_eq!(
+            refusal.context,
+            format!("{HEAD}different processes{TAIL}").replace("entry call 344", "entry call 346")
+        );
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(s.held_stat.is_none());
+        // A check that runs before the hold.
+        assert_eq!(
+            named(&s, 2, true),
+            format!("{HEAD}different processes; outside the held case: before the hold")
+        );
+        // A pending stat still names its own rule.
+        let s = set(false);
+        assert!(named(&s, 1, false).ends_with("outside the held case: same process"));
+    }
+
+    #[test]
+    fn held_stat_access_failures_end_the_run_before_any_answer() {
+        let wrong = TraceEvent::SyscallExit {
+            task: task(1),
+            thread: ThreadId(task(8).0),
+            outcome: OperationOutcome::Success { return_value: 0 },
+        };
+        let third = TraceEvent::SyscallEntry {
+            task: task(1),
+            thread: ThreadId(task(1).0),
+            registers: stat_registers(466, 0x30),
+        };
+        for (event, reason) in [(wrong, "wrong return"), (third, "third entry")] {
+            let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
+            s.stat_owner = Some((task(1), owner, id, true));
+            let result = s.handle_event(event);
+            assert_held_refusal(&s, result, reason);
+            assert_eq!(s.operations.get(&owner), Some(&id));
+        }
+        let (mut s, owner, id) = held_stat(Instant::now() - Duration::from_millis(1));
+        s.stat_owner = Some((task(1), owner, id, true));
+        let result = s.handle_event(owner_return(owner));
+        assert_held_refusal(&s, result, "bound expired");
     }
 
     #[test]
