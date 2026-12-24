@@ -12834,11 +12834,11 @@ fn routed_exists_answer() {
         f.overlay
             .resolve(&f.process, &access(path, AccessMode::default(), true))
     };
-    // A missing name and an object only the base has still go to the kernel. A
-    // name the run removed is answered here.
+    // An object only the base has still goes to the kernel. A missing name and a
+    // name the run removed are answered here.
     assert_eq!(
-        exists(&mut f, b"/missing").unwrap_err().kind,
-        ErrorKind::NotFound
+        exists(&mut f, b"/missing").unwrap(),
+        ResolvedAction::Deny(Errno::ENOENT)
     );
     assert!(matches!(
         exists(&mut f, b"/base").unwrap(),

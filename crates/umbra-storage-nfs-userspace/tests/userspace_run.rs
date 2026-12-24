@@ -8214,8 +8214,8 @@ fn the_symlink_read_fixture_reaches_its_completion_sentinel_on_the_host() {
 ///
 /// **THIS IS THE CASE THAT GOES RED WHEN #152 IS FIXED PROPERLY**, and it is the
 /// only one of the four this slice adds that does. #152's residual is path
-/// `Stat` and `Access` on a shadow object, refused `ENOTSUP` at
-/// `engine.rs:3009`; routing them properly means answering them through an ABI
+/// `Stat`, and `Access` with a permission bit, on a shadow object, refused
+/// `ENOTSUP` in `Overlay::resolve`; routing them properly means answering them through an ABI
 /// encoder the way `Fstat` already is, and a path `Stat` cannot be answered at
 /// all while the calls that issue it carry no breakpoint. So the fix must add
 /// rows here, and the moment it does this case fails by name. The two

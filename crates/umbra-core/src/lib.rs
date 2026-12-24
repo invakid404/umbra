@@ -365,10 +365,12 @@ pub struct AccessFlags {
     /// Check against the effective identity rather than the real one.
     ///
     /// No namespace reads this today, and that is deliberate rather than an
-    /// oversight: a rewrite replaces only the path operand, so the native flag
-    /// survives in its own register and the kernel honours it against the
-    /// rewritten path. A namespace that starts answering an access probe
-    /// without the kernel has to begin honouring this itself.
+    /// oversight. A bare existence check, which a routed run answers itself, does
+    /// not depend on the identity. For every other check a rewrite replaces only
+    /// the path operand, so the native flag survives in its own register and the
+    /// kernel honours it against the rewritten path. A namespace that starts
+    /// answering a read, write or execute check without the kernel has to begin
+    /// honouring this itself.
     pub effective_ids: bool,
     /// Follow.
     pub follow: bool,

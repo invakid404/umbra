@@ -1424,6 +1424,8 @@ impl Overlay {
     }
     /// Resolve byte components from logical cwd or a tracked directory descriptor.
     /// Parent traversal above ProcessContext::root fails, including absolute paths.
+    /// Only a program's own operand in a routed run stays at `/` instead; see
+    /// `resolve_path_follow`.
     pub fn resolve_path(
         &mut self,
         context: &ProcessContext,
@@ -1431,7 +1433,7 @@ impl Overlay {
         path: &BytePath,
         create_parents: bool,
     ) -> Result<StoragePath> {
-        self.resolve_path_follow(context, dir, path, create_parents, true)
+        self.resolve_path_from(context, dir, path, create_parents, true, false)
     }
     fn resolve_path_follow(
         &mut self,
@@ -1440,6 +1442,21 @@ impl Overlay {
         path: &BytePath,
         create_parents: bool,
         follow_final: bool,
+    ) -> Result<StoragePath> {
+        // A `..` part met at `/` stays at `/`, as on macOS, for a program's operand
+        // in a routed run (#590). `walk` applies this only while the process root is
+        // `/`. The start folder of a relative operand still refuses it.
+        let stay = self.routed()?;
+        self.resolve_path_from(context, dir, path, create_parents, follow_final, stay)
+    }
+    fn resolve_path_from(
+        &mut self,
+        context: &ProcessContext,
+        dir: DirRef,
+        path: &BytePath,
+        create_parents: bool,
+        follow_final: bool,
+        stay_at_root: bool,
     ) -> Result<StoragePath> {
         self.idle()?;
         if path.as_bytes().is_empty() {
@@ -1494,6 +1511,7 @@ impl Overlay {
                 &suffix,
                 false,
                 true,
+                false,
                 &mut expansions,
                 &mut facts,
             )?;
@@ -1515,6 +1533,7 @@ impl Overlay {
             path,
             create_parents,
             follow_final,
+            stay_at_root,
             &mut expansions,
             &mut facts,
         )
@@ -1527,6 +1546,7 @@ impl Overlay {
         path: &BytePath,
         create_parents: bool,
         follow_final: bool,
+        stay_at_root: bool,
         expansions: &mut usize,
         facts: &mut Option<WalkFacts>,
     ) -> Result<StoragePath> {
@@ -1539,7 +1559,9 @@ impl Overlay {
             match component.as_slice() {
                 b"" | b"." => {}
                 b".." => {
-                    if parts.len() == logical_root.len() {
+                    if parts.len() == logical_root.len()
+                        && !(stay_at_root && logical_root.is_empty())
+                    {
                         return Err(error(ErrorKind::InvalidPath, "parent escapes logical root"));
                     }
                     parts.pop();
@@ -1622,6 +1644,7 @@ impl Overlay {
             &logical(path)?,
             false,
             follow,
+            false,
             &mut 0,
             &mut facts,
         )
@@ -4286,6 +4309,19 @@ impl Overlay {
             {
                 success()
             }
+            // An existence check (`F_OK`) asks only whether the walk finds the object,
+            // and here it did. The answer depends on neither the identity flag nor the
+            // object's mode, so it needs no kernel path. Read, write and execute checks
+            // do depend on them and are refused below. The walk does not check search
+            // permission on a folder it leaves through `.` or `..`, so this can answer
+            // 0 where macOS gives `EACCES`.
+            FsOp::Access { mode, .. }
+                if !(mode.read || mode.write || mode.execute)
+                    && self.routed()?
+                    && existing.as_ref().is_some_and(|(_, shadow)| *shadow) =>
+            {
+                success()
+            }
             // A routed open, and the branch is **forced rather than chosen**:
             // `rewrite` reaches `physical()`, which answers
             // `UnsupportedCapability` ("backend has no kernel path binding")
@@ -4350,7 +4386,8 @@ impl Overlay {
             //
             // What it covers is what the tracer still breakpoints and this slice
             // does not route: `fstatat`, `faccessat`, `renameat`, `linkat`,
-            // `fchownat`. Measured before this arm existed: `create a file, then
+            // `fchownat`, apart from the existence check answered above.
+            // Measured before this arm existed: `create a file, then
             // fstatat it` -- what `cp`, `install`, and both the Rust and Go
             // standard libraries do -- ended the run with an internal
             // `UnsupportedCapability`, where the same program on `local` exits 0.
@@ -4371,8 +4408,9 @@ impl Overlay {
             // `resolve_routed_fstat` plus `routed_stat`, which is why `touch`
             // reports an honest exit code -- and it deliberately did **not**
             // widen this arm: `Fstat` names a descriptor, so it never reaches
-            // the path resolution above, and `Stat` and `Access` on a shadow
-            // object are still refused here. Routing those is a further slice,
+            // the path resolution above, and `Stat` and an `Access` with a read,
+            // write or execute bit on a shadow object are still refused here.
+            // Routing those is a further slice,
             // and until it happens this keeps the limit visible instead of
             // fatal.
             _ if self.routed()?

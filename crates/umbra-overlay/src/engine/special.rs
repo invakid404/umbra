@@ -263,7 +263,10 @@ impl Overlay {
             match component.as_slice() {
                 b"" | b"." => {}
                 b".." => {
-                    if parts.len() == logical_root.len() {
+                    // As in `walk`: a routed operand's `..` stays at `/`. `device`
+                    // is set only for the routed device check on opens.
+                    let stays = device && logical_root.is_empty();
+                    if parts.len() == logical_root.len() && !stays {
                         return Ok(Probe::Existing);
                     }
                     parts.pop();
