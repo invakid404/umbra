@@ -544,7 +544,7 @@ impl Supervisor {
     /// Dispatch `event`. While a call is held, accept only the matching
     /// return of the stat or existence check it waits for, then resume the
     /// held call's handling once. One further entry is kept, only in the
-    /// measured order of [`ThirdEntry`] (#601), and handled once the held
+    /// two measured orders of [`ThirdEntry`] (#601), and handled once the held
     /// call's own return has been. Anything else ends the run.
     fn ordered(&mut self, event: TraceEvent) -> Result<()> {
         let Some(held) = self.held_stat.take() else {
