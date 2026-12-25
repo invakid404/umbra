@@ -198,8 +198,8 @@ action or a handler without `SA_RESTART` stops the run before the answer. A
 handler with `SA_SIGINFO` and restart gets the child's real exit details when
 Umbra can tell which exit the call is for. The handler runs on the thread that
 the kernel chose when that thread does not wait itself, except inside a return
-window or while Umbra is interrupting the process. Otherwise a thread
-parked in a routed wait that does not block the signal can run it. That thread needs a signal stop
+window or while Umbra is interrupting the process. Otherwise a thread parked in a
+routed wait that does not block the signal can run it. That thread needs a signal stop
 before its wait can return. If none can run it, the call may come later. A
 caught signal for another child can run the handler while the selected child is
 still running. The wait stays parked afterward. If a `SIGCHLD` handler on a

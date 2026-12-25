@@ -250,8 +250,8 @@ including a nested call to the same `wait4` stub. A signal for a sibling cannot
 resume only siblings while the parked owner is in the handler. The platform
 refuses that resume. Several callers can be parked at once. Another `SIGCHLD`
 during the handler nests on the handler's own thread; on a held sibling its call
-follows. An ordinary signal that a parked thread takes is also delivered by the
-platform, without a token and without an event for the supervisor.
+follows. An ordinary signal that a parked thread takes while it is held is also
+delivered by the platform, without a token and without an event for the supervisor.
 
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use

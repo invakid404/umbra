@@ -1281,8 +1281,8 @@ SIGUSR2, SIGALRM, SIGHUP, SIGWINCH, SIGURG and SIGIO this way:
 - **When every thread is parked** and no call is owed, the backend resumes the
   process with a thread ID that no process has (1). No thread runs, but the last stop
   is answered, so a signal such as an alarm whose handler lets a child end gives its
-  own stop. A `SIGCHLD` call that every parked thread blocks is owed to none of them:
-  the kernel holds the signal, and nothing is sent.
+  own stop. When every parked thread blocks `SIGCHLD`, no call is owed: the kernel
+  holds the signal, and nothing is sent, unless a stop discarded it (see below).
 - **While another thread's return window or a `SIGCHLD` handler is open**, the thread
   takes its one step to the start of its handler and is held there. Only the owner of
   the window runs. The question about the handler follows when the window has closed.
@@ -1323,13 +1323,14 @@ once the process runs. It holds the process for that moment and reads every thre
 registers. While one is in `sigwait`, nothing is sent and the call stays owed. A
 program that keeps a thread in `sigwait`, for any signal, can therefore go without a
 call that was lost, also after `sigwait` returns if the loss was not counted. If it
-relies on that call it can wait for ever, and the backend prints nothing. When every thread is parked and blocks the signal, none is in
+relies on that call it can wait for ever, and the backend prints nothing. When every
+thread is parked and blocks the signal, none is in
 `sigwait`: the signal is sent to the stopped process at once and stays pending. The
 number of ended children is no sign of a loss: one call can cover several ends, as
 natively, and nothing is owed after it. The call can come later than natively, and a
 program that ends first does not get it. This covers `SIGCHLD` with a handler only.
 Another signal that a running thread takes during another thread's stop is still
-lost, as on a run without parked waits. For a parked thread see above.
+lost, as in a run without parked waits. For a parked thread see above.
 
 **A pending `SIGCHLD` that the kernel drops.** When a wait collects the last
 child that the kernel counts, it also clears that thread's blocked, pending
