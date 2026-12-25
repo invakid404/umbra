@@ -5189,6 +5189,7 @@ impl MacosTraceBackend {
                     abi::outcome(&regs)?
                 );
                 let outcome = abi::outcome(&regs)?;
+                s.news.begun.remove(&thread);
                 // Check the kernel answer before recording a reap or resuming the parent.
                 if let Some((pid, addr, ref end)) = pending.terminal {
                     #[cfg(feature = "test-park-order")]
@@ -5769,7 +5770,8 @@ impl MacosTraceBackend {
                             && ready
                             && terminal.is_none()
                             && asked.is_none()
-                            && s.ready_waiter().is_some()
+                            // A wait that starts again still gives an owed call first.
+                            && (s.ready_waiter().is_some() || s.news.begun.contains(&thread))
                             && s.complete_child(thread)?
                         {
                             return Ok(());
@@ -6120,6 +6122,7 @@ impl MacosTraceBackend {
             s.entry.clear();
             s.returned_syscall = None;
             s.parked.clear();
+            s.news.begun.clear();
             s.frame = None;
             s.wake_deadline = None;
             #[cfg(feature = "read-path-witness")]
@@ -6634,8 +6637,9 @@ impl MacosTraceBackend {
             }
             let s = &mut self.sessions[index];
             s.validate_park(thread, &regs)?;
-            // Its wait is ready. A call already owed covers this signal too.
-            if signal == libc::SIGCHLD && s.news.notice == park::Notice::None {
+            // Its wait is ready and normally gives the call before the answer. This stop
+            // is answered with no signal, so the call is owed also if the wait ends first.
+            if signal == libc::SIGCHLD {
                 s.owe()?;
             }
             return s.continue_absorbed();

@@ -74,6 +74,9 @@ pub(super) struct News {
     pub(super) asked: Option<Asked>,
     /// Set until the signal's own resume.
     pub(super) interrupted: Option<Interrupted>,
+    /// The threads whose wait was parked and has no answer yet, also once it is woken
+    /// or starts again after a signal.
+    pub(super) begun: std::collections::BTreeSet<ThreadId>,
     /// An interrupt was sent for a parked wait, and its own stop is still to come.
     pub(super) woken: bool,
 }
@@ -378,6 +381,7 @@ impl Session {
         if self.parked.insert(thread, wait).is_some() {
             return Err(unsupported("park: duplicate waiter"));
         }
+        self.news.begun.insert(thread);
         #[cfg(feature = "test-park-order")]
         eprintln!(
             "fork: saved tid={} pc={:x} task={:?} exec={}",
@@ -654,6 +658,7 @@ impl Session {
         let restarts = i32::from_ne_bytes(word) & libc::SA_RESTART != 0;
         self.set_regs(thread, original)?;
         if !restarts {
+            self.news.begun.remove(&thread);
             let mut long = [0; 8];
             self.task.read(get(original, 4)? + MCONTEXT, &mut long)?;
             let saved = u64::from_ne_bytes(long);
@@ -1041,8 +1046,9 @@ impl Session {
 
     /// The thread took a signal while it was asked a question for its wait. Give it
     /// its own registers back at the wait's armed entry: the signal comes before the
-    /// wait, which then starts again and is asked again. A parked wait has begun, so a
-    /// handler without `SA_RESTART` ends it. Otherwise its thread parks again.
+    /// wait, which then starts again and is asked again. A wait that was parked has begun,
+    /// also when it was woken for its answer: a handler without `SA_RESTART` ends it, as
+    /// the kernel looks for signals before it answers a wait that wakes.
     pub(super) fn drop_question(
         &mut self,
         thread: ThreadId,
@@ -1066,11 +1072,14 @@ impl Session {
                 self.release_port(get(&regs, 0)? as u32)?;
             }
         }
-        self.news.interrupted = self.parked.remove(&thread).map(|_| Interrupted {
-            thread,
-            entry: asked.entry,
-            signal,
-        });
+        self.parked.remove(&thread);
+        if signal != libc::SIGCHLD && self.news.begun.contains(&thread) {
+            self.news.interrupted = Some(Interrupted {
+                thread,
+                entry: asked.entry,
+                signal,
+            });
+        }
         if asked.hardware {
             self.rsp.ok(&format!("z1,{:x},4", asked.gate))?;
         } else {
