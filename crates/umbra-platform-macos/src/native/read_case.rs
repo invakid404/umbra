@@ -63,7 +63,8 @@ impl Session {
     /// The packets from the start of a held waiter's handler until the request that
     /// waited through it is accepted, as one number with a digit for each: 1 starts
     /// the handler, 2 runs the waiter alone in a window, 3 runs the reader alone
-    /// outside one, and 9 is any other packet.
+    /// outside one, 4 starts the handler with one step of the waiter alone, and 9 is any
+    /// other packet.
     pub(super) fn case_packet(&self, packet: &str) {
         let waiter = self.parked.keys().next().map(|t| t.0.native_id);
         let (Some(waiter), "notice") = (waiter, case()) else {
@@ -79,6 +80,8 @@ impl Session {
             2
         } else if packet == format!("vCont;c:{reader:x}") && !self.window_open() {
             3
+        } else if packet == format!("vCont;S14:{waiter:x}") {
+            4
         } else {
             9
         };

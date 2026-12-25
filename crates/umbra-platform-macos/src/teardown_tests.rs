@@ -4248,67 +4248,79 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_resume_look verified");
     }
 
-    /// One parked thread runs its look when another one stops with a signal. The look is
-    /// taken back, its wait stays parked, and the signal comes before the other wait.
+    /// A parked thread takes a signal while another one's return window is open. It goes one
+    /// step, up to its handler, and is held there. Only the window's owner runs. The
+    /// question about the handler follows when the window has closed.
     #[test]
-    fn routed_park_signal_beside_look() {
+    fn routed_park_signal_in_window() {
+        // An address inside the trampoline, which has no public symbol: this thread's own
+        // frames while it runs a handler.
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        extern "C" fn on_signal(_: i32) {
+            let mut frames = [std::ptr::null_mut(); 16];
+            // SAFETY: a writable array of its own length.
+            let count = unsafe { libc::backtrace(frames.as_mut_ptr(), 16) };
+            let inside = |f: &&*mut libc::c_void| in_signal_trampoline(**f as u64);
+            if let Some(f) = frames[..count as usize].iter().find(inside) {
+                SEEN.store(*f as u64, Ordering::SeqCst);
+            }
+        }
+        // SAFETY: an ignored-by-default signal, handled for one raise on this thread.
+        unsafe {
+            let before = libc::signal(libc::SIGWINCH, on_signal as *const () as usize);
+            libc::raise(libc::SIGWINCH);
+            libc::signal(libc::SIGWINCH, before);
+        }
+        let handler = SEEN.load(Ordering::SeqCst);
+        assert_ne!(handler, 0);
         peer_case(|b, p| {
-            let regs = |number: u8| {
-                let mut bytes = rsp::unhex(&context(4096)).unwrap();
-                bytes[16 * 8] = number;
-                rsp::hex(&bytes)
-            };
-            let (looking, other) = (tid(7, 1), tid(8, 1));
+            let (parked, owner) = (tid(7, 1), tid(8, 1));
             let s = &mut b.sessions[0];
-            let w = park::Wait {
-                wanted: 42,
-                call: [4096, 7, 42, 0, 0, 0],
-                ..Default::default()
-            };
-            s.parked.insert(other, w);
-            s.news.begun.extend([looking, other]);
-            s.news.looked.insert(looking);
+            s.id.0.native_id = (i32::MAX - 2) as u64;
+            s.news.begun.insert(parked);
             let entry_breakpoint = s.breaks.remove(&4096).unwrap();
             s.breaks.insert(4100, entry_breakpoint.clone());
-            let original =
-                RegisterSet::new(Architecture::Aarch64, rsp::unhex(&regs(7)).unwrap()).unwrap();
             s.pending.insert(
-                looking,
+                owner,
                 Pending {
                     terminal: None,
                     forwarded: None,
                     keep: false,
-                    thread: looking,
+                    thread: owner,
                     creation: None,
                     entry: 4096,
                     gate: 4100,
                     entry_breakpoint,
-                    kind: ReturnKind::WaiterLook { original },
+                    kind: ReturnKind::Syscall,
                     hardware: false,
                 },
             );
-            packet(p, &regs(7));
-            packet(p, "OK");
-            packet(p, "OK");
-            packet(p, &regs(20));
-            packet(p, "OK");
-            b.stop(0, "T1ethread:8;".into(), false).unwrap();
-            wire(
-                p,
-                "g;thread:8; z0,1004,4 Z0,1000,4 g;thread:7; P10=0700000000000000;thread:7;",
-            );
+            packet(p, &context(4096));
+            b.stop(0, "T1ethread:7;".into(), false).unwrap();
+            wire(p, "g;thread:7; vCont;S1e:7");
             let s = &b.sessions[0];
-            assert!(s.stopped && s.pending.is_empty() && s.signals.pending());
-            assert!(s.parked.contains_key(&looking) && !s.parked.contains_key(&other));
-            assert!(s.news.looked.is_empty() && s.news.resumed.contains(&other));
-            assert!(s.breaks.contains_key(&4096) && !s.breaks.contains_key(&4100));
-            assert!(matches!(
-                b.events.back(),
-                Some(TraceEvent::Signal { thread, signal, .. })
-                    if *thread == other && *signal == libc::SIGUSR1
-            ));
+            assert!(!s.stopped && !s.parked.contains_key(&parked) && s.frame.is_some());
+            assert!(b.events.is_empty());
+
+            // The resume came before the helper had the signal: the thread's own stop
+            // follows, still at the wait, and gets the signal then.
+            packet(p, &context(4096));
+            b.stop(0, "T1ethread:7;".into(), false).unwrap();
+            wire(p, "g;thread:7; vCont;S1e:7");
+            assert!(b.sessions[0].frame.is_some() && b.events.is_empty());
+
+            packet(p, &context(handler));
+            b.stop(0, "T05thread:7;".into(), false).unwrap();
+            wire(p, "g;thread:7; vCont;c:8");
+            let s = &b.sessions[0];
+            assert!(s.news.entered.len() == 1 && s.pending.contains_key(&owner));
+            assert!(!s.can_wake() && !s.can_ask());
+            // No resume of siblings names the held thread.
+            actions(p);
+            let list = b.sessions[0].sibling_actions(None).unwrap();
+            assert_eq!(list.as_deref(), Some("vCont;c:8"));
         });
-        eprintln!("\nrouted: routed_park_signal_beside_look verified");
+        eprintln!("\nrouted: routed_park_signal_in_window verified");
     }
 
     /// With a wait parked, a list that ends early or misses a thread is refused.
@@ -4572,7 +4584,7 @@ pub(super) mod routed {
             wire(p, "g;thread:8; qfThreadInfo qsThreadInfo vCont;C1e:8");
             wake(b, p, "T11thread:7;");
         });
-        for mode in ["wake", "quiesce", "entry"] {
+        for mode in ["wake", "quiesce"] {
             peer_case(|b, p| {
                 let mut r = "T1ethread:7;".to_string();
                 if mode == "wake" {
@@ -4590,12 +4602,8 @@ pub(super) mod routed {
                     r = b.quiesced_stops.pop_front().unwrap().1;
                 }
                 packet(p, &context(4096));
-                let err = b.stop(0, r, mode != "entry").unwrap_err();
-                assert!(err.to_string().contains(if mode == "entry" {
-                    "signal-at-syscall-entry"
-                } else {
-                    "ambiguous-interrupt-signal"
-                }));
+                let err = b.stop(0, r, true).unwrap_err();
+                assert!(err.to_string().contains("ambiguous-interrupt-signal"));
                 assert!(b.events.is_empty() && !b.sessions[0].signals.pending());
                 eprintln!("routed: {mode} {err} zero delivery");
             });

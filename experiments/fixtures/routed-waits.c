@@ -137,7 +137,7 @@ static void start(int code, int sig, int held) {
     made++;
 }
 static void go(int i) { CHECK(write(gates[i][1], "g", 1) == 1); }
-static void end(int i) { go(i); UNTIL(ended(kid[i])); }
+static void end(int i) { go(i); UNTIL(over(kid[i])); }
 // The program's calls are complete: the platform owes none, and each one that began was counted.
 // A run that owes a call and does not know it gets here too, and then shows its count.
 static void settled(int natively) {
@@ -389,6 +389,14 @@ int main(int argc, char **argv) {
         block(other ? SIG_BLOCK : SIG_UNBLOCK, number); PAGE->slot[1].want = kid[1];
         if (sent) CHECK(!pthread_kill(t[0], number)); else if (!routed) CHECK(!pthread_create(&z, NULL, sender, NULL));
         waiter(&PAGE->slot[1]); answer(t[0], 0); shown(&PAGE->slot[1]); if (ends) collect(other ? 0 : 1);
+        say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
+    } else if (!strncmp(c, "single_", 7)) {
+        // One wait beside a thread that makes calls. The first thread blocks the signal and does not wait itself.
+        int ends = !!strstr(c, "_eintr_"); number = SIGUSR1; act(number, on_release, ends ? 0 : SA_RESTART); start(11, 0, 1);
+        CHECK(!pthread_create(&t[2], NULL, aside, &rest)); UNTIL(atomic_load(&PAGE->slot[3].port));
+        t[0] = park(0, kid[0]); block(SIG_BLOCK, number); atomic_store(&PAGE->idle, 1);
+        if (!routed) CHECK(!kill(getpid(), number));
+        answer(t[0], 0); if (ends) collect(0);
         say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
     } else if (IS("blocked_two_alrm")) {
         // Both waiting threads block SIGCHLD. Children 3 and 4, which no wait names, end one after the other, and the

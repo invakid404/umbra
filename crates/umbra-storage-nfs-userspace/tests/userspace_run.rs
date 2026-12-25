@@ -10868,7 +10868,7 @@ fn slate_c10_10_fork_helper_refusal() {
     // the writer reopened. The same runtime-witness limitation applies.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("02814eab6f4f667bc4609be52a18f6a07be2b3e32272a51ca2bda931d14a2f5c"),
+        Some("475ee50fe41d4f8398ed7db7bf8a796166e3156e3da700d677050af89ba4ed25"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20877,6 +20877,40 @@ fn waits_pair(case: &str, checked: Option<&str>) {
     assert_no_nfs_mount(&host, port, &[root], "after");
     assert!(journal_records_completion(&run));
 }
+/// A held thread takes the signal between the platform's look and its resume, which answers
+/// it. The signal is lost, and the run must say so instead of waiting for ever.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_usr1() {
+    signal_in_gap("beside_busy_gap_usr1");
+}
+/// The same with one wait.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_single_busy_gap_usr1() {
+    signal_in_gap("single_busy_gap_usr1");
+}
+#[cfg(feature = "test-routed-park")]
+fn signal_in_gap(case: &str) {
+    let (host, port) = fixture().expect("routed waits need the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-waits", "UMBRA_ROUTED_WAITS");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    let mark = "routed: check point signal 30 gap";
+    assert_eq!(log.matches(mark).count(), 1, "{mark}");
+    assert!(log.contains("park: a parked thread took a signal just as another thread's stop"));
+    assert!(!log.contains("routed: waits "), "no answer may follow");
+    assert_ne!(run.status, Some(0));
+    assert_workspace_pristine(&run);
+    assert_host_write_root_empty(&run);
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    eprintln!("\nrouted: routed_waits_{case} verified");
+}
 #[cfg(feature = "test-routed-park")]
 macro_rules! waits_tests {
     ($($name:ident: $case:literal, $checked:expr;)*) => {$(
@@ -20957,6 +20991,11 @@ waits_tests! {
     routed_waits_beside_eintr_usr1: "beside_eintr_usr1", Some("signal 30 beside");
     routed_waits_beside_busy_restart_usr1: "beside_busy_restart_usr1", Some("signal 30 beside");
     routed_waits_beside_busy_eintr_usr1: "beside_busy_eintr_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_early_restart_usr1: "beside_busy_early_restart_usr1", Some("early");
+    routed_waits_beside_busy_early_eintr_usr1: "beside_busy_early_eintr_usr1", Some("early");
+    routed_waits_idle_helper_other_usr1: "idle_helper_other_usr1", Some("helper held=2");
+    routed_waits_single_busy_restart_usr1: "single_busy_restart_usr1", Some("signal 30 beside");
+    routed_waits_single_busy_eintr_usr1: "single_busy_eintr_usr1", Some("signal 30 beside");
     routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
     routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
     routed_waits_children_queues: "children_queues", None;
