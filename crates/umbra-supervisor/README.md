@@ -243,12 +243,13 @@ a parked thread that does not block it, once the window closes. That handler
 returns to the saved entry with A still parked. The platform delivers a caught
 signal with `SA_RESTART`, including `SA_SIGINFO`, on that continuation without a
 supervisor signal token. For an exit that the platform identifies, it gives the
-handler the child's PID, code, status and user. The platform refuses before
-answering if restart is off or the handler makes a traced call, including a
-nested call to the same `wait4` stub. A signal for a sibling cannot resume only
-siblings while the parked owner is in the handler. The platform refuses that
-resume. Several callers can be parked at once. Another `SIGCHLD` during the
-handler nests on the handler's own thread; on a held sibling its call follows.
+handler the child's PID, code, status and user. For `SIGCHLD`, the platform
+refuses before answering if restart is off or the handler makes a traced call,
+including a nested call to the same `wait4` stub. A signal for a sibling cannot
+resume only siblings while the parked owner is in the handler. The platform
+refuses that resume. Several callers can be parked at once. Another `SIGCHLD`
+during the handler nests on the handler's own thread; on a held sibling its call
+follows.
 
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use

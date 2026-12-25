@@ -101,16 +101,18 @@ untouched.
 The kernel applies default, ignored or handler behavior. Handlers retain normal
 syscall/filesystem mediation. A confirmed signal exit follows normal ordered
 shutdown and completion; a refused or lost tracee cannot complete. The backend
-refuses signals during exposed return windows (including another thread's),
-at armed entry PCs, during bootstrap/internal operations or exec, and when stop
-identity or interrupt context is ambiguous. Diagnostics retain the stop packet.
-The window of a question about `SIGCHLD` to a routed wait's thread is an exception:
-the signal is delivered first (see **Wait decisions**).
-Ordinary sibling resumes leave parked threads stopped. A routed waiter can
-run to deliver another child's caught `SIGCHLD` before wake. Other signals
-can surface only after a fully stopped parent resumes, possibly at an unsafe
-return window. With a local or routed wait that permits sibling progress, the backend can deliver
-a signal to a running sibling without releasing any parked thread.
+refuses signals during exposed return windows (including another thread's), at armed
+entry PCs, during bootstrap/internal operations or exec, and when stop identity or
+interrupt context is ambiguous. Diagnostics retain the stop packet. The window of a
+question about `SIGCHLD` to a routed wait's thread, or of the `getpid` that looks
+for a signal on it, is an exception: the signal is delivered first (see **Wait
+decisions**). Ordinary sibling resumes leave parked threads stopped. A routed waiter
+can run to deliver another child's caught `SIGCHLD` before wake. Other signals can
+surface only after a fully stopped parent resumes, possibly at an unsafe return
+window. When every thread of a routed process is parked, the backend looks for them
+and delivers them first. With a local or routed wait that permits sibling progress,
+the backend can deliver a signal to a running sibling without releasing any parked
+thread.
 
 SIGINT remains unchanged, including the internal interrupted-stop absorption;
 foreground Ctrl-C role protection is a later slice of #284. Background terminal
@@ -1169,12 +1171,12 @@ Otherwise it says `diagnostic unavailable`.
 `src/native/park.rs` saves the thread, child, image generation, PC and arguments.
 While the entry stays armed, the backend reads the thread list through its final
 packet and sends one `vCont` naming only runnable siblings. It refuses missing
-waiters, invalid or duplicate IDs, more than 64 data pages, or an action list
-larger than the connection's `PacketSize`. This counts command data only,
-excluding framing and checksum. The platform's helper process reported
-131,072 bytes (`PacketSize=20000` in hex). Umbra keeps the 1,024-byte limit
-unless the reply gives exactly one unsigned hexadecimal size that fits and
-is at least 1,024. No runnable sibling means the parent stays stopped.
+waiters, invalid or duplicate IDs, more than 64 data pages, or an action list larger
+than the connection's `PacketSize`. This counts command data only, excluding framing
+and checksum. The platform's helper process reported 131,072 bytes
+(`PacketSize=20000` in hex). Umbra keeps the 1,024-byte limit unless the reply gives
+exactly one unsigned hexadecimal size that fits and is at least 1,024. No runnable
+sibling means the parent stays stopped, except for the single calls described below.
 
 Child exit makes matching waiters ready. If needed, the backend interrupts the
 running parent and handles the actual stop first. The interrupt has one
@@ -1271,38 +1273,40 @@ if the saved registers do not name the wait.
 When every thread is parked, none of them runs, so none can take a signal, such as
 an alarm whose handler lets a child end. The kernel reports each signal that is
 posted to the process (`EVFILT_PROC` with `NOTE_SIGNAL`). The backend then resumes
-each parked thread once, alone, for one `getpid` in the place of its wait. A signal
-that is pending on the thread and not blocked stops it there and is delivered before
-the wait, as above. A parked thread can also take a signal while the process is
-stopped or while another one runs its `getpid`. The kernel's process record and the
-helper then name the signal and its thread, and it is delivered in the same way. The
-kernel does not report a signal that a thread sends to another thread of its own
-process, so each parked thread is also resumed once whenever a wait was newly
-parked. If the last thread that ran has ended, the backend interrupts the process
-first. While another thread runs, a signal that the kernel gives to a parked thread
-stays pending until every thread is parked or that wait is answered.
+each parked thread once, alone, for one `getpid` in the place of its wait. A pending
+SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 or SIGALRM that the thread does not block stops
+it there and is delivered before the wait, as above. For a `SIGCHLD` the handler
+call is owed instead. A parked thread can also take a signal while the process is
+stopped or while another one runs its `getpid`. In the first case the kernel's
+process record and the helper name the signal and its thread, in the second the stop
+reply does. It is delivered in the same way. The kernel does not report a signal
+that a thread sends to another thread of its own process, so each parked thread is
+also resumed once whenever a wait was newly parked. If the last thread that ran has
+ended, the backend interrupts the process first. While another thread runs, a signal
+that the kernel gives to a parked thread stays pending until every thread is parked
+or that wait is answered.
 
-**A `SIGCHLD` that a stop discards (#609).** A thread that waits in the kernel
-can take the signal while another thread's stop is handled. The resume then
-answers it with no signal. The backend looks for this right before each resume
-of a routed process, in its `KERN_PROC_PID` record. It counts the signal as lost
-only if a handler was already installed at the last resume, or at this stop
-before any `SIGCHLD` was taken, and if no thread was in `sigwait` then. The kernel
-copies the signal set when that call begins and shows it nowhere. The program's
-memory can change afterwards, so a thread in `sigwait` counts whichever signals it
-waits for. A `SIGCHLD` stop that the backend itself answers with no
-signal counts too, unless the stopped thread is in `sigwait`. After a loss a parked
-thread that does not block the signal runs the handler. With no such thread, the
-backend sends one `SIGCHLD` again once the process runs. It holds the process for
-that moment and reads every thread's registers. While one is in `sigwait`, nothing
-is sent and the call stays owed. A program that keeps a thread in `sigwait`, for any
-signal, can therefore go without a call that was lost.
-When every thread is parked and blocks the signal, none is in `sigwait`: the signal
-is sent to the stopped process at once and stays pending.
-The number of ended children is no sign of a loss: one call can cover several ends,
-as natively, and nothing is owed after it. The call can come later than natively,
-and a program that ends first does not get it. This covers `SIGCHLD` with a handler
-only. Another signal that is taken during a stop is still lost.
+**A `SIGCHLD` that a stop discards (#609).** A thread that waits in the kernel can
+take the signal while another thread's stop is handled. The resume then answers it
+with no signal. The backend looks for this right before each resume of a routed
+process, in its `KERN_PROC_PID` record. It counts the signal as lost only if a
+handler was already installed at the last resume, or at this stop before any
+`SIGCHLD` was taken, and if no thread was in `sigwait` then. The kernel copies the
+signal set when that call begins and shows it nowhere. The program's memory can
+change afterwards, so a thread in `sigwait` counts whichever signals it waits for. A
+`SIGCHLD` stop that the backend itself answers with no signal counts too, unless the
+stopped thread is in `sigwait`. After a loss a parked thread that does not block the
+signal runs the handler. With no such thread, the backend sends one `SIGCHLD` again
+once the process runs. It holds the process for that moment and reads every thread's
+registers. While one is in `sigwait`, nothing is sent and the call stays owed. A
+program that keeps a thread in `sigwait`, for any signal, can therefore go without a
+call that was lost. When every thread is parked and blocks the signal, none is in
+`sigwait`: the signal is sent to the stopped process at once and stays pending. The
+number of ended children is no sign of a loss: one call can cover several ends, as
+natively, and nothing is owed after it. The call can come later than natively, and a
+program that ends first does not get it. This covers `SIGCHLD` with a handler only.
+Another signal that a thread takes during a stop is still lost, unless every thread
+is parked, as above.
 
 **A pending `SIGCHLD` that the kernel drops.** When a wait collects the last
 child that the kernel counts, it also clears that thread's blocked, pending
@@ -1526,26 +1530,26 @@ than that a launch merely failed.
 Invoke the shipped binary through a platform `ProviderDescriptor` and
 `umbra_core::provider::Client::connect`, then send `Request::Capabilities`,
 `Request::Launch(spec)`, and the `NextEvent` / memory / register / `Resume`
-requests. The binary's `umbra_core::provider::accept` and `serve_session` handle that handshake
-and dispatch. For an in-process socketpair, use `serve_provider_on(connection,
-"macos", …)`, which shares the same handshake and dispatcher.
-`Request::Quiesce(process)` interrupts running sessions, sharing any pending
-wake interrupt, and waits for stopped acknowledgements. It returns the root
-and live task IDs with stops queued for `NextEvent`. Consume them before
-resuming the thread. When a transient stop is dispatched before child exit,
-the backend resumes eligible siblings and keeps parked threads stopped,
-except during delivery of a caught child signal as described above.
-If the first interrupted `T05` repeats byte for byte during the next
-`g;thread:` request, the connection consumes that repeat once and reads the
-register reply under the original deadline. An interrupted stop keeps no
-register values, so that read always reaches the helper. The same rule applies to `T14`
-(SIGCHLD) only for a parked wait's wake interrupt. If a syscall
-return is in flight, quiesce leaves the tree stopped and reports an error:
-drain events to a transaction boundary before retrying. Interrupted transport
-failures terminate held tasks. Preliminary termination uses `Request::Terminate`
-with `TerminationPolicy::Immediate`. Supervised closure then uses
-`BeginShutdown` and bounded `PollShutdown` replies, validates Final, and collects
-the provider process before recording completion.
+requests. The binary's `umbra_core::provider::accept` and `serve_session` handle
+that handshake and dispatch. For an in-process socketpair, use
+`serve_provider_on(connection, "macos", …)`, which shares the same handshake and
+dispatcher. `Request::Quiesce(process)` interrupts running sessions, sharing any
+pending wake interrupt, and waits for stopped acknowledgements. It returns the root
+and live task IDs with stops queued for `NextEvent`. Consume them before resuming
+the thread. When a transient stop is dispatched before child exit, the backend
+resumes eligible siblings and keeps parked threads stopped, except during delivery
+of a caught child signal and for the single calls that look for a signal, as
+described above. If the first interrupted `T05` repeats byte for byte during the
+next `g;thread:` request, the connection consumes that repeat once and reads the
+register reply under the original deadline. An interrupted stop keeps no register
+values, so that read always reaches the helper. The same rule applies to `T14`
+(SIGCHLD) only for a parked wait's wake interrupt. If a syscall return is in flight,
+quiesce leaves the tree stopped and reports an error: drain events to a transaction
+boundary before retrying. Interrupted transport failures terminate held tasks.
+Preliminary termination uses `Request::Terminate` with
+`TerminationPolicy::Immediate`. Supervised closure then uses `BeginShutdown` and
+bounded `PollShutdown` replies, validates Final, and collects the provider process
+before recording completion.
 
 Termination first ends every fork child the platform has not enrolled yet
 (#205). A fork entry opens a return window: the platform reserves
