@@ -321,8 +321,9 @@ impl Supervisor {
     /// still pending, name both calls and whether they come from different
     /// processes (#520). Such an operation is one Umbra answers itself, between
     /// its intent and its commit, and the macOS backend delivers its return
-    /// next; a check the kernel answers is never one (#608). This says what was
-    /// seen if a backend ever delivers an entry in between.
+    /// next, with the one exception `admit_during_routed_effect` explains
+    /// (#622); a check the kernel answers is never one (#608). This says what
+    /// was seen if a backend ever delivers an entry in between.
     /// Only runs with routed storage and NFS persistence get the detail; the
     /// refusal itself is unchanged.
     fn name_pending_pair(

@@ -276,9 +276,9 @@ itself instead, and the finished run must reopen. These cases start their run in
 a session made by the test, so the control says nothing about a run started from
 launchd's session.
 
-The routed job also forces calls of other processes to arrive while a rewritten
-path stat or access check is in the kernel, and compares every answer with
-native (#608). The cases cover up to twelve other processes with calls of
+The routed job also delivers calls of other processes while the kernel return of
+a rewritten path stat or access check awaits delivery, and compares every answer
+with native (#608). The cases cover up to twelve other processes with calls of
 different kinds in both orders, a process start and end, an unrelated return, a
 call on a host descriptor, a signal, and a run of only two processes. Fault
 cases replace or withhold the check's return. A hosted step checks the same rule
