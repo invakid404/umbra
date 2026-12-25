@@ -387,6 +387,7 @@ static void handler_case(const char *mode, const char *name, const char *file) {
         r = wait4(h_child, &st, WNOHANG, &ru);
         e = errno;
         CHECK(r == h_child && WIFEXITED(st));
+        r = 1;  // checked above; the child's own ID differs in every run
         h_child = -1;
     } else {
         h_target = err ? (gate ? 176 : 175) : (gate ? 174 : 173);

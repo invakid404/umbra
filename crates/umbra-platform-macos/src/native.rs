@@ -5033,6 +5033,17 @@ impl MacosTraceBackend {
                 "park: overlapping SIGCHLD cannot be excluded at wait return",
             ));
         }
+        #[cfg(feature = "test-park-order")]
+        match self.sessions[index].pending[&thread].kind {
+            ReturnKind::Syscall => {
+                park::waits::hold(&mut self.sessions, index, thread, "call_return")?;
+            }
+            ReturnKind::Wait | ReturnKind::WaitAfterSignal { .. } if index == 0 => {
+                park::waits::signal("after", self.sessions[0].id.0.native_id)?;
+                park::waits::hold(&mut self.sessions, index, thread, "wait_return")?;
+            }
+            _ => {}
+        }
         let pending = self.sessions[index].pending.remove(&thread).unwrap();
         let creation = pending.creation;
         let s = &mut self.sessions[index];
@@ -5579,10 +5590,14 @@ impl MacosTraceBackend {
                         let deferred = (i == 1).then(|| park::fixture::EXIT.take()).flatten();
                         #[cfg(not(feature = "test-park-order"))]
                         let deferred = None;
+                        #[cfg(feature = "test-park-order")]
+                        rsp::HOLD_EXIT.set(park::waits::hides(i));
                         let report = match deferred {
                             Some(reply) => Some(reply),
                             None => child.rsp.poll_exit()?,
                         };
+                        #[cfg(feature = "test-park-order")]
+                        rsp::HOLD_EXIT.set(false);
                         if let Some(reply) = report {
                             self.stop(i, reply, false)?;
                             ready = true;
@@ -5623,6 +5638,8 @@ impl MacosTraceBackend {
                     // leaving status/rusage and every child's reaped state
                     // exactly as the tracee left them.
                     WaitPlan::Poll => {
+                        #[cfg(feature = "test-park-order")]
+                        park::waits::polled("zero");
                         set(&mut regs, 0, 0)?;
                         let flags = get(&regs, CPSR)?;
                         set(&mut regs, CPSR, flags & !(1 << 29))?;
@@ -5673,6 +5690,10 @@ impl MacosTraceBackend {
                         }
                     }
                     WaitPlan::Native => {
+                        #[cfg(feature = "test-park-order")]
+                        if ready && index == 0 {
+                            park::waits::signal("before", s.id.0.native_id)?;
+                        }
                         if self.routed_group && ready {
                             let completion = children.iter().find(|&&child| {
                                 s.parked
@@ -8357,11 +8378,12 @@ impl TraceBackend for MacosTraceBackend {
                 }
                 #[cfg(feature = "test-park-order")]
                 rsp::HOLD_EXIT.set(
-                    i == 2
-                        && !self.sessions[1].done
-                        && !park::fixture::POLLED.get()
-                        && park::fixture::selected()
-                        && (park::test("sel_nested") || park::test("sel_queued")),
+                    park::waits::hides(i)
+                        || i == 2
+                            && !self.sessions[1].done
+                            && !park::fixture::POLLED.get()
+                            && park::fixture::selected()
+                            && (park::test("sel_nested") || park::test("sel_queued")),
                 );
                 let session = &mut self.sessions[i];
                 let until = session
@@ -8730,6 +8752,9 @@ impl TraceBackend for MacosTraceBackend {
                 }
                 #[cfg(feature = "read-path-witness")]
                 self.case_window_opens(i, number);
+                let s = &mut self.sessions[i];
+                #[cfg(feature = "test-park-order")]
+                park::waits::hold(&mut self.sessions, i, command.thread, "call_entry")?;
                 let s = &mut self.sessions[i];
                 s.return_stop(command.thread, ReturnKind::Syscall)?;
                 #[cfg(feature = "read-path-witness")]

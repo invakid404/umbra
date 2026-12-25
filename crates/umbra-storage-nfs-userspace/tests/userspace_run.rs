@@ -1363,9 +1363,12 @@ fn launch_seeded(
     }
     #[cfg(feature = "test-routed-park")]
     if let ["routed", case] = leading {
-        if program.ends_with("routed-park") {
+        if let Some(helper) = ["routed-park", "routed-waits"]
+            .iter()
+            .find(|name| program.ends_with(name))
+        {
             command
-                .env("UMBRA_PARK_HELPER", "routed-park")
+                .env("UMBRA_PARK_HELPER", helper)
                 .env("UMBRA_PARK_TEST", case);
         }
     }
@@ -20661,10 +20664,20 @@ fn park_pair(case: &str, refusal: Option<&str>) {
                 .split_once("wins=1 losses=0 handler=")
                 .is_some_and(|(_, n)| n.parse::<u32>().unwrap_or(0) > 0)));
         }
+    } else if matches!(case, "all_parked" | "overlap" | "reverse") {
+        // Each wait's answer is exact. The fixture itself checks one handler
+        // call for each child's end; SIGCHLD is not queued, so no count is equal.
+        let (answers, _) = answer.split_once(" handler=").unwrap();
+        assert!(log.contains(answers), "{answers}");
+        assert!(log.contains("routed: finished ECHILD"));
     } else {
         assert!(log.contains(answer));
     }
-    let owners = usize::from(case != "single");
+    let owners = match case {
+        "single" => 0,
+        "competing" | "all_parked" => 2,
+        _ => 1,
+    };
     assert_eq!(log.matches("routed: saved child=1").count(), owners);
     assert_eq!(log.matches("fork: resume waiter tid=").count(), owners);
     assert_eq!(
@@ -20800,6 +20813,113 @@ fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
     );
 }
 
+/// Several waits of one process and the `SIGCHLD` calls around them (#603, #609).
+/// The routed run must print the native run's lines, in their order: each answer with
+/// its status and errno, each handler call with its details. `checked` is the platform
+/// check point that must have acted once.
+#[cfg(feature = "test-routed-park")]
+fn waits_pair(case: &str, checked: Option<&str>) {
+    fn lines(log: &str) -> Vec<&str> {
+        let own = |line| str::strip_prefix(line, "routed: waits ");
+        log.lines().filter_map(own).collect()
+    }
+    let (host, port) = fixture().expect("routed waits need the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-waits", "UMBRA_ROUTED_WAITS");
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(root.join("control"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    let wanted = lines(&control);
+    let last = format!("case={case} left=none");
+    assert_eq!(wanted.last(), Some(&last.as_str()));
+
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    assert_workspace_pristine(&run);
+    assert_host_write_root_empty(&run);
+    // The first parked wait made the call this case is about, not libc's choice.
+    let call = if case.ends_with("nocancel") { 400 } else { 7 };
+    if let Some(first) = log.lines().find(|line| line.starts_with("fork: Park tid=")) {
+        assert!(first.contains(&format!(" call={call} ")), "{case}: {first}");
+    }
+    assert_eq!(
+        lines(log),
+        wanted,
+        "{case}: the routed run differs from the native run"
+    );
+    if let Some(point) = checked {
+        let mark = format!("routed: check point {point}");
+        assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    }
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    assert!(journal_records_completion(&run));
+}
+#[cfg(feature = "test-routed-park")]
+macro_rules! waits_tests {
+    ($($name:ident: $case:literal, $checked:expr;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            waits_pair($case, $checked);
+            eprintln!("\nrouted: {} verified", stringify!($name));
+        }
+    )*};
+}
+#[cfg(feature = "test-routed-park")]
+waits_tests! {
+    routed_waits_two_owners: "two_owners", None;
+    routed_waits_two_owners_reverse: "two_owners_reverse", None;
+    routed_waits_two_owners_nocancel: "two_owners_nocancel", None;
+    routed_waits_three_owners: "three_owners", None;
+    routed_waits_all_owners: "all_owners", None;
+    routed_waits_signalled_children: "signalled_children", None;
+    routed_waits_any: "any", None;
+    routed_waits_nocancel: "nocancel", None;
+    routed_waits_running_child: "running_child", None;
+    routed_waits_late_child: "late_child", Some("wait_return ended=1");
+    routed_waits_near_child: "near_child", None;
+    routed_waits_nested: "nested", None;
+    routed_waits_nested_unblock: "nested_unblock", None;
+    routed_waits_nested_blocked: "nested_blocked", None;
+    routed_waits_nested_sibling: "nested_sibling", None;
+    routed_waits_return_waiting: "return_waiting", Some("wait_return ended=1");
+    routed_waits_return_ready: "return_ready", Some("wait_return ended=2");
+    routed_waits_early_poll: "early_poll", Some("poll held");
+    routed_waits_early_poll_any: "early_poll_any", Some("poll held");
+    routed_waits_details_exit: "details_exit", None;
+    routed_waits_details_signal: "details_signal", None;
+    routed_waits_details_two: "details_two", None;
+    routed_waits_details_pick: "details_pick", None;
+    routed_waits_unblocked: "unblocked", None;
+    routed_waits_unblocked_last: "unblocked_last", None;
+    routed_waits_signal_before_usr1: "signal_before_usr1", Some("signal 30 before");
+    routed_waits_signal_before_alrm: "signal_before_alrm", Some("signal 14 before");
+    routed_waits_signal_after_usr1: "signal_after_usr1", Some("signal 30 after");
+    routed_waits_signal_after_alrm: "signal_after_alrm", Some("signal 14 after");
+    routed_waits_sibling_call: "sibling_call", None;
+    routed_waits_in_a_row: "waits_in_a_row", None;
+    routed_waits_sigwait: "sigwait_handler", None;
+    routed_waits_sigwait_sibling: "sigwait_sibling", None;
+    routed_waits_sigwait_parked: "sigwait_parked", None;
+    routed_waits_sigwait_unreadable: "sigwait_unreadable", None;
+    routed_notice_call_return: "notice_call_return", Some("call_return ended=1");
+    routed_notice_call_entry: "notice_call_entry", Some("call_entry ended=1");
+    routed_notice_installed_late: "installed_late", None;
+}
+
 /// A SIGCHLD handler that makes its own calls while a passthrough close (or,
 /// for `nest_wait_owner_*`, a wait4) is interrupted (#508). The routed run
 /// must print the native run's answer line exactly, or end with `refusal`
@@ -20878,7 +20998,12 @@ fn handler_pair(case: &str, refusal: Option<&str>) {
             ("call", position)
         };
         let forward = format!("routed: forward kind={kind} position={position}");
-        assert!(log.contains(&forward), "{forward}");
+        // Another child is alive here, so the thread is first asked about its
+        // pending signals.
+        // It takes this one then, and its handler runs before the wait begins.
+        let before = case == "nest_wait_owner_wait_entry";
+        assert_eq!(log.contains(&forward), !before, "{forward}");
+        assert!(!before || log.contains("routed: handler call begins named=Some(1)"));
     }
     if case.ends_with("_gate_sig") {
         assert!(log.contains("routed: check point SIGUSR1 at the handler step"));
@@ -20976,7 +21101,7 @@ handler_tests! {
     routed_park_nest_open_gate: "nest_open_gate", Some("handler call outside the served set");
     routed_park_nest_dup2_entry: "nest_dup2_entry", Some("handler call outside the served set");
     routed_park_nest_wait_owner_entry: "nest_wait_owner_entry", Some("handler call during a protected wait or creation");
-    routed_park_nest_wait_owner_wait_entry: "nest_wait_owner_wait_entry", Some("handler call during a protected wait or creation");
+    routed_park_nest_wait_owner_wait_entry: "nest_wait_owner_wait_entry", None;
     routed_park_nest_spawn_gate: "nest_spawn_gate", Some("handler call outside the served set");
     routed_park_nest_wrong_return_entry: "nest_wrong_return_entry", Some(WRONG_RETURN);
     routed_park_nest_helper_entry: "nest_helper_entry", Some(WRONG_RETURN);
@@ -21380,26 +21505,26 @@ fn routed_park_exec_reply() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_competing() {
-    park_pair("competing", Some("second parked owner"));
+    park_pair("competing", None);
     eprintln!("\nrouted: routed_park_competing verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_all_parked() {
-    park_pair("all_parked", Some("second parked owner"));
+    park_pair("all_parked", None);
     eprintln!("\nrouted: routed_park_all_parked verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_reverse() {
-    park_pair("reverse", Some("overlapping SIGCHLD"));
+    park_pair("reverse", None);
     eprintln!("\nrouted: routed_park_reverse verified");
 }
 
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_overlap() {
-    park_pair("overlap", Some("overlapping SIGCHLD"));
+    park_pair("overlap", None);
     eprintln!("\nrouted: routed_park_overlap verified");
 }
 #[cfg(feature = "test-routed-park")]

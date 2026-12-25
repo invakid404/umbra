@@ -551,6 +551,10 @@ pub(super) mod fixture {
         case("routed-park")
     }
     pub(crate) fn saved(s: &mut Session, addr: u64, child: usize) -> Result<()> {
+        if waits::selected() {
+            // The word after each wait's own status says that this wait is parked.
+            return s.write(addr + 4, &1i32.to_le_bytes());
+        }
         if !selected() {
             return Ok(());
         }
@@ -588,6 +592,142 @@ pub(super) mod fixture {
         PIPE.set(None);
         PAUSED.set(true);
         Ok(true)
+    }
+}
+
+/// Check points for the `routed-waits` fixture (#603, #609). Each acts once, in the
+/// parent, and is an acknowledgement: it lets a child end and goes on when the kernel
+/// shows that end, or sends one signal to the stopped program.
+#[cfg(feature = "test-park-order")]
+pub(super) mod waits {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    /// The fixture's shared page. Its first word lets the held children end.
+    const PAGE: u64 = 0x71_0000_0000;
+    const MARK: u64 = 199;
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static SENT: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn selected() -> bool {
+        case("routed-waits")
+    }
+
+    /// Whether child `i`'s exit report stays unread until a poll has met it.
+    pub(crate) fn hides(i: usize) -> bool {
+        i == 1
+            && selected()
+            && (test("early_poll") || test("early_poll_any"))
+            && !fixture::POLLED.get()
+    }
+    pub(crate) fn polled(how: &str) {
+        if selected() && !fixture::POLLED.replace(true) {
+            eprintln!("routed: check point poll {how}");
+        }
+    }
+
+    /// The kernel's record of a process (Darwin arm64 `kinfo_proc`).
+    fn record(pid: i32) -> Option<[u32; 162]> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut record = [0u32; 162];
+        let mut len = std::mem::size_of_val(&record);
+        // SAFETY: four MIB components, writable record with its exact byte length.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                record.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && len != 0).then_some(record)
+    }
+    /// The signal a stopped process took last (`p_stat`, `p_xstat`).
+    fn taken(pid: i32) -> Option<i32> {
+        const SSTOP: u32 = 4;
+        let r = record(pid)?;
+        (r[36 / 4] & 0xff == SSTOP).then_some((r[280 / 4] & 0xffff) as i32)
+    }
+
+    /// Children that have ended in the kernel and whose report is not in.
+    fn ended(sessions: &[Session], parent: usize) -> usize {
+        let open = |s: &&Session| s.parent == Some(parent) && !s.done && !s.reaped;
+        sessions
+            .iter()
+            .filter(open)
+            .filter(|s| {
+                matches!(
+                    lookup(s.id.0.native_id as i32),
+                    Lookup::Found { status: SZOMB, .. }
+                )
+            })
+            .count()
+    }
+
+    pub(crate) fn hold(
+        sessions: &mut [Session],
+        index: usize,
+        thread: ThreadId,
+        at: &str,
+    ) -> Result<()> {
+        if !selected() || index != 0 || HELD.load(SeqCst) {
+            return Ok(());
+        }
+        let ends = match (at, std::env::var("UMBRA_PARK_TEST").as_deref()) {
+            ("call_entry", Ok("notice_call_entry"))
+            | ("call_return", Ok("notice_call_return"))
+            | ("wait_return", Ok("late_child" | "return_waiting")) => 1,
+            ("wait_return", Ok("return_ready")) => 2,
+            _ => return Ok(()),
+        };
+        let regs = sessions[index].regs(thread)?;
+        let descriptor = if at == "call_entry" {
+            MARK
+        } else {
+            libc::EBADF as u64
+        };
+        if at != "wait_return" && (get(&regs, 16)? != 6 || get(&regs, 0)? != descriptor) {
+            return Ok(());
+        }
+        HELD.store(true, SeqCst);
+        let before = ended(sessions, index);
+        assert_eq!(before, 0, "a held child ended early");
+        sessions[index].write(PAGE, &1i32.to_le_bytes())?;
+        let limit = Instant::now() + Duration::from_secs(10);
+        // A call loses the signal only if a thread takes it before the resume.
+        let parent = sessions[index].id.0.native_id as i32;
+        let took = |at: &str| at == "wait_return" || taken(parent) == Some(libc::SIGCHLD);
+        while ended(sessions, index) < ends || !took(at) {
+            if Instant::now() > limit {
+                return Err(unsupported("check point: no end or no signal taken"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        eprintln!("routed: check point {at} ended={ends}");
+        Ok(())
+    }
+
+    /// The `signal_before_*` and `signal_after_*` cases.
+    pub(crate) fn signal(at: &str, pid: u64) -> Result<()> {
+        let Some(name) = std::env::var("UMBRA_PARK_TEST").ok().filter(|_| selected()) else {
+            return Ok(());
+        };
+        let number = match name
+            .strip_prefix("signal_")
+            .and_then(|n| n.strip_prefix(at))
+        {
+            Some("_usr1") => libc::SIGUSR1,
+            Some("_alrm") => libc::SIGALRM,
+            _ => return Ok(()),
+        };
+        if !SENT.swap(true, SeqCst) {
+            // SAFETY: signals only the stopped fixture.
+            assert_eq!(unsafe { libc::kill(pid as i32, number) }, 0);
+            eprintln!("routed: check point signal {number} {at}");
+        }
+        Ok(())
     }
 }
 
