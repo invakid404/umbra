@@ -457,8 +457,9 @@ Readlink adds no journal record.
 **`Emulate` is now executed rather than refused**, and that is not only the
 routed `Open` it was wired for. The entry path asks the platform to install the
 emulated result and skip the trapped syscall, so `Symlink`, `Mkdir`, `Unlink`, a
-same-path `rename`, `ReadLink` and a logical-symlink `Stat` are all answered on
-any backend. This closed a defect rather than widening a surface: the refusal it
+same-path `rename` and `ReadLink` are all answered on any backend. A stat of a
+symbolic link itself would be too, but needs a `StatEncoder`, which only tests
+install; without it the run ends. This closed a defect rather than widening a surface: the refusal it
 replaced fired *after* `prepare` had already applied the namespace change, so
 every intercepted `mkdir` left a created directory and a dangling `Prepare`
 behind and then abandoned the run into recovery. `prepare` performed the
