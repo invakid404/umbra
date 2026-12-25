@@ -3712,66 +3712,11 @@ mod tests {
         s
     }
 
-    /// A platform whose only working calls are register reads, returning a
-    /// fixed set, and resumes. Polls stay unreachable.
-    struct ReadsRegisters(RegisterSet);
-    impl TraceBackend for ReadsRegisters {
-        fn prepare_spawn_directories(&mut self, _: umbra_core::SpawnDirectories) -> Result<()> {
-            unreachable!()
-        }
-        fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
-            unreachable!()
-        }
-        fn next_event(&mut self) -> Result<TraceEvent> {
-            unreachable!()
-        }
-        fn poll_event(&mut self, _: std::time::Duration) -> Result<umbra_platform::EventPoll> {
-            unreachable!()
-        }
-        fn read_memory(&mut self, _: TaskId, _: u64, _: &mut [u8]) -> Result<()> {
-            unreachable!()
-        }
-        fn write_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
-            unreachable!()
-        }
-        fn copyout_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
-            unreachable!()
-        }
-        fn registers(&mut self, _: ThreadId) -> Result<RegisterSet> {
-            Ok(self.0.clone())
-        }
-        fn set_registers(&mut self, _: ThreadId, _: &RegisterSet) -> Result<()> {
-            unreachable!()
-        }
-        fn resume(&mut self, _: ResumeCommand) -> Result<()> {
-            Ok(())
-        }
-    }
-    impl TraceControl for ReadsRegisters {
-        fn capabilities(&self) -> PlatformCapabilities {
-            PlatformCapabilities::default()
-        }
-        fn quiesce(&mut self, _: ProcessHandle) -> Result<QuiescedTree> {
-            unreachable!()
-        }
-        fn terminate(&mut self, _: ProcessHandle, _: TerminationPolicy) -> Result<()> {
-            Ok(())
-        }
-    }
-
     fn stat_registers(number: u64, flags: u64) -> RegisterSet {
         let mut bytes = vec![0; 272];
         bytes[16 * 8..17 * 8].copy_from_slice(&number.to_le_bytes());
         bytes[3 * 8..4 * 8].copy_from_slice(&flags.to_le_bytes());
         RegisterSet::new(Architecture::Aarch64, bytes).unwrap()
-    }
-
-    fn stat_at(dir: DirRef) -> FsOp {
-        FsOp::Stat {
-            dir,
-            path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
-            follow: true,
-        }
     }
 
     fn existence(dir: DirRef, bits: u32) -> FsOp {
@@ -3787,15 +3732,6 @@ mod tests {
                 effective_ids: true,
                 follow: false,
             },
-        }
-    }
-
-    /// An entry of task `id`'s own thread.
-    fn entry(id: u64, number: u64) -> TraceEvent {
-        TraceEvent::SyscallEntry {
-            task: task(id),
-            thread: ThreadId(task(id).0),
-            registers: stat_registers(number, 0),
         }
     }
 
