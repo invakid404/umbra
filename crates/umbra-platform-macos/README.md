@@ -1240,7 +1240,8 @@ refuses before dispatch. This includes a nested call to the same `wait4`
 stub. Only a trap at the saved entry with the original stack pointer
 lets the outer wait proceed to its return gate.
 A second `SIGCHLD` on the handler's own thread nests, as natively. One on a
-held sibling is answered with no signal, and its call follows the first.
+held sibling is answered with no signal, and its call follows the first. One that
+stops a parked thread whose wait is ready is given before that wait is answered.
 
 **A `SIGCHLD` that a stop discards (#609).** A thread that waits in the kernel
 can take the signal while another thread's stop is handled. The resume then

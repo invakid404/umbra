@@ -6621,6 +6621,10 @@ impl MacosTraceBackend {
             }
             let s = &mut self.sessions[index];
             s.validate_park(thread, &regs)?;
+            // Its wait is ready. A call already owed covers this signal too.
+            if signal == libc::SIGCHLD && s.news.notice == park::Notice::None {
+                s.owe()?;
+            }
             return s.continue_absorbed();
         }
         if s.breaks.contains_key(&pc) {
