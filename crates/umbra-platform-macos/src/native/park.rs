@@ -353,6 +353,8 @@ impl Session {
     /// same, and a program without a handler gets no call.
     pub(super) fn owe(&mut self) -> Result<()> {
         if !self.news.taken && child_caught(self.id.0.native_id as i32)? {
+            #[cfg(feature = "test-park-order")]
+            waits::lost();
             self.news.notice = Notice::Lost;
         }
         Ok(())
@@ -386,9 +388,14 @@ impl Session {
         let before = std::mem::replace(&mut self.news.caught, r.caught());
         match r.taken().filter(|&n| n != self.news.signal) {
             // Otherwise the handler may be later than the signal.
+            #[cfg(feature = "test-park-order")]
+            Some(libc::SIGCHLD) if waits::unseen() => {}
             Some(libc::SIGCHLD) if before && r.caught() && !self.held_sigwait()? => {
                 #[cfg(feature = "test-park-order")]
-                eprintln!("routed: notice lost");
+                {
+                    waits::lost();
+                    eprintln!("routed: notice lost");
+                }
                 self.news.notice = Notice::Lost;
             }
             _ => {}
@@ -682,6 +689,8 @@ impl Session {
         set(&mut query, 1, 0)?;
         set(&mut query, 2, address)?;
         self.set_regs(thread, &query)?;
+        #[cfg(feature = "test-park-order")]
+        waits::question(self, thread, "action")?;
         self.return_stop(thread, ReturnKind::ChildAction { original, address })
     }
 
@@ -727,6 +736,8 @@ impl Session {
         set(&mut query, 1, 0)?;
         set(&mut query, 2, address)?;
         self.set_regs(thread, &query)?;
+        #[cfg(feature = "test-park-order")]
+        waits::question(self, thread, "mask")?;
         self.return_stop(thread, ReturnKind::WaiterMask { original, address })
     }
 
@@ -769,6 +780,8 @@ impl Session {
         // A process signal can land on a held sibling. Obtain the waiter's
         // own port name in the parent (Darwin thread_self_trap).
         self.query_port(thread, entry, &original)?;
+        #[cfg(feature = "test-park-order")]
+        waits::question(self, thread, "port")?;
         self.return_stop(thread, ReturnKind::WaiterPort { original })?;
         Ok(None)
     }
@@ -950,7 +963,10 @@ impl Session {
         }
         self.news.notice = Notice::Sent;
         #[cfg(feature = "test-park-order")]
-        eprintln!("routed: notice sent");
+        {
+            waits::sent();
+            eprintln!("routed: notice sent");
+        }
         Ok(())
     }
 }
@@ -1206,7 +1222,10 @@ impl MacosTraceBackend {
             self.sessions[parent].write(info + 8, &fields)?;
         }
         #[cfg(feature = "test-park-order")]
-        eprintln!("routed: handler call begins named={named:?} left={left}");
+        {
+            waits::begun();
+            eprintln!("routed: handler call begins named={named:?} left={left}");
+        }
         Ok(())
     }
 
@@ -1217,6 +1236,10 @@ impl MacosTraceBackend {
         let Some(live) = s.live.as_ref() else {
             return Ok(());
         };
+        #[cfg(feature = "test-park-order")]
+        if waits::late(s)? {
+            return Ok(());
+        }
         // A parked thread that may run the handler, and an end with no call since:
         // the signal is held on a held thread, or a resume lost it unseen.
         let quiet = s.news.notice == Notice::None
@@ -1268,6 +1291,8 @@ impl MacosTraceBackend {
             s.news.notice = Notice::None;
             return Ok(());
         }
+        #[cfg(feature = "test-park-order")]
+        waits::looked(s);
         s.send_notice()
     }
 
@@ -1415,13 +1440,126 @@ pub(super) mod fixture {
 #[cfg(feature = "test-park-order")]
 pub(super) mod waits {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
 
     /// The fixture's shared page. Its first word lets the held children end.
     const PAGE: u64 = 0x71_0000_0000;
+    const SETTLED: u64 = PAGE + 4;
+    const IDLE: u64 = PAGE + 16;
+    const REPORT: u64 = PAGE + 20;
+    const LOOKED: u64 = PAGE + 24;
+    const ASLEEP: u64 = PAGE + 28;
+    /// Descriptors whose close marks a check point.
     const MARK: u64 = 199;
+    const SETTLE: u64 = 197;
+    const READ: u64 = 196;
+    /// For the two looks at a process's kernel record. No event reports that a stopped
+    /// process took a signal, or that a child still held by its helper is a zombie. A
+    /// look that ends here fails the test and names its check point.
+    const LIMIT: Duration = Duration::from_secs(10);
     static HELD: AtomicBool = AtomicBool::new(false);
     static SENT: AtomicBool = AtomicBool::new(false);
+    /// Handler calls that began, sends, and sends with no loss shown since the last
+    /// send or call.
+    static BEGUN: AtomicI32 = AtomicI32::new(0);
+    static SENDS: AtomicI32 = AtomicI32::new(0);
+    static UNSHOWN: AtomicI32 = AtomicI32::new(0);
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn lost() {
+        SHOWN.store(true, SeqCst);
+    }
+    pub(crate) fn begun() {
+        SHOWN.store(false, SeqCst);
+        BEGUN.fetch_add(1, SeqCst);
+    }
+    pub(crate) fn sent() {
+        SENDS.fetch_add(1, SeqCst);
+        if !SHOWN.swap(false, SeqCst) {
+            UNSHOWN.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn put(s: &Session, address: u64, value: i32) {
+        assert_eq!(s.task.copy_pages(address, &value.to_le_bytes()), (4, 0));
+    }
+
+    /// An ended child of which the program was not told, whose report was read.
+    fn untold(sessions: &[Session], parent: usize) -> bool {
+        let mut children = sessions.iter().filter(|c| c.parent == Some(parent));
+        children.any(|c| c.done && !c.news.told)
+    }
+
+    /// The closes of `SETTLE` and `READ`: what this platform owes and has sent.
+    pub(crate) fn settle(sessions: &[Session], index: usize, regs: &RegisterSet) -> Result<()> {
+        if !selected() || index != 0 || get(regs, 16)? != 6 {
+            return Ok(());
+        }
+        let s = &sessions[index];
+        match get(regs, 0)? {
+            READ if untold(sessions, index) => put(s, REPORT, 1),
+            SETTLE => {
+                put(s, SETTLED + 4, UNSHOWN.load(SeqCst));
+                put(s, SETTLED + 8, SENDS.load(SeqCst));
+                if s.news.notice == Notice::None && s.frame.is_none() && !untold(sessions, index) {
+                    put(s, SETTLED, 1 + BEGUN.load(SeqCst));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The poll loop leaves the fixture stopped: every thread waits, no answer is
+    /// there, and no call is on its way for an end of which it was not told.
+    pub(crate) fn idle(sessions: &[Session], index: usize) {
+        let s = &sessions[index];
+        if selected()
+            && index == 0
+            && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("mixed_"))
+            && !s.parked.is_empty()
+            && s.ready_waiter().is_none()
+            && s.can_wake()
+            && !matches!(s.news.notice, Notice::Due | Notice::Lost)
+            && untold(sessions, index)
+        {
+            put(s, IDLE, 1);
+        }
+    }
+
+    /// The `mixed_*` cases: up to the first handler call, a thread takes the signal
+    /// just after the look before a resume, so the loss is never seen. The kernel
+    /// shows the take only until that resume.
+    pub(crate) fn unseen() -> bool {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        let hidden = selected()
+            && BEGUN.load(SeqCst) == 0
+            && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("mixed_"));
+        if hidden && !SAID.swap(true, SeqCst) {
+            eprintln!("routed: check point take after the look");
+        }
+        hidden
+    }
+
+    /// Whether the look at a running process stays out for now: until both threads of
+    /// `mixed_late` wait, and until the thread of `sigwait_late` is in `sigwait`.
+    pub(crate) fn late(s: &Session) -> Result<bool> {
+        if !selected() {
+            return Ok(false);
+        }
+        if test("sigwait_late") {
+            let mut word = [0; 4];
+            // The program maps the page itself, so it can be missing at first.
+            return Ok(s.task.read(ASLEEP, &mut word).is_err() || word == [0; 4]);
+        }
+        Ok(test("mixed_late") && s.parked.len() < 2)
+    }
+    /// A look decided whether to send.
+    pub(crate) fn looked(s: &Session) {
+        if selected() && test("sigwait_late") {
+            put(s, LOOKED, 1);
+        }
+    }
 
     pub(crate) fn selected() -> bool {
         case("routed-waits")
@@ -1477,9 +1615,9 @@ pub(super) mod waits {
         }
         let ends = match (at, std::env::var("UMBRA_PARK_TEST").as_deref()) {
             ("call_entry", Ok("notice_call_entry"))
-            | ("call_return", Ok("notice_call_return"))
+            | ("call_return", Ok("notice_call_return" | "sigwait_late"))
             | ("wait_return", Ok("late_child" | "return_waiting")) => 1,
-            ("wait_return", Ok("return_ready")) => 2,
+            ("wait_return", Ok("return_ready")) | ("call_return", Ok("notice_merged")) => 2,
             _ => return Ok(()),
         };
         let regs = sessions[index].regs(thread)?;
@@ -1495,15 +1633,17 @@ pub(super) mod waits {
         let before = ended(sessions, index);
         assert_eq!(before, 0, "a held child ended early");
         sessions[index].write(PAGE, &1i32.to_le_bytes())?;
-        let limit = Instant::now() + Duration::from_secs(10);
         // A call loses the signal only if a thread takes it before the resume.
         let parent = sessions[index].id.0.native_id as i32;
         let took = |at: &str| at == "wait_return" || taken(parent) == Some(libc::SIGCHLD);
+        let limit = Instant::now() + LIMIT;
         while ended(sessions, index) < ends || !took(at) {
             if Instant::now() > limit {
-                return Err(unsupported("check point: no end or no signal taken"));
+                return Err(unsupported(format!(
+                    "check point {at}: no end or no signal taken"
+                )));
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         eprintln!("routed: check point {at} ended={ends}");
         Ok(())
@@ -1524,18 +1664,25 @@ pub(super) mod waits {
         if nested {
             assert_eq!(s.task.copy_pages(PAGE, &1i32.to_le_bytes()), (4, 0));
         }
-        let limit = Instant::now() + Duration::from_secs(10);
+        let limit = Instant::now() + LIMIT;
         while taken(pid) != Some(libc::SIGCHLD) {
             if Instant::now() > limit {
-                return Err(unsupported("check point: no signal taken"));
+                return Err(unsupported("check point signal taken: none was taken"));
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         eprintln!("routed: check point signal taken before the look");
         Ok(())
     }
 
-    /// The `signal_before_*` and `signal_after_*` cases.
+    /// The `signal_*` cases: before a ready wait, at its return, or in one of the
+    /// questions to a thread whose wait stays parked.
+    pub(crate) fn question(s: &Session, thread: ThreadId, at: &str) -> Result<()> {
+        if s.parked.contains_key(&thread) {
+            signal(at, s.id.0.native_id)?;
+        }
+        Ok(())
+    }
     pub(crate) fn signal(at: &str, pid: u64) -> Result<()> {
         let Some(name) = std::env::var("UMBRA_PARK_TEST").ok().filter(|_| selected()) else {
             return Ok(());

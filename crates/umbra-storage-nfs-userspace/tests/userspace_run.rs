@@ -20890,6 +20890,10 @@ waits_tests! {
     routed_waits_two_owners_nocancel: "two_owners_nocancel", None;
     routed_waits_three_owners: "three_owners", None;
     routed_waits_all_owners: "all_owners", None;
+    routed_waits_mixed_first: "mixed_first", None;
+    routed_waits_mixed_last: "mixed_last", None;
+    routed_waits_mixed_three: "mixed_three", None;
+    routed_waits_mixed_late: "mixed_late", None;
     routed_waits_signalled_children: "signalled_children", None;
     routed_waits_any: "any", None;
     routed_waits_nocancel: "nocancel", None;
@@ -20914,6 +20918,10 @@ waits_tests! {
     routed_waits_signal_before_alrm: "signal_before_alrm", Some("signal 14 before");
     routed_waits_signal_after_usr1: "signal_after_usr1", Some("signal 30 after");
     routed_waits_signal_after_alrm: "signal_after_alrm", Some("signal 14 after");
+    routed_waits_signal_action_usr1: "signal_action_usr1", Some("signal 30 action");
+    routed_waits_signal_mask_usr1: "signal_mask_usr1", Some("signal 30 mask");
+    routed_waits_signal_mask_alrm: "signal_mask_alrm", Some("signal 14 mask");
+    routed_waits_signal_port_usr1: "signal_port_usr1", Some("signal 30 port");
     routed_waits_sibling_call: "sibling_call", None;
     routed_waits_sent_while_ready: "sent_while_ready", Some("signal taken");
     routed_waits_last_call: "last_call", Some("signal taken");
@@ -20922,6 +20930,10 @@ waits_tests! {
     routed_waits_sigwait_sibling: "sigwait_sibling", None;
     routed_waits_sigwait_parked: "sigwait_parked", None;
     routed_waits_sigwait_unreadable: "sigwait_unreadable", None;
+    routed_waits_sigwait_merged: "sigwait_merged", None;
+    routed_waits_sigwait_merged_unreadable: "sigwait_merged_unreadable", None;
+    routed_waits_sigwait_late: "sigwait_late", Some("call_return ended=1");
+    routed_notice_merged: "notice_merged", Some("call_return ended=2");
     routed_notice_call_return: "notice_call_return", Some("call_return ended=1");
     routed_notice_call_entry: "notice_call_entry", Some("call_entry ended=1");
     routed_notice_installed_late: "installed_late", None;

@@ -8538,6 +8538,8 @@ impl TraceBackend for MacosTraceBackend {
                     continue;
                 }
                 if self.sessions[i].stopped {
+                    #[cfg(feature = "test-park-order")]
+                    park::waits::idle(&self.sessions, i);
                     continue;
                 }
                 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -8937,7 +8939,11 @@ impl TraceBackend for MacosTraceBackend {
                 #[cfg(feature = "read-path-witness")]
                 self.case_window_opens(i, number);
                 #[cfg(feature = "test-park-order")]
-                park::waits::hold(&mut self.sessions, i, command.thread, "call_entry")?;
+                if park::waits::selected() {
+                    let regs = self.sessions[i].regs(command.thread)?;
+                    park::waits::settle(&self.sessions, i, &regs)?;
+                    park::waits::hold(&mut self.sessions, i, command.thread, "call_entry")?;
+                }
                 let s = &mut self.sessions[i];
                 s.return_stop(command.thread, ReturnKind::Syscall)?;
                 #[cfg(feature = "read-path-witness")]
