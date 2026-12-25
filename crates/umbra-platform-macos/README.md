@@ -618,7 +618,7 @@ The M1 mechanisms named in the tracker spec are all present:
     ambiguous interrupts, internal work, unresolved entries, exec, teardown,
     pending signals, incomplete thread or return information and device work.
     In a routed run with a handler, one absorbed at a return gate or at an
-    ordinary stop is sent again (see **Wait decisions**, #609).
+    ordinary stop is owed to the handler (see **Wait decisions**, #609).
     A successful delegated open marks a device handoff on its thread until
     the next namespace entry or exec. A seek to 4 GiB does not.
     Absorbing `SIGSYS` here is the exact defect the gate exists to refuse;
@@ -1208,9 +1208,11 @@ can report another child. For a caught action the backend finishes any open
 return window first, then uses the delivery sequence below on a parked thread
 that does not block the signal. It arms the entry again before running the
 handler and checks the stack pointer and saved call on return. The wait stays
-parked.
+parked. A thread that blocks the signal passes the call to the next parked thread,
+until one can run it or every one was asked.
 If all threads are parked, the recorded exit of an unnamed child starts
-this delivery without waiting for a signal stop. During the queries only one
+this delivery without waiting for a signal stop, also when the last thread began
+its wait after the exit was read. During the queries only one
 thread resumes. A traced call from the handler still ends the run. The default
 action needs no handler.
 
@@ -1228,7 +1230,8 @@ restart it also delivers to an `SA_SIGINFO` handler. The helper hands an ended
 child back to its parent, which the kernel records as `CLD_CONTINUED` (6). When
 the handler call begins, the backend writes the child's real details into its
 `siginfo_t`: `CLD_EXITED`, `CLD_KILLED` or `CLD_DUMPED`, the PID, the user and
-the status. Programs must tolerate extra notifications and coalescing. The backend
+the status. A call that covers several ends names one child: the last one, unless
+the kernel's own record of the signal names another. Programs must tolerate extra notifications and coalescing. The backend
 reads the thread's signal mask. If the thread blocks `SIGCHLD`, the wait is
 answered and the call is left to a thread that can take it. A call sent again after
 a loss can then come after the wait's answer. Otherwise the backend
@@ -1245,26 +1248,37 @@ A second `SIGCHLD` on the handler's own thread nests, as natively. One on a
 held sibling is answered with no signal, and its call follows the first. One that
 stops a parked thread whose wait is ready is given before that wait is answered.
 
+An ordinary signal can stop a waiting thread while the backend asks it about its
+action, its mask, its port or its pending signals. The thread then gets its own
+registers back and takes that signal first, before the wait. The wait starts again
+after it, and parks again if no answer is there. A handler without `SA_RESTART`
+therefore does not end that wait with `EINTR`.
+
 **A `SIGCHLD` that a stop discards (#609).** A thread that waits in the kernel
 can take the signal while another thread's stop is handled. The resume then
 answers it with no signal. The backend looks for this right before each resume
 of a routed process, in its `KERN_PROC_PID` record. It counts the signal as lost
 only if a handler was already installed at the last resume, or at this stop
-before any `SIGCHLD` was taken. After such a loss it sends one `SIGCHLD` again,
-once the process runs. It sends none on a guess: not while a
-thread is, or may be, in `sigwait` for the signal, and not for a signal that is
-only held back. If a replacement and a later signal arrive as one call, each
-ended child still gets a call. This covers `SIGCHLD` only; another signal that
-is taken during a stop is still lost.
+before any `SIGCHLD` was taken, and if no thread was, or could be, in `sigwait`
+for the signal then. A `SIGCHLD` stop that the backend itself answers with no
+signal counts too, unless the stopped thread is in `sigwait`. After a loss a parked
+thread that does not block the signal runs the handler. With no such thread, the
+backend sends one `SIGCHLD` again once the process runs. It holds the process for
+that moment and reads every thread's registers. While one is in `sigwait` for the
+signal, or its signal set cannot be read, nothing is sent and the call stays owed.
+The number of ended children is no sign of a loss: one call can cover several ends,
+as natively, and nothing is owed after it. The call can come later than natively,
+and a program that ends first does not get it. This covers `SIGCHLD` with a handler
+only. Another signal that is taken during a stop is still lost.
 
 **A pending `SIGCHLD` that the kernel drops.** When a wait collects the last
 child that the kernel counts, it also clears that thread's blocked, pending
-`SIGCHLD`. It does not count a child that still runs under its helper. If one
-does and the program's first thread waits, the backend asks that thread for its
-pending signals before the wait and sends the signal again after the answer,
-while the process is stopped. Any signal that meets the question is delivered
-first, and the wait then starts again. On another thread the signal is still
-dropped.
+`SIGCHLD`. It does not count a child that still runs under its helper. The backend
+repairs this in one case: the signal has a handler, no handler call is open, exactly
+one child has ended with no call since, another child still runs, and the program's
+first thread makes the wait. It asks that thread for its pending signals before the
+wait. If `SIGCHLD` was pending and the wait collected a child, it sends the signal
+again while the process is stopped. In other cases the signal is still dropped.
 
 During a caught `SIGCHLD` handler on a routed parked wait, the platform
 holds the other threads. If the handler waits for a sibling’s acknowledgment

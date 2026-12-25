@@ -156,8 +156,9 @@ local `/dev/tty`, polls successfully and reads the harness's six input bytes;
 it requires the same qualified macOS host as the other `isolation` pty cases.
 Terminal-mode changes are not newly qualified. Existing
 SIGWINCH and SIGCONT absorption remains a limitation. Routed runs forward
-ordinary SIGCHLD at safe stops. A routed run sends a child notification again
-when it sees that a stop discarded it. Other modes can lose notifications (#506).
+ordinary SIGCHLD at safe stops. When a routed run sees that a stop discarded one
+for which a handler was installed, it makes that call good, possibly later than
+natively. Other modes can lose notifications (#506).
 
 At safe stops, SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM use the
 tracee's kernel disposition. A default SIGPIPE confirms a signal-13 exit;
@@ -183,7 +184,9 @@ no-cancel call and for several waits at a time. For a routed wait with siblings,
 ignore, no-child-wait, an unknown action or a handler without `SA_RESTART`
 stops the run before the answer. A handler with `SA_SIGINFO` and restart
 gets the child's real exit details. The handler runs on the thread that the
-kernel chose when that thread does not wait itself. Otherwise the waiting thread
+kernel chose when that thread does not wait itself, except inside a return window
+or while Umbra is interrupting the process. Otherwise a waiting thread that does
+not block the signal runs it. That thread
 needs a signal stop before its wait can return.
 A caught signal for another child can run the handler while the selected
 child is still running. The wait stays parked afterward.
