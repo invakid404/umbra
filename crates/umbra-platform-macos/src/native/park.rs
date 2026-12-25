@@ -1817,11 +1817,9 @@ pub(super) mod waits {
         let Some(name) = std::env::var("UMBRA_PARK_TEST").ok().filter(|_| selected()) else {
             return Ok(());
         };
-        let number = match name
-            .strip_prefix("signal_")
-            .and_then(|n| n.strip_prefix(at))
-        {
-            Some("_usr1") => libc::SIGUSR1,
+        let case = name.strip_prefix("signal_").or(name.strip_prefix("eintr_"));
+        let number = match case.and_then(|n| n.strip_prefix(at)) {
+            Some("_usr1" | "_two_usr1") => libc::SIGUSR1,
             Some("_alrm") => libc::SIGALRM,
             _ => return Ok(()),
         };

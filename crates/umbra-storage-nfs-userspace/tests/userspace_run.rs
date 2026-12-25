@@ -20918,6 +20918,10 @@ waits_tests! {
     routed_waits_signal_before_alrm: "signal_before_alrm", Some("signal 14 before");
     routed_waits_signal_after_usr1: "signal_after_usr1", Some("signal 30 after");
     routed_waits_signal_after_alrm: "signal_after_alrm", Some("signal 14 after");
+    routed_waits_eintr_action_usr1: "eintr_action_usr1", Some("signal 30 action");
+    routed_waits_eintr_mask_usr1: "eintr_mask_usr1", Some("signal 30 mask");
+    routed_waits_eintr_mask_alrm: "eintr_mask_alrm", Some("signal 14 mask");
+    routed_waits_eintr_mask_two_usr1: "eintr_mask_two_usr1", Some("signal 30 mask");
     routed_waits_signal_action_usr1: "signal_action_usr1", Some("signal 30 action");
     routed_waits_signal_mask_usr1: "signal_mask_usr1", Some("signal 30 mask");
     routed_waits_signal_mask_alrm: "signal_mask_alrm", Some("signal 14 mask");

@@ -134,12 +134,15 @@ static void settled(int natively) {
 }
 static void traced(int n) { while (n--) CHECK(close(198) == -1 && errno == EBADF); }
 
+static int stays;
 static pid_t (*wait_call)(pid_t, int *, int, struct rusage *);  // a named stub: libc's own wait4 can be call 400
 static void *waiter(void *arg) {
     struct slot *s = arg; s->status = -1;
     atomic_store(&s->port, (int)pthread_mach_thread_np(pthread_self())); errno = 0;
     s->got = wait_call(s->want, &s->status, 0, NULL);
-    s->err = errno; atomic_store(&s->done, 1); return NULL;
+    s->err = errno; atomic_store(&s->done, 1);
+    if (stays) UNTIL(atomic_load(&calls));  // no other thread can take the call
+    return NULL;
 }
 static void asleep(struct slot *s) {
     UNTIL(atomic_load(&s->port));
@@ -307,14 +310,19 @@ int main(int argc, char **argv) {
         start(11, 0, 0); if (IS("unblocked")) start(12, 0, 0);
         install(on_child, 0); mask_child(SIG_BLOCK); end(0); UNTIL(pending()); collect(0); say("routed: waits pending=%d\n", pending());
         mask_child(SIG_UNBLOCK); traced(3); show_calls(); if (made > 1) { go(1); collect(1); }
-    } else if (!strncmp(c, "signal_action_", 14) || !strncmp(c, "signal_mask_", 12) || !strncmp(c, "signal_port_", 12)) {
+    } else if (!strncmp(c, "signal_action_", 14) || !strncmp(c, "signal_mask_", 12) || !strncmp(c, "signal_port_", 12) || !strncmp(c, "eintr_", 6)) {
         // Child 2 ends while this process waits for child 1. An ordinary signal meets the platform's questions to that
-        // waiting thread, which alone can take it.
-        int number = strstr(c, "alrm") ? SIGALRM : SIGUSR1; signal(number, on_ordinary); start(11, 0, 0); start(12, 0, 0); install(on_child, 0);
-        t[0] = park(0, kid[0]); sigset_t m; sigemptyset(&m); sigaddset(&m, number); sigaddset(&m, SIGCHLD); CHECK(!pthread_sigmask(SIG_BLOCK, &m, NULL));
-        end(1); if (!routed) CHECK(!pthread_kill(t[0], number));
+        // waiting thread, which alone can take it. In the eintr cases its handler has no SA_RESTART, so the wait ends.
+        int number = strstr(c, "alrm") ? SIGALRM : SIGUSR1, two = !!strstr(c, "_two_"); signal(number, on_ordinary);
+        if (!strncmp(c, "eintr_", 6)) { struct sigaction a; memset(&a, 0, sizeof a); a.sa_handler = on_ordinary; CHECK(!sigaction(number, &a, NULL)); stays = 1; }
+        start(11, 0, 0); start(12, 0, 0); if (two) start(13, 0, 0);
+        install(on_child, 0); t[0] = park(0, kid[0]); sigset_t m; sigemptyset(&m); sigaddset(&m, number); sigaddset(&m, SIGCHLD); CHECK(!pthread_sigmask(SIG_BLOCK, &m, NULL));
+        if (two) t[1] = park(1, kid[2]);
+        // The platform gives the ordinary signal first. Natively two pending signals can mix, so child 2 ends after it.
+        if (!routed) { CHECK(!pthread_kill(t[0], number)); UNTIL(atomic_load(&ordinary)); if (stays) UNTIL(atomic_load(&PAGE->slot[0].done)); }
+        end(1);
         UNTIL(atomic_load(&ordinary)); UNTIL(atomic_load(&calls)); say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
-        go(0); answer(t[0], 0); collect(1); show_first();
+        go(0); answer(t[0], 0); if (stays) collect(0); collect(1); if (two) { go(2); answer(t[1], 1); } show_first();
     } else if (!strncmp(c, "signal_", 7)) {  // an ordinary signal meets the platform's question before the wait, or the wait's return
         int number = strstr(c, "alrm") ? SIGALRM : SIGUSR1; signal(number, on_ordinary);
         start(11, 0, 0); start(12, 0, 0); install(on_child, 0); mask_child(SIG_BLOCK); end(0); UNTIL(pending());
