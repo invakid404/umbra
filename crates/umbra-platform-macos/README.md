@@ -2016,30 +2016,35 @@ its published request counts as the parent's step, and it is accepted after the
 child's return. An answer Umbra gives itself is always delivered next, as when
 the queue holds nothing else. The platform prints a `routed: check point` line for each
 step and for each release the supervisor asks for: the child from its return
-stop, the parent from its entry. The fault cases replace that return, or the
-poll that would deliver it. The events they make up do not happen in the
-kernel; they check how the run ends.
+stop, the parent from its entry. The fault cases replace that return or the
+poll that would deliver it, or make later register reads fail (`lost`). The
+events they make up do not happen in the kernel; they check how the run ends.
 
 The five `routed_stat_order_root_third_*` cases (#601) use three processes: the
 root's existence check, one child's close through the interposer and another
 child's `fstat64` of the run's file or of a pipe. The platform holds all three
 entries back from their first arrival, runs the check in the kernel, and then
-delivers the close, the `fstat64` and the check's return in that order, each
-followed at once by the answer Umbra gives it, starting
-at a poll with the full wait. The two `reverse` cases deliver the `fstat64` before
+delivers the close, the `fstat64` and the check's return in that order, starting
+at a poll with the full wait. An answer Umbra gives to one of these calls is
+delivered before the next step. The two `reverse` cases deliver the `fstat64` before
 the close. A signal case replaces that return with a signal
-stop. The test requires each delivery and release once and in order.
+stop. The test requires each delivery and release once and in order, except that
+the kernel's answer for a pipe may come after the check's return.
 
 The `routed_entries_*` cases (#608) use the `routed-entries.c` fixture and the
-order control in `native/entry_order.rs`. Each process announces its next call,
-and acknowledges each answer it has printed, with an existence check of an absent
-`entries-*` name. The control delivers the pending check once every process
-waits at its announced call, then the other calls in the asked order after the
-kernel has run the check, and the check's return only when every other answer is
-acknowledged. It compares the check's call number, directory, name, flags and
+order control in `native/entry_order.rs`. Each process announces its next call
+with an existence check of an absent `entries-*` name, and every process but the
+checking one acknowledges its printed answer the same way. The control delivers
+the pending check once every process waits at its announced call, or, for an
+unrelated return, once that call is already in the kernel. It delivers the other
+calls in the asked order after the kernel has run the check, and the check's
+return only when every other answer is acknowledged. It compares the check's call number, directory, name, flags and
 mask with the announced ones. A call other than the announced one is reported as
 "precondition not met", apart from a wrong answer. The control prints a
-`routed: entry order` line for each step, and the test requires the exact list.
+`routed: entry order` line for each step. The test requires the exact list of
+calls and answers and the number of acknowledgements. One case,
+`routed_entries_last_call`, is a single process whose check is the run's last
+file call, and needs no order.
 
 On macOS ARM64 with debugger permission, use the self-hosted **Qualify
 multithreaded parked waits** step in `.github/workflows/ci.yml` for the exact
