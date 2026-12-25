@@ -66,7 +66,7 @@ static void note(siginfo_t *i) {
 static void on_child(int s, siginfo_t *i, void *c) { (void)s; (void)c; note(i); }
 static void on_ordinary(int s) { (void)s; atomic_fetch_add(&ordinary, 1); }
 static void put(char k) { int n = atomic_fetch_add(&order, 1); if (n < 31) order_[n] = k; }
-static int nested;  // 'u' unblocks SIGCHLD in the handler, 'n' never blocked it, 'b' keeps it blocked
+static int nested;  // 'u' unblocks SIGCHLD in the handler, 'n' never blocked it, 'b' keeps it blocked, 'r' as 'b' once the wait is ready
 static void mask_child(int how) {
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIGCHLD); if (pthread_sigmask(how, &m, NULL)) _exit(91);
 }
@@ -74,6 +74,7 @@ static void on_nested(int s, siginfo_t *i, void *c) {
     (void)s; (void)c;
     int n = atomic_load(&calls), e = errno;
     note(i); put((char)('1' + n)); put('<');
+    if (!n && nested == 'r' && routed) { uint64_t l = limit(); while (!atomic_load(&PAGE->held)) if (mach_absolute_time() > l) _exit(92); }
     if (!n) { if (nested == 'u') mask_child(SIG_UNBLOCK); if (kill(getpid(), SIGCHLD)) _exit(91); }
     put((char)('1' + n)); put('>'); errno = e;
 }
@@ -222,6 +223,9 @@ int main(int argc, char **argv) {
         answer(t[0], 0); if (IS("return_waiting")) { UNTIL(atomic_load(&calls) >= 2); go(1); }
         CHECK(!pthread_join(t[1], NULL)); int n = atomic_load(&calls); shown(&PAGE->slot[1]); collect(2);
         if (IS("return_waiting")) say("routed: waits calls at the answer=%d\n", n); else say("routed: waits some calls=%d\n", n > 0);
+    } else if (IS("sent_while_ready")) {  // this thread's handler sends a second signal; only the waiter can take it
+        nested = 'r'; start(11, 0, 0); install(on_nested, 0); t[0] = park(0, kid[0]);
+        go(0); CHECK(!pthread_join(t[0], NULL)); int n = atomic_load(&calls); shown(&PAGE->slot[0]); say("routed: waits calls at the answer=%d\n", n);
     } else if (IS("last_call")) {  // the waiter blocks SIGCHLD; this thread makes no call of its own before it looks
         start(11, 0, 0); install(on_child, 0); mask_child(SIG_BLOCK); t[0] = park(0, kid[0]); mask_child(SIG_UNBLOCK);
         go(0); CHECK(!pthread_join(t[0], NULL)); int n = atomic_load(&calls); shown(&PAGE->slot[0]);

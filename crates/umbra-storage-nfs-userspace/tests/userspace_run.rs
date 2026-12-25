@@ -20915,6 +20915,7 @@ waits_tests! {
     routed_waits_signal_after_usr1: "signal_after_usr1", Some("signal 30 after");
     routed_waits_signal_after_alrm: "signal_after_alrm", Some("signal 14 after");
     routed_waits_sibling_call: "sibling_call", None;
+    routed_waits_sent_while_ready: "sent_while_ready", Some("signal taken");
     routed_waits_last_call: "last_call", Some("signal taken");
     routed_waits_in_a_row: "waits_in_a_row", None;
     routed_waits_sigwait: "sigwait_handler", None;

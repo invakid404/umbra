@@ -1313,7 +1313,7 @@ impl MacosTraceBackend {
         // A thread took the child's signal: its stop is on the way and does as well.
         if self.routed_group {
             #[cfg(feature = "test-park-order")]
-            waits::signal_taken(s.id.0.native_id as i32)?;
+            waits::signal_taken(s)?;
             let r = Record::read(s.id.0.native_id as i32)?;
             if r.is_some_and(|r| r.taken() == Some(libc::SIGCHLD)) {
                 return Ok(false);
@@ -1509,12 +1509,20 @@ pub(super) mod waits {
         Ok(())
     }
 
-    /// Before the first look at a ready wait: the fixture's other thread sleeps in the
-    /// kernel and has taken the child's signal.
-    pub(crate) fn signal_taken(pid: i32) -> Result<()> {
+    /// Before a look at a ready wait: a thread of the fixture has taken the child's
+    /// signal or, for `sent_while_ready`, the one its handler sends once the wait is ready.
+    pub(crate) fn signal_taken(s: &mut Session) -> Result<()> {
+        let pid = s.id.0.native_id as i32;
         let test = std::env::var("UMBRA_PARK_TEST");
-        if !matches!(test.as_deref(), Ok("last_call" | "worker_close")) || HELD.swap(true, SeqCst) {
+        let nested = test.as_deref() == Ok("sent_while_ready");
+        if !nested && !matches!(test.as_deref(), Ok("last_call" | "worker_close"))
+            || nested && taken(pid) == Some(libc::SIGCHLD)
+            || HELD.swap(true, SeqCst)
+        {
             return Ok(());
+        }
+        if nested {
+            assert_eq!(s.task.copy_pages(PAGE, &1i32.to_le_bytes()), (4, 0));
         }
         let limit = Instant::now() + Duration::from_secs(10);
         while taken(pid) != Some(libc::SIGCHLD) {
