@@ -104,13 +104,13 @@ shutdown and completion; a refused or lost tracee cannot complete. The backend
 refuses signals during exposed return windows (including another thread's), at armed
 entry PCs, during bootstrap/internal operations or exec, and when stop identity or
 interrupt context is ambiguous. Diagnostics retain the stop packet. The window of a
-question about `SIGCHLD` to a routed wait's thread, or of the `getpid` that looks
-for a signal on it, is an exception: the signal is delivered first (see **Wait
-decisions**). Ordinary sibling resumes leave parked threads stopped. A routed waiter
-can run to deliver another child's caught `SIGCHLD` before wake. Other signals can
-surface only after a fully stopped parent resumes, possibly at an unsafe return
-window. When every thread of a routed process is parked, the backend looks for them
-and delivers them first. With a local or routed wait that permits sibling progress,
+question about `SIGCHLD` to a routed wait's thread is an exception: the signal is
+delivered first (see **Wait decisions**). So is a signal that a thread parked in a
+routed wait takes: the backend delivers it itself, without a token. Ordinary sibling
+resumes leave parked threads stopped. A routed waiter can run to deliver another
+child's caught `SIGCHLD` before wake. In other cases a signal can surface only after
+a fully stopped parent resumes, possibly at an unsafe return window. With a local or
+routed wait that permits sibling progress,
 the backend can deliver a signal to a running sibling without releasing any parked
 thread.
 
@@ -1255,7 +1255,7 @@ held sibling is answered with no signal, and its call follows the first. One tha
 stops a parked thread whose wait is ready is given before that wait is answered.
 
 An ordinary signal can stop a waiting thread while the backend asks it about its
-action, its mask, its port or its pending signals. The thread then gets its own
+action, its mask or its port. The thread then gets its own
 registers back and takes that signal first. A wait that was not parked yet then
 starts. One that was parked has begun, also if it was already woken for its answer,
 so the signal's handler decides, as natively. This holds for that one kernel call
@@ -1267,24 +1267,46 @@ registers that the kernel saved for the handler's return, so the wait ends with 
 With `SA_RESTART`, or with no handler, the wait starts again and parks again if no
 answer is there. If one is there, a `SIGCHLD` call that is owed still comes first when
 that thread can take it. The run ends with its reason if another signal stops the thread
-before the handler starts, if an ordinary one comes before the flags are known, or
+before the handler starts, if an ordinary one comes to it before the flags are known, or
 if the saved registers do not name the wait.
 
-When every thread is parked, none of them runs, so none can take a signal, such as
-an alarm whose handler lets a child end. The kernel reports each signal that is
-posted to the process (`EVFILT_PROC` with `NOTE_SIGNAL`). The backend then resumes
-each parked thread once, alone, for one `getpid` in the place of its wait. A pending
-SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 or SIGALRM that the thread does not block stops
-it there and is delivered before the wait, as above. For a `SIGCHLD` the handler
-call is owed instead. A parked thread can also take a signal while the process is
-stopped or while another one runs its `getpid`. In the first case the kernel's
-process record and the helper name the signal and its thread, in the second the stop
-reply does. It is delivered in the same way. The kernel does not report a signal
-that a thread sends to another thread of its own process, so each parked thread is
-also resumed once whenever a wait was newly parked. If the last thread that ran has
-ended, the backend interrupts the process first. While another thread runs, a signal
-that the kernel gives to a parked thread stays pending until every thread is parked
-or that wait is answered.
+**A signal for a parked thread.** A thread that the helper holds takes a signal by
+itself, unless its own last stop is not answered yet. This was measured with
+siblings asleep, busy and ended. Every resume answers all stops. So the backend
+waits for no report and asks no thread. It handles SIGPIPE, SIGTERM, SIGUSR1,
+SIGUSR2, SIGALRM, SIGHUP, SIGWINCH, SIGURG and SIGIO this way:
+
+- **While the process runs**, the thread's own stop comes, and the signal is
+  delivered as above. An ignored signal ends no wait.
+- **When every thread is parked** and no call is owed, the backend resumes the
+  process with a thread ID that no process has (1). No thread runs, but the last stop
+  is answered, so a signal such as an alarm whose handler lets a child end gives its
+  own stop. A `SIGCHLD` call that every parked thread blocks is owed to none of them:
+  the kernel holds the signal, and nothing is sent.
+- **While another thread's return window or a `SIGCHLD` handler is open**, the thread
+  takes its one step to the start of its handler and is held there. Only the owner of
+  the window runs. The question about the handler follows when the window has closed.
+- **During another thread's stop**, the kernel's process record shows the signal. The
+  backend reads it before each resume and gives the parked thread its step first. The
+  helper names the thread, but a little later than it can answer the signal. Until
+  then the thread is the one whose CPU time rose since the last resume, because a held
+  thread uses none.
+
+One order remains. A thread can take the signal after the backend has read the record
+and before the resume, which then answers it with nothing. The answer also clears the
+signal's number in the kernel's record, so the backend cannot send it again. The CPU
+time shows afterwards that a thread took something, and the run ends with that reason.
+It also ends if a held thread took a signal and cannot be named. A child's end since
+that resume explains the time as well; then the repair below decides, and another
+signal taken in the same moment would not be seen. An ignored signal in that moment
+ends the run too, because its number is not known.
+
+All this relies on how Apple's debugserver resumes a process: every resume answers all
+stops, an action's signal goes only to its thread, and a thread ID that does not exist
+starts the process with every thread held. It was measured on one machine only (macOS
+27.2, Apple silicon). `routed_waits_idle_helper_other_usr1` fails if a resume that names no
+thread does not start the process, or lets a held thread run. The `beside_*` and
+`single_*` cases fail if a held thread no longer takes a signal by itself.
 
 **A `SIGCHLD` that a stop discards (#609).** A thread that waits in the kernel can
 take the signal while another thread's stop is handled. The resume then answers it
@@ -1300,13 +1322,14 @@ signal runs the handler. With no such thread, the backend sends one `SIGCHLD` ag
 once the process runs. It holds the process for that moment and reads every thread's
 registers. While one is in `sigwait`, nothing is sent and the call stays owed. A
 program that keeps a thread in `sigwait`, for any signal, can therefore go without a
-call that was lost. When every thread is parked and blocks the signal, none is in
+call that was lost, also after `sigwait` returns if the loss was not counted. If it
+relies on that call it can wait for ever, and the backend prints nothing. When every thread is parked and blocks the signal, none is in
 `sigwait`: the signal is sent to the stopped process at once and stays pending. The
 number of ended children is no sign of a loss: one call can cover several ends, as
 natively, and nothing is owed after it. The call can come later than natively, and a
 program that ends first does not get it. This covers `SIGCHLD` with a handler only.
-Another signal that a thread takes during a stop is still lost, unless every thread
-is parked, as above.
+Another signal that a running thread takes during another thread's stop is still
+lost, as on a run without parked waits. For a parked thread see above.
 
 **A pending `SIGCHLD` that the kernel drops.** When a wait collects the last
 child that the kernel counts, it also clears that thread's blocked, pending

@@ -158,9 +158,11 @@ qualified macOS host as the other `isolation` pty cases. Terminal-mode changes
 are not newly qualified. Existing SIGWINCH and SIGCONT absorption remains a
 limitation. Routed runs forward ordinary SIGCHLD at safe stops. When a routed
 run sees that a stop discarded one for which a handler was installed, it makes
-that call good, possibly later than natively. While a thread stays in `sigwait`,
-for any signal, the call is not sent again. Other modes can lose notifications
-(#506).
+that call good, possibly later than natively. If any thread is in `sigwait` then,
+even for another signal, umbra may never record the loss, and it does not send a
+recorded one again while the call lasts. A program that relies on that handler
+call can wait for ever, and no message says so (#609). Other modes can lose
+notifications (#506).
 
 At safe stops, SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM use the
 tracee's kernel disposition. A default SIGPIPE confirms a signal-13 exit;
@@ -179,8 +181,11 @@ interrupt/stop identity is refused with a named capability error. An ordinary
 signal that meets Umbra's own question to a routed wait's thread is delivered
 first instead. If the wait has not begun, it starts afterward. If it was already
 parked, a handler without `SA_RESTART` ends it with `EINTR`, and with restart it
-starts again. The same applies to a signal that comes while a process has
-several threads and all of them are parked in routed waits. The refusals above
+starts again. The same applies to these five signals, and to SIGHUP, SIGWINCH,
+SIGURG and SIGIO, when a thread that is parked in a routed wait takes one,
+whether other threads run or not. In a rare order such a signal is lost, because
+another thread's stop is answered at the same moment. The run then ends with that
+reason. The refusals above
 never record successful command completion. Cleanup custody may reach Complete
 independently while the command remains failed. When a wait stops the whole
 parent, as for a parent with one thread, a signal can be delayed until child
@@ -193,12 +198,12 @@ action or a handler without `SA_RESTART` stops the run before the answer. A
 handler with `SA_SIGINFO` and restart gets the child's real exit details when
 Umbra can tell which exit the call is for. The handler runs on the thread that
 the kernel chose when that thread does not wait itself, except inside a return
-window or while Umbra is interrupting the process. Otherwise a waiting thread
-that does not block the signal can run it. That thread needs a signal stop
+window or while Umbra is interrupting the process. Otherwise a thread
+parked in a routed wait that does not block the signal can run it. That thread needs a signal stop
 before its wait can return. If none can run it, the call may come later. A
 caught signal for another child can run the handler while the selected child is
 still running. The wait stays parked afterward. If a `SIGCHLD` handler on a
-waiting thread makes a traced call, even to the same `wait4` stub, the run stops
+parked thread makes a traced call, even to the same `wait4` stub, the run stops
 before the wait answer. It also stops if delivering another signal to a sibling
 would leave the parked handler stopped. These are temporary limitations tracked
 by #284 and its signal-progress follow-ups, not full native signal parity.
