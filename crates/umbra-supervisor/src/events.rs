@@ -3776,8 +3776,8 @@ mod tests {
     /// A platform, ABI and namespace with the overlay's one slot: resolving,
     /// binding or preparing while an operation is pending is refused, as the
     /// overlay does. Polls answer from a script, and resuming a call answered
-    /// here queues its return, as the macOS backend does. A `late` poll moves the
-    /// stopped clock on by its whole wait; no other step here uses a clock.
+    /// here queues its return, as the macOS backend does. The clock is stopped
+    /// for the whole test, and only a `late` poll moves it, by its whole wait.
     #[derive(Clone)]
     struct OneSlot(Arc<std::sync::Mutex<OneSlotState>>);
     #[derive(Default)]
@@ -3990,8 +3990,11 @@ mod tests {
             registers,
         }
     }
-    /// Tasks 2..=9 each own routed descriptor 4096; task 1 is the root.
-    fn one_slot() -> (Supervisor, OneSlot) {
+    /// Tasks 2..=9 each own routed descriptor 4096; task 1 is the root. The
+    /// clock is stopped until the third value is dropped, so no deadline passes
+    /// because the test's own steps are slow.
+    fn one_slot() -> (Supervisor, OneSlot, StoppedClock) {
+        let clock = StoppedClock::at(Instant::now());
         let mut s = supervisor();
         let mut budget = routed_budget(100);
         budget.routed_chdir = true;
@@ -4005,7 +4008,7 @@ mod tests {
             open_routed(&mut s, task(id), TracedFd(4096), bound_fd(b"/seed.txt"));
         }
         s.live = 9;
-        (s, slot)
+        (s, slot, clock)
     }
     /// Deliver `polls` one step each, plus the returns the answers queue.
     fn drive(s: &mut Supervisor, slot: &OneSlot, polls: Vec<umbra_platform::EventPoll>) {
@@ -4025,7 +4028,7 @@ mod tests {
         use umbra_platform::EventPoll::Event;
         for count in 1..=8 {
             for reverse in [false, true] {
-                let (mut s, slot) = one_slot();
+                let (mut s, slot, _clock) = one_slot();
                 let mut ids: Vec<u64> = (2..2 + count).collect();
                 if reverse {
                     ids.reverse();
@@ -4053,14 +4056,14 @@ mod tests {
     }
 
     /// #600: an idle poll while the check is pending, with a lease renewal
-    /// serviced in between.
+    /// serviced in between. The clock never moves, so one renewal is due.
     #[test]
     fn held_stat_renewal_and_idle_poll_change_nothing() {
         use umbra_platform::EventPoll::{Event, Idle};
-        let (mut s, slot) = one_slot();
+        let (mut s, slot, _clock) = one_slot();
         drive(&mut s, &slot, vec![Event(check_entry(1))]);
         drive(&mut s, &slot, vec![Event(close_entry(2))]);
-        s.renew_at = Some(Instant::now());
+        s.renew_at = Some(clock_now());
         drive(
             &mut s,
             &slot,
@@ -4081,11 +4084,9 @@ mod tests {
     #[test]
     fn held_stat_short_poll_before_a_renewal_changes_nothing() {
         use umbra_platform::EventPoll::Event;
-        let (mut s, slot) = one_slot();
+        let (mut s, slot, _clock) = one_slot();
         drive(&mut s, &slot, vec![Event(check_entry(1))]);
-        let start = Instant::now();
-        let _clock = StoppedClock::at(start);
-        s.renew_at = Some(start + Duration::from_millis(1));
+        s.renew_at = Some(clock_now() + Duration::from_millis(1));
         slot.0.lock().unwrap().late = true;
         drive(&mut s, &slot, vec![Event(close_entry(2))]);
         let polls = vec![Event(close_entry(3)), Event(call_return(1))];
@@ -4101,7 +4102,7 @@ mod tests {
     #[test]
     fn held_stat_owner_end_leaves_nothing_pending() {
         use umbra_platform::EventPoll::Event;
-        let (mut s, slot) = one_slot();
+        let (mut s, slot, _clock) = one_slot();
         let end = TraceEvent::Exit {
             task: task(4),
             status: ExitStatus::Code(0),
@@ -4118,7 +4119,7 @@ mod tests {
     #[test]
     fn held_stat_other_events_while_pending() {
         use umbra_platform::EventPoll::Event;
-        let (mut s, slot) = one_slot();
+        let (mut s, slot, _clock) = one_slot();
         let end = TraceEvent::Exit {
             task: task(3),
             status: ExitStatus::Code(0),
@@ -4147,7 +4148,7 @@ mod tests {
     #[test]
     fn held_stat_fstatfs_is_queried_while_pending() {
         use umbra_platform::EventPoll::Event;
-        let (mut s, slot) = one_slot();
+        let (mut s, slot, _clock) = one_slot();
         let mut state = bound_fd(b"/seed.txt");
         state.filesystem = Some(FilesystemBinding::overlay(RunId(Uuid::from_u128(1))));
         s.track_process(task(10), Some(task(1)));
@@ -4166,7 +4167,7 @@ mod tests {
     #[test]
     fn held_stat_other_modes_keep_the_transaction() {
         use umbra_platform::EventPoll::Event;
-        let (mut s, slot) = one_slot();
+        let (mut s, slot, _clock) = one_slot();
         s.budget.as_mut().unwrap().routed_chdir = false;
         drive(&mut s, &slot, vec![Event(check_entry(1))]);
         assert_eq!(s.operations.len(), 1);
@@ -4178,7 +4179,7 @@ mod tests {
     /// A slot that is still full names both calls and their processes.
     #[test]
     fn held_stat_refusal_names_both_calls() {
-        let (mut s, _) = one_slot();
+        let (mut s, _, _clock) = one_slot();
         let id = OperationId(Uuid::new_v4());
         let owner = ThreadId(task(1).0);
         s.operations.insert(owner, id);
