@@ -33,6 +33,7 @@ fn slot_with_pair<P>(generation: u64, done: bool, (rsp, peer): (Rsp, P)) -> (Ses
             reaped: true,
             birth: None,
             outside: false,
+            news: park::News::default(),
             birth_untrusted: false,
             torn_down: false,
             exit_evidence: Some(BarrierEvidence::ReapedByPlatform),
@@ -61,6 +62,7 @@ fn slot_with_pair<P>(generation: u64, done: bool, (rsp, peer): (Rsp, P)) -> (Ses
                 breaks: Owned::new(BTreeMap::new(), pid, "breaks"),
                 pending: Owned::new(BTreeMap::new(), pid, "pending"),
                 parked: BTreeMap::new(),
+                frame: None,
                 wake_deadline: None,
                 waiting: Owned::new(vec![], pid, "waiting"),
                 entry: Owned::new(BTreeMap::new(), pid, "entry"),
@@ -124,6 +126,7 @@ fn signal_window_stop(owner_stopped: bool) {
         Pending {
             terminal: None,
             forwarded: None,
+            keep: false,
             thread: sibling,
             entry: 0,
             entry_breakpoint: Breakpoint {
@@ -340,6 +343,7 @@ fn retirement_release_owns_all_resources() {
         Pending {
             terminal: None,
             forwarded: None,
+            keep: false,
             creation: None,
             thread,
             entry: 1,

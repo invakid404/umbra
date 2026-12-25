@@ -153,7 +153,12 @@ impl RunOwner {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.cleanup.failed(failure);
             if let Some(report) = self.failure_reporter.take() {
-                let _ = report(Err(failure.clone()));
+                if let Err(lost) = report(Err(failure.clone())) {
+                    // The worker leaves next, so nothing else can name this loss.
+                    eprintln!(
+                        "umbra: final failure report not delivered: {lost}; it was: {failure}"
+                    );
+                }
             }
         }));
         if let Err(payload) = result {
