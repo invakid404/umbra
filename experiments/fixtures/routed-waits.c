@@ -218,8 +218,14 @@ int main(int argc, char **argv) {
     } else if (IS("return_waiting") || IS("return_ready")) {  // others end at the first wait's return
         start(11, 0, 0); start(12, 0, IS("return_ready")); start(13, 0, 1); install(on_child, 0);
         t[0] = park(0, kid[0]); t[1] = park(1, kid[1]); go(0); if (!routed) { UNTIL(atomic_load(&PAGE->slot[0].done)); atomic_store(&PAGE->held, 1); }
-        answer(t[0], 0); if (IS("return_waiting")) go(1); answer(t[1], 1); collect(2);
-        say("routed: waits some calls=%d\n", atomic_load(&calls) > 0);
+        // Child 2 ends once child 3's call was made, so return_waiting has one call for each end.
+        answer(t[0], 0); if (IS("return_waiting")) { UNTIL(atomic_load(&calls) >= 2); go(1); }
+        CHECK(!pthread_join(t[1], NULL)); int n = atomic_load(&calls); shown(&PAGE->slot[1]); collect(2);
+        if (IS("return_waiting")) say("routed: waits calls at the answer=%d\n", n); else say("routed: waits some calls=%d\n", n > 0);
+    } else if (IS("last_call")) {  // the waiter blocks SIGCHLD; this thread makes no call of its own before it looks
+        start(11, 0, 0); install(on_child, 0); mask_child(SIG_BLOCK); t[0] = park(0, kid[0]); mask_child(SIG_UNBLOCK);
+        go(0); CHECK(!pthread_join(t[0], NULL)); int n = atomic_load(&calls); shown(&PAGE->slot[0]);
+        say("routed: waits calls at the answer=%d\n", n); show_calls();
     } else if (IS("early_poll") || IS("early_poll_any")) {  // the child has ended, its report is held back
         start(11, 0, 0); end(0); int st = -1; errno = 0; pid_t r = waitpid(IS("early_poll") ? kid[0] : -1, &st, WNOHANG);
         say("routed: waits poll=%s status=%s errno=%d\n", who(r), ended_as(st), r == -1 ? errno : 0);
