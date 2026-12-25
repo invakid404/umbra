@@ -87,7 +87,8 @@ The explicit legacy path applies only to a backend that never adopted streams.
 provider-owned high descriptor absent from a successfully executed tracee.
 
 Safe stopped tasks can receive SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM
-through `vCont C`, whose availability is checked before attach. The stop cause
+through `vCont C`, whose availability is checked before attach. A caught one that
+interrupts a parked wait goes as `vCont S`, one step on its thread. The stop cause
 is classified before entry-PC dispatch. A `SignalToken` binds the task, thread,
 exec generation, signal and stop sequence; the supervisor returns it in
 `ResumeMode::Signal`. `signals::Delivery` consumes authority before transport
@@ -103,8 +104,8 @@ shutdown and completion; a refused or lost tracee cannot complete. The backend
 refuses signals during exposed return windows (including another thread's),
 at armed entry PCs, during bootstrap/internal operations or exec, and when stop
 identity or interrupt context is ambiguous. Diagnostics retain the stop packet.
-The window of a question to a routed wait's thread is an exception: the signal is
-delivered first (see **Wait decisions**).
+The window of a question about `SIGCHLD` to a routed wait's thread is an exception:
+the signal is delivered first (see **Wait decisions**).
 Ordinary sibling resumes leave parked threads stopped. A routed waiter can
 run to deliver another child's caught `SIGCHLD` before wake. Other signals
 can surface only after a fully stopped parent resumes, possibly at an unsafe
@@ -1201,7 +1202,8 @@ A caught `SIGCHLD` that stops a thread which is not parked runs the handler on
 that thread, beside its running siblings and parked waits. The kernel chose it,
 so it can take the signal; a parked thread may block it. This is also done when
 a wait is ready to be answered. Two stops are the exception: one inside a return
-window, and one while an interrupt for a ready wait is on its way. The helper
+window, and one while the backend's interrupt is on its way, for a ready wait or
+for a call that a parked thread is owed. The helper
 would then give the signal twice. When the kernel shows that a thread has already
 taken `SIGCHLD`, no such interrupt is sent, because that stop serves as well.
 
@@ -1253,12 +1255,13 @@ stops a parked thread whose wait is ready is given before that wait is answered.
 An ordinary signal can stop a waiting thread while the backend asks it about its
 action, its mask, its port or its pending signals. The thread then gets its own
 registers back and takes that signal first. A wait that was not parked yet then
-starts. One that was parked has begun, so the signal's handler decides, as natively.
+starts. One that was parked has begun, also if it was already woken for its answer,
+so the signal's handler decides, as natively.
 The thread runs one step alone, to the start of the handler. There the backend asks
 the kernel for the handler's flags. Without `SA_RESTART` it writes `EINTR` into the
 registers that the kernel saved for the handler's return, so the wait ends with it.
 With `SA_RESTART`, or with no handler, the wait starts again and parks again if no
-answer is there. The run ends with its reason if another signal stops the thread
+answer is there. If one is there, a `SIGCHLD` call that is owed still comes first. The run ends with its reason if another signal stops the thread
 before the handler starts, if an ordinary one comes before the flags are known, or
 if the saved registers do not name the wait.
 
@@ -1274,6 +1277,8 @@ thread that does not block the signal runs the handler. With no such thread, the
 backend sends one `SIGCHLD` again once the process runs. It holds the process for
 that moment and reads every thread's registers. While one is in `sigwait` for the
 signal, or its signal set cannot be read, nothing is sent and the call stays owed.
+When every thread is parked and blocks the signal, none is in `sigwait`: the signal
+is sent to the stopped process at once and stays pending.
 The number of ended children is no sign of a loss: one call can cover several ends,
 as natively, and nothing is owed after it. The call can come later than natively,
 and a program that ends first does not get it. This covers `SIGCHLD` with a handler

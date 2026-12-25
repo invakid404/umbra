@@ -513,7 +513,9 @@ libc-internal writes and concurrent replacement are outside that result.
 
 For ordinary routed exec the platform restores a missing loader setting
 before the image changes. The supervisor still checks the run's view and
-accounts for children. Neither form of spawn gets this repair. If the new
+accounts for children. A packed spawn of a program that is not a script gets
+this repair on the 26B131 layout when the longer list fits. A plain spawn
+does not (#586). If the new
 image lacks the interposer, the loaded-image check stops the run.
 
 Proof 1 enables `descriptor-work` for the CLI and the raw storage provider.
