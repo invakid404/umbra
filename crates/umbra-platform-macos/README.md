@@ -1276,12 +1276,11 @@ that is pending on the thread and not blocked stops it there and is delivered be
 the wait, as above. A parked thread can also take a signal while the process is
 stopped or while another one runs its `getpid`. The kernel's process record and the
 helper then name the signal and its thread, and it is delivered in the same way. The
-kernel does not report a signal that a thread sends to
-another thread of its own process, so each parked thread is also resumed once
-whenever a wait was newly parked. If the last thread that ran has ended, the backend
-interrupts the process first. While another thread runs, a signal that the kernel
-gives to a parked thread stays pending until every thread is parked or that wait is
-answered.
+kernel does not report a signal that a thread sends to another thread of its own
+process, so each parked thread is also resumed once whenever a wait was newly
+parked. If the last thread that ran has ended, the backend interrupts the process
+first. While another thread runs, a signal that the kernel gives to a parked thread
+stays pending until every thread is parked or that wait is answered.
 
 **A `SIGCHLD` that a stop discards (#609).** A thread that waits in the kernel
 can take the signal while another thread's stop is handled. The resume then

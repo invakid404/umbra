@@ -231,24 +231,24 @@ failures. The CLI mirrors that status after collecting the guardian; a library
 caller receives an error and remains alive. A guardian sharing a terminal
 session has no authority to sweep it.
 
-During a routed parked wait, a signal to a running sibling still goes
-through the supervisor. The platform keeps parked callers out of the resume,
-queues stops during quiesce and closes delivery at shutdown. It handles the
-selected child's `SIGCHLD` when a saved waiter wakes or a sibling waits
-first. A caught `SIGCHLD` that the kernel gives to a running sibling runs its
-handler there, beside the parked waits, except inside a return window or while the
-platform's own interrupt is on its way. While the wait for A is parked and A is
-unfinished, a signal for B that stops a parked thread or meets an open return
-window runs on a parked thread that does not block it, once the window closes.
-That handler returns to the saved entry with A still parked. The platform
-delivers a caught signal with `SA_RESTART`, including `SA_SIGINFO`, on that
-continuation without a supervisor signal token. For an exit that the platform
-identifies, it gives the handler the child's PID, code, status and user. The platform refuses before answering if restart is off or the
-handler makes a traced call, including a nested call to the same `wait4`
-stub. A signal for a sibling cannot resume only siblings while the
-parked owner is in the handler. The platform refuses that resume.
-Several callers can be parked at once. Another `SIGCHLD` during the handler
-nests on the handler's own thread; on a held sibling its call follows.
+During a routed parked wait, a signal to a running sibling still goes through
+the supervisor. The platform keeps parked callers out of the resume, queues
+stops during quiesce and closes delivery at shutdown. It handles the selected
+child's `SIGCHLD` when a saved waiter wakes or a sibling waits first. A caught
+`SIGCHLD` that the kernel gives to a running sibling runs its handler there,
+beside the parked waits, except inside a return window or while the platform's
+own interrupt is on its way. While the wait for A is parked and A is unfinished,
+a signal for B that stops a parked thread or meets an open return window runs on
+a parked thread that does not block it, once the window closes. That handler
+returns to the saved entry with A still parked. The platform delivers a caught
+signal with `SA_RESTART`, including `SA_SIGINFO`, on that continuation without a
+supervisor signal token. For an exit that the platform identifies, it gives the
+handler the child's PID, code, status and user. The platform refuses before
+answering if restart is off or the handler makes a traced call, including a
+nested call to the same `wait4` stub. A signal for a sibling cannot resume only
+siblings while the parked owner is in the handler. The platform refuses that
+resume. Several callers can be parked at once. Another `SIGCHLD` during the
+handler nests on the handler's own thread; on a held sibling its call follows.
 
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use

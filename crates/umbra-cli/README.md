@@ -174,34 +174,33 @@ default SIGPIPE under umbra.
 Delivery is limited to clean stable stops. A signal during an exposed return
 window, at an armed syscall entry, during bootstrap or exec, or with ambiguous
 interrupt/stop identity is refused with a named capability error. An ordinary
-signal that meets Umbra's own question to a routed wait's thread is delivered first
-instead. If the wait has not begun, it starts afterward. If it was already parked, a
-handler without `SA_RESTART` ends it with `EINTR`, and with restart it starts again.
-The same applies to a signal that comes while every thread of the process is parked.
-Such refusals
-never record successful command completion. Cleanup custody may reach Complete
-independently while the command remains failed. When a parked wait stops the
-whole parent, a signal can be delayed until child exit and refused at the
-return window. In local development without interposition and in routed runs,
-a blocking `wait4` (syscall 7, positive direct child PID, zero options) can
-leave siblings running. A routed run also allows this for pid -1, for the
-no-cancel call and for several waits at a time. For a routed wait with siblings, explicit `SIGCHLD`
-ignore, no-child-wait, an unknown action or a handler without `SA_RESTART`
-stops the run before the answer. A handler with `SA_SIGINFO` and restart
-gets the child's real exit details. The handler runs on the thread that the
-kernel chose when that thread does not wait itself, except inside a return window
-or while Umbra is interrupting the process. Otherwise a waiting thread that does
-not block the signal can run it. If none can, the call may come later. That thread
-needs a signal stop before its wait can return.
-A caught signal for another child can run the handler while the selected
-child is still running. The wait stays parked afterward.
-If a handler on a waiting thread makes a traced call, even to the same `wait4` stub, the
-run stops before the wait answer. It also stops if delivering another signal
-to a sibling would leave the parked handler stopped.
-These are temporary limitations tracked by #284
-and its signal-progress follow-ups, not full native signal parity. Ctrl-C role
-protection and foreground SIGINT delivery remain slice 2 of #284; SIGINT keeps
-its existing behavior, including killing the CLI in the foreground pty case.
+signal that meets Umbra's own question to a routed wait's thread is delivered
+first instead. If the wait has not begun, it starts afterward. If it was already
+parked, a handler without `SA_RESTART` ends it with `EINTR`, and with restart it
+starts again. The same applies to a signal that comes while every thread of the
+process is parked. Such refusals never record successful command completion.
+Cleanup custody may reach Complete independently while the command remains
+failed. When a parked wait stops the whole parent, a signal can be delayed until
+child exit and refused at the return window. In local development without
+interposition and in routed runs, a blocking `wait4` (syscall 7, positive direct
+child PID, zero options) can leave siblings running. A routed run also allows
+this for pid -1, for the no-cancel call and for several waits at a time. For a
+routed wait with siblings, explicit `SIGCHLD` ignore, no-child-wait, an unknown
+action or a handler without `SA_RESTART` stops the run before the answer. A
+handler with `SA_SIGINFO` and restart gets the child's real exit details. The
+handler runs on the thread that the kernel chose when that thread does not wait
+itself, except inside a return window or while Umbra is interrupting the
+process. Otherwise a waiting thread that does not block the signal can run it.
+If none can, the call may come later. That thread needs a signal stop before its
+wait can return. A caught signal for another child can run the handler while the
+selected child is still running. The wait stays parked afterward. If a handler
+on a waiting thread makes a traced call, even to the same `wait4` stub, the run
+stops before the wait answer. It also stops if delivering another signal to a
+sibling would leave the parked handler stopped. These are temporary limitations
+tracked by #284 and its signal-progress follow-ups, not full native signal
+parity. Ctrl-C role protection and foreground SIGINT delivery remain slice 2 of
+#284; SIGINT keeps its existing behavior, including killing the CLI in the
+foreground pty case.
 
 ### In launchd's session
 
