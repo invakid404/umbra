@@ -323,7 +323,10 @@ ABI memory callbacks and before resuming), and process one syscall at a
 time: decode through the negotiated ABI, resolve through the namespace, prepare
 (which journals intent and performs copy-up or creation), ask the platform to
 prepare the physical rewrite, apply it, then resume to the matching exit, observe
-the outcome and commit or abort. Not every operation reaches the kernel: when the
+the outcome and commit or abort. In a run with routed NFS persistence a
+rewritten stat or access check is only rewritten and resumed, with no
+transaction, as described at the end of this section.
+Not every operation reaches the kernel: when the
 namespace answers `resolve` with a refusal for the tracee, `deny_to_tracee`
 emulates that errno into the return register and resumes, so no intent is
 journalled, no rewrite is prepared and the syscall never executes. Its call sites share that implementation, and the refusals that reach it are
@@ -454,8 +457,9 @@ Readlink adds no journal record.
 **`Emulate` is now executed rather than refused**, and that is not only the
 routed `Open` it was wired for. The entry path asks the platform to install the
 emulated result and skip the trapped syscall, so `Symlink`, `Mkdir`, `Unlink`, a
-same-path `rename`, `ReadLink` and a logical-symlink `Stat` are all answered on
-any backend. This closed a defect rather than widening a surface: the refusal it
+same-path `rename` and `ReadLink` are all answered on any backend. A stat of a
+symbolic link itself would be too, but needs a `StatEncoder`, which only tests
+install; without it the run ends. This closed a defect rather than widening a surface: the refusal it
 replaced fired *after* `prepare` had already applied the namespace change, so
 every intercepted `mkdir` left a created directory and a dangling `Prepare`
 behind and then abandoned the run into recovery. `prepare` performed the
@@ -534,81 +538,48 @@ observed, so nothing may be dispatched between the two. The macOS backend
 guarantees that by construction: `poll_event` polls only while its queue is
 empty and stops after the first stop that queued anything, a routed entry is
 the only event its stop queues, and `resume` of an emulated entry queues the
-matching exit synchronously -- so the exit is always the next event.
+matching exit synchronously -- so the exit is the next event, with one exception.
+A root exit that is put off while a child's cleanup runs stays queued. If the
+cleanup is over by the next poll, that exit is delivered before a surviving
+child's emulated reply (#622). This is read from source, not measured.
 `admit_during_routed_effect` does not rely on that silently: while a routed
 effect is pending, the only event it admits is the `SyscallExit` of the thread
-that owns it, and anything else stops the run as `InvalidState`. It matches
+that owns it, and anything else stops the run as `InvalidState`, naming the
+event, its process and the call in flight, or only that call's thread when its
+details were not kept. It matches
 thread identity only, so it checks that a correct backend's events arrive in
 the proved order; it is not a validator for a backend that misattributes them.
 A future backend must re-establish the same order, and until it does, a
 violation is refused, never tolerated.
 
-A rewritten stat or access check has no descriptor effect, and its exit comes from the
-kernel, not synchronously, so another process can stop at entry first. When
-that entry reaches the ordinary overlay binding and would meet its
-pending-operation refusal there, the supervisor holds it in measured cases
-only (#520, #597). The run is routed with NFS persistence. The pending call
-is `fstatat64` (470) on `AT_FDCWD` with flags 0 or `AT_SYMLINK_NOFOLLOW`
-(0x20), or the existence check `faccessat` (466) on `AT_FDCWD` with `F_OK`
-and flags `AT_EACCESS | AT_SYMLINK_NOFOLLOW` (0x30). It is rewritten for the
-kernel, not a mutation and has no descriptor effect. The new entry comes from a
-different process; which call it makes does not matter, as long as it
-reaches that binding. Holding behind any stat, whatever its directory
-argument and flags, was tried and withdrawn after a routed run ended
-earlier with a refusal whose source was not found. A stat relative to a
-directory descriptor, or with any other flags, is still not held behind;
-nor is an access check with any other mask, flags or directory argument.
+A rewritten stat or access check has no descriptor effect, and its exit comes
+from the kernel, not synchronously, so other processes can stop at entries,
+start, end or return first. In a run with routed NFS persistence such a check
+opens no overlay transaction (#608). The overlay stores no plan for it, and
+`finish_entry` rewrites the path and resumes the thread without an operation ID.
+Nothing is lost by that: a routed run's changes go to its store and never to the
+base, a rewrite there always names a base object, and the check records no
+intent, copy or undo. The kernel's registers stand at its return.
 
-Three routed paths ask the overlay to be idle before that binding, so they
-are never held: getcwd, duplicating a directory listing, and registering a
-read-only shared mapping. Behind a pending stat or existence check they meet the refusal at
-once. fstatfs on a routed descriptor also asks before the binding, but it is
-held the same way as a binding entry, with the same checks, bound and
-single release, and its query then runs as before. A call answered before any
-overlay check, such as a descriptor path query, is not delayed. The held
-entry keeps the bound of the poll that
-delivered it; that bound limits only accepting the owner's matching return.
-The held thread is checked (still stopped, same registers), the owner's
-return is handled once, renewal runs, and the held call is bound and handled
-once.
+So the supervisor holds no entry behind the check. It handles events as the
+platform delivers them, whatever call it is, from whichever process and in any
+number, and several such checks can be in the kernel at once. Other waits stay:
+the platform accepts a read published in the shared page only when no call is
+between its entry and its return, and the rules for sibling threads are as
+before. A lease renewal, an idle poll
+and the end of the checking process need no special case, because nothing is
+kept for the check. When calls overlap, the order of their answers is not
+promised, as natively. A poll error, a lost provider, a passed deadline or a
+failed renewal still ends the run; the checking process then has no answer.
 
-One further entry can wait, in two measured orders (#601). In both, the root
-process's existence check waits for its return. Either a second process's close
-through the interposer is held and a third process's `fstat64` (339) arrives,
-or the `fstat64` is held and the close arrives. The third call is kept as
-it arrived. The check's return is handled, then the held call, then the held
-call's own return, and only then the kept entry, through the ordinary entry
-path. The three calls overlap in three processes, and the close changes only its
-own process's descriptors, so either order can happen natively. An `fstat64` on a
-host descriptor is never the held call, because it goes to the kernel before the
-hold is considered. It can be the kept third call, whose descriptor is not looked
-at until its turn. The kept entry's
-wait may pass the first bound, which is not reset; no other bound, sleep or
-retry is added. A failure or another event while the entry is kept ends the run
-as below, and the kept call does not answer. The check, and then the held call,
-may have answered by then.
-
-Anything else while an entry is held or kept stops the run through the ordinary
-failure handling: a wrong return, another entry, a signal, an idle poll, an
-expired bound, a changed or lost stop, or a poll error. The refusal of
-another entry ("third entry") names the pending call (with its directory
-argument and flags for a stat or an access check) and whether the root process
-or a child made it, the waiting entry's call and the new entry's call. It also says whether the new entry's process is the
-pending call's, the waiting call's or another. The hold's own
-messages say "stat return" for a pending existence check too, and for the
-held call's return while an entry is kept. A failure after the owner's
-return has been handled, in renewal or in the held call's own handling, also
-stops the run; the owner's call may have answered by then. An entry from the
-same process, or any entry while another kind of operation is pending,
-meets the overlay's refusal. In a routed run with NFS persistence, that
-refusal at the binding, at the fstatfs query and at the three early checks
-names the pending call
-(with its directory argument and flags for a stat or an access check), the
-new entry's call, whether they come from different processes, and the rule
-that kept the entry from being held ("before the hold" for the early
-checks). Behind an existence check every rule but that last one reads "the
-pending call is not the measured stat". Other overlay refusals, and other run modes, keep the plain
-message.
+A call Umbra answers itself keeps its transaction from its entry to its return,
+and that return is the next event, except as above (#622). If a backend delivered
+another entry in between, the overlay's pending-operation refusal would stop
+the run. In this mode the refusal names the pending call (with its directory
+argument and flags for a stat or an access check), the new entry's call and
+whether they come from different processes (#520). Other overlay refusals keep
+the plain message. Other run modes keep the transaction for every rewritten
+call.
 
 `Supervisor::new` and `with_namespace` take `Option<Box<dyn Agent>>`; a raw
 command run has no adapter. Construction still performs no I/O and starts in

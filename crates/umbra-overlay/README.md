@@ -185,10 +185,15 @@ new resolutions are blocked while a transaction is pending.
 - `FsOp::Access` is a read-through probe of the merged namespace: it rewrites to
   the shadow object when one exists and to the base otherwise, and it never
   copies up, not even for a `W_OK` probe. Nothing is journaled, because a probe
-  reports current permissions rather than authorizing a later mutation. The
+  reports current permissions rather than authorizing a later mutation. In a
+  routed run with NFS persistence, a `Stat` or `Access` that resolves to a
+  `Rewrite` keeps no plan and starts no transaction (#608): it names a base
+  object, which no call of the run changes, and the kernel answers it. The
   resolver now separates the two absence shapes at its own boundary, and one
   ownership limit remains invisible from its answer alone:
-  - A **truly-absent** target resolves to `NotFound`. The supervisor turns a
+  - A **truly-absent** target resolves to `Deny(Errno::ENOENT)` in a routed run:
+    Umbra answers it, because the program's own call cannot be resumed there. In
+    other runs it resolves to `NotFound`. The supervisor turns a
     non-mutating `NotFound` into a plain resume, so the tracee's own unrewritten
     syscall runs unchanged. This branch also accepts storage-origin NotFound;
     it does not prove equivalence with the overlay view. A relative native
@@ -1063,7 +1068,8 @@ The core FsOp has no output address, so a native call without a binding fails wi
 `UnsupportedCapability`. Typed `stat(path, follow)` exposes logical symlink kind,
 identity, and target length. Native no-follow stat of a link requires an injected
 `StatEncoder` via `set_stat_encoder`, analogous to the directory ABI boundary;
-without it the operation fails explicitly. Provider factories install ABI encoders.
+without it the operation fails explicitly and ends the run. Only tests install
+one today. The supervisor installs the directory encoder for routed runs.
 
 Physical rewrites assume a trusted immutable base and serialized namespace;
 race-proof native dirfd execution still needs platform qualification. A symlink
