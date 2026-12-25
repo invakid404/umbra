@@ -21566,10 +21566,9 @@ fn routed_park_caught_close() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_worker_close() {
-    park_pair(
-        "worker_close",
-        Some("park: traced call during SIGCHLD handler"),
-    );
+    // The kernel gives the signal to the first thread. Its handler closes a descriptor
+    // while the worker's wait stays parked, as natively.
+    park_pair("worker_close", None);
     eprintln!("\nrouted: routed_park_worker_close verified");
 }
 #[cfg(feature = "test-routed-park")]
