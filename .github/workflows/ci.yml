@@ -1424,7 +1424,10 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, umbra-integration]
     # A red Proof 1 test run no longer stops the test steps after it, so a red
     # job can run every step; 40 minutes ended one in Proof 7 (#439).
-    timeout-minutes: 60
+    # A green run took 53 min 42 s before #603 added 73 test calls. At 3.5 s of
+    # test time and 5.4 s around each call they add about 11 minutes, so 65 in
+    # all. 90 leaves 25 minutes (39%) for a slower machine (#626).
+    timeout-minutes: 90
     env:
       # A missing fixture is a failure here, not a skip. These are the slice's
       # mandatory proofs: an end-to-end run, and two mutations that must break
