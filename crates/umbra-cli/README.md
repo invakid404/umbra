@@ -173,10 +173,12 @@ default SIGPIPE under umbra.
 
 Delivery is limited to clean stable stops. A signal during an exposed return
 window, at an armed syscall entry, during bootstrap or exec, or with ambiguous
-interrupt/stop identity is refused with a named capability error. A signal that
-meets Umbra's own question to a routed wait's thread is delivered first instead.
-The wait then ends with `EINTR` or starts again, as the handler's `SA_RESTART` flag
-says. Such refusals
+interrupt/stop identity is refused with a named capability error. An ordinary
+signal that meets Umbra's own question to a routed wait's thread is delivered first
+instead. If the wait has not begun, it starts afterward. If it was already parked, a
+handler without `SA_RESTART` ends it with `EINTR`, and with restart it starts again.
+The same applies to a signal that comes while every thread of the process is parked.
+Such refusals
 never record successful command completion. Cleanup custody may reach Complete
 independently while the command remains failed. When a parked wait stops the
 whole parent, a signal can be delayed until child exit and refused at the
@@ -189,7 +191,7 @@ stops the run before the answer. A handler with `SA_SIGINFO` and restart
 gets the child's real exit details. The handler runs on the thread that the
 kernel chose when that thread does not wait itself, except inside a return window
 or while Umbra is interrupting the process. Otherwise a waiting thread that does
-not block the signal runs it. That thread
+not block the signal can run it. If none can, the call may come later. That thread
 needs a signal stop before its wait can return.
 A caught signal for another child can run the handler while the selected
 child is still running. The wait stays parked afterward.

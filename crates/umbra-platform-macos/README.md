@@ -1256,27 +1256,48 @@ An ordinary signal can stop a waiting thread while the backend asks it about its
 action, its mask, its port or its pending signals. The thread then gets its own
 registers back and takes that signal first. A wait that was not parked yet then
 starts. One that was parked has begun, also if it was already woken for its answer,
-so the signal's handler decides, as natively.
+so the signal's handler decides, as natively. This holds for that one kernel call
+only. A wait that starts again after its handler has not begun yet, and neither has
+a new wait of a thread whose handler left the first one with `siglongjmp`.
 The thread runs one step alone, to the start of the handler. There the backend asks
 the kernel for the handler's flags. Without `SA_RESTART` it writes `EINTR` into the
 registers that the kernel saved for the handler's return, so the wait ends with it.
 With `SA_RESTART`, or with no handler, the wait starts again and parks again if no
-answer is there. If one is there, a `SIGCHLD` call that is owed still comes first. The run ends with its reason if another signal stops the thread
+answer is there. If one is there, a `SIGCHLD` call that is owed still comes first when
+that thread can take it. The run ends with its reason if another signal stops the thread
 before the handler starts, if an ordinary one comes before the flags are known, or
 if the saved registers do not name the wait.
+
+When every thread is parked, none of them runs, so none can take a signal, such as
+an alarm whose handler lets a child end. The kernel reports each signal that is
+posted to the process (`EVFILT_PROC` with `NOTE_SIGNAL`). The backend then resumes
+each parked thread once, alone, for one `getpid` in the place of its wait. A signal
+that is pending on the thread and not blocked stops it there and is delivered before
+the wait, as above. A parked thread can also take a signal while the process is
+stopped or while another one runs its `getpid`. The kernel's process record and the
+helper then name the signal and its thread, and it is delivered in the same way. The
+kernel does not report a signal that a thread sends to
+another thread of its own process, so each parked thread is also resumed once
+whenever a wait was newly parked. If the last thread that ran has ended, the backend
+interrupts the process first. While another thread runs, a signal that the kernel
+gives to a parked thread stays pending until every thread is parked or that wait is
+answered.
 
 **A `SIGCHLD` that a stop discards (#609).** A thread that waits in the kernel
 can take the signal while another thread's stop is handled. The resume then
 answers it with no signal. The backend looks for this right before each resume
 of a routed process, in its `KERN_PROC_PID` record. It counts the signal as lost
 only if a handler was already installed at the last resume, or at this stop
-before any `SIGCHLD` was taken, and if no thread was, or could be, in `sigwait`
-for the signal then. A `SIGCHLD` stop that the backend itself answers with no
+before any `SIGCHLD` was taken, and if no thread was in `sigwait` then. The kernel
+copies the signal set when that call begins and shows it nowhere. The program's
+memory can change afterwards, so a thread in `sigwait` counts whichever signals it
+waits for. A `SIGCHLD` stop that the backend itself answers with no
 signal counts too, unless the stopped thread is in `sigwait`. After a loss a parked
 thread that does not block the signal runs the handler. With no such thread, the
 backend sends one `SIGCHLD` again once the process runs. It holds the process for
-that moment and reads every thread's registers. While one is in `sigwait` for the
-signal, or its signal set cannot be read, nothing is sent and the call stays owed.
+that moment and reads every thread's registers. While one is in `sigwait`, nothing
+is sent and the call stays owed. A program that keeps a thread in `sigwait`, for any
+signal, can therefore go without a call that was lost.
 When every thread is parked and blocks the signal, none is in `sigwait`: the signal
 is sent to the stopped process at once and stays pending.
 The number of ended children is no sign of a loss: one call can cover several ends,
