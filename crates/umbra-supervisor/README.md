@@ -538,11 +538,15 @@ observed, so nothing may be dispatched between the two. The macOS backend
 guarantees that by construction: `poll_event` polls only while its queue is
 empty and stops after the first stop that queued anything, a routed entry is
 the only event its stop queues, and `resume` of an emulated entry queues the
-matching exit synchronously -- so the exit is always the next event.
+matching exit synchronously -- so the exit is the next event, with one exception.
+A root exit that is put off while a child's cleanup runs stays queued. If the
+cleanup is over by the next poll, that exit is delivered before a surviving
+child's emulated reply (#622). This is read from source, not measured.
 `admit_during_routed_effect` does not rely on that silently: while a routed
 effect is pending, the only event it admits is the `SyscallExit` of the thread
 that owns it, and anything else stops the run as `InvalidState`, naming the
-event, its process and the call in flight. It matches
+event, its process and the call in flight, or only that call's thread when its
+details were not kept. It matches
 thread identity only, so it checks that a correct backend's events arrive in
 the proved order; it is not a validator for a backend that misattributes them.
 A future backend must re-establish the same order, and until it does, a
@@ -557,16 +561,19 @@ Nothing is lost by that: a routed run's changes go to its store and never to the
 base, a rewrite there always names a base object, and the check records no
 intent, copy or undo. The kernel's registers stand at its return.
 
-So nothing waits for the check. Every event is handled when the platform
-delivers it, whatever call it is, from whichever process and in any number, and
-several such checks can be in the kernel at once. A lease renewal, an idle poll
+So the supervisor holds no entry behind the check. It handles events as the
+platform delivers them, whatever call it is, from whichever process and in any
+number, and several such checks can be in the kernel at once. Other waits stay:
+the platform accepts a read published in the shared page only when no call is
+between its entry and its return, and the rules for sibling threads are as
+before. A lease renewal, an idle poll
 and the end of the checking process need no special case, because nothing is
 kept for the check. When calls overlap, the order of their answers is not
 promised, as natively. A poll error, a lost provider, a passed deadline or a
 failed renewal still ends the run; the checking process then has no answer.
 
 A call Umbra answers itself keeps its transaction from its entry to its return,
-and that return is the next event, as above. If a backend ever delivered
+and that return is the next event, except as above (#622). If a backend delivered
 another entry in between, the overlay's pending-operation refusal would stop
 the run. In this mode the refusal names the pending call (with its directory
 argument and flags for a stat or an access check), the new entry's call and

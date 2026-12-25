@@ -2013,8 +2013,8 @@ through the interposer) until the child's entry (`fstatat64`, or `faccessat` for
 access cases) is delivered, then holds the child's return until the
 parent's entry is delivered. A read that waits in its slot page has no entry yet:
 its published request counts as the parent's step, and it is accepted after the
-child's return. An answer Umbra gives itself is always delivered next, as when
-the queue holds nothing else. The platform prints a `routed: check point` line for each
+child's return. An answer Umbra gives itself is always delivered next, wherever
+it is in the queue. The platform prints a `routed: check point` line for each
 step and for each release the supervisor asks for: the child from its return
 stop, the parent from its entry. The fault cases replace that return or the
 poll that would deliver it, or make later register reads fail (`lost`). The
@@ -2038,7 +2038,9 @@ checking one acknowledges its printed answer the same way. The control delivers
 the pending check once every process waits at its announced call, or, for an
 unrelated return, once that call is already in the kernel. It delivers the other
 calls in the asked order after the kernel has run the check, and the check's
-return only when every other answer is acknowledged. It compares the check's call number, directory, name, flags and
+return only when every other answer is acknowledged. An answer Umbra gives itself
+is delivered first, wherever it is in the queue, so these cases do not show which
+event production picks when an older one is queued (#622). The control compares the check's call number, directory, name, flags and
 mask with the announced ones. A call other than the announced one is reported as
 "precondition not met", apart from a wrong answer. The control prints a
 `routed: entry order` line for each step. The test requires the exact list of
