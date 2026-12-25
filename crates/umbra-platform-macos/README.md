@@ -1252,9 +1252,15 @@ stops a parked thread whose wait is ready is given before that wait is answered.
 
 An ordinary signal can stop a waiting thread while the backend asks it about its
 action, its mask, its port or its pending signals. The thread then gets its own
-registers back and takes that signal first, before the wait. The wait starts again
-after it, and parks again if no answer is there. A handler without `SA_RESTART`
-therefore does not end that wait with `EINTR`.
+registers back and takes that signal first. A wait that was not parked yet then
+starts. One that was parked has begun, so the signal's handler decides, as natively.
+The thread runs one step alone, to the start of the handler. There the backend asks
+the kernel for the handler's flags. Without `SA_RESTART` it writes `EINTR` into the
+registers that the kernel saved for the handler's return, so the wait ends with it.
+With `SA_RESTART`, or with no handler, the wait starts again and parks again if no
+answer is there. The run ends with its reason if another signal stops the thread
+before the handler starts, if an ordinary one comes before the flags are known, or
+if the saved registers do not name the wait.
 
 **A `SIGCHLD` that a stop discards (#609).** A thread that waits in the kernel
 can take the signal while another thread's stop is handled. The resume then

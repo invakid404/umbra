@@ -174,8 +174,9 @@ default SIGPIPE under umbra.
 Delivery is limited to clean stable stops. A signal during an exposed return
 window, at an armed syscall entry, during bootstrap or exec, or with ambiguous
 interrupt/stop identity is refused with a named capability error. A signal that
-meets Umbra's own question to a routed wait's thread is delivered first instead;
-the wait then starts again, also without `SA_RESTART`. Such refusals
+meets Umbra's own question to a routed wait's thread is delivered first instead.
+The wait then ends with `EINTR` or starts again, as the handler's `SA_RESTART` flag
+says. Such refusals
 never record successful command completion. Cleanup custody may reach Complete
 independently while the command remains failed. When a parked wait stops the
 whole parent, a signal can be delayed until child exit and refused at the
