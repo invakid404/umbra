@@ -1175,8 +1175,9 @@ waiters, invalid or duplicate IDs, more than 64 data pages, or an action list la
 than the connection's `PacketSize`. This counts command data only, excluding framing
 and checksum. The platform's helper process reported 131,072 bytes
 (`PacketSize=20000` in hex). Umbra keeps the 1,024-byte limit unless the reply gives
-exactly one unsigned hexadecimal size that fits and is at least 1,024. No runnable
-sibling means the parent stays stopped, except for the single calls described below.
+exactly one unsigned hexadecimal size that fits and is at least 1,024. With no runnable
+sibling a local parent stays stopped. A routed one runs with every thread held, so that
+a signal can still stop it, except for the single calls described below.
 
 Child exit makes matching waiters ready. If needed, the backend interrupts the
 running parent and handles the actual stop first. The interrupt has one
@@ -1304,7 +1305,7 @@ ends the run too, because its number is not known.
 All this relies on how Apple's debugserver resumes a process: every resume answers all
 stops, an action's signal goes only to its thread, and a thread ID that does not exist
 starts the process with every thread held. It was measured on one machine only (macOS
-27.2, Apple silicon). `routed_waits_idle_helper_other_usr1` fails if a resume that names no
+27.2.1, Apple silicon). `routed_waits_idle_helper_other_usr1` fails if a resume that names no
 thread does not start the process, or lets a held thread run. The `beside_*` and
 `single_*` cases fail if a held thread no longer takes a signal by itself.
 
@@ -1324,8 +1325,8 @@ registers. While one is in `sigwait`, nothing is sent and the call stays owed. A
 program that keeps a thread in `sigwait`, for any signal, can therefore go without a
 call that was lost, also after `sigwait` returns if the loss was not counted. If it
 relies on that call it can wait for ever, and the backend prints nothing. When every
-thread is parked and blocks the signal, none is in
-`sigwait`: the signal is sent to the stopped process at once and stays pending. The
+thread is parked and blocks the signal, none is in `sigwait`: the signal is sent to
+the stopped process at once and stays pending. The
 number of ended children is no sign of a loss: one call can cover several ends, as
 natively, and nothing is owed after it. The call can come later than natively, and a
 program that ends first does not get it. This covers `SIGCHLD` with a handler only.
@@ -1562,9 +1563,9 @@ pending wake interrupt, and waits for stopped acknowledgements. It returns the r
 and live task IDs with stops queued for `NextEvent`. Consume them before resuming
 the thread. When a transient stop is dispatched before child exit, the backend
 resumes eligible siblings and keeps parked threads stopped, except during delivery
-of a caught child signal and for the single calls that look for a signal, as
-described above. If the first interrupted `T05` repeats byte for byte during the
-next `g;thread:` request, the connection consumes that repeat once and reads the
+of a signal to a parked thread and for the single calls that ask a thread about its
+signals, as described above. If the first interrupted `T05` repeats byte for byte
+during the next `g;thread:` request, the connection consumes that repeat once and reads the
 register reply under the original deadline. An interrupted stop keeps no register
 values, so that read always reaches the helper. The same rule applies to `T14`
 (SIGCHLD) only for a parked wait's wake interrupt. If a syscall return is in flight,
