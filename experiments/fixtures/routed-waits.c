@@ -137,7 +137,13 @@ static void start(int code, int sig, int held) {
     made++;
 }
 static void go(int i) { CHECK(write(gates[i][1], "g", 1) == 1); }
-static void end(int i) { go(i); UNTIL(over(kid[i])); }
+// Another thread can collect the child first. Under a helper a child that has ended is handed back, and its signal sent, a
+// little later: before that it is not over for this process.
+static int collected(pid_t p) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, p}; struct kinfo_proc k; size_t n = sizeof k;
+    return !sysctl(mib, 4, &k, &n, NULL, 0) && !n;
+}
+static void end(int i) { go(i); UNTIL(ended(kid[i]) || collected(kid[i])); }
 // The program's calls are complete: the platform owes none, and each one that began was counted.
 // A run that owes a call and does not know it gets here too, and then shows its count.
 static void settled(int natively) {
