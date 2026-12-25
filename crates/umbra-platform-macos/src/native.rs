@@ -6222,6 +6222,10 @@ impl MacosTraceBackend {
         let mut pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
         #[cfg(feature = "test-park-order")]
+        if index == 0 && signal == libc::SIGTRAP {
+            park::waits::during(s, thread)?;
+        }
+        #[cfg(feature = "test-park-order")]
         if signal == libc::SIGTRAP
             && s.pending.get(&thread).is_some_and(|p| {
                 matches!(p.kind, ReturnKind::Syscall) && pc == p.gate && p.forwarded.is_none()
@@ -8601,6 +8605,7 @@ impl TraceBackend for MacosTraceBackend {
                 #[cfg(feature = "test-park-order")]
                 if i == 0 {
                     park::waits::gone(&self.sessions[i]);
+                    park::waits::running(&self.sessions[i]);
                 }
                 if self.routed_group {
                     self.serve_notice(i)?;

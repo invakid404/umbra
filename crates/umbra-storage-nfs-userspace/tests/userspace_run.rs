@@ -20952,6 +20952,14 @@ waits_tests! {
     routed_waits_idle_other_eintr_usr1: "idle_other_eintr_usr1", Some("signal 30 idle");
     routed_waits_idle_sent_restart_usr1: "idle_sent_restart_usr1", None;
     routed_waits_idle_sent_eintr_usr1: "idle_sent_eintr_usr1", None;
+    routed_waits_idle_late_restart_usr1: "idle_late_restart_usr1", Some("signal 30 idle");
+    routed_waits_beside_restart_usr1: "beside_restart_usr1", Some("signal 30 beside");
+    routed_waits_beside_eintr_usr1: "beside_eintr_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_restart_usr1: "beside_busy_restart_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_eintr_usr1: "beside_busy_eintr_usr1", Some("signal 30 beside");
+    routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
+    routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
+    routed_waits_children_queues: "children_queues", None;
     routed_waits_gone_child: "gone_child", None;
     routed_waits_gone_alrm: "gone_alrm", Some("signal 14 gone");
     routed_waits_left_wait: "left_wait", Some("signal 14 before");

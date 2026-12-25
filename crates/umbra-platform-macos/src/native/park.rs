@@ -1980,10 +1980,12 @@ pub(super) mod waits {
     const REPORT: u64 = PAGE + 20;
     const LOOKED: u64 = PAGE + 24;
     const ASLEEP: u64 = PAGE + 28;
+    const COUNTED: u64 = PAGE + 44;
     /// Descriptors whose close marks a check point.
     const MARK: u64 = 199;
     const SETTLE: u64 = 197;
     const READ: u64 = 196;
+    const QUEUES: u64 = 195;
     /// For the two looks at a process's kernel record. No event reports that a stopped
     /// process took a signal, or that a child still held by its helper is a zombie. A
     /// look that ends here fails the test and names its check point.
@@ -2029,6 +2031,10 @@ pub(super) mod waits {
         let s = &sessions[index];
         match get(regs, 0)? {
             READ if untold(sessions, index) => put(s, REPORT, 1),
+            // Once every child that has ended is retired.
+            QUEUES if sessions.iter().all(|c| !c.done || c.live.is_none()) => {
+                put(s, COUNTED, 1 + queues()?);
+            }
             SETTLE => {
                 put(s, SETTLED + 4, UNSHOWN.load(SeqCst));
                 put(s, SETTLED + 8, SENDS.load(SeqCst));
@@ -2041,6 +2047,83 @@ pub(super) mod waits {
         Ok(())
     }
 
+    /// This process's kernel event queues (Darwin `proc_fdinfo`, `PROX_FDTYPE_KQUEUE`).
+    fn queues() -> Result<i32> {
+        const LIST: i32 = 1;
+        const QUEUE: u32 = 5;
+        let mut list = vec![[0u32; 2]; 4096];
+        let size = std::mem::size_of_val(&list[..]) as i32;
+        // SAFETY: a writable list of `size` bytes, for this process.
+        let got =
+            unsafe { libc::proc_pidinfo(libc::getpid(), LIST, 0, list.as_mut_ptr().cast(), size) };
+        if got <= 0 || got == size {
+            return Err(unsupported("check point queues: no complete list"));
+        }
+        let used = got as usize / 8;
+        Ok(list[..used].iter().filter(|fd| fd[1] == QUEUE).count() as i32)
+    }
+
+    fn send(s: &Session, number: i32, at: &str) {
+        // SAFETY: signals only the fixture.
+        assert_eq!(unsafe { libc::kill(s.id.0.native_id as i32, number) }, 0);
+        eprintln!("routed: check point signal {number} {at}");
+    }
+    /// The `beside_*` cases: both waits are held, and a third thread sleeps or makes calls.
+    fn beside(s: &Session) -> Option<(String, i32)> {
+        let name = std::env::var("UMBRA_PARK_TEST").ok()?;
+        let number = if name.ends_with("_hup") {
+            libc::SIGHUP
+        } else {
+            libc::SIGUSR1
+        };
+        (selected() && name.starts_with("beside_") && s.parked.len() == 2).then_some((name, number))
+    }
+    /// The process runs: the signal comes now.
+    pub(crate) fn running(s: &Session) {
+        if let Some((name, number)) = beside(s) {
+            if !name.contains("_busy_") && !s.stopped && !SENT.swap(true, SeqCst) {
+                send(s, number, "beside");
+            }
+        }
+    }
+    /// The third thread's call has stopped the process: a held thread takes the signal now,
+    /// before that stop is answered.
+    pub(crate) fn during(s: &Session, thread: ThreadId) -> Result<()> {
+        match beside(s) {
+            Some((name, number)) if name.contains("_busy_") && !s.parked.contains_key(&thread) => {
+                if !SENT.swap(true, SeqCst) {
+                    send(s, number, "beside");
+                    held(s, number)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn held(s: &Session, number: i32) -> Result<()> {
+        let limit = Instant::now() + LIMIT;
+        while taken(s.id.0.native_id as i32) != Some(number) {
+            if Instant::now() > limit {
+                return Err(unsupported("check point beside: no held thread took it"));
+            }
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    /// The `blocked_two_alrm` case: children 3 and 4 end while the process is stopped, and
+    /// child 4 only after both threads were found to block `SIGCHLD`.
+    pub(crate) fn blocked_two(sessions: &[Session], index: usize) -> bool {
+        let s = &sessions[index];
+        if !selected() || !test("blocked_two_alrm") || index != 0 || s.parked.len() != 2 {
+            return false;
+        }
+        if s.parked.values().all(|w| w.blocked == Some(true)) && s.news.notice == Notice::None {
+            put(s, IDLE, 1);
+        }
+        sessions.len() < 5 || !sessions[3].done || !sessions[4].done
+    }
+
     /// The poll loop leaves the fixture stopped: every thread waits, no answer is
     /// there, and no call is on its way for an end of which it was not told.
     ///
@@ -2050,7 +2133,11 @@ pub(super) mod waits {
         let s = &sessions[index];
         let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
         let both = s.parked.len() == 2 && s.ready_waiter().is_none();
-        if selected() && index == 0 && name.starts_with("idle_") && both {
+        if blocked_two(sessions, index) {
+            return Ok(());
+        }
+        let quiet = name.starts_with("idle_") || name == "blocked_two_alrm";
+        if selected() && index == 0 && quiet && both {
             let mut word = [0; 4];
             s.task.read(PAGE, &mut word)?;
             if word != [0; 4] {
@@ -2066,6 +2153,13 @@ pub(super) mod waits {
             // SAFETY: signals only the stopped fixture.
             assert_eq!(unsafe { libc::kill(s.id.0.native_id as i32, number) }, 0);
             eprintln!("routed: check point signal {number} idle");
+            // The kernel reports a signal before it makes it pending. This is the order in
+            // which the report was read, and everything done for it, before that.
+            if name.contains("_late_") {
+                while !s.news.watch.as_ref().unwrap().fired()? {
+                    std::thread::yield_now();
+                }
+            }
             return Ok(());
         }
         if selected()
