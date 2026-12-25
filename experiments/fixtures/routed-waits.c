@@ -280,6 +280,7 @@ int main(int argc, char **argv) {
     } else if (!strncmp(c, "mixed_", 6)) {
         // Every thread waits, and one of them does not block SIGCHLD. The last child ends once all waits are
         // saved, and no other child ends before the call for it. This thread has the lowest thread ID.
+        // In mixed_late the call for it can also come before its exit report is read, and then before this wait.
         int late = IS("mixed_late"), n = IS("mixed_three") ? 3 : 2, open = IS("mixed_last") ? n - 1 : n - 2;
         for (int i = 0; i <= n; i++) start(11 + i, 0, 0);
         install(on_child, 0); pid_t releaser = fork(); CHECK(releaser >= 0);
@@ -292,7 +293,7 @@ int main(int argc, char **argv) {
         }
         for (int i = 0; i < n - 1; i++) { mask_child(i == open ? SIG_UNBLOCK : SIG_BLOCK); t[i] = park(i, kid[i]); }
         mask_child(open == n - 1 ? SIG_UNBLOCK : SIG_BLOCK);
-        if (late) { go(n); UNTIL(ended(kid[n])); if (routed) while (!atomic_load(&PAGE->report)) CHECK(close(REPORT) == -1 && errno == EBADF); }
+        if (late) { go(n); UNTIL(ended(kid[n])); if (routed) while (!atomic_load(&PAGE->report) && !atomic_load(&PAGE->called)) CHECK(close(REPORT) == -1 && errno == EBADF); }
         PAGE->slot[n - 1].want = kid[n - 1]; waiter(&PAGE->slot[n - 1]);
         for (int i = 0; i < n - 1; i++) answer(t[i], i);
         shown(&PAGE->slot[n - 1]); collect(n); int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st);
