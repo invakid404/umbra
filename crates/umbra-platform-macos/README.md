@@ -617,6 +617,8 @@ The M1 mechanisms named in the tracker spec are all present:
     The fallback still absorbs `SIGCHLD`, so notifications can be lost during
     ambiguous interrupts, internal work, unresolved entries, exec, teardown,
     pending signals, incomplete thread or return information and device work.
+    In a routed run with a handler, one absorbed at a return gate or at an
+    ordinary stop is sent again (see **Wait decisions**, #609).
     A successful delegated open marks a device handoff on its thread until
     the next namespace entry or exec. A seek to 4 GiB does not.
     Absorbing `SIGSYS` here is the exact defect the gate exists to refuse;

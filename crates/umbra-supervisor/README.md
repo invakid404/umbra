@@ -88,7 +88,9 @@ helper failure details precede it, with normal helper termination reported as an
 exit code. Before arming, storage setup failures use the existing worker-to-relay route
 and caller channel to carry the structured cause. Delivery makes one nonblocking
 flush attempt under the original readiness cutoff; failed delivery is reported
-and leaves the run failed. Parent collection retains its existing allocation.
+and leaves the run failed. When a run owner cannot deliver its final failure
+report, it prints the delivery error and the original failure on stderr.
+Parent collection retains its existing allocation.
 The CLI can also print helper rollback diagnostics alongside the primary error.
 
 `umbra_supervisor::resume(spec)` — also reachable as `Supervisor::resume`, and as
