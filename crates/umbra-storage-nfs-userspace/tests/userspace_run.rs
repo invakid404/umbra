@@ -20922,6 +20922,7 @@ waits_tests! {
     routed_waits_eintr_mask_usr1: "eintr_mask_usr1", Some("signal 30 mask");
     routed_waits_eintr_mask_alrm: "eintr_mask_alrm", Some("signal 14 mask");
     routed_waits_eintr_mask_two_usr1: "eintr_mask_two_usr1", Some("signal 30 mask");
+    routed_waits_eintr_woken_usr1: "eintr_woken_usr1", Some("signal 30 woken");
     routed_waits_signal_action_usr1: "signal_action_usr1", Some("signal 30 action");
     routed_waits_signal_mask_usr1: "signal_mask_usr1", Some("signal 30 mask");
     routed_waits_signal_mask_alrm: "signal_mask_alrm", Some("signal 14 mask");

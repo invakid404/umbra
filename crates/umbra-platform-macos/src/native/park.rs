@@ -1923,10 +1923,9 @@ pub(super) mod waits {
     /// The `signal_*` cases: before a ready wait, at its return, or in one of the
     /// questions to a thread whose wait stays parked.
     pub(crate) fn question(s: &Session, thread: ThreadId, at: &str) -> Result<()> {
-        if s.parked.contains_key(&thread) {
-            signal(at, s.id.0.native_id)?;
-        }
-        Ok(())
+        // "woken": the wait's own child has ended, and the thread is asked before the answer.
+        let parked = s.parked.contains_key(&thread);
+        signal(if parked { at } else { "woken" }, s.id.0.native_id)
     }
     pub(crate) fn signal(at: &str, pid: u64) -> Result<()> {
         let Some(name) = std::env::var("UMBRA_PARK_TEST").ok().filter(|_| selected()) else {
