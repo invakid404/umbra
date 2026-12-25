@@ -237,14 +237,13 @@ first. While the wait for A is parked and A is unfinished, a caught signal
 for B can run on a parked thread after an open return window closes. The
 handler returns to the saved entry with A still parked. The platform
 delivers a caught signal with `SA_RESTART`, including `SA_SIGINFO`, on that
-continuation without a supervisor signal token. Signal details can differ
-from native. The platform refuses before answering if restart is off or the
+continuation without a supervisor signal token, and gives it the child's real
+exit details. The platform refuses before answering if restart is off or the
 handler makes a traced call, including a nested call to the same `wait4`
 stub. A signal for a sibling cannot resume only siblings while the
 parked owner is in the handler. The platform refuses that resume.
-It also refuses a second parked owner or another `SIGCHLD` stop during
-the handler. At the caught wait's return gate, another unfinished direct
-child can mean a delayed exit report, so the platform refuses there too.
+Several callers can be parked at once. Another `SIGCHLD` during the handler
+nests on the handler's own thread; on a held sibling its call follows.
 
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use

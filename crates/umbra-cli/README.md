@@ -156,8 +156,8 @@ local `/dev/tty`, polls successfully and reads the harness's six input bytes;
 it requires the same qualified macOS host as the other `isolation` pty cases.
 Terminal-mode changes are not newly qualified. Existing
 SIGWINCH and SIGCONT absorption remains a limitation. Routed runs forward
-ordinary SIGCHLD at safe stops. At other stops a routed run can still lose
-the child notification (#506). Other modes can also lose notifications.
+ordinary SIGCHLD at safe stops. A routed run sends a child notification again
+when it sees that a stop discarded it. Other modes can lose notifications (#506).
 
 At safe stops, SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM use the
 tracee's kernel disposition. A default SIGPIPE confirms a signal-13 exit;
@@ -178,16 +178,17 @@ independently while the command remains failed. When a parked wait stops the
 whole parent, a signal can be delayed until child exit and refused at the
 return window. In local development without interposition and in routed runs,
 a blocking `wait4` (syscall 7, positive direct child PID, zero options) can
-leave siblings running. For a routed wait with siblings, explicit `SIGCHLD`
+leave siblings running. A routed run also allows this for pid -1, for the
+no-cancel call and for several waits at a time. For a routed wait with siblings, explicit `SIGCHLD`
 ignore, no-child-wait, an unknown action or a handler without `SA_RESTART`
 stops the run before the answer. A handler with `SA_SIGINFO` and restart
-can run, but signal details can differ from native. An admitted handler
+gets the child's real exit details. An admitted handler
 requires a signal stop on the waiting thread before its wait can return.
 A caught signal for another child can run the handler while the selected
 child is still running. The wait stays parked afterward.
 If the handler makes a traced call, even to the same `wait4` stub, the
-run stops before the wait answer. It also stops if a sibling stop would
-leave the parked handler stopped while only siblings resume.
+run stops before the wait answer. It also stops if delivering another signal
+to a sibling would leave the parked handler stopped.
 These are temporary limitations tracked by #284
 and its signal-progress follow-ups, not full native signal parity. Ctrl-C role
 protection and foreground SIGINT delivery remain slice 2 of #284; SIGINT keeps

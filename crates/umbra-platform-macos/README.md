@@ -1121,7 +1121,12 @@ does not wait for a report that has yet to arrive.
   kernel answers, so `ECHILD` and the real `status`/`rusage` writes survive.
 - `Unsupported` — with tracked matches, process-group selectors (`pid` 0 or
   negative other than -1) and option bits outside `WNOHANG` are refused
-  unless the routed poll below has already been reduced to `WNOHANG`.
+  unless the routed poll below has already been reduced to `WNOHANG`. A routed
+  refusal names the kind of pid, the options and the reason.
+
+A routed `WNOHANG` poll for one child or any child is held when a named child
+has ended in the kernel and its exit report is still to come. The poll is
+answered once the report is in, so it does not read zero for that child.
 
 For either wait stub, a routed `wait4(-1, status, WNOHANG | WUNTRACED |
 WCONTINUED, usage)` can reap exactly one unreaped direct child. Before
@@ -1143,10 +1148,10 @@ stable, valid, non-overlapping buffers and readable status. A concurrent
 birth can change the answer: the PID check catches a different child,
 but a stop or continuation of that new child in this window is not reported.
 
-**Which waits let siblings run?** Only `Park` on syscall 7 for one unfinished
-direct child, with a positive PID and zero low 32 option bits. This applies in
-local development without interposition and in routed runs (`NfsClientFsync`
-with interposition). A routed first packet with one valid ID keeps the
+**Which waits let siblings run?** In local development without interposition,
+only `Park` on syscall 7 for one unfinished direct child, with a positive PID
+and zero low 32 option bits. A routed run (`NfsClientFsync` with interposition)
+also admits pid -1 and syscall 400. A routed first packet with one valid ID keeps the
 session wait: child exit clears `waiting` and the session thread runs the
 kernel wait. With multiple IDs the backend must first read the complete list
 and find the caller and a sibling.
@@ -1178,8 +1183,9 @@ The backend waits for open return
 windows and outstanding replies, checks the saved call, then runs just that
 waiter to its return gate. The entry is armed again before another caller runs.
 In local development two waiters for the same child can receive one PID and
-one `ECHILD` from the kernel. A routed process can have only one parked
-owner. A second wait that would park ends the run before either answer. Successful exec and exit discard the old waits.
+one `ECHILD` from the kernel. A routed process can have any number of parked
+waits, also for the same child. Each is ready when a child it names has ended
+or none is left, and the kernel answers them one at a time. Successful exec and exit discard the old waits.
 
 In a routed run, `SIGCHLD` or an interrupted `SIGSTOP` on a parked caller
 can leave it at the armed entry. Before continuing, the backend checks the
@@ -1187,22 +1193,20 @@ thread and image generation, PC, syscall and all four arguments against the
 saved wait. It checks again at wake. An unexpected owner stop or stale call
 ends the run. A pending return still runs only its own thread.
 
-Before the selected child finishes, a `SIGCHLD` on the owner, a sibling or
+Before a named child finishes, a `SIGCHLD` on a parked thread, a sibling or
 at a return gate can report another child. For a caught action the backend
 finishes any open return window first, then uses the delivery sequence below
-on a parked thread. It arms the entry again before running the handler and
-checks the stack pointer and saved call on return. The wait stays parked.
-If a sibling stop would resume only siblings during this handler, the run
-ends before the parked owner can be left stopped. A signal stop can also
-precede the selected child's exit report. If that report arrives during
-the handler, the overlap check refuses even with just one child.
-If all threads are parked, the recorded exit of an unselected child starts
-this delivery without waiting for a signal stop. During the queries only the
-owner resumes. A traced call from the handler still ends the run. The default
+on a parked thread that does not block the signal. It arms the entry again
+before running the handler and checks the stack pointer and saved call on
+return. The wait stays parked. If every parked thread blocks the signal, the
+thread that the kernel chose runs the handler beside its running siblings.
+If all threads are parked, the recorded exit of an unnamed child starts
+this delivery without waiting for a signal stop. During the queries only one
+thread resumes. A traced call from the handler still ends the run. The default
 action needs no handler.
 
 When a saved owner wakes or a sibling waits first for the completed child,
-the backend reads the parent's `KERN_PROC_PID` record. It marks the selected child’s completion handled for the saved waiters, even if a sibling waits first.
+the backend reads the parent's `KERN_PROC_PID` record.
 Darwin marks even default
 `SIGCHLD` as ignored. `P_NOCLDWAIT` distinguishes explicit ignore or
 no-child-wait; either setting, an ambiguous action or an unavailable record
@@ -1211,11 +1215,13 @@ stops the run before the answer. Default needs no delivery.
 For a caught action the backend queries `sigaction` in the waiting thread's
 return window while siblings remain stopped. Without `SA_RESTART` it refuses
 before answering: a native wait can return `EINTR` in this case. With
-restart it also delivers to an `SA_SIGINFO` handler.
-Both runs reaped exit 37, but `si_code` was `CLD_EXITED` (1) natively and
-`CLD_CONTINUED` (6) in the routed run. A routed handler that checks
-`si_code` can mistake an exit for a continuation and skip reaping the child.
-Programs must tolerate extra notifications and coalescing. The backend
+restart it also delivers to an `SA_SIGINFO` handler. The helper hands an ended
+child back to its parent, which the kernel records as `CLD_CONTINUED` (6). When
+the handler call begins, the backend writes the child's real details into its
+`siginfo_t`: `CLD_EXITED`, `CLD_KILLED` or `CLD_DUMPED`, the PID, the user and
+the status. Programs must tolerate extra notifications and coalescing. The backend
+reads the thread's signal mask. If the thread blocks `SIGCHLD`, the wait is
+answered and the call is left to a thread that can take it. Otherwise the backend
 asks the waiting thread for its own Mach port and uses `__pthread_kill` to
 send `SIGCHLD` to that thread. A process signal can land on a held sibling.
 At the signal stop the backend releases the port reference, restores the
@@ -1225,12 +1231,29 @@ a syscall entry breakpoint while the wait is pending, the platform
 refuses before dispatch. This includes a nested call to the same `wait4`
 stub. Only a trap at the saved entry with the original stack pointer
 lets the outer wait proceed to its return gate.
-Another `SIGCHLD` stop on any thread during the handler ends the run.
-If the platform records B’s exit before the return trap while A’s handler
-runs, it refuses at the exit report. If the trap arrives first, the platform
-refuses before releasing A’s answer when another direct child still appears
-unfinished. The report could be late even if B has already exited.
-The check cannot detect a change reversed between stops.
+A second `SIGCHLD` on the handler's own thread nests, as natively. One on a
+held sibling is answered with no signal, and its call follows the first.
+
+**A `SIGCHLD` that a stop discards (#609).** A thread that waits in the kernel
+can take the signal while another thread's stop is handled. The resume then
+answers it with no signal. The backend looks for this right before each resume
+of a routed process, in its `KERN_PROC_PID` record. It counts the signal as lost
+only if a handler was already installed at the last resume, or at this stop
+before any `SIGCHLD` was taken. After such a loss it sends one `SIGCHLD` again,
+once the process runs. It sends none on a guess: not while a
+thread is, or may be, in `sigwait` for the signal, and not for a signal that is
+only held back. If a replacement and a later signal arrive as one call, each
+ended child still gets a call. This covers `SIGCHLD` only; another signal that
+is taken during a stop is still lost.
+
+**A pending `SIGCHLD` that the kernel drops.** When a wait collects the last
+child that the kernel counts, it also clears that thread's blocked, pending
+`SIGCHLD`. It does not count a child that still runs under its helper. If one
+does and the program's first thread waits, the backend asks that thread for its
+pending signals before the wait and sends the signal again after the answer,
+while the process is stopped. Any signal that meets the question is delivered
+first, and the wait then starts again. On another thread the signal is still
+dropped.
 
 During a caught `SIGCHLD` handler on a routed parked wait, the platform
 holds the other threads. If the handler waits for a sibling’s acknowledgment

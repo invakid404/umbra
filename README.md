@@ -82,7 +82,7 @@ skipping. It requires debugger permission and also checks local child starting
 directories, packed-spawn layout admission, the kernel-readable attribute
 boundary and sibling progress during local parked waits. The routed job
 checks parked waits separately against the NFS fixture, including sibling
-writes, child exec, refusal of a second parked owner and `SIGCHLD` delivery.
+writes, child exec, several waits at once and `SIGCHLD` delivery.
 The [macOS provider documentation](crates/umbra-platform-macos/README.md)
 records the exact supported profiles, the weaker legacy admission contract,
 and the requalification procedure; unknown profiles fail closed.
