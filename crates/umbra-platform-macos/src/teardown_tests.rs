@@ -4248,6 +4248,69 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_resume_look verified");
     }
 
+    /// One parked thread runs its look when another one stops with a signal. The look is
+    /// taken back, its wait stays parked, and the signal comes before the other wait.
+    #[test]
+    fn routed_park_signal_beside_look() {
+        peer_case(|b, p| {
+            let regs = |number: u8| {
+                let mut bytes = rsp::unhex(&context(4096)).unwrap();
+                bytes[16 * 8] = number;
+                rsp::hex(&bytes)
+            };
+            let (looking, other) = (tid(7, 1), tid(8, 1));
+            let s = &mut b.sessions[0];
+            let w = park::Wait {
+                wanted: 42,
+                call: [4096, 7, 42, 0, 0, 0],
+                ..Default::default()
+            };
+            s.parked.insert(other, w);
+            s.news.begun.extend([looking, other]);
+            s.news.looked.insert(looking);
+            let entry_breakpoint = s.breaks.remove(&4096).unwrap();
+            s.breaks.insert(4100, entry_breakpoint.clone());
+            let original =
+                RegisterSet::new(Architecture::Aarch64, rsp::unhex(&regs(7)).unwrap()).unwrap();
+            s.pending.insert(
+                looking,
+                Pending {
+                    terminal: None,
+                    forwarded: None,
+                    keep: false,
+                    thread: looking,
+                    creation: None,
+                    entry: 4096,
+                    gate: 4100,
+                    entry_breakpoint,
+                    kind: ReturnKind::WaiterLook { original },
+                    hardware: false,
+                },
+            );
+            packet(p, &regs(7));
+            packet(p, "OK");
+            packet(p, "OK");
+            packet(p, &regs(20));
+            packet(p, "OK");
+            b.stop(0, "T1ethread:8;".into(), false).unwrap();
+            wire(
+                p,
+                "g;thread:8; z0,1004,4 Z0,1000,4 g;thread:7; P10=0700000000000000;thread:7;",
+            );
+            let s = &b.sessions[0];
+            assert!(s.stopped && s.pending.is_empty() && s.signals.pending());
+            assert!(s.parked.contains_key(&looking) && !s.parked.contains_key(&other));
+            assert!(s.news.looked.is_empty() && s.news.resumed.contains(&other));
+            assert!(s.breaks.contains_key(&4096) && !s.breaks.contains_key(&4100));
+            assert!(matches!(
+                b.events.back(),
+                Some(TraceEvent::Signal { thread, signal, .. })
+                    if *thread == other && *signal == libc::SIGUSR1
+            ));
+        });
+        eprintln!("\nrouted: routed_park_signal_beside_look verified");
+    }
+
     /// With a wait parked, a list that ends early or misses a thread is refused.
     #[test]
     fn routed_park_one_id_list() {

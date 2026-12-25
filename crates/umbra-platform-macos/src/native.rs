@@ -694,6 +694,10 @@ enum ReturnKind {
     WaiterPort {
         original: RegisterSet,
     },
+    /// A call that changes nothing, for a signal that is pending on a parked thread.
+    WaiterLook {
+        original: RegisterSet,
+    },
     AwaitChildSignal {
         original: RegisterSet,
         port: u32,
@@ -5175,6 +5179,10 @@ impl MacosTraceBackend {
                 s.finish_signal_action(thread, pending.entry, &original, address, &regs)?;
                 return s.continue_run();
             }
+            ReturnKind::WaiterLook { original } => {
+                s.set_regs(thread, &original)?;
+                return s.continue_run();
+            }
             ReturnKind::WaiterPort { original } => {
                 return s.signal_waiter(thread, pending.entry, original, &regs);
             }
@@ -5190,6 +5198,9 @@ impl MacosTraceBackend {
                 );
                 let outcome = abi::outcome(&regs)?;
                 s.news.begun.remove(&thread);
+                if !matches!(s.news.notice, park::Notice::Due | park::Notice::Lost) {
+                    s.news.resumed.remove(&thread);
+                }
                 // Check the kernel answer before recording a reap or resuming the parent.
                 if let Some((pid, addr, ref end)) = pending.terminal {
                     #[cfg(feature = "test-park-order")]
@@ -5771,7 +5782,9 @@ impl MacosTraceBackend {
                             && terminal.is_none()
                             && asked.is_none()
                             // A wait that starts again still gives an owed call first.
-                            && (s.ready_waiter().is_some() || s.news.begun.contains(&thread))
+                            && (s.ready_waiter().is_some()
+                                || s.news.begun.contains(&thread)
+                                || s.news.resumed.contains(&thread))
                             && s.complete_child(thread)?
                         {
                             return Ok(());
@@ -6123,6 +6136,8 @@ impl MacosTraceBackend {
             s.returned_syscall = None;
             s.parked.clear();
             s.news.begun.clear();
+            s.news.resumed.clear();
+            s.news.interrupted = None;
             s.frame = None;
             s.wake_deadline = None;
             #[cfg(feature = "read-path-witness")]
@@ -6234,7 +6249,10 @@ impl MacosTraceBackend {
         };
         if let Some(frame) = s.frame.take() {
             if let Some(at) = frame.ends {
-                return s.query_restart(at, thread, signal, regs);
+                if at.signal == libc::SIGCHLD && in_signal_trampoline(get(&regs, PC)?) {
+                    self.handler_begins(index, &regs)?;
+                }
+                return self.sessions[index].query_restart(at, thread, signal, regs);
             }
             let own = thread == frame.thread;
             // Another thread's stop can come first. The call has then begun or is
@@ -6300,6 +6318,7 @@ impl MacosTraceBackend {
                         | ReturnKind::SignalAction { .. }
                         | ReturnKind::WaiterMask { .. }
                         | ReturnKind::WaiterPort { .. }
+                        | ReturnKind::WaiterLook { .. }
                 ) || (matches!(p.kind, ReturnKind::AwaitChildSignal { .. }) && pc == p.entry)
             }) {
                 if self.routed_group {
@@ -6391,6 +6410,8 @@ impl MacosTraceBackend {
                 pc = get(&original, PC)?;
                 regs = original;
                 asked = true;
+            } else {
+                asked = s.signal_beside_look(thread, signal)?;
             }
         }
         // While a handler call is set aside, only its own traps run: a
@@ -6632,6 +6653,8 @@ impl MacosTraceBackend {
                     return Err(unsupported("park: traced call during SIGCHLD handler"));
                 }
                 s.parked.get_mut(&thread).unwrap().handler_sp = None;
+                // The handler can have sent a signal to another parked thread.
+                s.news.looked.clear();
             } else if signal != libc::SIGCHLD && !(interrupted && signal == libc::SIGSTOP) {
                 return Err(unsupported(format!("park: unexpected owner stop {signal}")));
             }
@@ -8893,7 +8916,11 @@ impl TraceBackend for MacosTraceBackend {
             {
                 return Err(unsupported("signal-stop-identity: unsafe delivery state"));
             }
-            let interrupted = s.news.interrupted.take();
+            let interrupted = if child {
+                None
+            } else {
+                s.news.interrupted.take()
+            };
             let step = match interrupted.filter(|at| at.thread == command.thread) {
                 Some(at) => s.interrupt_packet(at)?,
                 None => None,
@@ -10458,19 +10485,35 @@ mod tests {
         );
         let body = body_of("fn stop(&mut self");
         let (notification, rest) = body.split_once("if deliverable_signal(signal)").unwrap();
+        // A notification is absorbed in two places: for a sibling while the window's
+        // owner runs a handler, and for a parked wait of another child.
+        let (_, notification) = notification
+            .split_once("if self.routed_group && s.in_child_handler() {")
+            .unwrap();
+        let (handler, notification) = notification
+            .split_once("if s.pending.get(&thread).is_some_and(")
+            .unwrap();
         let (gate, rest) = rest
             .split_once("if self.routed_group && s.parked.contains_key(&thread)")
             .unwrap();
         let (owner, other) = rest.split_once("if s.breaks.contains_key(&pc)").unwrap();
-        for path in [notification, gate, owner, other] {
+        for path in [handler, notification, gate, owner, other] {
             assert_eq!(path.matches("continue_absorbed()").count(), 1);
         }
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            4,
-            "notification, gate, parked owner and other stops must resume through `continue_absorbed`, which \
-             keeps an open window's freeze"
+            5,
+            "a handler's sibling, other notifications, gate, parked owner and other stops must resume \
+             through `continue_absorbed`, which keeps an open window's freeze"
         );
+        // The one packet here that names siblings is built only with no window open.
+        let (guard, _) = notification.split_once("s.sibling_actions(").unwrap();
+        assert_eq!(body.matches("s.sibling_actions(").count(), 1);
+        assert!(guard
+            .rsplit_once("if self.routed_group")
+            .unwrap()
+            .1
+            .contains("&& s.pending.is_empty()"));
         assert_eq!(
             body.matches("continue_run()").count(),
             0,
@@ -10506,10 +10549,21 @@ mod tests {
     #[test]
     fn the_exec_stop_adopts_its_candidate_without_keying_on_the_stopping_thread() {
         let body = body_of("fn stop(&mut self");
+        // The exec branch ends where the registers of any other stop are kept. A window
+        // that such a stop closes by its thread is that thread's own.
+        let (_, body) = body
+            .split_once("if fields.get(\"reason\") == Some(&\"exec\") {")
+            .unwrap();
+        let (body, _) = body.split_once("if !interrupted {").unwrap();
         assert!(
             body.contains("s.pending.take()"),
             "the exec stop must drain every window and scan the drained values \
              for the `ReturnKind::Exec` candidate"
+        );
+        assert_eq!(
+            body.matches("s.pending").count(),
+            1,
+            "one look at the windows: the drain"
         );
         assert!(
             !body.contains("s.pending.remove("),

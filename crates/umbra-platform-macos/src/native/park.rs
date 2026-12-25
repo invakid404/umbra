@@ -74,9 +74,20 @@ pub(super) struct News {
     pub(super) asked: Option<Asked>,
     /// Set until the signal's own resume.
     pub(super) interrupted: Option<Interrupted>,
-    /// The threads whose wait was parked and has no answer yet, also once it is woken
-    /// or starts again after a signal.
+    /// The threads whose wait was parked and has no answer yet, also once it is woken.
+    /// The mark is for that one call: it ends when the call returns, and when a signal
+    /// is delivered before that. A handler can leave the wait for good, and a wait that
+    /// starts again after its handler is a new call.
     pub(super) begun: std::collections::BTreeSet<ThreadId>,
+    /// The threads whose begun wait a signal ended here. The next wait of such a thread
+    /// gives an owed `SIGCHLD` call before its answer. It says nothing about `EINTR`.
+    pub(super) resumed: std::collections::BTreeSet<ThreadId>,
+    /// Reports each signal that is posted to the process.
+    pub(super) watch: Option<Watch>,
+    /// A signal was posted since the parked threads were last looked at.
+    posted: bool,
+    /// The parked threads that got a chance to take a pending signal since then.
+    pub(super) looked: std::collections::BTreeSet<ThreadId>,
     /// An interrupt was sent for a parked wait, and its own stop is still to come.
     pub(super) woken: bool,
 }
@@ -91,13 +102,90 @@ pub(super) struct Frame {
     pub(super) ends: Option<Interrupted>,
 }
 
+/// What a look for a signal on the parked threads found.
+enum Look {
+    Nothing,
+    /// The process runs, or the next turn tells more.
+    Busy,
+    /// This thread already took this signal.
+    Signal(ThreadId, i32),
+}
+
 /// A parked wait that an ordinary signal interrupted.
 #[derive(Clone, Copy)]
 pub(super) struct Interrupted {
     pub(super) thread: ThreadId,
     /// The wait's armed entry.
     entry: u64,
-    signal: i32,
+    pub(super) signal: i32,
+}
+
+/// The kernel's report that a signal was posted to a process, whichever process or
+/// timer sent it. A signal that a thread sends to another thread of its own process is
+/// not reported.
+pub(super) struct Watch(std::os::fd::OwnedFd);
+impl Watch {
+    /// `Ok(None)`: no such process.
+    fn new(pid: i32) -> Result<Option<Self>> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let failed = || error("park: signal watch", std::io::Error::last_os_error());
+        // SAFETY: kqueue returns a new descriptor, owned below.
+        let raw = unsafe { libc::kqueue() };
+        if raw < 0 {
+            return Err(failed());
+        }
+        // SAFETY: just created and owned by nothing else.
+        let queue = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+        // SAFETY: a flag on an owned descriptor.
+        if unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(failed());
+        }
+        let change = libc::kevent {
+            ident: pid as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: libc::NOTE_SIGNAL,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one change to read and no place for events.
+        let rc = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::ESRCH) => Ok(None),
+                _ => Err(error("park: signal watch", e)),
+            };
+        }
+        Ok(Some(Self(queue)))
+    }
+
+    /// Whether a signal was posted since the last look. Never waits.
+    fn fired(&self) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        let now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: plain data, filled by the kernel.
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: no change, and one writable event.
+        match unsafe { libc::kevent(self.0.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &now) }
+        {
+            0 => Ok(false),
+            1 => Ok(event.fflags & libc::NOTE_SIGNAL != 0),
+            _ => Err(error("park: signal watch", std::io::Error::last_os_error())),
+        }
+    }
 }
 
 /// What the kernel records of one process (Darwin arm64 `kinfo_proc`).
@@ -197,7 +285,25 @@ impl Hold {
             };
         }
         let hold = Self { task, token };
-        Ok((holds(task)? == Some(1)).then_some(hold))
+        if holds(task)? == Some(1) {
+            return Ok(Some(hold));
+        }
+        hold.release()?;
+        Ok(None)
+    }
+
+    /// End the hold. A failure on a task that still exists would leave it held.
+    fn release(self) -> Result<()> {
+        let (task, token) = (self.task, self.token);
+        std::mem::forget(self);
+        // SAFETY: exactly the hold taken above, ended once.
+        let rc = unsafe { mach2::task::task_resume2(token) };
+        if rc != 0 && holds(task)?.is_some() {
+            return Err(unsupported(format!(
+                "park: task hold not released ({rc:#x})"
+            )));
+        }
+        Ok(())
     }
 
     /// Each thread's call number, PC and first argument. `None`: a thread or the task
@@ -246,6 +352,7 @@ impl Hold {
 }
 impl Drop for Hold {
     fn drop(&mut self) {
+        // Only on a path that already ends the run with its own error.
         // SAFETY: exactly the hold taken above. A task that is gone needs no resume.
         let _ = unsafe { mach2::task::task_resume2(self.token) };
     }
@@ -382,6 +489,11 @@ impl Session {
             return Err(unsupported("park: duplicate waiter"));
         }
         self.news.begun.insert(thread);
+        // A thread ran, so it can have sent a signal to one that is parked.
+        self.news.looked.clear();
+        if self.news.routed && self.news.watch.is_none() {
+            self.news.watch = Watch::new(self.id.0.native_id as i32)?;
+        }
         #[cfg(feature = "test-park-order")]
         eprintln!(
             "fork: saved tid={} pc={:x} task={:?} exec={}",
@@ -445,6 +557,7 @@ impl Session {
     /// A `SIGCHLD` stop was answered with no signal. `sigwait` returns all the
     /// same, and a program without a handler gets no call.
     pub(super) fn owe(&mut self) -> Result<()> {
+        self.news.interrupted = None;
         if !self.news.taken && child_caught(self.id.0.native_id as i32)? {
             #[cfg(feature = "test-park-order")]
             waits::lost();
@@ -496,7 +609,7 @@ impl Session {
         Ok(())
     }
 
-    /// Whether a thread is, or may be, in `sigwait` for `SIGCHLD`. The program is
+    /// Whether a thread is in `sigwait`, which may be for `SIGCHLD`. The program is
     /// still stopped, although the caller may have marked it as running.
     pub(super) fn held_sigwait(&mut self) -> Result<bool> {
         let marked = std::mem::replace(&mut self.stopped, true);
@@ -514,36 +627,42 @@ impl Session {
         Ok(false)
     }
 
-    /// Whether these are the registers of a thread in `sigwait` for `SIGCHLD`.
-    /// Darwin SYS___sigwait is 330 and SYS___sigwait_nocancel 422. The kernel copied
-    /// the set when the call began. One that cannot be read now may have named the
-    /// signal, so it counts: only a loss that is shown is made good.
+    /// Whether these are the registers of a thread inside a `sigwait` call. Darwin
+    /// SYS___sigwait is 330 and SYS___sigwait_nocancel 422.
+    ///
+    /// The kernel copied the set when the call began and shows it nowhere. The program's
+    /// memory can have changed since, so it is not read: a thread inside the call may
+    /// wait for `SIGCHLD`. If that thread itself stops with `SIGCHLD`, then the set names
+    /// it: during the call the kernel blocks every signal that the set does not name
+    /// (xnu kern_sig.c, __sigwait_nocancel).
     pub(super) fn in_sigwait(&self, regs: &RegisterSet) -> Result<bool> {
         Ok(self.sigwait_call(get(regs, 16)?, get(regs, PC)?, get(regs, 0)?))
     }
-    fn sigwait_call(&self, number: u64, pc: u64, set: u64) -> bool {
+    fn sigwait_call(&self, number: u64, pc: u64, first: u64) -> bool {
         const SVC: u32 = 0xd400_1001;
-        if !matches!(number, 330 | 422) {
+        // The first argument stays in its register until the call returns. The answer that
+        // replaces it is zero or an error number, which is no address.
+        const LAST_ERROR: u64 = 4095;
+        if !matches!(number, 330 | 422) || first <= LAST_ERROR {
             return false;
         }
         let mut word = [0; 4];
         // The register keeps the number after the call; the PC does not.
-        if self.task.read(pc.wrapping_sub(4), &mut word).is_ok() && u32::from_ne_bytes(word) != SVC
-        {
-            return false;
-        }
-        self.task.read(set, &mut word).is_err()
-            || u32::from_ne_bytes(word) & (1 << (libc::SIGCHLD - 1)) != 0
+        self.task.read(pc.wrapping_sub(4), &mut word).is_err() || u32::from_ne_bytes(word) == SVC
     }
 
-    /// Send a running process its replacement, unless a thread is, or may be, in
-    /// `sigwait` for `SIGCHLD` at that moment: it would return with a signal that the
+    /// Send a running process its replacement, unless a thread is in `sigwait` at that
+    /// moment: if that is for `SIGCHLD`, it would return with a signal that the
     /// kernel already gave. The process is held for the look and the send, so no
     /// thread can begin that call in between. Otherwise the call stays owed.
     fn send_unheard(&mut self) -> Result<()> {
         let Some(hold) = Hold::take(self.task.0)? else {
             return Ok(());
         };
+        let sent = self.send_held(&hold);
+        hold.release().and(sent)
+    }
+    fn send_held(&mut self, hold: &Hold) -> Result<()> {
         // A thread that took a signal meanwhile has its own stop on the way.
         let record = Record::read(self.id.0.native_id as i32)?;
         if !record.is_some_and(|r| r.taken().is_none() && r.caught()) {
@@ -554,7 +673,7 @@ impl Session {
         };
         let heard = threads
             .iter()
-            .any(|&[number, pc, set]| self.sigwait_call(number, pc, set));
+            .any(|&[number, pc, first]| self.sigwait_call(number, pc, first));
         #[cfg(feature = "test-park-order")]
         waits::looked(self);
         if heard {
@@ -566,11 +685,16 @@ impl Session {
     /// Deliver `SIGCHLD` to `thread`, then resume the process with `then`.
     pub(super) fn child_packet(&mut self, thread: ThreadId, then: &str) -> Result<String> {
         let id = thread.0.native_id;
+        let ends = self
+            .news
+            .interrupted
+            .take()
+            .filter(|at| at.thread == thread);
         if !self.news.taken && child_caught(self.id.0.native_id as i32)? {
             self.frame = Some(Frame {
                 thread,
                 then: then.into(),
-                ends: None,
+                ends,
             });
             return Ok(format!("vCont;S14:{id:x}"));
         }
@@ -658,7 +782,7 @@ impl Session {
         let restarts = i32::from_ne_bytes(word) & libc::SA_RESTART != 0;
         self.set_regs(thread, original)?;
         if !restarts {
-            self.news.begun.remove(&thread);
+            self.news.resumed.remove(&thread);
             let mut long = [0; 8];
             self.task.read(get(original, 4)? + MCONTEXT, &mut long)?;
             let saved = u64::from_ne_bytes(long);
@@ -1058,7 +1182,8 @@ impl Session {
             ReturnKind::WaiterPending { .. } => true,
             ReturnKind::ChildAction { .. }
             | ReturnKind::WaiterMask { .. }
-            | ReturnKind::WaiterPort { .. } => signal != libc::SIGCHLD,
+            | ReturnKind::WaiterPort { .. }
+            | ReturnKind::WaiterLook { .. } => signal != libc::SIGCHLD,
             _ => false,
         });
         if !self.news.routed || !asked {
@@ -1072,23 +1197,13 @@ impl Session {
                 self.release_port(get(&regs, 0)? as u32)?;
             }
         }
-        self.parked.remove(&thread);
-        if signal != libc::SIGCHLD && self.news.begun.contains(&thread) {
-            self.news.interrupted = Some(Interrupted {
-                thread,
-                entry: asked.entry,
-                signal,
-            });
-        }
-        if asked.hardware {
-            self.rsp.ok(&format!("z1,{:x},4", asked.gate))?;
-        } else {
-            self.remove_breakpoint(asked.gate)?;
-        }
+        self.signal_first(thread, asked.entry, signal);
+        self.close_question(asked.hardware, asked.gate)?;
         self.install_breakpoint(asked.entry, asked.entry_breakpoint)?;
         let (ReturnKind::ChildAction { original, .. }
         | ReturnKind::WaiterMask { original, .. }
         | ReturnKind::WaiterPort { original }
+        | ReturnKind::WaiterLook { original }
         | ReturnKind::WaiterPending { original, .. }) = asked.kind
         else {
             unreachable!("matched above")
@@ -1098,6 +1213,148 @@ impl Session {
         #[cfg(feature = "test-park-order")]
         eprintln!("routed: question dropped signal={signal}");
         Ok(Some(original))
+    }
+
+    /// `thread` gets `signal` before its wait goes on. The wait is not parked meanwhile.
+    fn signal_first(&mut self, thread: ThreadId, entry: u64, signal: i32) {
+        self.parked.remove(&thread);
+        if self.news.begun.remove(&thread) {
+            self.news.resumed.insert(thread);
+            self.news.interrupted = Some(Interrupted {
+                thread,
+                entry,
+                signal,
+            });
+        }
+    }
+
+    fn close_question(&mut self, hardware: bool, gate: u64) -> Result<()> {
+        if hardware {
+            self.rsp.ok(&format!("z1,{gate:x},4"))
+        } else {
+            self.remove_breakpoint(gate).map(drop)
+        }
+    }
+
+    /// A parked thread took `signal` while another one ran its look. That look is taken
+    /// back, and its wait stays parked. `getpid` changes nothing, so the saved registers
+    /// are right wherever the look was stopped.
+    pub(super) fn signal_beside_look(&mut self, thread: ThreadId, signal: i32) -> Result<bool> {
+        let Some(entry) = self.parked.get(&thread).map(|w| w.call[0]) else {
+            return Ok(false);
+        };
+        let mut open = self.pending.iter();
+        let looking = match (open.next(), open.next()) {
+            (Some((&t, p)), None) if matches!(p.kind, ReturnKind::WaiterLook { .. }) => t,
+            _ => return Ok(false),
+        };
+        if looking == thread {
+            return Ok(false);
+        }
+        let look = self.pending.remove(&looking).unwrap();
+        self.close_question(look.hardware, look.gate)?;
+        self.install_breakpoint(look.entry, look.entry_breakpoint)?;
+        let ReturnKind::WaiterLook { original } = look.kind else {
+            unreachable!("matched above")
+        };
+        self.set_regs(looking, &original)?;
+        self.news.looked.remove(&looking);
+        self.signal_first(thread, entry, signal);
+        Ok(true)
+    }
+
+    /// A held thread can take an ordinary signal while the process is stopped. The helper
+    /// sends no stop reply for it, and the next resume would answer it with no signal.
+    /// The kernel shows the signal and the helper its thread.
+    fn signal_held(&mut self) -> Result<Look> {
+        let record = Record::read(self.id.0.native_id as i32)?;
+        let Some(signal) = record.and_then(|r| r.taken()) else {
+            return Ok(Look::Nothing);
+        };
+        if !deliverable_signal(signal) {
+            return Ok(Look::Nothing);
+        }
+        for thread in self.parked.keys().copied().collect::<Vec<_>>() {
+            let id = thread.0.native_id;
+            let reply = self.rsp.request(&format!("qThreadStopInfo{id:x}"))?;
+            let number = reply.strip_prefix('T').and_then(|r| r.get(..2));
+            if number.map(rsp::number).transpose()? != Some(signal as u64) {
+                continue;
+            }
+            let regs = self.regs(thread)?;
+            self.validate_park(thread, &regs)?;
+            self.signal_first(thread, get(&regs, PC)?, signal);
+            // As at a stop of this thread, which the event stands for.
+            self.thread = thread;
+            self.news.signal = signal;
+            #[cfg(feature = "test-park-order")]
+            eprintln!("routed: held signal={signal}");
+            return Ok(Look::Signal(thread, signal));
+        }
+        // The helper has not read it yet. A resume now would lose it.
+        Ok(Look::Busy)
+    }
+
+    /// Every thread is parked, so the kernel can give a signal to none of them: it stays
+    /// pending on a thread that does not run. Let each parked thread run one call that
+    /// changes nothing. A thread that has a signal it does not block then stops with it,
+    /// and `drop_question` puts the signal before the wait. Once each after a wait was
+    /// parked, and once each after the kernel reports a posted signal. Darwin SYS_getpid
+    /// is 20.
+    fn look(&mut self) -> Result<Look> {
+        if std::mem::take(&mut self.news.posted) {
+            self.news.looked.clear();
+        } else if self.news.watch.as_ref().map_or(Ok(false), Watch::fired)? {
+            // The kernel reports a signal just before it makes it pending. The look
+            // comes with the poller's next turn.
+            self.news.posted = true;
+            return Ok(Look::Busy);
+        }
+        let mut open = self.parked.keys();
+        let Some(&thread) = open.find(|t| !self.news.looked.contains(t)) else {
+            return Ok(Look::Nothing);
+        };
+        let held = self.signal_held()?;
+        if !matches!(held, Look::Nothing) {
+            return Ok(held);
+        }
+        let original = self.regs(thread)?;
+        self.validate_park(thread, &original)?;
+        self.news.looked.insert(thread);
+        let mut query = original.clone();
+        set(&mut query, 16, 20)?;
+        self.set_regs(thread, &query)?;
+        self.return_stop(thread, ReturnKind::WaiterLook { original })?;
+        Ok(Look::Busy)
+    }
+
+    /// The process was resumed for threads that have all ended since, so only parked ones
+    /// are left, and one of them was not looked at after the last signal. No thread can
+    /// take a signal then, and no stop would come.
+    fn only_parked(&mut self) -> Result<bool> {
+        if self.parked.is_empty() || self.ready_waiter().is_some() {
+            return Ok(false);
+        }
+        let news = &mut self.news;
+        news.posted |= news.watch.as_ref().map_or(Ok(false), Watch::fired)?;
+        if !news.posted && self.parked.keys().all(|t| self.news.looked.contains(t)) {
+            return Ok(false);
+        }
+        // SAFETY: plain data, and a writable record with its exact size.
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as i32;
+        // SAFETY: as above.
+        let wrote = unsafe {
+            libc::proc_pidinfo(
+                self.id.0.native_id as i32,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast(),
+                size,
+            )
+        };
+        // A process that is gone has its exit report on the way.
+        Ok(wrote == size && info.pti_threadnum as usize == self.parked.len())
     }
 
     fn query_port(&mut self, thread: ThreadId, entry: u64, regs: &RegisterSet) -> Result<()> {
@@ -1477,18 +1734,23 @@ impl MacosTraceBackend {
     /// effect it could answer the signal too, so one look per turn decides.
     pub(super) fn serve_notice(&mut self, index: usize) -> Result<()> {
         let s = &self.sessions[index];
-        let Some(live) = s.live.as_ref() else {
+        if s.live.is_none() {
             return Ok(());
-        };
+        }
         #[cfg(feature = "test-park-order")]
         if waits::late(s)? {
             return Ok(());
         }
+        let alone = self.sessions[index].only_parked()?;
+        let s = &self.sessions[index];
+        let Some(live) = s.live.as_ref() else {
+            return Ok(());
+        };
         // A parked thread that may run the handler, and an end with no call since:
         // the signal is held on a held thread, or a resume lost it unseen.
         let quiet =
             s.news.notice == Notice::None && s.open_waiter().is_some() && self.untold(index);
-        if !quiet && !matches!(s.news.notice, Notice::Due | Notice::Lost)
+        if !quiet && !alone && !matches!(s.news.notice, Notice::Due | Notice::Lost)
             || s.frame.is_some()
             || s.handler_open()
             || s.window_open()
@@ -1504,20 +1766,22 @@ impl MacosTraceBackend {
         }
         // A thread that took a signal since then has its own stop on the way.
         let pid = s.id.0.native_id as i32;
-        match Record::read(pid)? {
-            Some(r) if r.taken().is_none() && r.caught() => {}
+        let caught = match Record::read(pid)? {
+            Some(r) if r.taken().is_none() && (alone || r.caught()) => r.caught(),
             _ => return Ok(()),
-        }
+        };
         // The kernel may pick a held thread, which would keep the signal. Stop the
-        // process instead: the resume then calls the handler on a parked thread.
-        if self.sessions[index].open_waiter().is_some() {
+        // process instead: the resume then calls the handler on a parked thread, or
+        // looks for a signal on each.
+        if alone || self.sessions[index].open_waiter().is_some() {
             let until = crate::clock::clamp_deadline(
                 operation_deadline(self.deadline, STOP_BUDGET),
                 self.ledger.admission_cutoff()?,
             )?;
             let s = &mut self.sessions[index];
             if !s.stopped {
-                if quiet {
+                // A call can only be owed to a handler that is installed.
+                if quiet && caught {
                     s.news.notice = Notice::Due;
                 }
                 s.rsp.wake_interrupt_until(until)?;
@@ -1559,22 +1823,35 @@ impl MacosTraceBackend {
         let untold = self.routed_group && self.untold(index);
         let s = &mut self.sessions[index];
         let Some(thread) = s.ready_waiter() else {
+            if !self.routed_group
+                || !s.stopped
+                || s.torn_down
+                || s.initial
+                || !s.can_wake()
+                || !matches!(s.news.notice, Notice::None | Notice::Sent)
+            {
+                return Ok(false);
+            }
             // The last running thread began its wait before a look at the running
             // process: only this one can still find a call that an end needs.
-            if untold
-                && s.stopped
-                && !s.torn_down
-                && !s.initial
-                && s.can_wake()
-                && matches!(s.news.notice, Notice::None | Notice::Sent)
-                && s.open_waiter().is_some()
-                && child_caught(s.id.0.native_id as i32)?
-            {
+            if untold && s.open_waiter().is_some() && child_caught(s.id.0.native_id as i32)? {
                 s.news.notice = Notice::Due;
                 s.continue_run()?;
                 return Ok(true);
             }
-            return Ok(false);
+            let (thread, signal) = match s.look()? {
+                Look::Nothing => return Ok(false),
+                Look::Busy => return Ok(true),
+                Look::Signal(thread, signal) => (thread, signal),
+            };
+            let token = s.signals.issue(s.id, thread, s.exec_generation, signal)?;
+            self.events.push_back(TraceEvent::Signal {
+                task: s.id,
+                thread,
+                signal,
+                token,
+            });
+            return Ok(true);
         };
         if !s.can_wake() || s.wake_deadline.is_some() {
             return Ok(false);
