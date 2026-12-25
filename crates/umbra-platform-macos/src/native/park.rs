@@ -1766,11 +1766,34 @@ pub(super) mod waits {
 
     /// The poll loop leaves the fixture stopped: every thread waits, no answer is
     /// there, and no call is on its way for an end of which it was not told.
-    pub(crate) fn idle(sessions: &[Session], index: usize) {
+    ///
+    /// The `idle_*` cases: the signal comes now, or was sent by the last thread before
+    /// its wait. If the loop gets here again before the handler ran, no thread will run.
+    pub(crate) fn idle(sessions: &[Session], index: usize) -> Result<()> {
         let s = &sessions[index];
+        let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
+        let both = s.parked.len() == 2 && s.ready_waiter().is_none();
+        if selected() && index == 0 && name.starts_with("idle_") && both {
+            let mut word = [0; 4];
+            s.task.read(PAGE, &mut word)?;
+            if word != [0; 4] {
+                return Ok(());
+            }
+            if name.contains("_sent_") || SENT.swap(true, SeqCst) {
+                return Err(unsupported(
+                    "check point idle: every thread waits and none takes the signal",
+                ));
+            }
+            let alarm = name.ends_with("_alrm");
+            let number = if alarm { libc::SIGALRM } else { libc::SIGUSR1 };
+            // SAFETY: signals only the stopped fixture.
+            assert_eq!(unsafe { libc::kill(s.id.0.native_id as i32, number) }, 0);
+            eprintln!("routed: check point signal {number} idle");
+            return Ok(());
+        }
         if selected()
             && index == 0
-            && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("mixed_"))
+            && name.starts_with("mixed_")
             && !s.parked.is_empty()
             && s.ready_waiter().is_none()
             && s.can_wake()
@@ -1778,6 +1801,33 @@ pub(super) mod waits {
             && untold(sessions, index)
         {
             put(s, IDLE, 1);
+        }
+        Ok(())
+    }
+
+    /// The `gone_alrm` case: the only thread that ran has ended, so the process counts as
+    /// running and none of its threads can. The alarm comes now.
+    pub(crate) fn gone(s: &Session) {
+        if !selected() || !test("gone_alrm") || s.parked.len() != 1 || s.stopped {
+            return;
+        }
+        let pid = s.id.0.native_id as i32;
+        // SAFETY: plain data, and a writable record with its exact size.
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as i32;
+        let wrote = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast(),
+                size,
+            )
+        };
+        if wrote == size && info.pti_threadnum == 1 && !SENT.swap(true, SeqCst) {
+            // SAFETY: signals only the fixture.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGALRM) }, 0);
+            eprintln!("routed: check point signal {} gone", libc::SIGALRM);
         }
     }
 
@@ -1801,7 +1851,7 @@ pub(super) mod waits {
         if !selected() {
             return Ok(false);
         }
-        if test("sigwait_late") {
+        if test("sigwait_late") || test("sigwait_late_changed") {
             let mut word = [0; 4];
             // The program maps the page itself, so it can be missing at first.
             return Ok(s.task.read(ASLEEP, &mut word).is_err() || word == [0; 4]);
@@ -1810,7 +1860,7 @@ pub(super) mod waits {
     }
     /// A look decided whether to send.
     pub(crate) fn looked(s: &Session) {
-        if selected() && test("sigwait_late") {
+        if selected() && (test("sigwait_late") || test("sigwait_late_changed")) {
             put(s, LOOKED, 1);
         }
     }
@@ -1869,7 +1919,7 @@ pub(super) mod waits {
         }
         let ends = match (at, std::env::var("UMBRA_PARK_TEST").as_deref()) {
             ("call_entry", Ok("notice_call_entry"))
-            | ("call_return", Ok("notice_call_return" | "sigwait_late"))
+            | ("call_return", Ok("notice_call_return" | "sigwait_late" | "sigwait_late_changed"))
             | ("wait_return", Ok("late_child" | "return_waiting")) => 1,
             ("wait_return", Ok("return_ready")) | ("call_return", Ok("notice_merged")) => 2,
             _ => return Ok(()),
@@ -1936,11 +1986,32 @@ pub(super) mod waits {
         let parked = s.parked.contains_key(&thread);
         signal(if parked { at } else { "woken" }, s.id.0.native_id)
     }
+    /// Before a wait that the kernel can answer. In `left_wait` it is the one that follows
+    /// the wait its handler left, for which the fixture sets `ASLEEP`.
+    pub(crate) fn before(s: &Session) -> Result<()> {
+        static AFTER: AtomicBool = AtomicBool::new(false);
+        let pid = s.id.0.native_id;
+        if !selected() || !test("left_wait") {
+            return signal("before", pid);
+        }
+        let mut word = [0; 4];
+        s.task.read(ASLEEP, &mut word)?;
+        if word != [0; 4] && !AFTER.swap(true, SeqCst) {
+            // SAFETY: signals only the stopped fixture.
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGALRM) }, 0);
+            eprintln!("routed: check point signal {} before", libc::SIGALRM);
+        }
+        Ok(())
+    }
     pub(crate) fn signal(at: &str, pid: u64) -> Result<()> {
         let Some(name) = std::env::var("UMBRA_PARK_TEST").ok().filter(|_| selected()) else {
             return Ok(());
         };
-        let case = name.strip_prefix("signal_").or(name.strip_prefix("eintr_"));
+        let case = match name.as_str() {
+            "left_wait" => Some("mask_usr1"),
+            "inner_wait" => Some("woken_usr1"),
+            name => name.strip_prefix("signal_").or(name.strip_prefix("eintr_")),
+        };
         let number = match case.and_then(|n| n.strip_prefix(at)) {
             Some("_usr1" | "_two_usr1") => libc::SIGUSR1,
             Some("_alrm") => libc::SIGALRM,

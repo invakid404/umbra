@@ -5764,7 +5764,7 @@ impl MacosTraceBackend {
                     WaitPlan::Native => {
                         #[cfg(feature = "test-park-order")]
                         if ready && index == 0 {
-                            park::waits::signal("before", s.id.0.native_id)?;
+                            park::waits::before(s)?;
                         }
                         if self.routed_group
                             && ready
@@ -8556,7 +8556,7 @@ impl TraceBackend for MacosTraceBackend {
                 }
                 if self.sessions[i].stopped {
                     #[cfg(feature = "test-park-order")]
-                    park::waits::idle(&self.sessions, i);
+                    park::waits::idle(&self.sessions, i)?;
                     continue;
                 }
                 #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -8571,6 +8571,10 @@ impl TraceBackend for MacosTraceBackend {
                     self.sessions[i].rsp.wait_readable()?;
                     self.quiesce(ProcessHandle(self.sessions[i].id))?;
                     break;
+                }
+                #[cfg(feature = "test-park-order")]
+                if i == 0 {
+                    park::waits::gone(&self.sessions[i]);
                 }
                 if self.routed_group {
                     self.serve_notice(i)?;

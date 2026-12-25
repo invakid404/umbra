@@ -20939,6 +20939,18 @@ waits_tests! {
     routed_waits_sigwait_merged: "sigwait_merged", None;
     routed_waits_sigwait_merged_unreadable: "sigwait_merged_unreadable", None;
     routed_waits_sigwait_late: "sigwait_late", Some("call_return ended=1");
+    routed_waits_sigwait_late_changed: "sigwait_late_changed", Some("call_return ended=1");
+    routed_waits_sigwait_other: "sigwait_other", None;
+    routed_waits_idle_restart_alrm: "idle_restart_alrm", Some("signal 14 idle");
+    routed_waits_idle_eintr_alrm: "idle_eintr_alrm", Some("signal 14 idle");
+    routed_waits_idle_other_restart_usr1: "idle_other_restart_usr1", Some("signal 30 idle");
+    routed_waits_idle_other_eintr_usr1: "idle_other_eintr_usr1", Some("signal 30 idle");
+    routed_waits_idle_sent_restart_usr1: "idle_sent_restart_usr1", None;
+    routed_waits_idle_sent_eintr_usr1: "idle_sent_eintr_usr1", None;
+    routed_waits_gone_child: "gone_child", None;
+    routed_waits_gone_alrm: "gone_alrm", Some("signal 14 gone");
+    routed_waits_left_wait: "left_wait", Some("signal 14 before");
+    routed_waits_inner_wait: "inner_wait", Some("signal 30 woken");
     routed_notice_merged: "notice_merged", Some("call_return ended=2");
     routed_notice_call_return: "notice_call_return", Some("call_return ended=1");
     routed_notice_call_entry: "notice_call_entry", Some("call_entry ended=1");
