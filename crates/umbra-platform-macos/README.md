@@ -103,6 +103,8 @@ shutdown and completion; a refused or lost tracee cannot complete. The backend
 refuses signals during exposed return windows (including another thread's),
 at armed entry PCs, during bootstrap/internal operations or exec, and when stop
 identity or interrupt context is ambiguous. Diagnostics retain the stop packet.
+The window of a question to a routed wait's thread is an exception: the signal is
+delivered first (see **Wait decisions**).
 Ordinary sibling resumes leave parked threads stopped. A routed waiter can
 run to deliver another child's caught `SIGCHLD` before wake. Other signals
 can surface only after a fully stopped parent resumes, possibly at an unsafe
@@ -1231,8 +1233,8 @@ child back to its parent, which the kernel records as `CLD_CONTINUED` (6). When
 the handler call begins, the backend writes the child's real details into its
 `siginfo_t`: `CLD_EXITED`, `CLD_KILLED` or `CLD_DUMPED`, the PID, the user and
 the status. A call that covers several ends names one child: the last one, unless
-the kernel's own record of the signal names another. Programs must tolerate extra notifications and coalescing. The backend
-reads the thread's signal mask. If the thread blocks `SIGCHLD`, the wait is
+the kernel's own record of the signal names another. Programs must tolerate extra
+notifications and coalescing. The backend reads the thread's signal mask. If the thread blocks `SIGCHLD`, the wait is
 answered and the call is left to a thread that can take it. A call sent again after
 a loss can then come after the wait's answer. Otherwise the backend
 asks the waiting thread for its own Mach port and uses `__pthread_kill` to
