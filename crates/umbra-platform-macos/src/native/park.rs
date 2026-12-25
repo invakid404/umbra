@@ -904,8 +904,9 @@ pub(super) mod root_third {
     /// child's call, the second one's, the return. 7: done.
     static STEP: AtomicU8 = AtomicU8::new(0);
     /// The thread whose call Umbra answered itself, while that answer is queued.
-    /// In production it is the queue's only event, so it is delivered next here
-    /// too, ahead of the next entry or fault of either order.
+    /// In production it is the queue's only event, except behind a root exit put
+    /// off while a child's cleanup runs (#622). Here it is always delivered next,
+    /// ahead of the next entry or fault of either order.
     static REPLY: std::sync::Mutex<Option<ThreadId>> = std::sync::Mutex::new(None);
     /// The root's, the closing child's and the reading child's threads, each
     /// with the number of resumes asked for since its entry was delivered.

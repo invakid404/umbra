@@ -145,8 +145,11 @@ static void other(int index, const char *kind, int start, int pipe_fd) {
     } else if (!strcmp(kind, "list")) {
         int seen = 0;
         struct dirent *entry;
-        while ((entry = readdir(dir)))
+        while ((errno = 0, entry = readdir(dir)))
             seen += !strcmp(entry->d_name, "a") + 10 * !strcmp(entry->d_name, "b") + 100;
+        // NULL is the end of the listing only while errno is still 0.
+        e = errno;
+        rc = e ? -1 : 0;
         snprintf(text, sizeof text, "entries=%d", seen);
     } else if (!strcmp(kind, "readlink")) {
         rc = (int)readlink("link", b, sizeof b - 1);
@@ -215,10 +218,12 @@ static void pending(const char *shape, int folder) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "leaf")) return 5;
     CHECK(argc == 4);
-    alarm(50);
     self = argv[0];
     routed = !strcmp(argv[1], "routed");
-    char folder[1024], text[256], *rest, *kinds[MOST], name[64], line[128];
+    char folder[1024], text[256], *rest, *kinds[MOST], name[64], line[400];
+    // Nothing here bounds the time, so a run that hangs names its case first.
+    snprintf(line, sizeof line, "routed: case %s\n", argv[2]);
+    say(line);
     CHECK(strlcpy(folder, argv[3], sizeof folder) < sizeof folder && strrchr(folder, '/'));
     *strrchr(folder, '/') = 0;
     CHECK(!chdir(folder) && strlcpy(text, argv[2], sizeof text) < sizeof text);

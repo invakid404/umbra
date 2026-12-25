@@ -63,6 +63,16 @@ fn call_detail(operation: &FsOp, registers: &umbra_core::RegisterSet) -> String 
     }
 }
 
+/// The clock renewals and polls go by. A unit test can set it, so that a case
+/// about a deadline does not depend on how long its own steps take.
+fn clock_now() -> Instant {
+    #[cfg(test)]
+    if let Some(at) = tests::CLOCK.get() {
+        return at;
+    }
+    Instant::now()
+}
+
 fn renew_due(
     namespace: &mut dyn umbra_overlay::NamespaceSession,
     renew_at: &mut Option<Instant>,
@@ -71,7 +81,7 @@ fn renew_due(
     let (Some(deadline), Some(interval)) = (*renew_at, interval) else {
         return Ok(());
     };
-    let now = Instant::now();
+    let now = clock_now();
     if now >= deadline {
         #[cfg(feature = "descriptor-work")]
         umbra_overlay::descriptor_mark("renew");
@@ -258,7 +268,7 @@ impl Supervisor {
         self.service_renewal()?;
         let max_wait = self
             .renew_at
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .map(|deadline| deadline.saturating_duration_since(clock_now()))
             .unwrap_or(Duration::from_millis(100))
             .min(Duration::from_millis(100));
         if max_wait.as_micros() == 0 {
@@ -359,11 +369,13 @@ impl Supervisor {
     /// `next_event` polls only while its queue is empty and stops polling after
     /// the first stop that queued anything; a routed entry is the only event its
     /// stop queues; and `resume` of an emulated entry queues the matching exit
-    /// synchronously, without polling another process. So the exit is always the
-    /// next event. That is a property of that backend, not of the trait. A future
-    /// backend must re-establish it, and until it does this refuses -- the run
-    /// stops, fail-closed -- rather than tolerating an interleaving and sharing a
-    /// stale position.
+    /// synchronously, without polling another process. So the exit is the next
+    /// event, with one exception, read from source and not measured (#622): a
+    /// root exit put off while a child's cleanup runs stays queued and can come
+    /// first, and is refused here. The order is a property of that backend, not
+    /// of the trait. A future backend must re-establish it, and until it does
+    /// this refuses -- the run stops, fail-closed -- rather than tolerating an
+    /// interleaving and sharing a stale position.
     ///
     /// **What it checks.** While an effect is pending, exactly one may be, and
     /// the only admitted event is a `SyscallExit` naming the *thread* that owns
@@ -2959,8 +2971,9 @@ impl Supervisor {
             return self.resume_thread(thread);
         }
         let Some(id) = self.operations.remove(&thread) else {
-            // An exit for a call we never intercepted: nothing was rewritten, so
-            // the kernel result stands as-is.
+            // No operation was kept for this call: Umbra did not take it, or it
+            // was a routed check that `finish_entry` rewrote and resumed without
+            // an operation ID. Either way the kernel's result stands as it is.
             return self.resume_thread(thread);
         };
         #[cfg(feature = "descriptor-work")]
@@ -3290,6 +3303,25 @@ mod tests {
 
     include!("shutdown_journal_tests.rs");
     include!("readlink_tests.rs");
+
+    std::thread_local! {
+        /// What `clock_now` answers on this thread; `None` is the real clock.
+        pub(super) static CLOCK: std::cell::Cell<Option<Instant>> =
+            const { std::cell::Cell::new(None) };
+    }
+    /// Stops `clock_now` on this thread until it is dropped.
+    struct StoppedClock;
+    impl StoppedClock {
+        fn at(at: Instant) -> Self {
+            CLOCK.set(Some(at));
+            Self
+        }
+    }
+    impl Drop for StoppedClock {
+        fn drop(&mut self) {
+            CLOCK.set(None);
+        }
+    }
 
     struct Fake;
     impl TraceBackend for Fake {
@@ -3744,7 +3776,8 @@ mod tests {
     /// A platform, ABI and namespace with the overlay's one slot: resolving,
     /// binding or preparing while an operation is pending is refused, as the
     /// overlay does. Polls answer from a script, and resuming a call answered
-    /// here queues its return, as the macOS backend does. No step reads a clock.
+    /// here queues its return, as the macOS backend does. A `late` poll moves the
+    /// stopped clock on by its whole wait; no other step here uses a clock.
     #[derive(Clone)]
     struct OneSlot(Arc<std::sync::Mutex<OneSlotState>>);
     #[derive(Default)]
@@ -3753,7 +3786,7 @@ mod tests {
         log: Vec<String>,
         pending: Option<OperationId>,
         answered: bool,
-        /// The next poll uses up its whole wait before it answers.
+        /// The next poll logs its wait and uses all of it up before it answers.
         late: bool,
     }
     impl OneSlot {
@@ -3784,10 +3817,8 @@ mod tests {
         fn poll_event(&mut self, wait: std::time::Duration) -> Result<umbra_platform::EventPoll> {
             let mut state = self.0.lock().unwrap();
             if std::mem::take(&mut state.late) {
-                let end = Instant::now() + wait;
-                while Instant::now() < end {
-                    std::thread::yield_now();
-                }
+                state.log.push(format!("poll {wait:?}"));
+                CLOCK.set(Some(CLOCK.get().expect("a stopped clock") + wait));
             }
             Ok(state.polls.pop_front().expect("a poll"))
         }
@@ -4044,25 +4075,26 @@ mod tests {
     }
 
     /// #600: the renewal is so close that the poll which delivers the other
-    /// process's entry has only a short wait, and uses all of it. The check's
-    /// return comes later. Only the order of service is asserted, never a time.
+    /// process's entry has only a short wait, and uses all of it, so the renewal
+    /// is due before that entry is served. The check's return comes later. The
+    /// clock is stopped and only the poll moves it.
     #[test]
     fn held_stat_short_poll_before_a_renewal_changes_nothing() {
         use umbra_platform::EventPoll::Event;
         let (mut s, slot) = one_slot();
         drive(&mut s, &slot, vec![Event(check_entry(1))]);
-        s.renew_at = Some(Instant::now() + std::time::Duration::from_millis(1));
+        let start = Instant::now();
+        let _clock = StoppedClock::at(start);
+        s.renew_at = Some(start + Duration::from_millis(1));
         slot.0.lock().unwrap().late = true;
         drive(&mut s, &slot, vec![Event(close_entry(2))]);
         let polls = vec![Event(close_entry(3)), Event(call_return(1))];
         drive(&mut s, &slot, polls);
-        let mut log = slot.0.lock().unwrap().log.clone();
-        log.retain(|line| line != "renew");
-        let mut expected = vec!["resume 1".to_owned()];
+        let mut expected = vec!["resume 1".to_owned(), "poll 1ms".into(), "renew".into()];
         expected.extend(served(2));
         expected.extend(served(3));
         expected.push("resume 1".into());
-        assert_eq!(log, expected);
+        assert_eq!(slot.0.lock().unwrap().log, expected);
     }
 
     /// The check's own process ends before the check returns.

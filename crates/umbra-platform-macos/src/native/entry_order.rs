@@ -8,8 +8,10 @@
 //! 2. after the kernel has run it, the other calls in the asked order;
 //! 3. the pending call's return, once every other answer is acknowledged.
 //!
-//! An answer Umbra gives itself is always next, as in production. A call other
-//! than the announced one ends the control with "precondition not met", so a
+//! An answer Umbra gives itself is delivered first, wherever it is in the queue.
+//! In production it is the only event queued, except behind a root exit put off
+//! while a child's cleanup runs (#622); this control does not show that order. A
+//! call other than the announced one ends the control with "precondition not met", so a
 //! wrong setup is never read as a wrong answer. No step reads a clock.
 #![cfg(feature = "test-park-order")]
 use super::*;

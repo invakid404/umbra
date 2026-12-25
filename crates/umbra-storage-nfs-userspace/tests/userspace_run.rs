@@ -20993,15 +20993,28 @@ handler_tests! {
     routed_park_nest_open_free: "nest_open_free", None;
 }
 
+/// Every line the fixture printed that starts with `prefix`, sorted, repeats
+/// kept. Each is one write, so a line of another process can only stand before it.
+#[cfg(feature = "test-routed-park")]
+fn printed(log: &str, prefix: &str) -> Vec<String> {
+    let mut lines: Vec<_> = log
+        .lines()
+        .filter_map(|l| l.find(prefix).map(|at| l[at..].to_owned()))
+        .collect();
+    lines.sort();
+    lines
+}
+
 /// A child's rewritten path stat or access check stops at its entry, its
 /// parent then stops at an entry of its own, and only after that does the
 /// child's return arrive
 /// (#520). The parent's call is served as if nothing were pending (#608). An
 /// answered case prints the native run's lines exactly (in either order), with
 /// one reap and ECHILD after it. An ended case stops with `refusal` at the
-/// child's return: the child prints no answer, and the parent's call has been
-/// handled by then, so its line may be there. Neither the host's workspace nor
-/// the store changes.
+/// child's return: the child prints no answer. The parent was released from its
+/// entry by then, but the run can stop before it prints, so its line is absent
+/// or is the native one, once. Neither the host's workspace nor the store
+/// changes.
 #[cfg(feature = "test-routed-park")]
 fn stat_order_pair(case: &str, refusal: Option<&str>) {
     let (host, port) = fixture().expect("routed stat order needs the NFS fixture");
@@ -21025,12 +21038,7 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
             "precondition not met: the native existence check did not answer 0"
         );
     }
-    let answers = |log: &str| {
-        log.lines()
-            .filter(|l| l.starts_with("routed: stat_order "))
-            .map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>()
-    };
+    let answers = |log: &str| printed(log, "routed: stat_order ");
     let native_answers = answers(&control);
     assert_eq!(native_answers.len(), 3);
     assert_no_nfs_mount(&host, port, &[root], "before");
@@ -21117,12 +21125,16 @@ fn stat_order_pair(case: &str, refusal: Option<&str>) {
         // it, which the control has already printed. The others never get there.
         let asked = usize::from(case.ends_with("_signal"));
         assert_eq!(log.matches(child_release).count(), asked, "{child_release}");
-        for answer in ["routed: stat_order child ", "routed: stat_order case="] {
-            assert!(
-                !log.contains(answer),
-                "answered after the refusal: {answer}"
-            );
-        }
+        let parent = native_answers
+            .iter()
+            .filter(|l| l.starts_with("routed: stat_order parent "));
+        let parent: Vec<_> = parent.cloned().collect();
+        assert_eq!(parent.len(), 1);
+        let seen = answers(log);
+        assert!(
+            seen.is_empty() || seen == parent,
+            "only the parent's native answer, once: {seen:?}"
+        );
         return;
     }
     // Each thread is released once: the parent from its entry while the
@@ -21220,7 +21232,10 @@ stat_order_tests! {
 /// then the close (`root_third_reverse*`) (#601). The platform forces that
 /// order. Each child's call is served when it arrives (#608). An answered case
 /// prints the native run's lines, each once. The made-up signal ends the run at
-/// the check's return: the check has no answer, the children's stand.
+/// the check's return: the check has no answer. Umbra has answered both children
+/// by then: the platform prints each one's release from its return before it
+/// delivers the signal. The run can stop before a child prints, so each child's
+/// line is absent or is the native one, once.
 #[cfg(feature = "test-routed-park")]
 fn root_third(case: &str, refusal: Option<&str>) {
     let (host, port) = fixture().expect("routed root third needs the NFS fixture");
@@ -21233,15 +21248,7 @@ fn root_third(case: &str, refusal: Option<&str>) {
         std::fs::write(folder.join("seed.txt"), b"seed\n").unwrap();
         std::fs::write(folder.join("check.txt"), b"check\n").unwrap();
     }
-    let answers = |log: &str| {
-        let mut lines: Vec<_> = log
-            .lines()
-            .filter(|l| l.starts_with("routed: root_third "))
-            .map(str::to_owned)
-            .collect();
-        lines.sort();
-        lines
-    };
+    let answers = |log: &str| printed(log, "routed: root_third ");
     let native = Command::new(&prog)
         .args(["native", case])
         .arg(root.join("control"))
@@ -21317,10 +21324,11 @@ fn root_third(case: &str, refusal: Option<&str>) {
         assert!(log.lines().any(|l| l.contains(reason)), "{reason}");
         assert_eq!(run.status, Some(1));
         let seen = answers(log);
+        let once = seen.windows(2).all(|pair| pair[0] != pair[1]);
+        let children = [&expected[1], &expected[3]];
         assert!(
-            seen.iter()
-                .all(|line| expected[1..].contains(line) && !line.ends_with(" done")),
-            "answered after the refusal: {seen:?}"
+            once && seen.iter().all(|line| children.contains(&line)),
+            "only the children's native answers, each once: {seen:?}"
         );
     } else {
         assert_eq!(run.status, Some(0));
@@ -21372,7 +21380,9 @@ root_third_tests! {
 /// see `experiments/fixtures/routed-entries.c`: one more process per kind, all
 /// answered, printed and acknowledged before the pending call's return is
 /// delivered. `native/entry_order.rs` forces that order and checks each caller,
-/// its call and the pending call's arguments.
+/// its call and the pending call's arguments. It delivers an answer Umbra gives
+/// itself first, wherever that is in the queue, so these cases do not show which
+/// event production picks when an older one is queued (#622).
 #[cfg(feature = "test-routed-park")]
 fn entries(case: &str) {
     let (host, port) = fixture().expect("routed entries need the NFS fixture");
@@ -21517,6 +21527,8 @@ fn entries(case: &str) {
     }
     expected.sort();
 
+    // Printed before each run: a run that hangs prints nothing after it.
+    eprintln!("\nrouted: native {case} starts");
     let control = root.join("control");
     tree(&control);
     let native = Command::new(&prog)
@@ -21535,6 +21547,7 @@ fn entries(case: &str) {
     tree(&workspace);
     let before = snapshot(&workspace.canonicalize().unwrap());
     assert_no_nfs_mount(&host, port, &[root], "before");
+    eprintln!("routed: supervised {case} starts");
     let run = launch_seeded(root, &host, port, &prog, &["routed", case], &[]);
     let log = &run.stderr;
     for line in log.lines() {
