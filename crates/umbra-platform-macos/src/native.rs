@@ -1,5 +1,6 @@
 //! Thread-affine debugger controller. Unsafe code is limited to owned Mach rights,
 //! local libSystem calls and bounded remote memory copies.
+mod entry_order;
 mod park;
 mod script;
 use crate::{
@@ -8463,6 +8464,8 @@ impl TraceBackend for MacosTraceBackend {
                 }
                 !hold_root || !matches!(event, TraceEvent::Exit { task, .. } if Some(*task) == root)
             });
+            #[cfg(feature = "test-park-order")]
+            let deliver = entry_order::pick(self).unwrap_or(deliver);
             if let Some(index) = deliver {
                 #[cfg(feature = "test-park-order")]
                 if let Some(poll) = park::stat_order::delivered(self, index, root)? {

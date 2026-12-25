@@ -36,45 +36,6 @@ struct TaskMemory<'a> {
     interval: Option<Duration>,
 }
 
-/// A second process's routed entry, of any call, held at the overlay binding
-/// while another process's rewritten path stat (#520) or existence check
-/// (#597) still waits for its kernel return, or its fstatfs on a routed
-/// descriptor held before the filesystem query.
-/// Its handling resumes from that binding (or that query), once, after the
-/// first call's matching return has been handled. While it waits, one more
-/// entry may be kept behind it; see [`ThirdEntry`].
-pub(super) struct HeldStat {
-    task: TaskId,
-    thread: ThreadId,
-    registers: umbra_core::RegisterSet,
-    operation: FsOp,
-    context: ProcessContext,
-    /// `None` for a held fstatfs, which resumes in the filesystem query.
-    routing: Option<umbra_core::RoutedRequest>,
-    mutation: bool,
-    stat_buffer: Option<umbra_core::RoutedInput<umbra_core::IoBuffer>>,
-    /// The bound of the poll that delivered the held entry, never extended.
-    /// It limits only how long the hold waits to accept the matching return;
-    /// handling that return and the held call afterwards is not timed by it.
-    end: Instant,
-}
-
-/// One more entry that arrived while a call was held behind the root process's
-/// existence check (#601), in one of the two measured orders: a second
-/// process's close through the interposer is held and a third process's
-/// fstat64 arrives, or the fstat64 is held and the close arrives. No other
-/// caller or call is kept.
-/// It is kept as it arrived, not decoded. The held call's own operation is
-/// pending once that call resumes, so this entry is handled, through the
-/// ordinary entry path, only after the held call's return.
-pub(super) struct ThirdEntry {
-    task: TaskId,
-    thread: ThreadId,
-    registers: umbra_core::RegisterSet,
-    /// The held call's process and thread.
-    after: (TaskId, ThreadId),
-}
-
 /// A call's number for refusal messages; a call through the interposer's trap
 /// is named by its interposer operation.
 fn call_name(registers: &umbra_core::RegisterSet) -> String {
@@ -82,16 +43,6 @@ fn call_name(registers: &umbra_core::RegisterSet) -> String {
         (Some(0x554d_4252), Some(operation)) => format!("interposer operation {operation}"),
         (Some(number), _) => number.to_string(),
         _ => "unknown".to_owned(),
-    }
-}
-
-/// The two calls of the measured third-entry orders (#601): a close through the
-/// interposer (its operation 4) and fstat64.
-fn measured_call(registers: &umbra_core::RegisterSet) -> Option<&'static str> {
-    match (darwin_word(registers, 16), darwin_word(registers, 0)) {
-        (Some(umbra_platform::INTERPOSE_TRAP), Some(4)) => Some("close"),
-        (Some(339), _) => Some("fstat64"),
-        _ => None,
     }
 }
 
@@ -112,14 +63,14 @@ fn call_detail(operation: &FsOp, registers: &umbra_core::RegisterSet) -> String 
     }
 }
 
-/// A run that ends while a call is held. The wording is the same when the
-/// pending call is an existence check rather than a stat (#597).
-fn held_refusal(reason: &str) -> UmbraError {
-    error(
-        ErrorKind::InvalidState,
-        "pending stat",
-        format!("{reason} while a held call waits for another process's stat return"),
-    )
+/// The clock renewals and polls go by. A unit test can set it, so that a case
+/// about a deadline does not depend on how long its own steps take.
+fn clock_now() -> Instant {
+    #[cfg(test)]
+    if let Some(at) = tests::CLOCK.get() {
+        return at;
+    }
+    Instant::now()
 }
 
 fn renew_due(
@@ -130,7 +81,7 @@ fn renew_due(
     let (Some(deadline), Some(interval)) = (*renew_at, interval) else {
         return Ok(());
     };
-    let now = Instant::now();
+    let now = clock_now();
     if now >= deadline {
         #[cfg(feature = "descriptor-work")]
         umbra_overlay::descriptor_mark("renew");
@@ -310,40 +261,22 @@ impl Supervisor {
                 "run is poisoned; no further events may be serviced",
             ));
         }
-        let result = self.poll_once();
-        // Neither a held call nor the entry kept behind it is answered after a
-        // failure: one while either waits ends the run exactly as a failed
-        // event does.
-        if result.is_err() {
-            let held = self.held_stat.take().is_some();
-            let third = self.third_entry.take().is_some();
-            if (held || third) && !self.poisoned {
-                self.fail_event();
-            }
-        }
-        result
+        self.poll_once()
     }
 
     fn poll_once(&mut self) -> Result<()> {
         self.service_renewal()?;
-        let mut max_wait = self
+        let max_wait = self
             .renew_at
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .map(|deadline| deadline.saturating_duration_since(clock_now()))
             .unwrap_or(Duration::from_millis(100))
             .min(Duration::from_millis(100));
-        if let Some(held) = &self.held_stat {
-            max_wait = max_wait.min(held.end.saturating_duration_since(Instant::now()));
-            if max_wait.as_micros() == 0 {
-                return Err(held_refusal("bound expired"));
-            }
-        }
         if max_wait.as_micros() == 0 {
             if !max_wait.is_zero() {
                 std::thread::sleep(max_wait);
             }
             return self.service_renewal();
         }
-        self.poll_end = Some(Instant::now() + max_wait);
         let event = self
             .platform
             .control
@@ -359,23 +292,15 @@ impl Supervisor {
             })?;
         match event {
             umbra_platform::EventPoll::Event(event) => self.handle_event(event),
-            umbra_platform::EventPoll::Idle
-                if self.held_stat.is_some() || self.third_entry.is_some() =>
-            {
-                self.service_renewal()?;
-                Err(held_refusal("idle"))
-            }
             umbra_platform::EventPoll::Idle => self.service_renewal(),
         }
     }
 
-    /// Dispatch one event and issue at most one resume for it, except that the
-    /// matching return of a held call's owner also resumes the held call, and
-    /// the held call's own return also handles the entry kept behind it (#601).
+    /// Dispatch one event and issue at most one resume for it.
     pub fn handle_event(&mut self, event: TraceEvent) -> Result<()> {
         #[cfg(feature = "descriptor-work")]
         umbra_overlay::descriptor_mark("event");
-        let result = self.service_renewal().and_then(|()| self.ordered(event));
+        let result = self.service_renewal().and_then(|()| self.dispatch(event));
         #[cfg(feature = "descriptor-work")]
         umbra_overlay::descriptor_mark("event-end");
         if result.is_err() {
@@ -385,7 +310,6 @@ impl Supervisor {
     }
 
     fn fail_event(&mut self) {
-        self.third_entry = None;
         self.filesystem_queries.clear();
         self.native_admission.slot = crate::native_admission::Slot::Closing;
         self.native_admission.held.clear();
@@ -394,11 +318,12 @@ impl Supervisor {
     }
 
     /// When the overlay refuses a routed entry because another operation is
-    /// still pending, name both calls, whether they come from different
-    /// processes and why the entry was not held (#520). `early` marks the
-    /// overlay checks that run before the hold can be considered (getcwd,
-    /// directory-listing duplication, shared-mapping registration); fstatfs
-    /// on a routed descriptor is held like a binding entry, so it is not one.
+    /// still pending, name both calls and whether they come from different
+    /// processes (#520). Such an operation is one Umbra answers itself, between
+    /// its intent and its commit, and the macOS backend delivers its return
+    /// next, with the one exception `admit_during_routed_effect` explains
+    /// (#622); a check the kernel answers is never one (#608). This says what
+    /// was seen if a backend ever delivers an entry in between.
     /// Only runs with routed storage and NFS persistence get the detail; the
     /// refusal itself is unchanged.
     fn name_pending_pair(
@@ -406,7 +331,6 @@ impl Supervisor {
         mut refusal: UmbraError,
         task: TaskId,
         registers: &umbra_core::RegisterSet,
-        early: bool,
     ) -> UmbraError {
         if !self.budget.as_ref().is_some_and(|b| b.routed_chdir) {
             return refusal;
@@ -421,247 +345,13 @@ impl Supervisor {
             } else {
                 "different processes"
             };
-            let rule = if early {
-                "before the hold"
-            } else {
-                self.hold_check(task).err().unwrap_or("held")
-            };
             refusal.context = format!(
-                "{}; pending call {call}, new entry call {}, {processes}; outside the held case: {rule}",
+                "{}; pending call {call}, new entry call {}, {processes}",
                 refusal.context,
                 call_name(registers)
             );
         }
         refusal
-    }
-
-    /// The pending calls a hold may wait behind, neither one a mutation, in a
-    /// run with routed storage and NFS persistence:
-    /// - fstatat64(AT_FDCWD, path, buf, flags) with flags 0 or
-    ///   AT_SYMLINK_NOFOLLOW (0x20) (#520);
-    /// - the existence check faccessat(AT_FDCWD, path, F_OK, flags) with
-    ///   flags AT_EACCESS | AT_SYMLINK_NOFOLLOW (0x30) (#597).
-    ///
-    /// Each shape was measured in routed Codex runs; any other mask, flags or
-    /// directory argument stays outside. Its caller also requires a kernel
-    /// rewrite and no descriptor effect. Local development with interposition
-    /// also has a descriptor floor, so the floor alone is not enough. A wider pending
-    /// case (any stat, any directory argument and flags) ended a routed Codex
-    /// run earlier, at a refusal that was not reproduced, so it was
-    /// withdrawn; a stat relative to a directory descriptor stays outside.
-    fn measured_stat(
-        &self,
-        mutation: bool,
-        operation: &FsOp,
-        registers: &umbra_core::RegisterSet,
-    ) -> bool {
-        self.budget.as_ref().is_some_and(|b| b.routed_chdir)
-            && !mutation
-            && match operation {
-                FsOp::Stat {
-                    dir: umbra_core::DirRef::Cwd,
-                    ..
-                } => {
-                    darwin_word(registers, 16) == Some(470)
-                        && matches!(darwin_word(registers, 3), Some(0 | 0x20))
-                }
-                FsOp::Access {
-                    dir: umbra_core::DirRef::Cwd,
-                    mode,
-                    ..
-                } => {
-                    !(mode.read || mode.write || mode.execute)
-                        && darwin_word(registers, 16) == Some(466)
-                        && darwin_word(registers, 3) == Some(0x30)
-                }
-                _ => false,
-            }
-    }
-
-    /// The bound to hold an entry from `task` to (#520), if it is held:
-    /// another process's measured stat or existence check still waits for its
-    /// kernel return, with no routed descriptor effect in flight. The entry's
-    /// call does not matter; it would otherwise meet the overlay's pending-operation
-    /// refusal at the binding.
-    fn hold_end(&self, task: TaskId) -> Option<Instant> {
-        self.hold_check(task).ok()
-    }
-
-    /// [`Self::hold_end`], or the rule that keeps the entry from being held.
-    fn hold_check(&self, task: TaskId) -> std::result::Result<Instant, &'static str> {
-        const OTHER: &str = "the pending call is not the measured stat";
-        let Some((owner, owner_thread, id, access)) = self.stat_owner else {
-            return Err(OTHER);
-        };
-        if self.operations.get(&owner_thread) != Some(&id) {
-            return Err(OTHER);
-        }
-        // Behind an access check, an entry that is not held keeps the
-        // refusal it met before any access check could own a hold (#597).
-        let rule = |rule| if access { OTHER } else { rule };
-        if owner == task {
-            return Err(rule("same process"));
-        }
-        if !self.routed.is_empty() {
-            return Err(rule("a descriptor effect is in flight"));
-        }
-        self.poll_end.ok_or(rule("no poll bound"))
-    }
-
-    /// The refusal of an entry that arrives while another one waits (#601). It
-    /// names the pending call and whether the root process made it, the waiting
-    /// entry's call and the new one's, and whether the new one's process is one
-    /// of theirs.
-    fn third_refusal(
-        &self,
-        pending: TaskId,
-        held: (TaskId, &umbra_core::RegisterSet),
-        new: (TaskId, &umbra_core::RegisterSet),
-    ) -> UmbraError {
-        let call = match &self.pending_call {
-            Some((task, _, _, call)) if *task == pending => call.as_str(),
-            _ => "unknown",
-        };
-        let owner = if self.state.processes.root == Some(ProcessHandle(pending)) {
-            "the root process"
-        } else {
-            "a child process"
-        };
-        let process = match new.0 {
-            task if task == pending => "the pending call's process",
-            task if task == held.0 => "the held call's process",
-            _ => "another process",
-        };
-        let mut refusal = held_refusal("third entry");
-        refusal.context.push_str(&format!(
-            "; pending call {call} from {owner}, held call {}, new call {} from {process}",
-            call_name(held.1),
-            call_name(new.1),
-        ));
-        refusal
-    }
-
-    /// Dispatch `event`. While a call is held, accept only the matching
-    /// return of the stat or existence check it waits for, then resume the
-    /// held call's handling once. One further entry is kept, only in the
-    /// two measured orders of [`ThirdEntry`] (#601), and handled once the held
-    /// call's own return has been. Anything else ends the run.
-    fn ordered(&mut self, event: TraceEvent) -> Result<()> {
-        let Some(held) = self.held_stat.take() else {
-            let third = self.third_entry.take();
-            if let Some(third) = &third {
-                match &event {
-                    TraceEvent::SyscallExit { task, thread, .. }
-                        if (*task, *thread) == third.after => {}
-                    TraceEvent::SyscallExit { .. } => return Err(held_refusal("wrong return")),
-                    TraceEvent::SyscallEntry {
-                        task, registers, ..
-                    } => {
-                        return Err(self.third_refusal(
-                            third.after.0,
-                            (third.task, &third.registers),
-                            (*task, registers),
-                        ))
-                    }
-                    TraceEvent::Signal { .. } => return Err(held_refusal("signal")),
-                    _ => return Err(held_refusal("other event")),
-                }
-            }
-            if let (Some(owner), TraceEvent::SyscallExit { task, thread, .. }) =
-                (self.stat_owner, &event)
-            {
-                if (owner.0, owner.1) == (*task, *thread) {
-                    self.stat_owner = None;
-                }
-            }
-            self.dispatch(event)?;
-            let Some(third) = third else { return Ok(()) };
-            self.service_renewal()?;
-            if self.platform.control.registers(third.thread)? != third.registers {
-                return Err(held_refusal("changed stop"));
-            }
-            return self.dispatch(TraceEvent::SyscallEntry {
-                task: third.task,
-                thread: third.thread,
-                registers: third.registers,
-            });
-        };
-        let (task, thread, id, access) = self
-            .stat_owner
-            .take()
-            .ok_or_else(|| held_refusal("missing owner"))?;
-        match &event {
-            TraceEvent::SyscallExit {
-                task: t, thread: u, ..
-            } if (*t, *u) == (task, thread) && self.operations.get(&thread) == Some(&id) => {}
-            TraceEvent::SyscallExit { .. } => return Err(held_refusal("wrong return")),
-            TraceEvent::SyscallEntry {
-                task: t,
-                thread: u,
-                registers,
-            } if access
-                && self.state.processes.root == Some(ProcessHandle(task))
-                && self.third_entry.is_none()
-                && *t != task
-                && *t != held.task
-                && matches!(
-                    (measured_call(&held.registers), measured_call(registers)),
-                    (Some("close"), Some("fstat64")) | (Some("fstat64"), Some("close"))
-                ) =>
-            {
-                self.third_entry = Some(ThirdEntry {
-                    task: *t,
-                    thread: *u,
-                    registers: registers.clone(),
-                    after: (held.task, held.thread),
-                });
-                self.stat_owner = Some((task, thread, id, access));
-                self.held_stat = Some(held);
-                return Ok(());
-            }
-            TraceEvent::SyscallEntry {
-                task: t, registers, ..
-            } => {
-                return Err(self.third_refusal(task, (held.task, &held.registers), (*t, registers)))
-            }
-            TraceEvent::Signal { .. } => return Err(held_refusal("signal")),
-            _ => return Err(held_refusal("other event")),
-        }
-        if Instant::now() >= held.end {
-            return Err(held_refusal("bound expired"));
-        }
-        let still_stopped = self
-            .process(held.task)?
-            .threads
-            .get(&held.thread)
-            .and_then(|record| record.stop_reason)
-            == Some(StopReason::SyscallEntry);
-        if !still_stopped || self.platform.control.registers(held.thread)? != held.registers {
-            return Err(held_refusal("changed stop"));
-        }
-        self.dispatch(event)?;
-        self.service_renewal()?;
-        let Some(routing) = held.routing else {
-            let mut registers = held.registers;
-            return self.filesystem_query(
-                held.task,
-                held.thread,
-                &mut registers,
-                &held.context,
-                &held.operation,
-            );
-        };
-        self.namespace.set_routed_request(routing)?;
-        self.finish_entry(
-            held.task,
-            held.thread,
-            held.registers,
-            held.operation,
-            held.context,
-            held.mutation,
-            true,
-            held.stat_buffer,
-        )
     }
 
     /// Refuse any event that would interleave with a routed operation in flight.
@@ -680,11 +370,13 @@ impl Supervisor {
     /// `next_event` polls only while its queue is empty and stops polling after
     /// the first stop that queued anything; a routed entry is the only event its
     /// stop queues; and `resume` of an emulated entry queues the matching exit
-    /// synchronously, without polling another process. So the exit is always the
-    /// next event. That is a property of that backend, not of the trait. A future
-    /// backend must re-establish it, and until it does this refuses -- the run
-    /// stops, fail-closed -- rather than tolerating an interleaving and sharing a
-    /// stale position.
+    /// synchronously, without polling another process. So the exit is the next
+    /// event, with one exception, read from source and not measured (#622): a
+    /// root exit put off while a child's cleanup runs stays queued and can come
+    /// first, and is refused here. The order is a property of that backend, not
+    /// of the trait. A future backend must re-establish it, and until it does
+    /// this refuses -- the run stops, fail-closed -- rather than tolerating an
+    /// interleaving and sharing a stale position.
     ///
     /// **What it checks.** While an effect is pending, exactly one may be, and
     /// the only admitted event is a `SyscallExit` naming the *thread* that owns
@@ -700,11 +392,40 @@ impl Supervisor {
         {
             return Ok(());
         }
-        Err(error(
+        let (task, seen) = match event {
+            TraceEvent::SyscallEntry {
+                task, registers, ..
+            } => (*task, format!("entry call {}", call_name(registers))),
+            TraceEvent::SyscallExit { task, .. } => (*task, "return of another call".to_owned()),
+            TraceEvent::Signal { task, signal, .. } => (*task, format!("signal {signal}")),
+            TraceEvent::Exit { task, .. } => (*task, "process end".to_owned()),
+            TraceEvent::Child { parent, .. } => (*parent, "process start".to_owned()),
+            other => {
+                return Err(self.between_entry_and_exit(owner, &format!("{other:?}")));
+            }
+        };
+        let seen = format!("{seen} from process {}", task.0.native_id);
+        Err(self.between_entry_and_exit(owner, &seen))
+    }
+
+    /// The refusal names what arrived and the call in flight. The call's effect
+    /// on its descriptor is not applied yet, so an answer to the new event could
+    /// use the old position or an entry that is about to go.
+    fn between_entry_and_exit(&self, owner: &ThreadId, seen: &str) -> UmbraError {
+        let call = match &self.pending_call {
+            Some((task, thread, _, call)) if thread == owner => {
+                format!("call {call} of process {}", task.0.native_id)
+            }
+            _ => format!("a call of thread {}", owner.0.native_id),
+        };
+        error(
             ErrorKind::InvalidState,
             "supervisor.routing",
-            "an event arrived between a routed operation's entry and its exit",
-        ))
+            format!(
+                "an event arrived between a routed operation's entry and its exit: \
+                 {seen}, while {call} has not applied its descriptor effect"
+            ),
+        )
     }
 
     fn dispatch(&mut self, event: TraceEvent) -> Result<()> {
@@ -1303,9 +1024,7 @@ impl Supervisor {
                             source,
                             target,
                         )
-                        .map_err(|refusal| {
-                            self.name_pending_pair(refusal, task, &registers, true)
-                        })?;
+                        .map_err(|refusal| self.name_pending_pair(refusal, task, &registers))?;
                 }
                 if old.is_some() {
                     self.ofds.release((task, target)).map_err(ofd_error)?;
@@ -1332,9 +1051,7 @@ impl Supervisor {
                     let size = self
                         .namespace
                         .register_host_mapping(&state, (flags, prot) == (1, 1), offset, length)
-                        .map_err(|refusal| {
-                            self.name_pending_pair(refusal, task, &registers, true)
-                        })?;
+                        .map_err(|refusal| self.name_pending_pair(refusal, task, &registers))?;
                     let path = state.logical_path.ok_or_else(|| {
                         error(ErrorKind::InvalidState, "mmap", "missing mapped path")
                     })?;
@@ -1818,7 +1535,7 @@ impl Supervisor {
                 let result = match self
                     .namespace
                     .query_routed_cwd(&context, routing)
-                    .map_err(|refusal| self.name_pending_pair(refusal, task, &registers, true))?
+                    .map_err(|refusal| self.name_pending_pair(refusal, task, &registers))?
                 {
                     ResolvedAction::Deny(errno) => {
                         return self.deny_to_tracee(thread, &mut registers, errno);
@@ -1854,30 +1571,9 @@ impl Supervisor {
                 self.platform.control.set_registers(thread, &registers)?;
                 return self.resume_thread(thread);
             }
-            // Another process's rewritten path stat or existence check still
-            // waits for its kernel return, so the binding below would be
-            // refused. Hold this entry, whatever its call, until that return
-            // instead (#520, #597); any other pending operation meets the binding's refusal as before.
-            if let Some(end) = self.hold_end(task) {
-                if Instant::now() >= end {
-                    return Err(held_refusal("bound expired"));
-                }
-                self.held_stat = Some(HeldStat {
-                    task,
-                    thread,
-                    registers,
-                    operation,
-                    context,
-                    routing: Some(routing),
-                    mutation,
-                    stat_buffer,
-                    end,
-                });
-                return Ok(());
-            }
             self.namespace
                 .set_routed_request(routing)
-                .map_err(|refusal| self.name_pending_pair(refusal, task, &registers, false))?;
+                .map_err(|refusal| self.name_pending_pair(refusal, task, &registers))?;
         }
         self.finish_entry(
             task,
@@ -2084,6 +1780,16 @@ impl Supervisor {
             }
             return self.native_operand(task, thread, registers, physical);
         }
+        // A routed run's changes go to its store, never to the base, and a
+        // rewrite there names a base object. The kernel's answer therefore
+        // needs no transaction: nothing is kept until its return, and other
+        // processes' calls are served meanwhile.
+        if let ResolvedAction::Rewrite(physical) = &action {
+            if !mutation && self.budget.as_ref().is_some_and(|b| b.routed_chdir) {
+                self.apply_rewrite(task, thread, &mut registers, physical, &operation)?;
+                return self.resume_thread(thread);
+            }
+        }
         let id = OperationId(Uuid::new_v4());
         self.service_renewal()?;
         let prepared = self.namespace.prepare(id, &action)?;
@@ -2132,15 +1838,6 @@ impl Supervisor {
                 "native operation reached namespace preparation",
             )),
             ResolvedAction::Rewrite(physical) => {
-                // Only a measured stat or existence check with no descriptor
-                // effect can own a held call; the kernel answers it.
-                if routed
-                    && self.routed.is_empty()
-                    && self.measured_stat(mutation, &operation, &registers)
-                {
-                    let access = matches!(operation, FsOp::Access { .. });
-                    self.stat_owner = Some((task, thread, id, access));
-                }
                 self.apply_rewrite(task, thread, &mut registers, physical, &operation)?;
                 self.resume_thread(thread)
             }
@@ -2631,27 +2328,6 @@ impl Supervisor {
                 let Some(binding) = state.filesystem.clone() else {
                     return self.deny_to_tracee(thread, registers, umbra_core::Errno(45));
                 };
-                // Another process's measured stat or existence check still
-                // waits for its kernel return, so the query below would be
-                // refused. Hold this fstatfs until that return, as the
-                // binding holds other entries (#520).
-                if let Some(end) = self.hold_end(task) {
-                    if Instant::now() >= end {
-                        return Err(held_refusal("bound expired"));
-                    }
-                    self.held_stat = Some(HeldStat {
-                        task,
-                        thread,
-                        registers: registers.clone(),
-                        operation: operation.clone(),
-                        context: context.clone(),
-                        routing: None,
-                        mutation: false,
-                        stat_buffer: None,
-                        end,
-                    });
-                    return Ok(());
-                }
                 binding
             }
             _ => umbra_core::FilesystemBinding::overlay(self.state.run_id),
@@ -2695,12 +2371,8 @@ impl Supervisor {
         let reply = match self
             .namespace
             .filesystem_metadata(context, operation, token.clone())
-            .map_err(|refusal| {
-                // An fstatfs is considered for the hold, so its refusal names
-                // the hold's rule (#520).
-                let early = !matches!(operation, FsOp::FstatFs { .. });
-                self.name_pending_pair(refusal, task, registers, early)
-            })? {
+            .map_err(|refusal| self.name_pending_pair(refusal, task, registers))?
+        {
             Ok(reply) => reply,
             Err(errno) => {
                 self.filesystem_queries.clear();
@@ -3300,8 +2972,9 @@ impl Supervisor {
             return self.resume_thread(thread);
         }
         let Some(id) = self.operations.remove(&thread) else {
-            // An exit for a call we never intercepted: nothing was rewritten, so
-            // the kernel result stands as-is.
+            // No operation was kept for this call: Umbra did not take it, or it
+            // was a routed check that `finish_entry` rewrote and resumed without
+            // an operation ID. Either way the kernel's result stands as it is.
             return self.resume_thread(thread);
         };
         #[cfg(feature = "descriptor-work")]
@@ -3631,6 +3304,25 @@ mod tests {
 
     include!("shutdown_journal_tests.rs");
     include!("readlink_tests.rs");
+
+    std::thread_local! {
+        /// What `clock_now` answers on this thread; `None` is the real clock.
+        pub(super) static CLOCK: std::cell::Cell<Option<Instant>> =
+            const { std::cell::Cell::new(None) };
+    }
+    /// Stops `clock_now` on this thread until it is dropped.
+    struct StoppedClock;
+    impl StoppedClock {
+        fn at(at: Instant) -> Self {
+            CLOCK.set(Some(at));
+            Self
+        }
+    }
+    impl Drop for StoppedClock {
+        fn drop(&mut self) {
+            CLOCK.set(None);
+        }
+    }
 
     struct Fake;
     impl TraceBackend for Fake {
@@ -4053,230 +3745,11 @@ mod tests {
         s
     }
 
-    /// A platform whose only working calls are register reads, returning a
-    /// fixed set, and resumes. Polls stay unreachable.
-    struct ReadsRegisters(RegisterSet);
-    impl TraceBackend for ReadsRegisters {
-        fn prepare_spawn_directories(&mut self, _: umbra_core::SpawnDirectories) -> Result<()> {
-            unreachable!()
-        }
-        fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
-            unreachable!()
-        }
-        fn next_event(&mut self) -> Result<TraceEvent> {
-            unreachable!()
-        }
-        fn poll_event(&mut self, _: std::time::Duration) -> Result<umbra_platform::EventPoll> {
-            unreachable!()
-        }
-        fn read_memory(&mut self, _: TaskId, _: u64, _: &mut [u8]) -> Result<()> {
-            unreachable!()
-        }
-        fn write_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
-            unreachable!()
-        }
-        fn copyout_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
-            unreachable!()
-        }
-        fn registers(&mut self, _: ThreadId) -> Result<RegisterSet> {
-            Ok(self.0.clone())
-        }
-        fn set_registers(&mut self, _: ThreadId, _: &RegisterSet) -> Result<()> {
-            unreachable!()
-        }
-        fn resume(&mut self, _: ResumeCommand) -> Result<()> {
-            Ok(())
-        }
-    }
-    impl TraceControl for ReadsRegisters {
-        fn capabilities(&self) -> PlatformCapabilities {
-            PlatformCapabilities::default()
-        }
-        fn quiesce(&mut self, _: ProcessHandle) -> Result<QuiescedTree> {
-            unreachable!()
-        }
-        fn terminate(&mut self, _: ProcessHandle, _: TerminationPolicy) -> Result<()> {
-            Ok(())
-        }
-    }
-
     fn stat_registers(number: u64, flags: u64) -> RegisterSet {
         let mut bytes = vec![0; 272];
         bytes[16 * 8..17 * 8].copy_from_slice(&number.to_le_bytes());
         bytes[3 * 8..4 * 8].copy_from_slice(&flags.to_le_bytes());
         RegisterSet::new(Architecture::Aarch64, bytes).unwrap()
-    }
-
-    fn stat_at(dir: DirRef) -> FsOp {
-        FsOp::Stat {
-            dir,
-            path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
-            follow: true,
-        }
-    }
-
-    /// Task 1's thread owns a pending stat; task 2's thread is held behind it
-    /// with `end` as its bound and stopped at a call entry.
-    fn held_stat(end: Instant) -> (Supervisor, ThreadId, OperationId) {
-        let mut s = supervisor();
-        s.track_process(task(2), Some(task(1)));
-        let (owner, held) = (ThreadId(task(1).0), ThreadId(task(2).0));
-        s.process_mut(task(2)).unwrap().threads.insert(
-            held,
-            ThreadState {
-                thread: held,
-                stop_reason: Some(StopReason::SyscallEntry),
-                current_syscall: None,
-                scratch: None,
-                saved_instruction: None,
-                saved_registers: None,
-            },
-        );
-        let id = OperationId(Uuid::new_v4());
-        s.operations.insert(owner, id);
-        s.stat_owner = Some((task(1), owner, id, false));
-        let context = s.process(task(2)).unwrap().context.clone();
-        s.held_stat = Some(HeldStat {
-            task: task(2),
-            thread: held,
-            registers: stat_registers(470, 0),
-            operation: stat_at(DirRef::Cwd),
-            context,
-            routing: Some(RoutedRequest::default()),
-            mutation: false,
-            stat_buffer: None,
-            end,
-        });
-        (s, owner, id)
-    }
-
-    fn owner_return(owner: ThreadId) -> TraceEvent {
-        TraceEvent::SyscallExit {
-            task: task(1),
-            thread: owner,
-            outcome: OperationOutcome::Success { return_value: 0 },
-        }
-    }
-
-    fn assert_held_refusal(s: &Supervisor, result: Result<()>, reason: &str) {
-        let error = result.unwrap_err().to_string();
-        assert!(
-            error.contains(&format!("pending stat: {reason}")),
-            "{error}"
-        );
-        assert!(s.poisoned && s.held_stat.is_none());
-    }
-
-    #[test]
-    fn held_stat_owner_needs_routed_nfs_persistence() {
-        let mut s = supervisor();
-        // The four run modes from `run_budget`: only interposition with NFS
-        // persistence may hold. Local development with interposition has a
-        // descriptor floor too, and must still answer as master does.
-        for (floor, nfs, holds) in [
-            (None, false, false),
-            (Some(100), false, false),
-            (None, true, false),
-            (Some(100), true, true),
-        ] {
-            let mut budget = routed_budget(100);
-            budget.descriptor_floor = floor;
-            budget.routed_chdir = floor.is_some() && nfs;
-            budget.local_descriptors = floor.is_none() && !nfs;
-            s.budget = Some(budget);
-            assert_eq!(
-                s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0)),
-                holds
-            );
-        }
-    }
-
-    #[test]
-    fn held_stat_only_the_measured_stat_may_be_pending() {
-        let mut s = supervisor();
-        s.budget = Some(routed_budget(100));
-        s.budget.as_mut().unwrap().routed_chdir = true;
-        let registers = stat_registers(470, 0);
-        assert!(s.measured_stat(false, &stat_at(DirRef::Cwd), &registers));
-        // No-follow (0x20) is measured too (#520).
-        assert!(s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x20)));
-        // Every other call shape stays outside.
-        assert!(!s.measured_stat(true, &stat_at(DirRef::Cwd), &registers));
-        assert!(!s.measured_stat(false, &stat_at(DirRef::Fd(TracedFd(3))), &registers));
-        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(469, 0)));
-        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &stat_registers(470, 0x10)));
-        assert!(!s.measured_stat(false, &FsOp::Close { fd: TracedFd(4096) }, &registers));
-    }
-
-    #[test]
-    fn held_stat_refusal_names_the_rule() {
-        let refusal = || {
-            error(
-                ErrorKind::InvalidState,
-                "overlay",
-                "transaction pending or recovery required",
-            )
-        };
-        let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
-        s.held_stat = None;
-        s.poll_end = Some(Instant::now() + Duration::from_secs(60));
-        let mut budget = routed_budget(100);
-        budget.routed_chdir = true;
-        s.budget = Some(budget);
-        let stat = FsOp::Stat {
-            dir: DirRef::Fd(TracedFd(4096)),
-            path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
-            follow: false,
-        };
-        let detail = call_detail(&stat, &stat_registers(470, 0x20));
-        assert_eq!(detail, "470 (directory descriptor 4096, flags 0x20)");
-        s.pending_call = Some((task(1), owner, id, detail));
-        // The stat's own process is not held.
-        let named = s.name_pending_pair(refusal(), task(1), &stat_registers(344, 0), false);
-        assert_eq!(
-            named.context,
-            "transaction pending or recovery required; pending call 470 (directory descriptor 4096, flags 0x20), new entry call 344, same process; outside the held case: same process"
-        );
-        // Another kind of pending call is outside the held case.
-        s.stat_owner = None;
-        let access = FsOp::Access {
-            dir: DirRef::Cwd,
-            path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
-            mode: umbra_core::AccessMode {
-                read: true,
-                write: false,
-                execute: false,
-            },
-            flags: umbra_core::AccessFlags {
-                effective_ids: false,
-                follow: true,
-            },
-        };
-        s.pending_call = Some((
-            task(1),
-            owner,
-            id,
-            call_detail(&access, &stat_registers(466, 0)),
-        ));
-        let named = s.name_pending_pair(refusal(), task(2), &stat_registers(470, 0), false);
-        assert_eq!(
-            named.context,
-            "transaction pending or recovery required; pending call 466 (directory current, flags 0x0), new entry call 470, different processes; outside the held case: the pending call is not the measured stat"
-        );
-        // A check that runs before the hold says so.
-        let named = s.name_pending_pair(refusal(), task(2), &stat_registers(0x554d_4252, 0), true);
-        assert!(
-            named
-                .context
-                .ends_with("different processes; outside the held case: before the hold"),
-            "{}",
-            named.context
-        );
-        // Local development with interposition has a descriptor floor but no
-        // hold: its refusal stays as it was.
-        s.budget.as_mut().unwrap().routed_chdir = false;
-        let named = s.name_pending_pair(refusal(), task(2), &stat_registers(470, 0), false);
-        assert_eq!(named.context, "transaction pending or recovery required");
     }
 
     fn existence(dir: DirRef, bits: u32) -> FsOp {
@@ -4295,428 +3768,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn held_stat_access_only_the_measured_check_may_be_pending() {
-        let mut s = supervisor();
-        s.budget = Some(routed_budget(100));
-        s.budget.as_mut().unwrap().routed_chdir = true;
-        let check = existence(DirRef::Cwd, 0);
-        let registers = stat_registers(466, 0x30);
-        assert!(s.measured_stat(false, &check, &registers));
-        assert!(!s.measured_stat(true, &check, &registers));
-        for bits in 1..8 {
-            assert!(!s.measured_stat(false, &existence(DirRef::Cwd, bits), &registers));
-        }
-        for flags in [0, 0x10, 0x20] {
-            assert!(!s.measured_stat(false, &check, &stat_registers(466, flags)));
-        }
-        assert!(!s.measured_stat(false, &existence(DirRef::Fd(TracedFd(3)), 0), &registers));
-        assert!(!s.measured_stat(false, &check, &stat_registers(470, 0)));
-        assert!(!s.measured_stat(false, &stat_at(DirRef::Cwd), &registers));
-        s.budget.as_mut().unwrap().routed_chdir = false;
-        assert!(!s.measured_stat(false, &check, &registers));
-    }
-
-    #[test]
-    fn held_stat_access_outside_the_hold_keeps_its_refusal() {
-        let end = Instant::now() + Duration::from_secs(60);
-        let set = |access: bool| {
-            let (mut s, owner, id) = held_stat(end);
-            s.held_stat = None;
-            s.stat_owner = Some((task(1), owner, id, access));
-            let mut budget = routed_budget(100);
-            budget.routed_chdir = true;
-            s.budget = Some(budget);
-            s.poll_end = Some(end);
-            let detail = call_detail(&existence(DirRef::Cwd, 0), &stat_registers(466, 0x30));
-            s.pending_call = Some((task(1), owner, id, detail));
-            s
-        };
-        let named = |s: &Supervisor, from: u32, early: bool| {
-            let refusal = error(
-                ErrorKind::InvalidState,
-                "overlay",
-                "transaction pending or recovery required",
-            );
-            s.name_pending_pair(refusal, task(from.into()), &stat_registers(344, 0), early)
-                .context
-        };
-        const HEAD: &str = "transaction pending or recovery required; pending call 466 (directory current, flags 0x30), new entry call 344, ";
-        const TAIL: &str = "; outside the held case: the pending call is not the measured stat";
-        // The check's own process.
-        let s = set(true);
-        assert_eq!(s.hold_end(task(2)), Some(end));
-        assert_eq!(named(&s, 1, false), format!("{HEAD}same process{TAIL}"));
-        // No poll bound.
-        let mut s = set(true);
-        s.poll_end = None;
-        assert_eq!(
-            named(&s, 2, false),
-            format!("{HEAD}different processes{TAIL}")
-        );
-        // A descriptor effect in flight, at the binding and at the fstatfs
-        // query, which asks the overlay itself.
-        let mut s = set(true);
-        let (operation, context) = routed_fstatfs(&mut s);
-        s.budget.as_mut().unwrap().routed_chdir = true;
-        s.routed
-            .insert(ThreadId(task(2).0), RoutedEffect::Closed(TracedFd(4096)));
-        assert_eq!(s.hold_end(task(2)), None);
-        assert_eq!(
-            named(&s, 2, false),
-            format!("{HEAD}different processes{TAIL}")
-        );
-        let queries = counted_query(&mut s, true);
-        let refusal = s
-            .filesystem_query(
-                task(2),
-                ThreadId(task(2).0),
-                &mut stat_registers(346, 0),
-                &context,
-                &operation,
-            )
-            .unwrap_err();
-        assert_eq!(
-            refusal.context,
-            format!("{HEAD}different processes{TAIL}").replace("entry call 344", "entry call 346")
-        );
-        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(s.held_stat.is_none());
-        // A check that runs before the hold.
-        assert_eq!(
-            named(&s, 2, true),
-            format!("{HEAD}different processes; outside the held case: before the hold")
-        );
-        // A pending stat still names its own rule.
-        let s = set(false);
-        assert!(named(&s, 1, false).ends_with("outside the held case: same process"));
-    }
-
-    #[test]
-    fn held_stat_access_failures_end_the_run_before_any_answer() {
-        let wrong = TraceEvent::SyscallExit {
-            task: task(1),
-            thread: ThreadId(task(8).0),
-            outcome: OperationOutcome::Success { return_value: 0 },
-        };
-        let third = TraceEvent::SyscallEntry {
-            task: task(1),
-            thread: ThreadId(task(1).0),
-            registers: stat_registers(466, 0x30),
-        };
-        for (event, reason) in [(wrong, "wrong return"), (third, "third entry")] {
-            let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
-            s.stat_owner = Some((task(1), owner, id, true));
-            let result = s.handle_event(event);
-            assert_held_refusal(&s, result, reason);
-            assert_eq!(s.operations.get(&owner), Some(&id));
-        }
-        let (mut s, owner, id) = held_stat(Instant::now() - Duration::from_millis(1));
-        s.stat_owner = Some((task(1), owner, id, true));
-        let result = s.handle_event(owner_return(owner));
-        assert_held_refusal(&s, result, "bound expired");
-    }
-
-    #[test]
-    fn held_stat_any_call_from_another_process() {
-        let end = Instant::now() + Duration::from_secs(60);
-        let (mut s, owner, id) = held_stat(end);
-        s.held_stat = None;
-        s.poll_end = Some(end);
-        // Whatever the entry's call, another process is held to the bound;
-        // the stat's own process is not.
-        assert_eq!(s.hold_end(task(2)), Some(end));
-        assert_eq!(s.hold_end(task(1)), None);
-        // Not with a routed descriptor effect in flight.
-        s.routed
-            .insert(ThreadId(task(2).0), RoutedEffect::Closed(TracedFd(4096)));
-        assert_eq!(s.hold_end(task(2)), None);
-        s.routed.clear();
-        // Not without a poll bound, and not once the stat's operation is gone.
-        s.poll_end = None;
-        assert_eq!(s.hold_end(task(2)), None);
-        s.poll_end = Some(end);
-        s.operations.remove(&owner);
-        assert_eq!(s.hold_end(task(2)), None);
-        s.operations.insert(owner, id);
-        // Not when the pending operation is not a measured stat.
-        s.stat_owner = None;
-        assert_eq!(s.hold_end(task(2)), None);
-    }
-
-    #[test]
-    fn held_stat_directory_read_refusals() {
-        // A held entry of another call keeps the same refusals.
-        for (event, reason) in [
-            (None, "wrong return"),
-            (
-                Some(TraceEvent::SyscallEntry {
-                    task: task(1),
-                    thread: ThreadId(task(1).0),
-                    registers: stat_registers(3, 0),
-                }),
-                "third entry",
-            ),
-        ] {
-            let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
-            let held = s.held_stat.as_mut().unwrap();
-            held.registers = stat_registers(344, 0);
-            held.operation = FsOp::ReadDir {
-                fd: TracedFd(4096),
-                max_bytes: 8192,
-            };
-            let event = event.unwrap_or(TraceEvent::SyscallExit {
-                task: task(1),
-                thread: ThreadId(task(8).0),
-                outcome: OperationOutcome::Success { return_value: 0 },
-            });
-            let result = s.handle_event(event);
-            assert_held_refusal(&s, result, reason);
-            assert_eq!(s.operations.get(&owner), Some(&id));
-        }
-    }
-
-    /// Task 2 has a routed descriptor with a filesystem binding.
-    fn routed_fstatfs(s: &mut Supervisor) -> (FsOp, ProcessContext) {
-        s.budget = Some(routed_budget(100));
-        let fd = TracedFd(4096);
-        let mut state = bound_fd(b"/seed.txt");
-        state.filesystem = Some(FilesystemBinding::overlay(RunId(Uuid::from_u128(1))));
-        open_routed(s, task(2), fd, state);
-        (
-            FsOp::FstatFs { fd },
-            s.process(task(2)).unwrap().context.clone(),
-        )
-    }
-
-    #[test]
-    fn held_stat_holds_a_routed_fstatfs() {
-        // Another process's fstatfs on a routed descriptor waits behind the
-        // measured stat instead of meeting the overlay's early refusal (#520).
-        let end = Instant::now() + Duration::from_secs(60);
-        let (mut s, _, _) = held_stat(end);
-        s.held_stat = None;
-        s.poll_end = Some(end);
-        let (operation, context) = routed_fstatfs(&mut s);
-        let mut registers = stat_registers(346, 0);
-        let thread = ThreadId(task(2).0);
-        let result = s.filesystem_query(task(2), thread, &mut registers, &context, &operation);
-        assert!(result.is_ok(), "{result:?}");
-        let held = s.held_stat.as_ref().expect("the fstatfs is held");
-        assert_eq!((held.task, held.thread, held.end), (task(2), thread, end));
-        assert!(matches!(
-            held.operation,
-            FsOp::FstatFs { fd: TracedFd(4096) }
-        ));
-        // The bound of the poll that delivered it is never extended.
-        let (mut s, _, _) = held_stat(end);
-        s.held_stat = None;
-        s.poll_end = Some(Instant::now() - Duration::from_millis(1));
-        let (operation, context) = routed_fstatfs(&mut s);
-        let result = s.filesystem_query(task(2), thread, &mut registers, &context, &operation);
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("pending stat: bound expired"), "{error}");
-        assert!(s.held_stat.is_none());
-    }
-
-    #[test]
-    fn held_stat_fstatfs_keeps_the_refusals() {
-        // A held fstatfs keeps #524's refusals before it is released.
-        for (expired, event, reason) in [
-            (false, None, "wrong return"),
-            (
-                false,
-                Some(TraceEvent::SyscallEntry {
-                    task: task(1),
-                    thread: ThreadId(task(1).0),
-                    registers: stat_registers(3, 0),
-                }),
-                "third entry",
-            ),
-            (true, None, "bound expired"),
-        ] {
-            let end = if expired {
-                Instant::now() - Duration::from_millis(1)
-            } else {
-                Instant::now() + Duration::from_secs(60)
-            };
-            let (mut s, owner, id) = held_stat(end);
-            let held = s.held_stat.as_mut().unwrap();
-            held.registers = stat_registers(346, 0);
-            held.operation = FsOp::FstatFs { fd: TracedFd(4096) };
-            let event = event.unwrap_or(if expired {
-                owner_return(owner)
-            } else {
-                TraceEvent::SyscallExit {
-                    task: task(1),
-                    thread: ThreadId(task(8).0),
-                    outcome: OperationOutcome::Success { return_value: 0 },
-                }
-            });
-            let result = s.handle_event(event);
-            assert_held_refusal(&s, result, reason);
-            assert_eq!(s.operations.get(&owner), Some(&id));
-        }
-    }
-
-    /// A namespace that counts filesystem queries and answers each one with
-    /// the overlay's pending-operation refusal, or with a marker error.
-    struct CountedQuery(Arc<std::sync::atomic::AtomicUsize>, bool);
-    impl NamespaceResolver for CountedQuery {
-        fn resolve(&mut self, _: &ProcessContext, _: &FsOp) -> Result<ResolvedAction> {
-            unreachable!()
-        }
-    }
-    impl NamespaceSession for CountedQuery {
-        fn filesystem_metadata_capabilities(&self) -> &'static [&'static str] {
-            &[umbra_core::capabilities::NAMESPACE_FILESYSTEM_METADATA_V1]
-        }
-        fn filesystem_metadata(
-            &mut self,
-            _: &ProcessContext,
-            _: &FsOp,
-            _: FilesystemQueryToken,
-        ) -> Result<std::result::Result<FilesystemReply, Errno>> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(if self.1 {
-                error(
-                    ErrorKind::InvalidState,
-                    "overlay",
-                    "transaction pending or recovery required",
-                )
-            } else {
-                error(ErrorKind::Io, "test.provider", "query reached")
-            })
-        }
-        fn prepare(&mut self, _: OperationId, _: &ResolvedAction) -> Result<PreparedAction> {
-            unreachable!()
-        }
-        // The owner's measured stat completes before the held fstatfs.
-        fn observe_result(&mut self, _: OperationId, _: &OperationOutcome) -> Result<()> {
-            Ok(())
-        }
-        fn commit(&mut self, operation_id: OperationId) -> Result<CommitReceipt> {
-            Ok(CommitReceipt {
-                operation_id,
-                sequence: umbra_core::Sequence(1),
-            })
-        }
-        fn abort(&mut self, _: OperationId, _: &AbortReason) -> Result<()> {
-            unreachable!()
-        }
-        fn checkpoint(&mut self, _: &CheckpointRequest) -> Result<Checkpoint> {
-            unreachable!()
-        }
-    }
-
-    fn counted_query(s: &mut Supervisor, refuse: bool) -> Arc<std::sync::atomic::AtomicUsize> {
-        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        s.platform.abi = Box::new(FilesystemFault(0, None));
-        s.namespace = crate::namespace_owner::NamespaceOwner::Unmanaged(Box::new(CountedQuery(
-            queries.clone(),
-            refuse,
-        )));
-        queries
-    }
-
-    #[test]
-    fn held_stat_releases_a_held_fstatfs_once() {
-        // The owner's matching return releases a held fstatfs once, into the
-        // filesystem query it was held before (#520).
-        let end = Instant::now() + Duration::from_secs(60);
-        let (mut s, owner, _) = held_stat(end);
-        s.held_stat = None;
-        s.poll_end = Some(end);
-        let (operation, context) = routed_fstatfs(&mut s);
-        let mut registers = stat_registers(346, 0);
-        let thread = ThreadId(task(2).0);
-        let queries = counted_query(&mut s, false);
-        s.filesystem_query(task(2), thread, &mut registers, &context, &operation)
-            .unwrap();
-        assert!(s.held_stat.is_some());
-        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 0);
-        s.platform.control = Box::new(ReadsRegisters(stat_registers(346, 0)));
-        let error = s.handle_event(owner_return(owner)).unwrap_err().to_string();
-        assert!(error.contains("query reached"), "{error}");
-        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(s.held_stat.is_none() && s.stat_owner.is_none());
-    }
-
-    #[test]
-    fn held_stat_fstatfs_behind_a_descriptor_stat_names_the_rule() {
-        // Behind a stat relative to a directory descriptor, another process's
-        // fstatfs is not held; its refusal at the query names the hold's rule,
-        // not "before the hold" (#520).
-        let end = Instant::now() + Duration::from_secs(60);
-        let (mut s, owner, id) = held_stat(end);
-        s.held_stat = None;
-        s.stat_owner = None;
-        s.poll_end = Some(end);
-        let (operation, context) = routed_fstatfs(&mut s);
-        s.budget.as_mut().unwrap().routed_chdir = true;
-        let stat = FsOp::Stat {
-            dir: DirRef::Fd(TracedFd(4096)),
-            path: BytePath::new(b"seed.txt".to_vec()).unwrap(),
-            follow: false,
-        };
-        let detail = call_detail(&stat, &stat_registers(470, 0x20));
-        s.pending_call = Some((task(1), owner, id, detail));
-        let queries = counted_query(&mut s, true);
-        let mut registers = stat_registers(346, 0);
-        let result = s.filesystem_query(
-            task(2),
-            ThreadId(task(2).0),
-            &mut registers,
-            &context,
-            &operation,
-        );
-        assert_eq!(
-            result.unwrap_err().context,
-            "transaction pending or recovery required; pending call 470 (directory descriptor 4096, flags 0x20), new entry call 346, different processes; outside the held case: the pending call is not the measured stat"
-        );
-        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(s.held_stat.is_none());
-    }
-
-    /// An entry of task `id`'s own thread.
-    fn entry(id: u64, number: u64) -> TraceEvent {
-        TraceEvent::SyscallEntry {
-            task: task(id),
-            thread: ThreadId(task(id).0),
-            registers: stat_registers(number, 0),
-        }
-    }
-
-    /// A platform, ABI and namespace for one run of the kept entry. Polls answer
-    /// from a script, and resuming an answered call queues its return, as the
-    /// macOS backend does. `fail` names the one step that fails.
-    #[derive(Clone)]
-    struct Kept(Arc<std::sync::Mutex<KeptState>>);
-    #[derive(Default)]
-    struct KeptState {
-        polls: std::collections::VecDeque<umbra_platform::EventPoll>,
-        log: Vec<String>,
-        fail: &'static str,
-        /// The fstat64 is held and the close is kept.
-        reverse: bool,
-    }
-    impl Kept {
-        fn step(&self, name: &str) -> Result<()> {
-            let mut state = self.0.lock().unwrap();
-            state.log.push(name.to_owned());
-            if state.fail == name {
-                return Err(error(ErrorKind::Io, "test", format!("failed {name}")));
-            }
-            Ok(())
-        }
-    }
     fn close_registers() -> RegisterSet {
         let mut bytes = vec![0; 272];
         bytes[..8].copy_from_slice(&4_u64.to_le_bytes());
         bytes[128..136].copy_from_slice(&umbra_platform::INTERPOSE_TRAP.to_le_bytes());
         RegisterSet::new(Architecture::Aarch64, bytes).unwrap()
     }
-    impl TraceBackend for Kept {
+    /// A platform, ABI and namespace with the overlay's one slot: resolving,
+    /// binding or preparing while an operation is pending is refused, as the
+    /// overlay does. Polls answer from a script, and resuming a call answered
+    /// here queues its return, as the macOS backend does. The clock is stopped
+    /// for the whole test, and only a `late` poll moves it, by its whole wait.
+    #[derive(Clone)]
+    struct OneSlot(Arc<std::sync::Mutex<OneSlotState>>);
+    #[derive(Default)]
+    struct OneSlotState {
+        polls: std::collections::VecDeque<umbra_platform::EventPoll>,
+        log: Vec<String>,
+        pending: Option<OperationId>,
+        answered: bool,
+        /// The next poll logs its wait and uses all of it up before it answers.
+        late: bool,
+    }
+    impl OneSlot {
+        fn free(&self) -> Result<()> {
+            match self.0.lock().unwrap().pending {
+                None => Ok(()),
+                Some(_) => Err(error(
+                    ErrorKind::InvalidState,
+                    "overlay",
+                    "transaction pending or recovery required",
+                )),
+            }
+        }
+        fn note(&self, line: String) {
+            self.0.lock().unwrap().log.push(line);
+        }
+    }
+    impl TraceBackend for OneSlot {
         fn prepare_spawn_directories(&mut self, _: umbra_core::SpawnDirectories) -> Result<()> {
             unreachable!()
         }
@@ -4726,59 +3815,62 @@ mod tests {
         fn next_event(&mut self) -> Result<TraceEvent> {
             unreachable!()
         }
-        fn poll_event(&mut self, _: std::time::Duration) -> Result<umbra_platform::EventPoll> {
-            self.step("poll")?;
-            Ok(self.0.lock().unwrap().polls.pop_front().expect("a poll"))
+        fn poll_event(&mut self, wait: std::time::Duration) -> Result<umbra_platform::EventPoll> {
+            let mut state = self.0.lock().unwrap();
+            if std::mem::take(&mut state.late) {
+                state.log.push(format!("poll {wait:?}"));
+                CLOCK.set(Some(CLOCK.get().expect("a stopped clock") + wait));
+            }
+            Ok(state.polls.pop_front().expect("a poll"))
         }
         fn read_memory(&mut self, _: TaskId, _: u64, _: &mut [u8]) -> Result<()> {
             unreachable!()
         }
         fn write_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
-            self.step("write 2")
+            Ok(())
         }
         fn copyout_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
             unreachable!()
         }
         fn registers(&mut self, thread: ThreadId) -> Result<RegisterSet> {
-            let id = thread.0.native_id;
-            self.step(&format!("registers {id}"))?;
-            let (changed, reverse) = {
-                let state = self.0.lock().unwrap();
-                (state.fail == format!("changed {id}"), state.reverse)
-            };
-            Ok(if changed {
-                stat_registers(339, 1)
-            } else if (id == 2) != reverse {
-                close_registers()
-            } else {
-                stat_registers(339, 0)
+            Ok(match thread.0.native_id {
+                1 => stat_registers(466, 0x30),
+                10 => stat_registers(346, 0),
+                _ => close_registers(),
             })
         }
         fn set_registers(&mut self, _: ThreadId, _: &RegisterSet) -> Result<()> {
             Ok(())
         }
         fn resume(&mut self, command: ResumeCommand) -> Result<()> {
-            // The held call's first resume answers it and queues its return;
-            // the second releases it.
             let id = command.thread.0.native_id;
-            let again = self.0.lock().unwrap().log.iter().any(|l| l == "resume 2");
-            if id == 2 && again {
-                return self.step("release 2");
-            }
-            self.step(&format!("resume {id}"))?;
-            if id == 2 {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .polls
-                    .push_front(umbra_platform::EventPoll::Event(call_return(2)));
+            let mut state = self.0.lock().unwrap();
+            state.log.push(format!("resume {id}"));
+            if std::mem::take(&mut state.answered) {
+                let event = umbra_platform::EventPoll::Event(call_return(id));
+                state.polls.push_front(event);
             }
             Ok(())
         }
     }
-    impl TraceControl for Kept {
+    impl TraceControl for OneSlot {
         fn capabilities(&self) -> PlatformCapabilities {
             PlatformCapabilities::default()
+        }
+        fn prepare_rewrite(
+            &mut self,
+            _: ThreadId,
+            _: &BytePath,
+            operation: FsOp,
+        ) -> Result<PreparedRewrite> {
+            Ok(PreparedRewrite {
+                operation: PhysicalOperation {
+                    operation,
+                    paths: vec![],
+                },
+                arguments: vec![],
+                memory_writes: vec![],
+            })
         }
         fn quiesce(&mut self, _: ProcessHandle) -> Result<QuiescedTree> {
             unreachable!()
@@ -4787,70 +3879,84 @@ mod tests {
             Ok(())
         }
     }
-    impl SyscallAbi for Kept {
-        fn decode_entry(&self, _: &RegisterSet, _: &mut dyn TraceMemory) -> Result<Option<FsOp>> {
-            self.step("decode 3")?;
-            let fd = TracedFd(5);
-            Ok(Some(if self.0.lock().unwrap().reverse {
-                FsOp::Close { fd }
-            } else {
-                FsOp::Fstat { fd }
+    impl SyscallAbi for OneSlot {
+        fn decode_entry(
+            &self,
+            registers: &RegisterSet,
+            _: &mut dyn TraceMemory,
+        ) -> Result<Option<FsOp>> {
+            Ok(Some(match darwin_word(registers, 16) {
+                Some(466) => existence(DirRef::Cwd, 0),
+                Some(346) => FsOp::FstatFs { fd: TracedFd(4096) },
+                _ => FsOp::Close { fd: TracedFd(4096) },
             }))
         }
         fn encode_stat(&self, _: &umbra_core::BlobStat) -> Result<Vec<u8>> {
-            Ok(vec![0; 8])
-        }
-        fn apply_rewrite(&self, _: &mut RegisterSet, _: &PreparedRewrite) -> Result<()> {
             unreachable!()
         }
+        fn io_buffer(&self, _: &RegisterSet) -> Result<Option<IoBuffer>> {
+            Ok(Some(IoBuffer {
+                address: 1,
+                length: 2168,
+            }))
+        }
+        fn apply_rewrite(&self, _: &mut RegisterSet, _: &PreparedRewrite) -> Result<()> {
+            Ok(())
+        }
         fn emulate_result(&self, _: &mut RegisterSet, _: &EmulatedResult) -> Result<()> {
+            self.0.lock().unwrap().answered = true;
             Ok(())
         }
     }
-    impl NamespaceResolver for Kept {
+    impl NamespaceResolver for OneSlot {
         fn resolve(&mut self, _: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
-            assert!(matches!(
-                (operation, self.0.lock().unwrap().reverse),
-                (FsOp::Close { .. }, false) | (FsOp::Fstat { .. }, true)
-            ));
-            self.step("resolve 2")?;
-            Ok(ResolvedAction::Emulate(EmulatedResult {
-                outcome: OperationOutcome::Success { return_value: 0 },
-                memory_writes: vec![],
-            }))
+            self.free()?;
+            Ok(match operation {
+                FsOp::Access { path, .. } => ResolvedAction::Rewrite(PhysicalOperation {
+                    operation: operation.clone(),
+                    paths: vec![PathRewrite {
+                        operand: PathOperand::Path,
+                        path: PhysicalPath(path.clone()),
+                    }],
+                }),
+                _ => ResolvedAction::Emulate(EmulatedResult {
+                    outcome: OperationOutcome::Success { return_value: 0 },
+                    memory_writes: vec![],
+                }),
+            })
         }
     }
-    impl NamespaceSession for Kept {
+    impl NamespaceSession for OneSlot {
         fn renew_writer(&mut self) -> Result<WriterLease> {
-            let state = self.0.lock().unwrap();
-            let last = state.log.last().map(String::as_str).unwrap_or_default();
-            if state.fail.strip_prefix("renewal after ") == Some(last) {
-                return Err(error(ErrorKind::LeaseLost, "test", "failed renewal"));
-            }
+            self.note("renew".into());
             Ok(WriterLease {
                 run_id: RunId(Uuid::nil()),
                 writer_id: umbra_core::WriterId("test".into()),
                 epoch: umbra_core::LeaseEpoch(1),
                 renewal_token: vec![],
-                renew_after_millis: 1,
+                renew_after_millis: 3_600_000,
             })
         }
         fn set_routed_request(&mut self, _: RoutedRequest) -> Result<()> {
-            Ok(())
+            self.free()
         }
-        fn routed_stat(&self) -> Result<Option<umbra_core::BlobStat>> {
-            Ok(Some(umbra_core::BlobStat {
-                object_id: umbra_core::ObjectId(Uuid::nil()),
-                kind: umbra_core::ObjectKind::File,
-                len: 5,
-                link_count: 1,
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                modified_nanos: 0,
-            }))
+        fn filesystem_metadata_capabilities(&self) -> &'static [&'static str] {
+            &[umbra_core::capabilities::NAMESPACE_FILESYSTEM_METADATA_V1]
+        }
+        fn filesystem_metadata(
+            &mut self,
+            _: &ProcessContext,
+            _: &FsOp,
+            _: FilesystemQueryToken,
+        ) -> Result<std::result::Result<FilesystemReply, Errno>> {
+            self.free()?;
+            self.note("query".into());
+            Ok(Err(Errno(5)))
         }
         fn prepare(&mut self, id: OperationId, action: &ResolvedAction) -> Result<PreparedAction> {
+            self.free()?;
+            self.0.lock().unwrap().pending = Some(id);
+            self.note("prepare".into());
             Ok(PreparedAction {
                 operation_id: id,
                 action: action.clone(),
@@ -4861,8 +3967,8 @@ mod tests {
             Ok(())
         }
         fn commit(&mut self, operation_id: OperationId) -> Result<CommitReceipt> {
-            let first = !self.0.lock().unwrap().log.iter().any(|l| l == "commit 1");
-            self.step(if first { "commit 1" } else { "commit 2" })?;
+            assert_eq!(self.0.lock().unwrap().pending.take(), Some(operation_id));
+            self.note("commit".into());
             Ok(CommitReceipt {
                 operation_id,
                 sequence: umbra_core::Sequence(1),
@@ -4874,6 +3980,222 @@ mod tests {
         fn checkpoint(&mut self, _: &CheckpointRequest) -> Result<Checkpoint> {
             unreachable!()
         }
+    }
+    fn check_entry(id: u64) -> TraceEvent {
+        entry_with(id, stat_registers(466, 0x30))
+    }
+    fn entry_with(id: u64, registers: RegisterSet) -> TraceEvent {
+        TraceEvent::SyscallEntry {
+            task: task(id),
+            thread: ThreadId(task(id).0),
+            registers,
+        }
+    }
+    /// Tasks 2..=9 each own routed descriptor 4096; task 1 is the root. The
+    /// clock is stopped until the third value is dropped, so no deadline passes
+    /// because the test's own steps are slow.
+    fn one_slot() -> (Supervisor, OneSlot, StoppedClock) {
+        let clock = StoppedClock::at(Instant::now());
+        let mut s = supervisor();
+        let mut budget = routed_budget(100);
+        budget.routed_chdir = true;
+        s.budget = Some(budget);
+        let slot = OneSlot(Arc::default());
+        s.platform.control = Box::new(slot.clone());
+        s.platform.abi = Box::new(slot.clone());
+        s.namespace = crate::namespace_owner::NamespaceOwner::Unmanaged(Box::new(slot.clone()));
+        for id in 2..=9 {
+            s.track_process(task(id), Some(task(1)));
+            open_routed(&mut s, task(id), TracedFd(4096), bound_fd(b"/seed.txt"));
+        }
+        s.live = 9;
+        (s, slot, clock)
+    }
+    /// Deliver `polls` one step each, plus the returns the answers queue.
+    fn drive(s: &mut Supervisor, slot: &OneSlot, polls: Vec<umbra_platform::EventPoll>) {
+        slot.0.lock().unwrap().polls.extend(polls);
+        while !slot.0.lock().unwrap().polls.is_empty() {
+            s.step().unwrap();
+        }
+        assert!(!s.poisoned);
+    }
+    fn served(id: u64) -> Vec<String> {
+        let answer = format!("resume {id}");
+        vec!["prepare".into(), answer.clone(), "commit".into(), answer]
+    }
+
+    #[test]
+    fn held_stat_entries_are_served_while_the_check_is_pending() {
+        use umbra_platform::EventPoll::Event;
+        for count in 1..=8 {
+            for reverse in [false, true] {
+                let (mut s, slot, _clock) = one_slot();
+                let mut ids: Vec<u64> = (2..2 + count).collect();
+                if reverse {
+                    ids.reverse();
+                }
+                let mut polls = vec![Event(check_entry(1))];
+                polls.extend(ids.iter().map(|id| Event(close_entry(*id))));
+                polls.push(Event(call_return(1)));
+                drive(&mut s, &slot, polls);
+                let mut expected = vec!["resume 1".to_owned()];
+                expected.extend(ids.iter().flat_map(|id| served(*id)));
+                expected.push("resume 1".to_owned());
+                assert_eq!(slot.0.lock().unwrap().log, expected);
+                assert!(s.operations.is_empty());
+                for id in 2..=9 {
+                    let open = s
+                        .process(task(id))
+                        .unwrap()
+                        .context
+                        .fds
+                        .contains_key(&TracedFd(4096));
+                    assert_eq!(open, !ids.contains(&id), "task {id}");
+                }
+            }
+        }
+    }
+
+    /// #600: an idle poll while the check is pending, with a lease renewal
+    /// serviced in between. The clock never moves, so one renewal is due.
+    #[test]
+    fn held_stat_renewal_and_idle_poll_change_nothing() {
+        use umbra_platform::EventPoll::{Event, Idle};
+        let (mut s, slot, _clock) = one_slot();
+        drive(&mut s, &slot, vec![Event(check_entry(1))]);
+        drive(&mut s, &slot, vec![Event(close_entry(2))]);
+        s.renew_at = Some(clock_now());
+        drive(
+            &mut s,
+            &slot,
+            vec![Idle, Event(close_entry(3)), Idle, Event(call_return(1))],
+        );
+        let mut expected = vec!["resume 1".to_owned()];
+        expected.extend(served(2));
+        expected.push("renew".into());
+        expected.extend(served(3));
+        expected.push("resume 1".into());
+        assert_eq!(slot.0.lock().unwrap().log, expected);
+    }
+
+    /// #600: the renewal is so close that the poll which delivers the other
+    /// process's entry has only a short wait, and uses all of it, so the renewal
+    /// is due before that entry is served. The check's return comes later. The
+    /// clock is stopped and only the poll moves it.
+    #[test]
+    fn held_stat_short_poll_before_a_renewal_changes_nothing() {
+        use umbra_platform::EventPoll::Event;
+        let (mut s, slot, _clock) = one_slot();
+        drive(&mut s, &slot, vec![Event(check_entry(1))]);
+        s.renew_at = Some(clock_now() + Duration::from_millis(1));
+        slot.0.lock().unwrap().late = true;
+        drive(&mut s, &slot, vec![Event(close_entry(2))]);
+        let polls = vec![Event(close_entry(3)), Event(call_return(1))];
+        drive(&mut s, &slot, polls);
+        let mut expected = vec!["resume 1".to_owned(), "poll 1ms".into(), "renew".into()];
+        expected.extend(served(2));
+        expected.extend(served(3));
+        expected.push("resume 1".into());
+        assert_eq!(slot.0.lock().unwrap().log, expected);
+    }
+
+    /// The check's own process ends before the check returns.
+    #[test]
+    fn held_stat_owner_end_leaves_nothing_pending() {
+        use umbra_platform::EventPoll::Event;
+        let (mut s, slot, _clock) = one_slot();
+        let end = TraceEvent::Exit {
+            task: task(4),
+            status: ExitStatus::Code(0),
+        };
+        let polls = vec![Event(check_entry(4)), Event(end), Event(close_entry(2))];
+        drive(&mut s, &slot, polls);
+        let mut expected = vec!["resume 4".to_owned()];
+        expected.extend(served(2));
+        assert_eq!(slot.0.lock().unwrap().log, expected);
+        assert!(s.operations.is_empty() && slot.0.lock().unwrap().pending.is_none());
+    }
+
+    /// #604, #605: another process's end and an unrelated kernel return.
+    #[test]
+    fn held_stat_other_events_while_pending() {
+        use umbra_platform::EventPoll::Event;
+        let (mut s, slot, _clock) = one_slot();
+        let end = TraceEvent::Exit {
+            task: task(3),
+            status: ExitStatus::Code(0),
+        };
+        let polls = vec![
+            Event(check_entry(1)),
+            Event(close_entry(2)),
+            Event(end),
+            Event(call_return(5)),
+            Event(check_entry(4)),
+            Event(close_entry(6)),
+            Event(call_return(4)),
+            Event(call_return(1)),
+        ];
+        drive(&mut s, &slot, polls);
+        let mut expected = vec!["resume 1".to_owned()];
+        expected.extend(served(2));
+        expected.extend(["resume 5".to_owned(), "resume 4".to_owned()]);
+        expected.extend(served(6));
+        expected.extend(["resume 4".to_owned(), "resume 1".to_owned()]);
+        assert_eq!(slot.0.lock().unwrap().log, expected);
+    }
+
+    /// A filesystem query on a routed descriptor is made while the check is
+    /// pending. The fake answers it with an errno.
+    #[test]
+    fn held_stat_fstatfs_is_queried_while_pending() {
+        use umbra_platform::EventPoll::Event;
+        let (mut s, slot, _clock) = one_slot();
+        let mut state = bound_fd(b"/seed.txt");
+        state.filesystem = Some(FilesystemBinding::overlay(RunId(Uuid::from_u128(1))));
+        s.track_process(task(10), Some(task(1)));
+        open_routed(&mut s, task(10), TracedFd(4096), state);
+        let polls = vec![
+            Event(check_entry(1)),
+            Event(entry_with(10, stat_registers(346, 0))),
+            Event(call_return(1)),
+        ];
+        drive(&mut s, &slot, polls);
+        let expected = ["resume 1", "query", "resume 10", "resume 10", "resume 1"];
+        assert_eq!(slot.0.lock().unwrap().log, expected);
+    }
+
+    /// Without routed NFS persistence the check keeps its transaction.
+    #[test]
+    fn held_stat_other_modes_keep_the_transaction() {
+        use umbra_platform::EventPoll::Event;
+        let (mut s, slot, _clock) = one_slot();
+        s.budget.as_mut().unwrap().routed_chdir = false;
+        drive(&mut s, &slot, vec![Event(check_entry(1))]);
+        assert_eq!(s.operations.len(), 1);
+        assert!(slot.0.lock().unwrap().pending.is_some());
+        drive(&mut s, &slot, vec![Event(call_return(1))]);
+        assert!(s.operations.is_empty() && slot.0.lock().unwrap().pending.is_none());
+    }
+
+    /// A slot that is still full names both calls and their processes.
+    #[test]
+    fn held_stat_refusal_names_both_calls() {
+        let (mut s, _, _clock) = one_slot();
+        let id = OperationId(Uuid::new_v4());
+        let owner = ThreadId(task(1).0);
+        s.operations.insert(owner, id);
+        let detail = call_detail(&existence(DirRef::Cwd, 0), &stat_registers(466, 0x30));
+        s.pending_call = Some((task(1), owner, id, detail));
+        let named = |s: &Supervisor, from: u64| {
+            let refusal = error(ErrorKind::InvalidState, "overlay", "transaction pending");
+            s.name_pending_pair(refusal, task(from), &stat_registers(344, 0))
+                .context
+        };
+        const HEAD: &str = "transaction pending; pending call 466 (directory current, flags 0x30), new entry call 344, ";
+        assert_eq!(named(&s, 1), format!("{HEAD}same process"));
+        assert_eq!(named(&s, 2), format!("{HEAD}different processes"));
+        s.budget.as_mut().unwrap().routed_chdir = false;
+        assert_eq!(named(&s, 2), "transaction pending");
     }
 
     /// A close through the interposer, from task `id`'s own thread.
@@ -4890,478 +4212,6 @@ mod tests {
             thread: ThreadId(task(id).0),
             outcome: OperationOutcome::Success { return_value: 0 },
         }
-    }
-
-    /// The root's existence check is pending, task 2's close through the
-    /// interposer is held, and task 3's fstat64 arrives; `reverse` swaps the
-    /// two calls.
-    fn kept_third(
-        fail: &'static str,
-        reverse: bool,
-    ) -> (Supervisor, Kept, OperationId, Result<()>) {
-        let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
-        s.budget = Some(routed_budget(100));
-        s.track_process(task(3), Some(task(1)));
-        s.stat_owner = Some((task(1), owner, id, true));
-        open_routed(&mut s, task(2), TracedFd(4096), bound_fd(b"/seed.txt"));
-        let context = s.process(task(2)).unwrap().context.clone();
-        let held = s.held_stat.as_mut().unwrap();
-        held.registers = close_registers();
-        held.operation = FsOp::Close { fd: TracedFd(4096) };
-        held.context = context;
-        if reverse {
-            held.registers = stat_registers(339, 0);
-            held.operation = FsOp::Fstat { fd: TracedFd(4096) };
-            held.stat_buffer = Some(Ok(umbra_core::IoBuffer {
-                address: 0,
-                length: 8,
-            }));
-        }
-        let kept = Kept(Arc::new(std::sync::Mutex::new(KeptState {
-            fail,
-            reverse,
-            ..KeptState::default()
-        })));
-        s.platform.control = Box::new(kept.clone());
-        s.platform.abi = Box::new(kept.clone());
-        s.namespace = crate::namespace_owner::NamespaceOwner::Unmanaged(Box::new(kept.clone()));
-        let third = if reverse {
-            close_entry(3)
-        } else {
-            entry(3, 339)
-        };
-        let result = s.handle_event(third);
-        (s, kept, id, result)
-    }
-
-    #[test]
-    fn held_stat_third_runs_after_the_held_calls_return() {
-        for reverse in [false, true] {
-            let (mut s, kept, _, result) = kept_third("", reverse);
-            result.unwrap();
-            assert!(s.held_stat.is_some() && s.third_entry.is_some());
-            assert!(kept.0.lock().unwrap().log.is_empty(), "nothing is answered");
-            kept.0
-                .lock()
-                .unwrap()
-                .polls
-                .push_back(umbra_platform::EventPoll::Event(call_return(1)));
-            s.step().unwrap();
-            assert!(s.held_stat.is_none() && s.third_entry.is_some());
-            s.step().unwrap();
-            assert!(s.third_entry.is_none() && s.stat_owner.is_none() && !s.poisoned);
-            // The held close took effect; the held fstat64 changes nothing.
-            let fds = &s.process(task(2)).unwrap().context.fds;
-            assert_eq!(fds.contains_key(&TracedFd(4096)), reverse);
-            let mut steps = vec!["poll", "registers 2", "commit 1", "resume 1", "resolve 2"];
-            // Only the held fstat64 writes an answer to the program's memory.
-            steps.extend(reverse.then_some("write 2"));
-            steps.extend(["resume 2", "poll", "commit 2", "release 2"]);
-            steps.extend(["registers 3", "decode 3", "resume 3"]);
-            assert_eq!(kept.0.lock().unwrap().log, steps);
-        }
-    }
-
-    #[test]
-    fn held_stat_third_refusal_names_the_calls() {
-        const TEXT: &str = "pending stat: third entry while a held call waits for another process's stat return; pending call ";
-        const CHECK: &str = "466 (directory current, flags 0x30) from the root process";
-        const CLOSE: &str = "interposer operation 4";
-        const FSTAT: &str = "339";
-        const CLOSING: &str = "interposer operation 4 from a child process";
-        const FSTATTING: &str = "339 from a child process";
-        // What waits when the entry arrives: the held call; also the kept one;
-        // the kept one after the check's return.
-        for (reverse, waiting, id, number, pending, held, new, process) in [
-            (false, 0, 3, 470, CHECK, CLOSE, "470", "another process"),
-            (
-                false,
-                0,
-                1,
-                339,
-                CHECK,
-                CLOSE,
-                "339",
-                "the pending call's process",
-            ),
-            (
-                false,
-                0,
-                2,
-                339,
-                CHECK,
-                CLOSE,
-                "339",
-                "the held call's process",
-            ),
-            (false, 1, 4, 339, CHECK, CLOSE, "339", "another process"),
-            (false, 2, 4, 5, CLOSING, FSTAT, "5", "another process"),
-            (
-                false,
-                2,
-                2,
-                5,
-                CLOSING,
-                FSTAT,
-                "5",
-                "the pending call's process",
-            ),
-            (
-                false,
-                2,
-                3,
-                5,
-                CLOSING,
-                FSTAT,
-                "5",
-                "the held call's process",
-            ),
-            (true, 0, 3, 470, CHECK, FSTAT, "470", "another process"),
-            (true, 1, 4, 5, CHECK, FSTAT, "5", "another process"),
-            (true, 2, 4, 5, FSTATTING, CLOSE, "5", "another process"),
-        ] {
-            let (mut s, _, id_, first) = kept_third("", reverse);
-            first.unwrap();
-            let detail = call_detail(&existence(DirRef::Cwd, 0), &stat_registers(466, 0x30));
-            s.pending_call = Some((task(1), ThreadId(task(1).0), id_, detail));
-            match waiting {
-                0 => s.third_entry = None,
-                1 => {}
-                _ => s.handle_event(call_return(1)).unwrap(),
-            }
-            let error = s.handle_event(entry(id, number)).unwrap_err();
-            let text = format!("{TEXT}{pending}, held call {held}, new call {new} from {process}");
-            assert!(
-                error.to_string().contains(&text) && error.context.ends_with(process),
-                "{error}"
-            );
-            assert!(s.poisoned && s.held_stat.is_none() && s.third_entry.is_none());
-        }
-        // The other refusals keep their text.
-        for (poll, reason) in ending_events() {
-            let umbra_platform::EventPoll::Event(event) = poll else {
-                continue;
-            };
-            if reason == "third entry" {
-                continue;
-            }
-            let (mut s, _, _, first) = kept_third("", false);
-            first.unwrap();
-            let error = s.handle_event(event).unwrap_err();
-            assert!(
-                error.context.ends_with(&format!(
-                    "{reason} while a held call waits for another process's stat return"
-                )),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn held_stat_third_keeps_only_the_measured_order() {
-        type Change = fn(&mut Supervisor);
-        let same: Change = |_| {};
-        for (what, change, id, number, reason) in [
-            // The pending call is a stat, or belongs to a child process.
-            (
-                "stat",
-                (|s| s.stat_owner.as_mut().unwrap().3 = false) as Change,
-                3,
-                339,
-                "third entry",
-            ),
-            (
-                "not root",
-                |s| s.state.processes.root = Some(ProcessHandle(task(9))),
-                3,
-                339,
-                "third entry",
-            ),
-            // The held call is not a close, or not one through the interposer.
-            (
-                "held fstat",
-                |s| {
-                    let held = s.held_stat.as_mut().unwrap();
-                    held.operation = FsOp::Fstat { fd: TracedFd(4096) };
-                    held.registers = stat_registers(339, 0);
-                },
-                3,
-                339,
-                "third entry",
-            ),
-            (
-                "direct close",
-                |s| s.held_stat.as_mut().unwrap().registers = stat_registers(6, 0),
-                3,
-                339,
-                "third entry",
-            ),
-            // The entry is another call, or comes from one of the two processes.
-            ("stat third", same, 3, 470, "third entry"),
-            ("pending process", same, 1, 339, "third entry"),
-            ("held process", same, 2, 339, "third entry"),
-            // An fstat64 is held, and the entry is another interposer call.
-            (
-                "another interposer call",
-                |s| {
-                    let held = s.held_stat.as_mut().unwrap();
-                    held.operation = FsOp::Fstat { fd: TracedFd(4096) };
-                    held.registers = stat_registers(339, 0);
-                },
-                3,
-                umbra_platform::INTERPOSE_TRAP,
-                "third entry",
-            ),
-        ] {
-            let (mut s, kept, operation, first) = kept_third("", false);
-            first.unwrap();
-            s.third_entry = None;
-            change(&mut s);
-            let result = s.handle_event(entry(id, number));
-            assert_held_refusal(&s, result, reason);
-            assert!(s.third_entry.is_none(), "{what}");
-            assert_eq!(s.operations.get(&ThreadId(task(1).0)), Some(&operation));
-            assert!(kept.0.lock().unwrap().log.is_empty(), "{what}");
-        }
-        // A close arrives while an fstat64 is held, outside the measured order,
-        // or while another close is held.
-        for (what, reverse, change, id) in [
-            (
-                "stat",
-                true,
-                (|s| s.stat_owner.as_mut().unwrap().3 = false) as Change,
-                3,
-            ),
-            (
-                "not root",
-                true,
-                |s| s.state.processes.root = Some(ProcessHandle(task(9))),
-                3,
-            ),
-            ("pending process", true, same, 1),
-            ("held process", true, same, 2),
-            ("two closes", false, same, 3),
-        ] {
-            let (mut s, kept, _, first) = kept_third("", reverse);
-            first.unwrap();
-            s.third_entry = None;
-            change(&mut s);
-            let result = s.handle_event(close_entry(id));
-            assert_held_refusal(&s, result, "third entry");
-            assert!(s.third_entry.is_none(), "{what}");
-            assert!(kept.0.lock().unwrap().log.is_empty(), "{what}");
-        }
-    }
-
-    fn ending_events() -> [(umbra_platform::EventPoll, &'static str); 5] {
-        use umbra_platform::EventPoll::{Event, Idle};
-        let thread = ThreadId(task(2).0);
-        [
-            (Event(entry(4, 339)), "third entry"),
-            (Event(call_return(4)), "wrong return"),
-            (
-                Event(TraceEvent::Signal {
-                    task: task(2),
-                    thread,
-                    signal: 30,
-                    token: umbra_core::SignalToken {
-                        task: task(2),
-                        thread,
-                        exec_generation: 0,
-                        sequence: 1,
-                        signal: 30,
-                    },
-                }),
-                "signal",
-            ),
-            (
-                Event(TraceEvent::Exit {
-                    task: task(2),
-                    status: ExitStatus::Code(0),
-                }),
-                "other event",
-            ),
-            (Idle, "idle"),
-        ]
-    }
-
-    #[test]
-    fn held_stat_third_is_dropped_when_the_run_ends() {
-        for reverse in [false, true] {
-            for released in [false, true] {
-                for (poll, reason) in ending_events() {
-                    let (mut s, kept, _, result) = kept_third("", reverse);
-                    result.unwrap();
-                    if released {
-                        kept.0
-                            .lock()
-                            .unwrap()
-                            .polls
-                            .push_back(umbra_platform::EventPoll::Event(call_return(1)));
-                        s.step().unwrap();
-                    }
-                    kept.0.lock().unwrap().polls = [poll].into();
-                    let result = s.step();
-                    assert_held_refusal(&s, result, reason);
-                    assert!(s.third_entry.is_none());
-                    assert!(s.step().unwrap_err().to_string().contains("poisoned"));
-                    let state = kept.0.lock().unwrap();
-                    assert_eq!(state.log.contains(&"resume 1".to_owned()), released);
-                    assert!(!state.log.contains(&"resume 3".to_owned()));
-                }
-            }
-            // A failed poll or renewal after the pending return.
-            for renewal in [false, true] {
-                let (mut s, kept, _, result) = kept_third("", reverse);
-                result.unwrap();
-                kept.0
-                    .lock()
-                    .unwrap()
-                    .polls
-                    .push_back(umbra_platform::EventPoll::Event(call_return(1)));
-                s.step().unwrap();
-                assert!(s.third_entry.is_some());
-                if renewal {
-                    kept.0.lock().unwrap().fail = "renewal after resume 2";
-                    s.renew_at = Some(Instant::now());
-                } else {
-                    kept.0.lock().unwrap().fail = "poll";
-                }
-                s.step().unwrap_err();
-                assert!(s.poisoned && s.third_entry.is_none());
-                assert!(!kept.0.lock().unwrap().log.contains(&"resume 3".to_owned()));
-            }
-            // The first bound still ends the wait with an entry kept.
-            let (mut s, kept, _, result) = kept_third("", reverse);
-            result.unwrap();
-            s.held_stat.as_mut().unwrap().end = Instant::now() - Duration::from_millis(1);
-            let result = s.step();
-            assert_held_refusal(&s, result, "bound expired");
-            assert!(s.third_entry.is_none() && kept.0.lock().unwrap().log.is_empty());
-        }
-    }
-
-    #[test]
-    fn held_stat_third_failures_drop_it() {
-        // Each step from the pending return to the kept entry's own handling
-        // fails once. The second field counts the calls that had answered: the
-        // root's check, then the held call.
-        for (fail, released, text) in [
-            ("poll", 0, "failed poll"),
-            ("registers 2", 0, "failed registers 2"),
-            ("changed 2", 0, "pending stat: changed stop"),
-            ("lost stop 2", 0, "pending stat: changed stop"),
-            ("lost process 2", 0, "unknown supervised task"),
-            ("lost owner", 0, "pending stat: missing owner"),
-            ("commit 1", 0, "failed commit 1"),
-            ("resume 1", 0, "failed resume 1"),
-            ("renewal after resume 1", 1, "failed renewal"),
-            ("resolve 2", 1, "failed resolve 2"),
-            ("write 2", 1, "failed write 2"),
-            ("resume 2", 1, "failed resume 2"),
-            ("commit 2", 1, "failed commit 2"),
-            ("release 2", 1, "failed release 2"),
-            ("renewal after release 2", 2, "failed renewal"),
-            ("registers 3", 2, "failed registers 3"),
-            ("changed 3", 2, "pending stat: changed stop"),
-            ("decode 3", 2, "failed decode 3"),
-            ("resume 3", 2, "failed resume 3"),
-        ] {
-            for reverse in [false, true] {
-                // The close writes nothing to the program's memory.
-                if fail == "write 2" && !reverse {
-                    continue;
-                }
-                let (mut s, kept, _, result) = kept_third(fail, reverse);
-                result.unwrap();
-                match fail {
-                    "lost stop 2" => {
-                        let threads = &mut s.process_mut(task(2)).unwrap().threads;
-                        threads.values_mut().next().unwrap().stop_reason = None;
-                    }
-                    "lost process 2" => {
-                        s.state.processes.processes.remove(&task(2));
-                    }
-                    "lost owner" => s.stat_owner = None,
-                    _ => {}
-                }
-                let renewal = fail.starts_with("renewal");
-                if renewal {
-                    // Every renewal check from here on renews.
-                    s.budget.as_mut().unwrap().renew_after = Duration::ZERO;
-                    s.renew_at = Some(Instant::now());
-                }
-                let result = if fail == "poll" {
-                    s.step()
-                } else {
-                    s.handle_event(call_return(1))
-                        .and_then(|()| s.handle_event(call_return(2)))
-                };
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains(text), "{fail}: {error}");
-                // A failed step clears what waits, as the loop around it does.
-                assert!(
-                    s.poisoned && s.held_stat.is_none() && s.third_entry.is_none(),
-                    "{fail}"
-                );
-                assert_eq!(s.state.lifecycle, RunLifecycle::RecoveryRequired);
-                let before = kept.0.lock().unwrap().log.len();
-                assert!(s.step().unwrap_err().to_string().contains("poisoned"));
-                let log = &kept.0.lock().unwrap().log;
-                assert_eq!(log.len(), before, "{fail}: nothing runs afterwards");
-                // The failed step is the last one; what it names did not happen.
-                let done = |name: &str| fail != name && log.iter().any(|l| l == name);
-                assert_eq!(
-                    usize::from(done("resume 1")) + usize::from(done("release 2")),
-                    released,
-                    "{fail}: {log:?}"
-                );
-                assert!(!done("resume 3"), "{fail}");
-            }
-        }
-    }
-
-    #[test]
-    fn held_stat_bound_expired_before_poll() {
-        // Fake's poll is unreachable: the step must refuse without polling.
-        let (mut s, _, _) = held_stat(Instant::now() - Duration::from_millis(1));
-        let result = s.step();
-        assert_held_refusal(&s, result, "bound expired");
-    }
-
-    #[test]
-    fn held_stat_bound_expired_at_matching_return() {
-        // Fake's register read is unreachable: the refusal comes first, and
-        // the owner's return is not handled (its operation stays recorded).
-        let (mut s, owner, id) = held_stat(Instant::now() - Duration::from_millis(1));
-        let result = s.handle_event(owner_return(owner));
-        assert_held_refusal(&s, result, "bound expired");
-        assert_eq!(s.operations.get(&owner), Some(&id));
-    }
-
-    #[test]
-    fn held_stat_changed_registers_are_refused() {
-        let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
-        s.platform.control = Box::new(ReadsRegisters(stat_registers(470, 0x20)));
-        let result = s.handle_event(owner_return(owner));
-        assert_held_refusal(&s, result, "changed stop");
-        assert_eq!(s.operations.get(&owner), Some(&id));
-    }
-
-    #[test]
-    fn held_stat_changed_stop_reason_is_refused() {
-        let (mut s, owner, id) = held_stat(Instant::now() + Duration::from_secs(60));
-        s.platform.control = Box::new(ReadsRegisters(stat_registers(470, 0)));
-        let held = ThreadId(task(2).0);
-        s.process_mut(task(2))
-            .unwrap()
-            .threads
-            .get_mut(&held)
-            .unwrap()
-            .stop_reason = None;
-        let result = s.handle_event(owner_return(owner));
-        assert_held_refusal(&s, result, "changed stop");
-        assert_eq!(s.operations.get(&owner), Some(&id));
     }
 
     #[test]
@@ -7276,10 +6126,15 @@ mod tests {
         let error = h.entry_for(peer, operation()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidState);
         assert_eq!(error.operation, "supervisor.routing");
-        assert_eq!(
-            error.context,
-            "an event arrived between a routed operation's entry and its exit"
+        let seen = "an event arrived between a routed operation's entry and its exit: entry call ";
+        assert!(error.context.starts_with(seen), "{error}");
+        let from = format!(" from process {}, while call ", peer.0.native_id);
+        assert!(error.context.contains(&from), "{error}");
+        let of = format!(
+            " of process {} has not applied its descriptor effect",
+            root.0.native_id
         );
+        assert!(error.context.ends_with(&of), "{error}");
         assert!(h.resumes_since(mark).is_empty());
         assert_eq!(
             h.receipts()
