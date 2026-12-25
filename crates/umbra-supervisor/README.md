@@ -233,9 +233,11 @@ During a routed parked wait, a signal to a running sibling still goes
 through the supervisor. The platform keeps parked callers out of the resume,
 queues stops during quiesce and closes delivery at shutdown. It handles the
 selected child's `SIGCHLD` when a saved waiter wakes or a sibling waits
-first. While the wait for A is parked and A is unfinished, a caught signal
-for B can run on a parked thread after an open return window closes. The
-handler returns to the saved entry with A still parked. The platform
+first. A caught `SIGCHLD` that the kernel gives to a running sibling runs its
+handler there, beside the parked waits. While the wait for A is parked and A is
+unfinished, a signal for B that stops a parked thread or meets an open return
+window runs on a parked thread once the window closes. That handler returns to
+the saved entry with A still parked. The platform
 delivers a caught signal with `SA_RESTART`, including `SA_SIGINFO`, on that
 continuation without a supervisor signal token, and gives it the child's real
 exit details. The platform refuses before answering if restart is off or the

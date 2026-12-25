@@ -182,11 +182,12 @@ leave siblings running. A routed run also allows this for pid -1, for the
 no-cancel call and for several waits at a time. For a routed wait with siblings, explicit `SIGCHLD`
 ignore, no-child-wait, an unknown action or a handler without `SA_RESTART`
 stops the run before the answer. A handler with `SA_SIGINFO` and restart
-gets the child's real exit details. An admitted handler
-requires a signal stop on the waiting thread before its wait can return.
+gets the child's real exit details. The handler runs on the thread that the
+kernel chose when that thread does not wait itself. Otherwise the waiting thread
+needs a signal stop before its wait can return.
 A caught signal for another child can run the handler while the selected
 child is still running. The wait stays parked afterward.
-If the handler makes a traced call, even to the same `wait4` stub, the
+If a handler on a waiting thread makes a traced call, even to the same `wait4` stub, the
 run stops before the wait answer. It also stops if delivering another signal
 to a sibling would leave the parked handler stopped.
 These are temporary limitations tracked by #284

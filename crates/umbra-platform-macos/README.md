@@ -1193,13 +1193,20 @@ thread and image generation, PC, syscall and all four arguments against the
 saved wait. It checks again at wake. An unexpected owner stop or stale call
 ends the run. A pending return still runs only its own thread.
 
-Before a named child finishes, a `SIGCHLD` on a parked thread, a sibling or
-at a return gate can report another child. For a caught action the backend
-finishes any open return window first, then uses the delivery sequence below
-on a parked thread that does not block the signal. It arms the entry again
-before running the handler and checks the stack pointer and saved call on
-return. The wait stays parked. If every parked thread blocks the signal, the
-thread that the kernel chose runs the handler beside its running siblings.
+A caught `SIGCHLD` that stops a thread which is not parked runs the handler on
+that thread, beside its running siblings and parked waits. The kernel chose it,
+so it can take the signal; a parked thread may block it. This is also done when
+a wait is ready to be answered. Two stops are the exception: one inside a return
+window, and one while an interrupt for a ready wait is on its way. The helper
+would then give the signal twice. When the kernel shows that a thread has already
+taken `SIGCHLD`, no such interrupt is sent, because that stop serves as well.
+
+Before a named child finishes, a `SIGCHLD` on a parked thread or at a return gate
+can report another child. For a caught action the backend finishes any open
+return window first, then uses the delivery sequence below on a parked thread
+that does not block the signal. It arms the entry again before running the
+handler and checks the stack pointer and saved call on return. The wait stays
+parked.
 If all threads are parked, the recorded exit of an unnamed child starts
 this delivery without waiting for a signal stop. During the queries only one
 thread resumes. A traced call from the handler still ends the run. The default
@@ -1221,7 +1228,8 @@ the handler call begins, the backend writes the child's real details into its
 `siginfo_t`: `CLD_EXITED`, `CLD_KILLED` or `CLD_DUMPED`, the PID, the user and
 the status. Programs must tolerate extra notifications and coalescing. The backend
 reads the thread's signal mask. If the thread blocks `SIGCHLD`, the wait is
-answered and the call is left to a thread that can take it. Otherwise the backend
+answered and the call is left to a thread that can take it. A call sent again after
+a loss can then come after the wait's answer. Otherwise the backend
 asks the waiting thread for its own Mach port and uses `__pthread_kill` to
 send `SIGCHLD` to that thread. A process signal can land on a held sibling.
 At the signal stop the backend releases the port reference, restores the
