@@ -702,6 +702,11 @@ enum ReturnKind {
         original: RegisterSet,
         address: u64,
     },
+    /// Asked at the start of the handler of a signal that interrupted a parked wait.
+    SignalAction {
+        original: RegisterSet,
+        address: u64,
+    },
     Fork {
         restore: BTreeMap<u64, [u8; 4]>,
     },
@@ -5166,6 +5171,10 @@ impl MacosTraceBackend {
                 s.finish_waiter_pending(thread, &original, address, &regs)?;
                 return self.intercept(index, thread, original);
             }
+            ReturnKind::SignalAction { original, address } => {
+                s.finish_signal_action(thread, pending.entry, &original, address, &regs)?;
+                return s.continue_run();
+            }
             ReturnKind::WaiterPort { original } => {
                 return s.signal_waiter(thread, pending.entry, original, &regs);
             }
@@ -6221,6 +6230,9 @@ impl MacosTraceBackend {
             signal
         };
         if let Some(frame) = s.frame.take() {
+            if let Some(at) = frame.ends {
+                return s.query_restart(at, thread, signal, regs);
+            }
             let own = thread == frame.thread;
             // Another thread's stop can come first. The call has then begun or is
             // about to: its signal was given with the resume.
@@ -6282,6 +6294,7 @@ impl MacosTraceBackend {
                 matches!(
                     p.kind,
                     ReturnKind::ChildAction { .. }
+                        | ReturnKind::SignalAction { .. }
                         | ReturnKind::WaiterMask { .. }
                         | ReturnKind::WaiterPort { .. }
                 ) || (matches!(p.kind, ReturnKind::AwaitChildSignal { .. }) && pc == p.entry)
@@ -8872,7 +8885,14 @@ impl TraceBackend for MacosTraceBackend {
             {
                 return Err(unsupported("signal-stop-identity: unsafe delivery state"));
             }
-            let specific = if gate_child {
+            let interrupted = s.news.interrupted.take();
+            let step = match interrupted.filter(|at| at.thread == command.thread) {
+                Some(at) => s.interrupt_packet(at)?,
+                None => None,
+            };
+            let specific = if step.is_some() {
+                step
+            } else if gate_child {
                 let then = format!("vCont;c:{:x}", command.thread.0.native_id);
                 Some(s.child_packet(command.thread, &then)?)
             } else if child {

@@ -72,6 +72,8 @@ pub(super) struct News {
     /// How many children's ends were seen.
     pub(super) ends: u64,
     pub(super) asked: Option<Asked>,
+    /// Set until the signal's own resume.
+    pub(super) interrupted: Option<Interrupted>,
     /// An interrupt was sent for a parked wait, and its own stop is still to come.
     pub(super) woken: bool,
 }
@@ -82,6 +84,17 @@ pub(super) struct Frame {
     pub(super) thread: ThreadId,
     /// The resume the process gets after that.
     pub(super) then: String,
+    /// Another signal's handler, which can end the wait that it interrupts.
+    pub(super) ends: Option<Interrupted>,
+}
+
+/// A parked wait that an ordinary signal interrupted.
+#[derive(Clone, Copy)]
+pub(super) struct Interrupted {
+    pub(super) thread: ThreadId,
+    /// The wait's armed entry.
+    entry: u64,
+    signal: i32,
 }
 
 /// What the kernel records of one process (Darwin arm64 `kinfo_proc`).
@@ -118,7 +131,10 @@ impl Record {
         (self.0[280 / 4] & 0xffff) as i32
     }
     fn caught(&self) -> bool {
-        self.0[236 / 4] & (1 << (libc::SIGCHLD - 1)) != 0
+        self.catches(libc::SIGCHLD)
+    }
+    fn catches(&self, signal: i32) -> bool {
+        self.0[236 / 4] & (1 << (signal - 1)) != 0
     }
     /// The signal a thread took and waits to be answered for.
     fn taken(&self) -> Option<i32> {
@@ -550,6 +566,7 @@ impl Session {
             self.frame = Some(Frame {
                 thread,
                 then: then.into(),
+                ends: None,
             });
             return Ok(format!("vCont;S14:{id:x}"));
         }
@@ -561,6 +578,100 @@ impl Session {
         } else {
             then.into()
         })
+    }
+
+    /// The resume that gives a parked wait's thread its ordinary signal. With a handler
+    /// it runs one step alone, up to the start of the handler. `None`: no handler, so
+    /// the signal ends no wait.
+    pub(super) fn interrupt_packet(&mut self, at: Interrupted) -> Result<Option<String>> {
+        let record = Record::read(self.id.0.native_id as i32)?;
+        if !record.is_some_and(|r| r.catches(at.signal)) {
+            return Ok(None);
+        }
+        self.frame = Some(Frame {
+            thread: at.thread,
+            then: String::new(),
+            ends: Some(at),
+        });
+        Ok(Some(format!(
+            "vCont;S{:02x}:{:x}",
+            at.signal, at.thread.0.native_id
+        )))
+    }
+
+    /// The handler is about to begin. Ask in the wait's place, as the other questions
+    /// do, whether it was installed with `SA_RESTART`.
+    pub(super) fn query_restart(
+        &mut self,
+        at: Interrupted,
+        thread: ThreadId,
+        signal: i32,
+        original: RegisterSet,
+    ) -> Result<()> {
+        if thread != at.thread
+            || !in_signal_trampoline(get(&original, PC)?)
+            || !matches!(signal, libc::SIGTRAP | libc::SIGCHLD)
+        {
+            return Err(unsupported(format!(
+                "park: another stop before an interrupted wait's answer is known: signal={signal}"
+            )));
+        }
+        if signal == libc::SIGCHLD {
+            self.owe()?;
+        }
+        let address = self.allocate(&[0; std::mem::size_of::<libc::sigaction>()])?;
+        let mut query = original.clone();
+        set(&mut query, PC, at.entry)?;
+        set(&mut query, 16, 46)?;
+        set(&mut query, 0, at.signal as u64)?;
+        set(&mut query, 1, 0)?;
+        set(&mut query, 2, address)?;
+        self.set_regs(thread, &query)?;
+        self.return_stop(thread, ReturnKind::SignalAction { original, address })
+    }
+
+    /// Without `SA_RESTART` the wait ends with `EINTR`, as natively: the handler returns
+    /// to the registers the kernel saved for it, so the answer goes there. With it the
+    /// wait starts again. (Darwin arm64: `_sigtramp` gets the `ucontext_t` in x4.)
+    pub(super) fn finish_signal_action(
+        &mut self,
+        thread: ThreadId,
+        entry: u64,
+        original: &RegisterSet,
+        address: u64,
+        regs: &RegisterSet,
+    ) -> Result<()> {
+        const MCONTEXT: u64 = 48;
+        const X0: u64 = 16;
+        const SAVED_PC: u64 = 272;
+        const SAVED_CPSR: u64 = 280;
+        if !answered(regs)? {
+            return Err(unsupported("park: signal action unavailable"));
+        }
+        let mut word = [0; 4];
+        let flags = address + std::mem::offset_of!(libc::sigaction, sa_flags) as u64;
+        self.task.read(flags, &mut word)?;
+        let restarts = i32::from_ne_bytes(word) & libc::SA_RESTART != 0;
+        self.set_regs(thread, original)?;
+        if !restarts {
+            let mut long = [0; 8];
+            self.task.read(get(original, 4)? + MCONTEXT, &mut long)?;
+            let saved = u64::from_ne_bytes(long);
+            self.task.read(saved + SAVED_PC, &mut long)?;
+            if u64::from_ne_bytes(long) != entry {
+                return Err(unsupported(
+                    "park: interrupted wait without its saved entry",
+                ));
+            }
+            self.task.read(saved + SAVED_CPSR, &mut word)?;
+            let failed = u32::from_ne_bytes(word) | 1 << 29;
+            self.write(saved + X0, &(libc::EINTR as u64).to_ne_bytes())?;
+            self.write(saved + SAVED_CPSR, &failed.to_ne_bytes())?;
+            self.write(saved + SAVED_PC, &(entry + 4).to_ne_bytes())?;
+        }
+        #[cfg(feature = "test-park-order")]
+        eprintln!("routed: interrupted wait restarts={restarts}");
+        Ok(())
     }
 
     pub(super) fn can_wake(&self) -> bool {
@@ -930,8 +1041,8 @@ impl Session {
 
     /// The thread took a signal while it was asked a question for its wait. Give it
     /// its own registers back at the wait's armed entry: the signal comes before the
-    /// wait, which then starts again and is asked again. A parked wait is given up for
-    /// that, and its thread parks again when it comes back.
+    /// wait, which then starts again and is asked again. A parked wait has begun, so a
+    /// handler without `SA_RESTART` ends it. Otherwise its thread parks again.
     pub(super) fn drop_question(
         &mut self,
         thread: ThreadId,
@@ -955,7 +1066,11 @@ impl Session {
                 self.release_port(get(&regs, 0)? as u32)?;
             }
         }
-        self.parked.remove(&thread);
+        self.news.interrupted = self.parked.remove(&thread).map(|_| Interrupted {
+            thread,
+            entry: asked.entry,
+            signal,
+        });
         if asked.hardware {
             self.rsp.ok(&format!("z1,{:x},4", asked.gate))?;
         } else {
