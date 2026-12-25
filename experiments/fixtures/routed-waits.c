@@ -310,7 +310,7 @@ int main(int argc, char **argv) {
         start(11, 0, 0); if (IS("unblocked")) start(12, 0, 0);
         install(on_child, 0); mask_child(SIG_BLOCK); end(0); UNTIL(pending()); collect(0); say("routed: waits pending=%d\n", pending());
         mask_child(SIG_UNBLOCK); traced(3); show_calls(); if (made > 1) { go(1); collect(1); }
-    } else if (!strncmp(c, "signal_action_", 14) || !strncmp(c, "signal_mask_", 12) || !strncmp(c, "signal_port_", 12) || !strncmp(c, "eintr_", 6)) {
+    } else if (!strncmp(c, "signal_action_", 14) || !strncmp(c, "signal_mask_", 12) || !strncmp(c, "signal_port_", 12) || !strncmp(c, "signal_woken_", 13) || !strncmp(c, "eintr_", 6)) {
         // Child 2 ends while this process waits for child 1, or in the woken case child 1 itself. An ordinary signal meets the platform's questions to that
         // waiting thread, which alone can take it. In the eintr cases its handler has no SA_RESTART, so the wait ends.
         int number = strstr(c, "alrm") ? SIGALRM : SIGUSR1, two = !!strstr(c, "_two_"), own = !!strstr(c, "_woken_"); signal(number, on_ordinary);
