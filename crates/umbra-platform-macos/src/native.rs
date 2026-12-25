@@ -6331,6 +6331,24 @@ impl MacosTraceBackend {
                 };
                 return s.go(&packet);
             }
+            // The kernel chose a thread that can run the handler, so its call comes
+            // now, beside its running siblings. A parked thread may block the signal,
+            // also one whose wait is ready, and could not make the call in its place.
+            // With an interrupt on its way the helper would give the signal twice.
+            if self.routed_group
+                && !s.news.woken
+                && !s.parked.is_empty()
+                && !s.parked.contains_key(&thread)
+                && s.pending.is_empty()
+                && park::child_action(s.id.0.native_id as i32)?
+            {
+                if let Some(then) = s.sibling_actions(None)? {
+                    let packet = s.child_packet(thread, &then)?;
+                    s.returned_syscall = None;
+                    s.stopped = false;
+                    return s.go(&packet);
+                }
+            }
             // Before the selected child exits, a SIGCHLD on any thread
             // belongs to another child. Defer delivery across a disarmed
             // return window, including a signal stop at the gate itself.
@@ -6346,19 +6364,6 @@ impl MacosTraceBackend {
                 );
                 if park::child_action(s.id.0.native_id as i32)? {
                     s.owe()?;
-                    // No parked thread can run the handler. The one the kernel chose
-                    // can, beside its running siblings.
-                    if s.pending.is_empty()
-                        && !s.parked.contains_key(&thread)
-                        && s.open_waiter().is_none()
-                    {
-                        if let Some(then) = s.sibling_actions(None)? {
-                            let packet = s.child_packet(thread, &then)?;
-                            s.returned_syscall = None;
-                            s.stopped = false;
-                            return s.go(&packet);
-                        }
-                    }
                 }
                 return s.continue_absorbed();
             }

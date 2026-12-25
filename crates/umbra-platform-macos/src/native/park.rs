@@ -72,6 +72,8 @@ pub(super) struct News {
     /// How many children's ends were seen.
     pub(super) ends: u64,
     pub(super) asked: Option<Asked>,
+    /// An interrupt was sent for a parked wait, and its own stop is still to come.
+    pub(super) woken: bool,
 }
 
 /// A `SIGCHLD` handler call on its way. The thread runs one step, which ends at
@@ -362,6 +364,7 @@ impl Session {
         self.news.routed = true;
         self.news.signal = signal;
         self.news.taken = false;
+        self.news.woken &= signal != libc::SIGSTOP;
         if let Some(r) = Record::read(self.id.0.native_id as i32)? {
             if r.taken() != Some(libc::SIGCHLD) {
                 self.news.caught = r.caught();
@@ -1256,6 +1259,7 @@ impl MacosTraceBackend {
                 }
                 s.rsp.wake_interrupt_until(until)?;
                 s.wake_deadline = Some(until);
+                s.news.woken = true;
             }
             return Ok(());
         }
@@ -1306,6 +1310,15 @@ impl MacosTraceBackend {
             }
             return Ok(true);
         }
+        // A thread took the child's signal: its stop is on the way and does as well.
+        if self.routed_group {
+            #[cfg(feature = "test-park-order")]
+            waits::signal_taken(s.id.0.native_id as i32)?;
+            let r = Record::read(s.id.0.native_id as i32)?;
+            if r.is_some_and(|r| r.taken() == Some(libc::SIGCHLD)) {
+                return Ok(false);
+            }
+        }
         #[cfg(feature = "test-park-order")]
         if test("mt_park_wire_order") {
             s.rsp.wait_readable()?;
@@ -1317,6 +1330,7 @@ impl MacosTraceBackend {
         )?;
         s.rsp.wake_interrupt_until(until)?;
         s.wake_deadline = Some(until);
+        s.news.woken = true;
         #[cfg(feature = "test-park-order")]
         {
             eprintln!("fork: interrupt sent");
@@ -1492,6 +1506,24 @@ pub(super) mod waits {
             std::thread::sleep(Duration::from_millis(1));
         }
         eprintln!("routed: check point {at} ended={ends}");
+        Ok(())
+    }
+
+    /// Before the first look at a ready wait: the fixture's other thread sleeps in the
+    /// kernel and has taken the child's signal.
+    pub(crate) fn signal_taken(pid: i32) -> Result<()> {
+        let test = std::env::var("UMBRA_PARK_TEST");
+        if !matches!(test.as_deref(), Ok("last_call" | "worker_close")) || HELD.swap(true, SeqCst) {
+            return Ok(());
+        }
+        let limit = Instant::now() + Duration::from_secs(10);
+        while taken(pid) != Some(libc::SIGCHLD) {
+            if Instant::now() > limit {
+                return Err(unsupported("check point: no signal taken"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        eprintln!("routed: check point signal taken before the look");
         Ok(())
     }
 
