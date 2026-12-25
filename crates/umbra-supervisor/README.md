@@ -239,9 +239,9 @@ child's `SIGCHLD` when a saved waiter wakes or a sibling waits first. A caught
 beside the parked waits, except inside a return window or while the platform's
 own interrupt is on its way. While the wait for A is parked and A is unfinished,
 a signal for B that stops a parked thread or meets an open return window can run
-on a parked thread that does not block it once the window closes. If none can take
-it, delivery may be later. That handler
-returns to the saved entry with A still parked. The platform delivers a caught
+on a parked thread that does not block it once the window closes. That handler
+returns to the saved entry with A still parked. If no thread can take the signal,
+delivery may be later. The platform delivers a caught
 signal with `SA_RESTART`, including `SA_SIGINFO`, on that continuation without a
 supervisor signal token. For an exit that the platform identifies, it gives the
 handler the child's PID, code, status and user. For `SIGCHLD`, the platform
