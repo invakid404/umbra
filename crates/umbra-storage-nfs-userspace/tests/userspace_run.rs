@@ -10869,9 +10869,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // An owed SIGCHLD call now comes before a routed wait's answer. That happens before
     // dispatch of the computed plan and only for routed runs. single_thread and Fork
     // still match.
+    // A signal stop beside another thread's window, and the platform's own late interrupt,
+    // changed only the stop handling. single_thread and Fork still match.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("3007b6aadfe14fda3406baee3642104b195f59220aa4abe4244b282c929ea3dd"),
+        Some("9a3f129f7e11682d33b79fdccf8c1a279a455ef0fec1b212f2442754584c631d"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
