@@ -398,14 +398,14 @@ int main(int argc, char **argv) {
         // Every thread waits and no child has ended. Only the signal's handler lets the children end. "sent": the last
         // thread sends it to the other one before its own wait. "other": the first thread blocks it.
         // "late": it comes after the platform has done all it does for a signal. "beside": a third thread outlives it.
-        int sent = !!strstr(c, "_sent_"), third = c[0] == 'b', other = sent || third || strstr(c, "_other_") || strstr(c, "_late_"), ends = !!strstr(c, "_eintr_");
-        // "then": the first thread takes another signal after that. "wake": child 2 ends by itself.
+        int sent = !!strstr(c, "_sent_"), third = c[0] == 'b', then = !!strstr(c, "_then_"), other = sent || (third && !then) || strstr(c, "_other_") || strstr(c, "_late_"), ends = !!strstr(c, "_eintr_");
+        // "then": the first thread takes the signal, and the other one takes another signal after that. "wake": child 2 ends by itself.
         number = named_signal(c); act(number, on_release, ends ? 0 : SA_RESTART); ends_child = !!strstr(c, "_wake_");
-        if (strstr(c, "_then_")) act(SIGUSR2, on_ordinary, SA_RESTART);
+        if (then) act(SIGUSR2, on_ordinary, SA_RESTART);
         start(11, 0, 1); start(12, 0, !ends_child); block(SIG_BLOCK, SIGUSR2);
         if (third) { CHECK(!pthread_create(&t[2], NULL, aside, strstr(c, "_busy_") ? &rest : NULL)); UNTIL(atomic_load(&PAGE->slot[3].port)); if (!strstr(c, "_busy_")) kernel_sleep(PAGE->slot[3].port); }
-        block(other ? SIG_UNBLOCK : SIG_BLOCK, number); t[0] = park(0, kid[0]);
-        block(other ? SIG_BLOCK : SIG_UNBLOCK, number); if (strstr(c, "_then_")) block(SIG_UNBLOCK, SIGUSR2); PAGE->slot[1].want = kid[1];
+        block(other ? SIG_UNBLOCK : SIG_BLOCK, number); if (then) block(SIG_UNBLOCK, SIGUSR2); t[0] = park(0, kid[0]);
+        block(other ? SIG_BLOCK : SIG_UNBLOCK, number); if (then) block(SIG_BLOCK, SIGUSR2); PAGE->slot[1].want = kid[1];
         if (sent) CHECK(!pthread_kill(t[0], number)); else if (!routed) CHECK(!pthread_create(&z, NULL, sender, NULL));
         waiter(&PAGE->slot[1]); answer(t[0], 0); shown(&PAGE->slot[1]); if (ends) collect(other ? 0 : 1);
         say("routed: waits ordinary=%d\n", atomic_load(&ordinary));

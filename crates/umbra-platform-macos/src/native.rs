@@ -8693,8 +8693,7 @@ impl TraceBackend for MacosTraceBackend {
                 }
                 #[cfg(feature = "test-park-order")]
                 if i == 0 {
-                    if park::waits::report_first(&self.sessions) {
-                        self.sessions[i].rsp.wait_readable()?;
+                    if park::waits::report_first(&mut self.sessions)? {
                         continue;
                     }
                     park::waits::gone(&self.sessions[i]);
@@ -8707,9 +8706,7 @@ impl TraceBackend for MacosTraceBackend {
                 #[cfg(feature = "test-park-order")]
                 rsp::HOLD_EXIT.set(
                     park::waits::hides(i)
-                        || i == 2
-                            && park::waits::wake_case()
-                            && !park::waits::report_first(&self.sessions)
+                        || park::waits::hides_wake(&self.sessions, i)
                         || i == 2
                             && !self.sessions[1].done
                             && !park::fixture::POLLED.get()

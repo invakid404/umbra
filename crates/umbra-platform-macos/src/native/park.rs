@@ -2697,7 +2697,7 @@ pub(super) mod waits {
 
     /// The `_gap_` cases: a held thread takes the signal after the look before a
     /// resume.
-    pub(crate) fn gap(s: &Session) -> Result<()> {
+    pub(crate) fn gap(s: &mut Session) -> Result<()> {
         let now = |name: String| {
             name.contains("_gap_")
                 && (!name.contains("_wake_") || s.ready_waiter().is_some())
@@ -2710,6 +2710,21 @@ pub(super) mod waits {
         {
             send(s, libc::SIGUSR1, "gap");
             held(s, libc::SIGUSR1, "gap")?;
+            // Until the helper has it too, the resume would not answer the signal: the
+            // thread's own stop would follow.
+            let threads: Vec<_> = s.parked.keys().copied().collect();
+            let limit = Instant::now() + LIMIT;
+            loop {
+                for &thread in &threads {
+                    if s.shows(thread, libc::SIGUSR1)? {
+                        return Ok(());
+                    }
+                }
+                if Instant::now() > limit {
+                    return Err(unsupported("check point gap: the helper names no thread"));
+                }
+                std::thread::yield_now();
+            }
         }
         Ok(())
     }
@@ -2738,7 +2753,20 @@ pub(super) mod waits {
     /// The `_wake_` case: child 2's report is read when a stop of the third thread is
     /// already there to read. So the wake's interrupt comes after that stop, and is still
     /// open at the next resume. No other report of child 2 is read before.
-    pub(crate) fn report_first(sessions: &[Session]) -> bool {
+    pub(crate) fn report_first(sessions: &mut [Session]) -> Result<bool> {
+        let first = report_now(sessions);
+        if first {
+            sessions[0].rsp.wait_readable()?;
+        }
+        READABLE.store(first, SeqCst);
+        Ok(first)
+    }
+    /// Whether child 2's report stays unread for now.
+    pub(crate) fn hides_wake(sessions: &[Session], i: usize) -> bool {
+        i == 2 && wake_case() && !(READABLE.load(SeqCst) && report_now(sessions))
+    }
+    static READABLE: AtomicBool = AtomicBool::new(false);
+    fn report_now(sessions: &[Session]) -> bool {
         let s = &sessions[0];
         let mut word = [0; 4];
         beside(s).is_some_and(|(name, _)| name.contains("_wake_"))
@@ -2748,7 +2776,7 @@ pub(super) mod waits {
             && s.pending.is_empty()
             && !sessions[2].done
     }
-    pub(crate) fn wake_case() -> bool {
+    fn wake_case() -> bool {
         selected() && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.contains("_wake_"))
     }
 
