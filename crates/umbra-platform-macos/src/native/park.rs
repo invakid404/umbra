@@ -88,8 +88,8 @@ pub(super) struct News {
     /// The CPU time of each parked thread at the last resume. A held thread uses none until
     /// it takes a signal.
     ran: std::collections::BTreeMap<ThreadId, u64>,
-    /// A signal that some thread had taken at the last resume, when neither the helper nor
-    /// the CPU times named the thread.
+    /// A signal that some thread had taken at the last resume, when neither the CPU times
+    /// nor the helper, asked until its budget ended, named the thread.
     unsure: Option<i32>,
     /// When `ran` was read.
     ran_at: Option<Instant>,
@@ -841,19 +841,14 @@ impl Session {
         let unknown = waits.iter().any(|t| !last.contains_key(t));
         let mut found = None;
         for &thread in &waits {
-            let id = thread.0.native_id;
-            let reply = self.rsp.request(&format!("qThreadStopInfo{id:x}"))?;
-            #[cfg(feature = "test-park-order")]
-            let reply = waits::early(reply);
-            let number = reply.strip_prefix('T').and_then(|r| r.get(..2));
-            if number.map(rsp::number).transpose()? == Some(signal as u64) {
+            if self.shows(thread, signal)? {
                 found = Some(thread);
                 break;
             }
         }
         let mut several = false;
         if found.is_none() {
-            let mut ran = waits.into_iter().filter(|t| {
+            let mut ran = waits.iter().copied().filter(|t| {
                 last.get(t).is_some_and(|&before| {
                     used(pid, *t).is_some_and(|(now, rests)| now > before || !rests)
                 })
@@ -861,9 +856,15 @@ impl Session {
             found = ran.next();
             several = ran.next().is_some();
         }
-        let Some(thread) = found.filter(|_| !several) else {
-            // Otherwise a running thread took it.
-            self.news.unsure = (unknown || several).then_some(signal);
+        if several || (found.is_none() && unknown) {
+            // The process stays stopped, so the helper names the thread soon.
+            found = self.shown_later(signal)?;
+            if found.is_none() {
+                self.news.unsure = Some(signal);
+            }
+        }
+        // Otherwise a running thread took it.
+        let Some(thread) = found.filter(|t| waits.contains(t)) else {
             return Ok(None);
         };
         if self.frame.is_some() {
@@ -872,6 +873,34 @@ impl Session {
             )));
         }
         self.signal_first(thread, signal, then).map(Some)
+    }
+
+    /// Whether the helper shows that `thread` took `signal` and has no answer yet.
+    fn shows(&mut self, thread: ThreadId, signal: i32) -> Result<bool> {
+        let id = thread.0.native_id;
+        let reply = self.rsp.request(&format!("qThreadStopInfo{id:x}"))?;
+        #[cfg(feature = "test-park-order")]
+        let reply = waits::early(reply);
+        let number = reply.strip_prefix('T').and_then(|r| r.get(..2));
+        Ok(number.map(rsp::number).transpose()? == Some(signal as u64))
+    }
+
+    /// Ask about every thread until the helper names the one that took `signal`. `None`: it
+    /// did not within the stop budget, or the kernel shows the signal no more.
+    fn shown_later(&mut self, signal: i32) -> Result<Option<ThreadId>> {
+        let pid = self.id.0.native_id as i32;
+        let limit = (crate::clock::now() + STOP_BUDGET).min(self.rsp.deadline());
+        while crate::clock::now() < limit
+            && Record::read(pid)?.is_some_and(|r| r.taken() == Some(signal))
+        {
+            for thread in self.park_threads(false)? {
+                if self.shows(thread, signal)? {
+                    return Ok(Some(thread));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(None)
     }
 
     /// No window, handler or internal work is open, so a thread can be asked a question.
