@@ -399,8 +399,8 @@ int main(int argc, char **argv) {
         // thread sends it to the other one before its own wait. "other": the first thread blocks it.
         // "late": it comes after the platform has done all it does for a signal. "beside": a third thread outlives it.
         int sent = !!strstr(c, "_sent_"), third = c[0] == 'b', then = !!strstr(c, "_then_"), other = sent || (third && !then) || strstr(c, "_other_") || strstr(c, "_late_"), ends = !!strstr(c, "_eintr_");
-        // "then": the first thread takes the signal, and the other one takes another signal after that. "wake": child 2 ends by itself.
-        number = named_signal(c); act(number, on_release, ends ? 0 : SA_RESTART); ends_child = !!strstr(c, "_wake_");
+        // "then": the first thread takes the signal, and the other one takes another signal after that. "wake": child 2 ends by itself, and its signal stops no thread.
+        number = named_signal(c); act(number, on_release, ends ? 0 : SA_RESTART); ends_child = !!strstr(c, "_wake_"); if (ends_child) mask_child(SIG_BLOCK);
         if (then) act(SIGUSR2, on_ordinary, SA_RESTART);
         start(11, 0, 1); start(12, 0, !ends_child); block(SIG_BLOCK, SIGUSR2);
         if (third) { CHECK(!pthread_create(&t[2], NULL, aside, strstr(c, "_busy_") ? &rest : NULL)); UNTIL(atomic_load(&PAGE->slot[3].port)); if (!strstr(c, "_busy_")) kernel_sleep(PAGE->slot[3].port); }
