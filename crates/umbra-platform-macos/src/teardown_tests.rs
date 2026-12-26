@@ -4129,7 +4129,7 @@ pub(super) mod routed {
         if stop.starts_with("T14") {
             packet(p, stop);
         }
-        packet(p, &context(4096));
+        packet(p, &context(b.sessions[0].parked[&tid(7, 1)].call[0]));
         let s = &mut b.sessions[0];
         let reply = s.rsp.poll(Duration::from_secs(1)).unwrap().unwrap();
         assert!(s.wake_deadline.take().is_some());
@@ -4141,13 +4141,50 @@ pub(super) mod routed {
                 && b.sessions[0].pending.is_empty()
         );
     }
+    /// The saved wait of thread 7 stands at code that the platform can read, so it can ask
+    /// the thread a question there. Returns its entry.
+    fn readable_wait(b: &mut MacosTraceBackend) -> u64 {
+        static CODE: [u32; 2] = [0xd400_1001; 2];
+        let pc = CODE.as_ptr() as u64;
+        let s = &mut b.sessions[0];
+        s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+        let saved = s.breaks.remove(&4096).unwrap();
+        s.breaks.insert(pc, saved);
+        s.parked.get_mut(&tid(7, 1)).unwrap().call[0] = pc;
+        pc
+    }
+    /// The held thread 7 is asked which signals are pending on it, before the process runs.
+    /// None is. Checks that question, and that the other requests are `expected`.
+    fn asked_at_park(
+        b: &mut MacosTraceBackend,
+        p: &mut std::net::TcpStream,
+        expected: &str,
+        first: impl FnOnce(&mut MacosTraceBackend),
+    ) {
+        let pc = readable_wait(b);
+        let replies = helper(p, pc, "m7,8", "vCont;c:8", |_, _| unreachable!());
+        first(b);
+        b.stop(0, "T05thread:7;".into(), false).unwrap();
+        let mut seen = replies.join().unwrap();
+        // The question begins with the read of the saved registers and ends before the
+        // thread list for the resume.
+        let end = seen.iter().position(|r| r == "qfThreadInfo").unwrap();
+        let question: Vec<_> = seen.drain(1..end).collect();
+        let at = |r: &str| question.iter().position(|q| q == r).expect(r);
+        let ask = at("P10=3400000000000000;thread:7;");
+        assert!(ask < at("vCont;c:7") && at("vCont;c:7") < at(&format!("Z0,{pc:x},4")));
+        assert_eq!(b.sessions[0].news.old.get(&tid(7, 1)), Some(&0));
+        assert_eq!(seen.join(" "), expected);
+    }
     #[test]
     fn routed_park_owner_before_ready() {
         peer_case(|b, p| {
-            packet(p, &context(4096));
-            actions(p);
-            b.stop(0, "T14thread:7;".into(), false).unwrap();
-            wire(p, "g;thread:7; qfThreadInfo qsThreadInfo vCont;c:8");
+            asked_at_park(
+                b,
+                p,
+                "g;thread:7; qfThreadInfo qsThreadInfo vCont;c:8",
+                |b| b.stop(0, "T14thread:7;".into(), false).unwrap(),
+            );
             wake(b, p, "T11thread:7;");
         });
         eprintln!("\nrouted: routed_park_owner_before_ready verified");
@@ -4164,10 +4201,12 @@ pub(super) mod routed {
             b.quiesce(ProcessHandle(b.sessions[0].id)).unwrap();
             wire(p, "!");
             let (i, r) = b.quiesced_stops.pop_front().unwrap();
-            packet(p, &context(4096));
-            actions(p);
-            b.stop(i, r, true).unwrap();
-            wire(p, "g;thread:7; qfThreadInfo qsThreadInfo vCont;c:8");
+            asked_at_park(
+                b,
+                p,
+                "g;thread:7; qfThreadInfo qsThreadInfo vCont;c:8",
+                |b| b.stop(i, r, true).unwrap(),
+            );
             wake(b, p, "T11thread:7;");
         });
         eprintln!("\nrouted: routed_park_quiesce verified");
@@ -5301,12 +5340,15 @@ pub(super) mod routed {
         p: &std::net::TcpStream,
         pc: u64,
         threads: &'static str,
+        last: &'static str,
         mut answer: impl FnMut(u32, &str) -> String + Send + 'static,
     ) -> std::thread::JoinHandle<Vec<String>> {
         static SCRATCH: [u64; 2048] = [0; 2048];
         let mut helper = p.try_clone().unwrap();
         std::thread::spawn(move || {
             let (mut asked, mut byte, mut body, mut seen) = (0, [0], String::new(), vec![]);
+            // Thread 7 ran for a question. Its call has returned zero.
+            let mut returned = false;
             while helper.read(&mut byte).is_ok_and(|n| n == 1) {
                 body.push(byte[0] as char);
                 let Some((request, sum)) = body.split_once('#') else {
@@ -5319,6 +5361,11 @@ pub(super) mod routed {
                 body.clear();
                 let reply = match &request[..] {
                     "g;thread:8;" => context(8192),
+                    "g;thread:7;" if returned => {
+                        let mut regs = rsp::unhex(&context(pc + 4)).unwrap();
+                        regs[..8].fill(0);
+                        rsp::hex(&regs)
+                    }
                     r if r.starts_with("g;") => context(pc),
                     r if r.starts_with("_M") => format!("{:x}", SCRATCH.as_ptr() as u64),
                     "qfThreadInfo" => threads.into(),
@@ -5332,8 +5379,14 @@ pub(super) mod routed {
                 };
                 if !request.starts_with("vCont") {
                     packet(&mut helper, &reply);
+                } else {
+                    returned = request == "vCont;c:7";
                 }
+                let end = request == last;
                 seen.push(request);
+                if end {
+                    break;
+                }
             }
             seen
         })
@@ -5357,11 +5410,18 @@ pub(super) mod routed {
                 }));
             });
             b.sessions[1].wake_deadline = wake.map(|w| start + w);
-            park::TAKEN.set(Some(libc::SIGUSR1 as u32));
-            let replies = helper(p, 8192, "m7,8", move |asked, _| {
+            let pc = readable_wait(b);
+            let replies = helper(p, pc, "m7,8", "", move |asked, _| {
                 answer(asked, &clock).into()
             });
-            let end = b.stop(0, "T05thread:8;".into(), false);
+            // Thread 7 is first asked which signals are pending on it. None is.
+            let asked = b.stop(0, "T05thread:8;".into(), false);
+            let asks = b.sessions[0].pending.get(&tid(7, 1)).map(|w| &w.kind);
+            let asks = matches!(asks, Some(ReturnKind::WaiterPending { .. }));
+            let asked = asked.and_then(|()| b.stop(0, "T05thread:7;".into(), false));
+            park::TAKEN.set(Some(libc::SIGUSR1 as u32));
+            let end = asked.and_then(|()| b.stop(0, "T05thread:8;".into(), false));
+            assert!(asks, "{end:?}");
             crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
             park::TAKEN.set(None);
             // The peer reads what was sent up to here, and then the end.
@@ -5393,7 +5453,7 @@ pub(super) mod routed {
             wait.call[0] = pc;
             b.sessions[1].done = true;
             park::TAKEN.set(Some(libc::SIGUSR1 as u32));
-            let replies = helper(p, pc, "m7,8", |_, _| "T1ethread:7;".into());
+            let replies = helper(p, pc, "m7,8", "", |_, _| "T1ethread:7;".into());
             let end = b.service_waiters(0);
             park::TAKEN.set(None);
             // The peer reads what was sent up to here, and then the end.
@@ -5473,7 +5533,7 @@ pub(super) mod routed {
             s.parked.get_mut(&tid(7, 1)).unwrap().call[0] = pc;
             b.sessions[1].wake_deadline = wake.map(|w| start + w);
             b.sessions[1].news.closed = Some(start);
-            let replies = helper(p, pc, "m7,8,9", |_, request| {
+            let replies = helper(p, pc, "m7,8,9", "", |_, request| {
                 let taker = request == "qThreadStopInfo9";
                 if taker {
                     "T14thread:9;"
