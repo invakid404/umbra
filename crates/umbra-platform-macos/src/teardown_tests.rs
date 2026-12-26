@@ -5273,12 +5273,14 @@ pub(super) mod routed {
     }
 
     /// Answer the requests of a stopped process as the helper does. `answer` gives the reply
-    /// for each question about a thread. Ends with the connection, and returns the requests.
+    /// for each question about a thread, counted from 1. Ends with the connection, and returns
+    /// the requests.
     fn helper(
         p: &std::net::TcpStream,
         pc: u64,
-        mut answer: impl FnMut(u32) -> String + Send + 'static,
+        mut answer: impl FnMut(u32, &str) -> String + Send + 'static,
     ) -> std::thread::JoinHandle<Vec<String>> {
+        static SCRATCH: [u64; 2048] = [0; 2048];
         let mut helper = p.try_clone().unwrap();
         std::thread::spawn(move || {
             let (mut asked, mut byte, mut body, mut seen) = (0, [0], String::new(), vec![]);
@@ -5293,12 +5295,14 @@ pub(super) mod routed {
                 let request = request.trim_start_matches('$').to_owned();
                 body.clear();
                 let reply = match &request[..] {
+                    "g;thread:8;" => context(8192),
                     r if r.starts_with("g;") => context(pc),
+                    r if r.starts_with("_M") => format!("{:x}", SCRATCH.as_ptr() as u64),
                     "qfThreadInfo" => "m7,8".into(),
                     "qsThreadInfo" => "l".into(),
                     r if r.starts_with("qThreadStopInfo") => {
                         asked += 1;
-                        answer(asked)
+                        answer(asked, r)
                     }
                     r if r.starts_with("vCont") => String::new(),
                     _ => "OK".into(),
@@ -5331,7 +5335,7 @@ pub(super) mod routed {
             });
             b.sessions[1].wake_deadline = wake.map(|w| start + w);
             park::TAKEN.set(Some(libc::SIGUSR1 as u32));
-            let replies = helper(p, 8192, move |asked| answer(asked, &clock).into());
+            let replies = helper(p, 8192, move |asked, _| answer(asked, &clock).into());
             let end = b.stop(0, "T05thread:8;".into(), false);
             crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
             park::TAKEN.set(None);
@@ -5364,7 +5368,7 @@ pub(super) mod routed {
             wait.call[0] = pc;
             b.sessions[1].done = true;
             park::TAKEN.set(Some(libc::SIGUSR1 as u32));
-            let replies = helper(p, pc, |_| "T1ethread:7;".into());
+            let replies = helper(p, pc, |_, _| "T1ethread:7;".into());
             let end = b.service_waiters(0);
             park::TAKEN.set(None);
             // The peer reads what was sent up to here, and then the end.
@@ -5403,6 +5407,144 @@ pub(super) mod routed {
         });
         assert!(reason.contains("named no thread for signal 30 within 1."));
         eprintln!("\nrouted: routed_park_named_wake_due verified");
+    }
+
+    /// A wait of thread 7 is held while thread 8 stops twice. At the second stop another
+    /// thread has taken SIGCHLD, and child 1 may have ended. `time` gives thread 7's CPU time
+    /// for each stop and each look in it, both counted from 0, and can move the clock. Returns
+    /// the requests up to the first resume of thread 7, and the run's end.
+    fn held_time(
+        wake: Option<Duration>,
+        ready: bool,
+        mut time: impl FnMut(u32, u32, &std::sync::atomic::AtomicU64) -> Option<(u64, bool)> + 'static,
+    ) -> (Vec<String>, String) {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+        let mut result = (Vec::new(), String::new());
+        peer_case(|b, p| {
+            static CODE: [u32; 2] = [0xd400_1001; 2];
+            let pc = CODE.as_ptr() as u64;
+            let start = Instant::now();
+            let clock = Arc::new(AtomicU64::new(0));
+            let shown = clock.clone();
+            crate::clock::NOW_CALLBACK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    start + Duration::from_millis(shown.load(SeqCst))
+                }));
+            });
+            let (stop, look) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+            let (at, count) = (stop.clone(), look.clone());
+            park::TIMES.with(|t| {
+                *t.borrow_mut() = Some(Box::new(move |_| {
+                    time(at.load(SeqCst), count.fetch_add(1, SeqCst), &clock)
+                }));
+            });
+            let s = &mut b.sessions[0];
+            s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            let saved = s.breaks.remove(&4096).unwrap();
+            s.breaks.insert(pc, saved);
+            s.news.begun.insert(tid(7, 1));
+            s.parked.get_mut(&tid(7, 1)).unwrap().call[0] = pc;
+            b.sessions[1].wake_deadline = wake.map(|w| start + w);
+            b.sessions[1].news.closed = Some(start);
+            let replies = helper(p, pc, |_, request| {
+                let taker = request == "qThreadStopInfo8";
+                if taker {
+                    "T14thread:8;"
+                } else {
+                    "T05thread:7;"
+                }
+                .into()
+            });
+            let end = b.stop(0, "T05thread:8;".into(), false).and_then(|()| {
+                stop.store(1, SeqCst);
+                look.store(0, SeqCst);
+                park::TAKEN.set(Some(libc::SIGCHLD as u32));
+                b.sessions[1].done = ready;
+                b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().ready = ready;
+                b.stop(0, "T05thread:8;".into(), false)?;
+                if ready && b.sessions[0].stopped {
+                    b.service_waiters(0)?;
+                }
+                Ok(())
+            });
+            crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+            park::TIMES.with(|t| *t.borrow_mut() = None);
+            park::TAKEN.set(None);
+            b.sessions[0].rsp.test_close();
+            let mut seen = replies.join().unwrap();
+            let run = seen.iter().position(|r| r == "vCont;c:7");
+            seen.truncate(run.map_or(seen.len(), |at| at + 1));
+            result = (seen, end.map_or_else(|e| e.to_string(), |()| "none".into()));
+        });
+        eprintln!("routed: end {}", result.1);
+        result
+    }
+    /// The held thread was asked with `sigpending` (52) before it ran for anything else.
+    fn asked_pending(seen: &[String]) -> bool {
+        seen.iter().any(|r| r == "P10=3400000000000000;thread:7;")
+            && seen.last().is_some_and(|r| r == "vCont;c:7")
+    }
+    /// The time of a held thread rose, and the next look at it fails. The rise is still known,
+    /// so the thread is asked.
+    #[test]
+    fn routed_park_unread_held() {
+        let (seen, end) = held_time(None, false, |stop, look, _| match (stop, look) {
+            (0, _) => Some((10, true)),
+            (_, 1) => None,
+            _ => Some((20, true)),
+        });
+        assert!(asked_pending(&seen), "{end}: {seen:?}");
+        eprintln!("\nrouted: routed_park_unread_held verified");
+    }
+    /// The same for a thread that is about to run for its wait's answer: the question is first.
+    #[test]
+    fn routed_park_unread_leaving() {
+        let (seen, end) = held_time(None, true, |stop, look, _| match (stop, look) {
+            (0, _) => Some((10, true)),
+            (_, 1) => None,
+            _ => Some((20, true)),
+        });
+        assert!(asked_pending(&seen), "{end}: {seen:?}");
+        eprintln!("\nrouted: routed_park_unread_leaving verified");
+    }
+    /// The time of a held thread can no longer be read. The run ends and says so.
+    #[test]
+    fn routed_park_unread_always() {
+        let (_, end) = held_time(None, false, |stop, _, clock| {
+            clock.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            (stop == 0).then_some((10, true))
+        });
+        assert!(
+            end.contains("time of a parked thread cannot be read within 5."),
+            "{end}"
+        );
+        eprintln!("\nrouted: routed_park_unread_always verified");
+    }
+    /// A held thread never comes to rest. The one limit of the search ends the run.
+    #[test]
+    fn routed_park_no_rest() {
+        let (_, end) = held_time(None, false, |_, _, clock| {
+            clock.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            Some((10, false))
+        });
+        assert!(
+            end.contains("a parked thread does not rest within 5."),
+            "{end}"
+        );
+        eprintln!("\nrouted: routed_park_no_rest verified");
+    }
+    /// The same while another process's interrupt is due in one second.
+    #[test]
+    fn routed_park_no_rest_wake_due() {
+        let (_, end) = held_time(Some(Duration::from_secs(1)), false, |_, _, clock| {
+            clock.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            Some((10, false))
+        });
+        assert!(
+            end.contains("a parked thread does not rest within 1."),
+            "{end}"
+        );
+        eprintln!("\nrouted: routed_park_no_rest_wake_due verified");
     }
 
     // ---- The read channel, driven as the interposer library drives it (no network) ----

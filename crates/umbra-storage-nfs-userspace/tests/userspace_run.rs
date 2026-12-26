@@ -21044,6 +21044,13 @@ waits_tests! {
     routed_waits_cross: "cross", None;
     routed_waits_cross_ready: "cross_ready", None;
     routed_waits_cross_call: "cross_call", None;
+    routed_waits_cross_nested: "cross_nested", Some("signal 30 cross");
+    routed_waits_cross_first: "cross_first", Some("signal 30 cross");
+    routed_waits_cross_own_before: "cross_own_before", Some("signal 30 cross");
+    routed_waits_cross_own_before_owed: "cross_own_before_owed", Some("signal 30 cross");
+    routed_waits_cross_own_after: "cross_own_after", Some("signal 30 cross");
+    routed_waits_cross_own_after_owed: "cross_own_after_owed", Some("signal 30 cross");
+    routed_waits_one_wait_sigwait: "one_wait_sigwait", Some("signal 30 leaving");
     routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
     routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
     routed_waits_children_queues: "children_queues", None;

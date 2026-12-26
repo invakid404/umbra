@@ -209,6 +209,10 @@ fn action(pid: i32, signal: i32) -> Result<Action> {
 fn used(pid: i32, thread: ThreadId) -> Option<(u64, bool)> {
     const PROC_PIDTHREADID64INFO: i32 = 15;
     const TH_STATE_RUNNING: i32 = 1;
+    #[cfg(all(test, feature = "test-park-order"))]
+    if pid >= i32::MAX - 2 {
+        return TIMES.with(|t| t.borrow_mut().as_mut().and_then(|f| f(thread.0.native_id)));
+    }
     // SAFETY: plain data, and a writable record with its exact size.
     let mut info: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of_val(&info) as i32;
@@ -232,7 +236,13 @@ fn used(pid: i32, thread: ThreadId) -> Option<(u64, bool)> {
 thread_local! {
     /// The signal that a unit test's process took and that has no answer yet.
     pub(super) static TAKEN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The CPU time of a unit test's thread, and whether it is at rest. `None`: it cannot be
+    /// read.
+    pub(super) static TIMES: std::cell::RefCell<Option<Times>> = const { std::cell::RefCell::new(None) };
 }
+
+#[cfg(all(test, feature = "test-park-order"))]
+pub(super) type Times = Box<dyn FnMut(u64) -> Option<(u64, bool)>>;
 
 /// The thread to which the kernel gives a signal that no thread can block: the first in
 /// its list (xnu kern_sig.c, psignal_internal). `None`: the process is gone.
@@ -2081,6 +2091,25 @@ impl MacosTraceBackend {
         Ok(())
     }
 
+    /// The check point of `one_wait_sigwait`: child 1's exit report is read now.
+    #[cfg(feature = "test-park-order")]
+    pub(super) fn report_at_entry(&mut self, parent: usize) -> Result<()> {
+        if parent != 0 || !waits::reports(&self.sessions[0]) {
+            return Ok(());
+        }
+        let limit = Instant::now() + Duration::from_secs(10);
+        let report = loop {
+            if let Some(report) = self.sessions[1].rsp.poll_exit()? {
+                break report;
+            }
+            if Instant::now() > limit {
+                return Err(unsupported("check point report: child 1 does not end"));
+            }
+            std::thread::yield_now();
+        };
+        self.stop(1, report, false)
+    }
+
     /// Whether `child` has ended and waits for its parent, as the kernel shows it.
     /// The first sight records its details, while they are there to read.
     pub(super) fn see_end(&mut self, child: usize) -> Result<bool> {
@@ -2441,6 +2470,8 @@ impl MacosTraceBackend {
                 s.ask_doubt(thread)?;
                 return Ok(true);
             }
+            #[cfg(feature = "test-park-order")]
+            waits::leaving(s, thread)?;
             // With no named child left the kernel answers ECHILD.
             let wanted = s.parked[&thread].wanted;
             let named = !self.waitable(index, wanted).is_empty();
@@ -2884,6 +2915,37 @@ pub(super) mod waits {
     }
     fn wake_case() -> bool {
         selected() && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.contains("_wake_"))
+    }
+
+    /// `one_wait_sigwait`: child 1 ends while another thread's call is about to begin, and
+    /// its report is read then.
+    pub(crate) fn reports(s: &Session) -> bool {
+        static REPORTED: AtomicBool = AtomicBool::new(false);
+        let now = selected() && test("one_wait_sigwait") && s.parked.len() == 1;
+        let now = now && !REPORTED.swap(true, SeqCst);
+        if now {
+            put(s, PAGE, 1);
+        }
+        now
+    }
+    /// The same case: a signal that every thread blocks wakes the first thread, just before
+    /// this platform runs it for its wait's answer.
+    pub(crate) fn leaving(s: &Session, thread: ThreadId) -> Result<()> {
+        if !selected() || !test("one_wait_sigwait") || SENT.swap(true, SeqCst) {
+            return Ok(());
+        }
+        let pid = s.id.0.native_id as i32;
+        let before = s.news.held.get(&thread).map(|rest| rest.time);
+        let before = before.ok_or_else(|| unsupported("check point leaving: no known time"))?;
+        send(s, libc::SIGUSR1, "leaving");
+        let limit = Instant::now() + LIMIT;
+        while used(pid, thread).is_none_or(|(time, rests)| time <= before || !rests) {
+            if Instant::now() > limit {
+                return Err(unsupported("check point leaving: the thread was not woken"));
+            }
+            std::thread::yield_now();
+        }
+        Ok(())
     }
 
     /// The `_helper_` case checks what the platform needs of the helper: a resume that

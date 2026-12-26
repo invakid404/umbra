@@ -9106,6 +9106,7 @@ impl TraceBackend for MacosTraceBackend {
                 self.case_window_opens(i, number);
                 #[cfg(feature = "test-park-order")]
                 if park::waits::selected() {
+                    self.report_at_entry(i)?;
                     let regs = self.sessions[i].regs(command.thread)?;
                     park::waits::settle(&self.sessions, i, &regs)?;
                     park::waits::hold(&mut self.sessions, i, command.thread, "call_entry")?;

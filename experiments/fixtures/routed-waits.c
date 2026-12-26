@@ -40,6 +40,7 @@ static pid_t kid[4];
 static char out[4096]; static size_t used;
 static struct call { pid_t pid; int code, status; } call_[32];
 static atomic_int calls, ordinary, order;
+static pid_t (*wait_call)(pid_t, int *, int, struct rusage *);  // a named stub: libc's own wait4 can be call 400
 static char order_[32];
 
 static void say(const char *f, ...) {
@@ -120,6 +121,22 @@ static void on_over(int s, siginfo_t *i, void *c) {
 static volatile pid_t picked; static volatile int picked_status;
 // This call ends only after the ordinary handler of another waiting thread.
 static void on_cross(int s, siginfo_t *i, void *c) { on_child(s, i, c); atomic_store(&PAGE->idle, 1); UNTIL(atomic_load(&ordinary)); }
+// The same with SA_NODEFER. The ordinary handler needs the second call, which comes inside the first.
+static atomic_int begun;
+static void on_twice(int s, siginfo_t *i, void *c) {
+    int n = atomic_load(&calls); on_child(s, i, c); if (n) return;
+    atomic_store(&PAGE->idle, 1); UNTIL(atomic_load(&begun)); if (kill(getpid(), SIGCHLD)) _exit(91); UNTIL(atomic_load(&ordinary));
+}
+static void on_second(int s) { atomic_store(&begun, 1); UNTIL(atomic_load(&calls) >= 2); on_release(s); }
+// Here the ordinary handler is the first one, and ends only after the other thread's SIGCHLD call has begun.
+static void on_first(int s) { atomic_store(&PAGE->answered, 1); UNTIL(atomic_load(&calls)); on_release(s); }
+// Here it makes a wait of its own for child 4, which ends before or after that wait begins.
+static int before_;
+static void on_own(int s) {
+    int e = errno; struct slot *w = &PAGE->slot[2]; w->status = -1;
+    if (before_) { atomic_store(&PAGE->answered, 1); UNTIL(ended(kid[3])); }
+    atomic_store(&w->port, (int)pthread_mach_thread_np(pthread_self())); w->got = wait_call(kid[3], &w->status, 0, NULL); on_release(s); errno = e;
+}
 static void on_pick(int s, siginfo_t *i, void *c) {
     int e = errno, st = -1; pid_t r = waitpid(i->si_pid, &st, WNOHANG);
     if (r > 0) { picked = r; picked_status = st; } on_child(s, i, c); errno = e;
@@ -163,7 +180,6 @@ static void settled(int natively) {
 static void traced(int n) { while (n--) CHECK(close(198) == -1 && errno == EBADF); }
 
 static int stays;
-static pid_t (*wait_call)(pid_t, int *, int, struct rusage *);  // a named stub: libc's own wait4 can be call 400
 static void *waiter(void *arg) {
     struct slot *s = arg; s->status = -1;
     atomic_store(&s->port, (int)pthread_mach_thread_np(pthread_self())); errno = 0;
@@ -427,15 +443,35 @@ int main(int argc, char **argv) {
     } else if (!strncmp(c, "cross", 5)) {
         // Two waiting threads. The first alone can take SIGCHLD, and this one SIGUSR1. The SIGCHLD handler does not return
         // before the SIGUSR1 handler has run, which in the call case makes a call of its own first. The call is for child 3, or in the ready case for the first thread's own child.
-        int own = IS("cross_ready"); pid_t self = getpid(); act(SIGUSR1, IS("cross_call") ? on_call : on_release, SA_RESTART); install(on_cross, 0);
-        start(11, 0, !own); start(12, 0, 1); start(13, 0, own); block(SIG_BLOCK, SIGUSR1); pid_t releaser = fork(); CHECK(releaser >= 0);
+        // "nested": it also needs a second SIGCHLD call, inside the first. "first": the SIGUSR1 handler begins before the call.
+        // "own": it waits for child 4, which has ended "before" or ends "after". "owed": then the first thread's own child has ended, and child 4's call is still owed.
+        int inner_ = !strncmp(c, "cross_own_", 10), owed = !!strstr(c, "_owed"), own = IS("cross_ready") || owed, first_one = IS("cross_first"), twice = IS("cross_nested"); before_ = !!strstr(c, "_before");
+        pid_t self = getpid(); act(SIGUSR1, inner_ ? on_own : twice ? on_second : first_one ? on_first : IS("cross_call") ? on_call : on_release, SA_RESTART); if (twice) install(on_twice, SA_NODEFER); else install(on_cross, 0);
+        int fourth = inner_ && before_ && !owed;  // child 4's end is itself the call that the SIGUSR1 handler meets
+        start(11, 0, !own); start(12, 0, 1); start(13, 0, own || fourth); if (inner_) start(14, 0, 0); block(SIG_BLOCK, SIGUSR1); pid_t releaser = fork(); CHECK(releaser >= 0);
         if (!releaser) {
             for (int i = 0; i < 2; i++) CHILD_UNTIL(atomic_load(routed ? &PAGE->slot[i].saved : &PAGE->slot[i].port));
-            go(own ? 0 : 2); CHILD_UNTIL(atomic_load(&PAGE->idle)); if (!routed) CHECK(!kill(self, SIGUSR1)); CHILD_UNTIL(atomic_load(&PAGE->held)); _exit(0);
+            if (first_one) atomic_store(&PAGE->idle, 1); else go(own ? 0 : fourth ? 3 : 2);
+            CHILD_UNTIL(atomic_load(&PAGE->idle)); if (!routed) CHECK(!kill(self, SIGUSR1));
+            if (first_one) { CHILD_UNTIL(atomic_load(&PAGE->answered)); go(2); }
+            if (inner_ && !fourth) { CHILD_UNTIL(atomic_load(before_ ? &PAGE->answered : routed ? &PAGE->slot[2].saved : &PAGE->slot[2].port)); go(3); }
+            CHILD_UNTIL(atomic_load(&PAGE->held)); _exit(0);
         }
         t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); block(SIG_UNBLOCK, SIGUSR1); PAGE->slot[1].want = kid[1]; waiter(&PAGE->slot[1]);
         answer(t[0], 0); shown(&PAGE->slot[1]); collect(2); int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st);
+        if (inner_) say("routed: waits inner=%s status=%s\n", who(PAGE->slot[2].got), ended_as(PAGE->slot[2].status));
         say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
+    } else if (IS("one_wait_sigwait")) {
+        // One wait at a time, of the first thread, beside a thread that makes calls. Every thread blocks SIGUSR1, which comes when
+        // child 1 has ended and before the wait's answer. The first thread takes it with sigwait, and waits again.
+        block(SIG_BLOCK, SIGUSR1); start(11, 0, 1); start(12, 0, 0); pid_t releaser = fork(); CHECK(releaser >= 0);
+        if (!releaser) { CHILD_UNTIL(atomic_load(routed ? &PAGE->slot[1].saved : &PAGE->slot[1].port)); go(1); _exit(0); }
+        CHECK(!pthread_create(&t[2], NULL, aside, &rest)); UNTIL(atomic_load(&PAGE->slot[3].port));
+        if (!routed) { atomic_store(&PAGE->held, 1); CHECK(!kill(getpid(), SIGUSR1)); }
+        PAGE->slot[0].want = kid[0]; waiter(&PAGE->slot[0]); shown(&PAGE->slot[0]);
+        sigset_t m; sigemptyset(&m); sigaddset(&m, SIGUSR1); int got = 0; CHECK(!sigwait(&m, &got)); say("routed: waits sigwait=%d\n", got);
+        PAGE->slot[1].want = kid[1]; waiter(&PAGE->slot[1]); shown(&PAGE->slot[1]);
+        int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st);
     } else if (IS("blocked_two_alrm")) {
         // Both waiting threads block SIGCHLD. Children 3 and 4, which no wait names, end one after the other, and the
         // second only when the platform has found both threads to block it. Then the alarm lets children 1 and 2 end.
