@@ -2112,15 +2112,23 @@ impl Session {
         if self.handler_call.is_some() {
             return self.restore_handler_owner();
         }
-        // A stop during a parked wait's handler goes back to the handler.
-        if let Some(owner) = self.handler_thread() {
-            return self.continue_thread(owner);
-        }
         if self.can_ask() && !self.news.entered.is_empty() {
             let at = self.news.entered.remove(0);
             let regs = self.regs(at.thread)?;
             return self.query_restart(at, regs);
         }
+        // A stop during a parked wait's handler goes back to the handler, and to those
+        // that run beside it.
+        if let Some(owner) = self.handler_thread() {
+            if self.news.beside.is_empty() {
+                return self.continue_thread(owner);
+            }
+            let packet = self.sibling_actions(None)?;
+            self.returned_syscall = None;
+            self.stopped = false;
+            return self.go(&packet.ok_or_else(|| unsupported("park: missing owner"))?);
+        }
+        self.news.beside.clear();
         let packet = if self.parked.is_empty() {
             None
         } else {
@@ -5703,6 +5711,17 @@ impl MacosTraceBackend {
                 if s.handler_call.is_some() && matches!(plan, WaitPlan::Park) {
                     return Err(unsupported("handler wait would park"));
                 }
+                // Beside another waiting thread's SIGCHLD handler a call that is still owed
+                // comes after that handler, and before this wait's answer.
+                let owed = matches!(s.news.notice, park::Notice::Due | park::Notice::Lost);
+                if self.routed_group
+                    && owed
+                    && !children.is_empty()
+                    && matches!(plan, WaitPlan::Native)
+                    && s.handler_thread().is_some()
+                {
+                    return s.park_ready(thread, wanted, &children, &regs);
+                }
                 match plan {
                     WaitPlan::Unsupported => {
                         if self.routed_group {
@@ -6152,6 +6171,8 @@ impl MacosTraceBackend {
             s.news.resumed.clear();
             s.news.interrupted = None;
             s.news.entered.clear();
+            s.news.beside.clear();
+            s.news.before = None;
             s.frame = None;
             s.wake_deadline = None;
             #[cfg(feature = "read-path-witness")]
@@ -6404,6 +6425,7 @@ impl MacosTraceBackend {
                     s.pending.get_mut(&thread).unwrap().kind = ReturnKind::WaitAfterSignal {
                         handler_sp: Some(get(&wait, 31)?),
                     };
+                    s.news.before = Some((thread, park::call(&wait)?));
                 }
                 s.returned_syscall = None;
                 s.stopped = false;

@@ -87,8 +87,13 @@ pub(super) struct News {
     /// gives an owed `SIGCHLD` call before its answer. It says nothing about `EINTR`.
     pub(super) resumed: std::collections::BTreeSet<ThreadId>,
     /// Threads that took a signal at a parked wait and stand at the first instruction of
-    /// its handler, held until no return window and no `SIGCHLD` handler is open.
+    /// its handler, held until no return window is open.
     pub(super) entered: Vec<Interrupted>,
+    /// Threads whose handler began while the `SIGCHLD` handler of another waiting thread
+    /// runs. They run beside it, because it can wait for them.
+    pub(super) beside: std::collections::BTreeSet<ThreadId>,
+    /// The wait of the last thread that got `SIGCHLD` before its wait's answer.
+    pub(super) before: Option<(ThreadId, [u64; 6])>,
     /// The CPU time of each held parked thread. It uses none until it takes a signal, so
     /// a rise is open evidence. Only a match to a signal and this thread closes it.
     held: std::collections::BTreeMap<ThreadId, Rest>,
@@ -422,7 +427,7 @@ impl Drop for Hold {
     }
 }
 
-fn call(regs: &RegisterSet) -> Result<[u64; 6]> {
+pub(super) fn call(regs: &RegisterSet) -> Result<[u64; 6]> {
     Ok([
         get(regs, PC)?,
         get(regs, 16)?,
@@ -535,6 +540,26 @@ impl Session {
         children: &[usize],
         regs: &RegisterSet,
     ) -> Result<()> {
+        self.park_as(thread, wanted, children, regs, false)
+    }
+    /// The same for a wait that the kernel can answer, which has to come later.
+    pub(super) fn park_ready(
+        &mut self,
+        thread: ThreadId,
+        wanted: i32,
+        children: &[usize],
+        regs: &RegisterSet,
+    ) -> Result<()> {
+        self.park_as(thread, wanted, children, regs, true)
+    }
+    fn park_as(
+        &mut self,
+        thread: ThreadId,
+        wanted: i32,
+        children: &[usize],
+        regs: &RegisterSet,
+        ready: bool,
+    ) -> Result<()> {
         let child = match children {
             [child] => child,
             [child, ..] if self.news.routed => child,
@@ -543,7 +568,7 @@ impl Session {
         let wait = Wait {
             child: *child,
             wanted,
-            ready: false,
+            ready,
             blocked: None,
             handler_sp: None,
             exec: self.exec_generation,
@@ -1182,9 +1207,49 @@ impl Session {
         Ok(None)
     }
 
-    /// No window, handler or internal work is open, so a thread can be asked a question.
+    /// No window or internal work is open, so a thread can be asked a question. The
+    /// `SIGCHLD` handler of a parked wait is no window: every entry is armed while it runs,
+    /// and it is held during the question.
     pub(super) fn can_ask(&self) -> bool {
-        !self.window_open() && self.spawn.is_none() && self.script.is_none()
+        self.pending.is_empty()
+            && self.handler_call.is_none()
+            && self.spawn.is_none()
+            && self.script.is_none()
+    }
+
+    /// A thread whose wait can be answered runs its `SIGCHLD` handler first, and keeps its
+    /// return window for the answer. Another thread's handler has to run now. Close the
+    /// window: the wait is parked again and ready, and its handler returns to it.
+    fn park_again(&mut self) -> Result<()> {
+        let Some((thread, call)) = self.news.before else {
+            return Ok(());
+        };
+        let Some(Pending {
+            kind: ReturnKind::WaitAfterSignal {
+                handler_sp: Some(sp),
+            },
+            gate,
+            ..
+        }) = self.pending.get(&thread)
+        else {
+            return Ok(());
+        };
+        let (sp, gate) = (*sp, *gate);
+        self.remove_breakpoint(gate)?;
+        self.pending.remove(&thread);
+        let wait = Wait {
+            child: 0,
+            wanted: call[2] as i32,
+            ready: true,
+            blocked: Some(false),
+            handler_sp: Some(sp),
+            exec: self.exec_generation,
+            call,
+        };
+        self.parked.insert(thread, wait);
+        #[cfg(feature = "test-park-order")]
+        eprintln!("routed: wait parked again tid={}", thread.0.native_id);
+        Ok(())
     }
 
     /// The step of `at.thread` ended at its handler's first instruction. Ask about the
@@ -1195,6 +1260,7 @@ impl Session {
         then: &str,
         regs: RegisterSet,
     ) -> Result<()> {
+        self.park_again()?;
         if self.can_ask() {
             return self.query_restart(at, regs);
         }
@@ -1255,6 +1321,9 @@ impl Session {
         self.task.read(flags, &mut word)?;
         let restarts = i32::from_ne_bytes(word) & libc::SA_RESTART != 0;
         self.set_regs(thread, original)?;
+        if self.handler_thread().is_some() {
+            self.news.beside.insert(thread);
+        }
         if !restarts {
             self.news.resumed.remove(&thread);
             let mut long = [0; 8];
@@ -1344,8 +1413,11 @@ impl Session {
         &mut self,
         signal: Option<(ThreadId, i32)>,
     ) -> Result<Option<String>> {
-        // A signal for a sibling would run it during the handler (#242).
-        if self.handler_thread().is_some() {
+        // During a waiting thread's SIGCHLD handler the siblings stay held (#242), except
+        // those whose own handler began beside it.
+        let handler = self.handler_thread();
+        let runs = |t: &ThreadId| self.news.beside.contains(t);
+        if handler.is_some() && signal.is_some_and(|(t, _)| !runs(&t)) {
             return Err(unsupported("park: sibling resume during SIGCHLD handler"));
         }
         let mut ids = self.park_threads(false)?;
@@ -1364,6 +1436,10 @@ impl Session {
         }
         for at in &self.news.entered {
             ids.remove(&at.thread);
+        }
+        if let Some(owner) = handler {
+            ids.retain(|t| self.news.beside.contains(t));
+            ids.insert(owner);
         }
         let mut cmd = String::from("vCont");
         if let Some((thread, sig)) = signal {
