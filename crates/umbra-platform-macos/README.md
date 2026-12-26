@@ -1291,7 +1291,9 @@ SIGUSR2, SIGALRM, SIGHUP, SIGWINCH, SIGURG and SIGIO this way:
   backend reads it before each resume and gives the parked thread its step first. The
   helper names the thread, but a little later than it can answer the signal. Until
   then the thread is the one whose CPU time rose since the last resume, because a held
-  thread uses none.
+  thread uses none. Right after a wait has parked, no such time is known. The process
+  stays stopped, so the backend asks the helper about every thread again until it names
+  one, for at most five seconds.
 
 One order remains. A thread can take the signal after the backend has read the record
 and before the resume, which then answers it with nothing. The answer also clears the
