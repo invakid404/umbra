@@ -2236,6 +2236,21 @@ impl Session {
             None => self.continue_run(),
         }
     }
+    /// The first step of a handler has ended. The handler runs now, before a wait that is
+    /// ready gets its answer: the wait's thread can still take a signal that the handler
+    /// sends. A look at the running process serves that wait.
+    fn run_handler(&mut self) -> Result<()> {
+        let first = self.doubted().is_none() && self.unasked().is_none();
+        if self.can_ask() && first && self.news.entered.is_empty() && self.ready_waiter().is_some()
+        {
+            if let Some(packet) = self.run_packet(None)? {
+                self.returned_syscall = None;
+                self.stopped = false;
+                return self.go(&packet);
+            }
+        }
+        self.continue_absorbed()
+    }
     fn single_thread(&mut self, number: u64) -> Result<()> {
         let threads = self.rsp.request("qfThreadInfo")?;
         let mut seen = std::collections::BTreeSet::new();
@@ -6340,7 +6355,7 @@ impl MacosTraceBackend {
                     }
                 }
                 if own && signal == libc::SIGTRAP {
-                    return self.sessions[index].continue_absorbed();
+                    return self.sessions[index].run_handler();
                 }
             }
         }
@@ -6747,6 +6762,14 @@ impl MacosTraceBackend {
                     // The children can have changed meanwhile: look at the wait anew.
                     s.validate_park(thread, &regs)?;
                     s.parked.remove(&thread);
+                    // Only a call that is known to be lost comes before the answer. For any
+                    // other the kernel can still hold the signal, and gives it by itself.
+                    if s.news.notice != park::Notice::Lost {
+                        s.news.asked = Some(park::Asked {
+                            thread,
+                            pending: None,
+                        });
+                    }
                     return self.intercept(index, thread, regs);
                 }
             } else if signal != libc::SIGCHLD && !(interrupted && signal == libc::SIGSTOP) {
@@ -10608,11 +10631,16 @@ mod tests {
         assert_eq!(owner.matches("continue_absorbed()").count(), 2);
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            7,
-            "the end of a handler's first step, a handler's sibling, other notifications, gate, \
-             parked owner and other stops must resume through `continue_absorbed`, which keeps \
-             an open window's freeze"
+            6,
+            "a handler's sibling, other notifications, gate, parked owner and other stops must \
+             resume through `continue_absorbed`, which keeps an open window's freeze"
         );
+        // The end of a handler's first step does too, unless no window can be open.
+        assert_eq!(body.matches("run_handler()").count(), 1);
+        let (alone, rest) = body_of("fn run_handler(&mut self")
+            .split_once("self.go(")
+            .unwrap();
+        assert!(alone.contains("if self.can_ask()") && rest.contains("self.continue_absorbed()"));
         // A call for a thread that the kernel chose begins only with no window open.
         for (path, guard) in [
             (handler, "s.pending.is_empty()"),

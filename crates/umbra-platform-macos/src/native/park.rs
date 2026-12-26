@@ -101,7 +101,7 @@ pub(super) struct News {
     /// The held threads with a rise that nothing explains yet. The kernel also wakes a thread
     /// for a signal that it blocks, and takes nothing then. Only the thread itself can tell,
     /// so it is asked what is pending on it before it leaves its wait. True: another signal
-    /// was open since the rise, so the thread can still wait for its turn to show its own.
+    /// was open at each such rise, so the thread can still wait for its turn to show its own.
     doubt: std::collections::BTreeMap<ThreadId, bool>,
     /// The signals that were pending on a held thread when it was last asked, first at the
     /// start of its wait. One of them does not explain a later rise.
@@ -1173,7 +1173,10 @@ impl Session {
         if now < limit {
             if let Ok(Some(thread)) = found {
                 self.news.held.remove(&thread);
-                self.news.doubt.remove(&thread);
+                // It explains an earlier rise only if it can have waited for its turn since.
+                if self.news.doubt.get(&thread) == Some(&true) {
+                    self.news.doubt.remove(&thread);
+                }
             }
             return found;
         }
@@ -2468,7 +2471,8 @@ impl MacosTraceBackend {
                 continue;
             }
             let s = &mut self.sessions[index];
-            *s.news.doubt.entry(thread).or_insert(false) |= behind;
+            // A rise that came with no other signal open stays open when a later one can wait.
+            *s.news.doubt.entry(thread).or_insert(true) &= behind;
             #[cfg(feature = "test-park-order")]
             waits::doubted(s)?;
         }

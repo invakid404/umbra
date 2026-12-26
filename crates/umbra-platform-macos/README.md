@@ -1299,7 +1299,10 @@ the run with its number:
   makes is answered when its child has ended, also while the other handler is open. The
   siblings in no handler stay held until the `SIGCHLD` handler returns (#242). A wait
   that was ready before its thread went to the `SIGCHLD` handler is parked again for that
-  time and keeps no return window.
+  time and keeps no return window. After the handler only a call that is known to be lost
+  comes before the answer: for any other the kernel can still hold the signal. A handler
+  that has begun runs before a ready wait is answered, because the wait's thread can still
+  take a signal that the handler sends.
 - **During another thread's stop**, the kernel's process record shows the signal. The
   backend reads it before each resume and gives the parked thread its step first. The
   helper names the thread, but a little later than it can answer the signal. Until
@@ -1326,8 +1329,10 @@ The kernel also wakes a held thread for a signal that it blocks, and keeps the s
 pending. That is the process's first thread for a signal that every thread blocks, and any
 thread for one that is sent to it alone (both measured, also when the signal is pending
 already). The kernel shows nobody which signals are pending on a thread. So each thread is
-also asked once when it is parked, before the process runs. A signal that is pending only
-since then explains the rise, and the program goes on, as natively. If none is pending, a
+also asked once each time it is held at its wait, before the process runs: when it is
+parked, and again when a handler of its own has returned to the wait, because signals can
+become pending while the handler runs. A signal that is pending only since then explains
+the rise, and the program goes on, as natively. If none is pending, a
 signal is lost, and the run ends with the reason. If only old ones are pending, the run
 ends too: the reason names the thread and the numbers and says that a repeated send of a
 still-pending signal and a lost one look the same. If another signal ends the
@@ -1348,7 +1353,7 @@ Four matches are weaker, because one rise can stand for two events:
   same moment is then not seen (#632).
 - The kernel gives this platform's interrupt to the process's first thread (measured),
   so the interrupt explains one rise of that thread.
-- A signal that became pending on the thread since it was parked explains its rise. A
+- A signal that became pending on the thread since it was last asked explains its rise. A
   second signal that it lost meanwhile is then not seen.
 - If one thread loses a signal and then takes another before the next check, its one rise
   is matched to the second, and nothing reports the first.

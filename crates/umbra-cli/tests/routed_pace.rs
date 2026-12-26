@@ -1640,10 +1640,11 @@ fn routed_channel_parked_wait() {
     // One notification, then one wake, in that order.
     assert_eq!((r.total("notified"), r.total("woken")), (1, 1));
     assert_eq!(r.total("woken-after-notice"), 1);
-    // The handler starts with one step, so that the platform sees it begin, and then runs
-    // to its end. Both packets name the waiter alone. The next names the other thread
-    // alone, and the waiting request is accepted before any further packet.
-    assert_eq!(r.total("packets"), 423, "routed: resumes {:?}", r.images);
+    // One digit for each resume, in order. 4: the handler starts with one step, so that the
+    // platform sees it begin. 2: it runs to its end. 2: the thread is held at its wait again,
+    // so it is asked which signals are pending on it. All three name the waiter alone. 3: the
+    // other thread runs alone, and the waiting request is accepted before any further packet.
+    assert_eq!(r.total("packets"), 4223, "routed: resumes {:?}", r.images);
     assert_eq!(r.total("stopped"), 0);
     println!("routed: routed_channel_parked_wait checked=1");
 }

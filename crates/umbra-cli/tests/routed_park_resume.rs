@@ -15,18 +15,29 @@ fn verify_resumes(log: &str, writers: usize) {
     let mut largest = 0;
     let mut probe = false;
     let mut window = None;
+    // One window opens on the waiter: the question which signals are pending on it, at the
+    // start of its wait, before anything else runs.
+    let mut questions = 0;
     for event in lines.filter_map(|l| l.strip_prefix(&prefix)) {
         if event == "probe" {
             assert!(!probe && expected.is_none() && window.is_none());
             probe = true;
         } else if let Some(thread) = event.strip_prefix("window ") {
             assert!(!probe && expected.is_none() && window.is_none());
-            assert_ne!(thread, waiter);
+            if thread == waiter {
+                questions += 1;
+                assert_eq!(
+                    (questions, largest),
+                    (1, 0),
+                    "a second window on the waiter"
+                );
+            }
             window = Some(thread);
         } else if event == "wake" {
             assert!(!probe && expected.is_none() && window.is_none());
             assert_eq!(largest > 1024, writers == 144);
             assert!(largest > 0);
+            assert_eq!(questions, 1, "the question at the start of the wait");
             return;
         } else if let Some(list) = event.strip_prefix("list ") {
             let mut ids = list.split(',').collect::<BTreeSet<_>>();
