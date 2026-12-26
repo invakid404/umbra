@@ -95,6 +95,9 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let source = libnfs_source(&manifest);
 
+    // Before the pin check, so that a refused checkout is looked at again once
+    // it changes.
+    watch_checkout(&source);
     verify_pin(&manifest, &source);
     let build = build_libnfs(&source, &out);
     generate_bindings(&source, &build, &out);
@@ -112,6 +115,75 @@ fn libnfs_source(manifest: &Path) -> PathBuf {
         .and_then(Path::parent)
         .expect("crate lives at <root>/crates/<name>")
         .join("third_party/libnfs")
+}
+
+/// Tell cargo what the libnfs build reads: every entry of the checkout except
+/// `.git`, and the files that say which commit it is at.
+///
+/// CMake configures from the checkout's root and compiles sources from several
+/// of its directories, so watching only the parsed headers would leave a stale
+/// archive in use. `.git` as a whole is not an input: plain `git status`
+/// rewrites its index.
+fn watch_checkout(source: &Path) {
+    let entries = std::fs::read_dir(source).unwrap_or_else(|error| {
+        panic!(
+            "cannot read the libnfs checkout at {}: {error}",
+            source.display()
+        )
+    });
+    for entry in entries {
+        let entry = entry.expect("read the libnfs checkout");
+        if entry.file_name() != ".git" {
+            println!("cargo:rerun-if-changed={}", entry.path().display());
+        }
+    }
+
+    for name in ["HEAD", "refs/heads", "packed-refs"] {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(source)
+            .args(["rev-parse", "--path-format=absolute", "--git-path", name])
+            .output()
+            .unwrap_or_else(|error| panic!("cannot run git in {}: {error}", source.display()));
+        assert!(
+            output.status.success(),
+            "git cannot locate {name} for {}: {}",
+            source.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        // Cargo treats a watched path that does not exist as always changed.
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
+/// Reports the headers bindgen reads to cargo, except those in this script's
+/// own output directory.
+///
+/// `bindgen::CargoCallbacks` reports every header. That includes `wrapper.h`,
+/// which this script writes on each run, so cargo would find it newer than the
+/// run that wrote it and build the crate again on every call.
+#[derive(Debug)]
+struct WatchOutsideHeaders {
+    out: PathBuf,
+}
+
+impl bindgen::callbacks::ParseCallbacks for WatchOutsideHeaders {
+    fn header_file(&self, filename: &str) {
+        self.include_file(filename);
+    }
+
+    fn include_file(&self, filename: &str) {
+        if !Path::new(filename).starts_with(&self.out) {
+            println!("cargo:rerun-if-changed={filename}");
+        }
+    }
+
+    fn read_env_var(&self, key: &str) {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
 }
 
 /// Refuse to build against anything but the pinned commit.
@@ -212,7 +284,9 @@ fn generate_bindings(source: &Path, build: &Path, out: &Path) {
         .generate_comments(false)
         .layout_tests(false)
         .allowlist_recursively(true)
-        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
+        .parse_callbacks(Box::new(WatchOutsideHeaders {
+            out: out.to_path_buf(),
+        }));
 
     for function in ALLOWED_RPC_FUNCTIONS
         .iter()

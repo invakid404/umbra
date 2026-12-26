@@ -1635,6 +1635,18 @@ jobs:
 
       - name: Build readlink routed providers
         run: cargo build --workspace --bins --features umbra-storage-nfs-userspace/transport-raw
+      # The same call again, with nothing changed. This job makes well over a
+      # hundred cargo calls that need this crate; when its build script reports
+      # a file that it writes itself, each of them builds the crate again.
+      - name: Check that an unchanged NFS provider is not rebuilt
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/nfs-provider-repeat.log"
+          cargo build --color never --workspace --bins --features umbra-storage-nfs-userspace/transport-raw 2>&1 | tee "$log"
+          if grep -F 'Compiling umbra-storage-nfs-userspace ' "$log"; then
+            echo "umbra-storage-nfs-userspace was built again with no change; see what its build.rs reports to cargo" >&2
+            exit 1
+          fi
       - name: Qualify routed script launches
         run: |
           clang -arch arm64 -Wall -Wextra -Werror experiments/fixtures/twinsign.c -o target/debug/twinsign
