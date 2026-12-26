@@ -2604,8 +2604,19 @@ pub(super) mod waits {
         };
         (selected() && ready).then_some((name, number))
     }
-    /// The process runs: the signal comes now.
+    /// The process runs: the signal comes now. In the `cross` cases that is when the
+    /// first waiting thread's handler waits for the other one's.
     pub(crate) fn running(s: &Session) {
+        let mut word = [0; 4];
+        if selected()
+            && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("cross"))
+            && !s.stopped
+            && s.task.read(IDLE, &mut word).is_ok()
+            && word != [0; 4]
+            && !SENT.swap(true, SeqCst)
+        {
+            send(s, libc::SIGUSR1, "cross");
+        }
         if let Some((name, number)) = beside(s) {
             if !name.contains("_busy_") && !s.stopped && !SENT.swap(true, SeqCst) {
                 send(s, number, "beside");
@@ -2724,8 +2735,9 @@ pub(super) mod waits {
         held(s, libc::SIGUSR2, "then")
     }
 
-    /// The `_wake_` case: child 2's report is read while a call of the third thread is
-    /// open, so its waiter is ready at a resume. No other report of it is read before.
+    /// The `_wake_` case: child 2's report is read when a stop of the third thread is
+    /// already there to read. So the wake's interrupt comes after that stop, and is still
+    /// open at the next resume. No other report of child 2 is read before.
     pub(crate) fn report_first(sessions: &[Session]) -> bool {
         let s = &sessions[0];
         let mut word = [0; 4];
@@ -2733,7 +2745,7 @@ pub(super) mod waits {
             && s.task.read(ASLEEP, &mut word).is_ok()
             && word != [0; 4]
             && !s.stopped
-            && !s.pending.is_empty()
+            && s.pending.is_empty()
             && !sessions[2].done
     }
     pub(crate) fn wake_case() -> bool {

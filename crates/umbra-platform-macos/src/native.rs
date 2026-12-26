@@ -8694,6 +8694,7 @@ impl TraceBackend for MacosTraceBackend {
                 #[cfg(feature = "test-park-order")]
                 if i == 0 {
                     if park::waits::report_first(&self.sessions) {
+                        self.sessions[i].rsp.wait_readable()?;
                         continue;
                     }
                     park::waits::gone(&self.sessions[i]);

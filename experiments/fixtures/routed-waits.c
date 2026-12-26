@@ -119,7 +119,7 @@ static void on_over(int s, siginfo_t *i, void *c) {
 }
 static volatile pid_t picked; static volatile int picked_status;
 // This call ends only after the ordinary handler of another waiting thread.
-static void on_cross(int s, siginfo_t *i, void *c) { on_child(s, i, c); UNTIL(atomic_load(&ordinary)); }
+static void on_cross(int s, siginfo_t *i, void *c) { on_child(s, i, c); atomic_store(&PAGE->idle, 1); UNTIL(atomic_load(&ordinary)); }
 static void on_pick(int s, siginfo_t *i, void *c) {
     int e = errno, st = -1; pid_t r = waitpid(i->si_pid, &st, WNOHANG);
     if (r > 0) { picked = r; picked_status = st; } on_child(s, i, c); errno = e;
@@ -427,7 +427,7 @@ int main(int argc, char **argv) {
         start(11, 0, !own); start(12, 0, 1); start(13, 0, own); block(SIG_BLOCK, SIGUSR1); pid_t releaser = fork(); CHECK(releaser >= 0);
         if (!releaser) {
             for (int i = 0; i < 2; i++) CHILD_UNTIL(atomic_load(routed ? &PAGE->slot[i].saved : &PAGE->slot[i].port));
-            go(own ? 0 : 2); CHILD_UNTIL(atomic_load(&PAGE->called)); CHECK(!kill(self, SIGUSR1)); CHILD_UNTIL(atomic_load(&PAGE->held)); _exit(0);
+            go(own ? 0 : 2); CHILD_UNTIL(atomic_load(&PAGE->idle)); if (!routed) CHECK(!kill(self, SIGUSR1)); CHILD_UNTIL(atomic_load(&PAGE->held)); _exit(0);
         }
         t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); block(SIG_UNBLOCK, SIGUSR1); PAGE->slot[1].want = kid[1]; waiter(&PAGE->slot[1]);
         answer(t[0], 0); shown(&PAGE->slot[1]); collect(2); int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st);
