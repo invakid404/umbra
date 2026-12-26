@@ -1250,6 +1250,11 @@ impl Rsp {
     pub(crate) fn test_clear_interrupt(&mut self) {
         self.interrupt = None;
     }
+    /// Test-only: end the connection, so a peer that still reads sees its end.
+    #[cfg(feature = "test-park-order")]
+    pub(crate) fn test_close(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
     /// A client on a stream the test supplies. With one end of a Unix socket pair
     /// (`TcpStream::from(OwnedFd)`) the test uses no network.
     pub(crate) fn test_on_stream(stream: TcpStream) -> Self {

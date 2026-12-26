@@ -20890,6 +20890,25 @@ fn routed_waits_beside_busy_gap_usr1() {
 fn routed_waits_single_busy_gap_usr1() {
     signal_lost("single_busy_gap_usr1", GAP);
 }
+/// Another thread takes a signal of its own before the platform looks again. That signal
+/// says nothing about the lost one.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_single_busy_gap_then_usr1() {
+    signal_lost("single_busy_gap_then_usr1", GAP);
+}
+/// The same, and the other thread waits too.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_then_usr1() {
+    signal_lost("beside_busy_gap_then_usr1", GAP);
+}
+/// The next thing the platform does is its own interrupt, for the other wait's answer.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_wake_usr1() {
+    signal_lost("beside_busy_gap_wake_usr1", GAP);
+}
 /// The helper never names the thread that took the signal: the run ends and says so.
 #[cfg(feature = "test-routed-park")]
 #[test]
@@ -21016,6 +21035,10 @@ waits_tests! {
     routed_waits_single_busy_eintr_usr1: "single_busy_eintr_usr1", Some("signal 30 beside");
     routed_waits_beside_busy_late_restart_usr1: "beside_busy_late_restart_usr1", Some("late");
     routed_waits_single_busy_late_eintr_usr1: "single_busy_late_eintr_usr1", Some("late");
+    routed_waits_beside_busy_restart_vtalrm: "beside_busy_restart_vtalrm", Some("signal 26 beside");
+    routed_waits_single_busy_restart_prof: "single_busy_restart_prof", Some("signal 27 beside");
+    routed_waits_cross: "cross", None;
+    routed_waits_cross_ready: "cross_ready", None;
     routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
     routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
     routed_waits_children_queues: "children_queues", None;

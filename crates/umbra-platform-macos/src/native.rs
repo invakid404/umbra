@@ -2092,7 +2092,10 @@ impl Session {
         #[cfg(feature = "read-path-witness")]
         self.case_packet(packet);
         let live = self.live.as_mut().unwrap();
-        live.go(packet, window)
+        live.go(packet, window)?;
+        #[cfg(feature = "test-park-order")]
+        park::waits::then(self)?;
+        Ok(())
     }
     /// The channel of a running image whose requests can be answered now.
     fn readable_channel(&self) -> Option<&Channel> {
@@ -8667,6 +8670,9 @@ impl TraceBackend for MacosTraceBackend {
                 }
                 #[cfg(feature = "test-park-order")]
                 if i == 0 {
+                    if park::waits::report_first(&self.sessions) {
+                        continue;
+                    }
                     park::waits::gone(&self.sessions[i]);
                     park::waits::running(&self.sessions[i]);
                 }
@@ -8677,6 +8683,9 @@ impl TraceBackend for MacosTraceBackend {
                 #[cfg(feature = "test-park-order")]
                 rsp::HOLD_EXIT.set(
                     park::waits::hides(i)
+                        || i == 2
+                            && park::waits::wake_case()
+                            && !park::waits::report_first(&self.sessions)
                         || i == 2
                             && !self.sessions[1].done
                             && !park::fixture::POLLED.get()

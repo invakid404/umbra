@@ -175,11 +175,26 @@ fn used(pid: i32, thread: ThreadId) -> Option<(u64, bool)> {
     })
 }
 
+#[cfg(all(test, feature = "test-park-order"))]
+thread_local! {
+    /// The signal that a unit test's process took and that has no answer yet.
+    pub(super) static TAKEN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// What the kernel records of one process (Darwin arm64 `kinfo_proc`).
 struct Record([u32; 162]);
 impl Record {
     /// `Ok(None)`: no such process.
     fn read(pid: i32) -> Result<Option<Self>> {
+        #[cfg(all(test, feature = "test-park-order"))]
+        if pid >= i32::MAX - 2 {
+            return Ok(TAKEN.get().map(|signal| {
+                let mut record = [0; 162];
+                record[36 / 4] = 4;
+                record[280 / 4] = signal;
+                Self(record)
+            }));
+        }
         let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
         let mut record = [0u32; 162];
         let mut len = std::mem::size_of_val(&record);
@@ -2173,10 +2188,11 @@ pub(super) mod waits {
     /// The `single_*` cases: one wait is held.
     fn beside(s: &Session) -> Option<(String, i32)> {
         let name = std::env::var("UMBRA_PARK_TEST").ok()?;
-        let number = if name.ends_with("_hup") {
-            libc::SIGHUP
-        } else {
-            libc::SIGUSR1
+        let number = match name.rsplit('_').next() {
+            Some("hup") => libc::SIGHUP,
+            Some("vtalrm") => libc::SIGVTALRM,
+            Some("prof") => libc::SIGPROF,
+            _ => libc::SIGUSR1,
         };
         let ready = if name.starts_with("single_") {
             // The first thread does not wait. It says when it blocks the signal.
@@ -2268,7 +2284,12 @@ pub(super) mod waits {
     /// The `_gap_` cases: a held thread takes the signal after the look before a
     /// resume.
     pub(crate) fn gap(s: &Session) -> Result<()> {
-        if beside(s).is_some_and(|(name, _)| name.contains("_gap_"))
+        let now = |name: String| {
+            name.contains("_gap_")
+                && (!name.contains("_wake_") || s.ready_waiter().is_some())
+                && (!name.contains("_then_") || s.pending.is_empty())
+        };
+        if beside(s).is_some_and(|(name, _)| now(name))
             && s.thread.0.native_id != 0
             && !s.parked.contains_key(&s.thread)
             && !SENT.swap(true, SeqCst)
@@ -2277,6 +2298,43 @@ pub(super) mod waits {
             held(s, libc::SIGUSR1)?;
         }
         Ok(())
+    }
+
+    /// The `_then_` cases: the resume has answered the held thread with nothing. Another
+    /// thread takes a signal of its own before this platform looks again.
+    pub(crate) fn then(s: &Session) -> Result<()> {
+        static THEN: AtomicBool = AtomicBool::new(false);
+        if !beside(s).is_some_and(|(name, _)| name.contains("_then_"))
+            || !SENT.load(SeqCst)
+            || THEN.swap(true, SeqCst)
+        {
+            return Ok(());
+        }
+        let limit = Instant::now() + LIMIT;
+        while taken(s.id.0.native_id as i32) == Some(libc::SIGUSR1) {
+            if Instant::now() > limit {
+                return Err(unsupported("check point then: the signal has no answer"));
+            }
+            std::thread::yield_now();
+        }
+        send(s, libc::SIGUSR2, "then");
+        held(s, libc::SIGUSR2)
+    }
+
+    /// The `_wake_` case: child 2's report is read while a call of the third thread is
+    /// open, so its waiter is ready at a resume. No other report of it is read before.
+    pub(crate) fn report_first(sessions: &[Session]) -> bool {
+        let s = &sessions[0];
+        let mut word = [0; 4];
+        beside(s).is_some_and(|(name, _)| name.contains("_wake_"))
+            && s.task.read(ASLEEP, &mut word).is_ok()
+            && word != [0; 4]
+            && !s.stopped
+            && !s.pending.is_empty()
+            && !sessions[2].done
+    }
+    pub(crate) fn wake_case() -> bool {
+        selected() && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.contains("_wake_"))
     }
 
     /// The `_helper_` case checks what the platform needs of the helper: a resume that

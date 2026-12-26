@@ -5272,6 +5272,90 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_second_owner verified");
     }
 
+    /// Thread 8 stops, and the kernel shows that a parked thread took SIGUSR1. `answer`
+    /// gives the helper's reply for each question about a thread, and can move the clock.
+    /// Returns the end of the run's reason.
+    fn late_name(
+        wake: Option<Duration>,
+        mut answer: impl FnMut(u32, &std::sync::atomic::AtomicU64) -> &'static str + Send + 'static,
+    ) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let mut reason = String::new();
+        peer_case(|b, p| {
+            let start = Instant::now();
+            let clock = Arc::new(AtomicU64::new(0));
+            let shown = clock.clone();
+            crate::clock::NOW_CALLBACK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    start + Duration::from_millis(shown.load(SeqCst))
+                }));
+            });
+            b.sessions[1].wake_deadline = wake.map(|w| start + w);
+            park::TAKEN.set(Some(libc::SIGUSR1 as u32));
+            let mut helper = p.try_clone().unwrap();
+            let replies = std::thread::spawn(move || {
+                let (mut asked, mut byte, mut body) = (0, [0], String::new());
+                while helper.read(&mut byte).is_ok_and(|n| n == 1) {
+                    body.push(byte[0] as char);
+                    let Some((request, sum)) = body.split_once('#') else {
+                        continue;
+                    };
+                    if sum.len() < 2 {
+                        continue;
+                    }
+                    let reply = match request.trim_start_matches('$') {
+                        r if r.starts_with("g;") => context(8192),
+                        "qfThreadInfo" => "m7,8".into(),
+                        "qsThreadInfo" => "l".into(),
+                        r if r.starts_with("qThreadStopInfo") => {
+                            asked += 1;
+                            answer(asked, &clock).into()
+                        }
+                        other => panic!("unexpected request {other}"),
+                    };
+                    packet(&mut helper, &reply);
+                    body.clear();
+                }
+            });
+            let end = b.stop(0, "T05thread:8;".into(), false);
+            crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+            park::TAKEN.set(None);
+            p.shutdown(std::net::Shutdown::Both).unwrap();
+            b.sessions[0].rsp.test_close();
+            replies.join().unwrap();
+            reason = end.expect_err("the run must end").to_string();
+        });
+        eprintln!("routed: reason {reason}");
+        reason
+    }
+    /// The helper names the thread, but only after the limit of the whole search.
+    #[test]
+    fn routed_park_named_too_late() {
+        let reason = late_name(None, |asked, clock| {
+            // The last question begins one second after the search, so its own limit is later.
+            clock.store(
+                if asked < 4 { 1000 } else { 5100 },
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if asked < 4 {
+                return "T05thread:8;";
+            }
+            "T1ethread:7;"
+        });
+        assert!(reason.contains("named no thread for signal 30 within 5."));
+        eprintln!("\nrouted: routed_park_named_too_late verified");
+    }
+    /// Another process's interrupt is due in one second. The search ends then.
+    #[test]
+    fn routed_park_named_wake_due() {
+        let reason = late_name(Some(Duration::from_secs(1)), |_, clock| {
+            clock.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            "T05thread:8;"
+        });
+        assert!(reason.contains("named no thread for signal 30 within 1."));
+        eprintln!("\nrouted: routed_park_named_wake_due verified");
+    }
+
     // ---- The read channel, driven as the interposer library drives it (no network) ----
 
     const READ_FLOOR: u32 = 4096;
