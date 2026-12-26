@@ -5272,6 +5272,45 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_second_owner verified");
     }
 
+    /// Answer the requests of a stopped process as the helper does. `answer` gives the reply
+    /// for each question about a thread. Ends with the connection, and returns the requests.
+    fn helper(
+        p: &std::net::TcpStream,
+        pc: u64,
+        mut answer: impl FnMut(u32) -> String + Send + 'static,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        let mut helper = p.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let (mut asked, mut byte, mut body, mut seen) = (0, [0], String::new(), vec![]);
+            while helper.read(&mut byte).is_ok_and(|n| n == 1) {
+                body.push(byte[0] as char);
+                let Some((request, sum)) = body.split_once('#') else {
+                    continue;
+                };
+                if sum.len() < 2 {
+                    continue;
+                }
+                let request = request.trim_start_matches('$').to_owned();
+                body.clear();
+                let reply = match &request[..] {
+                    r if r.starts_with("g;") => context(pc),
+                    "qfThreadInfo" => "m7,8".into(),
+                    "qsThreadInfo" => "l".into(),
+                    r if r.starts_with("qThreadStopInfo") => {
+                        asked += 1;
+                        answer(asked)
+                    }
+                    r if r.starts_with("vCont") => String::new(),
+                    _ => "OK".into(),
+                };
+                if !request.starts_with("vCont") {
+                    packet(&mut helper, &reply);
+                }
+                seen.push(request);
+            }
+            seen
+        })
+    }
     /// Thread 8 stops, and the kernel shows that a parked thread took SIGUSR1. `answer`
     /// gives the helper's reply for each question about a thread, and can move the clock.
     /// Returns the end of the run's reason.
@@ -5292,41 +5331,51 @@ pub(super) mod routed {
             });
             b.sessions[1].wake_deadline = wake.map(|w| start + w);
             park::TAKEN.set(Some(libc::SIGUSR1 as u32));
-            let mut helper = p.try_clone().unwrap();
-            let replies = std::thread::spawn(move || {
-                let (mut asked, mut byte, mut body) = (0, [0], String::new());
-                while helper.read(&mut byte).is_ok_and(|n| n == 1) {
-                    body.push(byte[0] as char);
-                    let Some((request, sum)) = body.split_once('#') else {
-                        continue;
-                    };
-                    if sum.len() < 2 {
-                        continue;
-                    }
-                    let reply = match request.trim_start_matches('$') {
-                        r if r.starts_with("g;") => context(8192),
-                        "qfThreadInfo" => "m7,8".into(),
-                        "qsThreadInfo" => "l".into(),
-                        r if r.starts_with("qThreadStopInfo") => {
-                            asked += 1;
-                            answer(asked, &clock).into()
-                        }
-                        other => panic!("unexpected request {other}"),
-                    };
-                    packet(&mut helper, &reply);
-                    body.clear();
-                }
-            });
+            let replies = helper(p, 8192, move |asked| answer(asked, &clock).into());
             let end = b.stop(0, "T05thread:8;".into(), false);
             crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
             park::TAKEN.set(None);
-            p.shutdown(std::net::Shutdown::Both).unwrap();
+            // The peer reads what was sent up to here, and then the end.
             b.sessions[0].rsp.test_close();
             replies.join().unwrap();
             reason = end.expect_err("the run must end").to_string();
         });
         eprintln!("routed: reason {reason}");
         reason
+    }
+    /// A parked thread takes SIGUSR1 while the process is stopped, and its wait is run for its
+    /// answer at that moment. The signal goes first, and the wait's call is not made.
+    #[test]
+    fn routed_park_signal_before_answer() {
+        peer_case(|b, p| {
+            // The wait's entry and its gate, which the platform reads.
+            static CODE: [u32; 2] = [0xd400_1001; 2];
+            let pc = CODE.as_ptr() as u64;
+            let s = &mut b.sessions[0];
+            s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            let saved = s.breaks.remove(&4096).unwrap();
+            s.breaks.insert(pc, saved);
+            s.news.routed = true;
+            s.news.begun.insert(tid(7, 1));
+            s.stopped = true;
+            s.thread = tid(8, 1);
+            let wait = s.parked.get_mut(&tid(7, 1)).unwrap();
+            wait.ready = true;
+            wait.call[0] = pc;
+            b.sessions[1].done = true;
+            park::TAKEN.set(Some(libc::SIGUSR1 as u32));
+            let replies = helper(p, pc, |_| "T1ethread:7;".into());
+            let end = b.service_waiters(0);
+            park::TAKEN.set(None);
+            // The peer reads what was sent up to here, and then the end.
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            assert!(end.unwrap(), "{seen:?}");
+            let sent: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+            assert_eq!(sent, ["vCont;S1e:7"], "{seen:?}");
+            assert!(b.sessions[0].pending.is_empty());
+        });
+        eprintln!("\nrouted: routed_park_signal_before_answer verified");
     }
     /// The helper names the thread, but only after the limit of the whole search.
     #[test]

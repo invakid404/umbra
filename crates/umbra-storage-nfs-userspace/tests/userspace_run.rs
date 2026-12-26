@@ -21039,6 +21039,7 @@ waits_tests! {
     routed_waits_single_busy_restart_prof: "single_busy_restart_prof", Some("signal 27 beside");
     routed_waits_cross: "cross", None;
     routed_waits_cross_ready: "cross_ready", None;
+    routed_waits_cross_call: "cross_call", None;
     routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
     routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
     routed_waits_children_queues: "children_queues", None;

@@ -1152,21 +1152,32 @@ impl Session {
             return refused("beside another signal");
         }
         if self.waits_open(thread) {
-            // The signal comes before the question and before the wait's answer.
-            let entry = self.pending[&thread].entry;
-            let open = matches!(self.pending[&thread].kind, ReturnKind::Wait);
-            if open && get(&self.regs(thread)?, PC)? != entry {
+            // The signal comes before the question and before the wait's answer. The process
+            // is still stopped, although the caller has marked it as running.
+            let marked = std::mem::replace(&mut self.stopped, true);
+            let taken_back = self.take_back(thread, signal);
+            self.stopped = marked;
+            let Some(at) = taken_back? else {
                 return refused("after its wait's answer");
-            }
-            self.drop_question(thread, signal, true)?;
-            let at = self.news.interrupted.take();
-            let at = at.ok_or_else(|| unsupported("park: missing owner"))?;
+            };
             return self.interrupt_packet(at, "");
         }
         if !self.parked.contains_key(&thread) {
             return refused("as its handler began");
         }
         self.signal_first(thread, signal, then).map(Some)
+    }
+
+    /// Close the window of a wait whose thread is about to run for a question or for its
+    /// answer. `None`: the wait's own call was made already.
+    fn take_back(&mut self, thread: ThreadId, signal: i32) -> Result<Option<Interrupted>> {
+        let window = &self.pending[&thread];
+        let (entry, open) = (window.entry, matches!(window.kind, ReturnKind::Wait));
+        if open && get(&self.regs(thread)?, PC)? != entry {
+            return Ok(None);
+        }
+        self.drop_question(thread, signal, true)?;
+        Ok(self.news.interrupted.take())
     }
 
     /// Whether the helper shows that `thread` took `signal` and has no answer yet.

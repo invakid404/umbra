@@ -68,8 +68,11 @@ static void note(siginfo_t *i) {
     atomic_store(&calls, n + 1); atomic_fetch_add(&PAGE->called, 1);
 }
 static void on_child(int s, siginfo_t *i, void *c) { (void)s; (void)c; note(i); }
+static void traced(int n);
 static void on_ordinary(int s) { (void)s; atomic_fetch_add(&ordinary, 1); }
 static void on_release(int s) { on_ordinary(s); atomic_store(&PAGE->held, 1); }
+// The same after a call that the platform handles.
+static void on_call(int s) { int e = errno; traced(1); on_release(s); errno = e; }
 // A handler that never returns to the wait it interrupted.
 static sigjmp_buf back; static atomic_int left_, clear_;
 static void on_leave(int s) { on_ordinary(s); siglongjmp(back, 1); }
@@ -419,8 +422,8 @@ int main(int argc, char **argv) {
         say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
     } else if (!strncmp(c, "cross", 5)) {
         // Two waiting threads. The first alone can take SIGCHLD, and this one SIGUSR1. The SIGCHLD handler does not return
-        // before the SIGUSR1 handler has run. The call is for child 3, or in the ready case for the first thread's own child.
-        int own = IS("cross_ready"); pid_t self = getpid(); act(SIGUSR1, on_release, SA_RESTART); install(on_cross, 0);
+        // before the SIGUSR1 handler has run, which in the call case makes a call of its own first. The call is for child 3, or in the ready case for the first thread's own child.
+        int own = IS("cross_ready"); pid_t self = getpid(); act(SIGUSR1, IS("cross_call") ? on_call : on_release, SA_RESTART); install(on_cross, 0);
         start(11, 0, !own); start(12, 0, 1); start(13, 0, own); block(SIG_BLOCK, SIGUSR1); pid_t releaser = fork(); CHECK(releaser >= 0);
         if (!releaser) {
             for (int i = 0; i < 2; i++) CHILD_UNTIL(atomic_load(routed ? &PAGE->slot[i].saved : &PAGE->slot[i].port));
