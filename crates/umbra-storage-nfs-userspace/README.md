@@ -697,6 +697,12 @@ convenience, and it does nothing at all unless the feature is enabled:
    allowlist passed to a generator is a statement of intent; the scan is a
    statement about the artefact.
 
+It runs again when something in the libnfs checkout changes, or when the checkout
+moves to another commit, so an edited C source is compiled and a moved checkout
+meets the pin check again. A repeated build with no change does not compile the
+crate; the self-hosted routed job checks that. `build.rs` therefore must not
+report a file it writes itself to cargo.
+
 The audited spike’s transport hazards are closed by construction:
 
 - **libnfs never receives the address of a Rust value.** `private_data` is a
