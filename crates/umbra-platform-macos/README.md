@@ -1208,11 +1208,12 @@ that thread, beside its running siblings and parked waits. The kernel chose it,
 so it can take the signal; a parked thread may block it. This is also done when
 a wait is ready to be answered. Two stops are the exception: one inside a return
 window, and one while the backend's interrupt is on its way, for a ready wait or
-for a call that a parked thread is owed. A thread that stops with a signal inside
-another thread's window can stand at an armed entry. That is not a call of its own:
-only the window's thread goes on, and a handler's call stays owed. The helper
+for a call that a parked thread is owed. The helper
 would then give the signal twice. When the kernel shows that a thread has already
 taken `SIGCHLD`, no such interrupt is sent, because that stop serves as well.
+A thread that stops with a signal inside another thread's window can stand at an
+armed entry. That is not a call of its own: only the window's thread goes on, and a
+handler's call stays owed.
 
 Before a named child finishes, a `SIGCHLD` on a parked thread or at a return gate
 can report another child. For a caught action the backend finishes any open
@@ -1329,6 +1330,8 @@ Only a resume can lose a signal. So the backend looks for a rise at each stop, b
 resumes anything, and also while the process runs. A thread with an unexplained rise does
 not leave its wait before it was asked which signals are pending on it. It is asked in its
 parked wait's place, and the backend interrupts the process for that if no stop comes.
+While the kernel still shows a signal, a further rise of such a thread is left to the next
+resume, which looks for the signal's thread.
 The kernel also wakes a held thread for a signal that it blocks, and keeps the signal
 pending. That is the process's first thread for a signal that every thread blocks, and any
 thread for one that is sent to it alone (both measured, also when the signal is pending
