@@ -1195,8 +1195,10 @@ one `ECHILD` from the kernel. A routed process can have any number of parked
 waits, also for the same child. Each is ready when a child it names has ended
 or none is left, and the kernel answers them one at a time. Successful exec and exit discard the old waits.
 
-In a routed run, `SIGCHLD` or an interrupted `SIGSTOP` on a parked caller
-can leave it at the armed entry. Before continuing, the backend checks the
+In a routed run, `SIGCHLD` or the `SIGSTOP` of the backend's own interrupt on a
+parked caller can leave it at the armed entry. That `SIGSTOP` can also come as a
+separate stop, after another stop was read as the interrupt's answer. Any other
+`SIGSTOP` there ends the run. Before continuing, the backend checks the
 thread and image generation, PC, syscall and all four arguments against the
 saved wait. It checks again at wake. An unexpected owner stop or stale call
 ends the run. A pending return still runs only its own thread.
@@ -1206,7 +1208,9 @@ that thread, beside its running siblings and parked waits. The kernel chose it,
 so it can take the signal; a parked thread may block it. This is also done when
 a wait is ready to be answered. Two stops are the exception: one inside a return
 window, and one while the backend's interrupt is on its way, for a ready wait or
-for a call that a parked thread is owed. The helper
+for a call that a parked thread is owed. A thread that stops with a signal inside
+another thread's window can stand at an armed entry. That is not a call of its own:
+only the window's thread goes on, and a handler's call stays owed. The helper
 would then give the signal twice. When the kernel shows that a thread has already
 taken `SIGCHLD`, no such interrupt is sent, because that stop serves as well.
 

@@ -112,7 +112,7 @@ pub(super) struct News {
     /// The earliest limit of an interrupt that another process has still to answer.
     pub(super) due: Option<Instant>,
     /// This process's end has explained a rise in its parent.
-    explained: bool,
+    pub(super) explained: bool,
     /// When this process's own exit report was read. Its parent had its signal before.
     pub(super) closed: Option<Instant>,
     /// An interrupt was sent for a parked wait, and its own stop is still to come.
@@ -760,13 +760,14 @@ impl Session {
     /// A stop of the program. If no `SIGCHLD` has been taken yet, a later one is for
     /// the handler that is installed now.
     ///
-    /// `thread` took `signal`, which this stop shows: that explains its rise.
-    pub(super) fn stopped_by(&mut self, thread: ThreadId, signal: i32) -> Result<()> {
+    /// `thread` took `signal`, which this stop shows: that explains its rise. Returns whether
+    /// this is the stop for this platform's own interrupt.
+    pub(super) fn stopped_by(&mut self, thread: ThreadId, signal: i32) -> Result<bool> {
         self.news.routed = true;
         self.news.signal = signal;
+        let own = signal == libc::SIGSTOP && self.news.own.is_some_and(|(t, _)| t == thread);
         if signal != libc::SIGTRAP {
             self.news.held.remove(&thread);
-            let own = signal == libc::SIGSTOP && self.news.own.is_some_and(|(t, _)| t == thread);
             // It explains an earlier rise only if it can have waited for its turn since.
             if !own && self.news.doubt.get(&thread) == Some(&true) {
                 self.news.doubt.remove(&thread);
@@ -784,7 +785,7 @@ impl Session {
                 self.news.caught = r.caught();
             }
         }
-        Ok(())
+        Ok(own)
     }
 
     /// The limit of a search or a look at a stop: the stop budget, the run's own limit, or an
@@ -970,6 +971,11 @@ impl Session {
         let mut risen = Vec::new();
         for (thread, time) in times {
             let rest = self.news.held.get_mut(&thread).unwrap();
+            // It is asked anyway before it leaves its wait. The signal that the kernel still
+            // shows can be this rise, so the time stays: the next resume looks for its thread.
+            if rest.time != time && shown && self.news.doubt.contains_key(&thread) {
+                continue;
+            }
             if rest.time != time {
                 risen.push((thread, rest.at, rest.behind || shown));
                 (rest.time, rest.behind) = (time, false);

@@ -6121,9 +6121,7 @@ impl MacosTraceBackend {
         let s = &mut self.sessions[index];
         let thread = tid(thread, s.id.0.generation);
         // The last resume is in effect: this reply answers it.
-        if self.routed_group {
-            s.stopped_by(thread, stopped_signal)?;
-        }
+        let answered = self.routed_group && s.stopped_by(thread, stopped_signal)?;
         s.stopped = true;
         s.thread = thread;
         if self.routed_group {
@@ -6772,7 +6770,10 @@ impl MacosTraceBackend {
                     }
                     return self.intercept(index, thread, regs);
                 }
-            } else if signal != libc::SIGCHLD && !(interrupted && signal == libc::SIGSTOP) {
+            } else if signal != libc::SIGCHLD
+                // The interrupt's stop can come after another one, which had its mark.
+                && !(signal == libc::SIGSTOP && (interrupted || answered))
+            {
                 return Err(unsupported(format!("park: unexpected owner stop {signal}")));
             }
             let s = &mut self.sessions[index];
@@ -6784,7 +6785,11 @@ impl MacosTraceBackend {
             }
             return s.continue_absorbed();
         }
-        if s.breaks.contains_key(&pc) {
+        // Another thread can stand at an armed entry when it stops with a signal during a return
+        // window. That is no call of its own: the signal is absorbed below.
+        let beside =
+            signal != libc::SIGTRAP && !s.pending.is_empty() && !s.pending.contains_key(&thread);
+        if s.breaks.contains_key(&pc) && !beside {
             // The wait's own gate was handled above. A handler entering
             // another stub would replace the wait's saved breakpoint and
             // gate, even for an ordinary close. Refuse before dispatch.

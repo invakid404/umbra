@@ -5658,6 +5658,43 @@ pub(super) mod routed {
         assert!(asked_pending(&seen), "{end}: {seen:?}");
         eprintln!("\nrouted: routed_park_unread_leaving verified");
     }
+    /// A look at the running process finds a rise, so the thread is to be asked. It then takes
+    /// SIGUSR2, and thread 8 stops first. The rise from SIGUSR2 is not taken for a new one: it
+    /// does not use up the end of child 1, which has a rise of its own to explain.
+    #[test]
+    fn routed_park_signal_after_rise() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        peer_case(|b, p| {
+            let pc = readable_wait(b);
+            let used = Arc::new(AtomicU64::new(10));
+            let shown = used.clone();
+            park::TIMES.with(|t| {
+                *t.borrow_mut() = Some(Box::new(move |_| Some((shown.load(SeqCst), true))));
+            });
+            b.sessions[0].news.old.insert(tid(7, 1), 0);
+            let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+            b.stop(0, "T05thread:8;".into(), false).unwrap();
+            assert!(!b.sessions[0].stopped && b.sessions[0].doubted().is_none());
+            park::TAKEN.set(Some(0));
+            used.store(20, SeqCst);
+            let first = b.check_unseen(0);
+            let asked = b.sessions[0].doubted();
+            b.sessions[1].done = true;
+            park::TAKEN.set(Some(libc::SIGUSR2 as u32));
+            used.store(30, SeqCst);
+            b.sessions[0].stopped = true;
+            let second = b.check_unseen(0);
+            park::TIMES.with(|t| *t.borrow_mut() = None);
+            park::TAKEN.set(None);
+            b.sessions[0].rsp.test_close();
+            replies.join().unwrap();
+            first.and(second).unwrap();
+            assert_eq!(asked, Some(tid(7, 1)));
+            assert_eq!(b.sessions[0].doubted(), asked);
+            assert!(!b.sessions[1].news.explained);
+        });
+        eprintln!("\nrouted: routed_park_signal_after_rise verified");
+    }
     /// The time of a held thread can no longer be read. The run ends and says so.
     #[test]
     fn routed_park_unread_always() {
