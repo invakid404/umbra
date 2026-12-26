@@ -44,6 +44,10 @@ pub(super) enum Notice {
     Sent,
 }
 
+/// How long a thread that waited behind another one's signal has for its own take, once the
+/// other is answered. The kernel wakes it then; no event shows that it got there.
+const TURN: Duration = Duration::from_millis(20);
+
 /// What a wait's thread was found to do with `SIGCHLD`, for its next dispatch.
 pub(super) struct Asked {
     pub(super) thread: ThreadId,
@@ -85,15 +89,33 @@ pub(super) struct News {
     /// Threads that took a signal at a parked wait and stand at the first instruction of
     /// its handler, held until no return window and no `SIGCHLD` handler is open.
     pub(super) entered: Vec<Interrupted>,
-    /// The CPU time of each parked thread at the last resume. A held thread uses none until
-    /// it takes a signal.
-    ran: std::collections::BTreeMap<ThreadId, u64>,
-    /// When `ran` was read.
-    ran_at: Option<Instant>,
+    /// The CPU time of each held parked thread. It uses none until it takes a signal, so
+    /// a rise is open evidence. Only a match to a signal and this thread closes it.
+    held: std::collections::BTreeMap<ThreadId, Rest>,
+    /// Threads with an open rise that this platform had to run itself.
+    left: Vec<(ThreadId, Instant)>,
+    /// The thread to which the kernel gives this platform's last interrupt, and whether a
+    /// resume has followed since. The helper can answer that interrupt with no stop.
+    own: Option<(ThreadId, bool)>,
+    /// The earliest limit of an interrupt that another process has still to answer.
+    pub(super) due: Option<Instant>,
+    /// This process's end has explained a rise in its parent.
+    explained: bool,
     /// When this process's own exit report was read. Its parent had its signal before.
     pub(super) closed: Option<Instant>,
     /// An interrupt was sent for a parked wait, and its own stop is still to come.
     pub(super) woken: bool,
+}
+
+/// A held thread's CPU time.
+struct Rest {
+    time: u64,
+    /// When the thread was last seen with that time.
+    at: Instant,
+    /// How many resumes answered another thread's signal since it rose, and until when the
+    /// thread can still be on its way to its own: one thread at a time takes a signal.
+    behind: u32,
+    until: Instant,
 }
 
 /// A `SIGCHLD` handler call on its way. The thread runs one step, which ends at
@@ -122,14 +144,33 @@ enum Action {
     Ignored,
     /// The default action of these signals ends the process.
     Ends,
+    /// The default action of these stops it.
+    Stops,
 }
 
-/// The signals a parked thread gets as natively, besides `SIGCHLD`.
+/// The signals a parked thread gets as natively, besides `SIGCHLD`. The others are the
+/// faults of an instruction, which a held thread cannot make, traps, and the two that a
+/// program cannot catch.
 pub(super) fn parked_signal(signal: i32) -> bool {
     deliverable_signal(signal)
         || matches!(
             signal,
-            libc::SIGHUP | libc::SIGWINCH | libc::SIGURG | libc::SIGIO
+            libc::SIGHUP
+                | libc::SIGINT
+                | libc::SIGQUIT
+                | libc::SIGABRT
+                | libc::SIGURG
+                | libc::SIGTSTP
+                | libc::SIGCONT
+                | libc::SIGTTIN
+                | libc::SIGTTOU
+                | libc::SIGIO
+                | libc::SIGXCPU
+                | libc::SIGXFSZ
+                | libc::SIGVTALRM
+                | libc::SIGPROF
+                | libc::SIGWINCH
+                | libc::SIGINFO
         )
 }
 
@@ -144,8 +185,11 @@ fn action(pid: i32, signal: i32) -> Result<Action> {
     };
     Ok(if r.catches(signal) {
         Action::Caught
-    } else if r.0[232 / 4] & (1 << (signal - 1)) != 0 {
+    } else if signal == libc::SIGCONT || r.0[232 / 4] & (1 << (signal - 1)) != 0 {
+        // The default action of SIGCONT does nothing to a process that runs.
         Action::Ignored
+    } else if matches!(signal, libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU) {
+        Action::Stops
     } else {
         Action::Ends
     })
@@ -179,6 +223,24 @@ fn used(pid: i32, thread: ThreadId) -> Option<(u64, bool)> {
 thread_local! {
     /// The signal that a unit test's process took and that has no answer yet.
     pub(super) static TAKEN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The thread to which the kernel gives a signal that no thread can block: the first in
+/// its list (xnu kern_sig.c, psignal_internal). `None`: the process is gone.
+fn first_of(pid: i32) -> Option<u64> {
+    const PROC_PIDLISTTHREADIDS: i32 = 28;
+    let mut first = [0u64; 1];
+    // SAFETY: a writable list of eight bytes.
+    let wrote = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            PROC_PIDLISTTHREADIDS,
+            0,
+            first.as_mut_ptr().cast(),
+            std::mem::size_of_val(&first) as i32,
+        )
+    };
+    (wrote == 8).then_some(first[0])
 }
 
 /// What the kernel records of one process (Darwin arm64 `kinfo_proc`).
@@ -565,9 +627,19 @@ impl Session {
 
     /// A stop of the program. If no `SIGCHLD` has been taken yet, a later one is for
     /// the handler that is installed now.
-    pub(super) fn stopped_by(&mut self, signal: i32) -> Result<()> {
+    ///
+    /// `thread` took `signal`, which this stop shows: that closes its rise.
+    pub(super) fn stopped_by(&mut self, thread: ThreadId, signal: i32) -> Result<()> {
         self.news.routed = true;
         self.news.signal = signal;
+        if signal != libc::SIGTRAP {
+            self.matched(thread);
+        }
+        // A thread takes this platform's interrupt before it runs any of its own code.
+        let ran = self.news.own.is_some_and(|(t, after)| t == thread && after);
+        if signal == libc::SIGSTOP || ran {
+            self.news.own = None;
+        }
         self.news.taken = false;
         self.news.woken &= signal != libc::SIGSTOP;
         if let Some(r) = Record::read(self.id.0.native_id as i32)? {
@@ -578,9 +650,22 @@ impl Session {
         Ok(())
     }
 
+    /// A signal was matched to this thread, which closes its rise.
+    fn matched(&mut self, thread: ThreadId) {
+        self.news.held.remove(&thread);
+        self.news.left.retain(|&(t, _)| t != thread);
+    }
+
+    /// This platform interrupts the running process.
+    pub(super) fn interrupts(&mut self) {
+        let first = first_of(self.id.0.native_id as i32);
+        self.news.own = first.map(|t| (tid(t, self.id.0.generation), false));
+    }
+
     /// Right before a resume. A thread that waits in the kernel can take a signal
     /// while another thread's stop is handled. The helper does not report it; the
-    /// resume answers it with no signal. Until then the kernel shows it.
+    /// resume answers it with no signal. Until then the kernel shows it, and one such
+    /// signal at a time: another thread waits for its turn.
     ///
     /// Returns the resume to send in place of `then`, when a parked thread took an ordinary
     /// signal: that thread goes first, up to its handler.
@@ -589,68 +674,153 @@ impl Session {
             return Ok(None);
         }
         let pid = self.id.0.native_id as i32;
+        if let Some((_, after)) = &mut self.news.own {
+            *after = true;
+        }
         // Before the record, so a take after the record shows in the time.
-        self.news.ran_at = Some(crate::clock::now());
-        // A thread that this resume names runs, and so does one whose stop it answers.
-        let named = |t: ThreadId| {
-            let id = format!("{:x}", t.0.native_id);
-            then.split(';')
-                .any(|a| a.split_once(':').is_some_and(|(_, n)| n == id))
-        };
-        let held = self
-            .parked
-            .iter()
-            .filter(|(&t, w)| t != self.thread && w.handler_sp.is_none() && !named(t));
-        let ran = held.filter_map(|(&t, _)| match used(pid, t)? {
-            (time, true) => Some((t, time)),
-            _ => None,
-        });
-        let ran = ran.collect();
-        let last = std::mem::replace(&mut self.news.ran, ran);
+        let fresh = self.rest(then)?;
         let Some(r) = Record::read(pid)? else {
             return Ok(None);
         };
+        let before = std::mem::replace(&mut self.news.caught, r.caught());
+        // The last stop's own signal is that thread's, which this resume answers.
+        let own = [self.news.signal, libc::SIGTRAP, 0];
+        let taken = r.taken().filter(|n| !own.contains(n));
+        let mut first = None;
+        let interrupt = self.news.own.filter(|_| taken == Some(libc::SIGSTOP));
+        if let Some((thread, _)) = interrupt {
+            // This platform's own. The helper answers it.
+            self.matched(thread);
+            self.news.own = None;
+        } else if let Some(signal) = taken {
+            let owner = self.taker(signal, &fresh)?;
+            if signal == libc::SIGCHLD {
+                // Otherwise the handler may be later than the signal.
+                let seen = before && r.caught();
+                #[cfg(feature = "test-park-order")]
+                let seen = seen && !waits::unseen();
+                if seen && !self.held_sigwait()? {
+                    #[cfg(feature = "test-park-order")]
+                    {
+                        waits::lost();
+                        eprintln!("routed: notice lost");
+                    }
+                    self.news.notice = Notice::Lost;
+                }
+            } else if let Some(thread) = owner {
+                first = self.signal_held(thread, signal, then)?;
+            }
+        }
+        if r.taken().is_some_and(|n| n != 0) {
+            let until = crate::clock::now() + TURN;
+            for thread in self.risen() {
+                if let Some(rest) = self.news.held.get_mut(&thread) {
+                    rest.behind += 1;
+                    rest.until = until;
+                }
+            }
+        }
         #[cfg(feature = "test-park-order")]
         waits::gap(self)?;
-        if r.taken().is_some() {
-            // This resume answers a thread, which then runs.
-            self.news.ran.clear();
-        }
-        let before = std::mem::replace(&mut self.news.caught, r.caught());
-        match r.taken().filter(|&n| n != self.news.signal) {
-            // Otherwise the handler may be later than the signal.
-            #[cfg(feature = "test-park-order")]
-            Some(libc::SIGCHLD) if waits::unseen() => {}
-            Some(libc::SIGCHLD) if before && r.caught() && !self.held_sigwait()? => {
-                #[cfg(feature = "test-park-order")]
-                {
-                    waits::lost();
-                    eprintln!("routed: notice lost");
-                }
-                self.news.notice = Notice::Lost;
-            }
-            Some(signal) if parked_signal(signal) => return self.signal_held(signal, &last, then),
-            _ => {}
-        }
-        Ok(None)
+        Ok(first)
     }
 
-    /// Whether a parked thread took a signal that no stop showed: it came between the look
-    /// before a resume and the resume, which answered it. Its time shows that it ran.
-    pub(super) fn answered_unseen(&mut self) -> Result<bool> {
+    /// Whether this resume runs the thread itself: it names it, or answers its stop.
+    fn runs(&self, thread: ThreadId, then: &str) -> bool {
+        let id = format!("{:x}", thread.0.native_id);
+        thread == self.thread
+            || self
+                .parked
+                .get(&thread)
+                .is_none_or(|w| w.handler_sp.is_some())
+            || then
+                .split(';')
+                .any(|a| a.split_once(':').is_some_and(|(_, n)| n == id))
+    }
+
+    /// Take the time of each parked thread that stays held. A time that rose stays as it
+    /// was. Returns the threads with no earlier time: a signal of theirs shows no rise.
+    fn rest(&mut self, then: &str) -> Result<Vec<ThreadId>> {
         let pid = self.id.0.native_id as i32;
-        let ran = self.news.ran.iter().any(|(&t, &before)| {
-            t != self.thread
-                && self.parked.contains_key(&t)
-                && used(pid, t).is_some_and(|(now, _)| now > before)
-        });
-        // Read after the times: a take that still waits for its answer shows here.
-        if !ran || !Record::read(pid)?.is_some_and(|r| r.taken().is_none()) {
-            return Ok(false);
+        let known = self.news.held.keys().copied();
+        let run: Vec<_> = known.filter(|&t| self.runs(t, then)).collect();
+        for thread in run {
+            let rest = self.news.held.remove(&thread).unwrap();
+            if used(pid, thread).is_some_and(|(time, _)| time > rest.time) {
+                self.news.left.push((thread, rest.at));
+            }
         }
-        self.news.ran.clear();
-        // The helper can answer this platform's own interrupt itself.
-        Ok(!std::mem::take(&mut self.news.woken))
+        let parked = self.parked.keys().copied();
+        let stay: Vec<_> = parked.filter(|&t| !self.runs(t, then)).collect();
+        let mut fresh = Vec::new();
+        for thread in stay {
+            let limit = self.rsp.deadline();
+            // One that is not at rest acts on its last answer, or on a signal that the
+            // record is about to show.
+            loop {
+                let now = crate::clock::now();
+                let Some((time, rests)) = used(pid, thread) else {
+                    // Without a time it cannot be ruled out.
+                    fresh.push(thread);
+                    break;
+                };
+                match self.news.held.get_mut(&thread) {
+                    Some(rest) if rest.time == time => rest.at = now,
+                    Some(_) => {}
+                    None if rests => {
+                        fresh.push(thread);
+                        let rest = Rest {
+                            time,
+                            at: now,
+                            behind: 0,
+                            until: now,
+                        };
+                        self.news.held.insert(thread, rest);
+                    }
+                    None if now >= limit => {
+                        return Err(unsupported(format!(
+                            "park: a parked thread does not rest: pid={pid}"
+                        )));
+                    }
+                    None => {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        Ok(fresh)
+    }
+
+    /// The held parked threads with an open rise that are at rest again.
+    fn risen(&self) -> Vec<ThreadId> {
+        let pid = self.id.0.native_id as i32;
+        let rose = |(&t, rest): (&ThreadId, &Rest)| {
+            let at_rest = used(pid, t).is_some_and(|(now, rests)| rests && now > rest.time);
+            at_rest.then_some(t)
+        };
+        self.news.held.iter().filter_map(rose).collect()
+    }
+
+    /// The threads that took a signal which no stop showed: it came between the look
+    /// before a resume and the resume, which answered it. `None`: the process is gone, or a
+    /// thread waits for its answer now, so another one can wait for its turn.
+    fn answered_unseen(&mut self) -> Result<Option<Vec<ThreadId>>> {
+        // Read after the times: a take that still waits for its answer shows here.
+        let risen = self.risen();
+        let record = Record::read(self.id.0.native_id as i32)?;
+        if record.is_none_or(|r| r.taken().is_some_and(|n| n != 0)) {
+            return Ok(None);
+        }
+        // How many other signals can come first. Each is one more resume.
+        const TURNS: u32 = 8;
+        let now = crate::clock::now();
+        let over = |t: &ThreadId| {
+            let rest = &self.news.held[t];
+            rest.behind == 0 || rest.behind >= TURNS || now >= rest.until
+        };
+        Ok(Some(risen.into_iter().filter(over).collect()))
     }
 
     /// Whether a thread is in `sigwait`, which may be for `SIGCHLD`. The program is
@@ -763,6 +933,12 @@ impl Session {
         match action(self.id.0.native_id as i32, at.signal)? {
             Action::Ignored => return Ok(None),
             Action::Ends => {}
+            Action::Stops => {
+                return Err(unsupported(format!(
+                    "park: signal {} would stop a program with a parked wait",
+                    at.signal
+                )))
+            }
             Action::Caught => {
                 self.frame = Some(Frame {
                     thread: at.thread,
@@ -825,59 +1001,145 @@ impl Session {
             .ok_or_else(|| unsupported("park: signal action changed"))
     }
 
-    /// A held thread can take a signal while the process is stopped for another thread. The
-    /// helper sends no stop reply for it, and the next resume would answer it with no
-    /// signal. The kernel shows the signal and the helper its thread. The helper shows it
-    /// a little later than it can answer it. Until then the thread is the one that has run
-    /// since the resume before, whose times are in `last`. A resume that names the thread
-    /// with its signal is right in both cases, and also when the helper has nothing to
-    /// answer yet: the thread's own stop then follows.
-    fn signal_held(
+    /// The held parked thread that took `signal` while the process was stopped for another
+    /// thread. The helper sends no stop reply for it, and the next resume would answer it
+    /// with no signal. The kernel shows the signal and the helper its thread, a little
+    /// later than it can answer it. Until then the thread is the one whose time rose, if
+    /// no other can have taken it. A resume that names the thread with its signal is right
+    /// in both cases, and also when the helper has nothing to answer yet: the thread's own
+    /// stop then follows. `None`: another thread took it.
+    ///
+    /// Its rise is closed: the signal is the match.
+    ///
+    /// One limit holds for the whole search, with every request in it: the stop budget, the
+    /// run's own limit, or an interrupt that another process has to answer earlier. An
+    /// answer after it does not count, and the run ends: the next resume would lose the
+    /// signal.
+    fn taker(&mut self, signal: i32, fresh: &[ThreadId]) -> Result<Option<ThreadId>> {
+        let start = crate::clock::now();
+        let mut limit = (start + STOP_BUDGET).min(self.rsp.deadline());
+        if let Some(due) = self.news.due {
+            limit = limit.min(due);
+        }
+        self.rsp.cutoff = Some(limit);
+        let found = self.taker_until(signal, fresh, limit);
+        self.rsp.cutoff = None;
+        let now = crate::clock::now();
+        if now < limit {
+            if let Ok(Some(thread)) = found {
+                self.matched(thread);
+            }
+            return found;
+        }
+        Err(unsupported(format!(
+            "park: the helper named no thread for signal {signal} within {:.1} s, so \
+             the signal cannot be delivered: pid={}",
+            (now - start).as_secs_f64(),
+            self.id.0.native_id
+        )))
+    }
+    fn taker_until(
         &mut self,
         signal: i32,
-        last: &std::collections::BTreeMap<ThreadId, u64>,
-        then: &str,
-    ) -> Result<Option<String>> {
+        fresh: &[ThreadId],
+        limit: Instant,
+    ) -> Result<Option<ThreadId>> {
         let pid = self.id.0.native_id as i32;
-        if action(pid, signal)? == Action::Ignored {
+        #[cfg(feature = "test-park-order")]
+        let every: Vec<_> = self.news.held.keys().copied().collect();
+        #[cfg(feature = "test-park-order")]
+        let fresh = if waits::shown_late() { &every } else { fresh };
+        let rose = |t: &ThreadId, rest: &Rest| {
+            !fresh.contains(t)
+                && used(pid, *t).is_some_and(|(now, rests)| now > rest.time || !rests)
+        };
+        let held = self.news.held.iter();
+        let rose: Vec<_> = held.filter(|(t, w)| rose(t, w)).map(|(&t, _)| t).collect();
+        // A thread that this platform is about to run for its wait has no time.
+        let asked = self.pending.keys().copied().filter(|t| self.waits_open(*t));
+        let left = self.news.left.iter().map(|&(t, _)| t);
+        let mut may: Vec<_> = rose.iter().chain(fresh).copied().collect();
+        may.extend(asked.chain(left));
+        may.sort();
+        may.dedup();
+        if may.is_empty() {
             return Ok(None);
         }
-        #[cfg(feature = "test-park-order")]
-        let none = Default::default();
-        #[cfg(feature = "test-park-order")]
-        let last = if waits::shown_late() { &none } else { last };
-        let waits = self.parked.iter().filter(|(_, w)| w.handler_sp.is_none());
-        let waits: Vec<_> = waits.map(|(&t, _)| t).collect();
-        // Without its time a held thread cannot be ruled out.
-        let unknown = waits.iter().any(|t| !last.contains_key(t));
-        let mut found = None;
-        for &thread in &waits {
+        let mut owner = None;
+        for &thread in &may {
             if self.shows(thread, signal)? {
-                found = Some(thread);
+                owner = Some(thread);
                 break;
             }
         }
-        let mut several = false;
-        if found.is_none() {
-            let mut ran = waits.iter().copied().filter(|t| {
-                last.get(t).is_some_and(|&before| {
-                    used(pid, *t).is_some_and(|(now, rests)| now > before || !rests)
-                })
-            });
-            found = ran.next();
-            several = ran.next().is_some();
+        if owner.is_none() {
+            if signal == libc::SIGCHLD {
+                // Its number is known, and the end of a child closes the rise later. A
+                // thread without a rise runs with this resume, so its time says nothing.
+                self.news.held.retain(|t, _| !fresh.contains(t));
+                return Ok(None);
+            }
+            owner = match may[..] {
+                [only] if rose == [only] && self.others_held(only)? => Some(only),
+                _ => self.shown_later(signal, limit)?,
+            };
         }
-        if several || (found.is_none() && unknown) {
-            found = self.shown_later(signal)?;
-        }
-        // Otherwise a running thread took it.
-        let Some(thread) = found.filter(|t| waits.contains(t)) else {
-            return Ok(None);
+        Ok(owner.filter(|t| may.contains(t)))
+    }
+
+    /// Whether every thread but `thread` and the stopped one is parked, with its time known.
+    fn others_held(&mut self, thread: ThreadId) -> Result<bool> {
+        let threads = self.park_threads(false)?;
+        let mut others = threads.iter().filter(|&&t| t != thread && t != self.thread);
+        Ok(others.all(|t| self.news.held.contains_key(t)))
+    }
+
+    /// Whether the thread of a parked wait is run for a question or for its answer.
+    fn waits_open(&self, thread: ThreadId) -> bool {
+        self.news.begun.contains(&thread)
+            && self.pending.get(&thread).is_some_and(|p| {
+                matches!(
+                    p.kind,
+                    ReturnKind::ChildAction { .. }
+                        | ReturnKind::WaiterMask { .. }
+                        | ReturnKind::WaiterPort { .. }
+                        | ReturnKind::WaiterPending { .. }
+                        | ReturnKind::Wait
+                )
+            })
+    }
+
+    /// Give a held thread the signal it took, or end the run with its number.
+    fn signal_held(&mut self, thread: ThreadId, signal: i32, then: &str) -> Result<Option<String>> {
+        let pid = self.id.0.native_id as i32;
+        let refused = |why: &str| {
+            Err(unsupported(format!(
+                "park: signal {signal} for a parked thread {why}: pid={pid}"
+            )))
         };
+        if !parked_signal(signal) {
+            return refused("cannot be delivered");
+        }
+        if action(pid, signal)? == Action::Ignored {
+            return Ok(None);
+        }
         if self.frame.is_some() {
-            return Err(unsupported(format!(
-                "park: signal {signal} for a parked thread beside another signal"
-            )));
+            return refused("beside another signal");
+        }
+        if self.waits_open(thread) {
+            // The signal comes before the question and before the wait's answer.
+            let entry = self.pending[&thread].entry;
+            let open = matches!(self.pending[&thread].kind, ReturnKind::Wait);
+            if open && get(&self.regs(thread)?, PC)? != entry {
+                return refused("after its wait's answer");
+            }
+            self.drop_question(thread, signal, true)?;
+            let at = self.news.interrupted.take();
+            let at = at.ok_or_else(|| unsupported("park: missing owner"))?;
+            return self.interrupt_packet(at, "");
+        }
+        if !self.parked.contains_key(&thread) {
+            return refused("as its handler began");
         }
         self.signal_first(thread, signal, then).map(Some)
     }
@@ -894,32 +1156,30 @@ impl Session {
 
     /// The process stays stopped, so the helper names the thread that took `signal` soon. It
     /// sends nothing by itself then and has no mode that would, and the kernel's event for a
-    /// signal names no thread. So ask about every thread until one is named. If none is
-    /// within the stop budget, the run ends: the next resume would lose the signal.
-    /// `None`: the process is gone.
-    fn shown_later(&mut self, signal: i32) -> Result<Option<ThreadId>> {
-        let pid = self.id.0.native_id;
-        let start = crate::clock::now();
-        let limit = (start + STOP_BUDGET).min(self.rsp.deadline());
-        loop {
-            let Some(r) = Record::read(pid as i32)? else {
+    /// signal names no thread. So ask about every thread until one is named, or the limit is
+    /// reached. `None`: that, or the process is gone.
+    fn shown_later(&mut self, signal: i32, limit: Instant) -> Result<Option<ThreadId>> {
+        let pid = self.id.0.native_id as i32;
+        while crate::clock::now() < limit {
+            let Some(r) = Record::read(pid)? else {
                 return Ok(None);
             };
-            let now = crate::clock::now();
-            if r.taken() != Some(signal) || now >= limit {
+            if r.taken() != Some(signal) {
                 return Err(unsupported(format!(
-                    "park: the helper named no thread for signal {signal} within {:.1} s, so \
-                     the signal cannot be delivered: pid={pid}",
-                    (now - start).as_secs_f64()
+                    "park: signal {signal} for a parked thread went away: pid={pid}"
                 )));
             }
             for thread in self.park_threads(false)? {
+                if crate::clock::now() >= limit {
+                    return Ok(None);
+                }
                 if self.shows(thread, signal)? {
                     return Ok(Some(thread));
                 }
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        Ok(None)
     }
 
     /// No window, handler or internal work is open, so a thread can be asked a question.
@@ -1395,9 +1655,12 @@ impl Session {
         &mut self,
         thread: ThreadId,
         signal: i32,
+        at_entry: bool,
     ) -> Result<Option<RegisterSet>> {
         let asked = self.pending.get(&thread).is_some_and(|p| match p.kind {
             ReturnKind::WaiterPending { .. } => true,
+            // Only before the wait's own call: `signal_held` looks at its place.
+            ReturnKind::Wait => at_entry,
             ReturnKind::ChildAction { .. }
             | ReturnKind::WaiterMask { .. }
             | ReturnKind::WaiterPort { .. } => signal != libc::SIGCHLD,
@@ -1429,12 +1692,12 @@ impl Session {
             self.remove_breakpoint(asked.gate)?;
         }
         self.install_breakpoint(asked.entry, asked.entry_breakpoint)?;
-        let (ReturnKind::ChildAction { original, .. }
-        | ReturnKind::WaiterMask { original, .. }
-        | ReturnKind::WaiterPort { original }
-        | ReturnKind::WaiterPending { original, .. }) = asked.kind
-        else {
-            unreachable!("matched above")
+        let original = match asked.kind {
+            ReturnKind::ChildAction { original, .. }
+            | ReturnKind::WaiterMask { original, .. }
+            | ReturnKind::WaiterPort { original }
+            | ReturnKind::WaiterPending { original, .. } => original,
+            _ => self.regs(thread)?,
         };
         self.set_regs(thread, &original)?;
         self.news.asked = None;
@@ -1867,6 +2130,7 @@ impl MacosTraceBackend {
                 if quiet {
                     s.news.notice = Notice::Due;
                 }
+                s.interrupts();
                 s.rsp.wake_interrupt_until(until)?;
                 s.wake_deadline = Some(until);
                 s.news.woken = true;
@@ -1882,40 +2146,83 @@ impl MacosTraceBackend {
     }
 
     /// End the run when a parked thread's signal was answered unseen.
-    /// The end of a child is not decided here: it has its own repair.
     pub(super) fn check_unseen(&mut self, index: usize) -> Result<()> {
+        self.sessions[index].news.due = self.others_due(index);
         let s = &mut self.sessions[index];
-        if s.news.woken && !s.stopped && s.wake_deadline.is_none() && s.live.is_some() {
+        if s.live.is_none() {
+            return Ok(());
+        }
+        if s.news.woken && !s.stopped && s.wake_deadline.is_none() {
             // Another stop came before this platform's interrupt. The helper answers the
             // interrupt itself then, as soon as the process runs.
             let taken = Record::read(s.id.0.native_id as i32)?.is_some_and(|r| r.taken().is_some());
             if !taken && holds(s.task.0)? == Some(0) {
                 s.news.woken = false;
-                s.news.ran.clear();
             }
         }
-        let s = &mut self.sessions[index];
-        let pid = s.id.0.native_id;
-        if s.news.ran.is_empty() || !s.answered_unseen()? {
+        if s.news.held.is_empty() && s.news.left.is_empty() {
             return Ok(());
         }
-        // The end of a child since then also gives a signal, which has its own repair.
-        let since = s.news.ran_at;
-        let ended = |c: &Session| {
-            let status = lookup(c.id.0.native_id as i32);
-            let before = c.news.closed.zip(since).is_some_and(|(c, s)| c <= s);
-            !before && (c.done || matches!(status, Lookup::Found { status: SZOMB, .. }))
+        let Some(seen) = s.answered_unseen()? else {
+            return Ok(());
         };
-        let mut children = self.sessions.iter().filter(|c| c.parent == Some(index));
-        if children.any(ended) {
-            return Ok(());
+        let mut lost = std::mem::take(&mut s.news.left);
+        for thread in seen {
+            // A new time follows at the next resume.
+            let rest = s.news.held.remove(&thread).unwrap();
+            lost.push((thread, rest.at));
         }
-        // The answer also cleared the signal's number in the kernel, so it cannot be sent
-        // again.
-        Err(unsupported(format!(
-            "park: a parked thread took a signal just as another thread's stop was answered, \
-             so the signal is lost: pid={pid}"
-        )))
+        for (thread, since) in lost {
+            if self.explains(index, thread, since) {
+                continue;
+            }
+            // The answer also cleared the signal's number in the kernel, so it cannot be
+            // sent again.
+            return Err(unsupported(format!(
+                "park: a parked thread took a signal just as another thread's stop was \
+                 answered, so the signal is lost: pid={}",
+                self.sessions[index].id.0.native_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Match a rise to a signal that has its own treatment: this platform's interrupt,
+    /// which the kernel gives to one known thread, or the `SIGCHLD` for one child's end
+    /// since the thread's time was read. Each explains one rise.
+    fn explains(&mut self, index: usize, thread: ThreadId, since: Instant) -> bool {
+        let s = &mut self.sessions[index];
+        if s.news.own.is_some_and(|(t, _)| t == thread) {
+            s.news.own = None;
+            return true;
+        }
+        let blocks = s.parked.get(&thread).and_then(|w| w.blocked) == Some(true);
+        let ended = |c: &&mut Session| {
+            let zombie = match lookup(c.id.0.native_id as i32) {
+                Lookup::Found { status, start, .. } => status == SZOMB && Some(start) == c.birth,
+                _ => false,
+            };
+            let before = c.news.closed.is_some_and(|closed| closed <= since);
+            !c.news.explained && !before && (c.done || zombie)
+        };
+        let mut children = self.sessions.iter_mut();
+        let child = children.find(|c| c.parent == Some(index) && ended(c));
+        let Some(child) = child.filter(|_| !blocks) else {
+            return false;
+        };
+        child.news.explained = true;
+        true
+    }
+
+    /// The earliest limit of an interrupt that another process has still to answer.
+    pub(super) fn others_due(&self, index: usize) -> Option<Instant> {
+        let mut others = Vec::new();
+        for (i, s) in self.sessions.iter().enumerate() {
+            if i != index {
+                others.extend(s.live.as_ref().and_then(|l| l.wake_deadline));
+            }
+        }
+        others.into_iter().min()
     }
 
     pub(super) fn stop_limit(&self, limit: Instant) -> Result<Instant> {
@@ -1941,6 +2248,7 @@ impl MacosTraceBackend {
             return Ok(false);
         }
         let untold = self.routed_group && self.untold(index);
+        self.sessions[index].news.due = self.others_due(index);
         let s = &mut self.sessions[index];
         let Some(thread) = s.ready_waiter() else {
             if !self.routed_group || !s.stopped || s.torn_down || s.initial || !s.can_wake() {
@@ -1990,7 +2298,10 @@ impl MacosTraceBackend {
             if r.is_some_and(|r| r.taken().is_some_and(own)) {
                 return Ok(false);
             }
+            // The interrupt is one more signal, so a rise from before it comes first.
+            self.check_unseen(index)?;
         }
+        let s = &mut self.sessions[index];
         #[cfg(feature = "test-park-order")]
         if test("mt_park_wire_order") {
             s.rsp.wait_readable()?;
@@ -2000,6 +2311,9 @@ impl MacosTraceBackend {
             operation_deadline(self.deadline, STOP_BUDGET),
             self.ledger.admission_cutoff()?,
         )?;
+        if self.routed_group {
+            s.interrupts();
+        }
         s.rsp.wake_interrupt_until(until)?;
         s.wake_deadline = Some(until);
         s.news.woken = true;
@@ -2222,13 +2536,15 @@ pub(super) mod waits {
             return Ok(());
         }
         send(s, number, "beside");
-        held(s, number)
+        held(s, number, "beside")
     }
-    fn held(s: &Session, number: i32) -> Result<()> {
+    fn held(s: &Session, number: i32, at: &str) -> Result<()> {
         let limit = Instant::now() + LIMIT;
         while taken(s.id.0.native_id as i32) != Some(number) {
             if Instant::now() > limit {
-                return Err(unsupported("check point beside: no held thread took it"));
+                return Err(unsupported(format!(
+                    "check point {at}: no held thread took it"
+                )));
             }
             std::thread::yield_now();
         }
@@ -2295,7 +2611,7 @@ pub(super) mod waits {
             && !SENT.swap(true, SeqCst)
         {
             send(s, libc::SIGUSR1, "gap");
-            held(s, libc::SIGUSR1)?;
+            held(s, libc::SIGUSR1, "gap")?;
         }
         Ok(())
     }
@@ -2318,7 +2634,7 @@ pub(super) mod waits {
             std::thread::yield_now();
         }
         send(s, libc::SIGUSR2, "then");
-        held(s, libc::SIGUSR2)
+        held(s, libc::SIGUSR2, "then")
     }
 
     /// The `_wake_` case: child 2's report is read while a call of the third thread is

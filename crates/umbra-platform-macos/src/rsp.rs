@@ -147,6 +147,8 @@ pub struct Rsp {
     stop_evidence: bool,
     deadline: Option<Instant>,
     setup_deadline: Option<Instant>,
+    /// The limit of a search that takes several requests.
+    pub(crate) cutoff: Option<Instant>,
     /// Set once the owning session's ordered teardown has killed and reaped
     /// the tracer, so `Drop` does not do it a second time.
     torn_down: bool,
@@ -322,7 +324,8 @@ impl Rsp {
     }
     fn limit(&self, budget: Duration) -> Instant {
         let mut limit = crate::clock::now() + budget;
-        for d in [self.deadline, self.setup_deadline].into_iter().flatten() {
+        let limits = [self.deadline, self.setup_deadline, self.cutoff];
+        for d in limits.into_iter().flatten() {
             limit = limit.min(d);
         }
         limit
@@ -508,6 +511,7 @@ impl Rsp {
             stop_evidence: false,
             deadline,
             setup_deadline: Some(limit),
+            cutoff: None,
             torn_down: false,
             #[cfg(feature = "signal-witness")]
             signal_fault_fired: false,
@@ -1284,6 +1288,7 @@ impl Rsp {
             stop_evidence: false,
             deadline: None,
             setup_deadline: None,
+            cutoff: None,
             torn_down: false,
             #[cfg(feature = "signal-witness")]
             signal_fault_fired: false,
@@ -2111,6 +2116,7 @@ mod poll_bound_tests {
             stop_evidence: false,
             deadline: Some(crate::clock::now() + Duration::from_secs(2)),
             setup_deadline: None,
+            cutoff: None,
             torn_down: true,
             #[cfg(feature = "signal-witness")]
             signal_fault_fired: false,
@@ -2178,6 +2184,7 @@ mod early_packet_test {
             stop_evidence: false,
             deadline: None,
             setup_deadline: None,
+            cutoff: None,
             torn_down: true,
             #[cfg(feature = "signal-witness")]
             signal_fault_fired: false,

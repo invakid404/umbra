@@ -6090,13 +6090,14 @@ impl MacosTraceBackend {
                 .get("thread")
                 .ok_or_else(|| error("stop", "no thread"))?,
         )?;
+        let s = &mut self.sessions[index];
+        let thread = tid(thread, s.id.0.generation);
         // The last resume is in effect: this reply answers it.
         if self.routed_group {
-            self.sessions[index].stopped_by(stopped_signal)?;
+            s.stopped_by(thread, stopped_signal)?;
         }
-        let s = &mut self.sessions[index];
         s.stopped = true;
-        s.thread = tid(thread, s.id.0.generation);
+        s.thread = thread;
         if self.routed_group {
             self.check_unseen(index)?;
         }
@@ -6343,7 +6344,7 @@ impl MacosTraceBackend {
         if signal == libc::SIGCHLD {
             // The thread took it while it was asked whether it blocks it, so it does
             // not. Drop the question: the call comes before the wait, as natively.
-            if let Some(original) = s.drop_question(thread, signal)? {
+            if let Some(original) = s.drop_question(thread, signal, false)? {
                 pc = get(&original, PC)?;
                 regs = original;
             }
@@ -6468,7 +6469,7 @@ impl MacosTraceBackend {
                     "ambiguous-interrupt-signal: signal={signal} stop={reply}"
                 )));
             }
-            if let Some(original) = s.drop_question(thread, signal)? {
+            if let Some(original) = s.drop_question(thread, signal, false)? {
                 pc = get(&original, PC)?;
                 regs = original;
                 asked = true;
@@ -8909,6 +8910,7 @@ impl TraceBackend for MacosTraceBackend {
             return self.resume_read(call, command);
         }
         let i = self.thread_index(command.thread)?;
+        self.sessions[i].news.due = self.others_due(i);
         #[cfg(feature = "test-park-order")]
         {
             park::stat_order::resumed(command.thread);
@@ -9311,6 +9313,7 @@ impl TraceControl for MacosTraceBackend {
                 let interrupt_limit = self.stop_limit(quiesce_limit)?;
                 for s in &mut self.sessions {
                     if !s.done && !s.stopped && s.wake_deadline.is_none() {
+                        s.interrupts();
                         s.rsp.interrupt_until(interrupt_limit)?;
                         #[cfg(feature = "test-park-order")]
                         if !s.parked.is_empty() {
