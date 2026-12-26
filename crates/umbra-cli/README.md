@@ -181,9 +181,8 @@ interrupt/stop identity is refused with a named capability error. An ordinary
 signal that meets Umbra's own question to a routed wait's thread is delivered
 first instead. If the wait has not begun, it starts afterward. If it was already
 parked, a handler without `SA_RESTART` ends it with `EINTR`, and with restart it
-starts again. The same applies when a
-thread that is parked in a routed wait takes a signal, whether other threads run or
-not. This covers these five signals and every other one that a program can catch,
+starts again. The same applies when a thread that is parked in a routed wait takes a
+signal, whether other threads run or not. This covers these five signals and every other one that a program can catch,
 except `SIGCHLD` (see below) and the signals of a fault or a trap. A signal that
 would stop the program ends the run with its number.
 
@@ -192,11 +191,11 @@ debug helper can discard it and erase its number. When the platform detects
 unexplained CPU time on that thread, it ends the run with a reason, even for one
 wait and even if the program would ignore the signal. A child's exit can hide the
 loss (#632): the program can then continue without a warning, or wait for ever for
-its handler.
+its handler. The [platform README](../umbra-platform-macos/README.md) lists every order
+in which nothing reports a loss.
 
-The refusals above
-never record successful command completion. Cleanup custody may reach Complete
-independently while the command remains failed. When a wait stops the whole
+The refusals above never record successful command completion. Cleanup custody may reach
+Complete independently while the command remains failed. When a wait stops the whole
 parent, as for a parent with one thread, a signal can be delayed until child
 exit and refused at the return window. In local development without
 interposition and in routed runs, a blocking `wait4` (syscall 7, positive direct

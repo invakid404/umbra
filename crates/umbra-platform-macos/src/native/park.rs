@@ -1302,6 +1302,12 @@ impl Session {
     /// do, whether it was installed with `SA_RESTART`.
     pub(super) fn query_restart(&mut self, at: Interrupted, original: RegisterSet) -> Result<()> {
         let thread = at.thread;
+        if self.news.doubt == Some(thread) {
+            // The handler can end the wait and take what is pending. So that is asked first.
+            let entry = at.entry;
+            self.news.entered.insert(0, at);
+            return self.query_pending(thread, entry, original);
+        }
         let address = self.allocate(&[0; std::mem::size_of::<libc::sigaction>()])?;
         let mut query = original.clone();
         set(&mut query, PC, at.entry)?;
@@ -1702,7 +1708,7 @@ impl Session {
         Ok(None)
     }
 
-    /// The thread whose rise only a question can explain, once it is parked.
+    /// The thread whose rise only a question can explain, while it is parked.
     pub(super) fn doubted(&self) -> Option<ThreadId> {
         let parked = |t: &ThreadId| {
             let wait = self.parked.get(t);
@@ -1747,13 +1753,15 @@ impl Session {
         self.return_stop(thread, ReturnKind::WaiterPending { original, address })
     }
 
+    /// Returns whether the thread's wait comes next. It does not when the thread was asked
+    /// in a parked wait's place or at the start of a handler.
     pub(super) fn finish_waiter_pending(
         &mut self,
         thread: ThreadId,
         original: &RegisterSet,
         address: u64,
         regs: &RegisterSet,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !answered(regs)? {
             return Err(unsupported("park: pending signals unavailable"));
         }
@@ -1762,14 +1770,19 @@ impl Session {
         let set = u32::from_ne_bytes(set);
         let pending = set & (1 << (libc::SIGCHLD - 1)) != 0;
         self.set_regs(thread, original)?;
-        if self.parked.contains_key(&thread) {
-            return self.finish_doubt(set);
+        if self.news.doubt == Some(thread) {
+            self.finish_doubt(set)?;
+        }
+        if self.parked.contains_key(&thread)
+            || self.news.entered.iter().any(|at| at.thread == thread)
+        {
+            return Ok(false);
         }
         self.news.asked = Some(Asked {
             thread,
             pending: Some(pending),
         });
-        Ok(())
+        Ok(true)
     }
 
     /// The thread took a signal while it was asked a question for its wait. Give it
@@ -1792,7 +1805,10 @@ impl Session {
             | ReturnKind::WaiterPort { .. } => signal != libc::SIGCHLD,
             _ => false,
         });
-        if !self.news.routed || !asked {
+        // At the start of a handler the wait is not next. A signal there ends the run, as
+        // for the question about the handler's flags.
+        let entered = self.news.entered.iter().any(|at| at.thread == thread);
+        if !self.news.routed || !asked || entered {
             return Ok(None);
         }
         let asked = self.pending.remove(&thread).unwrap();

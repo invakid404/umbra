@@ -5193,8 +5193,7 @@ impl MacosTraceBackend {
                 return self.intercept(index, thread, regs);
             }
             ReturnKind::WaiterPending { original, address } => {
-                s.finish_waiter_pending(thread, &original, address, &regs)?;
-                if s.parked.contains_key(&thread) {
+                if !s.finish_waiter_pending(thread, &original, address, &regs)? {
                     return s.continue_run();
                 }
                 return self.intercept(index, thread, original);
@@ -6396,6 +6395,7 @@ impl MacosTraceBackend {
                     ReturnKind::ChildAction { .. }
                         | ReturnKind::SignalAction { .. }
                         | ReturnKind::WaiterMask { .. }
+                        | ReturnKind::WaiterPending { .. }
                         | ReturnKind::WaiterPort { .. }
                 ) || (matches!(p.kind, ReturnKind::AwaitChildSignal { .. }) && pc == p.entry)
             }) {

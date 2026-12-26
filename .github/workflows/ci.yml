@@ -1425,7 +1425,7 @@ jobs:
     # A red Proof 1 test run no longer stops the test steps after it, so a red
     # job can run every step; 40 minutes ended one in Proof 7 (#439).
     # A green run took 34 min 55 s with #629 and 91 of the test calls that #603
-    # adds. The last 12 are estimated to add less than a minute. The rest of the
+    # adds. The last 13 are estimated to add less than a minute. The rest of the
     # 90 is for a slower machine. Before #629, one #621 run hit 60 minutes;
     # another on that commit took 53 min 42 s (#626).
     timeout-minutes: 90
