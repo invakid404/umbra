@@ -108,7 +108,7 @@ pub(super) struct News {
     pub(super) old: std::collections::BTreeMap<ThreadId, u32>,
     /// The thread to which the kernel gives this platform's last interrupt, and whether a
     /// resume has followed since. The helper can answer that interrupt with no stop.
-    own: Option<(ThreadId, bool)>,
+    pub(super) own: Option<(ThreadId, bool)>,
     /// The earliest limit of an interrupt that another process has still to answer.
     pub(super) due: Option<Instant>,
     /// This process's end has explained a rise in its parent.

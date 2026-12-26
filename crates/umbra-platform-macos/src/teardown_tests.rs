@@ -4269,6 +4269,67 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_handler_stop verified");
     }
 
+    /// Thread 7 is asked a question in its own window when thread 8, at an armed entry, stops
+    /// with SIGCHLD, and the wait is ready by then. That stop is no call of thread 8: only
+    /// the window's owner goes on, and the handler's call is owed.
+    #[test]
+    fn routed_park_notice_beside_question() {
+        peer_case(|b, p| {
+            // This process has a handler, so the call for the signal is owed after that.
+            b.sessions[0].id.0.native_id = (i32::MAX - 2) as u64;
+            let pc = readable_wait(b);
+            let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+            b.stop(0, "T05thread:8;".into(), false).unwrap();
+            let entry = b.sessions[0].pending[&tid(7, 1)].entry_breakpoint.clone();
+            b.sessions[0].breaks.insert(8192, entry);
+            let open = |b: &MacosTraceBackend| {
+                let window = b.sessions[0].pending.get(&tid(7, 1)).map(|w| &w.kind);
+                b.sessions[0].pending.len() == 1
+                    && matches!(window, Some(ReturnKind::WaiterPending { .. }))
+            };
+            assert!(open(b));
+            b.sessions[1].done = true;
+            b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().ready = true;
+            let end = b.stop(0, "T14thread:8;".into(), false);
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            end.unwrap();
+            assert!(open(b) && b.sessions[0].entry.is_empty() && b.events.is_empty());
+            assert!(b.sessions[0].news.notice == park::Notice::Lost);
+            let runs: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+            assert_eq!(runs, ["vCont;c:7", "vCont;c:7"], "{seen:?}");
+        });
+        eprintln!("\nrouted: routed_park_notice_beside_question verified");
+    }
+    /// Another stop came before the answer to this platform's interrupt. The interrupt's own
+    /// stop follows at the next resume, on the held first thread. Any other SIGSTOP there
+    /// still ends the run.
+    #[test]
+    fn routed_park_late_interrupt() {
+        for own in [true, false] {
+            peer_case(|b, p| {
+                let pc = readable_wait(b);
+                let s = &mut b.sessions[0];
+                s.news.old.insert(tid(7, 1), 0);
+                s.news.own = own.then_some((tid(7, 1), false));
+                let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+                b.stop(0, "T14thread:8;".into(), true).unwrap();
+                let end = b.stop(0, "T11thread:7;".into(), false);
+                b.sessions[0].rsp.test_close();
+                let seen = replies.join().unwrap();
+                if own {
+                    end.unwrap();
+                    let runs: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+                    assert_eq!(runs, ["vCont;c:8", "vCont;c:8"], "{seen:?}");
+                } else {
+                    let end = end.unwrap_err().to_string();
+                    assert!(end.contains("park: unexpected owner stop 17"), "{end}");
+                }
+            });
+        }
+        eprintln!("\nrouted: routed_park_late_interrupt verified");
+    }
+
     /// The look before a resume reads registers after the caller marked the
     /// program as running, and leaves that mark as it was.
     #[test]
