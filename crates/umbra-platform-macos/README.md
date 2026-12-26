@@ -1300,10 +1300,9 @@ One order remains. A thread can take the signal after the backend has read the r
 and before the resume, which then answers it with nothing. The answer also clears the
 signal's number in the kernel's record, so the backend cannot send it again. The CPU
 time shows afterwards that a thread took something, and the run ends with that reason.
-A child's end since
-that resume explains the time as well; then the repair below decides, and another
-signal taken in the same moment would not be seen. An ignored signal in that moment
-ends the run too, because its number is not known.
+A child's end since that resume explains the time as well; then the repair below decides,
+and another signal taken in the same moment would not be seen. An ignored signal in that
+moment ends the run too, because its number is not known.
 
 All this relies on how Apple's debugserver resumes a process: every resume answers all
 stops, an action's signal goes only to its thread, and a thread ID that does not exist
