@@ -1292,14 +1292,15 @@ SIGUSR2, SIGALRM, SIGHUP, SIGWINCH, SIGURG and SIGIO this way:
   helper names the thread, but a little later than it can answer the signal. Until
   then the thread is the one whose CPU time rose since the last resume, because a held
   thread uses none. Right after a wait has parked, no such time is known. The process
-  stays stopped, so the backend asks the helper about every thread again until it names
-  one, for at most five seconds.
+  stays stopped, and the helper sends nothing by itself then. So the backend asks it
+  about every thread again until it names one. If five seconds pass, the run ends with
+  that reason.
 
 One order remains. A thread can take the signal after the backend has read the record
 and before the resume, which then answers it with nothing. The answer also clears the
 signal's number in the kernel's record, so the backend cannot send it again. The CPU
 time shows afterwards that a thread took something, and the run ends with that reason.
-It also ends if a held thread took a signal and cannot be named. A child's end since
+A child's end since
 that resume explains the time as well; then the repair below decides, and another
 signal taken in the same moment would not be seen. An ignored signal in that moment
 ends the run too, because its number is not known.
