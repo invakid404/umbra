@@ -88,9 +88,6 @@ pub(super) struct News {
     /// The CPU time of each parked thread at the last resume. A held thread uses none until
     /// it takes a signal.
     ran: std::collections::BTreeMap<ThreadId, u64>,
-    /// A signal that some thread had taken at the last resume, when neither the CPU times
-    /// nor the helper, asked until its budget ended, named the thread.
-    unsure: Option<i32>,
     /// When `ran` was read.
     ran_at: Option<Instant>,
     /// When this process's own exit report was read. Its parent had its signal before.
@@ -595,7 +592,6 @@ impl Session {
         });
         let ran = ran.collect();
         let last = std::mem::replace(&mut self.news.ran, ran);
-        self.news.unsure = None;
         let Some(r) = Record::read(pid)? else {
             return Ok(None);
         };
@@ -857,11 +853,7 @@ impl Session {
             several = ran.next().is_some();
         }
         if several || (found.is_none() && unknown) {
-            // The process stays stopped, so the helper names the thread soon.
             found = self.shown_later(signal)?;
-            if found.is_none() {
-                self.news.unsure = Some(signal);
-            }
         }
         // Otherwise a running thread took it.
         let Some(thread) = found.filter(|t| waits.contains(t)) else {
@@ -885,14 +877,27 @@ impl Session {
         Ok(number.map(rsp::number).transpose()? == Some(signal as u64))
     }
 
-    /// Ask about every thread until the helper names the one that took `signal`. `None`: it
-    /// did not within the stop budget, or the kernel shows the signal no more.
+    /// The process stays stopped, so the helper names the thread that took `signal` soon. It
+    /// sends nothing by itself then and has no mode that would, and the kernel's event for a
+    /// signal names no thread. So ask about every thread until one is named. If none is
+    /// within the stop budget, the run ends: the next resume would lose the signal.
+    /// `None`: the process is gone.
     fn shown_later(&mut self, signal: i32) -> Result<Option<ThreadId>> {
-        let pid = self.id.0.native_id as i32;
-        let limit = (crate::clock::now() + STOP_BUDGET).min(self.rsp.deadline());
-        while crate::clock::now() < limit
-            && Record::read(pid)?.is_some_and(|r| r.taken() == Some(signal))
-        {
+        let pid = self.id.0.native_id;
+        let start = crate::clock::now();
+        let limit = (start + STOP_BUDGET).min(self.rsp.deadline());
+        loop {
+            let Some(r) = Record::read(pid as i32)? else {
+                return Ok(None);
+            };
+            let now = crate::clock::now();
+            if r.taken() != Some(signal) || now >= limit {
+                return Err(unsupported(format!(
+                    "park: the helper named no thread for signal {signal} within {:.1} s, so \
+                     the signal cannot be delivered: pid={pid}",
+                    (now - start).as_secs_f64()
+                )));
+            }
             for thread in self.park_threads(false)? {
                 if self.shows(thread, signal)? {
                     return Ok(Some(thread));
@@ -900,7 +905,6 @@ impl Session {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        Ok(None)
     }
 
     /// No window, handler or internal work is open, so a thread can be asked a question.
@@ -1877,17 +1881,6 @@ impl MacosTraceBackend {
         }
         let s = &mut self.sessions[index];
         let pid = s.id.0.native_id;
-        if let Some(signal) = s.news.unsure {
-            // While the kernel shows it, the thread's own stop can still come.
-            if Record::read(pid as i32)?.is_none_or(|r| r.taken().is_some()) {
-                return Ok(());
-            }
-            s.news.unsure = None;
-            return Err(unsupported(format!(
-                "park: signal {signal} was taken by a thread that could not be named, and \
-                 another thread's resume answered it, so the signal is lost: pid={pid}"
-            )));
-        }
         if s.news.ran.is_empty() || !s.answered_unseen()? {
             return Ok(());
         }
