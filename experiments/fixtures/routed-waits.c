@@ -245,11 +245,11 @@ static void *notice_call(void *c) {
     say("routed: waits case=%s left=none\n", (char *)c); leave(0); return c;
 }
 // The native side of the `idle_*` cases: both waits sleep in the kernel when the signal comes.
-static int number, all_block;
+static int number, all_block, leaves;
 static void block(int how, int n);
 static void *sender(void *p) {
     sigset_t m; sigfillset(&m); if (pthread_sigmask(SIG_BLOCK, &m, NULL)) _exit(91);
-    asleep(&PAGE->slot[0]); asleep(&PAGE->slot[1]); CHECK(!kill(getpid(), number)); if (all_block) atomic_store(&PAGE->held, 1); for (;;) pause(); return p;
+    asleep(&PAGE->slot[0]); asleep(&PAGE->slot[1]); CHECK(!kill(getpid(), number)); if (leaves) { CHECK(!kill(getpid(), SIGUSR2)); UNTIL(atomic_load(&PAGE->slot[1].done)); } if (all_block) atomic_store(&PAGE->held, 1); for (;;) pause(); return p;
 }
 // A third thread for the whole run, asleep in the kernel or busy with calls. It blocks the signal.
 static int ends_child;
@@ -399,17 +399,19 @@ int main(int argc, char **argv) {
         // thread sends it to the other one before its own wait. "other": the first thread blocks it.
         // "late": it comes after the platform has done all it does for a signal. "beside": a third thread outlives it.
         int sent = !!strstr(c, "_sent_"), third = c[0] == 'b', then = !!strstr(c, "_then_"), other = sent || (third && !then) || strstr(c, "_other_") || strstr(c, "_late_"), ends = !!strstr(c, "_eintr_");
-        // "then": the first thread takes the signal, and the other one takes another signal after that. "wake": child 2 ends by itself, and its signal stops no thread. "blocked": every thread blocks the signal.
+        // "then": the first thread takes the signal, and the other one takes another signal after that. "wake": child 2 ends by itself, and its signal stops no thread. "blocked": every thread blocks the signal. "left": SIGUSR2 then ends the first thread's wait, and it waits again.
         number = named_signal(c); act(number, on_release, ends ? 0 : SA_RESTART); ends_child = !!strstr(c, "_wake_"); if (ends_child) mask_child(SIG_BLOCK);
         if (then) act(SIGUSR2, on_ordinary, SA_RESTART);
         start(11, 0, 1); start(12, 0, !ends_child); block(SIG_BLOCK, SIGUSR2);
         if (third) { CHECK(!pthread_create(&t[2], NULL, aside, strstr(c, "_busy_") ? &rest : NULL)); UNTIL(atomic_load(&PAGE->slot[3].port)); if (!strstr(c, "_busy_")) kernel_sleep(PAGE->slot[3].port); }
-        all_block = !!strstr(c, "_blocked_");
+        all_block = !!strstr(c, "_blocked_"); leaves = !!strstr(c, "_left_"); if (leaves) { act(SIGUSR2, on_ordinary, 0); act(number, on_ordinary, SA_RESTART); }
         block(other && !all_block ? SIG_UNBLOCK : SIG_BLOCK, number); if (then) block(SIG_UNBLOCK, SIGUSR2); t[0] = park(0, kid[0]);
-        block(other ? SIG_BLOCK : SIG_UNBLOCK, number); if (then) block(SIG_BLOCK, SIGUSR2); PAGE->slot[1].want = kid[1];
+        block(other ? SIG_BLOCK : SIG_UNBLOCK, number); if (then) block(SIG_BLOCK, SIGUSR2); if (leaves) block(SIG_UNBLOCK, SIGUSR2); PAGE->slot[1].want = kid[1];
         if (sent) CHECK(!pthread_kill(t[0], number)); else if (!routed) CHECK(!pthread_create(&z, NULL, sender, NULL));
-        waiter(&PAGE->slot[1]); answer(t[0], 0); shown(&PAGE->slot[1]); if (ends) collect(other ? 0 : 1);
-        if (all_block) { say("routed: waits before=%d\n", atomic_load(&ordinary)); block(SIG_UNBLOCK, number); }
+        waiter(&PAGE->slot[1]);
+        if (leaves) { say("routed: waits before=%d\n", atomic_load(&ordinary)); block(SIG_UNBLOCK, number); collect(1); }
+        answer(t[0], 0); shown(&PAGE->slot[1]); if (ends) collect(other ? 0 : 1);
+        if (all_block && !leaves) { say("routed: waits before=%d\n", atomic_load(&ordinary)); block(SIG_UNBLOCK, number); }
         say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
     } else if (!strncmp(c, "single_", 7)) {
         // One wait beside a thread that makes calls. The first thread blocks the signal and does not wait itself.

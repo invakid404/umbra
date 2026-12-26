@@ -2315,6 +2315,8 @@ impl MacosTraceBackend {
                 return Err(lost(s.id.0.native_id));
             }
             s.news.doubt = Some(thread);
+            #[cfg(feature = "test-park-order")]
+            waits::doubted(s)?;
         }
         Ok(())
     }
@@ -2709,10 +2711,20 @@ pub(super) mod waits {
     /// The `_blocked_` cases: every thread blocks the signal, so the kernel wakes the first
     /// one for it and keeps it pending. The children end when the platform has found that.
     pub(crate) fn explained(s: &Session, pending: u32) {
-        if beside(s).is_some_and(|(name, _)| name.contains("_blocked_")) {
+        let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
+        if selected() && name.starts_with("beside_") && name.contains("_blocked_") {
             eprintln!("routed: check point blocked pending={pending:x}");
             put(s, PAGE, 1);
         }
+    }
+    /// The `_blocked_left_` case: another signal ends the first thread's wait before this
+    /// platform has asked the thread what is pending on it.
+    pub(crate) fn doubted(s: &Session) -> Result<()> {
+        if beside(s).is_some_and(|(name, _)| name.contains("_blocked_left_")) {
+            send(s, libc::SIGUSR2, "left");
+            held(s, libc::SIGUSR2, "left")?;
+        }
+        Ok(())
     }
     fn held(s: &Session, number: i32, at: &str) -> Result<()> {
         let limit = Instant::now() + LIMIT;
