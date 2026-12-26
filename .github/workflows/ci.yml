@@ -1643,10 +1643,19 @@ jobs:
           set -euo pipefail
           log="$RUNNER_TEMP/nfs-provider-repeat.log"
           cargo build --color never --workspace --bins --features umbra-storage-nfs-userspace/transport-raw 2>&1 | tee "$log"
-          if grep -F 'Compiling umbra-storage-nfs-userspace ' "$log"; then
-            echo "umbra-storage-nfs-userspace was built again with no change; see what its build.rs reports to cargo" >&2
-            exit 1
-          fi
+          status=0
+          grep -F 'Compiling umbra-storage-nfs-userspace ' "$log" || status=$?
+          case "$status" in
+            0)
+              echo "umbra-storage-nfs-userspace was built again with no change; see what its build.rs reports to cargo" >&2
+              exit 1
+              ;;
+            1) ;; # no such line: nothing was built again
+            *)
+              echo "grep could not search the build output in $log (status $status), so this check has no result" >&2
+              exit 1
+              ;;
+          esac
       - name: Qualify routed script launches
         run: |
           clang -arch arm64 -Wall -Wextra -Werror experiments/fixtures/twinsign.c -o target/debug/twinsign
