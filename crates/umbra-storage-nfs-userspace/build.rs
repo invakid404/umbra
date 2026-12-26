@@ -95,10 +95,11 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let source = libnfs_source(&manifest);
 
-    // Before the pin check, so that a refused checkout is looked at again once
-    // it changes.
-    watch_checkout(&source);
+    // The pin check comes first: it says how to get a missing checkout. Cargo
+    // runs a failed build script again on the next build, so a refused checkout
+    // needs no watching.
     verify_pin(&manifest, &source);
+    watch_checkout(&source);
     let build = build_libnfs(&source, &out);
     generate_bindings(&source, &build, &out);
 }
