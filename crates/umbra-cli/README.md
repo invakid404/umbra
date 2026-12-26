@@ -181,11 +181,20 @@ interrupt/stop identity is refused with a named capability error. An ordinary
 signal that meets Umbra's own question to a routed wait's thread is delivered
 first instead. If the wait has not begun, it starts afterward. If it was already
 parked, a handler without `SA_RESTART` ends it with `EINTR`, and with restart it
-starts again. The same applies to these five signals, and to SIGHUP, SIGWINCH,
-SIGURG and SIGIO, when a thread that is parked in a routed wait takes one,
-whether other threads run or not. In a rare order such a signal is lost, because
-another thread's stop is answered at the same moment. The run then ends with that
-reason. The refusals above
+starts again. The same applies when a
+thread that is parked in a routed wait takes a signal, whether other threads run or
+not. This covers these five signals and every other one that a program can catch,
+except `SIGCHLD` (see below) and the signals of a fault or a trap. A signal that
+would stop the program ends the run with its number.
+
+If a parked thread takes a signal after the check but before the resume, the
+debug helper can discard it and erase its number. When the platform detects
+unexplained CPU time on that thread, it ends the run with a reason, even for one
+wait and even if the program would ignore the signal. A child's exit can hide the
+loss (#632): the program can then continue without a warning, or wait for ever for
+its handler.
+
+The refusals above
 never record successful command completion. Cleanup custody may reach Complete
 independently while the command remains failed. When a wait stops the whole
 parent, as for a parent with one thread, a signal can be delayed until child

@@ -247,11 +247,15 @@ supervisor signal token. For an exit that the platform identifies, it gives the
 handler the child's PID, code, status and user. For `SIGCHLD`, the platform
 refuses before answering if restart is off or the handler makes a traced call,
 including a nested call to the same `wait4` stub. A signal for a sibling cannot
-resume only siblings while the parked owner is in the handler. The platform
-refuses that resume. Several callers can be parked at once. Another `SIGCHLD`
+resume only siblings while the parked owner is in the handler, unless that sibling's
+own handler began beside it. The platform refuses that resume. Several callers can be parked at once. Another `SIGCHLD`
 during the handler nests on the handler's own thread; on a held sibling its call
 follows. An ordinary signal that a parked thread takes while it is held is also
 delivered by the platform, without a token and without an event for the supervisor.
+Its handler can run beside another waiting thread's `SIGCHLD` handler. One moment
+remains in which such a signal can be lost; the
+[command README](../umbra-cli/README.md) says when the run ends for it and when
+nothing reports it (#632).
 
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use

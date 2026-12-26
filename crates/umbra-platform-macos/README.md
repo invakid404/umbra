@@ -1274,8 +1274,9 @@ if the saved registers do not name the wait.
 **A signal for a parked thread.** A thread that the helper holds takes a signal by
 itself, unless its own last stop is not answered yet. This was measured with
 siblings asleep, busy and ended. Every resume answers all stops. So the backend
-waits for no report and asks no thread. It handles SIGPIPE, SIGTERM, SIGUSR1,
-SIGUSR2, SIGALRM, SIGHUP, SIGWINCH, SIGURG and SIGIO this way:
+waits for no report and asks no thread. It handles every signal that a program can
+catch this way, except `SIGCHLD` and the signals of a fault or a trap. One that
+would stop the program ends the run with its number:
 
 - **While the process runs**, the thread's own stop comes, and the signal is
   delivered as above. An ignored signal ends no wait.
@@ -1284,31 +1285,50 @@ SIGUSR2, SIGALRM, SIGHUP, SIGWINCH, SIGURG and SIGIO this way:
   is answered, so a signal such as an alarm whose handler lets a child end gives its
   own stop. When every parked thread blocks `SIGCHLD`, no call is owed: the kernel
   holds the signal, and nothing is sent, unless a stop discarded it (see below).
-- **While another thread's return window or a `SIGCHLD` handler is open**, the thread
-  takes its one step to the start of its handler and is held there. Only the owner of
-  the window runs. The question about the handler follows when the window has closed.
+- **While another thread's return window is open**, the thread takes its one step to
+  the start of its handler and is held there. Only the owner of the window runs. The
+  question about the handler follows when the window has closed.
+- **While another waiting thread runs its `SIGCHLD` handler**, both handlers run, as
+  natively: one can wait for the other. That thread is held only while the question
+  about the new handler is answered. If its own wait was ready and had its return
+  window open, the wait is parked again first, still ready. The other siblings stay
+  held until the `SIGCHLD` handler returns (#242).
 - **During another thread's stop**, the kernel's process record shows the signal. The
   backend reads it before each resume and gives the parked thread its step first. The
   helper names the thread, but a little later than it can answer the signal. Until
   then the thread is the one whose CPU time rose since the last resume, because a held
   thread uses none. Right after a wait has parked, no such time is known. The process
   stays stopped, and the helper sends nothing by itself then. So the backend asks it
-  about every thread again until it names one. If five seconds pass, the run ends with
-  that reason.
+  about every thread again until it names one. One limit holds for the whole search,
+  with every request in it: five seconds, or less if the run or an interrupt of
+  another process is due earlier. An answer after the limit does not count, and the
+  run ends with that reason.
 
 One order remains. A thread can take the signal after the backend has read the record
 and before the resume, which then answers it with nothing. The answer also clears the
 signal's number in the kernel's record, so the backend cannot send it again. The CPU
 time shows afterwards that a thread took something, and the run ends with that reason.
-A child's end since that resume explains the time as well; then the repair below decides,
-and another signal taken in the same moment would not be seen. An ignored signal in that
-moment ends the run too, because its number is not known.
+An ignored signal in that moment ends the run too, because its number is not known.
 
-All this relies on how Apple's debugserver resumes a process: every resume answers all
-stops, an action's signal goes only to its thread, and a thread ID that does not exist
-starts the process with every thread held. It was measured on one machine only (macOS
-27.2.1, Apple silicon). `routed_waits_idle_helper_other_usr1` fails if a resume that names no
-thread does not start the process, or lets a held thread run. The `beside_*` and
+A rise of a parked thread's CPU time, and a taken signal in the kernel's record, stay
+open until they are matched to a signal and a thread. A later stop, another thread's
+signal or this platform's own interrupt does not clear them. A thread can also be
+waiting behind another thread's signal, because the kernel lets one thread at a time
+take one. So the backend judges a rise only when no signal is shown.
+
+Two matches are weaker. The end of a child explains one rise of one thread, unless
+that thread is known to block `SIGCHLD`; another signal that the thread took in the
+same moment is then not seen (#632). And the kernel gives this platform's interrupt to
+the process's first thread (measured), so the interrupt explains one rise of that
+thread. If one thread loses a signal and then takes another before the next check, its
+one rise is matched to the second, and nothing reports the first.
+
+All this relies on undocumented resume behaviour of Apple's debugserver, measured on
+one Apple silicon Mac (macOS 27.2.1): a resume answers all stops, an action's signal
+goes only to its thread, and a thread ID that does not exist starts the process with
+every thread held. `routed_waits_idle_helper_other_usr1` checks that a resume naming no
+existing thread starts the process with both waiters held, and that a later SIGUSR1
+reaches its handler. The `beside_*` and
 `single_*` cases fail if a held thread no longer takes a signal by itself.
 
 **A `SIGCHLD` that a stop discards (#609).** A thread that waits in the kernel can
