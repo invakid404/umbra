@@ -1377,7 +1377,8 @@ wait. If `SIGCHLD` was pending and the wait collected a child, it sends the sign
 again while the process is stopped. In other cases the signal is still dropped.
 
 During a caught `SIGCHLD` handler on a routed parked wait, the platform
-holds the other threads, except a waiting one whose own handler began (see above). If the handler waits for a sibling’s acknowledgment
+holds the other threads, except a waiting one whose own handler began (see
+above). If the handler waits for a sibling’s acknowledgment
 before reaping, the acknowledgment cannot arrive in time. In the bounded
 test the outer wait reaps the child. A handler that waits without a bound
 would hang the run (see #242).

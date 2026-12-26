@@ -182,7 +182,8 @@ signal that meets Umbra's own question to a routed wait's thread is delivered
 first instead. If the wait has not begun, it starts afterward. If it was already
 parked, a handler without `SA_RESTART` ends it with `EINTR`, and with restart it
 starts again. The same applies when a thread that is parked in a routed wait takes a
-signal, whether other threads run or not. This covers these five signals and every other one that a program can catch,
+signal, whether other threads run or not. This covers these five signals and every
+other one that a program can catch,
 except `SIGCHLD` (see below) and the signals of a fault or a trap. A signal that
 would stop the program ends the run with its number.
 

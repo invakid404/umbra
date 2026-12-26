@@ -10866,9 +10866,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // routed wait. A wait it does not admit still reaches single_thread. The
     // native child wrote, the routed run refused before the child wrote, and
     // the writer reopened. The same runtime-witness limitation applies.
+    // An owed SIGCHLD call now comes before a routed wait's answer. That branch is
+    // before the plan and only for routed runs. single_thread and Fork still match.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("475ee50fe41d4f8398ed7db7bf8a796166e3156e3da700d677050af89ba4ed25"),
+        Some("8d5fef9a780ae5664bfc283f042f26434268ea4af3ddb58f5755c996bf48f18f"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
