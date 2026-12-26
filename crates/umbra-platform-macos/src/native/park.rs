@@ -834,7 +834,7 @@ impl Session {
         #[cfg(feature = "test-park-order")]
         let none = Default::default();
         #[cfg(feature = "test-park-order")]
-        let last = if waits::late() { &none } else { last };
+        let last = if waits::shown_late() { &none } else { last };
         let waits = self.parked.iter().filter(|(_, w)| w.handler_sp.is_none());
         let waits: Vec<_> = waits.map(|(&t, _)| t).collect();
         // Without its time a held thread cannot be ruled out.
@@ -2217,7 +2217,7 @@ pub(super) mod waits {
 
     /// The `_late_` cases: the signal comes at the first stop after the waits, when no time
     /// of a held thread is known yet, and the helper shows it only when it is asked again.
-    pub(crate) fn late() -> bool {
+    pub(crate) fn shown_late() -> bool {
         let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
         selected() && name.contains("_busy_late_")
     }
@@ -2225,7 +2225,7 @@ pub(super) mod waits {
     /// The `_early_` cases: the helper does not show the taken signal yet.
     pub(crate) fn early(reply: String) -> String {
         static ASKED: AtomicU32 = AtomicU32::new(0);
-        if late() && ASKED.fetch_add(1, SeqCst) < 8 {
+        if shown_late() && ASKED.fetch_add(1, SeqCst) < 8 {
             if ASKED.load(SeqCst) == 1 {
                 eprintln!("routed: check point late");
             }
