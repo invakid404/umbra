@@ -2246,21 +2246,22 @@ pub(super) mod waits {
 
     /// The `_late_` cases: the signal comes at the first stop after the waits, when no time
     /// of a held thread is known yet, and the helper shows it only when it is asked again.
+    /// The `_never_` case: the helper never shows it.
     pub(crate) fn shown_late() -> bool {
         let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
-        selected() && name.contains("_busy_late_")
+        selected() && (name.contains("_busy_late_") || name.contains("_busy_never_"))
     }
 
     /// The `_early_` cases: the helper does not show the taken signal yet.
     pub(crate) fn early(reply: String) -> String {
         static ASKED: AtomicU32 = AtomicU32::new(0);
-        if shown_late() && ASKED.fetch_add(1, SeqCst) < 8 {
+        let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
+        if shown_late() && (ASKED.fetch_add(1, SeqCst) < 8 || name.contains("_never_")) {
             if ASKED.load(SeqCst) == 1 {
                 eprintln!("routed: check point late");
             }
             return String::new();
         }
-        let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
         if selected() && name.contains("_early_") {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, SeqCst) {

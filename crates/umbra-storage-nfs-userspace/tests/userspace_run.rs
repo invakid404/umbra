@@ -20882,16 +20882,34 @@ fn waits_pair(case: &str, checked: Option<&str>) {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_waits_beside_busy_gap_usr1() {
-    signal_in_gap("beside_busy_gap_usr1");
+    signal_lost("beside_busy_gap_usr1", GAP);
 }
 /// The same with one wait.
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_waits_single_busy_gap_usr1() {
-    signal_in_gap("single_busy_gap_usr1");
+    signal_lost("single_busy_gap_usr1", GAP);
 }
+/// The helper never names the thread that took the signal: the run ends and says so.
 #[cfg(feature = "test-routed-park")]
-fn signal_in_gap(case: &str) {
+#[test]
+fn routed_waits_single_busy_never_usr1() {
+    signal_lost(
+        "single_busy_never_usr1",
+        [
+            "signal 30 beside",
+            "park: the helper named no thread for signal 30 within ",
+        ],
+    );
+}
+/// The check point and the reason of a signal that comes between a look and its resume.
+#[cfg(feature = "test-routed-park")]
+const GAP: [&str; 2] = [
+    "signal 30 gap",
+    "park: a parked thread took a signal just as another thread's stop",
+];
+#[cfg(feature = "test-routed-park")]
+fn signal_lost(case: &str, [point, reason]: [&str; 2]) {
     let (host, port) = fixture().expect("routed waits need the NFS fixture");
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
@@ -20901,9 +20919,9 @@ fn signal_in_gap(case: &str) {
     for line in log.lines() {
         eprintln!("routed: {line}");
     }
-    let mark = "routed: check point signal 30 gap";
-    assert_eq!(log.matches(mark).count(), 1, "{mark}");
-    assert!(log.contains("park: a parked thread took a signal just as another thread's stop"));
+    let mark = format!("routed: check point {point}");
+    assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    assert!(log.contains(reason), "{reason}");
     assert!(!log.contains("routed: waits "), "no answer may follow");
     assert_ne!(run.status, Some(0));
     assert_workspace_pristine(&run);
