@@ -4352,9 +4352,17 @@ pub(super) mod routed {
     fn routed_park_nested_wait() {
         for nested in [true, false] {
             peer_case(|b, p| {
+                // The wait's entry and its gate, which the platform reads.
+                static CODE: [u32; 2] = [0xd400_1001; 2];
+                let pc = CODE.as_ptr() as u64;
+                let gate = pc + 4;
                 returning(b);
                 let thread = tid(7, 1);
                 let s = &mut b.sessions[0];
+                let saved = s.breaks.remove(&4100).unwrap();
+                s.breaks.insert(gate, saved);
+                let window = s.pending.get_mut(&thread).unwrap();
+                (window.entry, window.gate) = (pc, gate);
                 // SAFETY: take two extra send references, one for Task and
                 // one for the targeted delivery's deallocation.
                 let port = unsafe {
@@ -4372,26 +4380,36 @@ pub(super) mod routed {
                 };
                 s.task = Arc::new(Task(port, None, None));
                 let original =
-                    RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
+                    RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(pc)).unwrap())
                         .unwrap();
                 s.pending.get_mut(&thread).unwrap().kind =
                     ReturnKind::AwaitChildSignal { original, port };
-                let mut sent = rsp::unhex(&context(4100)).unwrap();
+                let mut sent = rsp::unhex(&context(gate)).unwrap();
                 sent[..8].fill(0);
                 packet(p, &rsp::hex(&sent));
-                packet(p, &context(4096));
+                packet(p, &context(pc));
+                packet(p, "OK");
                 packet(p, "OK");
                 b.stop(0, "T14thread:7;".into(), false).unwrap();
                 assert!(
-                    b.sessions[0].breaks.contains_key(&4096),
+                    b.sessions[0].breaks.contains_key(&pc),
                     "handler can enter wait4 untraced"
                 );
-                wire(p, "g;thread:7; g;thread:7; Z0,1000,4 vCont;C14:7");
-                let mut call = rsp::unhex(&context(4096)).unwrap();
+                // The wait keeps no gate during the handler. It is parked again.
+                wire(
+                    p,
+                    &format!("g;thread:7; g;thread:7; z0,{gate:x},4 Z0,{pc:x},4 vCont;C14:7"),
+                );
+                assert!(b.sessions[0].pending.is_empty() && b.sessions[0].parked.len() == 1);
+                let mut call = rsp::unhex(&context(pc)).unwrap();
                 if nested {
                     call[31 * 8] = 64;
                 }
                 packet(p, &rsp::hex(&call));
+                if !nested {
+                    packet(p, &rsp::hex(&call));
+                    packet(p, "OK");
+                }
                 packet(p, "OK");
                 let result = b.stop(0, "T05thread:7;".into(), false);
                 if nested {
@@ -4401,7 +4419,11 @@ pub(super) mod routed {
                         .contains("traced call during SIGCHLD"));
                 } else {
                     result.unwrap();
-                    wire(p, "g;thread:7; z0,1000,4 vCont;c:7");
+                    // The wait is dispatched anew, and the kernel answers it now.
+                    wire(
+                        p,
+                        &format!("g;thread:7; g;thread:7; z0,{pc:x},4 Z0,{gate:x},4 vCont;c:7"),
+                    );
                 }
             });
         }
@@ -4521,11 +4543,11 @@ pub(super) mod routed {
                 if reporter == 7 {
                     // The handler's own thread took it, so it is not blocked there.
                     wire(p, "g;thread:7; vCont;S14:7");
-                    assert_eq!(b.sessions[0].news.notice, park::Notice::None);
                 } else {
-                    wire(p, "g;thread:8; vCont;c:7");
-                    assert_eq!(b.sessions[0].news.notice, park::Notice::Lost);
+                    // So did a sibling. Its handler begins too, beside the open one.
+                    wire(p, "g;thread:8; vCont;S14:8");
                 }
+                assert_eq!(b.sessions[0].news.notice, park::Notice::None);
             });
         }
         // Other child's signal on the sibling, both before and at its gate.
@@ -5278,6 +5300,7 @@ pub(super) mod routed {
     fn helper(
         p: &std::net::TcpStream,
         pc: u64,
+        threads: &'static str,
         mut answer: impl FnMut(u32, &str) -> String + Send + 'static,
     ) -> std::thread::JoinHandle<Vec<String>> {
         static SCRATCH: [u64; 2048] = [0; 2048];
@@ -5298,7 +5321,7 @@ pub(super) mod routed {
                     "g;thread:8;" => context(8192),
                     r if r.starts_with("g;") => context(pc),
                     r if r.starts_with("_M") => format!("{:x}", SCRATCH.as_ptr() as u64),
-                    "qfThreadInfo" => "m7,8".into(),
+                    "qfThreadInfo" => threads.into(),
                     "qsThreadInfo" => "l".into(),
                     r if r.starts_with("qThreadStopInfo") => {
                         asked += 1;
@@ -5335,7 +5358,9 @@ pub(super) mod routed {
             });
             b.sessions[1].wake_deadline = wake.map(|w| start + w);
             park::TAKEN.set(Some(libc::SIGUSR1 as u32));
-            let replies = helper(p, 8192, move |asked, _| answer(asked, &clock).into());
+            let replies = helper(p, 8192, "m7,8", move |asked, _| {
+                answer(asked, &clock).into()
+            });
             let end = b.stop(0, "T05thread:8;".into(), false);
             crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
             park::TAKEN.set(None);
@@ -5368,7 +5393,7 @@ pub(super) mod routed {
             wait.call[0] = pc;
             b.sessions[1].done = true;
             park::TAKEN.set(Some(libc::SIGUSR1 as u32));
-            let replies = helper(p, pc, |_, _| "T1ethread:7;".into());
+            let replies = helper(p, pc, "m7,8", |_, _| "T1ethread:7;".into());
             let end = b.service_waiters(0);
             park::TAKEN.set(None);
             // The peer reads what was sent up to here, and then the end.
@@ -5409,8 +5434,8 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_named_wake_due verified");
     }
 
-    /// A wait of thread 7 is held while thread 8 stops twice. At the second stop another
-    /// thread has taken SIGCHLD, and child 1 may have ended. `time` gives thread 7's CPU time
+    /// A wait of thread 7 is held while thread 8 stops, twice or three times. At the second
+    /// stop thread 9 has taken SIGCHLD, and child 1 may have ended. `time` gives thread 7's CPU time
     /// for each stop and each look in it, both counted from 0, and can move the clock. Returns
     /// the requests up to the first resume of thread 7, and the run's end.
     fn held_time(
@@ -5443,13 +5468,15 @@ pub(super) mod routed {
             let saved = s.breaks.remove(&4096).unwrap();
             s.breaks.insert(pc, saved);
             s.news.begun.insert(tid(7, 1));
+            // The question at the start of the wait has its answer: nothing is pending.
+            s.news.old.insert(tid(7, 1), 0);
             s.parked.get_mut(&tid(7, 1)).unwrap().call[0] = pc;
             b.sessions[1].wake_deadline = wake.map(|w| start + w);
             b.sessions[1].news.closed = Some(start);
-            let replies = helper(p, pc, |_, request| {
-                let taker = request == "qThreadStopInfo8";
+            let replies = helper(p, pc, "m7,8,9", |_, request| {
+                let taker = request == "qThreadStopInfo9";
                 if taker {
-                    "T14thread:8;"
+                    "T14thread:9;"
                 } else {
                     "T05thread:7;"
                 }
@@ -5462,10 +5489,13 @@ pub(super) mod routed {
                 b.sessions[1].done = ready;
                 b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().ready = ready;
                 b.stop(0, "T05thread:8;".into(), false)?;
-                if ready && b.sessions[0].stopped {
-                    b.service_waiters(0)?;
+                if ready {
+                    return b.service_waiters(0).map(drop);
                 }
-                Ok(())
+                stop.store(2, SeqCst);
+                look.store(0, SeqCst);
+                park::TAKEN.set(None);
+                b.stop(0, "T05thread:8;".into(), false)
             });
             crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
             park::TIMES.with(|t| *t.borrow_mut() = None);
@@ -5484,13 +5514,13 @@ pub(super) mod routed {
         seen.iter().any(|r| r == "P10=3400000000000000;thread:7;")
             && seen.last().is_some_and(|r| r == "vCont;c:7")
     }
-    /// The time of a held thread rose, and the next look at it fails. The rise is still known,
-    /// so the thread is asked.
+    /// The time of a held thread rose while another signal was open, and the next look at it
+    /// fails. The rise is still known, so the thread is asked.
     #[test]
     fn routed_park_unread_held() {
         let (seen, end) = held_time(None, false, |stop, look, _| match (stop, look) {
             (0, _) => Some((10, true)),
-            (_, 1) => None,
+            (1, 1) => None,
             _ => Some((20, true)),
         });
         assert!(asked_pending(&seen), "{end}: {seen:?}");
@@ -5900,6 +5930,8 @@ pub(super) mod routed {
             ready: false,
             blocked: None,
             handler_sp: None,
+            inner: false,
+            again: false,
             exec: 0,
             call: [4096, 7, 42, 0, 0, 0],
         }

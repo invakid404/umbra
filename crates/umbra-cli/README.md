@@ -177,23 +177,23 @@ default SIGPIPE under umbra.
 
 Delivery is limited to clean stable stops. A signal during an exposed return
 window, at an armed syscall entry, during bootstrap or exec, or with ambiguous
-interrupt/stop identity is refused with a named capability error. An ordinary
-signal that meets Umbra's own question to a routed wait's thread is delivered
-first instead. If the wait has not begun, it starts afterward. If it was already
-parked, a handler without `SA_RESTART` ends it with `EINTR`, and with restart it
-starts again. The same applies when a thread that is parked in a routed wait takes a
-signal, whether other threads run or not. This covers these five signals and every
-other one that a program can catch,
-except `SIGCHLD` (see below) and the signals of a fault or a trap. A signal that
-would stop the program ends the run with its number.
+interrupt/stop identity is refused with a named capability error. For a waiter that
+is held in a routed run, the platform handles the ordinary signals listed below,
+subject to the stop conflicts and possible losses described here. A caught signal
+delivered to a begun wait gives `EINTR` without `SA_RESTART` or retries with it. Before
+the wait begins the wait follows the handler. The signals are the five above and
+SIGHUP, SIGINT, SIGQUIT, SIGABRT, SIGURG, SIGTSTP, SIGCONT, SIGTTIN, SIGTTOU, SIGIO,
+SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF, SIGWINCH and SIGINFO. A default job-control stop
+ends the run with the signal number. A concurrent wake interrupt or another signal step
+can prevent delivery and end the run.
 
 If a parked thread takes a signal after the check but before the resume, the
 debug helper can discard it and erase its number. When the platform detects
 unexplained CPU time on that thread, it ends the run with a reason, even for one
 wait and even if the program would ignore the signal. A child's exit can hide the
 loss (#632): the program can then continue without a warning, or wait for ever for
-its handler. The [platform README](../umbra-platform-macos/README.md) lists every order
-in which nothing reports a loss.
+its handler. The [platform README](../umbra-platform-macos/README.md) describes the
+known orders in which nothing reports a loss.
 
 The refusals above never record successful command completion. Cleanup custody may reach
 Complete independently while the command remains failed. When a wait stops the whole
@@ -213,8 +213,8 @@ before its wait can return. If none can run it, the call may come later. A
 caught signal for another child can run the handler while the selected child is
 still running. The wait stays parked afterward. If a `SIGCHLD` handler on a
 parked thread makes a traced call, even to the same `wait4` stub, the run stops
-before the wait answer. It also stops if delivering another signal to a sibling
-would leave the parked handler stopped. These are temporary limitations tracked
+before the wait answer. Meanwhile the threads that are in no handler stay held, so a
+handler that waits for one of them does not return (#242). These are temporary limitations tracked
 by #284 and its signal-progress follow-ups, not full native signal parity.
 Ctrl-C role protection and foreground SIGINT delivery remain slice 2 of #284;
 SIGINT keeps its existing behavior, including killing the CLI in the foreground

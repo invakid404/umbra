@@ -10866,11 +10866,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // routed wait. A wait it does not admit still reaches single_thread. The
     // native child wrote, the routed run refused before the child wrote, and
     // the writer reopened. The same runtime-witness limitation applies.
-    // An owed SIGCHLD call now comes before a routed wait's answer. That branch is
-    // before the plan and only for routed runs. single_thread and Fork still match.
+    // An owed SIGCHLD call now comes before a routed wait's answer. That happens before
+    // dispatch of the computed plan and only for routed runs. single_thread and Fork
+    // still match.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("8d5fef9a780ae5664bfc283f042f26434268ea4af3ddb58f5755c996bf48f18f"),
+        Some("12fd891c9366633f921198092866591862fad13a610bbad4d327b50480b4faa2"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20677,8 +20678,8 @@ fn park_pair(case: &str, refusal: Option<&str>) {
                 .is_some_and(|(_, n)| n.parse::<u32>().unwrap_or(0) > 0)));
         }
     } else if matches!(case, "all_parked" | "overlap" | "reverse") {
-        // Each wait's answer is exact. The fixture itself checks one handler
-        // call for each child's end; SIGCHLD is not queued, so no count is equal.
+        // The numbers of waits won and lost are compared. The program requires ECHILD
+        // and at least two handler calls; SIGCHLD is not queued, so no count is equal.
         let (answers, _) = answer.split_once(" handler=").unwrap();
         assert!(log.contains(answers), "{answers}");
         assert!(log.contains("routed: finished ECHILD"));
@@ -20904,6 +20905,22 @@ fn routed_waits_single_busy_gap_then_usr1() {
 #[test]
 fn routed_waits_beside_busy_gap_then_usr1() {
     signal_lost("beside_busy_gap_then_usr1", GAP);
+}
+/// The first thread loses the signal while another one, which it blocks, is pending on it
+/// since before its wait. That one explains nothing.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_old_usr1() {
+    let reason = "already pending on it are pending: [31]";
+    signal_lost("beside_busy_gap_old_usr1", ["signal 30 gap", reason]);
+}
+/// Every thread blocks the signal, and it comes again while it is still pending. Nothing is
+/// lost, but the platform cannot tell that, so the run ends and says so.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_blocked_old_usr1() {
+    let reason = "already pending on it are pending: [30]";
+    signal_lost("beside_busy_blocked_old_usr1", ["signal 30 beside", reason]);
 }
 /// The next thing the platform does is its own interrupt, for the other wait's answer.
 #[cfg(feature = "test-routed-park")]

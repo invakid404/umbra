@@ -1251,9 +1251,9 @@ a syscall entry breakpoint while the wait is pending, the platform
 refuses before dispatch. This includes a nested call to the same `wait4`
 stub. Only a trap at the saved entry with the original stack pointer
 lets the outer wait proceed to its return gate.
-A second `SIGCHLD` on the handler's own thread nests, as natively. One on a
-held sibling is answered with no signal, and its call follows the first. One that
-stops a parked thread whose wait is ready is given before that wait is answered.
+A second `SIGCHLD` on the handler's own thread nests, as natively. One on a running
+sibling begins that thread's own call beside the open one. One on a thread that is held
+at a wait, or during a return window, is answered with no signal, and its call follows.
 
 An ordinary signal can stop a waiting thread while the backend asks it about its
 action, its mask or its port. The thread then gets its own
@@ -1274,9 +1274,11 @@ if the saved registers do not name the wait.
 **A signal for a parked thread.** A thread that the helper holds takes a signal by
 itself, unless its own last stop is not answered yet. This was measured with
 siblings asleep, busy and ended. Every resume answers all stops. So the backend
-waits for no report and asks no thread. It handles every signal that a program can
-catch this way, except `SIGCHLD` and the signals of a fault or a trap. One that
-would stop the program ends the run with its number:
+waits for no report and asks no thread. It handles this way `SIGPIPE`,
+`SIGTERM`, `SIGUSR1`, `SIGUSR2`, `SIGALRM`, `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGABRT`,
+`SIGURG`, `SIGTSTP`, `SIGCONT`, `SIGTTIN`, `SIGTTOU`, `SIGIO`, `SIGXCPU`, `SIGXFSZ`,
+`SIGVTALRM`, `SIGPROF`, `SIGWINCH` and `SIGINFO`. One that would stop the program ends
+the run with its number:
 
 - **While the process runs**, the thread's own stop comes, and the signal is
   delivered as above. An ignored signal ends no wait.
@@ -1289,10 +1291,15 @@ would stop the program ends the run with its number:
   the start of its handler and is held there. Only the owner of the window runs. The
   question about the handler follows when the window has closed.
 - **While another waiting thread runs its `SIGCHLD` handler**, both handlers run, as
-  natively: one can wait for the other. That thread is held only while the question
-  about the new handler is answered. If its own wait was ready and had its return
-  window open, the wait is parked again first, still ready. The other siblings stay
-  held until the `SIGCHLD` handler returns (#242).
+  natively: one can wait for the other. Who runs is worked out at every resume. With a
+  return window open, only its owner runs. Otherwise every thread runs that has a
+  handler of its own open, whichever handler began first, and also after a nested call.
+  The backend reads that from the thread: the signal trampoline is among its callers, or
+  its stack is still below the place where the signal came. A wait that such a handler
+  makes is answered when its child has ended, also while the other handler is open. The
+  siblings in no handler stay held until the `SIGCHLD` handler returns (#242). A wait
+  that was ready before its thread went to the `SIGCHLD` handler is parked again for that
+  time and keeps no return window.
 - **During another thread's stop**, the kernel's process record shows the signal. The
   backend reads it before each resume and gives the parked thread its step first. The
   helper names the thread, but a little later than it can answer the signal. Until
@@ -1306,23 +1313,33 @@ would stop the program ends the run with its number:
 
 One order remains. A thread can take the signal after the backend has read the record
 and before the resume, which then answers it with nothing. The answer also clears the
-signal's number in the kernel's record, so the backend cannot send it again. The CPU
-time shows afterwards that a thread took something, and the run ends with that reason.
-An ignored signal in that moment ends the run too, because its number is not known.
+signal's number in the kernel's record, so the backend cannot send it again. A rise in
+CPU time can reveal the loss. If the rise cannot be explained and the check completes,
+the run ends with that reason, even for an ignored signal. The four matches below can
+hide a loss: the program can continue without warning or wait forever for its handler.
 
-A rise of a parked thread's CPU time, and a taken signal in the kernel's record, stay
-open until they are matched to a signal and a thread. A later stop, another thread's
-signal or this platform's own interrupt does not clear them. A thread can also be
-waiting behind another thread's signal, because the kernel lets one thread at a time
-take one. So the backend judges a rise only when no signal is shown.
+Only a resume can lose a signal. So the backend looks for a rise at each stop, before it
+resumes anything, and also while the process runs. A thread with an unexplained rise does
+not leave its wait before it was asked which signals are pending on it. It is asked in its
+parked wait's place, and the backend interrupts the process for that if no stop comes.
+The kernel also wakes a held thread for a signal that it blocks, and keeps the signal
+pending. That is the process's first thread for a signal that every thread blocks, and any
+thread for one that is sent to it alone (both measured, also when the signal is pending
+already). The kernel shows nobody which signals are pending on a thread. So each thread is
+also asked once when it is parked, before the process runs. A signal that is pending only
+since then explains the rise, and the program goes on, as natively. If none is pending, a
+signal is lost, and the run ends with the reason. If only old ones are pending, the run
+ends too: the reason names the thread and the numbers and says that a repeated send of a
+still-pending signal and a lost one look the same. If another signal ends the
+wait first, the thread is asked at the start of that signal's handler. The kernel lets one
+thread at a time take a signal. A thread that waited for its turn shows its own signal when
+it runs for the question, before the answer.
 
-The process's first thread needs one more look. When every thread blocks a signal, the
-kernel still wakes that thread and keeps the signal pending (measured). Its time rises,
-but it took nothing. So the backend asks the thread which signals are pending on it, in
-its parked wait's place, and interrupts the process for that if no stop comes. If another
-signal ends the wait first, the thread is asked at the start of that signal's handler. If
-one is pending, the program goes on, as natively. If none is, the run ends with the
-reason.
+A time that the kernel does not give is unknown. It is neither a rise nor a new start: the
+last known time stays. The backend reads again until the time is known and the thread is at
+rest, because a thread that still acts on its last answer uses time too. No event shows
+that moment. The search's limit holds here as well: five seconds, or less if the run or an
+interrupt of another process is due earlier. Then the run ends with the reason.
 
 Four matches are weaker, because one rise can stand for two events:
 
@@ -1331,7 +1348,8 @@ Four matches are weaker, because one rise can stand for two events:
   same moment is then not seen (#632).
 - The kernel gives this platform's interrupt to the process's first thread (measured),
   so the interrupt explains one rise of that thread.
-- A signal pending on the first thread explains its rise.
+- A signal that became pending on the thread since it was parked explains its rise. A
+  second signal that it lost meanwhile is then not seen.
 - If one thread loses a signal and then takes another before the next check, its one rise
   is matched to the second, and nothing reports the first.
 
