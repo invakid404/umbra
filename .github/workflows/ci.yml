@@ -1424,9 +1424,10 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, umbra-integration]
     # A red Proof 1 test run no longer stops the test steps after it, so a red
     # job can run every step; 40 minutes ended one in Proof 7 (#439).
-    # A green run took 53 min 42 s before #603 added 73 test calls. At 3.5 s of
-    # test time and 5.4 s around each call they add about 11 minutes, so 65 in
-    # all. 90 leaves 25 minutes (39%) for a slower machine (#626).
+    # A green run took 32.9 minutes with #629, before #603 added 91 test calls.
+    # They are estimated to add about 3 minutes, so 36 in all. The rest of the 90
+    # is for a slower machine: one run of the same commit was cut off at 60
+    # minutes and took 54 on a quieter machine (#626).
     timeout-minutes: 90
     env:
       # A missing fixture is a failure here, not a skip. These are the slice's
