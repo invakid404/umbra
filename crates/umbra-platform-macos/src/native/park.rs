@@ -2674,7 +2674,15 @@ pub(super) mod waits {
             send(s, libc::SIGUSR1, "cross");
         }
         if let Some((name, number)) = beside(s) {
-            if !name.contains("_busy_") && !s.stopped && !SENT.swap(true, SeqCst) {
+            // The kernel wakes the first thread for a signal that every thread blocks. That
+            // needs the time of each held thread, and no stop before the platform looks.
+            let blocked = name.contains("_blocked_");
+            let ready = !blocked || s.news.held.len() == 2 && s.pending.is_empty();
+            if (blocked || !name.contains("_busy_"))
+                && ready
+                && !s.stopped
+                && !SENT.swap(true, SeqCst)
+            {
                 send(s, number, "beside");
             }
         }
@@ -2685,21 +2693,17 @@ pub(super) mod waits {
         let Some((name, number)) = beside(s) else {
             return Ok(());
         };
-        let here = name.contains("_busy_") && !name.contains("_gap_");
+        let here =
+            name.contains("_busy_") && !name.contains("_gap_") && !name.contains("_blocked_");
         if !here || s.parked.contains_key(&thread) || SENT.swap(true, SeqCst) {
             return Ok(());
         }
-        // These cases need the time of each held thread. In the `_early_` ones the helper is
-        // slow, and in the `_blocked_` one a time rises although no thread takes the signal.
-        let timed = name.contains("_early_") || name.contains("_blocked_");
-        if timed && s.news.held.len() < 2 {
+        // The helper is slow in the `_early_` cases, but the time of each held thread is known.
+        if name.contains("_early_") && s.news.held.len() < 2 {
             SENT.store(false, SeqCst);
             return Ok(());
         }
         send(s, number, "beside");
-        if name.contains("_blocked_") {
-            return Ok(());
-        }
         held(s, number, "beside")
     }
     /// The `_blocked_` cases: every thread blocks the signal, so the kernel wakes the first
