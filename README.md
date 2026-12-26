@@ -253,7 +253,8 @@ failed capture or clock qualification before checking the finite model.
 The self-hosted routed job also exercises the deadline-capture instrument with
 explicit policy, blocked-I/O, sampler-custody and provider-deadline proofs before
 its ordinary workload tests. These prove the diagnostic instrument, not a cause
-for the historical stall.
+for the historical stall. The same job repeats its first NFS provider build with
+nothing changed and fails if cargo compiles that crate again.
 Ordinary routed exec restores the interposer setting after an environment
 reset. So does a routed spawn of a program that is not a script, on the
 current macOS spawn layout, when the call has a descriptor (attributes or file
