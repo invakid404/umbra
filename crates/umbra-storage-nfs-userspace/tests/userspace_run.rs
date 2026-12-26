@@ -1363,12 +1363,13 @@ fn launch_seeded(
     }
     #[cfg(feature = "test-routed-park")]
     if let ["routed", case] = leading {
-        for helper in ["routed-park", "routed-entries"] {
-            if program.ends_with(helper) {
-                command
-                    .env("UMBRA_PARK_HELPER", helper)
-                    .env("UMBRA_PARK_TEST", case);
-            }
+        if let Some(helper) = ["routed-park", "routed-waits", "routed-entries"]
+            .iter()
+            .find(|name| program.ends_with(name))
+        {
+            command
+                .env("UMBRA_PARK_HELPER", helper)
+                .env("UMBRA_PARK_TEST", case);
         }
     }
     let output =
@@ -10860,9 +10861,16 @@ fn slate_c10_10_fork_helper_refusal() {
     // arms match bd7970aa byte for byte. The native child wrote, the routed run
     // refused before the child wrote, and the writer reopened. The same
     // limitation applies.
+    // For #603, single_thread and the Fork arm match bd7970aa byte for byte.
+    // Park passes the pid to both park_wait calls and asks admits_routed for a
+    // routed wait. A wait it does not admit still reaches single_thread. The
+    // native child wrote, the routed run refused before the child wrote, and
+    // the writer reopened. The same runtime-witness limitation applies.
+    // An owed SIGCHLD call now comes before a routed wait's answer. That branch is
+    // before the plan and only for routed runs. single_thread and Fork still match.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("6cf0c4adf6fb6c1864aec765920569a586469cf331e6beb73313f1b854f64b3c"),
+        Some("8d5fef9a780ae5664bfc283f042f26434268ea4af3ddb58f5755c996bf48f18f"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20668,10 +20676,20 @@ fn park_pair(case: &str, refusal: Option<&str>) {
                 .split_once("wins=1 losses=0 handler=")
                 .is_some_and(|(_, n)| n.parse::<u32>().unwrap_or(0) > 0)));
         }
+    } else if matches!(case, "all_parked" | "overlap" | "reverse") {
+        // Each wait's answer is exact. The fixture itself checks one handler
+        // call for each child's end; SIGCHLD is not queued, so no count is equal.
+        let (answers, _) = answer.split_once(" handler=").unwrap();
+        assert!(log.contains(answers), "{answers}");
+        assert!(log.contains("routed: finished ECHILD"));
     } else {
         assert!(log.contains(answer));
     }
-    let owners = usize::from(case != "single");
+    let owners = match case {
+        "single" => 0,
+        "competing" | "all_parked" => 2,
+        _ => 1,
+    };
     assert_eq!(log.matches("routed: saved child=1").count(), owners);
     assert_eq!(log.matches("fork: resume waiter tid=").count(), owners);
     assert_eq!(
@@ -20807,6 +20825,238 @@ fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
     );
 }
 
+/// Several waits of one process and the `SIGCHLD` calls around them (#603, #609).
+/// The routed run must print the native run's lines, in their order: each answer with
+/// its status and errno, each handler call with its details. `checked` is the platform
+/// check point that must have acted once.
+#[cfg(feature = "test-routed-park")]
+fn waits_pair(case: &str, checked: Option<&str>) {
+    fn lines(log: &str) -> Vec<&str> {
+        let own = |line| str::strip_prefix(line, "routed: waits ");
+        log.lines().filter_map(own).collect()
+    }
+    let (host, port) = fixture().expect("routed waits need the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-waits", "UMBRA_ROUTED_WAITS");
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(root.join("control"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    let wanted = lines(&control);
+    let last = format!("case={case} left=none");
+    assert_eq!(wanted.last(), Some(&last.as_str()));
+
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    assert_workspace_pristine(&run);
+    assert_host_write_root_empty(&run);
+    // The first parked wait made the call this case is about, not libc's choice.
+    let call = if case.ends_with("nocancel") { 400 } else { 7 };
+    if let Some(first) = log.lines().find(|line| line.starts_with("fork: Park tid=")) {
+        assert!(first.contains(&format!(" call={call} ")), "{case}: {first}");
+    }
+    assert_eq!(
+        lines(log),
+        wanted,
+        "{case}: the routed run differs from the native run"
+    );
+    if let Some(point) = checked {
+        let mark = format!("routed: check point {point}");
+        assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    }
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    assert!(journal_records_completion(&run));
+}
+/// A held thread takes the signal between the platform's look and its resume, which answers
+/// it. The signal is lost, and the run must say so instead of waiting for ever.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_usr1() {
+    signal_lost("beside_busy_gap_usr1", GAP);
+}
+/// The same with one wait.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_single_busy_gap_usr1() {
+    signal_lost("single_busy_gap_usr1", GAP);
+}
+/// Another thread takes a signal of its own before the platform looks again. That signal
+/// says nothing about the lost one.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_single_busy_gap_then_usr1() {
+    signal_lost("single_busy_gap_then_usr1", GAP);
+}
+/// The same, and the other thread waits too.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_then_usr1() {
+    signal_lost("beside_busy_gap_then_usr1", GAP);
+}
+/// The next thing the platform does is its own interrupt, for the other wait's answer.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_wake_usr1() {
+    signal_lost("beside_busy_gap_wake_usr1", GAP);
+}
+/// The helper never names the thread that took the signal: the run ends and says so.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_single_busy_never_usr1() {
+    signal_lost(
+        "single_busy_never_usr1",
+        [
+            "signal 30 beside",
+            "park: the helper named no thread for signal 30 within ",
+        ],
+    );
+}
+/// The check point and the reason of a signal that comes between a look and its resume.
+#[cfg(feature = "test-routed-park")]
+const GAP: [&str; 2] = [
+    "signal 30 gap",
+    "park: a parked thread took a signal just as another thread's stop",
+];
+#[cfg(feature = "test-routed-park")]
+fn signal_lost(case: &str, [point, reason]: [&str; 2]) {
+    let (host, port) = fixture().expect("routed waits need the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-waits", "UMBRA_ROUTED_WAITS");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    let mark = format!("routed: check point {point}");
+    assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    assert!(log.contains(reason), "{reason}");
+    assert!(!log.contains("routed: waits "), "no answer may follow");
+    assert_ne!(run.status, Some(0));
+    assert_workspace_pristine(&run);
+    assert_host_write_root_empty(&run);
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    eprintln!("\nrouted: routed_waits_{case} verified");
+}
+#[cfg(feature = "test-routed-park")]
+macro_rules! waits_tests {
+    ($($name:ident: $case:literal, $checked:expr;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            waits_pair($case, $checked);
+            eprintln!("\nrouted: {} verified", stringify!($name));
+        }
+    )*};
+}
+#[cfg(feature = "test-routed-park")]
+waits_tests! {
+    routed_waits_two_owners: "two_owners", None;
+    routed_waits_two_owners_reverse: "two_owners_reverse", None;
+    routed_waits_two_owners_nocancel: "two_owners_nocancel", None;
+    routed_waits_three_owners: "three_owners", None;
+    routed_waits_all_owners: "all_owners", None;
+    routed_waits_mixed_first: "mixed_first", None;
+    routed_waits_mixed_last: "mixed_last", None;
+    routed_waits_mixed_three: "mixed_three", None;
+    routed_waits_mixed_late: "mixed_late", None;
+    routed_waits_signalled_children: "signalled_children", None;
+    routed_waits_any: "any", None;
+    routed_waits_nocancel: "nocancel", None;
+    routed_waits_running_child: "running_child", None;
+    routed_waits_late_child: "late_child", Some("wait_return ended=1");
+    routed_waits_near_child: "near_child", None;
+    routed_waits_nested: "nested", None;
+    routed_waits_nested_unblock: "nested_unblock", None;
+    routed_waits_nested_blocked: "nested_blocked", None;
+    routed_waits_nested_sibling: "nested_sibling", None;
+    routed_waits_return_waiting: "return_waiting", Some("wait_return ended=1");
+    routed_waits_return_ready: "return_ready", Some("wait_return ended=2");
+    routed_waits_early_poll: "early_poll", Some("poll held");
+    routed_waits_early_poll_any: "early_poll_any", Some("poll held");
+    routed_waits_details_exit: "details_exit", None;
+    routed_waits_details_signal: "details_signal", None;
+    routed_waits_details_two: "details_two", None;
+    routed_waits_details_pick: "details_pick", None;
+    routed_waits_unblocked: "unblocked", None;
+    routed_waits_unblocked_last: "unblocked_last", None;
+    routed_waits_signal_before_usr1: "signal_before_usr1", Some("signal 30 before");
+    routed_waits_signal_before_alrm: "signal_before_alrm", Some("signal 14 before");
+    routed_waits_signal_after_usr1: "signal_after_usr1", Some("signal 30 after");
+    routed_waits_signal_after_alrm: "signal_after_alrm", Some("signal 14 after");
+    routed_waits_eintr_action_usr1: "eintr_action_usr1", Some("signal 30 action");
+    routed_waits_eintr_mask_usr1: "eintr_mask_usr1", Some("signal 30 mask");
+    routed_waits_eintr_mask_alrm: "eintr_mask_alrm", Some("signal 14 mask");
+    routed_waits_eintr_mask_two_usr1: "eintr_mask_two_usr1", Some("signal 30 mask");
+    routed_waits_eintr_woken_usr1: "eintr_woken_usr1", Some("signal 30 woken");
+    routed_waits_signal_woken_usr1: "signal_woken_usr1", Some("signal 30 woken");
+    routed_waits_signal_action_usr1: "signal_action_usr1", Some("signal 30 action");
+    routed_waits_signal_mask_usr1: "signal_mask_usr1", Some("signal 30 mask");
+    routed_waits_signal_mask_alrm: "signal_mask_alrm", Some("signal 14 mask");
+    routed_waits_signal_port_usr1: "signal_port_usr1", Some("signal 30 port");
+    routed_waits_sibling_call: "sibling_call", None;
+    routed_waits_sent_while_ready: "sent_while_ready", Some("signal taken");
+    routed_waits_last_call: "last_call", Some("signal taken");
+    routed_waits_in_a_row: "waits_in_a_row", None;
+    routed_waits_sigwait: "sigwait_handler", None;
+    routed_waits_sigwait_sibling: "sigwait_sibling", None;
+    routed_waits_sigwait_parked: "sigwait_parked", None;
+    routed_waits_sigwait_unreadable: "sigwait_unreadable", None;
+    routed_waits_sigwait_merged: "sigwait_merged", None;
+    routed_waits_sigwait_merged_unreadable: "sigwait_merged_unreadable", None;
+    routed_waits_sigwait_late: "sigwait_late", Some("call_return ended=1");
+    routed_waits_sigwait_late_changed: "sigwait_late_changed", Some("call_return ended=1");
+    routed_waits_sigwait_other: "sigwait_other", None;
+    routed_waits_idle_restart_alrm: "idle_restart_alrm", Some("signal 14 idle");
+    routed_waits_idle_eintr_alrm: "idle_eintr_alrm", Some("signal 14 idle");
+    routed_waits_idle_other_restart_usr1: "idle_other_restart_usr1", Some("signal 30 idle");
+    routed_waits_idle_other_eintr_usr1: "idle_other_eintr_usr1", Some("signal 30 idle");
+    routed_waits_idle_sent_restart_usr1: "idle_sent_restart_usr1", None;
+    routed_waits_idle_sent_eintr_usr1: "idle_sent_eintr_usr1", None;
+    routed_waits_idle_late_restart_usr1: "idle_late_restart_usr1", Some("signal 30 idle");
+    routed_waits_beside_restart_usr1: "beside_restart_usr1", Some("signal 30 beside");
+    routed_waits_beside_eintr_usr1: "beside_eintr_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_restart_usr1: "beside_busy_restart_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_eintr_usr1: "beside_busy_eintr_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_early_restart_usr1: "beside_busy_early_restart_usr1", Some("early");
+    routed_waits_beside_busy_early_eintr_usr1: "beside_busy_early_eintr_usr1", Some("early");
+    routed_waits_idle_helper_other_usr1: "idle_helper_other_usr1", Some("helper held=2");
+    routed_waits_single_busy_restart_usr1: "single_busy_restart_usr1", Some("signal 30 beside");
+    routed_waits_single_busy_eintr_usr1: "single_busy_eintr_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_late_restart_usr1: "beside_busy_late_restart_usr1", Some("late");
+    routed_waits_single_busy_late_eintr_usr1: "single_busy_late_eintr_usr1", Some("late");
+    routed_waits_beside_busy_restart_vtalrm: "beside_busy_restart_vtalrm", Some("signal 26 beside");
+    routed_waits_beside_busy_blocked_usr1: "beside_busy_blocked_usr1", Some("blocked pending=");
+    routed_waits_beside_busy_blocked_left_usr1: "beside_busy_blocked_left_usr1", Some("signal 31 left");
+    routed_waits_single_busy_restart_prof: "single_busy_restart_prof", Some("signal 27 beside");
+    routed_waits_cross: "cross", None;
+    routed_waits_cross_ready: "cross_ready", None;
+    routed_waits_cross_call: "cross_call", None;
+    routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
+    routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
+    routed_waits_children_queues: "children_queues", None;
+    routed_waits_gone_child: "gone_child", None;
+    routed_waits_gone_alrm: "gone_alrm", Some("signal 14 gone");
+    routed_waits_left_wait: "left_wait", Some("signal 14 before");
+    routed_waits_inner_wait: "inner_wait", Some("signal 30 woken");
+    routed_notice_merged: "notice_merged", Some("call_return ended=2");
+    routed_notice_call_return: "notice_call_return", Some("call_return ended=1");
+    routed_notice_call_entry: "notice_call_entry", Some("call_entry ended=1");
+    routed_notice_installed_late: "installed_late", None;
+}
+
 /// A SIGCHLD handler that makes its own calls while a passthrough close (or,
 /// for `nest_wait_owner_*`, a wait4) is interrupted (#508). The routed run
 /// must print the native run's answer line exactly, or end with `refusal`
@@ -20885,7 +21135,12 @@ fn handler_pair(case: &str, refusal: Option<&str>) {
             ("call", position)
         };
         let forward = format!("routed: forward kind={kind} position={position}");
-        assert!(log.contains(&forward), "{forward}");
+        // Another child is alive here, so the thread is first asked about its
+        // pending signals.
+        // It takes this one then, and its handler runs before the wait begins.
+        let before = case == "nest_wait_owner_wait_entry";
+        assert_eq!(log.contains(&forward), !before, "{forward}");
+        assert!(!before || log.contains("routed: handler call begins named=Some(1)"));
     }
     if case.ends_with("_gate_sig") {
         assert!(log.contains("routed: check point SIGUSR1 at the handler step"));
@@ -20983,7 +21238,7 @@ handler_tests! {
     routed_park_nest_open_gate: "nest_open_gate", Some("handler call outside the served set");
     routed_park_nest_dup2_entry: "nest_dup2_entry", Some("handler call outside the served set");
     routed_park_nest_wait_owner_entry: "nest_wait_owner_entry", Some("handler call during a protected wait or creation");
-    routed_park_nest_wait_owner_wait_entry: "nest_wait_owner_wait_entry", Some("handler call during a protected wait or creation");
+    routed_park_nest_wait_owner_wait_entry: "nest_wait_owner_wait_entry", None;
     routed_park_nest_spawn_gate: "nest_spawn_gate", Some("handler call outside the served set");
     routed_park_nest_wrong_return_entry: "nest_wrong_return_entry", Some(WRONG_RETURN);
     routed_park_nest_helper_entry: "nest_helper_entry", Some(WRONG_RETURN);
@@ -21662,26 +21917,26 @@ fn routed_park_exec_reply() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_competing() {
-    park_pair("competing", Some("second parked owner"));
+    park_pair("competing", None);
     eprintln!("\nrouted: routed_park_competing verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_all_parked() {
-    park_pair("all_parked", Some("second parked owner"));
+    park_pair("all_parked", None);
     eprintln!("\nrouted: routed_park_all_parked verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_reverse() {
-    park_pair("reverse", Some("overlapping SIGCHLD"));
+    park_pair("reverse", None);
     eprintln!("\nrouted: routed_park_reverse verified");
 }
 
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_overlap() {
-    park_pair("overlap", Some("overlapping SIGCHLD"));
+    park_pair("overlap", None);
     eprintln!("\nrouted: routed_park_overlap verified");
 }
 #[cfg(feature = "test-routed-park")]
@@ -21717,10 +21972,9 @@ fn routed_park_caught_close() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_worker_close() {
-    park_pair(
-        "worker_close",
-        Some("park: traced call during SIGCHLD handler"),
-    );
+    // The kernel gives the signal to the first thread. Its handler closes a descriptor
+    // while the worker's wait stays parked, as natively.
+    park_pair("worker_close", None);
     eprintln!("\nrouted: routed_park_worker_close verified");
 }
 #[cfg(feature = "test-routed-park")]

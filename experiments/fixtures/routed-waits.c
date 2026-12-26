@@ -1,0 +1,547 @@
+// Several waits of one process and the SIGCHLD calls around them (#603, #609).
+// usage: routed-waits native|routed <case> <unused output path>
+//
+// The native run and the routed run must print the same lines. Every order is
+// acknowledged. A child ends when its pipe is written or when a check point of the
+// platform sets `held`. A wait is parked when the platform has written its slot
+// (routed) or when the kernel shows its thread asleep (native). A handler uses
+// memory only. An acknowledgement has no time limit here: whoever started the run
+// bounds it. A failed precondition exits 91, so it cannot pass as an answer.
+#include <dlfcn.h>
+#include <errno.h>
+#include <libproc.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+// The page sits at a fixed address, so the platform's check points can find it.
+#define PAGE ((struct shared *)0x7100000000)
+#define MARK 199    // closing this descriptor marks a check point
+#define SETTLE 197  // here the platform says what it still owes, and what it sent
+#define REPORT 196  // here it says whether an exit report has been read
+#define QUEUES 195  // here it counts its own kernel event queues
+struct slot { int status; atomic_int saved; pid_t want, got; int err; atomic_int port, done; };
+// The platform writes the words up to `looked`, and reads `asleep`.
+struct shared { atomic_int held, settled, unshown, sends, idle, report, looked, asleep, called, before, answered, queues; struct slot slot[4]; };
+
+static const char *mode;
+static int routed, made, gates[4][2];
+static pid_t kid[4];
+static char out[4096]; static size_t used;
+static struct call { pid_t pid; int code, status; } call_[32];
+static atomic_int calls, ordinary, order;
+static char order_[32];
+
+static void say(const char *f, ...) {
+    va_list a; va_start(a, f); used += (size_t)vsnprintf(out + used, sizeof out - used, f, a); va_end(a);
+}
+static void leave(int code) { if (write(2, out, used) != (ssize_t)used) _exit(90); _exit(code); }
+#define CHECK(x) do { if (!(x)) { say("routed: waits setup line=%d errno=%d\n", __LINE__, errno); leave(91); } } while (0)
+#define UNTIL(x) do { while (!(x)) ; } while (0)
+// The same in a child process, which does not outlive a native parent that failed.
+#define CHILD_UNTIL(x) do { while (!(x)) if (!routed && getppid() == 1) _exit(92); } while (0)
+
+static const char *who(pid_t p) {
+    static const char *n[] = {"child1", "child2", "child3", "child4"};
+    for (int i = 0; i < made; i++) if (kid[i] == p) return n[i];
+    return p == -1 ? "error" : p ? "other" : "zero";
+}
+static const char *ended_as(int st) {
+    static _Thread_local char b[24];
+    if (st == -1) return "untouched";
+    snprintf(b, sizeof b, WIFEXITED(st) ? "exit:%d" : "signal:%d", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
+    return b;
+}
+static void note(siginfo_t *i) {
+    int n = atomic_load(&calls);
+    if (n < 32) call_[n] = (struct call){i->si_pid, i->si_code, i->si_status};
+    atomic_store(&calls, n + 1); atomic_fetch_add(&PAGE->called, 1);
+}
+static void on_child(int s, siginfo_t *i, void *c) { (void)s; (void)c; note(i); }
+static void traced(int n);
+static void on_ordinary(int s) { (void)s; atomic_fetch_add(&ordinary, 1); }
+static void on_release(int s) { on_ordinary(s); atomic_store(&PAGE->held, 1); }
+// The same after a call that the platform handles.
+static void on_call(int s) { int e = errno; traced(1); on_release(s); errno = e; }
+// A handler that never returns to the wait it interrupted.
+static sigjmp_buf back; static atomic_int left_, clear_;
+static void on_leave(int s) { on_ordinary(s); siglongjmp(back, 1); }
+// A handler that makes a wait of its own, with SIGCHLD blocked.
+static pid_t inner; static int inner_status = -1;
+static void on_inner(int s) { int e = errno; inner = waitpid(kid[1], &inner_status, 0); on_ordinary(s); errno = e; }
+static void act(int number, void (*f)(int), int flags) {
+    struct sigaction a; memset(&a, 0, sizeof a); a.sa_handler = f; a.sa_flags = flags; sigaddset(&a.sa_mask, SIGCHLD);
+    if (sigaction(number, &a, NULL)) _exit(91);
+}
+static void put(char k) { int n = atomic_fetch_add(&order, 1); if (n < 31) order_[n] = k; }
+static int nested;  // 'u' unblocks SIGCHLD in the handler, 'n' never blocked it, 'b' keeps it blocked, 'r' as 'b' once the wait is ready
+static void mask_child(int how) {
+    sigset_t m; sigemptyset(&m); sigaddset(&m, SIGCHLD); if (pthread_sigmask(how, &m, NULL)) _exit(91);
+}
+static void on_nested(int s, siginfo_t *i, void *c) {
+    (void)s; (void)c;
+    int n = atomic_load(&calls), e = errno;
+    note(i); put((char)('1' + n)); put('<');
+    if (!n && nested == 'r' && routed) UNTIL(atomic_load(&PAGE->held));
+    if (!n) { if (nested == 'u') mask_child(SIG_UNBLOCK); if (kill(getpid(), SIGCHLD)) _exit(91); }
+    put((char)('1' + n)); put('>'); errno = e;
+}
+// The first call lets the next child end and stays until the kernel shows its end.
+static int ended(pid_t p) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, p}; struct kinfo_proc k; size_t n = sizeof k;
+    return !sysctl(mib, 4, &k, &n, NULL, 0) && n == sizeof k && k.kp_proc.p_stat == SZOMB && k.kp_eproc.e_ppid == getpid();
+}
+static void on_near(int s, siginfo_t *i, void *c) {
+    int e = errno, n = atomic_load(&calls); on_child(s, i, c);
+    if (!n) { atomic_store(&PAGE->held, 1); UNTIL(ended(kid[1])); }
+    errno = e;
+}
+// Whether a process has ended, collected or not.
+static int over(pid_t p) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, p}; struct kinfo_proc k; size_t n = sizeof k;
+    return !sysctl(mib, 4, &k, &n, NULL, 0) && (!n || k.kp_proc.p_stat == SZOMB);
+}
+static atomic_int after;  // a call began when both children had ended
+static int both[2];
+static void on_over(int s, siginfo_t *i, void *c) {
+    int e = errno; if (over(kid[both[0]]) && over(kid[both[1]])) atomic_store(&after, 1);
+    on_child(s, i, c); errno = e;
+}
+static volatile pid_t picked; static volatile int picked_status;
+// This call ends only after the ordinary handler of another waiting thread.
+static void on_cross(int s, siginfo_t *i, void *c) { on_child(s, i, c); atomic_store(&PAGE->idle, 1); UNTIL(atomic_load(&ordinary)); }
+static void on_pick(int s, siginfo_t *i, void *c) {
+    int e = errno, st = -1; pid_t r = waitpid(i->si_pid, &st, WNOHANG);
+    if (r > 0) { picked = r; picked_status = st; } on_child(s, i, c); errno = e;
+}
+static void install(void (*f)(int, siginfo_t *, void *), int flags) {
+    struct sigaction a; memset(&a, 0, sizeof a); a.sa_sigaction = f; a.sa_flags = SA_SIGINFO | SA_RESTART | flags;
+    CHECK(!sigaction(SIGCHLD, &a, NULL));
+}
+static int named_signal(const char *c) {
+    return strstr(c, "vtalrm") ? SIGVTALRM : strstr(c, "prof") ? SIGPROF : strstr(c, "alrm") ? SIGALRM : strstr(c, "hup") ? SIGHUP : SIGUSR1;
+}
+static int pending(void) { sigset_t m; CHECK(!sigpending(&m)); return sigismember(&m, SIGCHLD); }
+
+// A child ends with `code`, or by `sig`, once its pipe is written; `held`: once a check point holds.
+static void start(int code, int sig, int held) {
+    int i = made; CHECK(!pipe(gates[i])); kid[i] = fork(); CHECK(kid[i] >= 0);
+    if (!kid[i]) {
+        char b;
+        if (held) { CHILD_UNTIL(atomic_load(&PAGE->held)); } else CHECK(read(gates[i][0], &b, 1) == 1);
+        if (sig) { signal(sig, SIG_DFL); raise(sig); }
+        _exit(code);
+    }
+    made++;
+}
+static void go(int i) { CHECK(write(gates[i][1], "g", 1) == 1); }
+// Another thread can collect the child first. Under a helper a child that has ended is handed back, and its signal sent, a
+// little later: before that it is not over for this process.
+static int collected(pid_t p) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, p}; struct kinfo_proc k; size_t n = sizeof k;
+    return !sysctl(mib, 4, &k, &n, NULL, 0) && !n;
+}
+static void end(int i) { go(i); UNTIL(ended(kid[i]) || collected(kid[i])); }
+// The program's calls are complete: the platform owes none, and each one that began was counted.
+// A run that owes a call and does not know it gets here too, and then shows its count.
+static void settled(int natively) {
+    if (!routed) { UNTIL(atomic_load(&calls) >= natively); return; }
+    int n; atomic_store(&PAGE->settled, 0);
+    do CHECK(close(SETTLE) == -1 && errno == EBADF); while (!(n = atomic_load(&PAGE->settled)));
+    UNTIL(atomic_load(&calls) >= n - 1);
+}
+static void traced(int n) { while (n--) CHECK(close(198) == -1 && errno == EBADF); }
+
+static int stays;
+static pid_t (*wait_call)(pid_t, int *, int, struct rusage *);  // a named stub: libc's own wait4 can be call 400
+static void *waiter(void *arg) {
+    struct slot *s = arg; s->status = -1;
+    atomic_store(&s->port, (int)pthread_mach_thread_np(pthread_self())); errno = 0;
+    s->got = wait_call(s->want, &s->status, 0, NULL);
+    s->err = errno; atomic_store(&s->done, 1);
+    if (stays) UNTIL(atomic_load(&calls));  // no other thread can take the call
+    return NULL;
+}
+static void asleep(struct slot *s) {
+    UNTIL(atomic_load(&s->port));
+    if (routed) { UNTIL(atomic_load(&s->saved)); return; }
+    int same = 0;
+    UNTIL(({ thread_basic_info_data_t i; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+        CHECK(!thread_info((mach_port_t)s->port, THREAD_BASIC_INFO, (thread_info_t)&i, &n));
+        same = i.run_state == TH_STATE_WAITING ? same + 1 : 0; same > 200; }));
+}
+static pthread_t park(int n, pid_t want) {
+    pthread_t t; PAGE->slot[n].want = want; CHECK(!pthread_create(&t, NULL, waiter, &PAGE->slot[n])); asleep(&PAGE->slot[n]); return t;
+}
+static void shown(struct slot *s) {
+    say("routed: waits answer=%s status=%s errno=%d\n", who(s->got), ended_as(s->status), s->got == -1 ? s->err : 0);
+}
+static void answer(pthread_t t, int n) { CHECK(!pthread_join(t, NULL)); shown(&PAGE->slot[n]); }
+static void collect(int i) {
+    int st = -1; errno = 0; pid_t r = waitpid(kid[i], &st, 0);
+    say("routed: waits collect=%s status=%s errno=%d\n", who(r), ended_as(st), r == -1 ? errno : 0);
+}
+static void show_calls(void) {
+    int n = atomic_load(&calls); say("routed: waits calls=%d\n", n);
+    for (int i = 0; i < n && i < 32; i++)
+        say("routed: waits call%d=%s code=%d status=%d\n", i + 1, who(call_[i].pid), call_[i].code, call_[i].status);
+}
+static void show_first(void) {
+    CHECK(atomic_load(&calls)); say("routed: waits first call=%s code=%d status=%d\n", who(call_[0].pid), call_[0].code, call_[0].status);
+}
+// A thread that makes no traced call.
+static semaphore_t rest; static void *idle(void *p) { mask_child(SIG_BLOCK); semaphore_wait(rest); return p; }
+static void kernel_sleep(int port) {
+    int same = 0;
+    UNTIL(({ thread_basic_info_data_t i; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+        CHECK(!thread_info((mach_port_t)port, THREAD_BASIC_INFO, (thread_info_t)&i, &n));
+        same = i.run_state == TH_STATE_WAITING ? same + 1 : 0; same > 200; }));
+}
+// The kernel offers SIGCHLD to the first thread first. That one sleeps, and this one makes the
+// call at which child 1 ends, so the signal goes to a thread that nothing reports then.
+static pthread_t first, initial;
+static void *sleeper(void *p) { for (;;) pause(); return p; }
+static atomic_int taken; static sigset_t *set_;
+static void *taker(void *p) {
+    atomic_store(&PAGE->slot[3].port, (int)pthread_mach_thread_np(pthread_self()));
+    for (;;) { int g = 0; if (sigwait(set_, &g)) return p; if (g == SIGCHLD) atomic_fetch_add(&taken, 1); }
+}
+static void take_set(void) {
+    set_ = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); CHECK(set_ != MAP_FAILED);
+    sigemptyset(set_); sigaddset(set_, SIGCHLD);
+}
+static void *notice_call(void *c) {
+    kernel_sleep((int)pthread_mach_thread_np(first)); if (!routed) atomic_store(&PAGE->held, 1);
+    CHECK(close(MARK) == -1 && errno == EBADF); for (int i = 0; i < made; i++) UNTIL(ended(kid[i])); traced(3);
+    if (!strncmp(c, "sigwait_late", 12)) {  // the program's first thread enters sigwait after the loss and before the replacement
+        if (!routed) UNTIL(atomic_load(&calls));
+        CHECK(!semaphore_signal(rest));
+        UNTIL(atomic_load(&PAGE->slot[3].port)); kernel_sleep(PAGE->slot[3].port);
+        if (!strcmp(c, "sigwait_late_changed")) {  // the kernel keeps the set it copied; the program's memory now has another
+            CHECK(mmap(set_, 16384, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == (void *)set_); sigaddset(set_, SIGUSR2);
+        }
+        atomic_store(&PAGE->asleep, 1);
+        if (routed) while (!atomic_load(&PAGE->looked)) traced(1);
+        traced(20); kernel_sleep(PAGE->slot[3].port); say("routed: waits returns=%d\n", atomic_load(&taken));
+        CHECK(!pthread_cancel(initial)); CHECK(!pthread_join(initial, NULL));
+    }
+    // A replacement that sigwait returned has no call to wait for.
+    if (!atomic_load(&taken)) settled(1);
+    for (int i = 0; i < made; i++) collect(i);
+    if (!strcmp(c, "notice_merged")) {
+        if (!routed) UNTIL(atomic_load(&after)); else settled(1);
+        say("routed: waits a call after both ends=%d sends with no loss=%d\n", atomic_load(&after), atomic_load(&PAGE->unshown));
+    } else show_calls();
+    say("routed: waits case=%s left=none\n", (char *)c); leave(0); return c;
+}
+// The native side of the `idle_*` cases: both waits sleep in the kernel when the signal comes.
+static int number, all_block, leaves;
+static void block(int how, int n);
+static void *sender(void *p) {
+    sigset_t m; sigfillset(&m); if (pthread_sigmask(SIG_BLOCK, &m, NULL)) _exit(91);
+    asleep(&PAGE->slot[0]); asleep(&PAGE->slot[1]); CHECK(!kill(getpid(), number)); if (leaves) { CHECK(!kill(getpid(), SIGUSR2)); UNTIL(atomic_load(&PAGE->slot[1].done)); } if (all_block) atomic_store(&PAGE->held, 1); for (;;) pause(); return p;
+}
+// A third thread for the whole run, asleep in the kernel or busy with calls. It blocks the signal.
+static int ends_child;
+static void *aside(void *busy) {
+    sigset_t m; sigfillset(&m); if (pthread_sigmask(SIG_BLOCK, &m, NULL)) _exit(91);
+    atomic_store(&PAGE->slot[3].port, (int)pthread_mach_thread_np(pthread_self()));
+    // In the "_wake_" case child 2 ends between two of these calls.
+    if (busy && ends_child) { UNTIL(atomic_load(&PAGE->slot[1].saved)); go(1); atomic_store(&PAGE->asleep, 1); }
+    if (busy) for (;;) traced(1);
+    semaphore_wait(rest); return NULL;
+}
+// The native side of `blocked_two_alrm`: children 3 and 4 end one after the other, then the alarm comes.
+static void *two_ends(void *p) {
+    sigset_t m; sigfillset(&m); if (pthread_sigmask(SIG_BLOCK, &m, NULL)) _exit(91);
+    asleep(&PAGE->slot[0]); asleep(&PAGE->slot[1]); atomic_store(&PAGE->called, 1); UNTIL(ended(kid[2])); atomic_store(&PAGE->idle, 1); UNTIL(ended(kid[3]));
+    CHECK(!kill(getpid(), SIGALRM)); for (;;) pause(); return p;
+}
+static int queues(void) {
+    if (!routed) return 1;
+    int n; atomic_store(&PAGE->queues, 0); do CHECK(close(QUEUES) == -1 && errno == EBADF); while (!(n = atomic_load(&PAGE->queues))); return n;
+}
+// Ends once the first thread waits. That one is then the process's only thread.
+static void *goes(void *p) { block(SIG_BLOCK, SIGALRM); mask_child(SIG_BLOCK); asleep(&PAGE->slot[0]); return p; }
+static int alone(pid_t p) { struct proc_taskinfo i; return proc_pidinfo(p, PROC_PIDTASKINFO, 0, &i, sizeof i) == sizeof i && i.pti_threadnum == 1; }
+static void block(int how, int n) { sigset_t m; sigemptyset(&m); sigaddset(&m, n); if (pthread_sigmask(how, &m, NULL)) _exit(91); }
+// Beside a first thread that waits for child 1: child 2 ends, and SIGUSR1 comes at the platform's question.
+static pthread_t first_;
+static void *beside(void *p) {
+    block(SIG_BLOCK, SIGUSR1); block(SIG_BLOCK, SIGALRM); mask_child(SIG_BLOCK); asleep(&PAGE->slot[0]);
+    if (!routed) { CHECK(!pthread_kill(first_, SIGUSR1)); UNTIL(atomic_load(&left_)); }
+    end(1); UNTIL(atomic_load(&left_)); UNTIL(atomic_load(&calls)); int st; CHECK(waitpid(kid[1], &st, 0) == kid[1]); atomic_store(&clear_, 1); return p;
+}
+static void *two_waits(void *arg) {
+    mask_child(SIG_BLOCK); waiter(arg); atomic_store(&PAGE->answered, 1); return waiter((struct slot *)arg + 1);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    mode = argv[1]; routed = !strcmp(mode, "routed"); const char *c = argv[2];
+#define IS(x) (!strcmp(c, x))
+    CHECK(mmap(PAGE, 16384, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED | MAP_FIXED, -1, 0) == (void *)PAGE);
+    CHECK(!semaphore_create(mach_task_self(), &rest, SYNC_POLICY_FIFO, 0));
+    CHECK((wait_call = (pid_t (*)(pid_t, int *, int, struct rusage *))dlsym(RTLD_DEFAULT, strstr(c, "nocancel") ? "__wait4_nocancel" : "__wait4")));
+    pthread_t t[3], z;
+
+    int caught = !strncmp(c, "two_owners", 10);  // the measured form of #603
+    if (caught || IS("three_owners") || IS("signalled_children")) {
+        int n = IS("three_owners") ? 3 : 2, back = IS("two_owners_reverse");
+        for (int i = 0; i < n; i++) start(11 + i, IS("signalled_children") ? (i ? SIGPIPE : SIGTERM) : 0, 0);
+        if (caught) install(on_child, 0);
+        for (int i = 0; i < n; i++) t[i] = park(i, kid[i]);
+        for (int k = 0; k < n; k++) { int i = back ? n - 1 - k : k; go(i); answer(t[i], i); if (caught) UNTIL(atomic_load(&calls) > k); }
+        if (caught) show_calls();
+    } else if (IS("all_owners")) {  // no thread of this process runs; another process sees both saves
+        start(11, 0, 0); start(12, 0, 0);
+        pid_t releaser = fork(); CHECK(releaser >= 0);
+        if (!releaser) {
+            for (int i = 0; i < 2; i++) CHILD_UNTIL(atomic_load(routed ? &PAGE->slot[i].saved : &PAGE->slot[i].port));
+            go(0); CHILD_UNTIL(atomic_load(&PAGE->slot[0].done)); go(1); _exit(0);
+        }
+        t[0] = park(0, kid[0]); PAGE->slot[1].want = kid[1]; waiter(&PAGE->slot[1]); answer(t[0], 0); shown(&PAGE->slot[1]);
+        int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st);
+    } else if (!strncmp(c, "mixed_", 6)) {
+        // Every thread waits, and one of them does not block SIGCHLD. The last child ends once all waits are
+        // saved, and no other child ends before the call for it. This thread has the lowest thread ID.
+        // In mixed_late the call for it can also come before its exit report is read, and then before this wait.
+        int late = IS("mixed_late"), n = IS("mixed_three") ? 3 : 2, open = IS("mixed_last") ? n - 1 : n - 2;
+        for (int i = 0; i <= n; i++) start(11 + i, 0, 0);
+        install(on_child, 0); pid_t releaser = fork(); CHECK(releaser >= 0);
+        if (!releaser) {
+            for (int i = 0; i < n; i++) CHILD_UNTIL(atomic_load(routed ? &PAGE->slot[i].saved : &PAGE->slot[i].port));
+            if (!late) go(n);
+            CHILD_UNTIL(atomic_load(&PAGE->called) || atomic_load(&PAGE->idle)); atomic_store(&PAGE->before, atomic_load(&PAGE->called) > 0);
+            for (int i = 0; i < n; i++) { go(i); CHILD_UNTIL(atomic_load(&PAGE->slot[i].done)); }
+            _exit(0);
+        }
+        for (int i = 0; i < n - 1; i++) { mask_child(i == open ? SIG_UNBLOCK : SIG_BLOCK); t[i] = park(i, kid[i]); }
+        mask_child(open == n - 1 ? SIG_UNBLOCK : SIG_BLOCK);
+        if (late) { go(n); UNTIL(ended(kid[n])); if (routed) while (!atomic_load(&PAGE->report) && !atomic_load(&PAGE->called)) CHECK(close(REPORT) == -1 && errno == EBADF); }
+        PAGE->slot[n - 1].want = kid[n - 1]; waiter(&PAGE->slot[n - 1]);
+        for (int i = 0; i < n - 1; i++) answer(t[i], i);
+        shown(&PAGE->slot[n - 1]); collect(n); int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st);
+        say("routed: waits a call before the other ends=%d\n", atomic_load(&PAGE->before));
+    } else if (IS("any") || IS("nocancel")) {
+        start(11, 0, 0); start(12, 0, 0);
+        t[0] = park(0, IS("any") ? -1 : kid[1]); go(1); answer(t[0], 0); go(0); collect(0);
+    } else if (IS("running_child") || IS("late_child")) {  // child 2 runs, or ends at the first wait's return
+        start(11, 0, 0); start(12, 0, IS("late_child")); install(on_child, 0);
+        t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); go(0); if (!routed) { UNTIL(atomic_load(&PAGE->slot[0].done)); atomic_store(&PAGE->held, 1); }
+        answer(t[0], 0); mask_child(SIG_UNBLOCK);
+        if (IS("running_child")) go(1);
+        UNTIL(atomic_load(&calls) >= 2); collect(1); show_calls();
+    } else if (IS("near_child")) {  // child 2 ends while the first call runs
+        start(11, 0, 0); start(12, 0, 1); install(on_near, 0);
+        t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); go(0); answer(t[0], 0); mask_child(SIG_UNBLOCK);
+        UNTIL(atomic_load(&calls) >= 2); collect(1); show_calls();
+    } else if (!strncmp(c, "nested", 6)) {  // the handler sends the second SIGCHLD itself
+        nested = IS("nested_unblock") ? 'u' : IS("nested_blocked") ? 'b' : 'n';
+        start(11, 0, 0); install(on_nested, nested == 'n' ? SA_NODEFER : 0);
+        t[0] = park(0, kid[0]); if (!IS("nested_sibling")) mask_child(SIG_BLOCK);
+        go(0); answer(t[0], 0); if (!IS("nested_blocked")) UNTIL(atomic_load(&calls) >= 2);
+        mask_child(SIG_UNBLOCK); traced(3); if (!IS("nested_sibling")) say("routed: waits order=%s\n", order_); say("routed: waits calls=%d\n", atomic_load(&calls));
+    } else if (IS("return_waiting") || IS("return_ready")) {  // others end at the first wait's return
+        start(11, 0, 0); start(12, 0, IS("return_ready")); start(13, 0, 1); both[0] = 1; both[1] = 2; install(on_over, 0);
+        t[0] = park(0, kid[0]); t[1] = park(1, kid[1]); go(0); if (!routed) { UNTIL(atomic_load(&PAGE->slot[0].done)); atomic_store(&PAGE->held, 1); }
+        // Child 2 ends once child 3's call was made, so return_waiting has one call for each end.
+        answer(t[0], 0); if (IS("return_waiting")) { UNTIL(atomic_load(&calls) >= 2); go(1); }
+        CHECK(!pthread_join(t[1], NULL)); int n = atomic_load(&calls); shown(&PAGE->slot[1]); collect(2);
+        if (IS("return_waiting")) say("routed: waits calls at the answer=%d\n", n);
+        else { if (routed) settled(1); else UNTIL(atomic_load(&after)); say("routed: waits a call after both ends=%d\n", atomic_load(&after)); }
+    } else if (IS("sent_while_ready")) {  // this thread's handler sends a second signal; only the waiter can take it
+        nested = 'r'; start(11, 0, 0); install(on_nested, 0); t[0] = park(0, kid[0]);
+        go(0); CHECK(!pthread_join(t[0], NULL)); int n = atomic_load(&calls); shown(&PAGE->slot[0]); say("routed: waits calls at the answer=%d\n", n);
+    } else if (IS("last_call")) {  // the waiter blocks SIGCHLD; this thread makes no call of its own before it looks
+        start(11, 0, 0); install(on_child, 0); mask_child(SIG_BLOCK); t[0] = park(0, kid[0]); mask_child(SIG_UNBLOCK);
+        go(0); CHECK(!pthread_join(t[0], NULL)); int n = atomic_load(&calls); shown(&PAGE->slot[0]);
+        say("routed: waits calls at the answer=%d\n", n); show_calls();
+    } else if (IS("early_poll") || IS("early_poll_any")) {  // the child has ended, its report is held back
+        start(11, 0, 0); end(0); int st = -1; errno = 0; pid_t r = waitpid(IS("early_poll") ? kid[0] : -1, &st, WNOHANG);
+        say("routed: waits poll=%s status=%s errno=%d\n", who(r), ended_as(st), r == -1 ? errno : 0);
+        if (!r) collect(0);
+    } else if (IS("details_exit") || IS("details_signal") || IS("details_two")) {
+        start(37, IS("details_signal") ? SIGTERM : 0, 0); if (IS("details_two")) start(0, SIGPIPE, 0);
+        install(on_child, 0); go(0); UNTIL(atomic_load(&calls) >= 1);
+        if (made > 1) { go(1); UNTIL(atomic_load(&calls) >= 2); collect(1); } collect(0); show_calls();
+    } else if (IS("details_pick")) {
+        start(37, 0, 0); install(on_pick, 0); go(0); UNTIL(atomic_load(&calls)); say("routed: waits picked=%s status=%s\n", who(picked), ended_as(picked_status)); show_calls();
+    } else if (IS("unblocked") || IS("unblocked_last")) {  // blocked while child 1 ends and is collected
+        start(11, 0, 0); if (IS("unblocked")) start(12, 0, 0);
+        install(on_child, 0); mask_child(SIG_BLOCK); end(0); UNTIL(pending()); collect(0); say("routed: waits pending=%d\n", pending());
+        mask_child(SIG_UNBLOCK); traced(3); show_calls(); if (made > 1) { go(1); collect(1); }
+    } else if (!strncmp(c, "signal_action_", 14) || !strncmp(c, "signal_mask_", 12) || !strncmp(c, "signal_port_", 12) || !strncmp(c, "signal_woken_", 13) || !strncmp(c, "eintr_", 6)) {
+        // Child 2 ends while this process waits for child 1, or in the woken case child 1 itself. An ordinary signal meets the platform's questions to that
+        // waiting thread, which alone can take it. In the eintr cases its handler has no SA_RESTART, so the wait ends.
+        int number = strstr(c, "alrm") ? SIGALRM : SIGUSR1, two = !!strstr(c, "_two_"), own = !!strstr(c, "_woken_"); signal(number, on_ordinary);
+        if (!strncmp(c, "eintr_", 6)) { struct sigaction a; memset(&a, 0, sizeof a); a.sa_handler = on_ordinary; CHECK(!sigaction(number, &a, NULL)); stays = 1; }
+        start(11, 0, 0); start(12, 0, 0); if (two) start(13, 0, 0);
+        install(on_child, 0); t[0] = park(0, kid[0]); sigset_t m; sigemptyset(&m); sigaddset(&m, number); sigaddset(&m, SIGCHLD); CHECK(!pthread_sigmask(SIG_BLOCK, &m, NULL));
+        if (two) t[1] = park(1, kid[2]);
+        // The platform gives the ordinary signal first. Natively two pending signals can mix, so child 2 ends after it.
+        if (!routed) { CHECK(!pthread_kill(t[0], number)); UNTIL(atomic_load(&ordinary)); if (stays) UNTIL(atomic_load(&PAGE->slot[0].done)); }
+        end(own ? 0 : 1);
+        UNTIL(atomic_load(&ordinary)); UNTIL(atomic_load(&calls)); say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
+        go(own ? 1 : 0); answer(t[0], 0); if (stays) collect(0); collect(1); if (two) { go(2); answer(t[1], 1); } show_first();
+    } else if (!strncmp(c, "idle_", 5) || !strncmp(c, "beside_", 7)) {
+        // Every thread waits and no child has ended. Only the signal's handler lets the children end. "sent": the last
+        // thread sends it to the other one before its own wait. "other": the first thread blocks it.
+        // "late": it comes after the platform has done all it does for a signal. "beside": a third thread outlives it.
+        int sent = !!strstr(c, "_sent_"), third = c[0] == 'b', then = !!strstr(c, "_then_"), other = sent || (third && !then) || strstr(c, "_other_") || strstr(c, "_late_"), ends = !!strstr(c, "_eintr_");
+        // "then": the first thread takes the signal, and the other one takes another signal after that. "wake": child 2 ends by itself, and its signal stops no thread. "blocked": every thread blocks the signal. "left": SIGUSR2 then ends the first thread's wait, and it waits again.
+        number = named_signal(c); act(number, on_release, ends ? 0 : SA_RESTART); ends_child = !!strstr(c, "_wake_"); if (ends_child) mask_child(SIG_BLOCK);
+        if (then) act(SIGUSR2, on_ordinary, SA_RESTART);
+        start(11, 0, 1); start(12, 0, !ends_child); block(SIG_BLOCK, SIGUSR2);
+        if (third) { CHECK(!pthread_create(&t[2], NULL, aside, strstr(c, "_busy_") ? &rest : NULL)); UNTIL(atomic_load(&PAGE->slot[3].port)); if (!strstr(c, "_busy_")) kernel_sleep(PAGE->slot[3].port); }
+        all_block = !!strstr(c, "_blocked_"); leaves = !!strstr(c, "_left_"); if (leaves) { act(SIGUSR2, on_ordinary, 0); act(number, on_ordinary, SA_RESTART); }
+        block(other && !all_block ? SIG_UNBLOCK : SIG_BLOCK, number); if (then) block(SIG_UNBLOCK, SIGUSR2); t[0] = park(0, kid[0]);
+        block(other ? SIG_BLOCK : SIG_UNBLOCK, number); if (then) block(SIG_BLOCK, SIGUSR2); if (leaves) block(SIG_UNBLOCK, SIGUSR2); PAGE->slot[1].want = kid[1];
+        if (sent) CHECK(!pthread_kill(t[0], number)); else if (!routed) CHECK(!pthread_create(&z, NULL, sender, NULL));
+        waiter(&PAGE->slot[1]);
+        if (leaves) { say("routed: waits before=%d\n", atomic_load(&ordinary)); block(SIG_UNBLOCK, number); collect(1); }
+        answer(t[0], 0); shown(&PAGE->slot[1]); if (ends) collect(other ? 0 : 1);
+        if (all_block && !leaves) { say("routed: waits before=%d\n", atomic_load(&ordinary)); block(SIG_UNBLOCK, number); }
+        say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
+    } else if (!strncmp(c, "single_", 7)) {
+        // One wait beside a thread that makes calls. The first thread blocks the signal and does not wait itself.
+        int ends = !!strstr(c, "_eintr_"); number = named_signal(c); act(number, on_release, ends ? 0 : SA_RESTART); start(11, 0, 1);
+        if (strstr(c, "_then_")) act(SIGUSR2, on_ordinary, SA_RESTART);
+        block(SIG_BLOCK, SIGUSR2);
+        CHECK(!pthread_create(&t[2], NULL, aside, &rest)); UNTIL(atomic_load(&PAGE->slot[3].port));
+        t[0] = park(0, kid[0]); block(SIG_BLOCK, number); if (strstr(c, "_then_")) block(SIG_UNBLOCK, SIGUSR2);
+        atomic_store(&PAGE->idle, 1);
+        if (!routed) CHECK(!kill(getpid(), number));
+        answer(t[0], 0); if (ends) collect(0);
+        say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
+    } else if (!strncmp(c, "cross", 5)) {
+        // Two waiting threads. The first alone can take SIGCHLD, and this one SIGUSR1. The SIGCHLD handler does not return
+        // before the SIGUSR1 handler has run, which in the call case makes a call of its own first. The call is for child 3, or in the ready case for the first thread's own child.
+        int own = IS("cross_ready"); pid_t self = getpid(); act(SIGUSR1, IS("cross_call") ? on_call : on_release, SA_RESTART); install(on_cross, 0);
+        start(11, 0, !own); start(12, 0, 1); start(13, 0, own); block(SIG_BLOCK, SIGUSR1); pid_t releaser = fork(); CHECK(releaser >= 0);
+        if (!releaser) {
+            for (int i = 0; i < 2; i++) CHILD_UNTIL(atomic_load(routed ? &PAGE->slot[i].saved : &PAGE->slot[i].port));
+            go(own ? 0 : 2); CHILD_UNTIL(atomic_load(&PAGE->idle)); if (!routed) CHECK(!kill(self, SIGUSR1)); CHILD_UNTIL(atomic_load(&PAGE->held)); _exit(0);
+        }
+        t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); block(SIG_UNBLOCK, SIGUSR1); PAGE->slot[1].want = kid[1]; waiter(&PAGE->slot[1]);
+        answer(t[0], 0); shown(&PAGE->slot[1]); collect(2); int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st);
+        say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
+    } else if (IS("blocked_two_alrm")) {
+        // Both waiting threads block SIGCHLD. Children 3 and 4, which no wait names, end one after the other, and the
+        // second only when the platform has found both threads to block it. Then the alarm lets children 1 and 2 end.
+        act(SIGALRM, on_release, SA_RESTART); install(on_child, 0); mask_child(SIG_BLOCK);
+        start(11, 0, 1); start(12, 0, 1); start(13, 0, 0); start(14, 0, 0); pid_t releaser = fork(); CHECK(releaser >= 0);
+        if (!releaser) {
+            for (int i = 0; i < 2; i++) CHILD_UNTIL(atomic_load(routed ? &PAGE->slot[i].saved : &PAGE->called));
+            go(2); CHILD_UNTIL(atomic_load(&PAGE->idle)); go(3); CHILD_UNTIL(atomic_load(&PAGE->held)); _exit(0);
+        }
+        t[0] = park(0, kid[0]); block(SIG_BLOCK, SIGALRM); if (!routed) CHECK(!pthread_create(&z, NULL, two_ends, NULL));
+        PAGE->slot[1].want = kid[1]; waiter(&PAGE->slot[1]); answer(t[0], 0); shown(&PAGE->slot[1]); collect(2); collect(3);
+        int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st); if (routed) CHECK(close(SETTLE) == -1 && errno == EBADF);
+        say("routed: waits ordinary=%d calls=%d sends=%d\n", atomic_load(&ordinary), atomic_load(&calls), atomic_load(&PAGE->sends));
+    } else if (IS("children_queues")) {  // four children, one after the other, that each park a wait of their own
+        int first_count = 0, last = 0;
+        for (int i = 0; i < 4; i++) {
+            memset(&PAGE->slot[0], 0, sizeof PAGE->slot[0]); pid_t p = fork(); CHECK(p >= 0);
+            if (!p) { start(21, 0, 0); t[0] = park(0, kid[0]); go(0); CHECK(!pthread_join(t[0], NULL)); _exit(PAGE->slot[0].got == kid[0] ? 0 : 1); }
+            int st; CHECK(waitpid(p, &st, 0) == p && !st); last = queues(); if (!i) first_count = last;
+        }
+        say("routed: waits children=4 queues grew=%d\n", last - first_count);
+    } else if (IS("gone_child") || IS("gone_alrm")) {
+        // The other thread ends while this one waits. Then child 1 ends, or an alarm's handler lets it end.
+        int alarm_ = IS("gone_alrm"); pid_t self = getpid(); number = SIGALRM; act(number, on_release, SA_RESTART); start(11, 0, 1);
+        pid_t releaser = fork(); CHECK(releaser >= 0);
+        if (!releaser) { CHILD_UNTIL(atomic_load(&PAGE->answered)); CHILD_UNTIL(alone(self)); if (!alarm_) atomic_store(&PAGE->held, 1); else if (!routed) kill(self, number); _exit(0); }
+        CHECK(!pthread_create(&z, NULL, goes, NULL)); atomic_store(&PAGE->answered, 1); PAGE->slot[0].want = kid[0]; waiter(&PAGE->slot[0]); shown(&PAGE->slot[0]);
+        int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st); say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
+    } else if (IS("left_wait")) {
+        // The handler leaves the first wait by siglongjmp. The next wait of this thread has not begun when SIGALRM comes,
+        // so that signal's handler, which has no SA_RESTART, runs before it and does not end it.
+        start(11, 0, 0); start(12, 0, 0); start(13, 0, 0); install(on_child, 0); act(SIGUSR1, on_leave, SA_RESTART); act(SIGALRM, on_ordinary, 0);
+        first_ = pthread_self(); CHECK(!pthread_create(&z, NULL, beside, NULL));
+        if (!sigsetjmp(back, 1)) { PAGE->slot[0].want = kid[0]; waiter(&PAGE->slot[0]); CHECK(0); }
+        atomic_store(&left_, 1); UNTIL(atomic_load(&clear_)); mask_child(SIG_BLOCK); end(2); UNTIL(pending()); atomic_store(&PAGE->asleep, 1);
+        if (!routed) CHECK(!raise(SIGALRM));
+        collect(2); UNTIL(atomic_load(&ordinary) == 2); say("routed: waits ordinary=%d pending=%d\n", atomic_load(&ordinary), pending());
+        mask_child(SIG_UNBLOCK); CHECK(!pthread_join(z, NULL)); go(0); collect(0);
+    } else if (IS("inner_wait")) {
+        // Child 1's end meets SIGUSR1 at the platform's question. The handler makes its own wait for child 2, which ended
+        // before. The interrupted wait then starts again, and still has child 1's call before its answer.
+        start(11, 0, 0); start(12, 0, 0); install(on_child, 0); act(SIGUSR1, on_inner, SA_RESTART); end(1); UNTIL(atomic_load(&calls) == 1);
+        t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); block(SIG_BLOCK, SIGUSR1);
+        if (!routed) { CHECK(!pthread_kill(t[0], SIGUSR1)); UNTIL(atomic_load(&ordinary)); asleep(&PAGE->slot[0]); }
+        end(0); CHECK(!pthread_join(t[0], NULL)); int n = atomic_load(&calls); shown(&PAGE->slot[0]);
+        say("routed: waits inner=%s status=%s\n", who(inner), ended_as(inner_status)); say("routed: waits calls at the answer=%d ordinary=%d\n", n, atomic_load(&ordinary)); show_calls();
+    } else if (!strncmp(c, "signal_", 7)) {  // an ordinary signal meets the platform's question before the wait, or the wait's return
+        int number = strstr(c, "alrm") ? SIGALRM : SIGUSR1; signal(number, on_ordinary);
+        start(11, 0, 0); start(12, 0, 0); install(on_child, 0); mask_child(SIG_BLOCK); end(0); UNTIL(pending());
+        if (!routed && strstr(c, "before")) CHECK(!raise(number));
+        collect(0);
+        if (!routed && strstr(c, "after")) CHECK(!raise(number));
+        UNTIL(atomic_load(&ordinary)); say("routed: waits ordinary=%d pending=%d\n", atomic_load(&ordinary), pending());
+        mask_child(SIG_UNBLOCK); traced(3); show_calls(); go(1); collect(1);
+    } else if (IS("sibling_call")) {  // the waiter blocks SIGCHLD; this thread takes the call for each end
+        start(11, 0, 0); start(12, 0, 0); install(on_child, 0); mask_child(SIG_BLOCK); t[0] = park(0, kid[0]); mask_child(SIG_UNBLOCK);
+        go(1); UNTIL(atomic_load(&calls) >= 1); go(0); answer(t[0], 0); UNTIL(atomic_load(&calls) >= 2); collect(1); traced(3); show_calls();
+    } else if (IS("waits_in_a_row")) {
+        start(11, 0, 0); start(12, 0, 0); install(on_child, 0);
+        PAGE->slot[0].want = kid[0]; PAGE->slot[1].want = kid[1]; CHECK(!pthread_create(&t[0], NULL, two_waits, &PAGE->slot[0])); asleep(&PAGE->slot[0]);
+        go(0); UNTIL(atomic_load(&PAGE->answered)); UNTIL(atomic_load(&calls) >= 1); asleep(&PAGE->slot[1]); go(1); UNTIL(atomic_load(&calls) >= 2);
+        CHECK(!pthread_join(t[0], NULL)); shown(&PAGE->slot[0]); shown(&PAGE->slot[1]); show_calls();
+    } else if (IS("sigwait_merged") || IS("sigwait_merged_unreadable")) {
+        // Two ends while SIGCHLD is blocked everywhere are one pending signal, which sigwait returns once. The
+        // thread then waits again, and nothing more comes: not at other stops, and not after the collection.
+        install(on_child, 0); mask_child(SIG_BLOCK); start(11, 0, 0); start(12, 0, 0); start(13, 0, 0); take_set();
+        t[0] = park(0, kid[2]); end(0); end(1); UNTIL(pending());
+        CHECK(!pthread_create(&z, NULL, taker, NULL)); UNTIL(atomic_load(&taken)); int port = PAGE->slot[3].port; kernel_sleep(port);
+        if (IS("sigwait_merged_unreadable")) CHECK(!mprotect(set_, 16384, PROT_NONE));
+        traced(20); kernel_sleep(port); say("routed: waits returns=%d\n", atomic_load(&taken));
+        collect(0); collect(1); traced(20); kernel_sleep(port); CHECK(close(SETTLE) == -1 && errno == EBADF);
+        say("routed: waits returns=%d sends=%d\n", atomic_load(&taken), atomic_load(&PAGE->sends));
+        go(2); answer(t[0], 0); say("routed: waits calls=%d\n", atomic_load(&calls));
+    } else if (!strncmp(c, "sigwait_", 8) && strncmp(c, "sigwait_late", 12) && !IS("sigwait_other")) {
+        // SIGCHLD is blocked everywhere and one thread is in sigwait: each end returns it once and no more, also after the collection.
+        int park_ = IS("sigwait_parked") || IS("sigwait_unreadable");
+        install(on_child, 0); mask_child(SIG_BLOCK); start(11, 0, 0); start(12, 0, 0); start(13, 0, 0);
+        take_set(); CHECK(!pthread_create(&z, NULL, taker, NULL));
+        UNTIL(atomic_load(&PAGE->slot[3].port)); int port = PAGE->slot[3].port; kernel_sleep(port);
+        if (IS("sigwait_unreadable")) CHECK(!mprotect(set_, 16384, PROT_NONE));
+        if (IS("sigwait_sibling")) { pthread_t i; CHECK(!pthread_create(&i, NULL, idle, NULL)); }
+        if (park_) t[0] = park(0, kid[2]);
+        for (int i = 0; i < 2; i++) {
+            end(i); if (IS("sigwait_unreadable") && i) break;
+            UNTIL(atomic_load(&taken) >= i + 1); if (!IS("sigwait_unreadable")) kernel_sleep(port);
+            traced(20); if (!IS("sigwait_unreadable")) kernel_sleep(port); say("routed: waits returns=%d\n", atomic_load(&taken));
+            if (!park_) { collect(i); traced(20); kernel_sleep(port); say("routed: waits returns=%d\n", atomic_load(&taken)); }
+        }
+        if (park_) { collect(0); collect(1); traced(20); say("routed: waits returns=%d\n", atomic_load(&taken)); }
+        go(2); if (park_) answer(t[0], 0); else collect(2); say("routed: waits calls=%d\n", atomic_load(&calls));
+    } else if (IS("notice_call_return") || IS("notice_call_entry") || IS("notice_merged")) {
+        start(11, 0, 1); if (IS("notice_merged")) { start(12, 0, 1); both[1] = 1; } install(IS("notice_merged") ? on_over : on_child, 0); first = pthread_self(); CHECK(!pthread_create(&z, NULL, notice_call, argv[2]));
+        for (;;) pause();
+    } else if (IS("sigwait_other")) {  // a thread in sigwait for another signal takes nothing: each end has its call
+        start(11, 0, 0); start(12, 0, 0); install(on_child, 0); take_set(); sigemptyset(set_); sigaddset(set_, SIGUSR2);
+        CHECK(!pthread_create(&z, NULL, taker, NULL)); UNTIL(atomic_load(&PAGE->slot[3].port)); kernel_sleep(PAGE->slot[3].port);
+        mask_child(SIG_BLOCK); t[0] = park(0, kid[0]); mask_child(SIG_UNBLOCK); go(1); UNTIL(atomic_load(&calls) >= 1); go(0); answer(t[0], 0); UNTIL(atomic_load(&calls) >= 2);
+        collect(1); traced(3); say("routed: waits returns=%d\n", atomic_load(&taken)); show_calls();
+    } else if (!strncmp(c, "sigwait_late", 12)) {  // the kernel takes the first thread that can take the signal or is in sigwait for it
+        start(11, 0, 1); install(on_child, 0); take_set(); initial = pthread_self(); CHECK(!pthread_create(&first, NULL, sleeper, NULL));
+        mask_child(SIG_BLOCK); CHECK(!pthread_create(&z, NULL, notice_call, argv[2]));
+        while (semaphore_wait(rest) != KERN_SUCCESS) ;
+        taker(NULL);
+    } else if (IS("installed_late")) {
+        start(11, 0, 0); end(0); install(on_child, 0); traced(3); collect(0); traced(3); show_calls();
+    } else return 2;
+    say("routed: waits case=%s left=%s\n", c, waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD ? "none" : "some");
+    leave(0);
+}

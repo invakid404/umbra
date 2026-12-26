@@ -88,7 +88,9 @@ helper failure details precede it, with normal helper termination reported as an
 exit code. Before arming, storage setup failures use the existing worker-to-relay route
 and caller channel to carry the structured cause. Delivery makes one nonblocking
 flush attempt under the original readiness cutoff; failed delivery is reported
-and leaves the run failed. Parent collection retains its existing allocation.
+and leaves the run failed. When a run owner cannot deliver its final failure
+report, it prints the delivery error and the original failure on stderr.
+Parent collection retains its existing allocation.
 The CLI can also print helper rollback diagnostics alongside the primary error.
 
 `umbra_supervisor::resume(spec)` — also reachable as `Supervisor::resume`, and as
@@ -229,22 +231,32 @@ failures. The CLI mirrors that status after collecting the guardian; a library
 caller receives an error and remains alive. A guardian sharing a terminal
 session has no authority to sweep it.
 
-During a routed parked wait, a signal to a running sibling still goes
-through the supervisor. The platform keeps parked callers out of the resume,
-queues stops during quiesce and closes delivery at shutdown. It handles the
-selected child's `SIGCHLD` when a saved waiter wakes or a sibling waits
-first. While the wait for A is parked and A is unfinished, a caught signal
-for B can run on a parked thread after an open return window closes. The
-handler returns to the saved entry with A still parked. The platform
-delivers a caught signal with `SA_RESTART`, including `SA_SIGINFO`, on that
-continuation without a supervisor signal token. Signal details can differ
-from native. The platform refuses before answering if restart is off or the
-handler makes a traced call, including a nested call to the same `wait4`
-stub. A signal for a sibling cannot resume only siblings while the
-parked owner is in the handler. The platform refuses that resume.
-It also refuses a second parked owner or another `SIGCHLD` stop during
-the handler. At the caught wait's return gate, another unfinished direct
-child can mean a delayed exit report, so the platform refuses there too.
+During a routed parked wait, a signal to a running sibling still goes through
+the supervisor. The platform keeps parked callers out of the resume, queues
+stops during quiesce and closes delivery at shutdown. It handles the selected
+child's `SIGCHLD` when a saved waiter wakes or a sibling waits first. A caught
+`SIGCHLD` that the kernel gives to a running sibling runs its handler there,
+beside the parked waits, except inside a return window or while the platform's
+own interrupt is on its way. While the wait for A is parked and A is unfinished,
+a signal for B that stops a parked thread or meets an open return window can run
+on a parked thread that does not block it once the window closes. That handler
+returns to the saved entry with A still parked. If no thread can take the signal,
+delivery may be later. The platform delivers a caught
+signal with `SA_RESTART`, including `SA_SIGINFO`, on that continuation without a
+supervisor signal token. For an exit that the platform identifies, it gives the
+handler the child's PID, code, status and user. For `SIGCHLD`, the platform
+refuses before answering if restart is off or the handler makes a traced call,
+including a nested call to the same `wait4` stub. A signal for a sibling cannot
+resume only siblings while the parked owner is in the handler, unless that sibling's
+own handler began beside it. The platform refuses that resume. Several callers can be
+parked at once. Another `SIGCHLD` during the handler nests on the handler's own thread;
+on a held sibling its call
+follows. An ordinary signal that a parked thread takes while it is held is also
+delivered by the platform, without a token and without an event for the supervisor.
+Its handler can run beside another waiting thread's `SIGCHLD` handler. One moment
+remains in which such a signal can be lost; the
+[command README](../umbra-cli/README.md) says when the run ends for it and when
+nothing reports it (#632).
 
 A qualified signal event is resumed with the exact backend-issued token. The
 supervisor does not infer a disposition or retry a failed delivery. Handlers use
@@ -514,7 +526,9 @@ libc-internal writes and concurrent replacement are outside that result.
 
 For ordinary routed exec the platform restores a missing loader setting
 before the image changes. The supervisor still checks the run's view and
-accounts for children. Neither form of spawn gets this repair. If the new
+accounts for children. A packed spawn of a program that is not a script gets
+this repair on the 26B131 layout when the longer list fits. A plain spawn
+does not (#586). If the new
 image lacks the interposer, the loaded-image check stops the run.
 
 Proof 1 enables `descriptor-work` for the CLI and the raw storage provider.

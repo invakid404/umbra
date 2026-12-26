@@ -148,16 +148,21 @@ not restore terminal descriptors, modes or input. A subsequent launch captures
 its invocation's current endpoints.
 
 Foreground terminal reads from fd 2 are supported. Background terminal reads
-from fd 2, and now stdin, encounter the existing fatal `T15` stop and CLI exit 1;
-stdin previously returned EOF. Job-control stop/continue parity is deferred.
-Routed scripts can now pass the `/dev/tty` open through to the kernel.
-Local devfs pathname operations receive native handling. `pty_t1_local_terminal_read_uses_devfs` opens the
-local `/dev/tty`, polls successfully and reads the harness's six input bytes;
-it requires the same qualified macOS host as the other `isolation` pty cases.
-Terminal-mode changes are not newly qualified. Existing
-SIGWINCH and SIGCONT absorption remains a limitation. Routed runs forward
-ordinary SIGCHLD at safe stops. At other stops a routed run can still lose
-the child notification (#506). Other modes can also lose notifications.
+from fd 2, and now stdin, encounter the existing fatal `T15` stop and CLI exit
+1; stdin previously returned EOF. Job-control stop/continue parity is deferred.
+Routed scripts can now pass the `/dev/tty` open through to the kernel. Local
+devfs pathname operations receive native handling.
+`pty_t1_local_terminal_read_uses_devfs` opens the local `/dev/tty`, polls
+successfully and reads the harness's six input bytes; it requires the same
+qualified macOS host as the other `isolation` pty cases. Terminal-mode changes
+are not newly qualified. Existing SIGWINCH and SIGCONT absorption remains a
+limitation. Routed runs forward ordinary SIGCHLD at safe stops. When a routed
+run sees that a stop discarded one for which a handler was installed, it makes
+that call good, possibly later than natively. If any thread is in `sigwait` then,
+even for another signal, umbra may never record the loss, and it does not send a
+recorded one again while the call lasts. A program that relies on that handler
+call can wait for ever, and no message says so (#609). Other modes can lose
+notifications (#506).
 
 At safe stops, SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM use the
 tracee's kernel disposition. A default SIGPIPE confirms a signal-13 exit;
@@ -172,26 +177,48 @@ default SIGPIPE under umbra.
 
 Delivery is limited to clean stable stops. A signal during an exposed return
 window, at an armed syscall entry, during bootstrap or exec, or with ambiguous
-interrupt/stop identity is refused with a named capability error. Such refusals
-never record successful command completion. Cleanup custody may reach Complete
-independently while the command remains failed. When a parked wait stops the
-whole parent, a signal can be delayed until child exit and refused at the
-return window. In local development without interposition and in routed runs,
-a blocking `wait4` (syscall 7, positive direct child PID, zero options) can
-leave siblings running. For a routed wait with siblings, explicit `SIGCHLD`
-ignore, no-child-wait, an unknown action or a handler without `SA_RESTART`
-stops the run before the answer. A handler with `SA_SIGINFO` and restart
-can run, but signal details can differ from native. An admitted handler
-requires a signal stop on the waiting thread before its wait can return.
-A caught signal for another child can run the handler while the selected
-child is still running. The wait stays parked afterward.
-If the handler makes a traced call, even to the same `wait4` stub, the
-run stops before the wait answer. It also stops if a sibling stop would
-leave the parked handler stopped while only siblings resume.
-These are temporary limitations tracked by #284
-and its signal-progress follow-ups, not full native signal parity. Ctrl-C role
-protection and foreground SIGINT delivery remain slice 2 of #284; SIGINT keeps
-its existing behavior, including killing the CLI in the foreground pty case.
+interrupt/stop identity is refused with a named capability error. An ordinary
+signal that meets Umbra's own question to a routed wait's thread is delivered
+first instead. If the wait has not begun, it starts afterward. If it was already
+parked, a handler without `SA_RESTART` ends it with `EINTR`, and with restart it
+starts again. The same applies when a thread that is parked in a routed wait takes a
+signal, whether other threads run or not. This covers these five signals and every
+other one that a program can catch,
+except `SIGCHLD` (see below) and the signals of a fault or a trap. A signal that
+would stop the program ends the run with its number.
+
+If a parked thread takes a signal after the check but before the resume, the
+debug helper can discard it and erase its number. When the platform detects
+unexplained CPU time on that thread, it ends the run with a reason, even for one
+wait and even if the program would ignore the signal. A child's exit can hide the
+loss (#632): the program can then continue without a warning, or wait for ever for
+its handler. The [platform README](../umbra-platform-macos/README.md) lists every order
+in which nothing reports a loss.
+
+The refusals above never record successful command completion. Cleanup custody may reach
+Complete independently while the command remains failed. When a wait stops the whole
+parent, as for a parent with one thread, a signal can be delayed until child
+exit and refused at the return window. In local development without
+interposition and in routed runs, a blocking `wait4` (syscall 7, positive direct
+child PID, zero options) can leave siblings running. A routed run also allows
+this for pid -1, for the no-cancel call and for several waits at a time. For a
+routed wait with siblings, explicit `SIGCHLD` ignore, no-child-wait, an unknown
+action or a handler without `SA_RESTART` stops the run before the answer. A
+handler with `SA_SIGINFO` and restart gets the child's real exit details when
+Umbra can tell which exit the call is for. The handler runs on the thread that
+the kernel chose when that thread does not wait itself, except inside a return
+window or while Umbra is interrupting the process. Otherwise a thread parked in a
+routed wait that does not block the signal can run it. That thread needs a signal stop
+before its wait can return. If none can run it, the call may come later. A
+caught signal for another child can run the handler while the selected child is
+still running. The wait stays parked afterward. If a `SIGCHLD` handler on a
+parked thread makes a traced call, even to the same `wait4` stub, the run stops
+before the wait answer. It also stops if delivering another signal to a sibling
+would leave the parked handler stopped. These are temporary limitations tracked
+by #284 and its signal-progress follow-ups, not full native signal parity.
+Ctrl-C role protection and foreground SIGINT delivery remain slice 2 of #284;
+SIGINT keeps its existing behavior, including killing the CLI in the foreground
+pty case.
 
 ### In launchd's session
 
