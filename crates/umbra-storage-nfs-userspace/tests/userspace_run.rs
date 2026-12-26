@@ -20996,6 +20996,8 @@ waits_tests! {
     routed_waits_idle_helper_other_usr1: "idle_helper_other_usr1", Some("helper held=2");
     routed_waits_single_busy_restart_usr1: "single_busy_restart_usr1", Some("signal 30 beside");
     routed_waits_single_busy_eintr_usr1: "single_busy_eintr_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_late_restart_usr1: "beside_busy_late_restart_usr1", Some("late");
+    routed_waits_single_busy_late_eintr_usr1: "single_busy_late_eintr_usr1", Some("late");
     routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
     routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
     routed_waits_children_queues: "children_queues", None;

@@ -831,6 +831,10 @@ impl Session {
         if action(pid, signal)? == Action::Ignored {
             return Ok(None);
         }
+        #[cfg(feature = "test-park-order")]
+        let none = Default::default();
+        #[cfg(feature = "test-park-order")]
+        let last = if waits::late() { &none } else { last };
         let waits = self.parked.iter().filter(|(_, w)| w.handler_sp.is_none());
         let waits: Vec<_> = waits.map(|(&t, _)| t).collect();
         // Without its time a held thread cannot be ruled out.
@@ -2046,7 +2050,7 @@ pub(super) mod fixture {
 #[cfg(feature = "test-park-order")]
 pub(super) mod waits {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
 
     /// The fixture's shared page. Its first word lets the held children end.
     const PAGE: u64 = 0x71_0000_0000;
@@ -2211,8 +2215,22 @@ pub(super) mod waits {
         Ok(blocked_two(sessions, index))
     }
 
+    /// The `_late_` cases: the signal comes at the first stop after the waits, when no time
+    /// of a held thread is known yet, and the helper shows it only when it is asked again.
+    pub(crate) fn late() -> bool {
+        let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
+        selected() && name.contains("_busy_late_")
+    }
+
     /// The `_early_` cases: the helper does not show the taken signal yet.
     pub(crate) fn early(reply: String) -> String {
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        if late() && ASKED.fetch_add(1, SeqCst) < 8 {
+            if ASKED.load(SeqCst) == 1 {
+                eprintln!("routed: check point late");
+            }
+            return String::new();
+        }
         let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
         if selected() && name.contains("_early_") {
             static SAID: AtomicBool = AtomicBool::new(false);
