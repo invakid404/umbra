@@ -138,25 +138,38 @@ fn watch_checkout(source: &Path) {
         }
     }
 
-    for name in ["HEAD", "refs/heads", "packed-refs"] {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(source)
-            .args(["rev-parse", "--path-format=absolute", "--git-path", name])
-            .output()
-            .unwrap_or_else(|error| panic!("cannot run git in {}: {error}", source.display()));
-        assert!(
-            output.status.success(),
-            "git cannot locate {name} for {}: {}",
-            source.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    // Branches live in `refs/heads` and `packed-refs`, or in `reftable` where
+    // the repository uses that format. A linked worktree has a `reftable` of its
+    // own for its HEAD, beside the shared one that holds the branches.
+    let mut watched = BTreeSet::from([git_path(source, &["--git-common-dir"]).join("reftable")]);
+    for name in ["HEAD", "refs/heads", "packed-refs", "reftable"] {
+        watched.insert(git_path(source, &["--git-path", name]));
+    }
+    for path in watched {
         // Cargo treats a watched path that does not exist as always changed.
         if path.exists() {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
+}
+
+/// Ask git where one of the checkout's own files or directories is.
+fn git_path(source: &Path, query: &[&str]) -> PathBuf {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(source)
+        .args(["rev-parse", "--path-format=absolute"])
+        .args(query)
+        .output()
+        .unwrap_or_else(|error| panic!("cannot run git in {}: {error}", source.display()));
+    assert!(
+        output.status.success(),
+        "git rev-parse {} failed for {}: {}",
+        query.join(" "),
+        source.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
 }
 
 /// Reports the headers bindgen reads to cargo, except those in this script's
