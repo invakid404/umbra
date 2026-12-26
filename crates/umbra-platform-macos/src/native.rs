@@ -2112,6 +2112,9 @@ impl Session {
         if self.handler_call.is_some() {
             return self.restore_handler_owner();
         }
+        if let Some(thread) = self.doubted().filter(|_| self.can_ask()) {
+            return self.ask_doubt(thread);
+        }
         if self.can_ask() && !self.news.entered.is_empty() {
             let at = self.news.entered.remove(0);
             let regs = self.regs(at.thread)?;
@@ -5191,6 +5194,9 @@ impl MacosTraceBackend {
             }
             ReturnKind::WaiterPending { original, address } => {
                 s.finish_waiter_pending(thread, &original, address, &regs)?;
+                if s.parked.contains_key(&thread) {
+                    return s.continue_run();
+                }
                 return self.intercept(index, thread, original);
             }
             ReturnKind::SignalAction { original, address } => {

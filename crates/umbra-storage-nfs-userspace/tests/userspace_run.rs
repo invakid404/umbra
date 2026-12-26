@@ -21036,6 +21036,7 @@ waits_tests! {
     routed_waits_beside_busy_late_restart_usr1: "beside_busy_late_restart_usr1", Some("late");
     routed_waits_single_busy_late_eintr_usr1: "single_busy_late_eintr_usr1", Some("late");
     routed_waits_beside_busy_restart_vtalrm: "beside_busy_restart_vtalrm", Some("signal 26 beside");
+    routed_waits_beside_busy_blocked_usr1: "beside_busy_blocked_usr1", Some("blocked pending=");
     routed_waits_single_busy_restart_prof: "single_busy_restart_prof", Some("signal 27 beside");
     routed_waits_cross: "cross", None;
     routed_waits_cross_ready: "cross_ready", None;

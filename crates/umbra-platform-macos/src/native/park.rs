@@ -99,6 +99,10 @@ pub(super) struct News {
     held: std::collections::BTreeMap<ThreadId, Rest>,
     /// Threads with an open rise that this platform had to run itself.
     left: Vec<(ThreadId, Instant)>,
+    /// The process's first thread, with an open rise that nothing explains yet. The kernel
+    /// also wakes this thread for a signal that every thread blocks, and takes nothing
+    /// then. Only the thread itself can tell, so it is asked what is pending on it.
+    doubt: Option<ThreadId>,
     /// The thread to which the kernel gives this platform's last interrupt, and whether a
     /// resume has followed since. The helper can answer that interrupt with no stop.
     own: Option<(ThreadId, bool)>,
@@ -1358,11 +1362,14 @@ impl Session {
     }
 
     pub(super) fn can_wake(&self) -> bool {
+        self.can_look() && self.handler_thread().is_none()
+    }
+    /// The same, but a waiting thread's `SIGCHLD` handler may be open.
+    fn can_look(&self) -> bool {
         self.pending.is_empty()
             && self.waiting.is_empty()
             && self.frame.is_none()
             && self.news.entered.is_empty()
-            && self.handler_thread().is_none()
             && self.returned_syscall.is_none()
             && self.entry.is_empty()
             && !self.signals.pending()
@@ -1695,6 +1702,34 @@ impl Session {
         Ok(None)
     }
 
+    /// The thread whose rise only a question can explain, once it is parked.
+    pub(super) fn doubted(&self) -> Option<ThreadId> {
+        let parked = |t: &ThreadId| {
+            let wait = self.parked.get(t);
+            wait.is_some_and(|w| w.handler_sp.is_none())
+        };
+        self.news.doubt.filter(parked)
+    }
+
+    /// Ask the thread which signals are pending on it, in its parked wait's place.
+    pub(super) fn ask_doubt(&mut self, thread: ThreadId) -> Result<()> {
+        let regs = self.regs(thread)?;
+        self.validate_park(thread, &regs)?;
+        self.query_pending(thread, get(&regs, PC)?, regs)
+    }
+
+    /// A pending signal, which every thread blocks, woke the thread. Without one the thread
+    /// took a signal that is lost.
+    fn finish_doubt(&mut self, pending: u32) -> Result<()> {
+        self.news.doubt = None;
+        #[cfg(feature = "test-park-order")]
+        waits::explained(self, pending);
+        if pending == 0 {
+            return Err(lost(self.id.0.native_id));
+        }
+        Ok(())
+    }
+
     /// Ask whether `SIGCHLD` is pending on the thread, which means that it blocks
     /// it. Darwin SYS_sigpending is 52 and answers for the calling thread.
     pub(super) fn query_pending(
@@ -1724,8 +1759,12 @@ impl Session {
         }
         let mut set = [0; 4];
         self.task.read(address, &mut set)?;
-        let pending = u32::from_ne_bytes(set) & (1 << (libc::SIGCHLD - 1)) != 0;
+        let set = u32::from_ne_bytes(set);
+        let pending = set & (1 << (libc::SIGCHLD - 1)) != 0;
         self.set_regs(thread, original)?;
+        if self.parked.contains_key(&thread) {
+            return self.finish_doubt(set);
+        }
         self.news.asked = Some(Asked {
             thread,
             pending: Some(pending),
@@ -1903,6 +1942,14 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// The answer also cleared the signal's number in the kernel, so it cannot be sent again.
+fn lost(pid: u64) -> UmbraError {
+    unsupported(format!(
+        "park: a parked thread took a signal just as another thread's stop was answered, so \
+         the signal is lost: pid={pid}"
+    ))
 }
 
 fn answered(regs: &RegisterSet) -> Result<bool> {
@@ -2253,23 +2300,21 @@ impl MacosTraceBackend {
         let Some(seen) = s.answered_unseen()? else {
             return Ok(());
         };
-        let mut lost = std::mem::take(&mut s.news.left);
+        let mut rises = std::mem::take(&mut s.news.left);
         for thread in seen {
             // A new time follows at the next resume.
             let rest = s.news.held.remove(&thread).unwrap();
-            lost.push((thread, rest.at));
+            rises.push((thread, rest.at));
         }
-        for (thread, since) in lost {
+        for (thread, since) in rises {
             if self.explains(index, thread, since) {
                 continue;
             }
-            // The answer also cleared the signal's number in the kernel, so it cannot be
-            // sent again.
-            return Err(unsupported(format!(
-                "park: a parked thread took a signal just as another thread's stop was \
-                 answered, so the signal is lost: pid={}",
-                self.sessions[index].id.0.native_id
-            )));
+            let s = &mut self.sessions[index];
+            if first_of(s.id.0.native_id as i32) != Some(thread.0.native_id) {
+                return Err(lost(s.id.0.native_id));
+            }
+            s.news.doubt = Some(thread);
         }
         Ok(())
     }
@@ -2283,7 +2328,9 @@ impl MacosTraceBackend {
             s.news.own = None;
             return true;
         }
-        let blocks = s.parked.get(&thread).and_then(|w| w.blocked) == Some(true);
+        // When every thread blocks the signal, the kernel still wakes the first one.
+        let blocks = s.parked.get(&thread).and_then(|w| w.blocked) == Some(true)
+            && first_of(s.id.0.native_id as i32) != Some(thread.0.native_id);
         let ended = |c: &&mut Session| {
             let zombie = match lookup(c.id.0.native_id as i32) {
                 Lookup::Found { status, start, .. } => status == SZOMB && Some(start) == c.birth,
@@ -2337,7 +2384,8 @@ impl MacosTraceBackend {
         let untold = self.routed_group && self.untold(index);
         self.sessions[index].news.due = self.others_due(index);
         let s = &mut self.sessions[index];
-        let Some(thread) = s.ready_waiter() else {
+        let doubt = s.doubted();
+        let Some(thread) = doubt.or(s.ready_waiter()) else {
             if !self.routed_group || !s.stopped || s.torn_down || s.initial || !s.can_wake() {
                 return Ok(false);
             }
@@ -2363,10 +2411,18 @@ impl MacosTraceBackend {
             s.hold_all()?;
             return Ok(true);
         };
-        if !s.can_wake() || s.wake_deadline.is_some() {
+        let able = match doubt {
+            Some(_) => s.can_look(),
+            None => s.can_wake(),
+        };
+        if !able || s.wake_deadline.is_some() {
             return Ok(false);
         }
         if s.stopped {
+            if doubt.is_some() {
+                s.ask_doubt(thread)?;
+                return Ok(true);
+            }
             // With no named child left the kernel answers ECHILD.
             let wanted = s.parked[&thread].wanted;
             let named = !self.waitable(index, wanted).is_empty();
@@ -2633,8 +2689,26 @@ pub(super) mod waits {
         if !here || s.parked.contains_key(&thread) || SENT.swap(true, SeqCst) {
             return Ok(());
         }
+        // These cases need the time of each held thread. In the `_early_` ones the helper is
+        // slow, and in the `_blocked_` one a time rises although no thread takes the signal.
+        let timed = name.contains("_early_") || name.contains("_blocked_");
+        if timed && s.news.held.len() < 2 {
+            SENT.store(false, SeqCst);
+            return Ok(());
+        }
         send(s, number, "beside");
+        if name.contains("_blocked_") {
+            return Ok(());
+        }
         held(s, number, "beside")
+    }
+    /// The `_blocked_` cases: every thread blocks the signal, so the kernel wakes the first
+    /// one for it and keeps it pending. The children end when the platform has found that.
+    pub(crate) fn explained(s: &Session, pending: u32) {
+        if beside(s).is_some_and(|(name, _)| name.contains("_blocked_")) {
+            eprintln!("routed: check point blocked pending={pending:x}");
+            put(s, PAGE, 1);
+        }
     }
     fn held(s: &Session, number: i32, at: &str) -> Result<()> {
         let limit = Instant::now() + LIMIT;

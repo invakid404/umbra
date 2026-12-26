@@ -1316,12 +1316,22 @@ signal or this platform's own interrupt does not clear them. A thread can also b
 waiting behind another thread's signal, because the kernel lets one thread at a time
 take one. So the backend judges a rise only when no signal is shown.
 
-Two matches are weaker. The end of a child explains one rise of one thread, unless
-that thread is known to block `SIGCHLD`; another signal that the thread took in the
-same moment is then not seen (#632). And the kernel gives this platform's interrupt to
-the process's first thread (measured), so the interrupt explains one rise of that
-thread. If one thread loses a signal and then takes another before the next check, its
-one rise is matched to the second, and nothing reports the first.
+The process's first thread needs one more look. When every thread blocks a signal, the
+kernel still wakes that thread and keeps the signal pending (measured). Its time rises,
+but it took nothing. So the backend asks the thread which signals are pending on it, in
+its parked wait's place, and interrupts the process for that if no stop comes. If one is
+pending, the program goes on, as natively. If none is, the run ends with the reason.
+
+Four matches are weaker, because one rise can stand for two events:
+
+- The end of a child explains one rise of one thread, unless that thread is known to
+  block `SIGCHLD` and is not the first one. Another signal that the thread took in the
+  same moment is then not seen (#632).
+- The kernel gives this platform's interrupt to the process's first thread (measured),
+  so the interrupt explains one rise of that thread.
+- A signal pending on the first thread explains its rise.
+- If one thread loses a signal and then takes another before the next check, its one rise
+  is matched to the second, and nothing reports the first.
 
 All this relies on undocumented resume behaviour of Apple's debugserver, measured on
 one Apple silicon Mac (macOS 27.2.1): a resume answers all stops, an action's signal
