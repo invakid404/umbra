@@ -21070,6 +21070,14 @@ waits_tests! {
     routed_waits_cross_own_after: "cross_own_after", Some("signal 30 cross");
     routed_waits_cross_own_after_owed: "cross_own_after_owed", Some("signal 30 cross");
     routed_waits_one_wait_sigwait: "one_wait_sigwait", Some("signal 30 leaving");
+    routed_waits_both_own: "both_own", None;
+    routed_waits_both_third: "both_third", None;
+    routed_waits_one_returned: "one_returned", None;
+    routed_waits_one_left: "one_left", None;
+    routed_waits_one_open: "one_open", None;
+    routed_waits_one_needs: "one_needs", None;
+    routed_waits_one_needs_alt: "one_needs_alt", None;
+    routed_waits_child_left: "child_left", None;
     routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
     routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
     routed_waits_children_queues: "children_queues", None;

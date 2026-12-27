@@ -2217,20 +2217,20 @@ impl MacosTraceBackend {
     /// The check point of `one_wait_sigwait`: child 1's exit report is read now.
     #[cfg(feature = "test-park-order")]
     pub(super) fn report_at_entry(&mut self, parent: usize) -> Result<()> {
-        if parent != 0 || !waits::reports(&self.sessions[0]) {
+        if parent != 0 || !waits::reports(&self.sessions) {
             return Ok(());
         }
-        let limit = Instant::now() + Duration::from_secs(10);
-        let report = loop {
-            if let Some(report) = self.sessions[1].rsp.poll_exit()? {
-                break report;
-            }
-            if Instant::now() > limit {
-                return Err(unsupported("check point report: child 1 does not end"));
-            }
-            std::thread::yield_now();
-        };
+        let failed = |why: String| unsupported(format!("check point report: child 1 {why}"));
+        let report = self.sessions[1].rsp.poll(waits::LIMIT);
+        let report = report
+            .map_err(|e| failed(format!("cannot be read: {e}")))?
+            .ok_or_else(|| failed("does not end".into()))?;
+        // The child makes no traced call and gets no signal before it ends.
+        if !report.starts_with(['W', 'X']) {
+            return Err(failed(format!("sent another packet first: {report}")));
+        }
         self.stop(1, report, false)
+            .map_err(|e| failed(format!("has a report that is refused: {e}")))
     }
 
     /// Whether `child` has ended and waits for its parent, as the kernel shows it.
@@ -2727,7 +2727,7 @@ pub(super) mod waits {
     /// For the two looks at a process's kernel record. No event reports that a stopped
     /// process took a signal, or that a child still held by its helper is a zombie. A
     /// look that ends here fails the test and names its check point.
-    const LIMIT: Duration = Duration::from_secs(10);
+    pub(crate) const LIMIT: Duration = Duration::from_secs(10);
     static HELD: AtomicBool = AtomicBool::new(false);
     static SENT: AtomicBool = AtomicBool::new(false);
     /// Handler calls that began, sends, and sends with no loss shown since the last
@@ -2969,7 +2969,13 @@ pub(super) mod waits {
             let limit = Instant::now() + LIMIT;
             loop {
                 for &thread in &threads {
-                    if s.shows(thread, libc::SIGUSR1)? {
+                    let shown = s.shows(thread, libc::SIGUSR1).map_err(|e| {
+                        unsupported(format!(
+                            "check point gap: the helper gives no answer for signal {}: {e}",
+                            libc::SIGUSR1
+                        ))
+                    })?;
+                    if shown {
                         return Ok(());
                     }
                 }
@@ -3033,19 +3039,39 @@ pub(super) mod waits {
         selected() && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.contains("_wake_"))
     }
 
-    /// `one_wait_sigwait`: child 1 ends while another thread's call is about to begin, and
-    /// its report is read then.
-    pub(crate) fn reports(s: &Session) -> bool {
-        static REPORTED: AtomicBool = AtomicBool::new(false);
+    /// `one_wait_sigwait`: child 1 ends while another thread's call is about to begin. Its
+    /// report is read only at a later call of that thread. The resumes in between settle what
+    /// the end itself did to the waiting thread's time, so a rise after the report is new.
+    pub(crate) fn reports(sessions: &[Session]) -> bool {
+        const CALLS: u32 = 4;
+        let s = &sessions[0];
         let known = |t: &ThreadId| s.news.held.contains_key(t);
-        let now = selected() && test("one_wait_sigwait") && s.parked.len() == 1;
-        // Without a known time the platform would not see the rise that follows.
-        let now = now && s.parked.keys().all(known);
-        let now = now && !REPORTED.swap(true, SeqCst);
-        if now {
-            put(s, PAGE, 1);
+        if !selected() || !test("one_wait_sigwait") || s.parked.len() != 1 {
+            return false;
         }
-        now
+        // Without a known time the platform would not see the rise that follows.
+        if REPORTED.load(SeqCst) > CALLS || !s.parked.keys().all(known) {
+            return false;
+        }
+        if REPORTED.load(SeqCst) == 0 {
+            put(s, PAGE, 1);
+        } else if !over(&sessions[1]) || other_signal(s) {
+            return false;
+        }
+        REPORTED.fetch_add(1, SeqCst) == CALLS
+    }
+    static REPORTED: AtomicU32 = AtomicU32::new(0);
+    /// Whether the kernel shows a signal besides the call's own trap.
+    fn other_signal(s: &Session) -> bool {
+        !matches!(
+            taken(s.id.0.native_id as i32),
+            None | Some(0 | libc::SIGTRAP)
+        )
+    }
+    /// Whether the kernel shows the end of this child to its parent.
+    fn over(child: &Session) -> bool {
+        matches!(lookup(child.id.0.native_id as i32),
+            Lookup::Found { status: SZOMB, start, .. } if Some(start) == child.birth)
     }
     /// The same case: a signal that every thread blocks wakes the first thread, just before
     /// this platform runs it for its wait's answer.
@@ -3054,17 +3080,21 @@ pub(super) mod waits {
             return Ok(());
         }
         let pid = s.id.0.native_id as i32;
-        let before = s.news.held.get(&thread).map(|rest| rest.time);
-        let before = before.ok_or_else(|| unsupported("check point leaving: no known time"))?;
-        send(s, libc::SIGUSR1, "leaving");
         let limit = Instant::now() + LIMIT;
-        while used(pid, thread).is_none_or(|(time, rests)| time <= before || !rests) {
-            if Instant::now() > limit {
-                return Err(unsupported("check point leaving: the thread was not woken"));
+        // Read here, and not taken from what the platform keeps: whether it still has a time
+        // for this thread is what the case is about.
+        let rests = |after: Option<u64>, why: &str| loop {
+            match used(pid, thread) {
+                Some((time, true)) if Some(time) > after => return Ok(time),
+                _ if Instant::now() > limit => {
+                    return Err(unsupported(format!("check point leaving: {why}")))
+                }
+                _ => std::thread::yield_now(),
             }
-            std::thread::yield_now();
-        }
-        Ok(())
+        };
+        let before = rests(None, "the thread does not rest")?;
+        send(s, libc::SIGUSR1, "leaving");
+        rests(Some(before), "the thread was not woken").map(drop)
     }
 
     /// The `_helper_` case checks what the platform needs of the helper: a resume that
@@ -3229,10 +3259,9 @@ pub(super) mod waits {
 
     /// Whether child `i`'s exit report stays unread until a poll has met it.
     pub(crate) fn hides(i: usize) -> bool {
-        i == 1
-            && selected()
-            && (test("early_poll") || test("early_poll_any"))
-            && !fixture::POLLED.get()
+        let polls = (test("early_poll") || test("early_poll_any")) && !fixture::POLLED.get();
+        // `report_at_entry` reads this one.
+        i == 1 && selected() && (polls || test("one_wait_sigwait"))
     }
     pub(crate) fn polled(how: &str) {
         if selected() && !fixture::POLLED.replace(true) {

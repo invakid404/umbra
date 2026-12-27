@@ -4348,14 +4348,11 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_resume_look verified");
     }
 
-    /// A parked thread takes a signal while another one's return window is open. It goes one
-    /// step, up to its handler, and is held there. Only the window's owner runs. The
-    /// question about the handler follows when the window has closed.
-    #[test]
-    fn routed_park_signal_in_window() {
-        // An address inside the trampoline, which has no public symbol: this thread's own
-        // frames while it runs a handler.
+    /// An address inside the signal trampoline, which has no public symbol: this thread's own
+    /// frames while it runs a handler.
+    fn trampoline() -> u64 {
         static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static FOUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         extern "C" fn on_signal(_: i32) {
             let mut frames = [std::ptr::null_mut(); 16];
             // SAFETY: a writable array of its own length.
@@ -4365,14 +4362,274 @@ pub(super) mod routed {
                 SEEN.store(*f as u64, Ordering::SeqCst);
             }
         }
-        // SAFETY: an ignored-by-default signal, handled for one raise on this thread.
-        unsafe {
-            let before = libc::signal(libc::SIGWINCH, on_signal as *const () as usize);
-            libc::raise(libc::SIGWINCH);
-            libc::signal(libc::SIGWINCH, before);
+        *FOUND.get_or_init(|| {
+            // SAFETY: an ignored-by-default signal, handled for one raise on this thread.
+            unsafe {
+                let before = libc::signal(libc::SIGWINCH, on_signal as *const () as usize);
+                libc::raise(libc::SIGWINCH);
+                libc::signal(libc::SIGWINCH, before);
+            }
+            let seen = SEEN.load(Ordering::SeqCst);
+            assert_ne!(seen, 0);
+            seen
+        })
+    }
+
+    /// Threads 7 and 8 wait, and thread 7 runs its SIGCHLD handler. Thread 8 is in its window
+    /// at `entry`, whose gate follows. Returns the entry.
+    fn second_waiter(
+        b: &mut MacosTraceBackend,
+        kind: impl FnOnce(RegisterSet) -> ReturnKind,
+    ) -> u64 {
+        static CODE: [u32; 2] = [0xd400_1001; 2];
+        let pc = CODE.as_ptr() as u64;
+        let (first, second) = (tid(7, 1), tid(8, 1));
+        let s = &mut b.sessions[0];
+        // This process has a SIGCHLD handler.
+        s.id.0.native_id = (i32::MAX - 2) as u64;
+        let entry_breakpoint = s.breaks.remove(&4096).unwrap();
+        s.breaks.insert(pc + 4, entry_breakpoint.clone());
+        s.parked.get_mut(&first).unwrap().handler_sp = Some(64);
+        s.parked.get_mut(&first).unwrap().call[0] = pc;
+        let wait = park::Wait {
+            wanted: 43,
+            call: [pc, 7, 42, 0, 0, 0],
+            ..Default::default()
+        };
+        s.parked.insert(second, wait);
+        s.news.old.extend([(first, 0), (second, 0)]);
+        let original =
+            RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(pc)).unwrap()).unwrap();
+        s.pending.insert(
+            second,
+            Pending {
+                terminal: None,
+                forwarded: None,
+                keep: false,
+                thread: second,
+                creation: None,
+                entry: pc,
+                gate: pc + 4,
+                entry_breakpoint,
+                kind: kind(original),
+                hardware: false,
+            },
+        );
+        pc
+    }
+    /// The platform sends thread 8 its own SIGCHLD while the handler of thread 7 is open. That
+    /// stop is the call itself, so thread 8 goes one step to its handler. `woken`: its wait
+    /// was taken out for the answer first.
+    #[test]
+    fn routed_park_own_notice() {
+        for woken in [false, true] {
+            peer_case(|b, p| {
+                // SAFETY: take two extra send references, one for Task and
+                // one for the targeted delivery's deallocation.
+                let port = unsafe {
+                    let port = mach_task_self();
+                    let right = mach2::port::MACH_PORT_RIGHT_SEND;
+                    assert_eq!(
+                        mach2::mach_port::mach_port_mod_refs(port, port, right, 2),
+                        0
+                    );
+                    port
+                };
+                b.sessions[0].task = Arc::new(Task(port, None, None));
+                let pc = second_waiter(b, |original| ReturnKind::AwaitChildSignal {
+                    original,
+                    port,
+                });
+                let second = tid(8, 1);
+                if woken {
+                    b.sessions[0].parked.remove(&second);
+                }
+                let mut sent = rsp::unhex(&context(pc + 4)).unwrap();
+                sent[..8].fill(0);
+                packet(p, &rsp::hex(&sent));
+                packet(p, &context(pc));
+                packet(p, "OK");
+                packet(p, "OK");
+                b.stop(0, "T14thread:8;".into(), false).unwrap();
+                let s = &b.sessions[0];
+                assert!(
+                    s.pending.is_empty() && s.news.notice != park::Notice::Lost,
+                    "the platform's own SIGCHLD was put off: woken={woken}"
+                );
+                assert!(s.parked[&second].handler_sp.is_some() && s.frame.is_some());
+                let gate = pc + 4;
+                wire(
+                    p,
+                    &format!("g;thread:8; g;thread:8; z0,{gate:x},4 Z0,{pc:x},4 vCont;S14:8"),
+                );
+            });
         }
-        let handler = SEEN.load(Ordering::SeqCst);
-        assert_ne!(handler, 0);
+        eprintln!("\nrouted: routed_park_own_notice verified");
+    }
+    /// The same two threads. Thread 8 takes another SIGCHLD at each of the platform's questions
+    /// before that send. The call stays owed, and only the window's owner goes on.
+    #[test]
+    fn routed_park_notice_in_question() {
+        for question in 0..5 {
+            peer_case(|b, p| {
+                b.sessions[0].task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+                let pc = second_waiter(b, |original| match question {
+                    0 => ReturnKind::ChildAction {
+                        original,
+                        address: 64,
+                    },
+                    1 => ReturnKind::WaiterMask {
+                        original,
+                        address: 64,
+                    },
+                    2 => ReturnKind::WaiterPort { original },
+                    3 => ReturnKind::SignalAction {
+                        original,
+                        address: 64,
+                    },
+                    // The send is set up and was not made yet.
+                    _ => ReturnKind::AwaitChildSignal { original, port: 0 },
+                });
+                packet(p, &context(pc));
+                b.stop(0, "T14thread:8;".into(), false).unwrap();
+                wire(p, "g;thread:8; vCont;c:8");
+                let s = &b.sessions[0];
+                assert!(s.news.notice == park::Notice::Lost, "question {question}");
+                assert!(s.pending.len() == 1 && s.parked.len() == 2);
+            });
+        }
+        eprintln!("\nrouted: routed_park_notice_in_question verified");
+    }
+    /// The SIGCHLD handler of thread 7 is open and thread 8 waits outside any handler. Only
+    /// the handler goes on: thread 8's child runs, or has ended with no call owed, or a call is
+    /// owed that thread 8 blocks.
+    #[test]
+    fn routed_park_held_beside_handler() {
+        for (ready, blocked, owed) in [
+            (false, None, false),
+            (true, None, false),
+            (false, Some(true), true),
+            (true, Some(true), true),
+        ] {
+            peer_case(|b, p| {
+                second_waiter(b, |original| ReturnKind::WaiterPort { original });
+                let s = &mut b.sessions[0];
+                s.pending.clear();
+                let wait = s.parked.get_mut(&tid(8, 1)).unwrap();
+                (wait.ready, wait.blocked) = (ready, blocked);
+                if owed {
+                    s.news.notice = park::Notice::Due;
+                }
+                s.stopped = true;
+                s.continue_run().unwrap();
+                wire(p, "vCont;c:7");
+            });
+        }
+        eprintln!("\nrouted: routed_park_held_beside_handler verified");
+    }
+    /// One thread waits, and its SIGCHLD handler is open. Thread 8 took SIGUSR1 before. Whether
+    /// that handler is still open follows from the thread's registers and frames now, on any
+    /// stack. Only then does thread 8 run too, and not into a call.
+    #[test]
+    fn routed_park_handler_state() {
+        let inside = trampoline();
+        // Frame records of thread 8. Its normal stack is the middle part.
+        let mut memory = [0u64; 96];
+        let at = |memory: &[u64; 96], word: usize| memory[word..].as_ptr() as u64;
+        let mut record = |word: usize, next: Option<usize>, back: u64| {
+            memory[word] = next.map_or(0, |n| at(&memory, n));
+            memory[word + 1] = back;
+        };
+        record(60, None, 8192); // the thread's first function
+        record(40, Some(60), 8192); // an ordinary function below it
+        record(36, Some(40), 8192); // the trampoline, on the same stack
+        record(34, Some(36), inside); // a handler
+        record(30, Some(34), 8192); // the trampoline again, for a signal in that handler
+        record(28, Some(30), inside); // the second handler
+        record(6, Some(40), 8192); // the trampoline on a stack below the normal one
+        record(4, Some(6), inside);
+        record(86, Some(40), 8192); // and on one above it
+        record(84, Some(86), inside);
+        let place = |word| at(&memory, word);
+        let cases = [
+            ("returned, in a deeper call", 8192, 20, place(40), 0, false),
+            (
+                "left for good, at the same depth",
+                8192,
+                50,
+                place(60),
+                0,
+                false,
+            ),
+            ("open", 8192, 32, place(34), 0, true),
+            (
+                "open, in a leaf function",
+                8192,
+                33,
+                place(36),
+                inside,
+                true,
+            ),
+            ("open, at the trampoline", inside, 36, place(40), 0, true),
+            ("a second one open inside it", 8192, 26, place(28), 0, true),
+            ("open on a stack below", 8192, 2, place(4), 0, true),
+            ("open on a stack above", 8192, 82, place(84), 0, true),
+            ("not known: no frame record", 8192, 20, 9, 0, false),
+            ("open, before a call", 4096, 33, place(36), inside, false),
+        ];
+        let mut wrong = Vec::new();
+        for (state, pc, sp, fp, lr, runs) in cases {
+            peer_case(|b, p| {
+                let registers = |pc: u64, sp: u64, fp: u64, lr: u64| {
+                    let mut all = rsp::unhex(&context(pc)).unwrap();
+                    for (register, value) in [(29, fp), (30, lr), (31, sp)] {
+                        all[register * 8..][..8].copy_from_slice(&value.to_le_bytes());
+                    }
+                    rsp::hex(&all)
+                };
+                b.sessions[0].task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+                packet(p, &registers(8192, place(38), place(40), 0));
+                b.stop(0, "T1ethread:8;".into(), false).unwrap();
+                wire(p, "g;thread:8;");
+                b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                actions(p);
+                packet(p, &registers(pc, place(sp), fp, lr));
+                let list = b.sessions[0].sibling_actions(None).unwrap().unwrap();
+                let wanted = if runs { "vCont;c:7;c:8" } else { "vCont;c:7" };
+                eprintln!("routed: handler {state}: {list}");
+                if list != wanted {
+                    wrong.push(format!("{state}: {list}"));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_handler_state verified");
+    }
+
+    /// One thread waits, and its SIGCHLD handler is open. Thread 8 comes to a call. The call's
+    /// return window would hold that handler, so the call waits: it is not dispatched, and
+    /// only the handler goes on.
+    #[test]
+    fn routed_park_call_waits() {
+        peer_case(|b, p| {
+            b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+            packet(p, &context(4096));
+            let end = b.stop(0, "T05thread:8;".into(), false);
+            let s = &b.sessions[0];
+            assert!(
+                end.is_ok() && s.parked.len() == 1 && s.pending.is_empty() && b.events.is_empty(),
+                "the call was dispatched beside the handler: {end:?}"
+            );
+            wire(p, "g;thread:8; vCont;c:7");
+        });
+        eprintln!("\nrouted: routed_park_call_waits verified");
+    }
+    /// A parked thread takes a signal while another one's return window is open. It goes one
+    /// step, up to its handler, and is held there. Only the window's owner runs. The
+    /// question about the handler follows when the window has closed.
+    #[test]
+    fn routed_park_signal_in_window() {
+        let handler = trampoline();
         peer_case(|b, p| {
             let (parked, owner) = (tid(7, 1), tid(8, 1));
             let s = &mut b.sessions[0];
@@ -4503,7 +4760,9 @@ pub(super) mod routed {
                 assert!(b.sessions[0].pending.is_empty() && b.sessions[0].parked.len() == 1);
                 let mut call = rsp::unhex(&context(pc)).unwrap();
                 if nested {
+                    // A leaf function that the handler's trampoline called.
                     call[31 * 8] = 64;
+                    call[30 * 8..][..8].copy_from_slice(&trampoline().to_le_bytes());
                 }
                 packet(p, &rsp::hex(&call));
                 if !nested {
@@ -5735,6 +5994,62 @@ pub(super) mod routed {
             "{end}"
         );
         eprintln!("\nrouted: routed_park_no_rest_wake_due verified");
+    }
+
+    /// A reading that comes after the one limit does not count, also when it shows the thread at
+    /// rest. The reason names the last failure before it. The limit is this look's own, or the
+    /// earlier one of another process's interrupt.
+    #[test]
+    fn routed_park_read_too_late() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // The first look fails before the limit, and the second one succeeds after it.
+        for (wake, before, after, first, reason) in [
+            (
+                Some(1),
+                900,
+                1100,
+                Some((10, false)),
+                "does not rest within the limit of 1.0 s",
+            ),
+            (
+                None,
+                4900,
+                5100,
+                Some((10, false)),
+                "does not rest within the limit of 5.0 s",
+            ),
+            (
+                Some(1),
+                900,
+                1100,
+                None,
+                "has a CPU time that cannot be read within the limit of 1.0 s",
+            ),
+        ] {
+            let (_, end) = held_time(
+                wake.map(Duration::from_secs),
+                false,
+                move |_, look, clock| {
+                    clock.store(if look == 0 { before } else { after }, SeqCst);
+                    if look == 0 {
+                        first
+                    } else {
+                        Some((10, true))
+                    }
+                },
+            );
+            assert!(end.contains(&format!("parked thread 7 {reason}")), "{end}");
+        }
+        // The first reading itself passes the limit.
+        for (wake, limit) in [(Some(1), "1.0"), (None, "5.0")] {
+            let (_, end) = held_time(wake.map(Duration::from_secs), false, |_, _, clock| {
+                clock.fetch_add(5100, SeqCst);
+                Some((10, true))
+            });
+            let reason = format!("parked thread 7 was not read within the limit of {limit} s");
+            assert!(end.contains(&reason), "{end}");
+        }
+        eprintln!("\nrouted: routed_park_read_too_late verified");
     }
 
     // ---- The read channel, driven as the interposer library drives it (no network) ----
