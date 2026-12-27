@@ -4624,6 +4624,38 @@ pub(super) mod routed {
         });
         eprintln!("\nrouted: routed_park_call_waits verified");
     }
+    /// Several threads have waited, and thread 8's frames do not tell whether its handler is
+    /// open: it runs, or its wait was made there. The run ends and names the thread.
+    #[test]
+    fn routed_park_handler_unknown() {
+        for waits in [false, true] {
+            peer_case(|b, p| {
+                second_waiter(b, |original| ReturnKind::WaiterPort { original });
+                let second = tid(8, 1);
+                let s = &mut b.sessions[0];
+                s.pending.clear();
+                s.stopped = true;
+                s.news.several = true;
+                s.handler_starts(second, None);
+                actions(p);
+                if waits {
+                    s.parked.get_mut(&second).unwrap().inner = None;
+                } else {
+                    s.parked.remove(&second);
+                    // A frame record cannot be at this address.
+                    let mut regs = rsp::unhex(&context(8192)).unwrap();
+                    regs[29 * 8] = 9;
+                    packet(p, &rsp::hex(&regs));
+                }
+                let end = s.sibling_actions(None).unwrap_err().to_string();
+                assert!(
+                    end.contains("cannot tell whether thread 8 is in a signal handler"),
+                    "{end}"
+                );
+            });
+        }
+        eprintln!("\nrouted: routed_park_handler_unknown verified");
+    }
     /// A parked thread takes a signal while another one's return window is open. It goes one
     /// step, up to its handler, and is held there. Only the window's owner runs. The
     /// question about the handler follows when the window has closed.
@@ -6405,7 +6437,7 @@ pub(super) mod routed {
             ready: false,
             blocked: None,
             handler_sp: None,
-            inner: false,
+            inner: Some(false),
             again: false,
             exec: 0,
             call: [4096, 7, 42, 0, 0, 0],

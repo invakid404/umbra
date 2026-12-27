@@ -1930,7 +1930,7 @@ impl Session {
             || pc == p.gate
             || !self.breaks.contains_key(&pc)
             || get(regs, 31)? >= sp
-            || !self.handler_frame_below(regs, sp)
+            || self.handler_frame_below(regs, sp) != Some(true)
         {
             return Ok(false);
         }
@@ -1969,39 +1969,40 @@ impl Session {
     }
 
     /// Whether the frame-pointer chain from this stop reaches a frame that
-    /// the signal trampoline called, below the stack position `below`.
-    fn handler_frame_below(&self, regs: &RegisterSet, below: u64) -> bool {
+    /// the signal trampoline called, below the stack position `below`. Such a
+    /// frame is found before the chain leaves the handler's own stack. `None`:
+    /// the chain ends in no known way, so it does not tell.
+    fn handler_frame_below(&self, regs: &RegisterSet, below: u64) -> Option<bool> {
         // Return addresses may carry pointer-authentication bits.
         const ADDRESS: u64 = (1 << 47) - 1;
         // A stub is a leaf: its caller's return address is still in x30.
         if get(regs, 30).is_ok_and(|lr| in_signal_trampoline(lr & ADDRESS)) {
-            return true;
+            return Some(true);
         }
-        let Ok(mut fp) = get(regs, 29) else {
-            return false;
-        };
+        let mut fp = get(regs, 29).ok()?;
         for _ in 0..512 {
-            if fp == 0 || fp % 8 != 0 || fp >= below {
-                return false;
+            // The first function of a thread has no caller's frame.
+            if fp == 0 || fp >= below {
+                return Some(false);
+            }
+            if fp % 8 != 0 {
+                return None;
             }
             let mut record = [0u8; 16];
-            if (&mut &*self.task as &mut dyn TraceMemory)
+            (&mut &*self.task as &mut dyn TraceMemory)
                 .read(fp, &mut record)
-                .is_err()
-            {
-                return false;
-            }
+                .ok()?;
             let next = u64::from_le_bytes(record[..8].try_into().unwrap());
             let ret = u64::from_le_bytes(record[8..].try_into().unwrap()) & ADDRESS;
             if in_signal_trampoline(ret) {
-                return true;
+                return Some(true);
             }
-            if next <= fp {
-                return false;
+            if next != 0 && next <= fp {
+                return None;
             }
             fp = next;
         }
-        false
+        None
     }
 
     /// The handler's call is answered: put the interrupted call's window back
@@ -6320,7 +6321,7 @@ impl MacosTraceBackend {
                     self.handler_begins(index, &begun)?;
                 }
                 let s = &mut self.sessions[index];
-                s.handler_starts(at.thread, get(&begun, 31)?);
+                s.handler_starts(at.thread, None);
                 if signal == libc::SIGCHLD {
                     s.owe()?;
                 }
@@ -6339,7 +6340,7 @@ impl MacosTraceBackend {
                 };
                 if in_signal_trampoline(get(&at, PC)?) {
                     self.handler_begins(index, &at)?;
-                    self.sessions[index].handler_starts(frame.thread, get(&at, 31)?);
+                    self.sessions[index].handler_starts(frame.thread, None);
                 } else if own && signal == libc::SIGTRAP {
                     return Err(unsupported(
                         "park: SIGCHLD delivery ended outside a handler call",
@@ -6370,20 +6371,8 @@ impl MacosTraceBackend {
                 pc = get(&original, PC)?;
                 regs = original;
             }
-            // While a waiting thread runs its handler, each thread that runs takes its own
-            // call now: the kernel gave the signal to one that does not block it. That is
-            // the handler's thread too. A held one, or any during a return window, has to
-            // wait. With an interrupt on its way the helper would give the signal twice.
-            if self.routed_group && s.in_child_handler() {
-                if s.pending.is_empty() && !s.news.woken && !s.held_at_wait(thread) {
-                    let packet = s.child_packet(thread)?;
-                    s.returned_syscall = None;
-                    s.stopped = false;
-                    return s.go(&packet);
-                }
-                s.owe()?;
-                return s.continue_absorbed();
-            }
+            // A stop in the thread's own window comes first, also while another thread's
+            // handler is open: the SIGCHLD that this platform sent is the call itself.
             if s.pending.get(&thread).is_some_and(|p| {
                 matches!(
                     p.kind,
@@ -6440,6 +6429,20 @@ impl MacosTraceBackend {
                 s.returned_syscall = None;
                 s.stopped = false;
                 return s.go(&packet);
+            }
+            // While a waiting thread runs its handler, each thread that runs takes its own
+            // call now: the kernel gave the signal to one that does not block it. That is
+            // the handler's thread too. A held one, or any during a return window, has to
+            // wait. With an interrupt on its way the helper would give the signal twice.
+            if self.routed_group && s.in_child_handler() {
+                if s.pending.is_empty() && !s.news.woken && !s.held_at_wait(thread) {
+                    let packet = s.child_packet(thread)?;
+                    s.returned_syscall = None;
+                    s.stopped = false;
+                    return s.go(&packet);
+                }
+                s.owe()?;
+                return s.continue_absorbed();
             }
             // The kernel chose a thread that can run the handler, so its call comes
             // now, beside its running siblings. A parked thread may block the signal,
@@ -6619,8 +6622,8 @@ impl MacosTraceBackend {
                 }
             }
             if self.routed_group {
-                // Its handler, if there is one, stays below this place on the stack.
-                s.handler_starts(thread, get(&regs, 31)?.saturating_sub(1));
+                // Its handler, if there is one, has not begun yet.
+                s.handler_starts(thread, Some((pc, get(&regs, 31)?)));
             }
             let token = s.signals.issue(s.id, thread, s.exec_generation, signal)?;
             self.events.push_back(TraceEvent::Signal {
@@ -6751,11 +6754,16 @@ impl MacosTraceBackend {
                         format!("fatal signal/exception: {reply}"),
                     ));
                 }
-                if get(&regs, 31)? != sp {
-                    return Err(unsupported("park: traced call during SIGCHLD handler"));
+                if get(&regs, 31)? != sp || s.validate_park(thread, &regs).is_err() {
+                    if s.in_handler(&regs) != Some(false) || !s.breaks.contains_key(&pc) {
+                        return Err(unsupported("park: traced call during SIGCHLD handler"));
+                    }
+                    // The handler did not return: a long jump left it, and the wait with it.
+                    s.wait_left(thread);
+                    return self.intercept(index, thread, regs);
                 }
                 s.parked.get_mut(&thread).unwrap().handler_sp = None;
-                s.handler_ended(thread, sp);
+                s.handler_ended(thread, &regs);
                 if s.parked[&thread].again {
                     // The children can have changed meanwhile: look at the wait anew.
                     s.validate_park(thread, &regs)?;
@@ -6789,6 +6797,11 @@ impl MacosTraceBackend {
         // window. That is no call of its own: the signal is absorbed below.
         let beside =
             signal != libc::SIGTRAP && !s.pending.is_empty() && !s.pending.contains_key(&thread);
+        let calls = signal == libc::SIGTRAP && s.breaks.contains_key(&pc);
+        if self.routed_group && calls && s.call_waits(thread) {
+            // It stays at its armed entry and traps there again.
+            return s.continue_absorbed();
+        }
         if s.breaks.contains_key(&pc) && !beside {
             // The wait's own gate was handled above. A handler entering
             // another stub would replace the wait's saved breakpoint and
