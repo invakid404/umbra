@@ -2036,9 +2036,9 @@ fn teardown_confirms_exit_before_killing_tracer() {
 fn teardown_with_waiting_signals(case: &str, signals: &[i32]) {
     let since = zombies::now();
     let _serial = fixture_launch_lock();
-    let Some((mut tracer, process, tracee, debugserver)) = teardown_launch_with(case, |host| {
-        vec![b"--signal-threads".to_vec(), bytes(host)]
-    }) else {
+    let Some((mut tracer, process, tracee, debugserver)) =
+        teardown_launch_with(case, |host| vec![b"--signal-threads".to_vec(), bytes(host)])
+    else {
         return;
     };
     let bound = std::time::Instant::now() + std::time::Duration::from_secs(10);

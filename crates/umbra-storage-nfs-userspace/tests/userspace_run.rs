@@ -10873,7 +10873,7 @@ fn slate_c10_10_fork_helper_refusal() {
     // changed only the stop handling. single_thread and Fork still match.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("c7db473e4873f4cd4a1cfeadf0be0a27cf50ad6f1bf317778d2b57595ab95d75"),
+        Some("688d6d064cfad4fd1646090770a67929836ed122cabdf6dc3553a9006011d429"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

@@ -1117,6 +1117,11 @@ impl Rsp {
     pub fn send_kill(&mut self, bound: Duration) -> std::io::Result<()> {
         self.teardown_write(b"$k#6b", crate::clock::now() + bound)
     }
+    /// Send one request of the teardown. The caller reads the answer.
+    pub(crate) fn teardown_send(&mut self, body: &str, deadline: Instant) -> std::io::Result<()> {
+        let checksum = body.bytes().fold(0u8, u8::wrapping_add);
+        self.teardown_write(format!("${body}#{checksum:02x}").as_bytes(), deadline)
+    }
     pub(crate) fn teardown_interrupt(&mut self, deadline: Instant) -> std::io::Result<()> {
         self.teardown_write(&[3], deadline)
     }

@@ -7549,6 +7549,13 @@ enum TeardownReply {
     Exit,
     Other,
 }
+/// The thread that a stop reply names.
+fn stop_thread(packet: &str) -> Option<u64> {
+    let fields = rsp::fields(packet.get(3..)?);
+    let thread = fields.get("thread")?.rsplit('.').next()?;
+    u64::from_str_radix(thread.trim_start_matches('p'), 16).ok()
+}
+
 fn teardown_reply(packet: &str, pid: i32) -> std::result::Result<TeardownReply, &'static str> {
     let bytes = packet.as_bytes();
     if !matches!(bytes.first(), Some(b'T' | b'S' | b'W' | b'X')) {
@@ -7836,6 +7843,69 @@ impl Session {
         barrier_decision(self.exit_report.as_deref(), self.birth, &found)
     }
 
+    /// Take the signals off that wait for the thread at its stop, before `k` (#633).
+    ///
+    /// debugserver starts `k` with a resume and a `SIGSTOP`. A signal that waits for the
+    /// stopped thread comes in between, and the program then stays held. This is normal
+    /// for a parent: its children end first, and their `SIGCHLD` comes to it.
+    ///
+    /// The thread goes to one of this session's own breakpoints and continues alone. It
+    /// reports one waiting signal, or it meets the breakpoint, so it runs no instruction
+    /// of the program. At the breakpoint no signal waits for it any more. A signal that
+    /// comes after that can still hold the program.
+    ///
+    /// `Other` means that no stop came back: the program must be interrupted.
+    fn take_waiting_signals(
+        &mut self,
+        thread: u64,
+        deadline: Instant,
+        steps: &mut Vec<TeardownStep>,
+    ) -> std::result::Result<TeardownReply, String> {
+        let pid = self.id.0.native_id as i32;
+        let still = TeardownReply::Stop(0x05);
+        // Before the setup has read the register list, no register can be written.
+        let stop = self.breaks.keys().next().copied();
+        let (Some(stop), Some((_, size))) = (stop, self.registers.get(PC).copied()) else {
+            return Ok(still);
+        };
+        let place = rsp::hex(&stop.to_le_bytes()[..size]);
+        let mut request = format!("P{PC:x}={place};thread:{thread:x};");
+        loop {
+            self.rsp
+                .teardown_send(&request, deadline)
+                .map_err(|e| format!("RSP request before k failed: {e}"))?;
+            let packet = loop {
+                let left = deadline.saturating_duration_since(crate::clock::now());
+                match self.rsp.teardown_read(left.min(Duration::from_millis(5))) {
+                    rsp::TeardownRead::Packet(packet) => break packet,
+                    rsp::TeardownRead::Closed(why) => {
+                        steps.push(TeardownStep::ConnectionClosed(why.clone()));
+                        return Err(format!("RSP closed before k: {why}"));
+                    }
+                    // Without an answer the program runs, or the write is still open.
+                    rsp::TeardownRead::Quiet if left.is_zero() => return Ok(TeardownReply::Other),
+                    rsp::TeardownRead::Quiet => {}
+                }
+            };
+            if request.starts_with('P') {
+                if packet != "OK" {
+                    return Ok(still);
+                }
+                request = format!("vCont;c:{thread:x}");
+                continue;
+            }
+            let kind = teardown_reply(&packet, pid)?;
+            let own = stop_thread(&packet) == Some(thread);
+            if own && matches!(kind, TeardownReply::Stop(0x05)) {
+                return Ok(kind);
+            }
+            steps.push(TeardownStep::Reply(packet));
+            if !own || !matches!(kind, TeardownReply::Stop(_)) {
+                return Ok(kind);
+            }
+        }
+    }
+
     /// Tear this session down in the #186 order: RSP `k`, the barrier, and only
     /// then kill and reap the tracer, and reap the root tracee once it is
     /// platform's child again. Every wait is bounded. On a timeout, the warning
@@ -7880,6 +7950,9 @@ impl Session {
             eprintln!("fork: teardown inherited interrupt");
         }
         let mut extra_stop_drained = false;
+        // The thread whose stop is open. Not after an interrupt: its `SIGSTOP` can still wait
+        // for another thread, and `k` then has a better chance without the step below.
+        let mut open = self.stopped.then_some(self.thread.0.native_id);
         if failure.is_none() && !self.done {
             // A buffered stop answers the outstanding resume, regardless of signal.
             // Keep the incremental decoder and the same socket throughout.
@@ -7894,6 +7967,9 @@ impl Session {
                     }
                     rsp::TeardownRead::Packet(packet) => {
                         let kind = teardown_reply(&packet, pid);
+                        if !self.stopped {
+                            open = stop_thread(&packet);
+                        }
                         steps.push(TeardownStep::Reply(packet));
                         match kind {
                             Ok(TeardownReply::Exit) => {
@@ -7921,6 +7997,16 @@ impl Session {
                             }
                         }
                     }
+                }
+            }
+            let settled = failure.is_none() && !exit_seen && self.stopped && !pending_attach;
+            if let Some(thread) = open.filter(|_| settled && !inherited_interrupt) {
+                let limit = stop_deadline.min(crate::clock::now() + Duration::from_millis(125));
+                match self.take_waiting_signals(thread, limit, &mut steps) {
+                    Ok(TeardownReply::Exit) => exit_seen = true,
+                    Ok(TeardownReply::Stop(_)) => {}
+                    Ok(TeardownReply::Other) => self.stopped = false,
+                    Err(why) => failure = Some(why),
                 }
             }
             if failure.is_none() && !exit_seen && !self.stopped {
