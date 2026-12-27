@@ -9,8 +9,10 @@
 // bounds it. A failed precondition exits 91, so it cannot pass as an answer.
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <libproc.h>
 #include <mach/mach.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -20,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -144,24 +147,35 @@ static void on_both(int s, siginfo_t *i, void *c) {
     int n = atomic_fetch_add(&turn, 1); if (n < 2) by[n] = pthread_equal(pthread_self(), initial) ? 1 : 2;
     on_child(s, i, c); if (!n) { atomic_store(&PAGE->idle, 1); UNTIL(atomic_load(&turn) >= 2); }
 }
-// The SIGCHLD call of the only waiting thread, beside the first thread. It lets that one's read end once that one is
-// held, or natively once it sleeps in the read. "needs": it ends only after that one's handler.
-static int gate[2], needs; static atomic_int entering; static mach_port_t other_;
+// The SIGCHLD call of the only waiting thread, beside the first thread. It lets that one's close end once that one is
+// held, or natively once it sleeps in the close. "needs": it ends only after that one's handler.
+static int line[2], needs; static size_t sent; static atomic_int entering; static mach_port_t other_;
 static void on_beside(int s, siginfo_t *i, void *c) {
     int n = atomic_load(&calls), same = 0; on_child(s, i, c); if (n) return;
     atomic_store(&PAGE->idle, 1); if (needs) { UNTIL(atomic_load(&ordinary)); return; }
+    // Under the platform a thread also sleeps for a moment while its stop is reported. Only a held one counts there.
     UNTIL(({ thread_basic_info_data_t b; mach_msg_type_number_t k = THREAD_BASIC_INFO_COUNT;
         if (thread_info(other_, THREAD_BASIC_INFO, (thread_info_t)&b, &k)) _exit(91);
-        same = atomic_load(&entering) && b.run_state == TH_STATE_WAITING ? same + 1 : 0; b.suspend_count || same > 200; }));
-    atomic_store(&PAGE->answered, 1);
+        same = atomic_load(&entering) && b.run_state == TH_STATE_WAITING ? same + 1 : 0; routed ? b.suspend_count : same > 200; }));
+    static char data[65536]; ssize_t got;
+    while (sent) { if ((got = read(line[1], data, sent < sizeof data ? sent : sizeof data)) <= 0) _exit(91); sent -= (size_t)got; }
 }
-// The read ends when another process sees `answered`.
-static void blocks(void) {
-    char b; UNTIL(atomic_load(&PAGE->idle)); atomic_store(&entering, 1); if (read(gate[0], &b, 1) != 1) _exit(91);
+// The platform handles a close, and this one blocks in the kernel until the SIGCHLD call has read all that the connection
+// holds. Unlike a file, it needs no path.
+static void blocks(void) { UNTIL(atomic_load(&PAGE->idle)); atomic_store(&entering, 1); if (close(line[0])) _exit(91); }
+static void connection(void) {
+    struct sockaddr_in at = {.sin_len = sizeof at, .sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}}; socklen_t n = sizeof at;
+    int l = socket(AF_INET, SOCK_STREAM, 0); CHECK(l >= 0 && !bind(l, (void *)&at, n) && !listen(l, 1) && !getsockname(l, (void *)&at, &n));
+    line[0] = socket(AF_INET, SOCK_STREAM, 0); CHECK(line[0] >= 0 && !connect(line[0], (void *)&at, sizeof at));
+    CHECK((line[1] = accept(l, NULL, NULL)) >= 0); struct linger on = {1, 300}; CHECK(!setsockopt(line[0], SOL_SOCKET, SO_LINGER_SEC, &on, sizeof on));
+    static char data[65536]; ssize_t put_; CHECK(!fcntl(line[0], F_SETFL, O_NONBLOCK));
+    while ((put_ = write(line[0], data, sizeof data)) > 0) sent += (size_t)put_;
+    CHECK(errno == EAGAIN && !fcntl(line[0], F_SETFL, 0));
 }
 // The same from far below the place where the ordinary signal came.
 static __attribute__((noinline)) void deep(void) {
-    volatile char far_[65536]; far_[0] = 1; atomic_store(&PAGE->held, 1); blocks(); far_[1] = far_[0];
+    char far_[65536]; __asm__ volatile("" :: "r"(far_) : "memory");  // the whole array is on the stack
+    atomic_store(&PAGE->held, 1); blocks(); __asm__ volatile("" :: "r"(far_) : "memory");
 }
 static void on_blocks(int s) { atomic_store(&PAGE->held, 1); blocks(); on_ordinary(s); }
 static void on_plain(int s) { (void)s; }
@@ -222,6 +236,10 @@ static void *waiter(void *arg) {
     s->err = errno; atomic_store(&s->done, 1);
     if (stays) UNTIL(atomic_load(&calls));  // no other thread can take the call
     return NULL;
+}
+static void *leaver(void *p) {
+    if (!sigsetjmp(back, 0)) { waiter(&PAGE->slot[0]); CHECK(0); }
+    traced(3); waiter(&PAGE->slot[1]); return p;
 }
 static void asleep(struct slot *s) {
     UNTIL(atomic_load(&s->port));
@@ -302,14 +320,15 @@ static void *sender(void *p) {
     asleep(&PAGE->slot[0]); asleep(&PAGE->slot[1]); CHECK(!kill(getpid(), number)); if (leaves) { CHECK(!kill(getpid(), SIGUSR2)); UNTIL(atomic_load(&PAGE->slot[1].done)); } if (all_block) atomic_store(&PAGE->held, 1); for (;;) pause(); return p;
 }
 // A third thread for the whole run, asleep in the kernel or busy with calls. It blocks the signal.
-static int ends_child, takes_child;
+static int ends_child, takes_child; static atomic_int quiet;
 static void *aside(void *busy) {
     sigset_t m; sigfillset(&m); if (pthread_sigmask(SIG_BLOCK, &m, NULL)) _exit(91);
     atomic_store(&PAGE->slot[3].port, (int)pthread_mach_thread_np(pthread_self()));
     // In the "_wake_" case child 2 ends between two of these calls.
     if (busy && ends_child) { UNTIL(atomic_load(&PAGE->slot[1].saved)); go(1); atomic_store(&PAGE->asleep, 1); }
     if (takes_child) block(SIG_UNBLOCK, SIGCHLD);
-    if (busy) for (;;) traced(1);
+    if (busy) while (!takes_child || !atomic_load(&PAGE->slot[0].done)) traced(1);
+    atomic_store(&quiet, 1);
     semaphore_wait(rest); return NULL;
 }
 // The native side of `blocked_two_alrm`: children 3 and 4 end one after the other, then the alarm comes.
@@ -516,31 +535,26 @@ int main(int argc, char **argv) {
         say("routed: waits both threads had a call=%d\n", by[0] + by[1] == 3);
     } else if (IS("one_returned") || IS("one_left") || IS("one_open") || IS("one_needs") || IS("one_needs_alt")) {
         // One waiting thread, whose SIGCHLD handler is open, beside this one. This one's SIGUSR1 handler has returned, was
-        // left by siglongjmp, or is open. It then makes a read that ends only after the SIGCHLD handler has gone on, or in the
+        // left by siglongjmp, or is open. It then makes a close that ends only after the SIGCHLD handler has gone on, or in the
         // "needs" cases makes no call. "alt": that handler runs on a stack above the normal one.
         int alt = IS("one_needs_alt"), open_ = IS("one_open"); needs = alt ? 2 : IS("one_needs");
-        CHECK(!pipe(gate)); other_ = pthread_mach_thread_np(pthread_self()); start(11, 0, 1); install(on_beside, 0); act(SIGUSR2, on_plain, 0);
+        other_ = pthread_mach_thread_np(pthread_self()); start(11, 0, 1); if (!needs) connection(); install(on_beside, 0); act(SIGUSR2, on_plain, 0);
         if (alt) {
             char here, *high = mmap((void *)0x7200000000, 65536, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
             CHECK(high != MAP_FAILED && high > &here); stack_t on = {.ss_sp = high, .ss_size = 65536}; CHECK(!sigaltstack(&on, NULL));
         }
         act(SIGUSR1, needs ? on_needed : open_ ? on_blocks : IS("one_left") ? on_leave : on_ordinary, SA_RESTART | (alt ? SA_ONSTACK : 0));
-        // The end of this process is no call of its own: SIGCHLD is blocked in every thread by then.
-        pid_t releaser = fork(); CHECK(releaser >= 0);
-        if (!releaser) { CHILD_UNTIL(atomic_load(&PAGE->answered)); if (write(gate[1], "g", 1) != 1) _exit(1); _exit(0); }
         t[0] = park(0, kid[0]); mask_child(SIG_BLOCK);
         // No mask is saved: natively siglongjmp would set it for the waiting thread too, which then blocks SIGCHLD.
         if (!sigsetjmp(back, 0)) { CHECK(!raise(SIGUSR1)); CHECK(!IS("one_left")); }
         if (!needs && !open_) deep();
-        answer(t[0], 0); atomic_store(&PAGE->answered, 1); int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st);
-        say("routed: waits ordinary=%d\n", atomic_load(&ordinary)); show_first();
+        answer(t[0], 0); say("routed: waits ordinary=%d\n", atomic_load(&ordinary)); show_first();
     } else if (IS("child_left")) {
-        // The SIGCHLD handler for child 2 leaves this thread's wait for child 1 by siglongjmp. The thread then makes other
-        // calls, and waits for child 1 again.
-        start(11, 0, 0); start(12, 0, 0); install(on_child_leave, 0); pid_t releaser = fork(); CHECK(releaser >= 0);
-        if (!releaser) { CHILD_UNTIL(atomic_load(routed ? &PAGE->slot[0].saved : &PAGE->slot[0].port)); go(1); CHILD_UNTIL(atomic_load(&PAGE->answered)); _exit(0); }
-        if (!sigsetjmp(back, 0)) { PAGE->slot[0].want = kid[0]; waiter(&PAGE->slot[0]); CHECK(0); }
-        traced(3); collect(1); go(0); collect(0); atomic_store(&PAGE->answered, 1); int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st); show_calls();
+        // The SIGCHLD handler for child 2 leaves its thread's wait for child 1 by siglongjmp. That thread then makes other calls,
+        // and waits for child 1 again. This thread's calls come between the first wait and the end of child 2.
+        start(11, 0, 0); start(12, 0, 0); install(on_child_leave, 0); PAGE->slot[0].want = PAGE->slot[1].want = kid[0];
+        CHECK(!pthread_create(&t[0], NULL, leaver, NULL)); asleep(&PAGE->slot[0]); mask_child(SIG_BLOCK); traced(5); go(1);
+        UNTIL(atomic_load(&calls)); asleep(&PAGE->slot[1]); go(0); answer(t[0], 1); collect(1); show_calls();
     } else if (IS("one_wait_sigwait")) {
         // One wait at a time, of the first thread, beside a thread that makes calls. Every thread blocks SIGUSR1, which comes when
         // child 1 has ended and before the wait's answer. The first thread takes it with sigwait, and waits again.
@@ -550,6 +564,7 @@ int main(int argc, char **argv) {
         // The other thread takes SIGCHLD, so this one's time is known when SIGUSR1 comes.
         block(SIG_BLOCK, SIGCHLD); if (!routed) { atomic_store(&PAGE->held, 1); CHECK(!kill(getpid(), SIGUSR1)); }
         PAGE->slot[0].want = kid[0]; waiter(&PAGE->slot[0]); shown(&PAGE->slot[0]);
+        UNTIL(atomic_load(&quiet));  // only this thread makes calls from here on
         sigset_t m; sigemptyset(&m); sigaddset(&m, SIGUSR1); int got = 0; CHECK(!sigwait(&m, &got)); say("routed: waits sigwait=%d\n", got);
         PAGE->slot[1].want = kid[1]; waiter(&PAGE->slot[1]); shown(&PAGE->slot[1]);
         int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st);
