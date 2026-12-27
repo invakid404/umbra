@@ -4611,18 +4611,120 @@ pub(super) mod routed {
     /// only the handler goes on.
     #[test]
     fn routed_park_call_waits() {
-        peer_case(|b, p| {
-            b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
-            packet(p, &context(4096));
-            let end = b.stop(0, "T05thread:8;".into(), false);
-            let s = &b.sessions[0];
-            assert!(
-                end.is_ok() && s.parked.len() == 1 && s.pending.is_empty() && b.events.is_empty(),
-                "the call was dispatched beside the handler: {end:?}"
-            );
-            wire(p, "g;thread:8; vCont;c:7");
-        });
+        let mut wrong = Vec::new();
+        for before in BEFORE {
+            peer_case(|b, p| {
+                earlier(b, p, before);
+                b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                packet(p, &context(4096));
+                let end = b.stop(0, "T05thread:8;".into(), false);
+                let s = &b.sessions[0];
+                if end.is_err()
+                    || s.parked.len() != 1
+                    || !s.pending.is_empty()
+                    || !b.events.is_empty()
+                {
+                    wrong.push(format!("{before:?}: {end:?}"));
+                    return;
+                }
+                wire(p, "g;thread:8; vCont;c:7");
+            });
+        }
+        assert!(
+            wrong.is_empty(),
+            "the call was dispatched beside the handler: {wrong:#?}"
+        );
         eprintln!("\nrouted: routed_park_call_waits verified");
+    }
+    const BEFORE: [&str; 3] = ["", "a signal at the wait", "a signal, then exec"];
+    /// What came before the only wait there is now, of thread 7: an ordinary signal at that
+    /// wait, or at a wait of the program that ran in this process before.
+    fn earlier(b: &mut MacosTraceBackend, p: &mut std::net::TcpStream, before: &str) {
+        if before.is_empty() {
+            return;
+        }
+        let waiter = tid(7, 1);
+        b.sessions[0].id.0.native_id = (i32::MAX - 2) as u64;
+        b.sessions[0].news.begun.insert(waiter);
+        packet(p, &context(4096));
+        b.stop(0, "T1ethread:7;".into(), false).unwrap();
+        wire(p, "g;thread:7; vCont;S1e:7");
+        let s = &mut b.sessions[0];
+        s.frame = None;
+        if before.ends_with("exec") {
+            s.forget();
+        }
+        let wait = park::Wait {
+            wanted: 42,
+            call: [4096, 7, 42, 0, 0, 0],
+            ..Default::default()
+        };
+        s.parked.insert(waiter, wait);
+    }
+    /// One thread waits, and its SIGCHLD handler is open. Thread 8 is inside its own handler. It
+    /// stays held, as on master: it could take something that the SIGCHLD handler needs, and
+    /// then come to a call. `before`: the wait had an ordinary signal, or another program ran.
+    #[test]
+    fn routed_park_handler_alone() {
+        let inside = trampoline();
+        let mut wrong = Vec::new();
+        for before in BEFORE {
+            peer_case(|b, p| {
+                let waiter = tid(7, 1);
+                earlier(b, p, before);
+                let s = &mut b.sessions[0];
+                s.stopped = true;
+                s.parked.get_mut(&waiter).unwrap().handler_sp = Some(64);
+                s.handler_starts(tid(8, 1), None);
+                actions(p);
+                let mut regs = rsp::unhex(&context(8192)).unwrap();
+                regs[30 * 8..][..8].copy_from_slice(&inside.to_le_bytes());
+                packet(p, &rsp::hex(&regs));
+                let list = s.run_packet(None).unwrap().unwrap();
+                eprintln!("routed: one wait, before: {before:?}: {list}");
+                if list != "vCont;c:7" {
+                    wrong.push(format!("{before:?}: {list}"));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "thread 8 runs beside it: {wrong:#?}");
+        eprintln!("\nrouted: routed_park_handler_alone verified");
+    }
+    /// Threads 7 and 9 wait, and the SIGCHLD handler of 7 is open. Thread 8 is in a handler that
+    /// keeps its way back outside the chain of frame records, so the chain ends in it. That does
+    /// not show that the handler is over: the run ends and names the thread and the cause.
+    #[test]
+    fn routed_park_handler_hidden() {
+        let memory = [0u64, 8192, 0, 8192];
+        let place = |word: usize| memory[word..].as_ptr() as u64;
+        peer_case(|b, p| {
+            let registers = |sp: u64, fp: u64| {
+                let mut all = rsp::unhex(&context(8192)).unwrap();
+                for (register, value) in [(29, fp), (30, 8192), (31, sp)] {
+                    all[register * 8..][..8].copy_from_slice(&value.to_le_bytes());
+                }
+                rsp::hex(&all)
+            };
+            b.sessions[0].task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            packet(p, &registers(place(2) - 16, place(2)));
+            b.stop(0, "T1ethread:8;".into(), false).unwrap();
+            wire(p, "g;thread:8;");
+            let s = &mut b.sessions[0];
+            s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+            s.parked.insert(tid(9, 1), park::Wait::default());
+            packet(p, "m7,8,9");
+            packet(p, "l");
+            packet(p, &registers(place(0) - 4096, place(0)));
+            let end = s.sibling_actions(None);
+            assert!(
+                end.as_ref().is_err_and(|e| {
+                    let e = e.to_string();
+                    e.contains("cannot tell whether thread 8 is in a signal handler")
+                }),
+                "thread 8 is held with no reason: {end:?}"
+            );
+        });
+        eprintln!("\nrouted: routed_park_handler_hidden verified");
     }
     /// Several threads have waited, and thread 8's frames do not tell whether its handler is
     /// open: it runs, or its wait was made there. The run ends and names the thread.

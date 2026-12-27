@@ -132,13 +132,17 @@ static void on_twice(int s, siginfo_t *i, void *c) {
 }
 static void on_second(int s) { atomic_store(&begun, 1); UNTIL(atomic_load(&calls) >= 2); on_release(s); }
 // Here the ordinary handler is the first one, and ends only after the other thread's SIGCHLD call has begun.
-static void on_first(int s) { atomic_store(&PAGE->answered, 1); UNTIL(atomic_load(&calls)); on_release(s); }
+__attribute__((used)) static void on_first(int s) { atomic_store(&PAGE->answered, 1); UNTIL(atomic_load(&calls)); on_release(s); }
 // Here it makes a wait of its own for child 4, which ends before or after that wait begins.
 static int before_;
 static void on_own(int s) {
     int e = errno; struct slot *w = &PAGE->slot[2]; w->status = -1;
     if (before_) { atomic_store(&PAGE->answered, 1); UNTIL(ended(kid[3])); }
     atomic_store(&w->port, (int)pthread_mach_thread_np(pthread_self())); w->got = wait_call(kid[3], &w->status, 0, NULL); on_release(s); errno = e;
+}
+// The same handler, whose return address is not in the chain of frame records: that chain ends in the handler.
+__attribute__((naked)) static void on_hidden(int s) {
+    __asm__("sub sp, sp, #32\n stp x29, x30, [sp, #16]\n mov x29, #0\n bl _on_first\n ldp x29, x30, [sp, #16]\n add sp, sp, #32\n ret");
 }
 // The first call ends only after the second one, on another waiting thread, has begun.
 static pthread_t first, initial;
@@ -179,6 +183,22 @@ static __attribute__((noinline)) void deep(void) {
 }
 static void on_blocks(int s) { atomic_store(&PAGE->held, 1); blocks(); on_ordinary(s); }
 static void on_plain(int s) { (void)s; }
+static atomic_int again_; static void on_again(int s) { (void)s; atomic_store(&again_, 1); }
+// Both handlers need this flag for a moment, and the ordinary one makes a call while it has it. The SIGCHLD handler asks
+// for it once the other thread is held, or natively once that one has had it.
+static atomic_int flag_;
+static void on_wants(int s, siginfo_t *i, void *c) {
+    int n = atomic_load(&calls); on_child(s, i, c); if (n) return;
+    atomic_store(&PAGE->idle, 1);
+    UNTIL(({ thread_basic_info_data_t b; mach_msg_type_number_t k = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(other_, THREAD_BASIC_INFO, (thread_info_t)&b, &k)) _exit(91);
+        routed ? b.suspend_count : atomic_load(&entering); }));
+    UNTIL(!atomic_exchange(&flag_, 1)); atomic_store(&flag_, 0);
+}
+static void on_takes(int s) {
+    atomic_store(&PAGE->held, 1); UNTIL(atomic_load(&PAGE->idle)); UNTIL(!atomic_exchange(&flag_, 1));
+    atomic_store(&entering, 1); traced(1); atomic_store(&flag_, 0); on_ordinary(s);
+}
 // The SIGCHLD handler needs this one to end. "alt": another handler ran inside it and has returned.
 static void on_needed(int s) {
     if (needs > 1 && kill(getpid(), SIGUSR2)) _exit(91);
@@ -499,10 +519,10 @@ int main(int argc, char **argv) {
     } else if (!strncmp(c, "cross", 5)) {
         // Two waiting threads. The first alone can take SIGCHLD, and this one SIGUSR1. The SIGCHLD handler does not return
         // before the SIGUSR1 handler has run, which in the call case makes a call of its own first. The call is for child 3, or in the ready case for the first thread's own child.
-        // "nested": it also needs a second SIGCHLD call, inside the first. "first": the SIGUSR1 handler begins before the call.
+        // "nested": it also needs a second SIGCHLD call, inside the first. "first": the SIGUSR1 handler begins before the call. "hidden": the same, and its frames do not show that it is open.
         // "own": it waits for child 4, which has ended "before" or ends "after". "owed": then the first thread's own child has ended, and child 4's call is still owed.
-        int inner_ = !strncmp(c, "cross_own_", 10), owed = !!strstr(c, "_owed"), own = IS("cross_ready") || owed, first_one = IS("cross_first"), twice = IS("cross_nested"); before_ = !!strstr(c, "_before");
-        pid_t self = getpid(); act(SIGUSR1, inner_ ? on_own : twice ? on_second : first_one ? on_first : IS("cross_call") ? on_call : on_release, SA_RESTART); if (twice) install(on_twice, SA_NODEFER); else install(on_cross, 0);
+        int inner_ = !strncmp(c, "cross_own_", 10), owed = !!strstr(c, "_owed"), own = IS("cross_ready") || owed, first_one = IS("cross_first") || IS("cross_hidden"), twice = IS("cross_nested"); before_ = !!strstr(c, "_before");
+        pid_t self = getpid(); act(SIGUSR1, inner_ ? on_own : twice ? on_second : IS("cross_hidden") ? on_hidden : first_one ? on_first : IS("cross_call") ? on_call : on_release, SA_RESTART); if (twice) install(on_twice, SA_NODEFER); else install(on_cross, 0);
         int fourth = inner_ && before_ && !owed;  // child 4's end is itself the call that the SIGUSR1 handler meets
         start(11, 0, !own); start(12, 0, 1); start(13, 0, own || fourth); if (inner_) start(14, 0, 0); block(SIG_BLOCK, SIGUSR1); pid_t releaser = fork(); CHECK(releaser >= 0);
         if (!releaser) {
@@ -533,18 +553,26 @@ int main(int argc, char **argv) {
         UNTIL(atomic_load(&turn) >= 2); if (!own) { collect(2); collect(3); }
         int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st);
         say("routed: waits both threads had a call=%d\n", by[0] + by[1] == 3);
-    } else if (IS("one_returned") || IS("one_left") || IS("one_open") || IS("one_needs") || IS("one_needs_alt")) {
+    } else if (IS("one_returned") || IS("one_left") || IS("one_open") || IS("one_needs") || IS("one_needs_alt") || IS("one_flag") || !strncmp(c, "one_again", 9)) {
         // One waiting thread, whose SIGCHLD handler is open, beside this one. This one's SIGUSR1 handler has returned, was
         // left by siglongjmp, or is open. It then makes a close that ends only after the SIGCHLD handler has gone on, or in the
         // "needs" cases makes no call. "alt": that handler runs on a stack above the normal one.
-        int alt = IS("one_needs_alt"), open_ = IS("one_open"); needs = alt ? 2 : IS("one_needs");
-        other_ = pthread_mach_thread_np(pthread_self()); start(11, 0, 1); if (!needs) connection(); install(on_beside, 0); act(SIGUSR2, on_plain, 0);
+        // "flag": see on_wants. "again": the order of "open", after an ordinary signal at the same wait, or with "exec" at a wait
+        // of the program that ran in this process before.
+        int alt = IS("one_needs_alt"), again = !strncmp(c, "one_again", 9), flag = IS("one_flag"), open_ = IS("one_open") || again || flag;
+        if (IS("one_again_exec") && argc < 5) {
+            start(11, 0, 1); act(SIGUSR2, on_again, SA_RESTART); t[0] = park(0, kid[0]);
+            CHECK(!pthread_kill(t[0], SIGUSR2)); UNTIL(atomic_load(&again_)); atomic_store(&PAGE->held, 1); CHECK(!pthread_join(t[0], NULL));
+            CHECK(PAGE->slot[0].got == kid[0]); execl(argv[0], argv[0], mode, c, argv[3], "after", NULL); CHECK(0);
+        }
+        needs = alt ? 2 : IS("one_needs");
+        other_ = pthread_mach_thread_np(pthread_self()); start(11, 0, 1); if (!needs && !flag) connection(); install(flag ? on_wants : on_beside, 0); act(SIGUSR2, again ? on_again : on_plain, again ? SA_RESTART : 0);
         if (alt) {
             char here, *high = mmap((void *)0x7200000000, 65536, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
             CHECK(high != MAP_FAILED && high > &here); stack_t on = {.ss_sp = high, .ss_size = 65536}; CHECK(!sigaltstack(&on, NULL));
         }
-        act(SIGUSR1, needs ? on_needed : open_ ? on_blocks : IS("one_left") ? on_leave : on_ordinary, SA_RESTART | (alt ? SA_ONSTACK : 0));
-        t[0] = park(0, kid[0]); mask_child(SIG_BLOCK);
+        act(SIGUSR1, needs ? on_needed : flag ? on_takes : open_ ? on_blocks : IS("one_left") ? on_leave : on_ordinary, SA_RESTART | (alt ? SA_ONSTACK : 0));
+        t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); if (IS("one_again")) { CHECK(!pthread_kill(t[0], SIGUSR2)); UNTIL(atomic_load(&again_)); }
         // No mask is saved: natively siglongjmp would set it for the waiting thread too, which then blocks SIGCHLD.
         if (!sigsetjmp(back, 0)) { CHECK(!raise(SIGUSR1)); CHECK(!IS("one_left")); }
         if (!needs && !open_) deep();

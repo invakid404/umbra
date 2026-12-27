@@ -20950,6 +20950,25 @@ const GAP: [&str; 2] = [
 ];
 #[cfg(feature = "test-routed-park")]
 fn signal_lost(case: &str, [point, reason]: [&str; 2]) {
+    let log = run_ends(case, &[reason]);
+    let mark = format!("routed: check point {point}");
+    assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    eprintln!("\nrouted: routed_waits_{case} verified");
+}
+/// Two threads wait, and one of them runs an ordinary handler whose frames do not show that it
+/// is open. The other one's SIGCHLD handler needs it. The run ends instead of holding it for ever.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_cross_hidden() {
+    run_ends(
+        "cross_hidden",
+        &["park: cannot tell whether thread", "is in a signal handler"],
+    );
+    eprintln!("\nrouted: routed_waits_cross_hidden verified");
+}
+/// The run gives no answer and says why. Returns what it printed.
+#[cfg(feature = "test-routed-park")]
+fn run_ends(case: &str, reasons: &[&str]) -> String {
     let (host, port) = fixture().expect("routed waits need the NFS fixture");
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
@@ -20959,15 +20978,15 @@ fn signal_lost(case: &str, [point, reason]: [&str; 2]) {
     for line in log.lines() {
         eprintln!("routed: {line}");
     }
-    let mark = format!("routed: check point {point}");
-    assert_eq!(log.matches(&mark).count(), 1, "{mark}");
-    assert!(log.contains(reason), "{reason}");
+    for reason in reasons {
+        assert!(log.contains(reason), "{reason}");
+    }
     assert!(!log.contains("routed: waits "), "no answer may follow");
     assert_ne!(run.status, Some(0));
     assert_workspace_pristine(&run);
     assert_host_write_root_empty(&run);
     assert_no_nfs_mount(&host, port, &[root], "after");
-    eprintln!("\nrouted: routed_waits_{case} verified");
+    run.stderr.clone()
 }
 #[cfg(feature = "test-routed-park")]
 macro_rules! waits_tests {
@@ -21075,6 +21094,9 @@ waits_tests! {
     routed_waits_one_returned: "one_returned", None;
     routed_waits_one_left: "one_left", None;
     routed_waits_one_open: "one_open", None;
+    routed_waits_one_flag: "one_flag", None;
+    routed_waits_one_again: "one_again", None;
+    routed_waits_one_again_exec: "one_again_exec", None;
     routed_waits_one_needs: "one_needs", None;
     routed_waits_one_needs_alt: "one_needs_alt", None;
     routed_waits_child_left: "child_left", None;
