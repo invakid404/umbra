@@ -655,8 +655,8 @@ The M1 mechanisms named in the tracker spec are all present:
     through termination and receive explicit bounded emergency finalization
     on drop, with its results merged into their original failure reports.
     - It consumes buffered replies without blocking. A stop of any signal
-      answers the outstanding resume; an already stopped session sends `k`
-      without an interrupt. When teardown sends its own interrupt, it can drain
+      answers the outstanding resume; an already stopped session needs no
+      interrupt before `k`, unless the step below gets no stop back. When teardown sends its own interrupt, it can drain
       one extra stop after `k` even if the first reply was `T11`. When it
       inherits an interrupt across a queued stop, it can drain one extra stop
       only if the interrupt is still outstanding. A buffered `T11` before `k`
@@ -667,9 +667,11 @@ The M1 mechanisms named in the tracker spec are all present:
       a zombie under launchd. A parent gets such a `SIGCHLD` when its children are ended
       first. The thread's PC goes to one of the session's own breakpoints, and only that
       thread continues: it reports one waiting signal at a time and runs no instruction
-      of the program. At the breakpoint `k` follows. The step is skipped while an
-      interrupt is unanswered, because its `SIGSTOP` can wait for another thread, and
-      without a register list or an own breakpoint. A signal that comes after the step can
+      of the program. At the breakpoint `k` follows. The step is skipped after an
+      interrupt whose own `T11` has not come, because its `SIGSTOP` can wait for another
+      thread, and after any interrupt that teardown sends itself. It is also skipped while
+      an attach is pending, if the stop names no thread, and without a register list or an
+      own breakpoint. A signal that waits when the step is skipped, or comes after it, can
       still hold the program.
     - It waits on a fail-closed barrier until the tracee has passed its exit
       accounting.
@@ -1234,7 +1236,8 @@ until one can run it or every one was asked.
 If all threads are parked, the recorded exit of an unnamed child starts
 this delivery without waiting for a signal stop, also when the last thread began
 its wait after the exit was read. During the queries only one
-thread resumes. A traced call from the handler still ends the run. The default
+thread resumes. A traced call from the handler still ends the run, unless a long
+jump has left the handler (see below). The default
 action needs no handler.
 
 When a saved owner wakes or a sibling waits first for the completed child,
@@ -1262,8 +1265,8 @@ At the signal stop the backend releases the port reference, restores the
 wait registers and forwards the requested signal. If the signal stop is missing,
 the run stops before giving the program an answer. If the handler hits
 a syscall entry breakpoint while the wait is pending, the platform
-refuses before dispatch. This includes a nested call to the same `wait4`
-stub. Only a trap at the saved entry with the original stack pointer
+refuses before dispatch, unless a long jump has left the handler. This includes a
+nested call to the same `wait4` stub. Only a trap at the saved entry with the original stack pointer
 lets the outer wait proceed to its return gate.
 A second `SIGCHLD` on the handler's own thread nests, as natively. One on a running
 sibling begins that thread's own call beside the open one. One on a thread that is held
@@ -1318,7 +1321,9 @@ the run with its number:
   interrupted. Only the present state counts, not an earlier wait, signal or program in
   the process. A thread in another handler could take something that the `SIGCHLD` handler
   needs, or make a call whose return window holds that handler. So it stays held, and its
-  call waits at the armed entry.
+  call waits at the armed entry. One exception, from source: an ordinary signal that stops
+  a held thread which does not wait goes to it with the next resume. That thread then runs
+  too until the next stop, and the limit below starts again.
 - **The limit for that.** A `SIGCHLD` handler that itself needs a held thread cannot
   return (#242). When it has run alone for five seconds, the backend looks at the held
   threads once. If one stands at a traced call, or is inside a handler of its own, or its
@@ -1773,7 +1778,8 @@ interrupt. The stop phase has 250 ms; termination and native
 identity/reap confirmation have at most 1250 ms, within the original absolute
 1.5 s deadline. Taking off waiting signals (item 13) has at most 125 ms of the stop phase. Each of the two reaps retains its 250 ms limit (at most 2 s per
 session). A buffered stop answering the outstanding resume, of any signal,
-or an already consumed stop with no subsequent resume, skips the interrupt.
+or an already consumed stop with no subsequent resume, skips the interrupt. It is still
+sent if taking off the waiting signals gets no stop back in its time.
 Both internal resume methods retain this stopped state when their current request
 consumed a validated stop frame but acknowledgement or body decoding then failed.
 The original error still propagates. Stop evidence requires an extended stop
@@ -1786,8 +1792,8 @@ The scripted-peer method matrices cover both acknowledgement modes and verify
 teardown protocol as well as stopped state. For decoded replies, both internal
 resume methods confirm stopped state only for an extended stop header with two
 ASCII hexadecimal signal digits or a short stop reply with exactly two such
-digits and no suffix. A valid short reply retains the original method error and
-kill-only teardown. Other decoded replies leave stopped state false. A malformed
+digits and no suffix. A valid short reply retains the original method error, and
+teardown needs no interrupt. Other decoded replies leave stopped state false. A malformed
 extended header returns a bounded I/O error and teardown confirms a stop by
 interrupting before kill. A valid header preserves the stopped state even when
 its field list is invalid. The four stop-header regressions run by exact name in
@@ -1837,7 +1843,8 @@ twin and interposer cache roots when `Options.twin_cache` is absent.
 The timeout path is still reachable, by a debugserver that is hung (not just
 stopped, which the SIGCONT handles) or already dead. It is also reached now and then
 when a breakpoint answers before teardown's own interrupt does: `k` then does not end
-the program in time. The tests pin these cases:
+the program in time. A signal that waits when the step in item 13 is skipped, or comes
+after it, can have the same result. The tests pin these cases:
 - a live child whose root has exited now confirms without a warning;
 - a stopped debugserver is continued and confirms before the tracer kill;
 - a dead debugserver takes the timeout path, and the post-kill result must

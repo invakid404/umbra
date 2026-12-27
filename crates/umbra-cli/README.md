@@ -215,8 +215,10 @@ still running. The wait stays parked afterward. If a `SIGCHLD` handler on a
 parked thread makes a traced call, even to the same `wait4` stub, the run stops
 before the wait answer. Meanwhile the threads that are in no handler stay held, so a
 handler that waits for one of them does not return (#242). If no other thread has an
-unfinished wait, threads in other handlers stay held too. After five seconds the run then
-ends with a reason if a held thread is at a traced call or in a handler. A slow handler
+unfinished wait, threads in other handlers stay held too, but a thread that takes an
+ordinary signal then runs until the next stop. When the handler has run alone for five
+seconds, the run ends with a reason if a held thread is at a traced call, or is or may be
+in a handler. A slow handler
 beside such a thread ends the run in the same way. These are temporary limitations tracked
 by #284 and its signal-progress follow-ups, not full native signal parity.
 Ctrl-C role protection and foreground SIGINT delivery remain slice 2 of #284;

@@ -248,9 +248,9 @@ handler the child's PID, code, status and user. For `SIGCHLD`, the platform
 refuses before answering if restart is off or the handler makes a traced call,
 including a nested call to the same `wait4` stub. While a waiting thread runs its
 `SIGCHLD` handler, threads with handlers of their own can run beside it, but only while
-another thread's wait is unfinished. Other siblings stay held, and the platform ends the
-run if a handler that runs alone passes its limit while a held thread is at a call or in
-a handler (#242). Several callers can be parked at once. Another `SIGCHLD`
+another thread's wait is unfinished, or from an ordinary signal to such a thread until the
+next stop. Other siblings stay held, and the platform ends the run if a handler that runs
+alone passes its limit while a held thread is at a call, or is or may be in a handler (#242). Several callers can be parked at once. Another `SIGCHLD`
 during the handler nests on the handler's own thread; a second eligible waiter can also
 start its own handler before the first returns; otherwise the call may follow. An
 ordinary signal that a parked thread takes while it is held is also delivered by the
