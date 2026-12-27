@@ -662,17 +662,27 @@ The M1 mechanisms named in the tracker spec are all present:
       only if the interrupt is still outstanding. A buffered `T11` before `k`
       spends that allowance, as does a repeat consumed during a register read.
       Unsolicited and duplicate buffered stops still fail before `k`.
-    - Before `k` it takes off the signals that wait for the stopped thread (#633). In a
-      program with several threads, `k` alone then left the program held, and it became
-      a zombie under launchd. A parent gets such a `SIGCHLD` when its children are ended
-      first. The thread's PC goes to one of the session's own breakpoints, and only that
-      thread continues: it reports one waiting signal at a time and runs no instruction
-      of the program. At the breakpoint `k` follows. The step is skipped after an
-      interrupt whose own `T11` has not come, because its `SIGSTOP` can wait for another
-      thread, and after any interrupt that teardown sends itself. It is also skipped while
-      an attach is pending, if the stop names no thread, and without a register list or an
-      own breakpoint. A signal that waits when the step is skipped, or comes after it, can
-      still hold the program.
+    - Before `k` it tries to take off the signals that wait for the stopped thread (#633).
+      In a program with several threads, `k` alone then left the program held, and it
+      became a zombie under launchd. A parent gets such a `SIGCHLD` when its children are
+      ended first. The thread's PC goes to one of the session's own breakpoints, and only
+      that thread continues: it reports one waiting signal at a time and runs no
+      instruction of the program. After its own `T05`, `k` follows.
+      The step is skipped:
+      - if an interrupt was outstanding when teardown began, also if its `T11` is read
+        later, and when teardown has to interrupt the program itself;
+      - while an attach is pending, or if the stop names no thread;
+      - without a register list, or without a breakpoint of the session that the
+        program's memory holds at that moment;
+      - at a stop for `exec`, and until the handling of one has cleared the old image's
+        breakpoints.
+
+      A refused register write, another thread's stop or the limit cuts it short. The
+      limit is 125 ms, or less if the stop phase ends earlier. As long as the resume has
+      not gone out, the program is still stopped, so `k` follows whatever went wrong. If
+      the resume went out and no stop came, teardown interrupts the program. A signal that
+      waits when the step is skipped or cut short, or that comes after it, can still hold
+      the program.
     - It waits on a fail-closed barrier until the tracee has passed its exit
       accounting.
     - It kills and reaps debugserver (`Rsp::kill_tracer`, `Rsp::reap_tracer`)
@@ -1318,32 +1328,41 @@ the run with its number:
   one's is open.
 - **With no other unfinished wait**, the thread in its `SIGCHLD` handler runs alone. An
   unfinished wait is one that is parked, or one that a handler of its own thread has
-  interrupted. Only the present state counts, not an earlier wait, signal or program in
+  interrupted. After that handler it counts only while its thread stands at the wait's
+  entry, about to start again. A wait that was answered, or whose thread has ended, does
+  not count. One that the handler ends with `EINTR` counts only while the handler is seen
+  to be open. Only the present state counts, not an earlier wait, signal or program in
   the process. A thread in another handler could take something that the `SIGCHLD` handler
   needs, or make a call whose return window holds that handler. So it stays held, and its
   call waits at the armed entry. One exception, from source: an ordinary signal that stops
   a held thread which does not wait goes to it with the next resume. That thread then runs
   too until the next stop, and the limit below starts again.
 - **The limit for that.** A `SIGCHLD` handler that itself needs a held thread cannot
-  return (#242). When it has run alone for five seconds, the backend looks at the held
-  threads once. If one stands at a traced call, or is inside a handler of its own, or its
+  return (#242). When it has run alone for five seconds, the backend looks at the threads
+  once. If a held one stands at a traced call, or is inside a handler of its own, or its
   frames do not tell, the run ends. The reason names both threads, where the held one
-  stands and the limit. A handler that is only slow ends the run in the same way beside
-  such a thread. If every held thread is elsewhere, nothing ends the run, and a handler
-  that needs one of them hangs.
+  stands and the limit. It also says whether the `SIGCHLD` handler did not return, was
+  left for an outer handler, or may have returned because the thread's frames do not tell.
+  A handler that is only slow ends the run in the same way beside such a thread. If every
+  held thread is elsewhere, nothing ends the run, and a handler that needs one of them
+  hangs. If the waiting thread left its handler by a long jump, there is no such end (see
+  below).
 - **Whether a handler is open.** Only threads that the backend sent to a handler are
   checked, from their registers and frames. An open handler has the signal trampoline's
   frame record, or the trampoline itself, in its chain, on whatever stack. It is over when
   the thread stands at the stack position again where the signal came, or when its chain
-  has no such record and still ends at the same first function. Anything else is not
-  known: a chain that ends earlier, a record that is not valid, or more than 512 frames.
-  With another unfinished wait the run then ends and names the thread and the cause. This
+  has no such record and still ends at the same first frame record. Anything else is not
+  known: a chain that ends earlier, a record that is not valid, or frames on more than
+  1024 memory pages, now or when the signal came. With another unfinished wait the run
+  then ends and names the thread and the cause. This
   can end a run although the handler has returned, if the program moves the thread to a
   stack with a first function of its own, as coroutines do.
 - **A long jump out of the `SIGCHLD` handler** leaves the wait for good. The backend sees
-  that at the thread's next different traced call, which then runs as any other. Until
-  then the held siblings can stay held (#242). If the thread is still inside an enclosing
-  handler, or its frames do not tell, that call ends the run.
+  that at the thread's next different traced call, which then runs as any other. If the
+  handler ran alone, the backend also sees it at the five-second limit: it interrupts the
+  process, drops the wait and lets every thread run. Until then the siblings stay held
+  (#242). With another unfinished wait only the call shows it. If the thread is still
+  inside an enclosing handler, or its frames do not tell, that call ends the run.
 - **A ready wait during a handler.** A wait
   that was ready before its thread went to the `SIGCHLD` handler is parked again for that
   time and keeps no return window. After the handler only a call that is known to be lost
