@@ -1771,7 +1771,7 @@ run's job, so a hangup, ^C, ^\ or `kill -pgid` reaches both.
 Ordered teardown obtains a stop before sending `k`. It reuses any outstanding
 interrupt. The stop phase has 250 ms; termination and native
 identity/reap confirmation have at most 1250 ms, within the original absolute
-1.5 s deadline. Each of the two reaps retains its 250 ms limit (at most 2 s per
+1.5 s deadline. Taking off waiting signals (item 13) has at most 125 ms of the stop phase. Each of the two reaps retains its 250 ms limit (at most 2 s per
 session). A buffered stop answering the outstanding resume, of any signal,
 or an already consumed stop with no subsequent resume, skips the interrupt.
 Both internal resume methods retain this stopped state when their current request
@@ -1828,14 +1828,16 @@ and runs one post-kill barrier inside the 250 ms tracer reap:
 Set `UMBRA_TEARDOWN_LOG` to log every session's teardown report (and any
 `task_terminate` result other than success), or
 `UMBRA_RSP_LOG` to log sent requests and received bytes to stderr. The second
-omits interrupts, acknowledgements and the teardown's `k`. Both are off
+omits interrupts, acknowledgements and the requests that teardown sends. Both are off
 when unset and enabled by any value. Ordered teardown always writes
 `tracee exit confirmed` to stderr when its barrier confirms. `UMBRA_DEBUGSERVER` overrides debugger
 discovery when `Options.debugserver` is absent; `HOME` supplies the default
 twin and interposer cache roots when `Options.twin_cache` is absent.
 
 The timeout path is still reachable, by a debugserver that is hung (not just
-stopped, which the SIGCONT handles) or already dead. The tests pin these cases:
+stopped, which the SIGCONT handles) or already dead. It is also reached now and then
+when a breakpoint answers before teardown's own interrupt does: `k` then does not end
+the program in time. The tests pin these cases:
 - a live child whose root has exited now confirms without a warning;
 - a stopped debugserver is continued and confirms before the tracer kill;
 - a dead debugserver takes the timeout path, and the post-kill result must
@@ -2136,7 +2138,7 @@ Every case that runs through `fixture_argv` (all but `dirfd-rename` and
 exits before its traced child, must additionally record a
 `TracerReportedExit` barrier outcome for that orphaned child.
 
-Five tests drive the teardown's paths directly. They are gated on
+Seven tests drive the teardown's paths directly. They are gated on
 `UMBRA_TEST_FIXTURE_PATH` alone, and print `SKIP` without it unless
 `UMBRA_INTEGRATION_REQUIRED` is set. Each re-runs itself in a child process
 that leads a fresh session, which keeps the abnormal paths out of launchd's
@@ -2149,9 +2151,10 @@ tracer was reaped and that no child of the test process remains.
 | `teardown_times_out_on_unresponsive_tracer` | debugserver stopped with `SIGSTOP` (#205 re-pin): `TracerContinued`, then a confirmed barrier, then `TracerKilled`; no warning, no timeout, under 1.5 s; `terminate` returns `Ok`; tracer and tracee both reaped; no launchd-parented zombie |
 | `teardown_reports_dead_tracer_without_waiting` | the root first proved running (`--spin`: `p_stat` SRUN and CPU time advancing), then debugserver killed (#205 reshape: a held root would be handed to launchd, R1); the timeout path runs in under 1 s, after a `KillSendFailed` or `ConnectionClosed` step; the warning precedes `TracerKilled`; exactly one post-kill step, `ConfirmedAfterTracerKill` or `UnconfirmedAfterTracerKill`, with `Err` in both cases, matching the tracee's end state as `terminate` returns; the root handed back and reaped (`TraceeReaped(true)`); no launchd-parented zombie |
 | `teardown_confirms_a_live_orphaned_child_without_warning` | `--mt-spawn` stopped at the root's `Exit`, with the traced child live; `terminate` returns `Ok`; no report timed out or remained unconfirmed; the child's barrier is confirmed before `TracerKilled` (`ReapedProven`, or `Zombie`); any recorded stop reply is followed directly by `KillSent` |
+| `teardown_takes_a_waiting_sigchld_first`, `teardown_takes_two_waiting_signals_first` | `--signal-threads` stopped at the second thread's file call, then `SIGCHLD`, or `SIGCHLD` and `SIGUSR1`, sent to it (#633); `terminate` returns `Ok`; one recorded stop reply for each signal; no timeout; tracer and tracee both reaped; no launchd-parented zombie |
 | `teardown_confirms_a_live_child_while_its_root_is_alive` | `--mt-spawn` stopped at the `Child` event; `terminate` returns `Ok`; both reports confirm with no warning |
 
-Each of the five also counts launchd-parented zombies of `umbra-test-child`
+Each of the seven also counts launchd-parented zombies of `umbra-test-child`
 started in its window, or at its recorded pids, and fails on any (#205). The
 count is the shared `tests/zombies/mod.rs`, which `tests/lifetime_signals.rs`
 uses too. A `ps` that fails is reported as an entry (no reading), so the case
