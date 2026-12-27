@@ -662,6 +662,15 @@ The M1 mechanisms named in the tracker spec are all present:
       only if the interrupt is still outstanding. A buffered `T11` before `k`
       spends that allowance, as does a repeat consumed during a register read.
       Unsolicited and duplicate buffered stops still fail before `k`.
+    - Before `k` it takes off the signals that wait for the stopped thread (#633). In a
+      program with several threads, `k` alone then left the program held, and it became
+      a zombie under launchd. A parent gets such a `SIGCHLD` when its children are ended
+      first. The thread's PC goes to one of the session's own breakpoints, and only that
+      thread continues: it reports one waiting signal at a time and runs no instruction
+      of the program. At the breakpoint `k` follows. The step is skipped while an
+      interrupt is unanswered, because its `SIGSTOP` can wait for another thread, and
+      without a register list or an own breakpoint. A signal that comes after the step can
+      still hold the program.
     - It waits on a fail-closed barrier until the tracee has passed its exit
       accounting.
     - It kills and reaps debugserver (`Rsp::kill_tracer`, `Rsp::reap_tracer`)
@@ -1710,6 +1719,8 @@ Termination then tears each session down in order, children first (#186):
   stopped debugserver never answers `k`, and a reaped one's pid may already
   name another process), recording `TracerContinued` when it was stopped
   (#205);
+- if it stands at a stop, take off the signals that wait for the stopped thread
+  (#633; item 13 above);
 - send RSP `k` to its debugserver;
 - wait for a barrier proving the tracee has passed its exit accounting:
   - a zombie with its attach-time start identity, under any parent but

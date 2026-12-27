@@ -252,8 +252,9 @@ another thread's wait is unfinished. Other siblings stay held, and the platform 
 run if a handler that runs alone passes its limit while a held thread is at a call or in
 a handler (#242). Several callers can be parked at once. Another `SIGCHLD`
 during the handler nests on the handler's own thread; a second eligible waiter can also
-start its own handler before the first returns; otherwise the call may follow. An ordinary signal that a parked thread takes while it is held is also
-delivered by the platform, without a token and without an event for the supervisor.
+start its own handler before the first returns; otherwise the call may follow. An
+ordinary signal that a parked thread takes while it is held is also delivered by the
+platform, without a token and without an event for the supervisor.
 Its handler can run beside another waiting thread's `SIGCHLD` handler. One moment
 remains in which such a signal can be lost; the
 [command README](../umbra-cli/README.md) says when the run ends for it and when
