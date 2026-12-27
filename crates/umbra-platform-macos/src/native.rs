@@ -10630,14 +10630,20 @@ mod tests {
         );
         let body = body_of("fn stop(&mut self");
         let (notification, rest) = body.split_once("if deliverable_signal(signal)").unwrap();
-        // A notification is absorbed in two places: for a sibling while the window's
-        // owner runs a handler, and for a parked wait of another child.
+        // A stop in the thread's own window comes before a branch that puts the signal off:
+        // it can be the SIGCHLD that this platform sent.
         let (_, notification) = notification
-            .split_once("if self.routed_group && s.in_child_handler() {")
-            .unwrap();
-        let (handler, notification) = notification
             .split_once("if s.pending.get(&thread).is_some_and(")
             .unwrap();
+        let (window, notification) = notification
+            .split_once("if self.routed_group && s.in_child_handler() {")
+            .unwrap();
+        assert!(window.contains("ReturnKind::AwaitChildSignal"));
+        assert_eq!(window.matches("continue_absorbed()").count(), 0);
+        // A notification is absorbed in two places: for a sibling while the window's
+        // owner runs a handler, and for a parked wait of another child.
+        let chosen = notification.find("if self.routed_group\n").unwrap();
+        let (handler, notification) = notification.split_at(chosen);
         let (gate, rest) = rest
             .split_once("if self.routed_group && s.parked.contains_key(&thread)")
             .unwrap();
@@ -10645,13 +10651,14 @@ mod tests {
         for path in [handler, notification, gate, other] {
             assert_eq!(path.matches("continue_absorbed()").count(), 1);
         }
-        // A parked thread's return, and any other stop while it runs its handler.
-        assert_eq!(owner.matches("continue_absorbed()").count(), 2);
+        // A parked thread's return, any other stop while it runs its handler, and a
+        // sibling's call that waits for that handler.
+        assert_eq!(owner.matches("continue_absorbed()").count(), 3);
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            6,
-            "a handler's sibling, other notifications, gate, parked owner and other stops must \
-             resume through `continue_absorbed`, which keeps an open window's freeze"
+            7,
+            "a handler's sibling, other notifications, gate, parked owner, a waiting call and \
+             other stops must resume through `continue_absorbed`, which keeps an open window's freeze"
         );
         // The end of a handler's first step does too, unless no window can be open.
         assert_eq!(body.matches("run_handler()").count(), 1);
