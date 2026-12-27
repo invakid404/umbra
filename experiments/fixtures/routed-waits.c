@@ -183,7 +183,8 @@ static __attribute__((noinline)) void deep(void) {
 }
 static void on_blocks(int s) { atomic_store(&PAGE->held, 1); blocks(); on_ordinary(s); }
 static void on_plain(int s) { (void)s; }
-static atomic_int again_; static void on_again(int s) { (void)s; atomic_store(&again_, 1); }
+// The wait that this one interrupts starts again after it. The mark shows when it is parked again.
+static atomic_int again_; static void on_again(int s) { (void)s; atomic_store(&PAGE->slot[0].saved, 0); atomic_store(&again_, 1); }
 // Both handlers need this flag for a moment, and the ordinary one makes a call while it has it. The SIGCHLD handler asks
 // for it once the other thread is held, or natively once that one has had it.
 static atomic_int flag_;
@@ -572,8 +573,8 @@ int main(int argc, char **argv) {
             CHECK(high != MAP_FAILED && high > &here); stack_t on = {.ss_sp = high, .ss_size = 65536}; CHECK(!sigaltstack(&on, NULL));
         }
         act(SIGUSR1, needs ? on_needed : flag ? on_takes : open_ ? on_blocks : IS("one_left") ? on_leave : on_ordinary, SA_RESTART | (alt ? SA_ONSTACK : 0));
-        t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); if (IS("one_again")) { CHECK(!pthread_kill(t[0], SIGUSR2)); UNTIL(atomic_load(&again_)); }
-        // No mask is saved: natively siglongjmp would set it for the waiting thread too, which then blocks SIGCHLD.
+        t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); if (IS("one_again")) { CHECK(!pthread_kill(t[0], SIGUSR2)); UNTIL(atomic_load(&again_)); asleep(&PAGE->slot[0]); }
+        // No mask is saved: natively this order hung with a saved one, and the cause is not known.
         if (!sigsetjmp(back, 0)) { CHECK(!raise(SIGUSR1)); CHECK(!IS("one_left")); }
         if (!needs && !open_) deep();
         answer(t[0], 0); say("routed: waits ordinary=%d\n", atomic_load(&ordinary)); show_first();
