@@ -864,6 +864,28 @@ static int spin(void)
         spin_counter++;
 }
 
+/* #633: only the second thread takes signals, and it makes one file call. The test
+ * holds it at that call and ends the program there. */
+static void *signal_worker(void *path)
+{
+    sigset_t none;
+    sigemptyset(&none);
+    pthread_sigmask(SIG_SETMASK, &none, NULL);
+    open(path, open_flags, 0600);
+    return NULL;
+}
+static int signal_threads(char *path)
+{
+    sigset_t all;
+    pthread_t worker;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, NULL);
+    int error = pthread_create(&worker, NULL, signal_worker, path);
+    if (error == 0)
+        error = pthread_join(worker, NULL);
+    return error == 0 ? 0 : error_line("signal thread", error);
+}
+
 #ifndef AT_SYMLINK_NOFOLLOW_ANY
 #define AT_SYMLINK_NOFOLLOW_ANY 0x0800
 #endif
@@ -970,6 +992,11 @@ int main(int argc, char **argv)
         if (argc != 3)
             return error_line("usage: umbra-test-child --spin <unused>", EINVAL);
         return spin();
+    }
+    if (strcmp(command, "--signal-threads") == 0) {
+        if (argc != 3)
+            return error_line("usage: umbra-test-child --signal-threads <path>", EINVAL);
+        return signal_threads(argv[2]);
     }
     if (strcmp(command, "--fchmodat") == 0) {
         if (argc != 3)
