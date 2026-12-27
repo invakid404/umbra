@@ -16,6 +16,7 @@ mod native_order;
 #[cfg(feature = "test-native-cleanup-order")]
 #[test]
 fn r2_native_da_order_across_roles() {
+    native_order::check_absence_rule();
     shutdown_native_root_ledger();
 }
 

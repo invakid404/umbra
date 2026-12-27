@@ -12,7 +12,78 @@ pub struct Observation {
     root: PathBuf,
     run: String,
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<Vec<String>>>,
+    thread: Option<std::thread::JoinHandle<Seen>>,
+}
+
+/// What the observer saw at the held stages.
+struct Seen {
+    errors: Vec<String>,
+    /// Sequence numbers of the `barrier-held` events at which the debug helper was gone.
+    gone: Vec<u64>,
+}
+
+/// After a successful end request the debug helper may exit by itself, before anybody looks.
+/// So its absence at the held barrier is allowed only if the program was confirmed gone there
+/// and the platform's own later look says that this helper exited normally with status 0.
+fn left_by_itself(events: &[Value], sequence: u64) -> Result<(), String> {
+    let barrier = events
+        .iter()
+        .find(|e| e["stage"] == "barrier-held" && e["sequence"] == sequence)
+        .ok_or("no barrier event")?;
+    let held = &barrier["details"];
+    if held["confirmed"] != true {
+        return Err(format!("the program was not confirmed gone: {held}"));
+    }
+    let cleanup = events
+        .iter()
+        .find(|e| {
+            e["stage"] == "debugger-cleanup"
+                && e["sequence"].as_u64() > Some(sequence)
+                && ["pid", "birth", "debugger"]
+                    .iter()
+                    .all(|key| e["details"][key] == held[key])
+        })
+        .ok_or("no later cleanup event for this helper")?;
+    let end = &cleanup["details"]["helper_before_request"];
+    if end["running"] == false && end["normal_exit"] == true && end["status"] == 0 {
+        Ok(())
+    } else {
+        Err(format!("it did not exit normally with status 0: {end}"))
+    }
+}
+
+/// The rule above, with one allowed absence and every other kind.
+pub fn check_absence_rule() {
+    use serde_json::json;
+    let events = |confirmed: bool, debugger: u32, end: Value| {
+        vec![
+            json!({"stage": "barrier-held", "sequence": 3,
+                "details": {"pid": 7, "birth": [1, 2], "debugger": 9, "confirmed": confirmed}}),
+            json!({"stage": "debugger-cleanup", "sequence": 4,
+                "details": {"pid": 7, "birth": [1, 2], "debugger": debugger,
+                    "helper_before_request": end}}),
+        ]
+    };
+    let end = |running: bool, normal: bool, status: i32| json!({"running": running, "normal_exit": normal, "status": status});
+    let good = events(true, 9, end(false, true, 0));
+    assert_eq!(left_by_itself(&good, 3), Ok(()));
+    let mut early = good.clone();
+    early[1]["sequence"] = json!(2);
+    for (case, events) in [
+        ("another status", events(true, 9, end(false, true, 1))),
+        ("ended by a signal", events(true, 9, end(false, false, 9))),
+        ("still running later", events(true, 9, end(true, false, 0))),
+        ("no reading of its end", events(true, 9, Value::Null)),
+        (
+            "program not confirmed",
+            events(false, 9, end(false, true, 0)),
+        ),
+        ("another helper", events(true, 8, end(false, true, 0))),
+        ("no cleanup event", good[..1].to_vec()),
+        ("an earlier cleanup event", early),
+    ] {
+        assert!(left_by_itself(&events, 3).is_err(), "{case} was accepted");
+    }
 }
 
 fn records(root: &std::path::Path) -> Vec<Value> {
@@ -48,6 +119,7 @@ impl Observation {
         let witness = PathBuf::from(std::env::var_os("UMBRA_FIX_271_EVIDENCE_FILE").unwrap());
         let thread = std::thread::spawn(move || {
             let mut errors = Vec::new();
+            let mut gone = Vec::new();
             let mut checked = std::collections::BTreeSet::new();
             while !watching.load(Ordering::Acquire) {
                 let seen = records(&directory);
@@ -94,10 +166,16 @@ impl Observation {
                             watch.install(peer)?;
                             Ok(watch.exited()?.is_none())
                         })();
-                        if !matches!(observation, Ok(true)) {
-                            errors.push(format!(
-                                "debugger {debugger} ended before barrier release: {observation:?}"
-                            ));
+                        match observation {
+                            Ok(true) => {}
+                            // Judged when the later events are there.
+                            Ok(false) => gone.push(event["sequence"].as_u64().unwrap()),
+                            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
+                                gone.push(event["sequence"].as_u64().unwrap())
+                            }
+                            Err(e) => errors.push(format!(
+                                "debug helper {debugger} was not observed at the held barrier: {e:?}"
+                            )),
                         }
                     }
                     // Always release the test latch, even after a violation:
@@ -113,7 +191,7 @@ impl Observation {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            errors
+            Seen { errors, gone }
         });
         Some(Self {
             root,
@@ -123,10 +201,20 @@ impl Observation {
         })
     }
 
+    /// Call this after the platform has shut down: only then is every event there.
     pub fn assert_held(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            let errors = thread.join().unwrap();
+            let Seen { mut errors, gone } = thread.join().unwrap();
+            let events = records(&self.root);
+            for sequence in gone {
+                match left_by_itself(&events, sequence) {
+                    Ok(()) => eprintln!("debug helper exited by itself after the end request"),
+                    Err(why) => errors.push(format!(
+                        "debug helper gone at the held barrier (event {sequence}): {why}"
+                    )),
+                }
+            }
             assert!(errors.is_empty(), "native held barrier crossed: {errors:?}");
         }
     }

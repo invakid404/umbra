@@ -2108,7 +2108,11 @@ collection, and task-right deallocation before each matching final slot confirms
 For the normal selector, the native controller also observes the debug helper
 while the barrier is held;
 moving the actual cleanup request before that barrier is rejected even when
-later collection completes.
+later collection completes. After a successful end request the helper can exit by
+itself before the controller looks. That absence passes only if the barrier event says
+that the program was confirmed gone, and the later `debugger-cleanup` event says that this
+helper exited normally with status 0. Any other absence, or a failed look, fails the case.
+The test checks this rule with made-up events first.
 
 `r2_native_da_order_emergency` uses a fork descendant and the terminal-observation
 hook to exercise deadline expiry, Unconfirmed before the cleanup request, and
@@ -2117,7 +2121,7 @@ to end normally before the cleanup request. Its actual parent observes that
 boundary with nonblocking, non-consuming `waitid` and records the raw wait
 status after collection. A signal-ended helper before the request, an unavailable
 observation, or missing parent status fails the case. The request record must
-show the original allocation expired. Normal-case liveness checks stay intact.
+show the original allocation expired. The normal case has its own rule, above.
 The scoped emergency reading and the subsequent normal/emergency selector pair
 passed; both emergency readings recorded normal helper exit status 0 before the
 request and raw collected status 0. The earlier shared-observer failure remains
