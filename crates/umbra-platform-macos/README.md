@@ -1299,10 +1299,25 @@ the run with its number:
   natively: one can wait for the other. Who runs is worked out at every resume. With a
   return window open, only its owner runs. Otherwise every thread runs that has a
   handler of its own open, whichever handler began first, and also after a nested call.
-  The backend reads that from the thread: the signal trampoline is among its callers, or
-  its stack is still below the place where the signal came. A wait that such a handler
+  The backend reads that from the thread's registers and frames at that resume: the signal
+  trampoline is among its callers, on whatever stack. After a return or a long jump out of
+  the handler it is not. If the frames do not tell, the thread stays held while the program
+  has had one wait at a time, like a thread in no handler, and otherwise the run ends and
+  names the thread. A wait that such a handler
   makes is answered when its child has ended, also while the other handler is open. The
-  siblings in no handler stay held until the `SIGCHLD` handler returns (#242). A wait
+  siblings in no handler stay held until the `SIGCHLD` handler returns (#242). The
+  `SIGCHLD` that the backend sends to a second waiting thread starts that thread's handler
+  also while the first one's is open.
+- **Until two threads have waited at once**, or an ordinary signal came at a parked wait,
+  a thread beside the `SIGCHLD` handler runs its own handler only up to its next traced
+  call. The call waits at its armed entry until the `SIGCHLD` handler ends, because its
+  return window would hold that handler, and the call can need it to go on. After that the
+  call is made at once: the other handler can need it. A call that blocks until the held
+  handler goes on then hangs (#242).
+- **A long jump out of the `SIGCHLD` handler** leaves the wait for good. The backend sees
+  that at the thread's next traced call, which then runs as any other. Until then the
+  held siblings stay held (#242).
+- **A ready wait during a handler.** A wait
   that was ready before its thread went to the `SIGCHLD` handler is parked again for that
   time and keeps no return window. After the handler only a call that is known to be lost
   comes before the answer: for any other the kernel can still hold the signal. A handler
@@ -1338,8 +1353,8 @@ thread for one that is sent to it alone (both measured, also when the signal is 
 already). The kernel shows nobody which signals are pending on a thread. So each thread is
 also asked once each time it is held at its wait, before the process runs: when it is
 parked, and again when a handler of its own has returned to the wait, because signals can
-become pending while the handler runs. A signal that is pending only since then explains
-the rise, and the program goes on, as natively. If none is pending, a
+become pending while the handler runs. A newly pending signal explains the rise, and the
+program goes on. Another loss in that time can then go unreported. If none is pending, a
 signal is lost, and the run ends with the reason. If only old ones are pending, the run
 ends too: the reason names the thread and the numbers and says that a repeated send of a
 still-pending signal and a lost one look the same. If another signal ends the
@@ -1351,8 +1366,12 @@ A time that the kernel does not give is unknown. It is neither a rise nor a new 
 last known time stays. The backend reads again until the time is known and the thread is at
 rest, because a thread that still acts on its last answer uses time too. No event shows
 that moment. The search's limit holds here as well: five seconds, or less if the run or an
-interrupt of another process is due earlier. Then the run ends, and the reason names the
-thread and the limit.
+interrupt of another process is due earlier. It is one limit for all threads of a look, and
+a reading that ends after it does not count. Then the run ends, and the reason names the
+thread, the limit and the last failure.
+
+All this is about a wait that goes on. From the source: if the process ends or replaces its
+image before the next check, the old wait can go away with no report of a loss.
 
 Four matches are weaker, because one rise can stand for two events:
 
