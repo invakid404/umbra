@@ -1351,7 +1351,8 @@ A time that the kernel does not give is unknown. It is neither a rise nor a new 
 last known time stays. The backend reads again until the time is known and the thread is at
 rest, because a thread that still acts on its last answer uses time too. No event shows
 that moment. The search's limit holds here as well: five seconds, or less if the run or an
-interrupt of another process is due earlier. Then the run ends with the reason.
+interrupt of another process is due earlier. Then the run ends, and the reason names the
+thread and the limit.
 
 Four matches are weaker, because one rise can stand for two events:
 

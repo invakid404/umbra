@@ -5703,7 +5703,9 @@ pub(super) mod routed {
             (stop == 0).then_some((10, true))
         });
         assert!(
-            end.contains("time of a parked thread cannot be read within 5."),
+            end.contains(
+                "parked thread 7 has a CPU time that cannot be read within the limit of 5.0 s"
+            ),
             "{end}"
         );
         eprintln!("\nrouted: routed_park_unread_always verified");
@@ -5716,7 +5718,7 @@ pub(super) mod routed {
             Some((10, false))
         });
         assert!(
-            end.contains("a parked thread does not rest within 5."),
+            end.contains("parked thread 7 does not rest within the limit of 5.0 s"),
             "{end}"
         );
         eprintln!("\nrouted: routed_park_no_rest verified");
@@ -5729,7 +5731,7 @@ pub(super) mod routed {
             Some((10, false))
         });
         assert!(
-            end.contains("a parked thread does not rest within 1."),
+            end.contains("parked thread 7 does not rest within the limit of 1.0 s"),
             "{end}"
         );
         eprintln!("\nrouted: routed_park_no_rest_wake_due verified");

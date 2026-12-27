@@ -804,14 +804,15 @@ impl Session {
             let now = crate::clock::now();
             let why = match used(pid, thread) {
                 Some((time, true)) => return Ok(Some(time)),
-                Some(_) => "a parked thread does not rest",
+                Some(_) => "does not rest",
                 None if gone(pid, thread)? => return Ok(None),
-                None => "the CPU time of a parked thread cannot be read",
+                None => "has a CPU time that cannot be read",
             };
             if now >= limit {
                 return Err(unsupported(format!(
-                    "park: {why} within {:.1} s: pid={pid}",
-                    (now - start).as_secs_f64()
+                    "park: parked thread {:x} {why} within the limit of {:.1} s: pid={pid}",
+                    thread.0.native_id,
+                    (limit - start).as_secs_f64()
                 )));
             }
             std::thread::yield_now();
