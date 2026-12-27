@@ -262,6 +262,11 @@ static void *leaver(void *p) {
     if (!sigsetjmp(back, 0)) { waiter(&PAGE->slot[0]); CHECK(0); }
     traced(3); waiter(&PAGE->slot[1]); return p;
 }
+// Its SIGCHLD handler is left at once. The thread then makes no call until the other thread's handler has ended.
+static void *jumper(void *p) {
+    if (!sigsetjmp(back, 0)) { waiter(&PAGE->slot[0]); CHECK(0); }
+    UNTIL(atomic_load(&ordinary)); waiter(&PAGE->slot[1]); return p;
+}
 static void asleep(struct slot *s) {
     UNTIL(atomic_load(&s->port));
     if (routed) { UNTIL(atomic_load(&s->saved)); return; }
@@ -584,6 +589,14 @@ int main(int argc, char **argv) {
         start(11, 0, 0); start(12, 0, 0); install(on_child_leave, 0); PAGE->slot[0].want = PAGE->slot[1].want = kid[0];
         CHECK(!pthread_create(&t[0], NULL, leaver, NULL)); asleep(&PAGE->slot[0]); mask_child(SIG_BLOCK); traced(5); go(1);
         UNTIL(atomic_load(&calls)); asleep(&PAGE->slot[1]); go(0); answer(t[0], 1); collect(1); show_calls();
+    } else if (IS("one_jumps")) {
+        // The same jump beside this thread's SIGUSR1 handler, which lets child 2 end and is open until the SIGCHLD handler has
+        // begun. After the jump the first thread computes until that handler has ended, so a platform that holds this thread
+        // for the handler that was left has to notice the jump by itself.
+        start(11, 0, 0); start(12, 0, 1); install(on_child_leave, 0); act(SIGUSR1, on_needed, SA_RESTART);
+        PAGE->slot[0].want = PAGE->slot[1].want = kid[0]; CHECK(!pthread_create(&t[0], NULL, jumper, NULL)); asleep(&PAGE->slot[0]);
+        mask_child(SIG_BLOCK); CHECK(!raise(SIGUSR1)); asleep(&PAGE->slot[1]); go(0); answer(t[0], 1); collect(1);
+        say("routed: waits ordinary=%d\n", atomic_load(&ordinary)); show_calls();
     } else if (IS("one_wait_sigwait")) {
         // One wait at a time, of the first thread, beside a thread that makes calls. Every thread blocks SIGUSR1, which comes when
         // child 1 has ended and before the wait's answer. The first thread takes it with sigwait, and waits again.

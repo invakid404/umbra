@@ -1091,6 +1091,8 @@ struct LiveSession {
     // Only software breakpoints installed on this session's RSP connection.
     // Disabled entry sites live in Pending; inherited bytes are not ownership.
     breaks: crate::ownership::Owned<BTreeMap<u64, Breakpoint>>,
+    /// The process stopped for `exec`, and `breaks` still names the old image's breakpoints.
+    replaced: bool,
     /// Open return windows, keyed by the thread inside each one.
     ///
     /// **At most one is ever open, and the freeze is what makes that true** --
@@ -1210,6 +1212,7 @@ impl LiveSession {
             rsp,
             twin,
             breaks: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "breaks"),
+            replaced: false,
             pending: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "pending"),
             parked: BTreeMap::new(),
             frame: None,
@@ -5230,6 +5233,7 @@ impl MacosTraceBackend {
                 );
                 let outcome = abi::outcome(&regs)?;
                 s.news.begun.remove(&thread);
+                s.goes_on(thread, &regs)?;
                 if !matches!(s.news.notice, park::Notice::Due | park::Notice::Lost) {
                     s.news.resumed.remove(&thread);
                 }
@@ -6124,6 +6128,7 @@ impl MacosTraceBackend {
         let answered = self.routed_group && s.stopped_by(thread, stopped_signal)?;
         s.stopped = true;
         s.thread = thread;
+        s.replaced |= fields.get("reason") == Some(&"exec");
         if self.routed_group {
             self.check_unseen(index)?;
         }
@@ -6220,6 +6225,7 @@ impl MacosTraceBackend {
                 let _ = s.rsp.request(&format!("z0,{address:x},4"))?;
             }
             s.breaks.clear();
+            s.replaced = false;
             // **Before `install`, and that order is forced.** `twin` was set
             // from the pending candidate a few lines above, at the first moment
             // the exec is known to have happened; this is the stop where that
@@ -6257,6 +6263,9 @@ impl MacosTraceBackend {
         });
         let mut pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
+        if self.routed_group {
+            s.leave_wait()?;
+        }
         #[cfg(feature = "test-park-order")]
         if index == 0 && signal == libc::SIGTRAP {
             park::waits::during(s, thread)?;
@@ -6822,6 +6831,9 @@ impl MacosTraceBackend {
                     s.continue_thread(thread)?;
                     return Ok(());
                 }
+            }
+            if self.routed_group {
+                self.sessions[index].goes_on(thread, &regs)?;
             }
             if let Some(live) = self.sessions[index].live.as_mut() {
                 live.rsp.set_aside = stop_kept;
@@ -7556,6 +7568,16 @@ fn stop_thread(packet: &str) -> Option<u64> {
     u64::from_str_radix(thread.trim_start_matches('p'), 16).ok()
 }
 
+fn stopped_for_exec(packet: &str) -> bool {
+    packet
+        .get(3..)
+        .is_some_and(|p| rsp::fields(p).get("reason") == Some(&"exec"))
+}
+
+/// The arm64 instruction of a software breakpoint, and the bits of its number.
+const BRK: u32 = 0xd420_0000;
+const BRK_NUMBER: u32 = 0x001f_ffe0;
+
 fn teardown_reply(packet: &str, pid: i32) -> std::result::Result<TeardownReply, &'static str> {
     let bytes = packet.as_bytes();
     if !matches!(bytes.first(), Some(b'T' | b'S' | b'W' | b'X')) {
@@ -7854,7 +7876,12 @@ impl Session {
     /// of the program. At the breakpoint no signal waits for it any more. A signal that
     /// comes after that can still hold the program.
     ///
-    /// `Other` means that no stop came back: the program must be interrupted.
+    /// The breakpoint must be in the memory of the image that is there now. After an `exec`
+    /// the table can still name those of the image before, where the thread would run on.
+    ///
+    /// Until the resume has gone out the program stays held, whatever goes wrong here, and
+    /// can take the end request. `Other` means that it was resumed and no stop came back: it
+    /// must be interrupted.
     fn take_waiting_signals(
         &mut self,
         thread: u64,
@@ -7864,16 +7891,24 @@ impl Session {
         let pid = self.id.0.native_id as i32;
         let still = TeardownReply::Stop(0x05);
         // Before the setup has read the register list, no register can be written.
-        let stop = self.breaks.keys().next().copied();
+        let planted = |address: &u64| {
+            let mut word = [0; 4];
+            let there = self.task.read(*address, &mut word).is_ok();
+            there && u32::from_le_bytes(word) & !BRK_NUMBER == BRK
+        };
+        let stop = self.breaks.keys().copied().find(planted);
+        let stop = stop.filter(|_| !self.replaced);
         let (Some(stop), Some((_, size))) = (stop, self.registers.get(PC).copied()) else {
             return Ok(still);
         };
         let place = rsp::hex(&stop.to_le_bytes()[..size]);
         let mut request = format!("P{PC:x}={place};thread:{thread:x};");
         loop {
-            self.rsp
-                .teardown_send(&request, deadline)
-                .map_err(|e| format!("RSP request before k failed: {e}"))?;
+            // A part of a request that went out stops the end request too, and is reported there.
+            if self.rsp.teardown_send(&request, deadline).is_err() {
+                return Ok(still);
+            }
+            let resumed = !request.starts_with('P');
             let packet = loop {
                 let left = deadline.saturating_duration_since(crate::clock::now());
                 match self.rsp.teardown_read(left.min(Duration::from_millis(5))) {
@@ -7882,12 +7917,15 @@ impl Session {
                         steps.push(TeardownStep::ConnectionClosed(why.clone()));
                         return Err(format!("RSP closed before k: {why}"));
                     }
-                    // Without an answer the program runs, or the write is still open.
-                    rsp::TeardownRead::Quiet if left.is_zero() => return Ok(TeardownReply::Other),
+                    rsp::TeardownRead::Quiet if left.is_zero() && resumed => {
+                        return Ok(TeardownReply::Other)
+                    }
+                    // A late answer to the register write changes nothing.
+                    rsp::TeardownRead::Quiet if left.is_zero() => return Ok(still),
                     rsp::TeardownRead::Quiet => {}
                 }
             };
-            if request.starts_with('P') {
+            if !resumed {
                 if packet != "OK" {
                     return Ok(still);
                 }
@@ -7969,6 +8007,8 @@ impl Session {
                         let kind = teardown_reply(&packet, pid);
                         if !self.stopped {
                             open = stop_thread(&packet);
+                            // Its breakpoints are still those of the image before.
+                            self.replaced |= stopped_for_exec(&packet);
                         }
                         steps.push(TeardownStep::Reply(packet));
                         match kind {
@@ -9511,6 +9551,7 @@ impl TraceControl for MacosTraceBackend {
                         let s = &mut self.sessions[i];
                         s.thread = tid(thread, s.id.0.generation);
                         s.stopped = true;
+                        s.replaced |= stopped_for_exec(&reply);
                         // Do not dispatch here: process-control stops can resume or attach
                         // children. Preserve the reply so no syscall trap is skipped.
                         s.wake_deadline = None;
@@ -10542,6 +10583,7 @@ mod tests {
                         later_id.0.native_id,
                         "breaks",
                     ),
+                    replaced: false,
                     pending: crate::ownership::Owned::new(
                         BTreeMap::new(),
                         later_id.0.native_id,

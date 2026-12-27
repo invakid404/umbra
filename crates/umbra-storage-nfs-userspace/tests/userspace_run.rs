@@ -21124,6 +21124,7 @@ waits_tests! {
     routed_waits_one_again: "one_again", None;
     routed_waits_one_again_exec: "one_again_exec", None;
     routed_waits_child_left: "child_left", None;
+    routed_waits_one_jumps: "one_jumps", None;
     routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
     routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
     routed_waits_children_queues: "children_queues", None;

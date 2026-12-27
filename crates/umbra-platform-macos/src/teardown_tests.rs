@@ -61,6 +61,7 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             interposer: None,
             channel: None,
             spawn: None,
+            replaced: false,
             breaks: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "breaks"),
             pending: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "pending"),
             parked: BTreeMap::new(),
@@ -458,7 +459,8 @@ fn limit_before_a_request_keeps_k() {
 /// thread is continued, and `k` goes out as if there were no step.
 #[test]
 fn no_step_without_a_breakpoint_in_the_present_image() {
-    let cases: [(&str, fn(Session) -> Session); 3] = [
+    type Prepare = fn(Session) -> Session;
+    let cases: [(&str, Prepare); 3] = [
         ("an unread stop for exec", |mut s| {
             s.stopped = false;
             s.rsp
@@ -4897,10 +4899,11 @@ pub(super) mod routed {
     /// not show a long jump out of its handler.
     #[test]
     fn routed_park_handler_hidden() {
-        // One record of a handler, the record of the interrupted function, and a long chain.
-        let mut memory = vec![0u64; 1200];
-        for i in 0..520 {
-            memory[8 + 2 * i] = memory[10 + 2 * i..].as_ptr() as u64;
+        // One record of a handler, the record of the interrupted function, and a chain with a
+        // record on each of more than 1024 pages.
+        let mut memory = vec![0u64; 1030 * 2048];
+        for i in 0..1028 {
+            memory[8 + 2048 * i] = memory[8 + 2048 * (i + 1)..].as_ptr() as u64;
         }
         let place = |word: usize| memory[word..].as_ptr() as u64;
         let registers = |pc: u64, sp: u64, fp: u64| {
@@ -4913,7 +4916,7 @@ pub(super) mod routed {
         for (fp, cause) in [
             (place(0), "its frames end before the place"),
             (9, "a frame record is not valid"),
-            (place(8), "more than 512 frames"),
+            (place(8), "its frames are on more than 1024 pages"),
         ] {
             peer_case(|b, p| {
                 b.sessions[0].task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
@@ -5083,7 +5086,11 @@ pub(super) mod routed {
                 packet(p, "m7,8,9");
                 packet(p, "l");
                 if waits {
-                    s.parked.get_mut(&second).unwrap().inner = None;
+                    // It began to wait at the same place.
+                    own_memory(s);
+                    let regs = rsp::unhex(&at_place([8192, 0, 9, 0])).unwrap();
+                    let regs = RegisterSet::new(Architecture::Aarch64, regs).unwrap();
+                    s.park_again(second, &regs).unwrap();
                 } else {
                     let wait = s.parked.remove(&second).unwrap();
                     s.parked.insert(tid(9, 1), wait);
@@ -5093,10 +5100,13 @@ pub(super) mod routed {
                     packet(p, &rsp::hex(&regs));
                 }
                 let end = s.sibling_actions(None).unwrap_err().to_string();
-                assert!(
-                    end.contains("cannot tell whether thread 8 is in a signal handler"),
-                    "{end}"
-                );
+                for part in [
+                    "cannot tell whether thread 8 is in a signal handler",
+                    "a frame record is not valid",
+                ] {
+                    assert!(end.contains(part), "{part}: {end}");
+                }
+                assert_eq!(end.contains("when it began to wait"), waits, "{end}");
             });
         }
         eprintln!("\nrouted: routed_park_handler_unknown verified");
@@ -5368,6 +5378,98 @@ pub(super) mod routed {
             }
         }
         eprintln!("\nrouted: routed_park_alone_left verified");
+    }
+    /// What the end at the limit says about the SIGCHLD handler of thread 7: it is open, its
+    /// frames do not tell, or it was left for a handler that it had interrupted. A thread that
+    /// is about to trap at its wait or at a call ends nothing.
+    #[test]
+    fn routed_park_alone_reason() {
+        let inside = trampoline();
+        // The records of the first function, and of the trampoline of an outer handler.
+        let mut memory = [0u64, 8192, 0, 8192];
+        let [outer, fp] = [0, 2].map(|i| memory[i..].as_ptr() as u64);
+        memory[0] = fp;
+        std::hint::black_box(&memory);
+        let wait = [4096, 512, outer, 8192];
+        for (owner, wanted) in [
+            ([8192, 256, 0, inside], "did not return within the limit"),
+            (
+                [8192, 640, 9, 8192],
+                "may not have returned (its frames do not tell: a frame record is not valid) within",
+            ),
+            (
+                [8192, 640, outer, 8192],
+                "was left for another handler, and none of them returned within the limit",
+            ),
+            (wait, ""),
+            ([4096, 640, fp, 8192], ""),
+        ] {
+            let result = std::panic::catch_unwind(|| {
+                peer_case(|b, _| {
+                    let (first, start) = (tid(7, 1), Instant::now());
+                    at_time(start);
+                    let s = &mut b.sessions[0];
+                    own_memory(s);
+                    // The outer handler came where the first function made a call.
+                    begins(s, first, [8192, 1024, fp, 8192]);
+                    begins(s, first, wait);
+                    s.parked.get_mut(&first).unwrap().handler_sp = Some(512);
+                    s.run_packet(None).unwrap();
+                    s.stopped = false;
+                    at_time(start + STOP_BUDGET);
+                    let [pc, sp, fp, lr] = owner;
+                    let held = [8, 6, 4096, 64, 0, 0];
+                    park::SHOWN.set(Some(vec![[7, 0, pc, sp, fp, lr], held]));
+                    let end = s.check_alone();
+                    if wanted.is_empty() {
+                        return end.unwrap();
+                    }
+                    let end = end.unwrap_err().to_string();
+                    assert!(end.contains(wanted), "{wanted}: {end}");
+                    assert!(end.contains("thread 8 is held at its traced call 6"), "{end}");
+                })
+            });
+            crate::clock::SCRIPT.set(None);
+            park::SHOWN.set(None);
+            if let Err(e) = result {
+                std::panic::resume_unwind(e)
+            }
+        }
+        eprintln!("\nrouted: routed_park_alone_reason verified");
+    }
+    /// Thread 8's handler ends its wait with EINTR, and its frames do not tell whether it is
+    /// open. The wait counts as finished: thread 7's handler runs alone, and the limit names
+    /// thread 8 and what is not known.
+    #[test]
+    fn routed_park_wait_unknown() {
+        let result = std::panic::catch_unwind(|| {
+            peer_case(|b, p| {
+                let (second, start) = (tid(8, 1), Instant::now());
+                answers(p, &Arc::new(Mutex::new(Some(at_place([8192, 64, 9, 0])))));
+                at_time(start);
+                let s = &mut b.sessions[0];
+                own_memory(s);
+                s.news.resumed.insert(second);
+                started(s, second);
+                s.handler_restarts(second, false);
+                s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                s.stopped = true;
+                assert_eq!(s.run_packet(None).unwrap().as_deref(), Some("vCont;c:7"));
+                s.stopped = false;
+                at_time(start + STOP_BUDGET);
+                let inside = [7, 0, 8192, 32, 0, trampoline()];
+                park::SHOWN.set(Some(vec![inside, [8, 0, 8192, 64, 9, 0]]));
+                let end = s.check_alone().unwrap_err().to_string();
+                let wanted = "thread 8 is held perhaps inside its own signal handler (a frame";
+                assert!(end.contains(wanted), "{end}");
+            })
+        });
+        crate::clock::SCRIPT.set(None);
+        park::SHOWN.set(None);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        eprintln!("\nrouted: routed_park_wait_unknown verified");
     }
     /// A parked thread takes a signal while another one's return window is open. It goes one
     /// step, up to its handler, and is held there. Only the window's owner runs. The
@@ -6410,6 +6512,10 @@ pub(super) mod routed {
     ) -> std::thread::JoinHandle<Vec<String>> {
         static SCRATCH: [u64; 2048] = [0; 2048];
         let mut helper = p.try_clone().unwrap();
+        // It ends with the connection. A limit here would leave the platform with no answer,
+        // and for ever under a scripted clock, when this process is held up.
+        let limit = helper.read_timeout().unwrap();
+        helper.set_read_timeout(None).unwrap();
         std::thread::spawn(move || {
             let (mut asked, mut byte, mut body, mut seen) = (0, [0], String::new(), vec![]);
             // Thread 7 ran for a question. Its call has returned zero.
@@ -6453,6 +6559,8 @@ pub(super) mod routed {
                     break;
                 }
             }
+            // Both ends of the clone share it. The connection can be closed by now.
+            let _ = helper.set_read_timeout(limit);
             seen
         })
     }
@@ -7151,6 +7259,7 @@ pub(super) mod routed {
             blocked: None,
             handler_sp: None,
             inner: Some(false),
+            why: "",
             again: false,
             exec: 0,
             call: [4096, 7, 42, 0, 0, 0],

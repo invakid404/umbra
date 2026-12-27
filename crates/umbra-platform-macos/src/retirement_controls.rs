@@ -59,6 +59,7 @@ fn slot_with_pair<P>(generation: u64, done: bool, (rsp, peer): (Rsp, P)) -> (Ses
                 interposer: None,
                 channel: None,
                 spawn: None,
+                replaced: false,
                 breaks: Owned::new(BTreeMap::new(), pid, "breaks"),
                 pending: Owned::new(BTreeMap::new(), pid, "pending"),
                 parked: BTreeMap::new(),

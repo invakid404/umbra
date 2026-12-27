@@ -2044,7 +2044,10 @@ fn teardown_with_waiting_signals(case: &str, signals: &[i32]) {
     let bound = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut first = None;
     loop {
-        assert!(std::time::Instant::now() < bound, "no call of the worker");
+        assert!(
+            std::time::Instant::now() < bound,
+            "{case}: the worker made no call within 10 s"
+        );
         let poll = tracer
             .poll_event(std::time::Duration::from_millis(100))
             .unwrap();
