@@ -16,8 +16,8 @@ pub(super) struct Wait {
     pub(super) wanted: i32,
     /// The kernel can answer now: a named child has ended, or none is left.
     pub(super) ready: bool,
-    /// Whether its thread blocks `SIGCHLD`, once asked. Only the thread itself can
-    /// change that, and it is held.
+    /// Whether its thread blocked `SIGCHLD` when it was asked. The thread is held, so it
+    /// makes no call that changes this. Another cause has not been ruled out.
     pub(super) blocked: Option<bool>,
     pub(super) handler_sp: Option<u64>,
     /// Whether a signal handler of its thread made the wait. `None`: its frames do not tell.
@@ -90,13 +90,11 @@ pub(super) struct News {
     /// Threads that took a signal at a parked wait and stand at the first instruction of
     /// its handler, held until no return window is open.
     pub(super) entered: Vec<Interrupted>,
-    /// The threads that this platform sent to a signal handler. Whether it is still open is
-    /// read from the thread. While the handler may not have begun: the PC and the stack
-    /// position that the signal interrupted.
-    handlers: std::collections::BTreeMap<ThreadId, Option<(u64, u64)>>,
-    /// Two threads have waited at once, or an ordinary signal came at a parked wait. Before
-    /// that a thread beside a `SIGCHLD` handler makes no call until that handler ends.
-    pub(super) several: bool,
+    /// The signal handlers to which this platform sent each thread, the oldest first. Whether
+    /// one is still open is read from the thread.
+    handlers: std::collections::BTreeMap<ThreadId, Vec<Handler>>,
+    /// The waiting thread that runs its `SIGCHLD` handler with every other thread held.
+    alone: Option<Alone>,
     /// At the last resume a thread ran beside the `SIGCHLD` handler of a waiting one.
     pub(super) beside: bool,
     /// The CPU time of each held parked thread. It uses none until it takes a signal, so
@@ -121,6 +119,74 @@ pub(super) struct News {
     pub(super) closed: Option<Instant>,
     /// An interrupt was sent for a parked wait, and its own stop is still to come.
     pub(super) woken: bool,
+}
+
+/// A signal handler to which this platform sent a thread, and what the signal interrupted.
+#[derive(Clone, PartialEq, Eq)]
+struct Handler {
+    at: Place,
+    /// The last record in the thread's chain of frames, which its first function made.
+    first: Option<u64>,
+    /// The handler may not have begun yet.
+    coming: bool,
+    /// It interrupted a begun wait. True: the wait starts again after it, or that is not
+    /// known yet. False: the wait ends with `EINTR`.
+    wait: Option<bool>,
+}
+
+/// Where a thread stands, without the signature bits of its addresses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Place {
+    pc: u64,
+    sp: u64,
+    fp: u64,
+    lr: u64,
+}
+impl Place {
+    fn of(regs: &RegisterSet) -> Result<Self> {
+        Ok(Self {
+            pc: get(regs, PC)? & ADDRESS,
+            sp: get(regs, 31)?,
+            fp: get(regs, 29)?,
+            lr: get(regs, 30)? & ADDRESS,
+        })
+    }
+}
+/// Darwin arm64: where a `ucontext_t`, which `_sigtramp` gets in x4, points to the saved
+/// registers, and where those have the SP and the PC.
+const MCONTEXT: u64 = 48;
+const SAVED_SP: u64 = 264;
+const SAVED_PC: u64 = 272;
+/// The bits of a code address. The others can carry a pointer signature.
+const ADDRESS: u64 = (1 << 47) - 1;
+
+/// What a thread's registers and frames say about a handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Seen {
+    Open,
+    /// It returned, or a long jump left it.
+    Over,
+    /// The signal was given, and the thread still stands where it came.
+    Coming,
+    /// The frames do not tell, for this reason.
+    Unknown(&'static str),
+}
+
+/// The one waiting thread whose handler runs while the others are held.
+struct Alone {
+    owner: ThreadId,
+    since: Instant,
+    /// The held threads were looked at when the limit passed. They cannot change.
+    looked: bool,
+}
+
+/// A thread of a running process that is held still.
+struct Held {
+    id: u64,
+    /// Its x16, which holds the number at a call, and its x0.
+    number: u64,
+    first: u64,
+    at: Place,
 }
 
 /// A held thread's CPU time.
@@ -423,9 +489,9 @@ impl Hold {
         Ok(())
     }
 
-    /// Each thread's call number, PC and first argument. `None`: a thread or the task
-    /// went away during the look, so it shows nothing.
-    fn threads(&self) -> Result<Option<Vec<[u64; 3]>>> {
+    /// Where each thread stands. `None`: a thread or the task went away during the look, so
+    /// it shows nothing.
+    fn threads(&self) -> Result<Option<Vec<Held>>> {
         use mach2::{thread_status::ARM_THREAD_STATE64, traps::mach_task_self};
         let mut list: *mut u32 = std::ptr::null_mut();
         let mut count = 0;
@@ -440,23 +506,42 @@ impl Hold {
             // x0 to x28, fp, lr, sp, pc, then the flags and a pad.
             let mut state = [0u64; 34];
             let mut words = (std::mem::size_of_val(&state) / 4) as u32;
-            // SAFETY: a thread right from the list and a writable state of `words` words.
-            // The flavor's own size bounds the write, and the right is released once.
+            const THREAD_IDENTIFIER_INFO: u32 = 4;
+            // The thread's identifier, its handle and its queue.
+            let mut names = [0u64; 3];
+            let mut size = (std::mem::size_of_val(&names) / 4) as u32;
+            // SAFETY: a thread right from the list and writable places of `words` and `size`
+            // words. Each flavor's own size bounds its write, and the right is released once.
             let rc = unsafe {
-                let rc = mach2::thread_act::thread_get_state(
+                let mut rc = mach2::thread_act::thread_get_state(
                     port,
                     ARM_THREAD_STATE64,
                     state.as_mut_ptr().cast(),
                     &mut words,
                 );
+                if rc == 0 {
+                    rc = libc::thread_info(
+                        port,
+                        THREAD_IDENTIFIER_INFO,
+                        names.as_mut_ptr().cast(),
+                        &mut size,
+                    );
+                }
                 mach2::mach_port::mach_port_deallocate(mach_task_self(), port);
                 rc
             };
             match &mut found {
-                // The PC can carry a pointer signature above its address bits.
-                Some(all) if rc == 0 => {
-                    all.push([state[16], state[32] & ((1 << 47) - 1), state[0]])
-                }
+                Some(all) if rc == 0 => all.push(Held {
+                    id: names[0],
+                    number: state[16],
+                    first: state[0],
+                    at: Place {
+                        pc: state[32] & ADDRESS,
+                        sp: state[31],
+                        fp: state[29],
+                        lr: state[30] & ADDRESS,
+                    },
+                }),
                 _ => found = None,
             }
         }
@@ -473,6 +558,35 @@ impl Drop for Hold {
         // SAFETY: exactly the hold taken above. A task that is gone needs no resume.
         let _ = unsafe { mach2::task::task_resume2(self.token) };
     }
+}
+
+/// What a chain of frames shows.
+struct Walk {
+    /// For each handler, whether it is open.
+    open: Vec<bool>,
+    /// The thread is inside some handler.
+    inside: bool,
+    /// The last record, or why the chain has no end.
+    first: std::result::Result<Option<u64>, &'static str>,
+}
+
+/// The state of a thread from those of its handlers.
+fn one(seen: &[Seen]) -> Seen {
+    let known = |s: &&Seen| matches!(s, Seen::Open | Seen::Coming);
+    let unknown = |s: &&Seen| matches!(s, Seen::Unknown(_));
+    let first = seen.iter().find(|s| **s == Seen::Open);
+    let first = first.or(seen.iter().find(unknown));
+    first
+        .or(seen.iter().find(known))
+        .copied()
+        .unwrap_or(Seen::Over)
+}
+
+// What a look at the held threads finds in a scripted test: identifier, x16, PC, SP, x29, x30.
+#[cfg(all(test, feature = "test-park-order"))]
+thread_local! {
+    pub(super) static SHOWN: std::cell::Cell<Option<Vec<[u64; 6]>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn call(regs: &RegisterSet) -> Result<[u64; 6]> {
@@ -599,7 +713,7 @@ impl Session {
             ready: false,
             blocked: None,
             handler_sp: None,
-            inner: self.handler_open_at(thread, regs),
+            inner: self.handler_open_at(thread, regs)?,
             again: false,
             exec: self.exec_generation,
             call: call(regs)?,
@@ -607,7 +721,6 @@ impl Session {
         if self.parked.insert(thread, wait).is_some() {
             return Err(unsupported("park: duplicate waiter"));
         }
-        self.news.several |= self.parked.len() > 1;
         self.news.old.remove(&thread);
         self.news.begun.insert(thread);
         #[cfg(feature = "test-park-order")]
@@ -668,39 +781,184 @@ impl Session {
             || self.news.entered.iter().any(|at| at.thread == thread)
     }
 
-    /// A handler of this thread begins, or begins with the next resume from `place`.
-    pub(super) fn handler_starts(&mut self, thread: ThreadId, place: Option<(u64, u64)>) {
-        self.news.handlers.insert(thread, place);
+    /// A handler of this thread begins: the thread stands at the start of the trampoline, or
+    /// with `coming` where the signal came, and the next resume gives it. The trampoline gets
+    /// x29 and x30 as they were.
+    pub(super) fn handler_starts(
+        &mut self,
+        thread: ThreadId,
+        regs: &RegisterSet,
+        coming: bool,
+    ) -> Result<()> {
+        let mut at = Place::of(regs)?;
+        if !coming {
+            (at.pc, at.sp) = self.interrupted_at(regs).unwrap_or((0, 0));
+        }
+        self.handlers_over(thread, &at);
+        let first = self.walk(&at, &[]).first.ok().flatten();
+        let handler = Handler {
+            at,
+            first,
+            coming,
+            // A signal took it out of a wait that had begun.
+            wait: (!coming && self.news.resumed.contains(&thread)).then_some(true),
+        };
+        let known = self.news.handlers.entry(thread).or_default();
+        known.retain(|h| *h != handler);
+        known.push(handler);
+        Ok(())
     }
 
-    /// Whether these are the registers of a thread inside a signal handler: it stands in the
-    /// signal trampoline, or the trampoline called one of its frames. That holds on any stack,
-    /// and no longer after a return or a long jump. `None`: the frames do not tell.
-    pub(super) fn in_handler(&self, regs: &RegisterSet) -> Option<bool> {
-        if get(regs, PC).is_ok_and(in_signal_trampoline) {
-            return Some(true);
-        }
-        self.handler_frame_below(regs, u64::MAX)
+    /// The PC and the stack position that the kernel saved for a handler that is about to
+    /// begin. Without them neither can show later that the handler is over.
+    fn interrupted_at(&self, regs: &RegisterSet) -> Option<(u64, u64)> {
+        let read = |address: u64| {
+            let mut word = [0; 8];
+            let mut memory = &*self.task;
+            let memory = &mut memory as &mut dyn TraceMemory;
+            memory.read(address, &mut word).ok()?;
+            Some(u64::from_ne_bytes(word))
+        };
+        let saved = read(get(regs, 4).ok()? + MCONTEXT)?;
+        Some((read(saved + SAVED_PC)? & ADDRESS, read(saved + SAVED_SP)?))
     }
 
-    /// The same for one thread. Only a thread that this platform sent to a handler can have one.
-    fn handler_open_at(&self, thread: ThreadId, regs: &RegisterSet) -> Option<bool> {
-        if !self.news.handlers.contains_key(&thread) {
-            return Some(false);
+    /// The thread's last handler lets the wait that it interrupted start again, or ends it.
+    fn handler_restarts(&mut self, thread: ThreadId, restarts: bool) {
+        let last = self
+            .news
+            .handlers
+            .get_mut(&thread)
+            .and_then(|h| h.last_mut());
+        if let Some(wait) = last.and_then(|h| h.wait.as_mut()) {
+            *wait = restarts;
         }
-        self.in_handler(regs)
+    }
+
+    /// The thread's chain of frames, and which of `handlers` are open in it.
+    ///
+    /// `_sigtramp` first saves x29 and x30, which are still those of the interrupted code, and
+    /// lets x29 point to that record. So an open handler has this record in its chain also if
+    /// it makes no record of its own. The kernel leaves 128 bytes below the interrupted stack
+    /// position free, so a record there is another one.
+    fn walk(&self, at: &Place, handlers: &[Handler]) -> Walk {
+        let mut open = vec![false; handlers.len()];
+        let mut inside = in_signal_trampoline(at.lr);
+        if in_signal_trampoline(at.pc) {
+            inside = true;
+            for (h, open) in handlers.iter().zip(&mut open) {
+                *open |= (h.at.fp, h.at.lr) == (at.fp, at.lr);
+            }
+        }
+        let mut fp = at.fp;
+        let mut last = None;
+        let mut first = Err("more than 512 frames");
+        for _ in 0..512 {
+            if fp == 0 {
+                first = Ok(last);
+                break;
+            }
+            let mut record = [0u8; 16];
+            let mut memory = &*self.task;
+            if !fp.is_multiple_of(8)
+                || (&mut memory as &mut dyn TraceMemory)
+                    .read(fp, &mut record)
+                    .is_err()
+            {
+                first = Err("a frame record is not valid");
+                break;
+            }
+            let next = u64::from_le_bytes(record[..8].try_into().unwrap());
+            let ret = u64::from_le_bytes(record[8..].try_into().unwrap()) & ADDRESS;
+            inside |= in_signal_trampoline(ret);
+            let mut leaves = false;
+            for (h, open) in handlers.iter().zip(&mut open) {
+                let free = fp < h.at.sp && h.at.sp - fp < 128;
+                if (h.at.fp, h.at.lr) == (next, ret) && !free {
+                    (*open, leaves) = (true, true);
+                }
+            }
+            // Only a handler's own stack can be above the frames that it interrupted.
+            if next != 0 && next <= fp && !leaves {
+                first = Err("a frame record is not valid");
+                break;
+            }
+            last = Some(fp);
+            fp = next;
+        }
+        if inside && !open.contains(&true) {
+            // The thread is in a handler, and nothing tells which one.
+            open.fill(true);
+        }
+        Walk {
+            open,
+            inside,
+            first,
+        }
+    }
+
+    /// The state of each handler to which this platform sent the thread.
+    ///
+    /// "Over" needs a sign of its own: the thread stands at the interrupted stack position
+    /// again, where no open handler can be, or its chain has no such record and ends at the
+    /// thread's first function as before the signal. x29 always points to a valid record on
+    /// this system, so an open handler does not link past the trampoline's.
+    fn seen(&self, thread: ThreadId, at: &Place) -> Vec<Seen> {
+        let Some(handlers) = self.news.handlers.get(&thread) else {
+            return Vec::new();
+        };
+        let walk = self.walk(at, handlers);
+        let state = |(h, &open): (&Handler, &bool)| match walk.first {
+            _ if open => Seen::Open,
+            _ if h.coming && h.at == *at => Seen::Coming,
+            _ if h.at.sp != 0 && h.at.sp == at.sp => Seen::Over,
+            Ok(first) if first.is_some() && first == h.first => Seen::Over,
+            Ok(_) => Seen::Unknown("its frames end before the place where the signal came"),
+            Err(why) => Seen::Unknown(why),
+        };
+        handlers.iter().zip(&walk.open).map(state).collect()
+    }
+
+    /// Whether the thread is inside a handler.
+    pub(super) fn in_handler(&self, thread: ThreadId, regs: &RegisterSet) -> Result<Seen> {
+        let at = Place::of(regs)?;
+        if self.walk(&at, &[]).inside {
+            return Ok(Seen::Open);
+        }
+        Ok(one(&self.seen(thread, &at)))
+    }
+
+    /// The same for a wait that begins there. `None`: the frames do not tell.
+    fn handler_open_at(&self, thread: ThreadId, regs: &RegisterSet) -> Result<Option<bool>> {
+        Ok(match self.in_handler(thread, regs)? {
+            Seen::Open => Some(true),
+            Seen::Over | Seen::Coming => Some(false),
+            Seen::Unknown(_) => None,
+        })
+    }
+
+    /// Forget the handlers of this thread that are over.
+    fn handlers_over(&mut self, thread: ThreadId, at: &Place) {
+        let mut seen = self.seen(thread, at).into_iter();
+        if let Some(handlers) = self.news.handlers.get_mut(&thread) {
+            handlers.retain(|_| seen.next() != Some(Seen::Over));
+            if handlers.is_empty() {
+                self.news.handlers.remove(&thread);
+            }
+        }
     }
 
     /// The thread is back at the place of its wait. A handler that it ran there is over.
-    pub(super) fn handler_ended(&mut self, thread: ThreadId, regs: &RegisterSet) {
+    pub(super) fn handler_ended(&mut self, thread: ThreadId, regs: &RegisterSet) -> Result<()> {
         self.news.old.remove(&thread);
-        if self.in_handler(regs) == Some(false) {
-            self.news.handlers.remove(&thread);
-        }
+        self.news.alone = None;
+        self.handlers_over(thread, &Place::of(regs)?);
+        Ok(())
     }
 
     /// The thread left its wait for good, from inside its `SIGCHLD` handler.
     pub(super) fn wait_left(&mut self, thread: ThreadId) {
+        self.news.alone = None;
         self.parked.remove(&thread);
         self.news.handlers.remove(&thread);
         self.news.begun.remove(&thread);
@@ -709,37 +967,76 @@ impl Session {
         eprintln!("routed: wait left tid={}", thread.0.native_id);
     }
 
+    /// Whether a thread besides `owner` has an unfinished wait: one that is parked, or one that
+    /// a handler of its thread interrupted and that is not over. Without one, a `SIGCHLD`
+    /// handler of `owner` runs alone (#242). What it needs can then hang the program, but
+    /// nothing that another thread takes meanwhile can.
+    fn others_wait(&mut self, owner: ThreadId) -> Result<bool> {
+        if self.parked.keys().any(|&t| t != owner) {
+            return Ok(true);
+        }
+        let handlers = self.news.handlers.iter();
+        let interrupted: Vec<_> = handlers
+            .filter(|(&t, all)| t != owner && all.iter().any(|h| h.wait.is_some()))
+            .map(|(&t, _)| t)
+            .collect();
+        for thread in interrupted {
+            let regs = self.regs(thread)?;
+            let at = Place::of(&regs)?;
+            let seen = self.seen(thread, &at);
+            let unfinished = |(h, seen): (&Handler, &Seen)| match (h.wait, seen) {
+                (None, _) => false,
+                (_, Seen::Open) => true,
+                // It is about to start again.
+                (Some(true), Seen::Over) => h.at.sp == at.sp,
+                (Some(restarts), _) => restarts,
+            };
+            if self.news.handlers[&thread]
+                .iter()
+                .zip(&seen)
+                .any(unfinished)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether this thread's call has to wait for the `SIGCHLD` handler of the one waiting
     /// thread. The call's return window would hold that handler, and the call can need it to
     /// go on. With several waits the handler can need the call as well, so it is made.
-    pub(super) fn call_waits(&self, thread: ThreadId) -> bool {
-        !self.news.several
-            && self.pending.is_empty()
-            && self.handler_thread().is_some_and(|owner| owner != thread)
+    pub(super) fn call_waits(&mut self, thread: ThreadId) -> Result<bool> {
+        let owner = self.handler_thread().filter(|&owner| owner != thread);
+        match owner.filter(|_| self.pending.is_empty()) {
+            Some(owner) => Ok(!self.others_wait(owner)?),
+            None => Ok(false),
+        }
     }
 
-    /// The threads with an open handler of their own that can run beside a `SIGCHLD` handler.
-    /// `given` gets a signal with this resume, so its handler begins now.
+    /// The threads with an open handler of their own that run beside the `SIGCHLD` handler of
+    /// `owner`. `given` gets a signal with this resume, so its handler begins now.
     fn handlers_open(
         &mut self,
+        owner: ThreadId,
         given: Option<ThreadId>,
     ) -> Result<std::collections::BTreeSet<ThreadId>> {
-        let unknown = |thread: ThreadId| {
+        let unknown = |thread: ThreadId, why: &str| {
             Err(unsupported(format!(
                 "park: cannot tell whether thread {:x} is in a signal handler, beside a SIGCHLD \
-                 handler",
+                 handler: {why}",
                 thread.0.native_id
             )))
         };
-        let several = self.news.several;
+        let mut open: std::collections::BTreeSet<_> = given.into_iter().collect();
+        if !self.others_wait(owner)? {
+            return Ok(open);
+        }
         let mut waits = self.parked.iter();
         let hidden = waits.find(|(_, w)| w.handler_sp.is_none() && w.inner.is_none());
-        if let Some((&thread, _)) = hidden.filter(|_| several) {
-            return unknown(thread);
+        if let Some((&thread, _)) = hidden {
+            return unknown(thread, "its frames did not tell when it began to wait");
         }
-        let mut open = std::collections::BTreeSet::new();
-        let known: Vec<_> = self.news.handlers.iter().map(|(&t, &p)| (t, p)).collect();
-        for (thread, place) in known {
+        for thread in self.news.handlers.keys().copied().collect::<Vec<_>>() {
             if Some(thread) == given
                 || self.parked.contains_key(&thread)
                 || self.held_at_wait(thread)
@@ -747,40 +1044,108 @@ impl Session {
                 continue;
             }
             let regs = self.regs(thread)?;
-            let at = (get(&regs, PC)?, get(&regs, 31)?);
-            match self.in_handler(&regs) {
-                // At an armed entry it is about to make a call: see `call_waits`.
-                Some(true) if several || !self.breaks.contains_key(&at.0) => {
+            match self.in_handler(thread, &regs)? {
+                Seen::Open => {
                     open.insert(thread);
                 }
-                Some(false) if place != Some(at) => {
-                    self.news.handlers.remove(&thread);
-                }
-                None if several => return unknown(thread),
+                Seen::Over => self.handlers_over(thread, &Place::of(&regs)?),
+                Seen::Unknown(why) => return unknown(thread, why),
                 // It stays held during the handler, as every thread outside one.
-                _ => {}
+                Seen::Coming => {}
             }
         }
         Ok(open)
     }
 
-    /// The one waiting thread whose `SIGCHLD` handler is open, when no other thread was sent
-    /// to a handler.
-    fn handler_alone(&self) -> Option<ThreadId> {
-        let owner = self.handler_thread()?;
-        let mut others = self.parked.iter().filter(|(&t, _)| t != owner);
-        let other = others.any(|(_, w)| w.handler_sp.is_some());
-        let sent = self.news.handlers.keys().any(|&t| t != owner);
-        (!other && !sent).then_some(owner)
+    /// The end of a program in which a thread that is held beside a `SIGCHLD` handler may be the
+    /// one that the handler waits for (#242). Such a thread stands at a call that the
+    /// platform has to make, or inside a handler of its own. The program is held still for
+    /// the look, once, when the handler has run alone for the limit.
+    pub(super) fn check_alone(&mut self) -> Result<()> {
+        let Some(alone) = self.news.alone.as_ref() else {
+            return Ok(());
+        };
+        let (owner, now) = (alone.owner, crate::clock::now());
+        if alone.looked || self.stopped || now < alone.since + STOP_BUDGET {
+            return Ok(());
+        }
+        let Some(threads) = self.held_threads()? else {
+            // A stop is on its way, or the process is about to end.
+            return Ok(());
+        };
+        self.news.alone.as_mut().unwrap().looked = true;
+        let mut found: Vec<_> = threads
+            .iter()
+            .filter(|t| t.id != owner.0.native_id)
+            .filter_map(|t| {
+                let seen = one(&self.seen(tid(t.id, owner.0.generation), &t.at));
+                if self.breaks.contains_key(&t.at.pc) {
+                    return Some((0, t.id, format!("at its traced call {}", t.number)));
+                }
+                match seen {
+                    Seen::Open => Some((1, t.id, "inside its own signal handler".into())),
+                    Seen::Unknown(why) => {
+                        let why = format!("perhaps inside its own signal handler ({why})");
+                        Some((2, t.id, why))
+                    }
+                    Seen::Over | Seen::Coming => None,
+                }
+            })
+            .collect();
+        found.sort();
+        let Some((_, thread, place)) = found.into_iter().next() else {
+            return Ok(());
+        };
+        Err(unsupported(format!(
+            "park: the SIGCHLD handler of waiting thread {:x} did not return within the limit of \
+             {:.1} s, while thread {thread:x} is held {place}; the handler may wait for that \
+             thread (#242): pid={}",
+            owner.0.native_id,
+            STOP_BUDGET.as_secs_f64(),
+            self.id.0.native_id
+        )))
+    }
+    fn held_threads(&mut self) -> Result<Option<Vec<Held>>> {
+        #[cfg(all(test, feature = "test-park-order"))]
+        if let Some(shown) = SHOWN.take() {
+            let held = |[id, number, pc, sp, fp, lr]: [u64; 6]| Held {
+                id,
+                number,
+                first: 0,
+                at: Place { pc, sp, fp, lr },
+            };
+            return Ok(Some(shown.into_iter().map(held).collect()));
+        }
+        let Some(hold) = Hold::take(self.task.0)? else {
+            return Ok(None);
+        };
+        let threads = hold.threads();
+        hold.release().and(threads)
     }
 
     /// The resume for every thread that can run now, with no return window open. `signal`
     /// goes to its thread with it. `None`: no thread can.
     pub(super) fn run_packet(&mut self, signal: Option<(ThreadId, i32)>) -> Result<Option<String>> {
         self.news.beside = false;
-        match (self.handler_alone(), signal) {
+        let owner = match self.handler_thread() {
+            Some(owner) if !self.others_wait(owner)? => Some(owner),
+            _ => None,
+        };
+        // Another thread's own signal goes with this resume, so that one runs too.
+        let owner = owner.filter(|&owner| signal.is_none_or(|(t, _)| t == owner));
+        match owner {
+            Some(owner) if self.news.alone.as_ref().is_some_and(|a| a.owner == owner) => {}
+            owner => {
+                self.news.alone = owner.map(|owner| Alone {
+                    owner,
+                    since: crate::clock::now(),
+                    looked: false,
+                })
+            }
+        }
+        match (owner, signal) {
             (Some(owner), None) => Ok(Some(format!("vCont;c:{:x}", owner.0.native_id))),
-            (Some(owner), Some((thread, number))) if thread == owner => {
+            (Some(owner), Some((_, number))) => {
                 Ok(Some(format!("vCont;C{number:02x}:{:x}", owner.0.native_id)))
             }
             _ => self.sibling_actions(signal),
@@ -795,6 +1160,7 @@ impl Session {
         news.interrupted = None;
         news.entered.clear();
         news.handlers.clear();
+        news.alone = None;
         news.beside = false;
         news.held.clear();
         news.doubt.clear();
@@ -1117,7 +1483,7 @@ impl Session {
         };
         let heard = threads
             .iter()
-            .any(|&[number, pc, first]| self.sigwait_call(number, pc, first));
+            .any(|t| self.sigwait_call(t.number, t.at.pc, t.first));
         #[cfg(feature = "test-park-order")]
         waits::looked(self);
         if heard {
@@ -1206,7 +1572,6 @@ impl Session {
             .parked
             .remove(&thread)
             .ok_or_else(|| unsupported("park: missing owner"))?;
-        self.news.several = true;
         if self.news.begun.remove(&thread) {
             self.news.resumed.insert(thread);
         }
@@ -1431,7 +1796,7 @@ impl Session {
             ready: true,
             blocked: Some(false),
             handler_sp: None,
-            inner: self.handler_open_at(thread, regs),
+            inner: self.handler_open_at(thread, regs)?,
             again: true,
             exec: self.exec_generation,
             call,
@@ -1498,9 +1863,7 @@ impl Session {
         address: u64,
         regs: &RegisterSet,
     ) -> Result<()> {
-        const MCONTEXT: u64 = 48;
         const X0: u64 = 16;
-        const SAVED_PC: u64 = 272;
         const SAVED_CPSR: u64 = 280;
         if !answered(regs)? {
             return Err(unsupported("park: signal action unavailable"));
@@ -1510,6 +1873,7 @@ impl Session {
         self.task.read(flags, &mut word)?;
         let restarts = i32::from_ne_bytes(word) & libc::SA_RESTART != 0;
         self.set_regs(thread, original)?;
+        self.handler_restarts(thread, restarts);
         if !restarts {
             self.news.resumed.remove(&thread);
             let mut long = [0; 8];
@@ -1619,10 +1983,11 @@ impl Session {
         // A thread that ended has no handler. A held one can wait inside its own.
         self.news.handlers.retain(|t, _| ids.contains(t));
         ids.retain(|t| !self.held_at_wait(*t));
-        if self.handler_thread().is_some() {
-            // During a waiting thread's SIGCHLD handler the siblings stay held (#242), except
-            // those in a handler of their own: the two handlers can wait for each other.
-            let open = self.handlers_open(signal.map(|(t, _)| t))?;
+        if let Some(owner) = self.handler_thread() {
+            // During a waiting thread's SIGCHLD handler the siblings stay held (#242). With
+            // another unfinished wait those in a handler of their own run: the two handlers can
+            // wait for each other.
+            let open = self.handlers_open(owner, signal.map(|(t, _)| t))?;
             ids.retain(|t| self.parked.contains_key(t) || open.contains(t));
             self.news.beside = !open.is_empty();
         }
@@ -2016,7 +2381,6 @@ impl Session {
         }
         self.parked.remove(&thread);
         if self.news.begun.remove(&thread) {
-            self.news.several |= signal != libc::SIGCHLD;
             self.news.resumed.insert(thread);
             self.news.interrupted = Some(Interrupted {
                 thread,

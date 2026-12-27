@@ -1930,7 +1930,7 @@ impl Session {
             || pc == p.gate
             || !self.breaks.contains_key(&pc)
             || get(regs, 31)? >= sp
-            || self.handler_frame_below(regs, sp) != Some(true)
+            || !self.handler_frame_below(regs, sp)
         {
             return Ok(false);
         }
@@ -1969,40 +1969,39 @@ impl Session {
     }
 
     /// Whether the frame-pointer chain from this stop reaches a frame that
-    /// the signal trampoline called, below the stack position `below`. Such a
-    /// frame is found before the chain leaves the handler's own stack. `None`:
-    /// the chain ends in no known way, so it does not tell.
-    fn handler_frame_below(&self, regs: &RegisterSet, below: u64) -> Option<bool> {
+    /// the signal trampoline called, below the stack position `below`.
+    fn handler_frame_below(&self, regs: &RegisterSet, below: u64) -> bool {
         // Return addresses may carry pointer-authentication bits.
         const ADDRESS: u64 = (1 << 47) - 1;
         // A stub is a leaf: its caller's return address is still in x30.
         if get(regs, 30).is_ok_and(|lr| in_signal_trampoline(lr & ADDRESS)) {
-            return Some(true);
+            return true;
         }
-        let mut fp = get(regs, 29).ok()?;
+        let Ok(mut fp) = get(regs, 29) else {
+            return false;
+        };
         for _ in 0..512 {
-            // The first function of a thread has no caller's frame.
-            if fp == 0 || fp >= below {
-                return Some(false);
-            }
-            if fp % 8 != 0 {
-                return None;
+            if fp == 0 || fp % 8 != 0 || fp >= below {
+                return false;
             }
             let mut record = [0u8; 16];
-            (&mut &*self.task as &mut dyn TraceMemory)
+            if (&mut &*self.task as &mut dyn TraceMemory)
                 .read(fp, &mut record)
-                .ok()?;
+                .is_err()
+            {
+                return false;
+            }
             let next = u64::from_le_bytes(record[..8].try_into().unwrap());
             let ret = u64::from_le_bytes(record[8..].try_into().unwrap()) & ADDRESS;
             if in_signal_trampoline(ret) {
-                return Some(true);
+                return true;
             }
-            if next != 0 && next <= fp {
-                return None;
+            if next <= fp {
+                return false;
             }
             fp = next;
         }
-        None
+        false
     }
 
     /// The handler's call is answered: put the interrupted call's window back
@@ -6321,7 +6320,7 @@ impl MacosTraceBackend {
                     self.handler_begins(index, &begun)?;
                 }
                 let s = &mut self.sessions[index];
-                s.handler_starts(at.thread, None);
+                s.handler_starts(at.thread, &begun, false)?;
                 if signal == libc::SIGCHLD {
                     s.owe()?;
                 }
@@ -6340,7 +6339,7 @@ impl MacosTraceBackend {
                 };
                 if in_signal_trampoline(get(&at, PC)?) {
                     self.handler_begins(index, &at)?;
-                    self.sessions[index].handler_starts(frame.thread, None);
+                    self.sessions[index].handler_starts(frame.thread, &at, false)?;
                 } else if own && signal == libc::SIGTRAP {
                     return Err(unsupported(
                         "park: SIGCHLD delivery ended outside a handler call",
@@ -6623,7 +6622,7 @@ impl MacosTraceBackend {
             }
             if self.routed_group {
                 // Its handler, if there is one, has not begun yet.
-                s.handler_starts(thread, Some((pc, get(&regs, 31)?)));
+                s.handler_starts(thread, &regs, true)?;
             }
             let token = s.signals.issue(s.id, thread, s.exec_generation, signal)?;
             self.events.push_back(TraceEvent::Signal {
@@ -6755,7 +6754,9 @@ impl MacosTraceBackend {
                     ));
                 }
                 if get(&regs, 31)? != sp || s.validate_park(thread, &regs).is_err() {
-                    if s.in_handler(&regs) != Some(false) || !s.breaks.contains_key(&pc) {
+                    if s.in_handler(thread, &regs)? != park::Seen::Over
+                        || !s.breaks.contains_key(&pc)
+                    {
                         return Err(unsupported("park: traced call during SIGCHLD handler"));
                     }
                     // The handler did not return: a long jump left it, and the wait with it.
@@ -6763,7 +6764,7 @@ impl MacosTraceBackend {
                     return self.intercept(index, thread, regs);
                 }
                 s.parked.get_mut(&thread).unwrap().handler_sp = None;
-                s.handler_ended(thread, &regs);
+                s.handler_ended(thread, &regs)?;
                 if s.parked[&thread].again {
                     // The children can have changed meanwhile: look at the wait anew.
                     s.validate_park(thread, &regs)?;
@@ -6798,7 +6799,7 @@ impl MacosTraceBackend {
         let beside =
             signal != libc::SIGTRAP && !s.pending.is_empty() && !s.pending.contains_key(&thread);
         let calls = signal == libc::SIGTRAP && s.breaks.contains_key(&pc);
-        if self.routed_group && calls && s.call_waits(thread) {
+        if self.routed_group && calls && s.call_waits(thread)? {
             // It stays at its armed entry and traps there again.
             return s.continue_absorbed();
         }
@@ -8741,6 +8742,7 @@ impl TraceBackend for MacosTraceBackend {
                     park::waits::running(&self.sessions[i]);
                 }
                 if self.routed_group {
+                    self.sessions[i].check_alone()?;
                     self.check_unseen(i)?;
                     self.serve_notice(i)?;
                 }

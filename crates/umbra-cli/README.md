@@ -214,9 +214,10 @@ caught signal for another child can run the handler while the selected child is
 still running. The wait stays parked afterward. If a `SIGCHLD` handler on a
 parked thread makes a traced call, even to the same `wait4` stub, the run stops
 before the wait answer. Meanwhile the threads that are in no handler stay held, so a
-handler that waits for one of them does not return (#242). Until two threads have waited
-at once, or an ordinary signal came at a parked wait, a traced call that another thread's
-handler makes also waits for that `SIGCHLD` handler. These are temporary limitations tracked
+handler that waits for one of them does not return (#242). If no other thread has an
+unfinished wait, threads in other handlers stay held too. After five seconds the run then
+ends with a reason if a held thread is at a traced call or in a handler. A slow handler
+beside such a thread ends the run in the same way. These are temporary limitations tracked
 by #284 and its signal-progress follow-ups, not full native signal parity.
 Ctrl-C role protection and foreground SIGINT delivery remain slice 2 of #284;
 SIGINT keeps its existing behavior, including killing the CLI in the foreground

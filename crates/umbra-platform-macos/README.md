@@ -1296,27 +1296,40 @@ the run with its number:
   the start of its handler and is held there. Only the owner of the window runs. The
   question about the handler follows when the window has closed.
 - **While another waiting thread runs its `SIGCHLD` handler**, both handlers run, as
-  natively: one can wait for the other. Who runs is worked out at every resume. With a
-  return window open, only its owner runs. Otherwise every thread runs that has a
-  handler of its own open, whichever handler began first, and also after a nested call.
-  The backend reads that from the thread's registers and frames at that resume: the signal
-  trampoline is among its callers, on whatever stack. After a return or a long jump out of
-  the handler it is not. If the frames do not tell, the thread stays held while the program
-  has had one wait at a time, like a thread in no handler, and otherwise the run ends and
-  names the thread. A wait that such a handler
-  makes is answered when its child has ended, also while the other handler is open. The
-  siblings in no handler stay held until the `SIGCHLD` handler returns (#242). The
-  `SIGCHLD` that the backend sends to a second waiting thread starts that thread's handler
-  also while the first one's is open.
-- **Until two threads have waited at once**, or an ordinary signal came at a parked wait,
-  a thread beside the `SIGCHLD` handler runs its own handler only up to its next traced
-  call. The call waits at its armed entry until the `SIGCHLD` handler ends, because its
-  return window would hold that handler, and the call can need it to go on. After that the
-  call is made at once: the other handler can need it. A call that blocks until the held
-  handler goes on then hangs (#242).
+  natively: one can wait for the other. The backend works out at each decision who runs.
+  With a return window open, only its owner runs. Otherwise the threads run that have a
+  handler of their own open, whichever handler began first, and also after a nested call.
+  Their traced calls are made at once. A wait that such a handler makes is answered when
+  its child has ended, also while the other handler is open. The siblings in no handler
+  stay held until the `SIGCHLD` handler returns (#242). The `SIGCHLD` that the backend
+  sends to a second waiting thread starts that thread's handler also while the first
+  one's is open.
+- **With no other unfinished wait**, the thread in its `SIGCHLD` handler runs alone. An
+  unfinished wait is one that is parked, or one that a handler of its own thread has
+  interrupted. Only the present state counts, not an earlier wait, signal or program in
+  the process. A thread in another handler could take something that the `SIGCHLD` handler
+  needs, or make a call whose return window holds that handler. So it stays held, and its
+  call waits at the armed entry.
+- **The limit for that.** A `SIGCHLD` handler that itself needs a held thread cannot
+  return (#242). When it has run alone for five seconds, the backend looks at the held
+  threads once. If one stands at a traced call, or is inside a handler of its own, or its
+  frames do not tell, the run ends. The reason names both threads, where the held one
+  stands and the limit. A handler that is only slow ends the run in the same way beside
+  such a thread. If every held thread is elsewhere, nothing ends the run, and a handler
+  that needs one of them hangs.
+- **Whether a handler is open.** Only threads that the backend sent to a handler are
+  checked, from their registers and frames. An open handler has the signal trampoline's
+  frame record, or the trampoline itself, in its chain, on whatever stack. It is over when
+  the thread stands at the stack position again where the signal came, or when its chain
+  has no such record and still ends at the same first function. Anything else is not
+  known: a chain that ends earlier, a record that is not valid, or more than 512 frames.
+  With another unfinished wait the run then ends and names the thread and the cause. This
+  can end a run although the handler has returned, if the program moves the thread to a
+  stack with a first function of its own, as coroutines do.
 - **A long jump out of the `SIGCHLD` handler** leaves the wait for good. The backend sees
-  that at the thread's next traced call, which then runs as any other. Until then the
-  held siblings stay held (#242).
+  that at the thread's next different traced call, which then runs as any other. Until
+  then the held siblings can stay held (#242). If the thread is still inside an enclosing
+  handler, or its frames do not tell, that call ends the run.
 - **A ready wait during a handler.** A wait
   that was ready before its thread went to the `SIGCHLD` handler is parked again for that
   time and keeps no return window. After the handler only a call that is known to be lost
@@ -1427,11 +1440,11 @@ wait. If `SIGCHLD` was pending and the wait collected a child, it sends the sign
 again while the process is stopped. In other cases the signal is still dropped.
 
 During a caught `SIGCHLD` handler on a routed parked wait, the platform
-holds the other threads, except those with an open handler of their own (see
-above). If the handler waits for a sibling’s acknowledgment
+holds the other threads, except those with an open handler of their own while
+another wait is unfinished (see above). If the handler waits for a sibling’s acknowledgment
 before reaping, the acknowledgment cannot arrive in time. In the bounded
 test the outer wait reaps the child. A handler that waits without a bound
-would hang the run (see #242).
+can hang the run, or end it at the limit above (see #242).
 
 `WNOHANG` is mask value 1 — the least significant bit, not `1 << 1`. The
 option register `x2` is truncated to 32 bits before it is read: arm64 leaves

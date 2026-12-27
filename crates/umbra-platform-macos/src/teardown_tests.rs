@@ -4394,6 +4394,7 @@ pub(super) mod routed {
         let wait = park::Wait {
             wanted: 43,
             call: [pc, 7, 42, 0, 0, 0],
+            inner: Some(false),
             ..Default::default()
         };
         s.parked.insert(second, wait);
@@ -4521,61 +4522,54 @@ pub(super) mod routed {
                     s.news.notice = park::Notice::Due;
                 }
                 s.stopped = true;
+                actions(p);
                 s.continue_run().unwrap();
-                wire(p, "vCont;c:7");
+                wire(p, "qfThreadInfo qsThreadInfo vCont;c:7");
             });
         }
         eprintln!("\nrouted: routed_park_held_beside_handler verified");
     }
-    /// One thread waits, and its SIGCHLD handler is open. Thread 8 took SIGUSR1 before. Whether
-    /// that handler is still open follows from the thread's registers and frames now, on any
-    /// stack. Only then does thread 8 run too, and not into a call.
+    /// Threads 7 and 9 wait, and the SIGCHLD handler of 7 is open. Thread 8 took SIGUSR1 before.
+    /// Whether that handler is still open follows from the thread's registers and frames now, on
+    /// any stack. Only then does thread 8 run too.
     #[test]
     fn routed_park_handler_state() {
         let inside = trampoline();
-        // Frame records of thread 8. Its normal stack is the middle part.
-        let mut memory = [0u64; 96];
-        let at = |memory: &[u64; 96], word: usize| memory[word..].as_ptr() as u64;
+        // Frame records of thread 8. Its normal stack is the middle part. The signal came at
+        // word 88, in a function with its record at 90, and with 8200 in x30.
+        let mut memory = [0u64; 128];
+        let at = |memory: &[u64; 128], word: usize| memory[word..].as_ptr() as u64;
         let mut record = |word: usize, next: Option<usize>, back: u64| {
             memory[word] = next.map_or(0, |n| at(&memory, n));
             memory[word + 1] = back;
         };
-        record(60, None, 8192); // the thread's first function
-        record(40, Some(60), 8192); // an ordinary function below it
-        record(36, Some(40), 8192); // the trampoline, on the same stack
-        record(34, Some(36), inside); // a handler
-        record(30, Some(34), 8192); // the trampoline again, for a signal in that handler
-        record(28, Some(30), inside); // the second handler
-        record(6, Some(40), 8192); // the trampoline on a stack below the normal one
+        record(110, None, 8192); // the thread's first function
+        record(90, Some(110), 8192); // the interrupted function
+        record(86, Some(90), 8200); // one that it calls after the handler
+        record(70, Some(90), 8200); // the trampoline, on the same stack
+        record(68, Some(70), inside); // a handler
+        record(60, Some(70), 8192); // a function called by a handler with no record
+        record(50, Some(68), 8192); // the trampoline again, for a signal in that handler
+        record(48, Some(50), inside); // the second handler
+        record(6, Some(90), 8200); // the trampoline on a stack below the normal one
         record(4, Some(6), inside);
-        record(86, Some(40), 8192); // and on one above it
-        record(84, Some(86), inside);
+        record(122, Some(90), 8200); // and on one above it
+        record(120, Some(122), inside);
         let place = |word| at(&memory, word);
         let cases = [
-            ("returned, in a deeper call", 8192, 20, place(40), 0, false),
-            (
-                "left for good, at the same depth",
-                8192,
-                50,
-                place(60),
-                0,
-                false,
-            ),
-            ("open", 8192, 32, place(34), 0, true),
-            (
-                "open, in a leaf function",
-                8192,
-                33,
-                place(36),
-                inside,
-                true,
-            ),
-            ("open, at the trampoline", inside, 36, place(40), 0, true),
-            ("a second one open inside it", 8192, 26, place(28), 0, true),
-            ("open on a stack below", 8192, 2, place(4), 0, true),
-            ("open on a stack above", 8192, 82, place(84), 0, true),
-            ("not known: no frame record", 8192, 20, 9, 0, false),
-            ("open, before a call", 4096, 33, place(36), inside, false),
+            ("returned, in a deeper call", 8192, 20, 90, 0, false),
+            ("returned, in a new call there", 8192, 84, 86, 0, false),
+            ("left for good, at the same depth", 8192, 100, 110, 0, false),
+            ("open", 8192, 66, 68, 0, true),
+            ("open, in a leaf function", 8192, 67, 70, inside, true),
+            ("open, at the trampoline", inside, 70, 90, 8200, true),
+            ("open, with no record", 8192, 64, 70, 8192, true),
+            ("open, with no record, in a call", 8192, 58, 60, 0, true),
+            ("a second one open inside it", 8192, 46, 48, 0, true),
+            ("open on a stack below", 8192, 2, 4, 0, true),
+            ("open on a stack above", 8192, 118, 120, 0, true),
+            ("open there, with no record", 8192, 116, 122, 8192, true),
+            ("open, before a call", 4096, 67, 70, inside, true),
         ];
         let mut wrong = Vec::new();
         for (state, pc, sp, fp, lr, runs) in cases {
@@ -4588,17 +4582,27 @@ pub(super) mod routed {
                     rsp::hex(&all)
                 };
                 b.sessions[0].task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
-                packet(p, &registers(8192, place(38), place(40), 0));
+                packet(p, &registers(8196, place(88), place(90), 8200));
                 b.stop(0, "T1ethread:8;".into(), false).unwrap();
                 wire(p, "g;thread:8;");
-                b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
-                actions(p);
-                packet(p, &registers(pc, place(sp), fp, lr));
-                let list = b.sessions[0].sibling_actions(None).unwrap().unwrap();
+                let s = &mut b.sessions[0];
+                s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                let wait = park::Wait {
+                    inner: Some(false),
+                    ..Default::default()
+                };
+                s.parked.insert(tid(9, 1), wait);
+                packet(p, "m7,8,9");
+                packet(p, "l");
+                packet(p, &registers(pc, place(sp), place(fp), lr));
+                let list = b.sessions[0].sibling_actions(None);
                 let wanted = if runs { "vCont;c:7;c:8" } else { "vCont;c:7" };
-                eprintln!("routed: handler {state}: {list}");
-                if list != wanted {
-                    wrong.push(format!("{state}: {list}"));
+                eprintln!("routed: handler {state}: {list:?}");
+                if !list
+                    .as_ref()
+                    .is_ok_and(|list| list.as_deref() == Some(wanted))
+                {
+                    wrong.push(format!("{state}: {list:?}"));
                 }
             });
         }
@@ -4635,6 +4639,12 @@ pub(super) mod routed {
             "the call was dispatched beside the handler: {wrong:#?}"
         );
         eprintln!("\nrouted: routed_park_call_waits verified");
+    }
+    /// A handler of this thread has begun.
+    fn started(s: &mut Session, thread: ThreadId) {
+        let regs = rsp::unhex(&context(8192)).unwrap();
+        let regs = RegisterSet::new(Architecture::Aarch64, regs).unwrap();
+        s.handler_starts(thread, &regs, false).unwrap();
     }
     const BEFORE: [&str; 3] = ["", "a signal at the wait", "a signal, then exec"];
     /// What came before the only wait there is now, of thread 7: an ordinary signal at that
@@ -4675,7 +4685,7 @@ pub(super) mod routed {
                 let s = &mut b.sessions[0];
                 s.stopped = true;
                 s.parked.get_mut(&waiter).unwrap().handler_sp = Some(64);
-                s.handler_starts(tid(8, 1), None);
+                started(s, tid(8, 1));
                 actions(p);
                 let mut regs = rsp::unhex(&context(8192)).unwrap();
                 regs[30 * 8..][..8].copy_from_slice(&inside.to_le_bytes());
@@ -4692,39 +4702,181 @@ pub(super) mod routed {
     }
     /// Threads 7 and 9 wait, and the SIGCHLD handler of 7 is open. Thread 8 is in a handler that
     /// keeps its way back outside the chain of frame records, so the chain ends in it. That does
-    /// not show that the handler is over: the run ends and names the thread and the cause.
+    /// not show that the handler is over: the run ends and names the thread and the cause. So it
+    /// does for a chain that is not valid or too long. For thread 7 itself the same frames do
+    /// not show a long jump out of its handler.
     #[test]
     fn routed_park_handler_hidden() {
-        let memory = [0u64, 8192, 0, 8192];
+        // One record of a handler, the record of the interrupted function, and a long chain.
+        let mut memory = vec![0u64; 1200];
+        for i in 0..520 {
+            memory[8 + 2 * i] = memory[10 + 2 * i..].as_ptr() as u64;
+        }
         let place = |word: usize| memory[word..].as_ptr() as u64;
+        let registers = |pc: u64, sp: u64, fp: u64| {
+            let mut all = rsp::unhex(&context(pc)).unwrap();
+            for (register, value) in [(29, fp), (30, 8192), (31, sp)] {
+                all[register * 8..][..8].copy_from_slice(&value.to_le_bytes());
+            }
+            rsp::hex(&all)
+        };
+        for (fp, cause) in [
+            (place(0), "its frames end before the place"),
+            (9, "a frame record is not valid"),
+            (place(8), "more than 512 frames"),
+        ] {
+            peer_case(|b, p| {
+                b.sessions[0].task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+                packet(p, &registers(8192, place(2) - 16, place(2)));
+                b.stop(0, "T1ethread:8;".into(), false).unwrap();
+                wire(p, "g;thread:8;");
+                let s = &mut b.sessions[0];
+                s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                let wait = park::Wait {
+                    inner: Some(false),
+                    ..Default::default()
+                };
+                s.parked.insert(tid(9, 1), wait);
+                packet(p, "m7,8,9");
+                packet(p, "l");
+                packet(p, &registers(8192, place(0) - 4096, fp));
+                let end = s.sibling_actions(None);
+                assert!(
+                    end.as_ref().is_err_and(|e| {
+                        let e = e.to_string();
+                        e.contains("cannot tell whether thread 8 is in a signal handler")
+                            && e.contains(cause)
+                    }),
+                    "thread 8 is held with no reason: {end:?}"
+                );
+            });
+        }
         peer_case(|b, p| {
-            let registers = |sp: u64, fp: u64| {
-                let mut all = rsp::unhex(&context(8192)).unwrap();
-                for (register, value) in [(29, fp), (30, 8192), (31, sp)] {
-                    all[register * 8..][..8].copy_from_slice(&value.to_le_bytes());
-                }
-                rsp::hex(&all)
-            };
-            b.sessions[0].task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
-            packet(p, &registers(place(2) - 16, place(2)));
-            b.stop(0, "T1ethread:8;".into(), false).unwrap();
-            wire(p, "g;thread:8;");
             let s = &mut b.sessions[0];
-            s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
-            s.parked.insert(tid(9, 1), park::Wait::default());
-            packet(p, "m7,8,9");
-            packet(p, "l");
-            packet(p, &registers(place(0) - 4096, place(0)));
-            let end = s.sibling_actions(None);
+            s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            started(s, tid(7, 1));
+            s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(place(2));
+            packet(p, &registers(4096, place(0) - 4096, place(0)));
+            let end = b.stop(0, "T05thread:7;".into(), false).unwrap_err();
+            let end = end.to_string();
             assert!(
-                end.as_ref().is_err_and(|e| {
-                    let e = e.to_string();
-                    e.contains("cannot tell whether thread 8 is in a signal handler")
-                }),
-                "thread 8 is held with no reason: {end:?}"
+                end.contains("traced call during SIGCHLD handler"),
+                "taken for a long jump: {end}"
             );
         });
         eprintln!("\nrouted: routed_park_handler_hidden verified");
+    }
+    /// One thread waits, and its SIGCHLD handler runs alone. Shortly before the limit nothing
+    /// happens. At the limit the run ends if a held thread stands at a call, or is or may be in
+    /// a handler of its own. A thread that is held elsewhere gives no reason.
+    ///
+    /// The end is false when the handler needs no other thread and is only slow: this test
+    /// cannot tell the two apart, and neither can the platform.
+    #[test]
+    fn routed_park_alone_limit() {
+        let inside = trampoline();
+        for (pc, lr, taken, wanted) in [
+            (4096, 0, false, "held at its traced call 6;"),
+            (8192, inside, true, "held inside its own signal handler;"),
+            (
+                8192,
+                0,
+                true,
+                "held perhaps inside its own signal handler (",
+            ),
+            (8192, 0, false, ""),
+        ] {
+            alone_case(taken, |s, start| {
+                at_time(start + STOP_BUDGET - Duration::from_millis(1));
+                park::SHOWN.set(Some(vec![[7, 0, 8192, 0, 0, 0], [8, 6, pc, 64, 9, lr]]));
+                s.check_alone().unwrap();
+                at_time(start + STOP_BUDGET);
+                let end = s.check_alone();
+                if wanted.is_empty() {
+                    // The threads are looked at once: they cannot change.
+                    end.unwrap();
+                    at_time(start + 9 * STOP_BUDGET);
+                    return s.check_alone().unwrap();
+                }
+                let end = end.unwrap_err().to_string();
+                eprintln!("routed: {end}");
+                for part in ["waiting thread 7", "limit of 5.0 s", "thread 8 is", "#242"] {
+                    assert!(end.contains(part), "{part}: {end}");
+                }
+                assert!(end.contains(wanted), "{wanted}: {end}");
+            });
+        }
+        eprintln!("\nrouted: routed_park_alone_limit verified");
+    }
+    /// The handler ends shortly before the limit, or a second wait is there: no limit is left.
+    /// A later handler has its own.
+    #[test]
+    fn routed_park_alone_in_time() {
+        for ends in [true, false] {
+            alone_case(true, |s, start| {
+                let late = start + STOP_BUDGET - Duration::from_millis(1);
+                at_time(late);
+                s.check_alone().unwrap();
+                let owner = tid(7, 1);
+                s.stopped = true;
+                if ends {
+                    let regs = rsp::unhex(&context(4096)).unwrap();
+                    let regs = RegisterSet::new(Architecture::Aarch64, regs).unwrap();
+                    s.parked.get_mut(&owner).unwrap().handler_sp = None;
+                    s.handler_ended(owner, &regs).unwrap();
+                } else {
+                    s.parked.insert(tid(8, 1), park::Wait::default());
+                    // Thread 8 waits too now, and its frames do not tell where it does.
+                    s.run_packet(None).unwrap_err();
+                }
+                s.stopped = false;
+                at_time(start + 2 * STOP_BUDGET);
+                park::SHOWN.set(Some(vec![[8, 6, 4096, 0, 0, 0]]));
+                s.check_alone().unwrap();
+                assert!(park::SHOWN.take().is_some(), "the threads were looked at");
+                if ends {
+                    s.parked.get_mut(&owner).unwrap().handler_sp = Some(64);
+                    s.run_packet(None).unwrap();
+                    at_time(start + 3 * STOP_BUDGET - Duration::from_millis(1));
+                    park::SHOWN.set(Some(vec![[8, 6, 4096, 0, 0, 0]]));
+                    s.check_alone().unwrap();
+                    at_time(start + 3 * STOP_BUDGET);
+                    s.check_alone().unwrap_err();
+                }
+            });
+        }
+        eprintln!("\nrouted: routed_park_alone_in_time verified");
+    }
+    fn at_time(now: Instant) {
+        crate::clock::SCRIPT.set(Some((now, now)));
+    }
+    /// Thread 7's handler begins to run alone at the given time. `taken`: thread 8 took a
+    /// signal before that.
+    fn alone_case(taken: bool, f: impl FnOnce(&mut Session, Instant)) {
+        let start = Instant::now();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            peer_case(|b, p| {
+                at_time(start);
+                let s = &mut b.sessions[0];
+                if taken {
+                    started(s, tid(8, 1));
+                }
+                s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                let packet_ = s.run_packet(None).unwrap();
+                assert_eq!(packet_.as_deref(), Some("vCont;c:7"));
+                s.stopped = false;
+                for _ in 0..2 {
+                    packet(p, "m7,8");
+                    packet(p, "l");
+                }
+                f(s, start);
+            })
+        }));
+        crate::clock::SCRIPT.set(None);
+        park::SHOWN.set(None);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
     }
     /// Several threads have waited, and thread 8's frames do not tell whether its handler is
     /// open: it runs, or its wait was made there. The run ends and names the thread.
@@ -4737,13 +4889,14 @@ pub(super) mod routed {
                 let s = &mut b.sessions[0];
                 s.pending.clear();
                 s.stopped = true;
-                s.news.several = true;
-                s.handler_starts(second, None);
-                actions(p);
+                started(s, second);
+                packet(p, "m7,8,9");
+                packet(p, "l");
                 if waits {
                     s.parked.get_mut(&second).unwrap().inner = None;
                 } else {
-                    s.parked.remove(&second);
+                    let wait = s.parked.remove(&second).unwrap();
+                    s.parked.insert(tid(9, 1), wait);
                     // A frame record cannot be at this address.
                     let mut regs = rsp::unhex(&context(8192)).unwrap();
                     regs[29 * 8] = 9;

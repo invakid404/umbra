@@ -10873,7 +10873,7 @@ fn slate_c10_10_fork_helper_refusal() {
     // changed only the stop handling. single_thread and Fork still match.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("89b1411a6ec5d78b489432d8ef3a4232b8ea517f941b3a08103d853b68918ac6"),
+        Some("c7db473e4873f4cd4a1cfeadf0be0a27cf50ad6f1bf317778d2b57595ab95d75"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20966,6 +20966,32 @@ fn routed_waits_cross_hidden() {
     );
     eprintln!("\nrouted: routed_waits_cross_hidden verified");
 }
+/// The only waiting thread's SIGCHLD handler needs a thread that is held inside its own handler
+/// (#242). The run ends at the limit and names both.
+#[cfg(feature = "test-routed-park")]
+fn needs_held(case: &str) {
+    run_ends(
+        case,
+        &[
+            "park: the SIGCHLD handler of waiting thread",
+            "did not return within the limit of 5.0 s, while thread",
+            "is held inside its own signal handler",
+            "(#242)",
+        ],
+    );
+    eprintln!("\nrouted: routed_waits_{case} verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_one_needs() {
+    needs_held("one_needs");
+}
+/// The same with both handlers on alternate stacks.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_one_needs_alt() {
+    needs_held("one_needs_alt");
+}
 /// The run gives no answer and says why. Returns what it printed.
 #[cfg(feature = "test-routed-park")]
 fn run_ends(case: &str, reasons: &[&str]) -> String {
@@ -21097,8 +21123,6 @@ waits_tests! {
     routed_waits_one_flag: "one_flag", None;
     routed_waits_one_again: "one_again", None;
     routed_waits_one_again_exec: "one_again_exec", None;
-    routed_waits_one_needs: "one_needs", None;
-    routed_waits_one_needs_alt: "one_needs_alt", None;
     routed_waits_child_left: "child_left", None;
     routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
     routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
