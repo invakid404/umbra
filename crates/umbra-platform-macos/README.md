@@ -1293,7 +1293,13 @@ Without another indication of a hold, a later `SIGCHLD` call can have no details
 program gets no warning. The backend has no timestamp to tell the orders apart. A handler without `SA_SIGINFO` gets no details, so none of
 this applies to it. Programs must tolerate extra notifications and coalescing. The backend reads the thread's signal mask. If the thread blocks `SIGCHLD`, the wait is
 answered and the call is left to a thread that can take it. A call sent again after
-a loss can then come after the wait's answer. Otherwise the backend
+a loss can then come after the wait's answer. An ordinary signal's handler can block `SIGCHLD`
+and begin on the thread whose `SIGCHLD` was just lost. The thread then sends itself the signal
+before the handler's first instruction, so it is pending there until the handler returns, as
+natively. Any other replacement for a running program goes to the process. If every thread
+blocks `SIGCHLD` at that moment, the kernel gives it to the first one, and it stays pending
+there also when another thread unblocks the signal (from source).
+If the waiting thread does not block `SIGCHLD`, the backend
 asks the waiting thread for its own Mach port and uses `__pthread_kill` to
 send `SIGCHLD` to that thread. A process signal can land on a held sibling.
 At the signal stop the backend releases the port reference, restores the
