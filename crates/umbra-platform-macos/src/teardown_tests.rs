@@ -5633,6 +5633,49 @@ pub(super) mod routed {
         }
         eprintln!("\nrouted: routed_park_look_held verified");
     }
+    /// The frames of thread 7 are on 1000 pages, and each reading of the clock is 1 ms later. A
+    /// look lets the program go on after 0.1 s, and says so where it needs those frames.
+    #[test]
+    fn routed_park_look_short() {
+        let mut memory = vec![0u64; 1002 * 2048];
+        for i in 0..1000 {
+            memory[8 + 2048 * i] = memory[8 + 2048 * (i + 1)..].as_ptr() as u64;
+        }
+        let fp = memory[8..].as_ptr() as u64;
+        let result = std::panic::catch_unwind(|| {
+            peer_case(|b, _| {
+                let (owner, start) = (tid(7, 1), Instant::now());
+                at_time(start);
+                let s = &mut b.sessions[0];
+                own_memory(s);
+                begins(s, owner, [4096, 512, fp, 8192]);
+                s.parked.get_mut(&owner).unwrap().handler_sp = Some(512);
+                s.run_packet(None).unwrap();
+                s.stopped = false;
+                crate::clock::SCRIPT.set(None);
+                let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let reads = read.clone();
+                let later = move || {
+                    let n = reads.fetch_add(1, Ordering::SeqCst);
+                    start + STOP_BUDGET + Duration::from_millis(n)
+                };
+                crate::clock::NOW_CALLBACK.with(|slot| slot.replace(Some(Box::new(later))));
+                let left = [7, 0, 8192, 640, fp, 8192];
+                park::SHOWN.set(Some(vec![left, [8, 6, 4096, 64, 0, 0]]));
+                let end = s.check_alone().unwrap_err().to_string();
+                let took = read.load(Ordering::SeqCst);
+                assert!(took < 120, "the program was held for {took} ms");
+                assert!(end.contains("could not be read within 0.1 s"), "{end}");
+            })
+        });
+        crate::clock::NOW_CALLBACK.with(|slot| slot.borrow_mut().take());
+        crate::clock::SCRIPT.set(None);
+        park::SHOWN.set(None);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        eprintln!("\nrouted: routed_park_look_short verified");
+    }
     /// Thread 8 is back at its wait after a restarting handler, and has not made the call again.
     /// A question who may run changes nothing about that, however often it is asked, and
     /// neither does a second signal there. The record goes when thread 8 makes the call.
@@ -5712,6 +5755,11 @@ pub(super) mod routed {
             (
                 [8192, 640, outer, 8192],
                 "was left for another handler, and none of them returned within the limit",
+            ),
+            (
+                [8192, 512, 9, 8192],
+                "was left, perhaps for another handler (its frames do not tell: a frame record is \
+                 not valid), and none of them returned within the limit",
             ),
             (wait, ""),
             ([4096, 640, fp, 8192], ""),

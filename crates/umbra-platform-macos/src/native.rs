@@ -7568,6 +7568,11 @@ fn stop_thread(packet: &str) -> Option<u64> {
     u64::from_str_radix(thread.trim_start_matches('p'), 16).ok()
 }
 
+/// The helper did not do what a resume asked for, or does not know it: nothing ran.
+fn resume_refused(packet: &str) -> bool {
+    packet.is_empty() || packet.starts_with('E')
+}
+
 fn stopped_for_exec(packet: &str) -> bool {
     packet
         .get(3..)
@@ -7879,9 +7884,10 @@ impl Session {
     /// The breakpoint must be in the memory of the image that is there now. After an `exec`
     /// the table can still name those of the image before, where the thread would run on.
     ///
-    /// Until the resume has gone out the program stays held, whatever goes wrong here, and
-    /// can take the end request. `Other` means that it was resumed and no stop came back: it
-    /// must be interrupted.
+    /// Until a resume has taken effect the program stays held and can take the end request. So
+    /// it can after a refused resume, and after a stop of which the rest cannot be read.
+    /// Another packet is no answer to the resume. `Other` means that no answer came until the
+    /// limit: the program may run, and must be interrupted.
     fn take_waiting_signals(
         &mut self,
         thread: u64,
@@ -7903,9 +7909,11 @@ impl Session {
         };
         let place = rsp::hex(&stop.to_le_bytes()[..size]);
         let mut request = format!("P{PC:x}={place};thread:{thread:x};");
+        // Set while the last request still waits for its answer.
+        let mut sent = false;
         loop {
             // A part of a request that went out stops the end request too, and is reported there.
-            if self.rsp.teardown_send(&request, deadline).is_err() {
+            if !std::mem::take(&mut sent) && self.rsp.teardown_send(&request, deadline).is_err() {
                 return Ok(still);
             }
             let resumed = !request.starts_with('P');
@@ -7932,14 +7940,19 @@ impl Session {
                 request = format!("vCont;c:{thread:x}");
                 continue;
             }
-            let kind = teardown_reply(&packet, pid)?;
+            let kind = teardown_reply(&packet, pid);
             let own = stop_thread(&packet) == Some(thread);
-            if own && matches!(kind, TeardownReply::Stop(0x05)) {
-                return Ok(kind);
+            if own && kind == Ok(TeardownReply::Stop(0x05)) {
+                return Ok(still);
             }
+            let refused = resume_refused(&packet);
             steps.push(TeardownStep::Reply(packet));
-            if !own || !matches!(kind, TeardownReply::Stop(_)) {
-                return Ok(kind);
+            match kind {
+                // The thread is at the breakpoint now, and one signal is off.
+                Ok(TeardownReply::Stop(_)) if own => {}
+                Ok(TeardownReply::Other) if !refused => sent = true,
+                Ok(TeardownReply::Other) | Err(_) => return Ok(still),
+                Ok(kind) => return Ok(kind),
             }
         }
     }
@@ -7974,7 +7987,7 @@ impl Session {
         steps.extend(teardown_prologue(&mut self.rsp));
         // A running peer must observe an interrupt before k is dispatched.
         // 250ms stop + 1250ms kill/confirmation share the original 1500ms cap.
-        let stop_deadline = deadline.min(started + Duration::from_millis(250));
+        let mut stop_deadline = deadline.min(started + Duration::from_millis(250));
         let mut failure = (!self.rsp.begin_teardown())
             .then(|| "ordinary RSP frame incomplete at teardown handover".to_string());
         let mut closed = false;
@@ -8039,13 +8052,22 @@ impl Session {
                     }
                 }
             }
+            // The step continued a thread, and its answer is still to come.
+            let mut stepped = false;
             let settled = failure.is_none() && !exit_seen && self.stopped && !pending_attach;
             if let Some(thread) = open.filter(|_| settled && !inherited_interrupt) {
                 let limit = stop_deadline.min(crate::clock::now() + Duration::from_millis(125));
                 match self.take_waiting_signals(thread, limit, &mut steps) {
                     Ok(TeardownReply::Exit) => exit_seen = true,
                     Ok(TeardownReply::Stop(_)) => {}
-                    Ok(TeardownReply::Other) => self.stopped = false,
+                    Ok(TeardownReply::Other) => {
+                        // Only here can the stop come later than the 250 ms: this step made
+                        // the interrupt necessary, and without it `k` had gone out by now.
+                        // The total of 1.5 s stays.
+                        self.stopped = false;
+                        stepped = true;
+                        stop_deadline = deadline.min(started + Duration::from_millis(1000));
+                    }
                     Err(why) => failure = Some(why),
                 }
             }
@@ -8073,7 +8095,14 @@ impl Session {
                         }
                         rsp::TeardownRead::Packet(packet) => {
                             let kind = teardown_reply(&packet, pid);
+                            let held = kind.is_err() || resume_refused(&packet);
                             steps.push(TeardownStep::Reply(packet));
+                            if stepped && held {
+                                // As in the step itself: `k` can follow.
+                                self.stopped = true;
+                                stopped = true;
+                                break;
+                            }
                             match kind {
                                 Ok(TeardownReply::Stop(signal)) => {
                                     // T11 settles an inherited interrupt. Teardown's own

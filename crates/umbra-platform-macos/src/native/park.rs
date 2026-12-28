@@ -97,6 +97,8 @@ pub(super) struct News {
     handlers: std::collections::BTreeMap<ThreadId, Vec<Handler>>,
     /// The waiting thread that runs its `SIGCHLD` handler with every other thread held.
     alone: Option<Alone>,
+    /// During a look at a running program: when it has to go on.
+    look_ends: std::cell::Cell<Option<Instant>>,
     /// At the last resume a thread ran beside the `SIGCHLD` handler of a waiting one.
     pub(super) beside: bool,
     /// The CPU time of each held parked thread. It uses none until it takes a signal, so
@@ -133,9 +135,15 @@ struct Handler {
     /// The handler may not have begun yet.
     coming: bool,
     /// It interrupted a begun wait. True: the wait starts again after it, or that is not
-    /// known yet. False: the wait ends with `EINTR`. The record goes when the thread comes to a
-    /// traced call after the handler, so it says nothing about a wait that has started again.
+    /// known yet. False: the wait ends with `EINTR`. The record goes when the thread makes that
+    /// call again or is seen elsewhere, so it says nothing about a wait that has started again.
     wait: Option<bool>,
+}
+impl Handler {
+    /// The handler is over and the thread is back at the wait that it interrupted.
+    fn starts_again(&self, at: &Place) -> bool {
+        self.wait == Some(true) && (self.at.pc, self.at.sp) == (at.pc, at.sp)
+    }
 }
 
 /// The last record of a chain of frames, or why it is not known: in the words for now, and in
@@ -148,6 +156,11 @@ const INVALID: [&str; 2] = [
 const LONG: [&str; 2] = [
     "its frames are on more than 1024 pages",
     "when the signal came, its frames were on more than 1024 pages",
+];
+
+const SLOW: [&str; 2] = [
+    "its frames could not be read within 0.1 s",
+    "when the signal came, its frames could not be read within 0.1 s",
 ];
 
 /// Where a thread stands, without the signature bits of its addresses.
@@ -177,6 +190,8 @@ const SAVED_PC: u64 = 272;
 const ADDRESS: u64 = (1 << 47) - 1;
 /// The size of a memory page on Darwin arm64.
 const PAGE: usize = 16384;
+/// How many pages of a stack one walk reads at most.
+const PAGES: usize = 1024;
 
 /// What a thread's registers and frames say about a handler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,11 +209,31 @@ pub(super) enum Seen {
 struct Alone {
     owner: ThreadId,
     since: Instant,
-    /// The held threads were looked at when the limit passed. They cannot change.
-    looked: bool,
+    /// When a thread came to a traced call and was held there, if that was later. The handler
+    /// can create a thread.
+    came: std::collections::BTreeMap<ThreadId, Instant>,
+    /// The time of the next look at the threads. The first is at the limit.
+    next: Instant,
     /// The owner left its handler and its wait by a long jump, and is in no handler. The
     /// process is interrupted, so that the others can run again.
     left: bool,
+}
+
+/// How long after a look at the threads the next one comes, at least, and how many times as long
+/// as the look took. So the looks cost the program about one percent of its time at most.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+const LOOK_SHARE: u32 = 100;
+/// How long one look may read stacks, for all threads together. The program stands still.
+const LOOK_LIMIT: Duration = Duration::from_millis(100);
+
+/// What a look at the threads shows while one waiting thread's handler runs alone.
+enum Look {
+    /// Nothing that ends the wait or the run.
+    On,
+    /// The waiting thread is outside every handler.
+    Left,
+    /// The handler may wait for a held thread, for this reason.
+    End(String),
 }
 
 /// A thread of a running process that is held still.
@@ -820,7 +855,7 @@ impl Session {
         if !coming {
             (at.pc, at.sp) = self.interrupted_at(regs).unwrap_or((0, 0));
         }
-        self.handlers_over(thread, &at);
+        self.handlers_over(thread, &at, false);
         let first = self.walk(&at, &[]).first;
         let handler = Handler {
             at,
@@ -880,7 +915,9 @@ impl Session {
         let mut last = None;
         // Each record is above the one before, or a handler that was not found yet leaves its
         // own stack there. So the chain ends. It is read in pages, and a deep one stays cheap.
+        // Many frames can return to the same place, so an answer about one is kept.
         let (mut page, mut start, mut pages) = (vec![0u8; PAGE], None, 0);
+        let mut trampoline = std::collections::BTreeMap::new();
         let first = loop {
             if fp == 0 {
                 break Ok(last);
@@ -888,17 +925,26 @@ impl Session {
             let mut memory = &*self.task;
             let memory = &mut memory as &mut dyn TraceMemory;
             let offset = fp as usize % PAGE;
+            let late = |ends| crate::clock::now() >= ends;
+            if start != Some(fp - offset as u64) && self.news.look_ends.get().is_some_and(late) {
+                break Err(SLOW);
+            }
             let mut record = [0u8; 16];
             if !fp.is_multiple_of(8) {
                 break Err(INVALID);
             }
             if offset + 16 > PAGE {
+                // It lies on two pages.
+                if pages + 2 > PAGES {
+                    break Err(LONG);
+                }
+                pages += 2;
                 if memory.read(fp, &mut record).is_err() {
                     break Err(INVALID);
                 }
             } else {
                 if start != Some(fp - offset as u64) {
-                    if pages == 1024 {
+                    if pages == PAGES {
                         break Err(LONG);
                     }
                     pages += 1;
@@ -911,7 +957,9 @@ impl Session {
             }
             let next = u64::from_le_bytes(record[..8].try_into().unwrap());
             let ret = u64::from_le_bytes(record[8..].try_into().unwrap()) & ADDRESS;
-            inside |= in_signal_trampoline(ret);
+            inside |= *trampoline
+                .entry(ret)
+                .or_insert_with(|| in_signal_trampoline(ret));
             let mut leaves = false;
             for (h, open) in handlers.iter().zip(&mut open) {
                 let free = fp < h.at.sp && h.at.sp - fp < 128;
@@ -985,15 +1033,17 @@ impl Session {
     /// The thread stands at a traced call that is made now, or its wait has returned. What its
     /// finished handlers interrupted is over too: a wait that starts again is a new one.
     pub(super) fn goes_on(&mut self, thread: ThreadId, regs: &RegisterSet) -> Result<()> {
-        self.handlers_over(thread, &Place::of(regs)?);
+        self.handlers_over(thread, &Place::of(regs)?, true);
         Ok(())
     }
 
-    /// Forget the handlers of this thread that are over.
-    fn handlers_over(&mut self, thread: ThreadId, at: &Place) {
+    /// Forget the handlers of this thread that are over. If the thread stands at the wait that
+    /// one of them interrupted, that wait is still open until the thread makes the call:
+    /// `begins`. Without that, this is only a question, and the record stays.
+    fn handlers_over(&mut self, thread: ThreadId, at: &Place, begins: bool) {
         let mut seen = self.seen(thread, at).into_iter();
         if let Some(handlers) = self.news.handlers.get_mut(&thread) {
-            handlers.retain(|_| seen.next() != Some(Seen::Over));
+            handlers.retain(|h| seen.next() != Some(Seen::Over) || !begins && h.starts_again(at));
             if handlers.is_empty() {
                 self.news.handlers.remove(&thread);
             }
@@ -1004,7 +1054,7 @@ impl Session {
     pub(super) fn handler_ended(&mut self, thread: ThreadId, regs: &RegisterSet) -> Result<()> {
         self.news.old.remove(&thread);
         self.news.alone = None;
-        self.handlers_over(thread, &Place::of(regs)?);
+        self.handlers_over(thread, &Place::of(regs)?, true);
         Ok(())
     }
 
@@ -1048,7 +1098,7 @@ impl Session {
                 (None, _) => false,
                 (_, Seen::Open) => true,
                 // It is about to start again. Anywhere else the thread has gone on.
-                (Some(true), Seen::Over) => (h.at.pc, h.at.sp) == (at.pc, at.sp),
+                (Some(true), Seen::Over) => h.starts_again(&at),
                 (Some(restarts), _) => restarts,
             };
             if self.news.handlers[&thread]
@@ -1067,10 +1117,14 @@ impl Session {
     /// go on. With several waits the handler can need the call as well, so it is made.
     pub(super) fn call_waits(&mut self, thread: ThreadId) -> Result<bool> {
         let owner = self.handler_thread().filter(|&owner| owner != thread);
-        match owner.filter(|_| self.pending.is_empty()) {
-            Some(owner) => Ok(!self.others_wait(owner)?),
-            None => Ok(false),
+        let Some(owner) = owner.filter(|_| self.pending.is_empty()) else {
+            return Ok(false);
+        };
+        let waits = !self.others_wait(owner)?;
+        if let Some(alone) = self.news.alone.as_mut().filter(|_| waits) {
+            alone.came.entry(thread).or_insert_with(crate::clock::now);
         }
+        Ok(waits)
     }
 
     /// The threads with an open handler of their own that run beside the `SIGCHLD` handler of
@@ -1112,7 +1166,7 @@ impl Session {
                 Seen::Open => {
                     open.insert(thread);
                 }
-                Seen::Over => self.handlers_over(thread, &Place::of(&regs)?),
+                Seen::Over => self.handlers_over(thread, &Place::of(&regs)?, false),
                 Seen::Unknown(why) => return unknown(thread, why),
                 // It stays held during the handler, as every thread outside one.
                 Seen::Coming => {}
@@ -1122,55 +1176,117 @@ impl Session {
     }
 
     /// The end of a program in which a thread that is held beside a `SIGCHLD` handler may be the
-    /// one that the handler waits for (#242). Such a thread stands at a call that the
-    /// platform has to make, or inside a handler of its own. The program is held still for
-    /// the look, once, when the handler has run alone for the limit.
+    /// one that the handler waits for (#242). Such a thread has been held for the limit at a
+    /// call that the platform has to make, or inside a handler of its own.
     ///
     /// The waiting thread is looked at first. If a long jump took it out of its handler, no
     /// handler runs alone any more: the process is interrupted, and every thread runs again.
+    /// The jump gives no stop, so the look comes again while the handler runs alone.
     pub(super) fn check_alone(&mut self) -> Result<()> {
         let Some(alone) = self.news.alone.as_ref() else {
             return Ok(());
         };
-        let (owner, now) = (alone.owner, crate::clock::now());
         let waits = self.stopped || self.wake_deadline.is_some();
-        if alone.looked || alone.left || waits || now < alone.since + STOP_BUDGET {
+        let start = crate::clock::now();
+        if alone.left || waits || start < alone.next {
             return Ok(());
         }
-        let Some(threads) = self.held_threads()? else {
+        let Some(look) = self.look()? else {
             // A stop is on its way, or the process is about to end.
             return Ok(());
         };
+        let end = crate::clock::now();
+        #[cfg(feature = "test-park-order")]
+        eprintln!(
+            "routed: look at the threads took {} us",
+            (end - start).as_micros()
+        );
+        let alone = self.news.alone.as_mut().unwrap();
+        alone.next = end + LOOK_AGAIN.max(LOOK_SHARE * (end - start));
+        match look {
+            Look::On => {
+                #[cfg(feature = "test-park-order")]
+                waits::looked_alone(self);
+                Ok(())
+            }
+            Look::Left => {
+                alone.left = true;
+                Ok(())
+            }
+            Look::End(why) => Err(unsupported(why)),
+        }
+    }
+    /// Hold the program still, and decide from the registers and the stacks that it has then.
+    /// While it runs, a thread can use the place of an old frame for something else. The hold
+    /// ends before the result is used. `None`: the program could not be held.
+    fn look(&self) -> Result<Option<Look>> {
+        #[cfg(all(test, feature = "test-park-order"))]
+        if let Some(shown) = SHOWN.take() {
+            let held = |[id, number, pc, sp, fp, lr]: [u64; 6]| Held {
+                id,
+                number,
+                first: 0,
+                at: Place { pc, sp, fp, lr },
+            };
+            let look = self.judge(&shown.into_iter().map(held).collect::<Vec<_>>());
+            if let Some(released) = RELEASED.take() {
+                released();
+            }
+            return Ok(Some(look));
+        }
+        let Some(hold) = Hold::take(self.task.0)? else {
+            return Ok(None);
+        };
+        let look = hold.threads().map(|t| t.map(|t| self.judge(&t)));
+        hold.release().and(look)
+    }
+    /// What follows from where the threads of a held program stand.
+    fn judge(&self, threads: &[Held]) -> Look {
+        let ends = crate::clock::now() + LOOK_LIMIT;
+        self.news.look_ends.set(Some(ends));
+        let look = self.judged(threads);
+        self.news.look_ends.set(None);
+        look
+    }
+    fn judged(&self, threads: &[Held]) -> Look {
+        let Some(alone) = self.news.alone.as_ref() else {
+            return Look::On;
+        };
+        let (owner, now) = (alone.owner, crate::clock::now());
         let runs = threads.iter().find(|t| t.id == owner.0.native_id);
         let state = match runs {
             // It stands at its wait again, or at a call, and its own stop is on the way.
-            Some(t) if self.breaks.contains_key(&t.at.pc) => return Ok(()),
+            Some(t) if self.breaks.contains_key(&t.at.pc) => return Look::On,
             Some(t) => self.child_handler(owner, &t.at),
             None => Seen::Unknown("the thread was not found"),
         };
-        let elsewhere = runs.is_some_and(|t| self.anywhere(owner, &t.at) == Seen::Open);
-        let alone = self.news.alone.as_mut().unwrap();
-        if state == Seen::Over && !elsewhere {
-            alone.left = true;
-            return Ok(());
-        }
-        alone.looked = true;
-        #[cfg(feature = "test-park-order")]
-        waits::looked_alone(self);
         let state = match state {
-            Seen::Over => "was left for another handler, and none of them returned".into(),
+            Seen::Over => match runs.map_or(Seen::Over, |t| self.anywhere(owner, &t.at)) {
+                Seen::Over => return Look::Left,
+                // A handler is about to begin.
+                Seen::Coming => return Look::On,
+                Seen::Open => "was left for another handler, and none of them returned".into(),
+                // The stop of an interrupt would not tell more.
+                Seen::Unknown(why) => format!(
+                    "was left, perhaps for another handler (its frames do not tell: {why}), and \
+                     none of them returned"
+                ),
+            },
             Seen::Unknown(why) => format!("may not have returned (its frames do not tell: {why})"),
             Seen::Open | Seen::Coming => "did not return".to_string(),
         };
         let mut found: Vec<_> = threads
             .iter()
-            .filter(|t| t.id != owner.0.native_id)
-            .filter_map(|t| {
-                let seen = one(&self.seen(tid(t.id, owner.0.generation), &t.at));
+            .map(|t| (t, tid(t.id, owner.0.generation)))
+            .filter(|&(_, thread)| {
+                let since = alone.came.get(&thread).unwrap_or(&alone.since);
+                thread != owner && now >= *since + STOP_BUDGET
+            })
+            .filter_map(|(t, thread)| {
                 if self.breaks.contains_key(&t.at.pc) {
                     return Some((0, t.id, format!("at its traced call {}", t.number)));
                 }
-                match seen {
+                match one(&self.seen(thread, &t.at)) {
                     Seen::Open => Some((1, t.id, "inside its own signal handler".into())),
                     Seen::Unknown(why) => {
                         let why = format!("perhaps inside its own signal handler ({why})");
@@ -1182,16 +1298,16 @@ impl Session {
             .collect();
         found.sort();
         let Some((_, thread, place)) = found.into_iter().next() else {
-            return Ok(());
+            return Look::On;
         };
-        Err(unsupported(format!(
+        Look::End(format!(
             "park: the SIGCHLD handler of waiting thread {:x} {state} within the limit of {:.1} s, \
              while thread {thread:x} is held {place}; the handler may wait for that thread \
              (#242): pid={}",
             owner.0.native_id,
             STOP_BUDGET.as_secs_f64(),
             self.id.0.native_id
-        )))
+        ))
     }
     /// The state of the `SIGCHLD` handler that interrupted this thread's wait.
     fn child_handler(&self, thread: ThreadId, at: &Place) -> Seen {
@@ -1229,27 +1345,6 @@ impl Session {
         }
         Ok(())
     }
-    fn held_threads(&mut self) -> Result<Option<Vec<Held>>> {
-        #[cfg(all(test, feature = "test-park-order"))]
-        if let Some(shown) = SHOWN.take() {
-            let held = |[id, number, pc, sp, fp, lr]: [u64; 6]| Held {
-                id,
-                number,
-                first: 0,
-                at: Place { pc, sp, fp, lr },
-            };
-            let threads = shown.into_iter().map(held).collect();
-            if let Some(released) = RELEASED.take() {
-                released();
-            }
-            return Ok(Some(threads));
-        }
-        let Some(hold) = Hold::take(self.task.0)? else {
-            return Ok(None);
-        };
-        let threads = hold.threads();
-        hold.release().and(threads)
-    }
 
     /// The resume for every thread that can run now, with no return window open. `signal`
     /// goes to its thread with it. `None`: no thread can.
@@ -1264,10 +1359,12 @@ impl Session {
         match owner {
             Some(owner) if self.news.alone.as_ref().is_some_and(|a| a.owner == owner) => {}
             owner => {
+                let since = crate::clock::now();
                 self.news.alone = owner.map(|owner| Alone {
                     owner,
-                    since: crate::clock::now(),
-                    looked: false,
+                    since,
+                    came: Default::default(),
+                    next: since + STOP_BUDGET,
                     left: false,
                 })
             }
