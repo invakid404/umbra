@@ -1269,7 +1269,17 @@ child back to its parent, which the kernel records as `CLD_CONTINUED` (6). When
 the handler call begins, the backend writes the child's real details into its
 `siginfo_t`: `CLD_EXITED`, `CLD_KILLED` or `CLD_DUMPED`, the PID, the user and
 the status. A call that covers several ends names one child: the last one, unless
-the kernel's own record of the signal names another. Programs must tolerate extra
+the kernel's own record of the signal names another. The kernel gives the details of an
+end to the next handler call, also to that of an ordinary signal. If only this platform's
+hold put the ordinary signal first, its call took them, and the `SIGCHLD` call has none.
+The backend knows its own hold by one of four facts: the end came between the first look at
+the ordinary signal's stop and the resume that gives the signal; the signal came to a held
+waiting thread whose saved mask does not block `SIGCHLD`; the call comes in a wait that was
+already held then; or it comes at the first instruction of another handler. Then the backend
+fills in the one end that is not reported yet and that it knew by then, from its own record.
+With any other number the run ends, and the reason names the children. With none of the four
+facts the program itself chose the order, and the call stays as the kernel made it.
+Programs must tolerate extra
 notifications and coalescing. The backend reads the thread's signal mask. If the thread blocks `SIGCHLD`, the wait is
 answered and the call is left to a thread that can take it. A call sent again after
 a loss can then come after the wait's answer. Otherwise the backend
@@ -1404,7 +1414,11 @@ resumes anything, and also while the process runs. A thread with an unexplained 
 not leave its wait before it was asked which signals are pending on it. It is asked in its
 parked wait's place, and the backend interrupts the process for that if no stop comes.
 While the kernel still shows a signal, a further rise of such a thread is left to the next
-resume, which looks for the signal's thread.
+resume, which looks for the signal's thread. A child's end or this platform's interrupt that
+explained a rise at such a look counts only until that thread is found. If the thread took
+another signal, that one is given to it, and the first explanation is open again. Without a
+`SIGCHLD` handler a child's end explains nothing by itself; its signal does, when a stop
+shows it.
 The kernel also wakes a held thread for a signal that it blocks, and keeps the signal
 pending. That is the process's first thread for a signal that every thread blocks, and any
 thread for one that is sent to it alone (both measured, also when the signal is pending
@@ -1431,10 +1445,11 @@ thread, the limit and the last failure.
 All this is about a wait that goes on. From the source: if the process ends or replaces its
 image before the next check, the old wait can go away with no report of a loss.
 
-Four matches are weaker, because one rise can stand for two events:
+Four matches are weaker for a signal that is taken after the last look, because one rise can
+stand for two events:
 
-- The end of a child explains one rise of one thread, unless that thread is known to
-  block `SIGCHLD` and is not the first one. Another signal that the thread took in the
+- With a `SIGCHLD` handler, the end of a child explains one rise of one thread, unless that
+  thread is known to block `SIGCHLD` and is not the first one. Another signal that the thread took in the
   same moment is then not seen (#632).
 - The kernel gives this platform's interrupt to the process's first thread (measured),
   so the interrupt explains one rise of that thread.
@@ -1460,7 +1475,10 @@ handler was already installed at the last resume, or at this stop before any
 signal set when that call begins and shows it nowhere. The program's memory can
 change afterwards, so a thread in `sigwait` counts whichever signals it waits for. A
 `SIGCHLD` stop that the backend itself answers with no signal counts too, unless the
-stopped thread is in `sigwait`. After a loss a parked thread that does not block the
+stopped thread is in `sigwait`. Before the backend makes a call for a ready or an open wait,
+it asks the thread. If the signal is not there, the kernel still has it for another thread,
+and no call is made. One case differs: the thread's rise was explained by the child's end,
+and the thread does not have the signal. Then it is used up, and the call is made. After a loss a parked thread that does not block the
 signal runs the handler. With no such thread, the backend sends one `SIGCHLD` again
 once the process runs. It holds the process for that moment and reads every thread's
 registers. While one is in `sigwait`, nothing is sent and the call stays owed. A
