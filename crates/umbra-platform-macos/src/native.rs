@@ -2087,6 +2087,7 @@ impl Session {
     fn go(&mut self, packet: &str) -> Result<()> {
         let first = self.before_resume(packet)?;
         let packet = first.as_deref().unwrap_or(packet);
+        self.gives(packet)?;
         let (window, handler) = (self.window_open(), self.handler_open());
         let live = self.live.as_mut().unwrap();
         if handler {
@@ -5201,6 +5202,13 @@ impl MacosTraceBackend {
             }
             ReturnKind::WaiterMask { original, address } => {
                 let entry = pending.entry;
+                let used = self.used_up(index, thread);
+                let s = &mut self.sessions[index];
+                if used && s.news.notice == park::Notice::Due {
+                    #[cfg(feature = "test-park-order")]
+                    eprintln!("routed: used up on tid={}", thread.0.native_id);
+                    s.news.notice = park::Notice::Lost;
+                }
                 let regs = s.finish_waiter_mask(thread, entry, original, address, &regs)?;
                 let Some(regs) = regs else { return Ok(()) };
                 if s.parked.contains_key(&thread) {
@@ -6315,8 +6323,10 @@ impl MacosTraceBackend {
                     return s.go(&packet);
                 }
                 // The step's own end, or this platform's late interrupt, or a signal that
-                // another parked thread took meanwhile.
-                let other = !own && park::parked_signal(signal) && s.parked.contains_key(&thread);
+                // another thread took meanwhile: an ordinary one of a parked thread, or
+                // `SIGCHLD`, which every thread can have pending. That one has its own path.
+                let parked = park::parked_signal(signal) && s.parked.contains_key(&thread);
+                let other = !own && (parked || signal == libc::SIGCHLD);
                 let step = own && matches!(signal, libc::SIGTRAP | libc::SIGCHLD);
                 if !in_signal_trampoline(get(&begun, PC)?)
                     || !(step || other || signal == libc::SIGSTOP)
@@ -6326,11 +6336,13 @@ impl MacosTraceBackend {
                     )));
                 }
                 if at.signal == libc::SIGCHLD {
-                    self.handler_begins(index, &begun)?;
+                    self.handler_begins(index, at.thread, &begun)?;
+                } else {
+                    self.sessions[index].wipes(&begun)?;
                 }
                 let s = &mut self.sessions[index];
                 s.handler_starts(at.thread, &begun, false)?;
-                if signal == libc::SIGCHLD {
+                if own && signal == libc::SIGCHLD {
                     s.owe()?;
                 }
                 if !other {
@@ -6347,7 +6359,7 @@ impl MacosTraceBackend {
                     s.regs(frame.thread)?
                 };
                 if in_signal_trampoline(get(&at, PC)?) {
-                    self.handler_begins(index, &at)?;
+                    self.handler_begins(index, frame.thread, &at)?;
                     self.sessions[index].handler_starts(frame.thread, &at, false)?;
                 } else if own && signal == libc::SIGTRAP {
                     return Err(unsupported(
@@ -9219,6 +9231,10 @@ impl TraceBackend for MacosTraceBackend {
             }
             #[cfg(feature = "test-park-order")]
             park::waits::held_stop(&self.sessions, i, token.signal)?;
+            if !child {
+                // Children can have ended during this stop.
+                self.see_ends(i)?;
+            }
             let s = &mut self.sessions[i];
             let interrupted = if child {
                 None
@@ -9246,6 +9262,10 @@ impl TraceBackend for MacosTraceBackend {
             }
             if s.before_resume("")?.is_some() {
                 return Err(unsupported("park: two signals at one resume"));
+            }
+            match specific.as_deref() {
+                Some(packet) => s.gives(packet)?,
+                None => s.gives(&format!("vCont;C{:02x}", token.signal))?,
             }
             let window = s.window_open();
             let live = s.live.as_mut().unwrap();
