@@ -10875,9 +10875,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // only the stop, return and teardown paths. single_thread and the Fork and Park arms
     // match 34d5cb51 byte for byte.
     // The answers of the step before k change only the teardown. All three match 7f1f47eb.
+    // The changes for signals that meet are in the resume, stop and return paths. All three
+    // still match 7f1f47eb.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("6fe2c65ff84f82864973994bb505f67f75be292d12161f917002c73b5fa524e7"),
+        Some("c9dcc341797fd3a575b97f295b3355f0cf07ad6149fcd02130b1423dc5f4ed41"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
