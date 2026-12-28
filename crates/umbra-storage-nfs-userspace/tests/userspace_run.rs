@@ -21215,6 +21215,8 @@ waits_tests! {
     routed_waits_gone_alrm: "gone_alrm", Some("signal 14 gone");
     routed_waits_left_wait: "left_wait", Some("signal 14 before");
     routed_waits_inner_wait: "inner_wait", Some("signal 30 woken");
+    routed_waits_inner_open: "inner_open", Some("handler open notice=");
+    routed_waits_inner_open_eintr: "inner_open_eintr", Some("handler open notice=");
     routed_notice_merged: "notice_merged", Some("call_return ended=2");
     routed_notice_call_return: "notice_call_return", Some("call_return ended=1");
     routed_notice_call_entry: "notice_call_entry", Some("call_entry ended=1");

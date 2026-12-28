@@ -4176,7 +4176,7 @@ pub(super) mod waits {
     /// child's signal can stop that thread first, and then no question would be left.
     pub(crate) fn report_before(sessions: &[Session], stop: &str) -> bool {
         let named = std::env::var("UMBRA_PARK_TEST")
-            .is_ok_and(|t| t.contains("_woken_") || t == "inner_wait");
+            .is_ok_and(|t| t.contains("_woken_") || t.starts_with("inner_"));
         selected()
             && named
             && stop.starts_with("T14")
@@ -4561,12 +4561,35 @@ pub(super) mod waits {
     /// The second look with the same state comes after a complete first one.
     pub(crate) fn served(sessions: &[Session]) -> Result<()> {
         static LOOKS: AtomicU32 = AtomicU32::new(0);
+        if selected() && (test("inner_open") || test("inner_open_eintr")) {
+            return open_served(&sessions[0]);
+        }
         if !selected() || !test("used_blocked") || !sessions.get(1).is_some_and(|c| c.reaped) {
             return Ok(());
         }
         let s = &sessions[0];
         let runs = s.live.is_some() && !s.stopped && s.pending.is_empty();
         if runs && holds(s.task.0)? == Some(0) && LOOKS.fetch_add(1, SeqCst) == 1 {
+            put(s, LOOKED, 1);
+        }
+        Ok(())
+    }
+
+    /// The `inner_open` cases: child 1's call was put off, and the thread that it is for runs a
+    /// handler that blocks `SIGCHLD`. The handler ends once the call is no longer put off, or
+    /// after the second look with the same state.
+    fn open_served(s: &Session) -> Result<()> {
+        static LOOKS: AtomicU32 = AtomicU32::new(0);
+        let runs = s.live.is_some() && !s.stopped && s.pending.is_empty();
+        if !runs || LOOKS.load(SeqCst) > 1 || holds(s.task.0)? != Some(0) {
+            return Ok(());
+        }
+        let mut word = [0; 4];
+        if s.task.read(IDLE, &mut word).is_err() || word == [0; 4] {
+            return Ok(());
+        }
+        if LOOKS.fetch_add(1, SeqCst) == 1 {
+            mark!("routed: check point handler open notice={:?}", s.news.notice);
             put(s, LOOKED, 1);
         }
         Ok(())
@@ -4716,7 +4739,7 @@ pub(super) mod waits {
         };
         let case = match name.as_str() {
             "left_wait" => Some("mask_usr1"),
-            "inner_wait" => Some("woken_usr1"),
+            "inner_wait" | "inner_open" | "inner_open_eintr" => Some("woken_usr1"),
             name => name.strip_prefix("signal_").or(name.strip_prefix("eintr_")),
         };
         let number = match case.and_then(|n| n.strip_prefix(at)) {

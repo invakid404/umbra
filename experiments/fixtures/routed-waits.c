@@ -83,6 +83,8 @@ static void on_leave(int s) { on_ordinary(s); siglongjmp(back, 1); }
 // A handler that makes a wait of its own, with SIGCHLD blocked.
 static pid_t inner; static int inner_status = -1;
 static void on_inner(int s) { int e = errno; inner = waitpid(kid[1], &inner_status, 0); on_ordinary(s); errno = e; }
+// A handler that blocks SIGCHLD and stays open until the platform has looked at the running program.
+static void on_open(int s) { if (routed) { atomic_store(&PAGE->idle, 1); UNTIL(atomic_load(&PAGE->looked)); } on_ordinary(s); }
 static void act(int number, void (*f)(int), int flags) {
     struct sigaction a; memset(&a, 0, sizeof a); a.sa_handler = f; a.sa_flags = flags; sigaddset(&a.sa_mask, SIGCHLD);
     if (sigaction(number, &a, NULL)) _exit(91);
@@ -817,6 +819,13 @@ int main(int argc, char **argv) {
         if (!routed) { CHECK(!pthread_kill(t[0], SIGUSR1)); UNTIL(atomic_load(&ordinary)); asleep(&PAGE->slot[0]); }
         end(0); CHECK(!pthread_join(t[0], NULL)); int n = atomic_load(&calls); shown(&PAGE->slot[0]);
         say("routed: waits inner=%s status=%s\n", who(inner), ended_as(inner_status)); say("routed: waits calls at the answer=%d ordinary=%d\n", n, atomic_load(&ordinary)); show_calls();
+    } else if (IS("inner_open") || IS("inner_open_eintr")) {
+        // The same without the inner wait. The first thread blocks SIGCHLD for good, so only the waiting thread can take child 1's call,
+        // and only after its SIGUSR1 handler. In the eintr case the wait ends, and the call comes all the same.
+        stays = IS("inner_open_eintr"); start(11, 0, 0); install(on_child, 0); act(SIGUSR1, on_open, stays ? 0 : SA_RESTART);
+        t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); block(SIG_BLOCK, SIGUSR1);
+        if (!routed) { CHECK(!pthread_kill(t[0], SIGUSR1)); UNTIL(atomic_load(&ordinary)); if (stays) UNTIL(atomic_load(&PAGE->slot[0].done)); else asleep(&PAGE->slot[0]); }
+        end(0); answer(t[0], 0); say("routed: waits calls at the answer=%d ordinary=%d\n", atomic_load(&calls), atomic_load(&ordinary)); if (stays) collect(0); show_calls();
     } else if (!strncmp(c, "signal_", 7)) {  // an ordinary signal meets the platform's question before the wait, or the wait's return
         int number = strstr(c, "alrm") ? SIGALRM : SIGUSR1; signal(number, on_ordinary);
         start(11, 0, 0); start(12, 0, 0); install(on_child, 0); mask_child(SIG_BLOCK); end(0); UNTIL(pending());
