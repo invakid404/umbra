@@ -20946,6 +20946,21 @@ fn routed_waits_single_busy_never_usr1() {
         ],
     );
 }
+/// Two children end just before SIGUSR1's handler call, which takes the kernel's details of the
+/// last end. The platform cannot tell which child the next SIGCHLD call is for, so the run ends.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_near_two_return_two_usr1() {
+    let reason = "Umbra cannot tell which end this SIGCHLD call is for: children [";
+    signal_lost("near_two_return_two_usr1", ["signal 30 look", reason]);
+}
+/// The same when both children end while the running program is stopped with SIGUSR1.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_held_two_usr1() {
+    let reason = "Umbra cannot tell which end this SIGCHLD call is for: children [";
+    signal_lost("held_two_usr1", ["signal 30 held", reason]);
+}
 /// The check point and the reason of a signal that comes between a look and its resume.
 #[cfg(feature = "test-routed-park")]
 const GAP: [&str; 2] = [
@@ -21046,6 +21061,21 @@ waits_tests! {
     routed_waits_running_child: "running_child", None;
     routed_waits_late_child: "late_child", Some("wait_return ended=1");
     routed_waits_near_child: "near_child", None;
+    routed_waits_near_child_first: "near_child_first", Some("call before the report");
+    routed_waits_near_other: "near_other", Some("end decided");
+    routed_waits_near_left: "near_left", Some("end decided");
+    routed_waits_near_all: "near_all", Some("end decided");
+    routed_waits_near_two: "near_two", None;
+    routed_waits_near_two_shown: "near_two_shown", Some("signal 20 look");
+    routed_waits_near_two_step_usr1: "near_two_step_usr1", Some("signal 30 look");
+    routed_waits_near_two_return_usr1: "near_two_return_usr1", Some("signal 30 look");
+    routed_waits_held_usr1: "held_usr1", Some("signal 30 held");
+    routed_waits_held_blocked_usr1: "held_blocked_usr1", Some("signal 30 held");
+    routed_waits_ended_one_child: "ended_one_child", Some("signal 20 look");
+    routed_waits_ended_one_usr1: "ended_one_usr1", Some("signal 30 look");
+    routed_waits_ended_two_usr1: "ended_two_usr1", Some("signal 30 look");
+    routed_waits_near_inner: "near_inner", None;
+    routed_waits_near_exec: "near_exec", Some("call before the report");
     routed_waits_nested: "nested", None;
     routed_waits_nested_unblock: "nested_unblock", None;
     routed_waits_nested_blocked: "nested_blocked", None;

@@ -38,8 +38,8 @@ struct slot { int status; atomic_int saved; pid_t want, got; int err; atomic_int
 struct shared { atomic_int held, settled, unshown, sends, idle, report, looked, asleep, called, before, answered, queues; struct slot slot[4]; };
 
 static const char *mode;
-static int routed, made, gates[4][2];
-static pid_t kid[4];
+static int routed, made, gates[5][2];
+static pid_t kid[5];
 static char out[4096]; static size_t used;
 static struct call { pid_t pid; int code, status; } call_[32];
 static atomic_int calls, ordinary, order;
@@ -56,7 +56,7 @@ static void leave(int code) { if (write(2, out, used) != (ssize_t)used) _exit(90
 #define CHILD_UNTIL(x) do { while (!(x)) if (!routed && getppid() == 1) _exit(92); } while (0)
 
 static const char *who(pid_t p) {
-    static const char *n[] = {"child1", "child2", "child3", "child4"};
+    static const char *n[] = {"child1", "child2", "child3", "child4", "child5"};
     for (int i = 0; i < made; i++) if (kid[i] == p) return n[i];
     return p == -1 ? "error" : p ? "other" : "zero";
 }
@@ -109,6 +109,18 @@ static void on_near(int s, siginfo_t *i, void *c) {
     int e = errno, n = atomic_load(&calls); on_child(s, i, c);
     if (!n) { atomic_store(&PAGE->held, 1); UNTIL(ended(kid[1])); }
     errno = e;
+}
+// The same, and SIGUSR1 comes to the second waiting thread before child 2 ends. In the routed run a check point does both.
+static pthread_t second_;
+static void on_near_usr1(int s, siginfo_t *i, void *c) {
+    int e = errno, n = atomic_load(&calls); on_child(s, i, c);
+    if (!n && !routed) { if (pthread_kill(second_, SIGUSR1)) _exit(91); UNTIL(atomic_load(&ordinary)); atomic_store(&PAGE->held, 1); UNTIL(ended(kid[1])); }
+    errno = e;
+}
+// The same as `on_near`, but the first call leaves its wait for good. SIGCHLD stays blocked until the thread unblocks it.
+static sigjmp_buf near_;
+static void on_near_leave(int s, siginfo_t *i, void *c) {
+    int n = atomic_load(&calls); on_near(s, i, c); if (!n) siglongjmp(near_, 1);
 }
 // Whether a process has ended, collected or not.
 static int over(pid_t p) {
@@ -215,6 +227,18 @@ static void on_pick(int s, siginfo_t *i, void *c) {
     int e = errno, st = -1; pid_t r = waitpid(i->si_pid, &st, WNOHANG);
     if (r > 0) { picked = r; picked_status = st; } on_child(s, i, c); errno = e;
 }
+// The first SIGCHLD call stays open until a second thread has made a wait inside its own handler. Child 2 ends while every
+// thread blocks SIGCHLD, so the kernel keeps its signal on the first thread. Then the second one unblocks it and waits.
+static void on_near_open(int s, siginfo_t *i, void *c) {
+    int e = errno, n = atomic_load(&calls); on_child(s, i, c);
+    if (!n) { if (kill(getpid(), SIGUSR1)) _exit(91); UNTIL(atomic_load(&PAGE->slot[2].done)); }
+    errno = e;
+}
+static void on_near_inner(int s) {
+    int e = errno; struct slot *w = &PAGE->slot[2]; w->status = -1; atomic_store(&PAGE->held, 1); UNTIL(ended(kid[1]));
+    if (routed) while (!atomic_load(&PAGE->report)) if (close(REPORT) != -1 || errno != EBADF) _exit(91);
+    mask_child(SIG_UNBLOCK); w->got = wait_call(kid[1], &w->status, 0, NULL); atomic_store(&w->done, 1); on_ordinary(s); errno = e;
+}
 static void install(void (*f)(int, siginfo_t *, void *), int flags) {
     struct sigaction a; memset(&a, 0, sizeof a); a.sa_sigaction = f; a.sa_flags = SA_SIGINFO | SA_RESTART | flags;
     CHECK(!sigaction(SIGCHLD, &a, NULL));
@@ -222,14 +246,18 @@ static void install(void (*f)(int, siginfo_t *, void *), int flags) {
 static int named_signal(const char *c) {
     return strstr(c, "vtalrm") ? SIGVTALRM : strstr(c, "prof") ? SIGPROF : strstr(c, "alrm") ? SIGALRM : strstr(c, "hup") ? SIGHUP : SIGUSR1;
 }
+static atomic_int stop_;
+static void *spins(void *a) { UNTIL(atomic_load(&stop_)); return a; }
 static int pending(void) { sigset_t m; CHECK(!sigpending(&m)); return sigismember(&m, SIGCHLD); }
 
-// A child ends with `code`, or by `sig`, once its pipe is written; `held`: once a check point holds.
+// A child ends with `code`, or by `sig`, once its pipe is written; `held`: once a check point holds, or if it is 2, once
+// child 2 has ended, the second wait has begun and the platform has decided about that end.
 static void start(int code, int sig, int held) {
     int i = made; CHECK(!pipe(gates[i])); kid[i] = fork(); CHECK(kid[i] >= 0);
     if (!kid[i]) {
         char b;
-        if (held) { CHILD_UNTIL(atomic_load(&PAGE->held)); } else CHECK(read(gates[i][0], &b, 1) == 1);
+        if (held > 1) { CHILD_UNTIL(over(kid[1]) && atomic_load(&PAGE->slot[1].port) && (!routed || atomic_load(&PAGE->looked))); }
+        else if (held) { CHILD_UNTIL(atomic_load(&PAGE->held)); } else CHECK(read(gates[i][0], &b, 1) == 1);
         if (sig) { signal(sig, SIG_DFL); raise(sig); }
         _exit(code);
     }
@@ -265,6 +293,10 @@ static void *waiter(void *arg) {
 static void *leaver(void *p) {
     if (!sigsetjmp(back, 0)) { waiter(&PAGE->slot[0]); CHECK(0); }
     traced(3); waiter(&PAGE->slot[1]); return p;
+}
+static void *near_leaver(void *p) {
+    if (!sigsetjmp(near_, 0)) { waiter(&PAGE->slot[0]); CHECK(0); }
+    traced(3); mask_child(SIG_UNBLOCK); waiter(&PAGE->slot[1]); return p;
 }
 // Its SIGCHLD handler is left at once. The thread then makes no call until the other thread's handler has ended.
 static void *jumper(void *p) {
@@ -442,7 +474,74 @@ int main(int argc, char **argv) {
         answer(t[0], 0); mask_child(SIG_UNBLOCK);
         if (IS("running_child")) go(1);
         UNTIL(atomic_load(&calls) >= 2); collect(1); show_calls();
-    } else if (IS("near_child")) {  // child 2 ends while the first call runs
+    } else if (IS("near_other") || IS("near_left")) {  // the same, and the wait that stays open is for a third child
+        // "left": the first call leaves its wait by a long jump, and that thread waits again.
+        int left = IS("near_left"); start(11, 0, 0); start(12, 0, 1); start(13, 0, 0); install(left ? on_near_leave : on_near, 0);
+        if (left) { PAGE->slot[0].want = PAGE->slot[1].want = kid[2]; CHECK(!pthread_create(&t[0], NULL, near_leaver, NULL)); asleep(&PAGE->slot[0]); } else t[0] = park(0, kid[2]);
+        mask_child(SIG_BLOCK); go(0); UNTIL(atomic_load(&calls)); if (left) asleep(&PAGE->slot[1]);
+        if (routed) UNTIL(atomic_load(&PAGE->looked)); mask_child(SIG_UNBLOCK);
+        UNTIL(atomic_load(&calls) >= 2); go(2); answer(t[0], left); UNTIL(atomic_load(&calls) >= 3); collect(0); collect(1); settled(3); show_calls();
+    } else if (IS("near_inner")) {  // a wait begins while another one is ready and its thread's SIGCHLD handler is open
+        for (int i = 0; i < 3; i++) start(11 + i, 0, i == 1);
+        struct sigaction a; memset(&a, 0, sizeof a); a.sa_handler = on_near_inner; a.sa_flags = SA_RESTART; sigaddset(&a.sa_mask, SIGCHLD);
+        CHECK(!sigaction(SIGUSR1, &a, NULL)); install(on_near_open, 0);
+        block(SIG_BLOCK, SIGUSR1); t[0] = park(0, kid[0]); block(SIG_UNBLOCK, SIGUSR1); t[1] = park(1, kid[2]); block(SIG_BLOCK, SIGUSR1);
+        mask_child(SIG_BLOCK); go(0); answer(t[0], 0); mask_child(SIG_UNBLOCK); UNTIL(atomic_load(&calls) >= 2);
+        go(2); answer(t[1], 1); UNTIL(atomic_load(&calls) >= 3); settled(3);
+        say("routed: waits inner=%s status=%s ordinary=%d\n", who(PAGE->slot[2].got), ended_as(PAGE->slot[2].status), atomic_load(&ordinary)); show_calls();
+    } else if (!strncmp(c, "near_two", 8)) {  // two threads wait, and the second one can take the signal of child 2
+        // "shown": child 2 ends, and the second thread takes its signal, at the first thread's step to its handler. "usr1": SIGUSR1
+        // comes to it before that, at that step or at the handler's return. "two": child 5 ends with child 2.
+        int both_ = !!strstr(c, "_usr1"); for (int i = 0; i < (strstr(c, "_two_usr1") ? 5 : 4); i++) start(11 + i, 0, i == 1 || i == 4);
+        signal(SIGUSR1, on_ordinary); install(both_ ? on_near_usr1 : on_near, 0);
+        block(SIG_BLOCK, SIGUSR1); t[0] = park(0, kid[2]); block(SIG_UNBLOCK, SIGUSR1); second_ = t[1] = park(1, kid[3]); block(SIG_BLOCK, SIGUSR1);
+        mask_child(SIG_BLOCK); go(0); UNTIL(atomic_load(&calls) >= 2); mask_child(SIG_UNBLOCK); traced(3);
+        for (int i = 0; i < 2; i++) { go(2 + i); answer(t[i], i); UNTIL(atomic_load(&calls) >= 3 + i); }
+        collect(0); collect(1); if (made > 4) collect(4); settled(4); if (both_) say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
+        // Child 2 ends as the first call begins, so that call can name either child.
+        if (IS("near_two_shown") || IS("near_two_step_usr1")) say("routed: waits calls=%d\n", atomic_load(&calls)); else show_calls();
+    } else if (!strncmp(c, "held_", 5)) {
+        // Child 1 ends while the platform holds this running program at SIGUSR1's stop, natively after SIGUSR1's call. This thread blocks
+        // SIGCHLD. Another running thread takes it, or in the "blocked" case nobody until this one unblocks it. "two": child 2 ends too.
+        int all = IS("held_blocked_usr1"); for (int i = 0; i < (IS("held_two_usr1") ? 2 : 1); i++) start(11 + i, 0, 1);
+        signal(SIGUSR1, on_ordinary); install(on_child, 0); if (!all) CHECK(!pthread_create(&t[0], NULL, spins, NULL));
+        mask_child(SIG_BLOCK); CHECK(!raise(SIGUSR1)); UNTIL(atomic_load(&ordinary)); if (!routed) atomic_store(&PAGE->held, 1);
+        if (all) { UNTIL(ended(kid[0]) && pending()); mask_child(SIG_UNBLOCK); }
+        UNTIL(atomic_load(&calls)); atomic_store(&stop_, 1); if (!all) CHECK(!pthread_join(t[0], NULL));
+        for (int i = 0; i < made; i++) collect(i);
+        say("routed: waits ordinary=%d\n", atomic_load(&ordinary)); show_calls();
+    } else if (IS("ended_one_child")) {  // the second waiting thread takes the signal of another child's end. SIGCHLD has no handler
+        for (int i = 0; i < 3; i++) start(11 + i, 0, i > 1);
+        mask_child(SIG_BLOCK); t[0] = park(0, kid[0]); mask_child(SIG_UNBLOCK); t[1] = park(1, kid[1]); mask_child(SIG_BLOCK);
+        if (routed) while (!atomic_load(&PAGE->held)) traced(1);
+        else { atomic_store(&PAGE->held, 1); UNTIL(ended(kid[2])); }
+        traced(5); for (int i = 0; i < 2; i++) { go(i); answer(t[i], i); }
+        collect(2);
+    } else if (IS("ended_one_usr1") || IS("ended_two_usr1")) {
+        // SIGUSR1 comes to the second waiting thread when one or two other children have just ended. SIGCHLD has no handler.
+        int n = IS("ended_two_usr1") ? 4 : 3; for (int i = 0; i < n; i++) start(11 + i, 0, i > 1);
+        signal(SIGUSR1, on_ordinary); block(SIG_BLOCK, SIGUSR1); t[0] = park(0, kid[0]); block(SIG_UNBLOCK, SIGUSR1); t[1] = park(1, kid[1]); block(SIG_BLOCK, SIGUSR1);
+        if (routed) while (!atomic_load(&PAGE->held)) traced(1);
+        else { atomic_store(&PAGE->held, 1); for (int i = 2; i < n; i++) UNTIL(ended(kid[i])); CHECK(!pthread_kill(t[1], SIGUSR1)); UNTIL(atomic_load(&ordinary)); }
+        traced(5); for (int i = 0; i < 2; i++) { go(i); answer(t[i], i); }
+        for (int i = 2; i < n; i++) collect(i);
+        say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
+    } else if (IS("near_all")) {  // every thread waits when child 2 ends. The first thread blocks the signal
+        start(11, 0, 0); start(12, 0, 1); start(13, 0, 2); start(14, 0, 0); install(on_near, 0);
+        t[0] = park(0, kid[3]); mask_child(SIG_BLOCK); go(0); PAGE->slot[1].want = kid[2]; waiter(&PAGE->slot[1]); shown(&PAGE->slot[1]);
+        UNTIL(atomic_load(&calls) >= 2); mask_child(SIG_UNBLOCK); UNTIL(atomic_load(&calls) >= 3);
+        go(3); answer(t[0], 0); UNTIL(atomic_load(&calls) >= 4); collect(0); collect(1); settled(4); show_calls();
+    } else if (IS("near_exec")) {  // the signal of child 2 is still pending when the program is replaced
+        if (argc > 5) {
+            install(on_child, 0); traced(3); int none = atomic_load(&calls); mask_child(SIG_UNBLOCK); UNTIL(atomic_load(&calls)); traced(3);
+            int st = -1; pid_t r = waitpid(-1, &st, 0);
+            say("routed: waits calls before=%s blocked=%d after=%d\nrouted: waits collect=%s status=%s\n", argv[5], none, atomic_load(&calls), r > 0 ? "child2" : "none", ended_as(st));
+        } else {
+            start(11, 0, 0); start(12, 0, 1); install(on_near, 0); t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); go(0);
+            CHECK(!pthread_join(t[0], NULL) && PAGE->slot[0].got == kid[0]); traced(3);
+            char n[4]; snprintf(n, sizeof n, "%d", atomic_load(&calls)); execl(argv[0], argv[0], mode, c, argv[3], "after", n, NULL); CHECK(0);
+        }
+    } else if (IS("near_child") || IS("near_child_first")) {  // child 2 ends while the first call runs
         start(11, 0, 0); start(12, 0, 1); install(on_near, 0);
         t[0] = park(0, kid[0]); mask_child(SIG_BLOCK); go(0); answer(t[0], 0); mask_child(SIG_UNBLOCK);
         UNTIL(atomic_load(&calls) >= 2); collect(1); show_calls();

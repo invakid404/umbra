@@ -1511,6 +1511,8 @@ impl Session {
         // The last stop's own signal is that thread's, which this resume answers.
         let own = [self.news.signal, libc::SIGTRAP, 0];
         let taken = r.taken().filter(|n| !own.contains(n));
+        #[cfg(feature = "test-park-order")]
+        let taken = taken.filter(|&n| n != libc::SIGCHLD || !waits::unseen());
         let mut first = None;
         let interrupt = self.news.own.filter(|_| taken == Some(libc::SIGSTOP));
         if let Some((thread, _)) = interrupt {
@@ -1522,8 +1524,6 @@ impl Session {
             if signal == libc::SIGCHLD {
                 // Otherwise the handler may be later than the signal.
                 let seen = before && r.caught();
-                #[cfg(feature = "test-park-order")]
-                let seen = seen && !waits::unseen();
                 if seen && !self.held_sigwait()? {
                     #[cfg(feature = "test-park-order")]
                     {
@@ -1623,6 +1623,10 @@ impl Session {
         let Some(record) = Record::read(self.id.0.native_id as i32)? else {
             return Ok(None);
         };
+        #[cfg(feature = "test-park-order")]
+        if record.taken() == Some(libc::SIGCHLD) && self.stopped && waits::unseen() {
+            return Ok(None);
+        }
         let shown = record.taken().is_some_and(|n| n != 0);
         if shown && !self.stopped {
             return Ok(None);
@@ -2836,6 +2840,8 @@ impl MacosTraceBackend {
                 .for_each(|w| w.ready = true);
             return Ok(());
         }
+        #[cfg(feature = "test-park-order")]
+        waits::REPORTED_END.store(true, std::sync::atomic::Ordering::SeqCst);
         self.refresh_waits(index)?;
         self.see_end(child)?;
         let told = self.sessions[child].news.told;
@@ -3071,6 +3077,10 @@ impl MacosTraceBackend {
         // the signal is held on a held thread, or a resume lost it unseen.
         let quiet =
             s.news.notice == Notice::None && s.open_waiter().is_some() && self.untold(index);
+        #[cfg(feature = "test-park-order")]
+        if !quiet {
+            waits::decided(&self.sessions, index);
+        }
         if !quiet && !matches!(s.news.notice, Notice::Due | Notice::Lost)
             || s.frame.is_some()
             || !s.pending.is_empty()
@@ -3133,6 +3143,8 @@ impl MacosTraceBackend {
     /// that, so this looks at each stop, before anything runs again, and at each turn of the
     /// poll loop. The thread is asked before it leaves its wait.
     pub(super) fn check_unseen(&mut self, index: usize) -> Result<()> {
+        #[cfg(feature = "test-park-order")]
+        waits::shown_at_look(&self.sessions, index)?;
         self.sessions[index].news.due = self.others_due(index);
         let s = &mut self.sessions[index];
         if s.live.is_none() {
@@ -3247,8 +3259,11 @@ impl MacosTraceBackend {
                 return Ok(true);
             }
             #[cfg(feature = "test-park-order")]
-            if waits::stays(&self.sessions, index)? {
-                return Ok(false);
+            {
+                waits::decided(&self.sessions, index);
+                if waits::stays(&self.sessions, index)? {
+                    return Ok(false);
+                }
             }
             let s = &mut self.sessions[index];
             if s.sibling_actions(None)?.is_some() {
@@ -3421,7 +3436,10 @@ pub(super) mod waits {
     }
     pub(crate) fn begun() {
         SHOWN.store(false, SeqCst);
-        BEGUN.fetch_add(1, SeqCst);
+        let named = test("near_child_first") || test("near_exec");
+        if BEGUN.fetch_add(1, SeqCst) == 0 && selected() && named {
+            eprintln!("routed: check point call before the report");
+        }
     }
     pub(crate) fn sent() {
         SENDS.fetch_add(1, SeqCst);
@@ -3898,13 +3916,18 @@ pub(super) mod waits {
         }
     }
 
+    /// Set once an exit report of a child has been read.
+    pub(crate) static REPORTED_END: AtomicBool = AtomicBool::new(false);
     /// The `mixed_*` cases: up to the first handler call, a thread takes the signal
-    /// just after the look before a resume, so the loss is never seen. The kernel
-    /// shows the take only until that resume.
+    /// just after the look before a resume, so no look sees it before that resume answers
+    /// it. After the resume only the thread's CPU time shows the take. The kernel gives the
+    /// signal before the exit report can be read. So once the report is in, the look came
+    /// after the take, and it sees the signal.
     pub(crate) fn unseen() -> bool {
         static SAID: AtomicBool = AtomicBool::new(false);
         let hidden = selected()
             && BEGUN.load(SeqCst) == 0
+            && !REPORTED_END.load(SeqCst)
             && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("mixed_"));
         if hidden && !SAID.swap(true, SeqCst) {
             eprintln!("routed: check point take after the look");
@@ -3941,6 +3964,120 @@ pub(super) mod waits {
         }
     }
 
+    /// The `near_*` cases: child 2 has ended during the first call, its report is in, and the
+    /// platform has decided what it does about that end.
+    pub(crate) fn decided(sessions: &[Session], index: usize) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        let named = test("near_other") || test("near_all") || test("near_left");
+        if !selected() || !named || index != 0 || sessions.len() < 3 {
+            return;
+        }
+        let s = &sessions[0];
+        let still = s.news.notice == Notice::None
+            && s.frame.is_none()
+            && s.pending.is_empty()
+            && s.handler_thread().is_none();
+        if still && sessions[2].done && BEGUN.load(SeqCst) > 0 && !SAID.swap(true, SeqCst) {
+            put(s, LOOKED, 1);
+            eprintln!("routed: check point end decided");
+        }
+    }
+
+    /// A held thread takes a signal, and children end, when a stop of another thread is there
+    /// and the platform has not looked at it yet.
+    ///
+    /// The `ended_*` cases: that stop is a call, and the program has no `SIGCHLD` handler. The
+    /// signal is `SIGUSR1`, or in `ended_one_child` the one of the child's end.
+    ///
+    /// The `near_two_*` cases: that stop is the step to the first call's handler, or in the
+    /// `return` case the handler's return. The signal is the one of child 2's end. In the
+    /// `usr1` cases `SIGUSR1` comes first, and the other one is pending behind it.
+    pub(crate) fn shown_at_look(sessions: &[Session], index: usize) -> Result<()> {
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let child = test("near_two_shown");
+        let quiet = test("ended_one_child");
+        let ended = quiet || test("ended_one_usr1") || test("ended_two_usr1");
+        let two = test("near_two_return_two_usr1");
+        let (step, back) = (
+            test("near_two_step_usr1"),
+            two || test("near_two_return_usr1"),
+        );
+        if !selected() || !(child || ended || step || back) || index != 0 {
+            return Ok(());
+        }
+        let s = &sessions[0];
+        let known = |t: &ThreadId| *t == s.thread || s.news.held.contains_key(t);
+        let ready = s.stopped
+            && s.live.is_some()
+            && s.news.signal == libc::SIGTRAP
+            && s.parked.len() == 2
+            && s.parked.keys().all(known)
+            && (child || step) == s.frame.is_some()
+            && ended != s.parked.contains_key(&s.thread)
+            && (!back || BEGUN.load(SeqCst) == 1 && s.handler_thread() == Some(s.thread));
+        if !ready || DONE.swap(true, SeqCst) {
+            return Ok(());
+        }
+        if step || back {
+            send(s, libc::SIGUSR1, "look");
+            held(s, libc::SIGUSR1, "look")?;
+        }
+        put(s, PAGE, 1);
+        // Child 2, and the last one in the `two` case.
+        let ends = |i: usize| if ended { i > 2 } else { i == 2 || i == 5 };
+        // Handed back to the program, which is when the kernel sends the signal.
+        let back = |c: &Session| {
+            matches!(lookup(c.id.0.native_id as i32), Lookup::Found { status: SZOMB, ppid, .. }
+                if ppid as u64 == s.id.0.native_id)
+        };
+        let children = sessions.iter().enumerate().filter(|(i, _)| ends(*i));
+        let limit = Instant::now() + LIMIT;
+        while !children.clone().all(|(_, c)| back(c)) {
+            if Instant::now() > limit {
+                return Err(unsupported("check point look: a child has not ended"));
+            }
+            std::thread::yield_now();
+        }
+        if ended && !quiet {
+            send(s, libc::SIGUSR1, "look");
+            held(s, libc::SIGUSR1, "look")?;
+        }
+        if child || quiet {
+            held(s, libc::SIGCHLD, "look")?;
+            eprintln!("routed: check point signal {} look", libc::SIGCHLD);
+        }
+        Ok(())
+    }
+
+    /// The `held_*` cases: the program runs, and children end while it is stopped with `SIGUSR1`.
+    /// The platform has looked at that stop, and the resume that gives the signal comes next.
+    pub(crate) fn held_stop(sessions: &[Session], index: usize, signal: i32) -> Result<()> {
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let named = test("held_usr1") || test("held_two_usr1") || test("held_blocked_usr1");
+        if !selected() || !named || index != 0 || signal != libc::SIGUSR1 {
+            return Ok(());
+        }
+        if DONE.swap(true, SeqCst) {
+            return Ok(());
+        }
+        let s = &sessions[0];
+        put(s, PAGE, 1);
+        // Handed back to the program, which is when the kernel sends the signal.
+        let back = |c: &Session| {
+            matches!(lookup(c.id.0.native_id as i32), Lookup::Found { status: SZOMB, ppid, .. }
+                if ppid as u64 == s.id.0.native_id)
+        };
+        let limit = Instant::now() + LIMIT;
+        while !sessions[1..].iter().all(back) {
+            if Instant::now() > limit {
+                return Err(unsupported("check point held: a child has not ended"));
+            }
+            std::thread::yield_now();
+        }
+        eprintln!("routed: check point signal {signal} held");
+        Ok(())
+    }
+
     pub(crate) fn selected() -> bool {
         case("routed-waits")
     }
@@ -3948,8 +4085,9 @@ pub(super) mod waits {
     /// Whether child `i`'s exit report stays unread until a poll has met it.
     pub(crate) fn hides(i: usize) -> bool {
         let polls = (test("early_poll") || test("early_poll_any")) && !fixture::POLLED.get();
-        // `report_at_entry` reads this one.
-        i == 1 && selected() && (polls || test("one_wait_sigwait"))
+        let first = (test("near_child_first") || test("near_exec")) && BEGUN.load(SeqCst) == 0;
+        // `report_at_entry` reads the one of `one_wait_sigwait`.
+        i == 1 && selected() && (polls || first || test("one_wait_sigwait"))
     }
     pub(crate) fn polled(how: &str) {
         if selected() && !fixture::POLLED.replace(true) {

@@ -5873,7 +5873,12 @@ pub(super) mod routed {
             wire(p, "g;thread:7; vCont;S1e:7");
             assert!(b.sessions[0].frame.is_some() && b.events.is_empty());
 
-            packet(p, &context(handler));
+            // The kernel saved the interrupted code's mask where x4 leads.
+            own_memory(&mut b.sessions[0]);
+            let saved = [0u64; 8];
+            let mut regs = rsp::unhex(&context(handler)).unwrap();
+            regs[4 * 8..][..8].copy_from_slice(&(saved.as_ptr() as u64).to_le_bytes());
+            packet(p, &rsp::hex(&regs));
             b.stop(0, "T05thread:7;".into(), false).unwrap();
             wire(p, "g;thread:7; vCont;c:8");
             let s = &b.sessions[0];

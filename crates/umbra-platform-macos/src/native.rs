@@ -9217,6 +9217,9 @@ impl TraceBackend for MacosTraceBackend {
             {
                 return Err(unsupported("signal-stop-identity: unsafe delivery state"));
             }
+            #[cfg(feature = "test-park-order")]
+            park::waits::held_stop(&self.sessions, i, token.signal)?;
+            let s = &mut self.sessions[i];
             let interrupted = if child {
                 None
             } else {
