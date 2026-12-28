@@ -8914,6 +8914,8 @@ impl TraceBackend for MacosTraceBackend {
                     self.serve_notice(i)?;
                 }
                 #[cfg(feature = "test-park-order")]
+                park::waits::served(&self.sessions)?;
+                #[cfg(feature = "test-park-order")]
                 rsp::HOLD_EXIT.set(
                     park::waits::hides(i)
                         || park::waits::hides_wake(&self.sessions, i)

@@ -313,6 +313,13 @@ fn breakpoint_answers_outstanding_resume() {
 /// At `k` the program ends. Returns the requests too.
 fn end_held(
     prepare: impl FnOnce(Session) -> Session,
+    answer: impl FnMut(&str) -> &'static [&'static str] + Send + 'static,
+) -> (TeardownReport, Vec<String>) {
+    end_held_after(|s, _| prepare(s), answer)
+}
+/// The same. `prepare` also gets the helper's side of the connection.
+fn end_held_after(
+    prepare: impl FnOnce(Session, &mut std::net::TcpStream) -> Session,
     mut answer: impl FnMut(&str) -> &'static [&'static str] + Send + 'static,
 ) -> (TeardownReport, Vec<String>) {
     let mut child = TestChild {
@@ -333,7 +340,7 @@ fn end_held(
         interposer: false,
     };
     s.breaks.insert(trap_address(), breakpoint);
-    let mut s = prepare(s);
+    let mut s = prepare(s, &mut peer);
     let worker = std::thread::spawn(move || {
         let (mut seen, mut body, mut byte) = (Vec::new(), Vec::new(), [0]);
         while peer.read(&mut byte).is_ok_and(|n| n == 1) {
@@ -422,13 +429,14 @@ fn end_answers_keep_k() {
     const STOP: &str = "T05thread:1;";
     // The case, the answers to the register write, to the resume and to an interrupt, and the
     // requests that follow the register write.
-    let cases: [(&str, Replies, Replies, Replies, Replies); 12] = [
+    let cases: [(&str, Replies, Replies, Replies, Replies); 13] = [
         ("the register write is refused", &["E01"], &[], &[], &["k"]),
         ("another packet for it", &["00"], &[], &[], &["k"]),
         ("the resume is refused", &["OK"], &["E01"], &[], &["R", "k"]),
         ("the resume is unknown", &["OK"], &[""], &[], &["R", "k"]),
         ("no signal in the stop", &["OK"], &["Tzz"], &[], &["R", "k"]),
         ("no thread", &["OK"], &["T05thread:;"], &[], &["R", "k"]),
+        ("no status in the exit", &["OK"], &["Wzz"], &[], &["R", "k"]),
         (
             "another process",
             &["OK"],
@@ -533,6 +541,69 @@ fn late_register_answer_keeps_k() {
     );
     assert!(confirmed_by_k(&report), "k was lost: {report:?} {seen:?}");
     assert_eq!(seen[1..], ["k"]);
+}
+
+/// An older request went out and has no answer of its own when the end begins: the platform gave
+/// up its wait, or a stop came in the answer's place. The answer comes when the helper has seen
+/// the next request. It is not the answer to that one, which the helper refuses. So no thread may
+/// be continued, as its place was not changed, and `k` goes out as if there were no step.
+#[test]
+fn older_request_keeps_the_place() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            rsp::F306_HOOK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    const OLDER: &str = "z0,1000,4";
+    let mut wrong = Vec::new();
+    for stop_first in [false, true] {
+        let (report, seen) = end_held_after(
+            |mut s, peer| {
+                let _reset = Reset;
+                if stop_first {
+                    packet(peer, "T14thread:1;");
+                    assert_eq!(s.rsp.request(OLDER).unwrap(), "T14thread:1;");
+                    return s;
+                }
+                rsp::F306_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(|event| match event {
+                        rsp::F306Event::Ready { event, .. } if event == libc::POLLIN => {
+                            Err(unsupported("ordinary work cancelled"))
+                        }
+                        _ => Ok(()),
+                    })))
+                });
+                assert!(s.rsp.request(OLDER).is_err());
+                s
+            },
+            |request| match request {
+                r if r.starts_with("P20=") => &["OK", "E01"],
+                r if r.starts_with("vCont") => &["T05thread:1;"],
+                _ => &[],
+            },
+        );
+        assert_eq!(seen[0], OLDER);
+        if !confirmed_by_k(&report) || seen[1..] != ["k"] {
+            wrong.push(format!("stop first={stop_first}: {seen:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "a thread was continued: {wrong:#?}");
+}
+
+/// The step's resume and the interrupt after it get no answer. The program may run, and a running
+/// one would not take `k`. So none goes out, and the report says why.
+#[test]
+fn no_stop_after_the_step_sends_no_k() {
+    let (report, seen) = end_held(
+        |s| s,
+        |request| match request {
+            r if r.starts_with("P20=") => &["OK"],
+            _ => &[],
+        },
+    );
+    assert_eq!(seen[1..], ["vCont;c:1", "!"]);
+    assert!(report.timed_out && report.unconfirmed, "{report:?}");
 }
 
 /// The step's limit passes right before one of its requests, of which no byte goes out. The
@@ -6927,6 +6998,8 @@ pub(super) mod routed {
                 } else {
                     returned = request == "vCont;c:7";
                 }
+                // The platform moved the thread to its next question, or back to its wait.
+                returned &= !request.starts_with(['G', 'P']);
                 let end = request == last;
                 seen.push(request);
                 if end {
@@ -7012,6 +7085,77 @@ pub(super) mod routed {
             assert!(b.sessions[0].pending.is_empty());
         });
         eprintln!("\nrouted: routed_park_signal_before_answer verified");
+    }
+    /// The CPU time of waiting thread 7 rose when its child ended, and no stop has shown the
+    /// child's signal. A call is made in its place only if thread 7 must have taken it. If the
+    /// thread blocks SIGCHLD, the rise was a wake. If a SIGUSR1 that it blocks became pending on
+    /// it, that can be the cause too, and the child's signal is still to come: the run ends.
+    #[test]
+    fn routed_park_used_or_woken() {
+        let bit = |signal: i32| 1u32 << (signal - 1);
+        let (usr1, child) = (bit(libc::SIGUSR1), bit(libc::SIGCHLD));
+        let mut wrong = Vec::new();
+        for (mask, pending, expected) in [
+            (0, 0, "call"),
+            (usr1, 0, "call"),
+            (usr1, usr1, "reason"),
+            (child, child, "none"),
+            (child | usr1, child | usr1, "none"),
+        ] {
+            let mut memory = vec![0u32; 4096];
+            let at = memory.as_mut_ptr();
+            let mut seen = String::new();
+            peer_case(|b, p| {
+                let owner = tid(7, 1);
+                let pc = readable_wait(b);
+                let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+                b.sessions[1].done = true;
+                b.sessions[1].news.explained = true;
+                b.sessions[1].news.taker = Some(owner);
+                let s = &mut b.sessions[0];
+                s.news.routed = true;
+                s.news.begun.insert(owner);
+                s.news.notice = park::Notice::Due;
+                s.stopped = true;
+                s.thread = owner;
+                s.parked.get_mut(&owner).unwrap().ready = true;
+                // The thread's answers are written here: its mask, then its pending signals.
+                s.scratch.push((at as u64 + 16, 4096, 0));
+                let regs = s.regs(owner).unwrap();
+                s.query_mask(owner, pc, regs, at as u64).unwrap();
+                let mut end = Ok(());
+                for (word, value) in [(0, mask), (4, pending)] {
+                    // SAFETY: both words are in `memory`, which outlives this process's reads.
+                    unsafe { at.add(word).write_volatile(value) };
+                    end = b.stop(0, "T05thread:7;".into(), false);
+                    let window = b.sessions[0].pending.get(&owner).map(|w| &w.kind);
+                    let port = matches!(window, Some(ReturnKind::WaiterPort { .. }));
+                    if end.is_err() || port || window.is_none() {
+                        break;
+                    }
+                }
+                let s = &b.sessions[0];
+                let window = s.pending.get(&owner).map(|w| &w.kind);
+                seen = match end {
+                    Err(e) if e.to_string().contains("Umbra cannot tell whether it took") => {
+                        "reason".into()
+                    }
+                    Err(e) => e.to_string(),
+                    Ok(()) if matches!(window, Some(ReturnKind::WaiterPort { .. })) => {
+                        "call".into()
+                    }
+                    Ok(()) if s.news.notice == park::Notice::Lost => "lost".into(),
+                    Ok(()) => "none".into(),
+                };
+                b.sessions[0].rsp.test_close();
+                replies.join().unwrap();
+            });
+            if seen != expected {
+                wrong.push(format!("{mask:x} {pending:x}: {seen}, not {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_used_or_woken verified");
     }
     /// The helper names the thread, but only after the limit of the whole search.
     #[test]

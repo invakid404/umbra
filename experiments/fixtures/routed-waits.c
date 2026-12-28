@@ -414,6 +414,15 @@ static void *beside(void *p) {
     if (!routed) { CHECK(!pthread_kill(first_, SIGUSR1)); UNTIL(atomic_load(&left_)); }
     end(1); UNTIL(atomic_load(&left_)); UNTIL(atomic_load(&calls)); int st; CHECK(waitpid(kid[1], &st, 0) == kid[1]); atomic_store(&clear_, 1); return p;
 }
+// Beside a first thread that waits for the only child: this one makes calls until that wait is answered, and runs on.
+static void *calls_on(void *p) {
+    asleep(&PAGE->slot[0]); if (!routed) atomic_store(&PAGE->held, 1);
+    while (!atomic_load(&PAGE->slot[0].done)) traced(1);
+    UNTIL(atomic_load(&stop_)); return p;
+}
+static void *then_next(void *p) { waiter(p); UNTIL(atomic_load(&calls)); go(1); return p; }
+// Natively the children end now. In the routed run a check point let them end already.
+static void end_all(void) { if (!routed) atomic_store(&PAGE->held, 1); for (int i = 0; i < made; i++) UNTIL(ended(kid[i])); }
 static void *two_waits(void *arg) {
     mask_child(SIG_BLOCK); waiter(arg); atomic_store(&PAGE->answered, 1); return waiter((struct slot *)arg + 1);
 }
@@ -500,6 +509,48 @@ int main(int argc, char **argv) {
         collect(0); collect(1); if (made > 4) collect(4); settled(4); if (both_) say("routed: waits ordinary=%d\n", atomic_load(&ordinary));
         // Child 2 ends as the first call begins, so that call can name either child.
         if (IS("near_two_shown") || IS("near_two_step_usr1")) say("routed: waits calls=%d\n", atomic_load(&calls)); else show_calls();
+    } else if (IS("used_blocked")) {
+        // The first thread waits for the only child, and both threads block SIGCHLD. The kernel keeps the signal on the first one
+        // and drops it with the wait's answer, so no call follows.
+        start(11, 0, 1); install(on_child, 0); mask_child(SIG_BLOCK); CHECK(!pthread_create(&z, NULL, calls_on, NULL));
+        PAGE->slot[0].want = kid[0]; waiter(&PAGE->slot[0]); shown(&PAGE->slot[0]);
+        if (routed) UNTIL(atomic_load(&PAGE->looked));  // the platform has looked at the running program since
+        say("routed: waits pending=%d\n", pending()); mask_child(SIG_UNBLOCK); traced(3);
+        atomic_store(&stop_, 1); CHECK(!pthread_join(z, NULL)); show_calls();
+    } else if (IS("used_other_usr1")) {
+        // Both threads can take SIGCHLD, and the kernel gives it to this one, the first. The other one waits. It blocks SIGUSR1, which
+        // is sent to it right before its child ends.
+        signal(SIGUSR1, on_ordinary); start(11, 0, 1); start(12, 0, 0); install(on_child, 0); block(SIG_BLOCK, SIGUSR1);
+        PAGE->slot[0].want = kid[0]; CHECK(!pthread_create(&t[0], NULL, then_next, &PAGE->slot[0])); asleep(&PAGE->slot[0]);
+        traced(3);  // the platform knows the CPU time of the waiting thread now
+        atomic_store(&PAGE->idle, 1); CHECK(!pthread_kill(t[0], SIGUSR1)); if (!routed) atomic_store(&PAGE->held, 1);
+        while (!atomic_load(&PAGE->held)) traced(1);  // the child ends at one of these stops
+        PAGE->slot[1].want = kid[1]; waiter(&PAGE->slot[1]); answer(t[0], 0); shown(&PAGE->slot[1]); UNTIL(atomic_load(&calls) >= 2); traced(3); show_calls();
+    } else if (IS("self_sent")) {  // the program sends itself SIGCHLD with no child, with a running one, and after the last one was collected
+        install(on_child, 0); CHECK(!kill(getpid(), SIGCHLD)); UNTIL(atomic_load(&calls) == 1);
+        start(11, 0, 0); CHECK(!kill(getpid(), SIGCHLD)); UNTIL(atomic_load(&calls) == 2);
+        go(0); UNTIL(atomic_load(&calls) == 3); collect(0); CHECK(!kill(getpid(), SIGCHLD)); UNTIL(atomic_load(&calls) == 4); show_calls();
+    } else if (!strncmp(c, "held_exec_", 10) && argc > 4) {  // the program that follows: child 1's signal is pending, and child 2 is its own
+        install(on_child, 0); traced(3); say("routed: waits calls before=%d pending=%d\n", atomic_load(&calls), pending());
+        mask_child(SIG_UNBLOCK); UNTIL(atomic_load(&calls)); int st = -1; kid[made++] = waitpid(-1, &st, 0); say("routed: waits collect status=%s\n", ended_as(st));
+        start(12, 0, 0); go(1); UNTIL(atomic_load(&calls) >= 2); collect(1); show_calls();
+    } else if (!strncmp(c, "held_sent_", 10) || !strncmp(c, "held_again_", 11) || !strncmp(c, "held_exec_", 10)) {
+        // As held_blocked_usr1: the children end while the platform holds this program at SIGUSR1's stop, and SIGCHLD is blocked.
+        // "sent": the kernel drops the signal when the last child is collected, and the program then sends SIGCHLD itself. That call has
+        // the details of the last end if the children end after SIGUSR1's call, also natively: the collection does not take them. In the
+        // "early" case the children end before SIGUSR1 is sent, in both runs. Its call takes the details, and the later one has none.
+        // "again": SIGUSR2's call follows. Natively child 1 ends after both calls, or in the "late" case between them, and then the
+        // second one takes the details. "exec": another program replaces this one while SIGCHLD is pending.
+        int sent_ = c[5] == 's', late = !!strstr(c, "_late_"), early = !!strstr(c, "_early_"); for (int i = 0; i < (strstr(c, "_two_") ? 2 : 1); i++) start(11 + i, 0, !early);
+        signal(SIGUSR1, on_ordinary); signal(SIGUSR2, on_ordinary); install(on_child, 0); mask_child(SIG_BLOCK);
+        if (early) { go(0); UNTIL(ended(kid[0])); UNTIL(pending()); }
+        CHECK(!raise(SIGUSR1)); if (c[5] != 'a' || late) end_all();
+        if (c[5] == 'a') CHECK(!raise(SIGUSR2));
+        end_all(); UNTIL(pending());
+        if (c[5] == 'e') { execl(argv[0], argv[0], mode, c, argv[3], "after", NULL); CHECK(0); }
+        if (sent_) { for (int i = 0; i < made; i++) collect(i); say("routed: waits pending=%d\n", pending()); CHECK(!kill(getpid(), SIGCHLD)); UNTIL(pending()); }
+        mask_child(SIG_UNBLOCK); UNTIL(atomic_load(&calls)); if (!sent_) collect(0);
+        say("routed: waits ordinary=%d\n", atomic_load(&ordinary)); show_calls();
     } else if (!strncmp(c, "held_", 5)) {
         // Child 1 ends while the platform holds this running program at SIGUSR1's stop, natively after SIGUSR1's call. This thread blocks
         // SIGCHLD. Another running thread takes it, or in the "blocked" case nobody until this one unblocks it. "two": child 2 ends too.

@@ -151,7 +151,7 @@ pub(super) struct News {
     /// This process's end has explained a rise in its parent.
     pub(super) explained: bool,
     /// The parent's thread with that rise, which took the signal.
-    taker: Option<ThreadId>,
+    pub(super) taker: Option<ThreadId>,
     /// When this process's own exit report was read. Its parent had its signal before.
     pub(super) closed: Option<Instant>,
     /// An interrupt was sent for a parked wait, and its own stop is still to come.
@@ -2541,7 +2541,7 @@ impl Session {
 
     /// Read the thread's mask: __pthread_sigmask(SIG_BLOCK, NULL, &old). Darwin
     /// SYS___pthread_sigmask is 329.
-    fn query_mask(
+    pub(super) fn query_mask(
         &mut self,
         thread: ThreadId,
         entry: u64,
@@ -3357,7 +3357,14 @@ impl MacosTraceBackend {
     /// poll loop. The thread is asked before it leaves its wait.
     pub(super) fn check_unseen(&mut self, index: usize) -> Result<()> {
         #[cfg(feature = "test-park-order")]
-        waits::shown_at_look(&self.sessions, index)?;
+        {
+            waits::shown_at_look(&self.sessions, index)?;
+            match waits::rises(&self.sessions, index)? {
+                None => return Ok(()),
+                Some(true) => self.read_report()?,
+                Some(false) => {}
+            }
+        }
         self.sessions[index].news.due = self.others_due(index);
         let s = &mut self.sessions[index];
         if s.live.is_none() {
@@ -4309,7 +4316,8 @@ pub(super) mod waits {
     /// The platform has looked at that stop, and the resume that gives the signal comes next.
     pub(crate) fn held_stop(sessions: &[Session], index: usize, signal: i32) -> Result<()> {
         static DONE: AtomicBool = AtomicBool::new(false);
-        let named = test("held_usr1") || test("held_two_usr1") || test("held_blocked_usr1");
+        let named = std::env::var("UMBRA_PARK_TEST")
+            .is_ok_and(|t| t.starts_with("held_") && !t.contains("early"));
         if !selected() || !named || index != 0 || signal != libc::SIGUSR1 {
             return Ok(());
         }
@@ -4331,6 +4339,72 @@ pub(super) mod waits {
             std::thread::yield_now();
         }
         mark!("routed: check point signal {signal} held");
+        Ok(())
+    }
+
+    /// The `used_*` cases: one thread waits, and a stop of the other one is there. Child 1 ends
+    /// now, and the waiting thread has used CPU time since the last look: the kernel woke it for
+    /// that end's signal, or in the `other` case for a `SIGUSR1` that it blocks. Returns whether
+    /// child 1's report is to be read before that stop.
+    ///
+    /// In the `other` case no look comes between that `SIGUSR1` and this stop: `None`.
+    pub(crate) fn rises(sessions: &[Session], index: usize) -> Result<Option<bool>> {
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let other = test("used_other_usr1");
+        if !selected() || !(other || test("used_blocked")) || index != 0 || DONE.load(SeqCst) {
+            return Ok(Some(false));
+        }
+        let s = &sessions[0];
+        let mut word = [0; 4];
+        let sent = s.task.read(IDLE, &mut word).is_ok() && word != [0; 4];
+        let at_call = s.stopped
+            && s.live.is_some()
+            && s.news.signal == libc::SIGTRAP
+            && s.pending.is_empty()
+            && s.parked.len() == 1
+            && !s.parked.contains_key(&s.thread);
+        if !at_call || other && !sent {
+            return Ok((!sent).then_some(false));
+        }
+        let thread = *s.parked.keys().next().unwrap();
+        let Some(known) = s.news.held.get(&thread).map(|rest| rest.time) else {
+            return Ok(Some(false));
+        };
+        DONE.store(true, SeqCst);
+        put(s, PAGE, 1);
+        let pid = s.id.0.native_id as i32;
+        // Handed back to the program, which is when the kernel sends the signal.
+        let back = || {
+            matches!(lookup(sessions[1].id.0.native_id as i32),
+                Lookup::Found { status: SZOMB, ppid, .. } if ppid == pid)
+        };
+        let rose = || used(pid, thread).is_some_and(|(time, rests)| rests && time > known);
+        let limit = Instant::now() + LIMIT;
+        while !(back() && rose()) {
+            if Instant::now() > limit {
+                return Err(unsupported(format!(
+                    "check point rise: ended={} known={known} now={:?}",
+                    back(),
+                    used(pid, thread)
+                )));
+            }
+            std::thread::yield_now();
+        }
+        mark!("routed: check point rise");
+        Ok(Some(other))
+    }
+    /// `used_blocked`: the platform has looked at the running program since the wait's answer.
+    /// The second look with the same state comes after a complete first one.
+    pub(crate) fn served(sessions: &[Session]) -> Result<()> {
+        static LOOKS: AtomicU32 = AtomicU32::new(0);
+        if !selected() || !test("used_blocked") || !sessions.get(1).is_some_and(|c| c.reaped) {
+            return Ok(());
+        }
+        let s = &sessions[0];
+        let runs = s.live.is_some() && !s.stopped && s.pending.is_empty();
+        if runs && holds(s.task.0)? == Some(0) && LOOKS.fetch_add(1, SeqCst) == 1 {
+            put(s, LOOKED, 1);
+        }
         Ok(())
     }
 

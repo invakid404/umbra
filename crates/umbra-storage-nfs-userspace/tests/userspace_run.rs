@@ -20963,6 +20963,44 @@ fn routed_waits_held_two_usr1() {
     let reason = "Umbra cannot tell which end this SIGCHLD call is for: children [";
     signal_lost("held_two_usr1", ["signal 30 held", reason]);
 }
+/// The native run of a case prints this line.
+#[cfg(feature = "test-routed-park")]
+fn native_prints(case: &str, line: &str) {
+    let scratch = tempfile::tempdir().unwrap();
+    let prog = fixture_binary(scratch.path(), "routed-waits", "UMBRA_ROUTED_WAITS");
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(scratch.path().join("control"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    let line = format!("routed: waits {line}");
+    assert!(control.lines().any(|l| l == line), "{case}: no {line}");
+}
+/// A second ordinary signal's call follows the one that took the details of a child's end.
+/// Natively the child can end before or after that second call, and the SIGCHLD call has its
+/// details only in the second order. The platform cannot tell the two apart, so the run ends.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_held_again_usr1() {
+    native_prints("held_again_usr1", "call1=child1 code=1 status=11");
+    native_prints("held_again_late_usr1", "call1=zero code=0 status=0");
+    let reason = "Umbra cannot tell whether this SIGCHLD call has the details of that end";
+    signal_lost("held_again_usr1", ["signal 30 held", reason]);
+}
+/// Two children end while the platform holds the program at an ordinary signal's stop. Both are
+/// collected, and then the program sends itself SIGCHLD. Natively that call has the details of
+/// the last end, and the platform cannot tell which of the two that was. So the run ends.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_held_sent_two_usr1() {
+    native_prints("held_sent_two_usr1", "calls=1");
+    let reason = "Umbra cannot tell which end this SIGCHLD call is for";
+    signal_lost("held_sent_two_usr1", ["signal 30 held", reason]);
+}
 /// The check point and the reason of a signal that comes between a look and its resume.
 #[cfg(feature = "test-routed-park")]
 const GAP: [&str; 2] = [
@@ -21073,6 +21111,12 @@ waits_tests! {
     routed_waits_near_two_return_usr1: "near_two_return_usr1", Some("signal 30 look");
     routed_waits_held_usr1: "held_usr1", Some("signal 30 held");
     routed_waits_held_blocked_usr1: "held_blocked_usr1", Some("signal 30 held");
+    routed_waits_held_sent_usr1: "held_sent_usr1", Some("signal 30 held");
+    routed_waits_held_sent_early_usr1: "held_sent_early_usr1", None;
+    routed_waits_held_exec_usr1: "held_exec_usr1", Some("signal 30 held");
+    routed_waits_self_sent: "self_sent", None;
+    routed_waits_used_blocked: "used_blocked", Some("rise");
+    routed_waits_used_other_usr1: "used_other_usr1", Some("rise");
     routed_waits_ended_one_child: "ended_one_child", Some("signal 20 look");
     routed_waits_ended_one_usr1: "ended_one_usr1", Some("signal 30 look");
     routed_waits_ended_two_usr1: "ended_two_usr1", Some("signal 30 look");
