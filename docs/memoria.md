@@ -50,9 +50,9 @@ that the PR's own change affects (`--base HEAD^1`); on any other branch it
 compares against the default branch, and on the default branch or a tag every
 review must be current. A non-zero exit fails the job and copies the diagnostics
 into the job summary. The runner
-label is exact on purpose: the Action supports **Ubuntu 24.04 only** and refuses
-every other platform and release, so `ubuntu-latest` would break the job the day
-GitHub moves that alias to a newer image. Pin the label, and change it in step
+label is exact on purpose: the Action supports **Ubuntu 24.04 and 26.04 only**
+and refuses every other platform and release, so `ubuntu-latest` would break the
+job the day GitHub moves that alias to a release the Action has not validated. Pin the label, and change it in step
 with the Action; `renovate.json` disables Renovate's runner-label update for the
 two workflows that install Memoria. The gate therefore does not run on `macos-15` — but
 `memoria check` hashes tracked files and reads the lock, so its result does not
