@@ -1,6 +1,17 @@
 //! Waits held at an armed entry site. The kernel still supplies every answer.
 use super::*;
 
+/// Prints a line of the tests' check points with one write. `eprintln!` writes
+/// each part of a line with a value on its own, and a running program's output
+/// can then come inside the line.
+#[cfg(feature = "test-park-order")]
+macro_rules! mark {
+    ($($part:tt)*) => {{
+        let line = format!("{}\n", format_args!($($part)*));
+        std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+    }};
+}
+
 pub(super) fn admits(local: bool, number: u64, wanted: i32, options: u64) -> bool {
     local && number == 7 && wanted > 0 && options as u32 == 0
 }
@@ -840,9 +851,10 @@ impl Session {
         #[cfg(feature = "test-park-order")]
         if case("park-resume") {
             assert!(self.interposer.is_some());
-            eprintln!(
+            mark!(
                 "routed: resume {} parked {:x}",
-                self.rsp.id, thread.0.native_id
+                self.rsp.id,
+                thread.0.native_id
             );
             self.write(get(regs, 1)? + 4, &1i32.to_le_bytes())?;
         } else {
@@ -1240,7 +1252,7 @@ impl Session {
         };
         let end = crate::clock::now();
         #[cfg(feature = "test-park-order")]
-        eprintln!(
+        mark!(
             "routed: look at the threads took {} us",
             (end - start).as_micros()
         );
@@ -2330,7 +2342,7 @@ impl Session {
                 .iter()
                 .map(|t| format!("{:x}", t.0.native_id))
                 .collect::<Vec<_>>();
-            eprintln!("routed: resume {} list {}", self.rsp.id, list.join(","));
+            mark!("routed: resume {} list {}", self.rsp.id, list.join(","));
         }
         if !self.parked.keys().all(|waiter| ids.contains(waiter)) {
             return Err(unsupported("park: waiter missing"));
@@ -2385,7 +2397,7 @@ impl Session {
     pub(super) fn wake_waiter(&mut self, thread: ThreadId, routed: Option<bool>) -> Result<bool> {
         #[cfg(feature = "test-park-order")]
         if case("park-resume") {
-            eprintln!("routed: resume {} wake", self.rsp.id);
+            mark!("routed: resume {} wake", self.rsp.id);
         }
         let wait = self
             .parked
@@ -3015,7 +3027,7 @@ impl MacosTraceBackend {
             && {
                 #[cfg(feature = "test-park-order")]
                 if case("park-resume") {
-                    eprintln!("routed: resume {} probe", parent.rsp.id);
+                    mark!("routed: resume {} probe", parent.rsp.id);
                 }
                 parent.sibling_actions(None)?.is_none()
             };
@@ -3732,7 +3744,7 @@ pub(super) mod waits {
     fn send(s: &Session, number: i32, at: &str) {
         // SAFETY: signals only the fixture.
         assert_eq!(unsafe { libc::kill(s.id.0.native_id as i32, number) }, 0);
-        eprintln!("routed: check point signal {number} {at}");
+        mark!("routed: check point signal {number} {at}");
     }
     /// The `beside_*` cases: both waits are held, and a third thread sleeps or makes calls.
     /// The `single_*` cases: one wait is held.
@@ -3804,7 +3816,7 @@ pub(super) mod waits {
     pub(crate) fn explained(s: &Session, pending: u32) {
         let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
         if selected() && name.starts_with("beside_") && name.contains("_blocked_") {
-            eprintln!("routed: check point blocked pending={pending:x}");
+            mark!("routed: check point blocked pending={pending:x}");
             put(s, PAGE, 1);
         }
     }
@@ -4076,7 +4088,7 @@ pub(super) mod waits {
             seen.1 += 1;
             return Ok(false);
         }
-        eprintln!("routed: check point helper held={}", times.len());
+        mark!("routed: check point helper held={}", times.len());
         Ok(true)
     }
 
@@ -4116,7 +4128,7 @@ pub(super) mod waits {
             let number = if alarm { libc::SIGALRM } else { libc::SIGUSR1 };
             // SAFETY: signals only the stopped fixture.
             assert_eq!(unsafe { libc::kill(s.id.0.native_id as i32, number) }, 0);
-            eprintln!("routed: check point signal {number} idle");
+            mark!("routed: check point signal {number} idle");
             return Ok(());
         }
         if selected()
@@ -4156,7 +4168,7 @@ pub(super) mod waits {
         if wrote == size && info.pti_threadnum == 1 && !SENT.swap(true, SeqCst) {
             // SAFETY: signals only the fixture.
             assert_eq!(unsafe { libc::kill(pid, libc::SIGALRM) }, 0);
-            eprintln!("routed: check point signal {} gone", libc::SIGALRM);
+            mark!("routed: check point signal {} gone", libc::SIGALRM);
         }
     }
 
@@ -4288,7 +4300,7 @@ pub(super) mod waits {
         }
         if child || quiet {
             held(s, libc::SIGCHLD, "look")?;
-            eprintln!("routed: check point signal {} look", libc::SIGCHLD);
+            mark!("routed: check point signal {} look", libc::SIGCHLD);
         }
         Ok(())
     }
@@ -4318,7 +4330,7 @@ pub(super) mod waits {
             }
             std::thread::yield_now();
         }
-        eprintln!("routed: check point signal {signal} held");
+        mark!("routed: check point signal {signal} held");
         Ok(())
     }
 
@@ -4335,7 +4347,7 @@ pub(super) mod waits {
     }
     pub(crate) fn polled(how: &str) {
         if selected() && !fixture::POLLED.replace(true) {
-            eprintln!("routed: check point poll {how}");
+            mark!("routed: check point poll {how}");
         }
     }
 
@@ -4406,7 +4418,7 @@ pub(super) mod waits {
             }
             std::thread::yield_now();
         }
-        eprintln!("routed: check point {at} ended={ends}");
+        mark!("routed: check point {at} ended={ends}");
         Ok(())
     }
 
@@ -4456,7 +4468,7 @@ pub(super) mod waits {
         if word != [0; 4] && !AFTER.swap(true, SeqCst) {
             // SAFETY: signals only the stopped fixture.
             assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGALRM) }, 0);
-            eprintln!("routed: check point signal {} before", libc::SIGALRM);
+            mark!("routed: check point signal {} before", libc::SIGALRM);
         }
         Ok(())
     }
@@ -4477,7 +4489,7 @@ pub(super) mod waits {
         if !SENT.swap(true, SeqCst) {
             // SAFETY: signals only the stopped fixture.
             assert_eq!(unsafe { libc::kill(pid as i32, number) }, 0);
-            eprintln!("routed: check point signal {number} {at}");
+            mark!("routed: check point signal {number} {at}");
         }
         Ok(())
     }
@@ -4713,7 +4725,7 @@ pub(super) mod stat_order {
                 STEP.store(2, SeqCst);
                 *PARENT.lock().unwrap() = Some(*thread);
                 let call = parent_call(&case, registers).unwrap_or_default();
-                eprintln!("routed: check point parent entry call={call}");
+                mark!("routed: check point parent entry call={call}");
             }
             (TraceEvent::SyscallExit { task, thread, .. }, 2) if Some(*task) != root => {
                 STEP.store(3, SeqCst);
@@ -4910,7 +4922,7 @@ pub(super) mod root_third {
             TraceEvent::SyscallEntry { .. } => (1, "close entry"),
             _ => (0, "check return"),
         };
-        eprintln!("routed: check point deliver {name}");
+        mark!("routed: check point deliver {name}");
         STEP.store(now + 1, SeqCst);
         match event {
             TraceEvent::SyscallEntry { thread, .. } => {
@@ -4947,7 +4959,7 @@ pub(super) mod root_third {
                 if *owner == thread && *count < 2 {
                     *count += 1;
                     let what = ["runs", "is released"][usize::from(*count) - 1];
-                    eprintln!("routed: check point {name} {what}");
+                    mark!("routed: check point {name} {what}");
                 }
             }
         }
