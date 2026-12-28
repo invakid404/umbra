@@ -678,9 +678,13 @@ The M1 mechanisms named in the tracker spec are all present:
         breakpoints.
 
       A refused register write, another thread's stop or the limit cuts it short. The
-      limit is 125 ms, or less if the stop phase ends earlier. As long as the resume has
-      not gone out, the program is still stopped, so `k` follows whatever went wrong. If
-      the resume went out and no stop came, teardown interrupts the program. A signal that
+      limit is 125 ms, or less if the stop phase ends earlier. Before a complete resume, a
+      refused or late register answer or a deadline before sending a request leaves the
+      program stopped. So does a refused resume, or a stop whose text cannot be read. `k`
+      then follows if the connection is usable: a closed one can prevent it, and a request
+      that went out in part prevents it. Any other packet is no answer to the resume. If the
+      resume gets no answer, teardown interrupts the program, and a refusal that comes only
+      then also leads to `k`. A signal that
       waits when the step is skipped or cut short, or that comes after it, can still hold
       the program.
     - It waits on a fail-closed barrier until the tracee has passed its exit
@@ -1329,7 +1333,8 @@ the run with its number:
 - **With no other unfinished wait**, the thread in its `SIGCHLD` handler runs alone. An
   unfinished wait is one that is parked, or one that a handler of its own thread has
   interrupted. After that handler it counts only while its thread stands at the wait's
-  entry, about to start again. A wait that was answered, or whose thread has ended, does
+  entry, about to start again, and it counts there until the thread makes the call. A wait
+  that was answered, or whose thread has ended, does
   not count. One that the handler ends with `EINTR` counts only while the handler is seen
   to be open. Only the present state counts, not an earlier wait, signal or program in
   the process. A thread in another handler could take something that the `SIGCHLD` handler
@@ -1338,9 +1343,14 @@ the run with its number:
   a held thread which does not wait goes to it with the next resume. That thread then runs
   too until the next stop, and the limit below starts again.
 - **The limit for that.** A `SIGCHLD` handler that itself needs a held thread cannot
-  return (#242). When it has run alone for five seconds, the backend looks at the threads
-  once. If a held one stands at a traced call, or is inside a handler of its own, or its
-  frames do not tell, the run ends. The reason names both threads, where the held one
+  return (#242). When it has run alone for five seconds, the backend looks at the threads,
+  and then again about every second while it runs alone. It holds the program still for a
+  look, reads all registers and frames under that one hold, and lets it go before it acts.
+  Reading the frames stops after 0.1 s; the ones not read then do not tell.
+  The time between two looks is at least 100 times as long as the last look took. If a held
+  thread has stood at a traced call for the limit, or is inside a handler of its own, or its
+  frames do not tell, the run ends. A thread that the handler created can come to a call
+  later; its limit starts then. The reason names both threads, where the held one
   stands and the limit. It also says whether the `SIGCHLD` handler did not return, was
   left for an outer handler, or may have returned because the thread's frames do not tell.
   A handler that is only slow ends the run in the same way beside such a thread. If every
@@ -1359,10 +1369,12 @@ the run with its number:
   stack with a first function of its own, as coroutines do.
 - **A long jump out of the `SIGCHLD` handler** leaves the wait for good. The backend sees
   that at the thread's next different traced call, which then runs as any other. If the
-  handler ran alone, the backend also sees it at the five-second limit: it interrupts the
-  process, drops the wait and lets every thread run. Until then the siblings stay held
-  (#242). With another unfinished wait only the call shows it. If the thread is still
-  inside an enclosing handler, or its frames do not tell, that call ends the run.
+  handler ran alone, a look after the five seconds also shows it: the backend interrupts
+  the process, and if the stop confirms the jump, drops the wait and lets every thread run.
+  Until then the siblings stay held. With another unfinished wait there are no looks and
+  only the call shows it, so the siblings can stay held indefinitely without a warning
+  (#242). If the thread is still inside an enclosing handler, or its frames do not tell,
+  that call ends the run.
 - **A ready wait during a handler.** A wait
   that was ready before its thread went to the `SIGCHLD` handler is parked again for that
   time and keeps no return window. After the handler only a call that is known to be lost
@@ -1793,7 +1805,9 @@ run's job, so a hangup, ^C, ^\ or `kill -pgid` reaches both.
   debugserver with the job, and the teardown's SIGCONT continues it.
 
 Ordered teardown obtains a stop before sending `k`. It reuses any outstanding
-interrupt. The stop phase has 250 ms; termination and native
+interrupt. The stop phase has 250 ms. If the step of item 13 continued a thread and got no
+answer, and only then, it lasts up to 1 s from the start of teardown: that step made the
+interrupt necessary, and `k` alone would have gone out at once. Termination and native
 identity/reap confirmation have at most 1250 ms, within the original absolute
 1.5 s deadline. Taking off waiting signals (item 13) has at most 125 ms of the stop phase. Each of the two reaps retains its 250 ms limit (at most 2 s per
 session). A buffered stop answering the outstanding resume, of any signal,
