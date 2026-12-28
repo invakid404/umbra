@@ -3045,6 +3045,12 @@ impl MacosTraceBackend {
         if parent != 0 || !waits::reports(&self.sessions) {
             return Ok(());
         }
+        self.read_report()
+    }
+
+    /// Read child 1's exit report now.
+    #[cfg(feature = "test-park-order")]
+    pub(super) fn read_report(&mut self) -> Result<()> {
         let failed = |why: String| unsupported(format!("check point report: child 1 {why}"));
         let report = self.sessions[1].rsp.poll(waits::LIMIT);
         let report = report
@@ -3983,6 +3989,19 @@ pub(super) mod waits {
         REPORTED.fetch_add(1, SeqCst) == CALLS
     }
     static REPORTED: AtomicU32 = AtomicU32::new(0);
+    /// The `woken` cases: the waiting thread is asked only once its child's report is in. The
+    /// child's signal can stop that thread first, and then no question would be left.
+    pub(crate) fn report_before(sessions: &[Session], stop: &str) -> bool {
+        let named = std::env::var("UMBRA_PARK_TEST")
+            .is_ok_and(|t| t.contains("_woken_") || t == "inner_wait");
+        selected()
+            && named
+            && stop.starts_with("T14")
+            && !SENT.load(SeqCst)
+            && !sessions[0].parked.is_empty()
+            && !sessions[1].done
+            && over(&sessions[1])
+    }
     /// Whether the kernel shows a signal besides the call's own trap.
     fn other_signal(s: &Session) -> bool {
         !matches!(

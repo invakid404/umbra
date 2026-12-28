@@ -8954,6 +8954,10 @@ impl TraceBackend for MacosTraceBackend {
                             eprintln!("routed: ordinary T14 pending={}", session.pending.len());
                         }
                     }
+                    #[cfg(feature = "test-park-order")]
+                    if i == 0 && park::waits::report_before(&self.sessions, &reply) {
+                        self.read_report()?;
+                    }
                     self.stop(i, reply, interrupted)?;
                 }
                 self.take_request()?;
