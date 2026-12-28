@@ -354,7 +354,16 @@ fn end_held(
             if request == "k" {
                 // SAFETY: the test still owns this live ordinary child.
                 assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-                packet(&mut peer, "X09");
+                // Like debugserver, report the end once it is there. The child stays unreaped.
+                let ended = libc::WEXITED | libc::WNOWAIT;
+                // SAFETY: a zeroed `siginfo_t` is valid, and the call only writes to it.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let waited = unsafe { libc::waitid(libc::P_PID, pid as u32, &mut info, ended) };
+                // The platform looks for the end too. It may have collected the child already.
+                let error = std::io::Error::last_os_error().raw_os_error();
+                assert!(waited == 0 || error == Some(libc::ECHILD), "{error:?}");
+                // It may then be gone before this answer.
+                let _ = peer.write_all(b"$X09#c1");
             }
             seen.push(request);
         }
