@@ -1,10 +1,10 @@
 {
-  "action_ref": "1eaf13e15b44816137933cc48dac1c659569ec45",
-  "binary_version": "0.9.2",
-  "expected_workflow": "# This workflow is managed by Memoria.\n# Change it with `memoria integrations github upgrade --apply`.\n# A manual edit makes the file modified, and Memoria then preserves it.\nname: Memoria documentation\non: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  memoria:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n      - name: Set up Memoria\n        id: memoria\n        uses: viktordanov/rs-memoria@1eaf13e15b44816137933cc48dac1c659569ec45\n        with:\n          version: '0.9.2'\n      - run: memoria --version\n      - run: memoria check\n",
-  "installer_version": "0.9.2",
+  "action_ref": "1eaf355f29ca62df6417280fbe7a2470a7eb804b",
+  "binary_version": "0.10.0",
+  "expected_workflow": "# This workflow is managed by Memoria.\n# Change it with `memoria integrations github upgrade --apply`.\n# A manual edit makes the file modified, and Memoria then preserves it.\nname: Memoria documentation\non: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  memoria:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n          fetch-depth: 0\n      - name: Set up Memoria\n        id: memoria\n        uses: viktordanov/rs-memoria@1eaf355f29ca62df6417280fbe7a2470a7eb804b\n        with:\n          version: '0.10.0'\n      - run: memoria --version\n      - name: Check the documentation\n        env:\n          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}\n        run: |\n          # A pull request and a branch fail only for their own change.\n          # The default branch and a tag need every review.\n          if [ \"$GITHUB_EVENT_NAME\" = pull_request ]; then\n            set -- --base HEAD^1\n          elif [ \"$GITHUB_REF_TYPE\" = branch ] && [ \"$GITHUB_REF_NAME\" != \"$DEFAULT_BRANCH\" ]; then\n            set -- --base \"origin/$DEFAULT_BRANCH\"\n          fi\n          result=\"$RUNNER_TEMP/memoria-check.txt\"\n          memoria check \"$@\" > \"$result\" 2>&1 && status=0 || status=$?\n          cat \"$result\"\n          if [ \"$status\" -ne 0 ]; then\n            {\n              echo '### `memoria check` failed'\n              echo\n              echo 'Run `memoria review` locally, follow it, and commit `memoria.lock` with your change. CI never records a review.'\n              echo\n              tr '\\r' '\\n' < \"$result\" | sed 's/^/    /'\n            } >> \"$GITHUB_STEP_SUMMARY\"\n          fi\n          exit \"$status\"\n",
+  "installer_version": "0.10.0",
   "runner": "ubuntu-24.04",
   "schema_version": 1,
-  "template_version": 1,
+  "template_version": 2,
   "workflow_path": ".github/workflows/memoria.yml"
 }

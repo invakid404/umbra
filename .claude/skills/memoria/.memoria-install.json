@@ -1,10 +1,10 @@
 {
   "backup": null,
   "hashes": {
-    "SKILL.md": "eecc5f2245bc9da0",
-    "integrations.md": "0408fa2920a8f078",
-    "review-details.md": "496e82358268e67c",
-    "saved-exports.md": "dbf1e44d430e7f3d",
+    "SKILL.md": "d035743b8aa32dfe",
+    "integrations.md": "6ba518e83396f12b",
+    "review-details.md": "4b6782845c8a2992",
+    "saved-exports.md": "7152c08469ca8fca",
     "section-guidance.md": "be33589700f239bb"
   },
   "managed_paths": [
@@ -14,7 +14,7 @@
     "saved-exports.md",
     "section-guidance.md"
   ],
-  "package_version": "0.9.2",
+  "package_version": "0.10.0",
   "schema_version": 2,
   "scope": "local",
   "target": "claude"
