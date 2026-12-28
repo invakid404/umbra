@@ -713,6 +713,16 @@ enum ReturnKind {
         original: RegisterSet,
         address: u64,
     },
+    /// The thread is at the start of an ordinary signal's handler, which blocks `SIGCHLD`. It
+    /// is asked for its own port, to set a lost `SIGCHLD` pending on itself again.
+    HandlerPort {
+        original: RegisterSet,
+    },
+    /// The same thread makes that call.
+    HandlerPending {
+        original: RegisterSet,
+        port: u32,
+    },
     Fork {
         restore: BTreeMap<u64, [u8; 4]>,
     },
@@ -5227,7 +5237,16 @@ impl MacosTraceBackend {
                 return s.finish_waiter_used(thread, pending.entry, original, address, &regs);
             }
             ReturnKind::SignalAction { original, address } => {
-                s.finish_signal_action(thread, pending.entry, &original, address, &regs)?;
+                if s.finish_signal_action(thread, pending.entry, &original, address, &regs)? {
+                    return Ok(());
+                }
+                return s.continue_run();
+            }
+            ReturnKind::HandlerPort { original } => {
+                return s.set_pending(thread, pending.entry, original, &regs);
+            }
+            ReturnKind::HandlerPending { original, port } => {
+                s.finish_set_pending(thread, &original, port, &regs)?;
                 return s.continue_run();
             }
             ReturnKind::WaiterPort { original } => {
@@ -6347,7 +6366,7 @@ impl MacosTraceBackend {
                 let s = &mut self.sessions[index];
                 s.handler_starts(at.thread, &begun, false)?;
                 if own && signal == libc::SIGCHLD {
-                    s.owe()?;
+                    s.owe(thread)?;
                 }
                 if !other {
                     return s.handler_entered(at, begun);
@@ -6410,7 +6429,7 @@ impl MacosTraceBackend {
                 ) || (matches!(p.kind, ReturnKind::AwaitChildSignal { .. }) && pc == p.entry)
             }) {
                 if self.routed_group {
-                    s.owe()?;
+                    s.owe(thread)?;
                 }
                 return s.continue_thread(thread);
             }
@@ -6467,7 +6486,7 @@ impl MacosTraceBackend {
                     s.stopped = false;
                     return s.go(&packet);
                 }
-                s.owe()?;
+                s.owe(thread)?;
                 return s.continue_absorbed();
             }
             // The kernel chose a thread that can run the handler, so its call comes
@@ -6500,7 +6519,7 @@ impl MacosTraceBackend {
                     !s.pending.is_empty()
                 );
                 if park::child_action(s.id.0.native_id as i32)? {
-                    s.owe()?;
+                    s.owe(thread)?;
                 }
                 return s.continue_absorbed();
             }
@@ -6749,7 +6768,7 @@ impl MacosTraceBackend {
                     #[cfg(feature = "test-park-order")]
                     eprintln!("fork: gate absorbed {signal} pending={}", s.pending.len());
                     if self.routed_group && signal == libc::SIGCHLD {
-                        s.owe()?;
+                        s.owe(thread)?;
                     }
                     s.continue_absorbed()?;
                     return Ok(());
@@ -6817,7 +6836,7 @@ impl MacosTraceBackend {
             // Its wait is ready and normally gives the call before the answer. This stop
             // is answered with no signal, so the call is owed also if the wait ends first.
             if signal == libc::SIGCHLD {
-                s.owe()?;
+                s.owe(thread)?;
             }
             return s.continue_absorbed();
         }
@@ -6878,7 +6897,7 @@ impl MacosTraceBackend {
             #[cfg(feature = "test-park-order")]
             eprintln!("fork: absorbed {signal} pending={}", s.pending.len());
             if self.routed_group && signal == libc::SIGCHLD {
-                s.owe()?;
+                s.owe(thread)?;
             }
             s.continue_absorbed()?;
             return Ok(());

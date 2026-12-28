@@ -103,6 +103,8 @@ pub(super) struct News {
     pub(super) end: Option<(u64, i32, u32)>,
     /// How many children's ends were seen.
     pub(super) ends: u64,
+    /// The thread that had the signal which is `Lost` now, if that is known.
+    loser: Option<ThreadId>,
     pub(super) asked: Option<Asked>,
     /// The waiting threads that were asked since the last child's end and do not have its
     /// signal. The kernel holds it for another thread, and gives it by itself.
@@ -1491,14 +1493,20 @@ impl Session {
         }
     }
 
-    /// A `SIGCHLD` stop was answered with no signal. `sigwait` returns all the
+    /// A `SIGCHLD` is gone that the kernel had given to this thread, if that is known.
+    fn lose(&mut self, thread: Option<ThreadId>) {
+        self.news.notice = Notice::Lost;
+        self.news.loser = thread;
+    }
+
+    /// A `SIGCHLD` stop of `thread` was answered with no signal. `sigwait` returns all the
     /// same, and a program without a handler gets no call.
-    pub(super) fn owe(&mut self) -> Result<()> {
+    pub(super) fn owe(&mut self, thread: ThreadId) -> Result<()> {
         self.news.interrupted = None;
         if !self.news.taken && child_caught(self.id.0.native_id as i32)? {
             #[cfg(feature = "test-park-order")]
             waits::lost();
-            self.news.notice = Notice::Lost;
+            self.lose(Some(thread));
         }
         Ok(())
     }
@@ -1630,7 +1638,7 @@ impl Session {
                         waits::lost();
                         eprintln!("routed: notice lost");
                     }
-                    self.news.notice = Notice::Lost;
+                    self.lose(owner);
                 }
             } else if let Some(thread) = owner {
                 first = self.signal_held(thread, signal, then)?;
@@ -2287,6 +2295,8 @@ impl Session {
     /// Without `SA_RESTART` the wait ends with `EINTR`, as natively: the handler returns
     /// to the registers the kernel saved for it, so the answer goes there. With it the
     /// wait starts again. (Darwin arm64: `_sigtramp` gets the `ucontext_t` in x4.)
+    ///
+    /// Returns whether another call of this thread follows first, for a lost `SIGCHLD`.
     pub(super) fn finish_signal_action(
         &mut self,
         thread: ThreadId,
@@ -2294,7 +2304,7 @@ impl Session {
         original: &RegisterSet,
         address: u64,
         regs: &RegisterSet,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         const X0: u64 = 16;
         const SAVED_CPSR: u64 = 280;
         if !answered(regs)? {
@@ -2304,6 +2314,9 @@ impl Session {
         let flags = address + std::mem::offset_of!(libc::sigaction, sa_flags) as u64;
         self.task.read(flags, &mut word)?;
         let restarts = i32::from_ne_bytes(word) & libc::SA_RESTART != 0;
+        let mask = address + std::mem::offset_of!(libc::sigaction, sa_mask) as u64;
+        self.task.read(mask, &mut word)?;
+        let blocks = u32::from_ne_bytes(word) & CHILD != 0;
         self.set_regs(thread, original)?;
         self.handler_restarts(thread, restarts);
         if !restarts {
@@ -2325,6 +2338,49 @@ impl Session {
         }
         #[cfg(feature = "test-park-order")]
         eprintln!("routed: interrupted wait restarts={restarts}");
+        // Natively the signal that this thread lost is pending on it until the handler returns.
+        // A signal for the process can go to a thread that never takes it: when every thread
+        // blocks it, the kernel gives it to the first one, and it stays there.
+        if blocks && self.news.notice == Notice::Lost && self.news.loser == Some(thread) {
+            self.query_port(thread, entry, original)?;
+            let original = original.clone();
+            self.return_stop(thread, ReturnKind::HandlerPort { original })?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The thread at the start of its handler sends itself the `SIGCHLD` that it lost. The
+    /// handler blocks the signal, so it stays pending and gives no stop here.
+    pub(super) fn set_pending(
+        &mut self,
+        thread: ThreadId,
+        entry: u64,
+        original: RegisterSet,
+        regs: &RegisterSet,
+    ) -> Result<()> {
+        let port = self.send_self(thread, entry, &original, regs)?;
+        self.return_stop(thread, ReturnKind::HandlerPending { original, port })
+    }
+
+    pub(super) fn finish_set_pending(
+        &mut self,
+        thread: ThreadId,
+        original: &RegisterSet,
+        port: u32,
+        regs: &RegisterSet,
+    ) -> Result<()> {
+        self.release_port(port)?;
+        if !answered(regs)? {
+            return Err(unsupported("park: SIGCHLD not pending again"));
+        }
+        self.set_regs(thread, original)?;
+        self.news.notice = Notice::Sent;
+        #[cfg(feature = "test-park-order")]
+        {
+            waits::sent();
+            eprintln!("routed: notice pending again tid={}", thread.0.native_id);
+        }
         Ok(())
     }
 
@@ -2711,9 +2767,7 @@ impl Session {
     fn signal_used(&mut self, thread: ThreadId) {
         #[cfg(feature = "test-park-order")]
         eprintln!("routed: used up on tid={}", thread.0.native_id);
-        #[cfg(not(feature = "test-park-order"))]
-        let _ = thread;
-        self.news.notice = Notice::Lost;
+        self.lose(Some(thread));
     }
 
     /// The thread's CPU time rose when a child ended, and the thread does not block `SIGCHLD`.
@@ -4589,7 +4643,10 @@ pub(super) mod waits {
             return Ok(());
         }
         if LOOKS.fetch_add(1, SeqCst) == 1 {
-            mark!("routed: check point handler open notice={:?}", s.news.notice);
+            mark!(
+                "routed: check point handler open notice={:?}",
+                s.news.notice
+            );
             put(s, LOOKED, 1);
         }
         Ok(())

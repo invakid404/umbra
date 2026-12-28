@@ -7175,6 +7175,75 @@ pub(super) mod routed {
         assert!(wrong.is_empty(), "{wrong:#?}");
         eprintln!("\nrouted: routed_park_used_or_woken verified");
     }
+    /// The SIGUSR1 handler of waiting thread 7 is about to begin, and a SIGCHLD stop was answered
+    /// with no signal before. Thread 7 sets the signal pending on itself again only if it had the
+    /// signal and its handler blocks it. Otherwise the call stays owed.
+    #[test]
+    fn routed_park_lost_before_handler() {
+        let mut wrong = Vec::new();
+        for (loser, blocks, expected) in [
+            (Some(7), true, "pending again"),
+            (Some(7), false, "owed"),
+            (Some(8), true, "owed"),
+            (None, true, "none"),
+        ] {
+            let mut memory = vec![0u32; 4096];
+            let at = memory.as_mut_ptr();
+            let mut seen = String::new();
+            peer_case(|b, p| {
+                let owner = tid(7, 1);
+                let pc = readable_wait(b);
+                let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+                let s = &mut b.sessions[0];
+                s.news.routed = true;
+                s.stopped = true;
+                s.thread = owner;
+                s.parked.clear();
+                // This process has a SIGCHLD handler.
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.scratch.push((at as u64 + 16, 4096, 0));
+                if let Some(thread) = loser {
+                    s.owe(tid(thread, 1)).unwrap();
+                }
+                let regs = s.regs(owner).unwrap();
+                let begins = park::Interrupted {
+                    thread: owner,
+                    entry: pc,
+                    signal: libc::SIGUSR1,
+                };
+                s.query_restart(begins, regs).unwrap();
+                let Some(ReturnKind::SignalAction { address, .. }) =
+                    s.pending.get(&owner).map(|w| &w.kind)
+                else {
+                    panic!("no question about the handler");
+                };
+                // The kernel's answer: the handler's mask and flags.
+                // SAFETY: a zero `sigaction` is valid.
+                let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+                action.sa_flags = libc::SA_RESTART;
+                action.sa_mask = u32::from(blocks) << (libc::SIGCHLD - 1);
+                // SAFETY: the question's answer has its place in `memory`.
+                unsafe { (*address as *mut libc::sigaction).write_volatile(action) };
+                let end = b.stop(0, "T05thread:7;".into(), false);
+                let s = &b.sessions[0];
+                let window = s.pending.get(&owner).map(|w| &w.kind);
+                seen = match (end, window) {
+                    (Err(e), _) => e.to_string(),
+                    (Ok(()), Some(ReturnKind::HandlerPort { .. })) => "pending again".into(),
+                    (Ok(()), Some(_)) => "another question".into(),
+                    (Ok(()), None) if s.news.notice == park::Notice::Lost => "owed".into(),
+                    (Ok(()), None) => "none".into(),
+                };
+                b.sessions[0].rsp.test_close();
+                replies.join().unwrap();
+            });
+            if seen != expected {
+                wrong.push(format!("{loser:?} {blocks}: {seen}, not {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_lost_before_handler verified");
+    }
     /// The helper names the thread, but only after the limit of the whole search.
     #[test]
     fn routed_park_named_too_late() {
