@@ -675,7 +675,9 @@ The M1 mechanisms named in the tracker spec are all present:
       - without a register list, or without a breakpoint of the session that the
         program's memory holds at that moment;
       - at a stop for `exec`, and until the handling of one has cleared the old image's
-        breakpoints.
+        breakpoints;
+      - when a request that went out earlier has not got its own answer. It could be taken
+        for the answer to the register write, and the thread would go on at its old place.
 
       A refused register write, another thread's stop or the limit cuts it short. The
       limit is 125 ms, or less if the stop phase ends earlier. Before a complete resume, a
@@ -1278,8 +1280,17 @@ waiting thread whose saved mask does not block `SIGCHLD`; the call comes in a wa
 already held then; or it comes at the first instruction of another handler. Then the backend
 fills in the one end that is not reported yet, from its own record. If that end came after
 the ordinary signal was given, or if several are not reported, the run ends, and the reason
-names the children. With none of the four facts the program itself chose the order, and the
-call stays as the kernel made it. A handler without `SA_SIGINFO` gets no details, so none of
+names the children. A second ordinary signal's call can take the details too. If only the
+earlier signal shows one of the first two facts, nothing tells whether the later call came before or
+after the end natively, and the run ends as well. A fact holds until a `SIGCHLD` call or
+`sigwait` takes the signal. An `exec` ends the facts about threads, but the kernel keeps a
+blocked signal and its details for the new program, so an end during the hold still counts.
+The collection of the child does not end a fact: the kernel keeps the details of the last end
+for the next handler call, also for a `SIGCHLD` that the program sends itself (measured).
+With none of the four facts the call stays as the kernel made it too. From source, an end
+between the kernel stop for an ordinary signal and the backend's first look counts as earlier.
+Without another indication of a hold, a later `SIGCHLD` call can have no details and the
+program gets no warning. The backend has no timestamp to tell the orders apart. A handler without `SA_SIGINFO` gets no details, so none of
 this applies to it. Programs must tolerate extra notifications and coalescing. The backend reads the thread's signal mask. If the thread blocks `SIGCHLD`, the wait is
 answered and the call is left to a thread that can take it. A call sent again after
 a loss can then come after the wait's answer. Otherwise the backend
@@ -1356,8 +1367,10 @@ the run with its number:
   return (#242). When it has run alone for five seconds, the backend looks at the threads,
   and then again about every second while it runs alone. It holds the program still for a
   look, reads all registers and frames under that one hold, and lets it go before it acts.
-  Reading the frames stops after 0.1 s; the ones not read then do not tell.
-  The time between two looks is at least 100 times as long as the last look took. If a held
+  The stack walks share a 100 ms budget, checked when moving to a new page. Unread frames
+  are uncertain.
+  The time between two looks is at least 100 times as long as the last look took. If the
+  handler is open, was left for an enclosing one or its frames do not tell, and a held
   thread has stood at a traced call for the limit, or is inside a handler of its own, or its
   frames do not tell, the run ends. A thread that the handler created can come to a call
   later; its limit starts then. The reason names both threads, where the held one
@@ -1478,7 +1491,11 @@ change afterwards, so a thread in `sigwait` counts whichever signals it waits fo
 stopped thread is in `sigwait`. Before the backend makes a call for a ready or an open wait,
 it asks the thread. If the signal is not there, the kernel still has it for another thread,
 and no call is made. One case differs: the thread's rise was explained by the child's end,
-and the thread does not have the signal. Then it is used up, and the call is made. After a loss a parked thread that does not block the
+and the thread does not block the signal and does not have it. Then it is used up, and the
+call is made. If the thread blocks it, the rise was only a wake, and the signal can still be
+pending. A thread that blocks any signal is asked which ones are pending on it. If another
+one became pending since the last question, the rise has two possible causes, and the run
+ends with that reason. After a loss a parked thread that does not block the
 signal runs the handler. With no such thread, the backend sends one `SIGCHLD` again
 once the process runs. It holds the process for that moment and reads every thread's
 registers. While one is in `sigwait`, nothing is sent and the call stays owed. A
