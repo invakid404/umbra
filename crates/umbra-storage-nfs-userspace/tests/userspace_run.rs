@@ -10871,9 +10871,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // still match.
     // A signal stop beside another thread's window, and the platform's own late interrupt,
     // changed only the stop handling. single_thread and Fork still match.
+    // Finished waits, a handler left by a jump and the checks of the step before k change
+    // only the stop, return and teardown paths. single_thread and the Fork and Park arms
+    // match 34d5cb51 byte for byte.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("688d6d064cfad4fd1646090770a67929836ed122cabdf6dc3553a9006011d429"),
+        Some("df0dd2daf0b2886ad0fe4fc38d63d5143a52b6039a425743f1f64a0d0980e564"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
