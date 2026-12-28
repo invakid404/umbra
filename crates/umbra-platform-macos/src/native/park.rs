@@ -608,6 +608,9 @@ fn one(seen: &[Seen]) -> Seen {
 thread_local! {
     pub(super) static SHOWN: std::cell::Cell<Option<Vec<[u64; 6]>>> =
         const { std::cell::Cell::new(None) };
+    /// What the program does as soon as such a look lets it go on.
+    pub(super) static RELEASED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn call(regs: &RegisterSet) -> Result<[u64; 6]> {
@@ -1152,6 +1155,8 @@ impl Session {
             return Ok(());
         }
         alone.looked = true;
+        #[cfg(feature = "test-park-order")]
+        waits::looked_alone(self);
         let state = match state {
             Seen::Over => "was left for another handler, and none of them returned".into(),
             Seen::Unknown(why) => format!("may not have returned (its frames do not tell: {why})"),
@@ -1233,7 +1238,11 @@ impl Session {
                 first: 0,
                 at: Place { pc, sp, fp, lr },
             };
-            return Ok(Some(shown.into_iter().map(held).collect()));
+            let threads = shown.into_iter().map(held).collect();
+            if let Some(released) = RELEASED.take() {
+                released();
+            }
+            return Ok(Some(threads));
         }
         let Some(hold) = Hold::take(self.task.0)? else {
             return Ok(None);
@@ -3823,6 +3832,15 @@ pub(super) mod waits {
     pub(crate) fn looked(s: &Session) {
         if selected() && (test("sigwait_late") || test("sigwait_late_changed")) {
             put(s, LOOKED, 1);
+        }
+    }
+
+    /// The handler that runs alone was seen open at the limit. Now it may jump out.
+    pub(crate) fn looked_alone(s: &Session) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if selected() && test("one_jumps_late") && !SAID.swap(true, SeqCst) {
+            put(s, LOOKED, 1);
+            eprintln!("routed: check point alone look");
         }
     }
 

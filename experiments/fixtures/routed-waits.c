@@ -207,6 +207,10 @@ static void on_needed(int s) {
 }
 // The SIGCHLD handler leaves its thread's wait for good. SIGCHLD stays blocked.
 static void on_child_leave(int s, siginfo_t *i, void *c) { on_child(s, i, c); siglongjmp(back, 1); }
+// The same, but routed not before the platform has seen the handler open at its limit.
+static void on_late_leave(int s, siginfo_t *i, void *c) {
+    on_child(s, i, c); if (routed) UNTIL(atomic_load(&PAGE->looked)); siglongjmp(back, 1);
+}
 static void on_pick(int s, siginfo_t *i, void *c) {
     int e = errno, st = -1; pid_t r = waitpid(i->si_pid, &st, WNOHANG);
     if (r > 0) { picked = r; picked_status = st; } on_child(s, i, c); errno = e;
@@ -597,6 +601,13 @@ int main(int argc, char **argv) {
         PAGE->slot[0].want = PAGE->slot[1].want = kid[0]; CHECK(!pthread_create(&t[0], NULL, jumper, NULL)); asleep(&PAGE->slot[0]);
         mask_child(SIG_BLOCK); CHECK(!raise(SIGUSR1)); asleep(&PAGE->slot[1]); go(0); answer(t[0], 1); collect(1);
         say("routed: waits ordinary=%d\n", atomic_load(&ordinary)); show_calls();
+    } else if (IS("one_jumps_late")) {
+        // The jump comes after the platform's first look at the handler that runs alone. This thread is then in ordinary code, at
+        // no call and in no handler. The first thread computes until this one sets a flag.
+        start(11, 0, 0); start(12, 0, 0); install(on_late_leave, 0);
+        PAGE->slot[0].want = PAGE->slot[1].want = kid[0]; CHECK(!pthread_create(&t[0], NULL, jumper, NULL)); asleep(&PAGE->slot[0]);
+        mask_child(SIG_BLOCK); go(1); UNTIL(atomic_load(&calls)); atomic_fetch_add(&ordinary, 1);
+        asleep(&PAGE->slot[1]); go(0); answer(t[0], 1); collect(1); show_calls();
     } else if (IS("one_wait_sigwait")) {
         // One wait at a time, of the first thread, beside a thread that makes calls. Every thread blocks SIGUSR1, which comes when
         // child 1 has ended and before the wait's answer. The first thread takes it with sigwait, and waits again.
