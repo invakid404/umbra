@@ -1276,11 +1276,11 @@ The backend knows its own hold by one of four facts: the end came between the fi
 the ordinary signal's stop and the resume that gives the signal; the signal came to a held
 waiting thread whose saved mask does not block `SIGCHLD`; the call comes in a wait that was
 already held then; or it comes at the first instruction of another handler. Then the backend
-fills in the one end that is not reported yet and that it knew by then, from its own record.
-With any other number the run ends, and the reason names the children. With none of the four
-facts the program itself chose the order, and the call stays as the kernel made it.
-Programs must tolerate extra
-notifications and coalescing. The backend reads the thread's signal mask. If the thread blocks `SIGCHLD`, the wait is
+fills in the one end that is not reported yet, from its own record. If that end came after
+the ordinary signal was given, or if several are not reported, the run ends, and the reason
+names the children. With none of the four facts the program itself chose the order, and the
+call stays as the kernel made it. A handler without `SA_SIGINFO` gets no details, so none of
+this applies to it. Programs must tolerate extra notifications and coalescing. The backend reads the thread's signal mask. If the thread blocks `SIGCHLD`, the wait is
 answered and the call is left to a thread that can take it. A call sent again after
 a loss can then come after the wait's answer. Otherwise the backend
 asks the waiting thread for its own Mach port and uses `__pthread_kill` to
