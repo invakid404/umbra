@@ -692,6 +692,11 @@ enum ReturnKind {
         original: RegisterSet,
         address: u64,
     },
+    /// The same question, for a thread that can have taken a child's signal unseen.
+    WaiterUsed {
+        original: RegisterSet,
+        address: u64,
+    },
     WaiterPort {
         original: RegisterSet,
     },
@@ -5202,14 +5207,10 @@ impl MacosTraceBackend {
             }
             ReturnKind::WaiterMask { original, address } => {
                 let entry = pending.entry;
-                let used = self.used_up(index, thread);
+                let mask = s.waiter_mask(address, &regs)?;
+                let used = self.used_up(index, thread, mask);
                 let s = &mut self.sessions[index];
-                if used && s.news.notice == park::Notice::Due {
-                    #[cfg(feature = "test-park-order")]
-                    eprintln!("routed: used up on tid={}", thread.0.native_id);
-                    s.news.notice = park::Notice::Lost;
-                }
-                let regs = s.finish_waiter_mask(thread, entry, original, address, &regs)?;
+                let regs = s.finish_waiter_mask(thread, entry, original, mask, used)?;
                 let Some(regs) = regs else { return Ok(()) };
                 if s.parked.contains_key(&thread) {
                     return s.continue_run();
@@ -5221,6 +5222,9 @@ impl MacosTraceBackend {
                     return s.continue_run();
                 }
                 return self.intercept(index, thread, original);
+            }
+            ReturnKind::WaiterUsed { original, address } => {
+                return s.finish_waiter_used(thread, pending.entry, original, address, &regs);
             }
             ReturnKind::SignalAction { original, address } => {
                 s.finish_signal_action(thread, pending.entry, &original, address, &regs)?;
@@ -6381,6 +6385,7 @@ impl MacosTraceBackend {
         if self.routed_group && signal == libc::SIGCHLD && self.sessions[index].in_sigwait(&regs)? {
             // sigwait returns with this signal, whatever answers the stop.
             self.told_all(index)?;
+            self.sessions[index].news.details_over();
             self.sessions[index].news.taken = true;
         }
         let s = &mut self.sessions[index];
@@ -6400,6 +6405,7 @@ impl MacosTraceBackend {
                         | ReturnKind::SignalAction { .. }
                         | ReturnKind::WaiterMask { .. }
                         | ReturnKind::WaiterPending { .. }
+                        | ReturnKind::WaiterUsed { .. }
                         | ReturnKind::WaiterPort { .. }
                 ) || (matches!(p.kind, ReturnKind::AwaitChildSignal { .. }) && pc == p.entry)
             }) {
@@ -7908,6 +7914,12 @@ impl Session {
     ) -> std::result::Result<TeardownReply, String> {
         let pid = self.id.0.native_id as i32;
         let still = TeardownReply::Stop(0x05);
+        // The breakpoints are still those of the image before. Or an earlier request has no
+        // answer yet: it could be taken for the one to the register write, and the thread would
+        // then go on at its old place.
+        if self.replaced || self.rsp.answer_due() {
+            return Ok(still);
+        }
         // Before the setup has read the register list, no register can be written.
         let planted = |address: &u64| {
             let mut word = [0; 4];
@@ -7915,7 +7927,6 @@ impl Session {
             there && u32::from_le_bytes(word) & !BRK_NUMBER == BRK
         };
         let stop = self.breaks.keys().copied().find(planted);
-        let stop = stop.filter(|_| !self.replaced);
         let (Some(stop), Some((_, size))) = (stop, self.registers.get(PC).copied()) else {
             return Ok(still);
         };
@@ -9237,7 +9248,7 @@ impl TraceBackend for MacosTraceBackend {
             }
             #[cfg(feature = "test-park-order")]
             park::waits::held_stop(&self.sessions, i, token.signal)?;
-            if !child {
+            if !child && self.routed_group {
                 // Children can have ended during this stop.
                 self.see_ends(i)?;
             }

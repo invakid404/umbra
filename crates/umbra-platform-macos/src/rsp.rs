@@ -142,6 +142,9 @@ pub struct Rsp {
     no_ack: bool,
     pub(crate) packet_size: usize,
     request_active: bool,
+    /// A request went out in full and did not get its own answer. That answer can still come,
+    /// and nothing tells it from the answer to a later request.
+    unanswered: bool,
     interrupt: Option<Interrupt>,
     teardown_packet: Option<String>,
     stop_evidence: bool,
@@ -506,6 +509,7 @@ impl Rsp {
             packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: false,
             request_active: false,
+            unanswered: false,
             interrupt: None,
             teardown_packet: None,
             stop_evidence: false,
@@ -556,6 +560,11 @@ impl Rsp {
     }
     pub(crate) fn wakeup(&self) -> std::sync::Weak<Wakeup> {
         std::sync::Arc::downgrade(&self.wakeup)
+    }
+    /// Whether the answer to an earlier request can still come. Nothing to read now does not
+    /// settle that.
+    pub(crate) fn answer_due(&self) -> bool {
+        self.unanswered
     }
     pub(crate) fn begin_teardown(&mut self) -> bool {
         self.teardown = true;
@@ -1068,6 +1077,7 @@ impl Rsp {
         #[cfg(test)]
         f306_event(F306Event::Request(body))?;
         self.send(body)?;
+        let earlier = std::mem::replace(&mut self.unanswered, true);
         let limit = self.limit(Duration::from_secs(5));
         loop {
             #[cfg(test)]
@@ -1092,6 +1102,7 @@ impl Rsp {
             }
             #[cfg(test)]
             client_counts::bump(client_counts::COMPLETED);
+            self.unanswered = earlier || !answers(body, &reply);
             return Ok(reply);
         }
     }
@@ -1102,6 +1113,19 @@ impl Rsp {
         }
         Ok(())
     }
+}
+/// Whether `reply` answers `body`. A stop or an exit answers a resume or an attach, and the
+/// question for the last stop. In the place of any other answer it comes from the program, and
+/// the answer is still to come.
+fn answers(body: &str, reply: &str) -> bool {
+    let stop = match reply.as_bytes() {
+        [b'T', a, b, ..] => a.is_ascii_hexdigit() && b.is_ascii_hexdigit() && reply.contains(':'),
+        [b'S' | b'W' | b'X', a, b] => a.is_ascii_hexdigit() && b.is_ascii_hexdigit(),
+        [b'W' | b'X', _, _, b';', ..] => true,
+        _ => false,
+    };
+    let asks = ["vAttach;", "vCont;", "qThreadStopInfo"];
+    !stop || matches!(body, "c" | "?") || asks.iter().any(|a| body.starts_with(a))
 }
 /// The primitives of the per-session ordered teardown (#186), which
 /// `native.rs` composes: RSP `k`, read the reply, and only after the tracee's
@@ -1288,6 +1312,7 @@ impl Rsp {
             packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: true,
             request_active: false,
+            unanswered: false,
             interrupt: None,
             teardown_packet: None,
             stop_evidence: false,
@@ -2116,6 +2141,7 @@ mod poll_bound_tests {
             packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: true,
             request_active: false,
+            unanswered: false,
             interrupt: None,
             teardown_packet: None,
             stop_evidence: false,
@@ -2184,6 +2210,7 @@ mod early_packet_test {
             packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: true,
             request_active: false,
+            unanswered: false,
             interrupt: None,
             teardown_packet: None,
             stop_evidence: false,

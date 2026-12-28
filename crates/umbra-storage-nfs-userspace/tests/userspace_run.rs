@@ -10877,9 +10877,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // The answers of the step before k change only the teardown. All three match 7f1f47eb.
     // The changes for signals that meet are in the resume, stop and return paths. All three
     // still match 7f1f47eb.
+    // How long the evidence of a child's end stays valid, and the check for an older request
+    // before k, are in the return, stop and teardown paths. All three match a69441be.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("1f24fc34ba196c1982c08e24d2ac80ddf59adfff6e3911cd85c695c4aeff9aa1"),
+        Some("5f5fa525614734e791571d023b8416eb5a76af5307d7cc626ec807d784a0ab9e"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

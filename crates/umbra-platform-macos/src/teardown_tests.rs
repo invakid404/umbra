@@ -5333,6 +5333,14 @@ pub(super) mod routed {
     /// Answer the requests of a stopped process with threads 7 and 8, or 7 alone. Thread 8 is
     /// where `eighth` says.
     fn answers(p: &std::net::TcpStream, eighth: &Arc<Mutex<Option<String>>>) {
+        answers_at(p, eighth, None);
+    }
+    /// The same. Thread 7 is where `seventh` says, if that is given.
+    fn answers_at(
+        p: &std::net::TcpStream,
+        eighth: &Arc<Mutex<Option<String>>>,
+        seventh: Option<String>,
+    ) {
         let (mut p, eighth) = (p.try_clone().unwrap(), eighth.clone());
         p.set_read_timeout(None).unwrap();
         std::thread::spawn(move || {
@@ -5345,6 +5353,9 @@ pub(super) mod routed {
                 let request = body.trim_start_matches('$').split('#').next().unwrap();
                 let now = eighth.lock().unwrap().clone();
                 match (request, now) {
+                    ("g;thread:7;", _) if seventh.is_some() => {
+                        packet(&mut p, seventh.as_ref().unwrap());
+                    }
                     ("g;thread:8;", Some(regs)) => packet(&mut p, &regs),
                     ("g;thread:8;", None) => packet(&mut p, "E03"),
                     ("qfThreadInfo", Some(_)) => packet(&mut p, "m7,8"),
@@ -5555,7 +5566,12 @@ pub(super) mod routed {
                     wire(p, "!");
                     crate::clock::SCRIPT.set(None);
                     packet(p, if call { "T05thread:7;" } else { "T11thread:7;" });
-                    b.sessions[1].done |= case == "a child ends";
+                    if case == "a child ends" {
+                        // As its exit report does it: the wait can be answered from now on.
+                        b.sessions[1].done = true;
+                        b.child_ended(1).unwrap();
+                        assert!(b.sessions[0].parked[&owner].ready);
+                    }
                     let s = &mut b.sessions[0];
                     if case == "a notice" {
                         s.news.notice = park::Notice::Lost;
@@ -5567,15 +5583,17 @@ pub(super) mod routed {
                         "a call first" => [4096, 640, fp, 8192],
                         _ => [8192, 640, fp, 8192],
                     };
-                    for _ in 0..2 {
-                        packet(p, &at_place(now));
-                    }
                     if call {
                         // The thread left its wait, and the call is made as any other.
-                        answers(p, &Arc::new(Mutex::new(None)));
-                        let _ = b.stop(0, reply, false);
-                        assert!(b.sessions[0].parked.is_empty(), "{case}");
+                        answers_at(p, &Arc::new(Mutex::new(None)), Some(at_place(now)));
+                        b.stop(0, reply, false).unwrap();
+                        let s = &b.sessions[0];
+                        assert!(s.parked.is_empty(), "{case}");
+                        assert_eq!(&s.waiting[..], &[1], "{case}: the new wait is not made");
                         return;
+                    }
+                    for _ in 0..2 {
+                        packet(p, &at_place(now));
                     }
                     actions(p);
                     b.stop(0, reply, true).unwrap();

@@ -86,6 +86,13 @@ pub(super) struct News {
     /// last `SIGCHLD` call. The kernel keeps the details of the last end for the next handler
     /// call, and that one took them.
     wiped: Option<Wiped>,
+    /// The same for earlier ones since then that took them because of this platform's hold. The
+    /// call that `wiped` tells of came later, and natively it can have taken the details too.
+    replaced: Vec<Wiped>,
+    /// The ends up to this one need no details any more: a `SIGCHLD` call or `sigwait` came
+    /// after them, or there was no handler. Not their collection: the kernel keeps the details
+    /// of the last end for the next handler call, also after it (measured).
+    heard: u64,
     /// How many ends were known at the first look at an ordinary signal's stop. A later one
     /// came while this platform held the program.
     before: Option<u64>,
@@ -156,6 +163,15 @@ pub(super) struct News {
     pub(super) closed: Option<Instant>,
     /// An interrupt was sent for a parked wait, and its own stop is still to come.
     pub(super) woken: bool,
+}
+
+impl News {
+    /// No call that is still to come is for an end up to now.
+    pub(super) fn details_over(&mut self) {
+        self.wiped = None;
+        self.replaced.clear();
+        self.heard = self.ends;
+    }
 }
 
 /// A signal handler to which this platform sent a thread, and what the signal interrupted.
@@ -278,7 +294,18 @@ struct Held {
     at: Place,
 }
 
+/// What tells whose doing the missing details of a `SIGCHLD` call are.
+enum Missing {
+    /// The program's own order. Its call stays as the kernel made it.
+    Program,
+    /// This platform held a thread. The ends up to this one were known then.
+    Hold(u64),
+    /// This platform's hold too, but a later signal's call can have taken them natively.
+    Unknown,
+}
+
 /// An ordinary signal's handler call that took the details of a child's end.
+#[derive(PartialEq, Eq)]
 struct Wiped {
     /// How many ends of children were known when the signal was given.
     known: u64,
@@ -1449,6 +1476,19 @@ impl Session {
         news.matched.clear();
         news.old.clear();
         news.own = None;
+        news.clear.clear();
+        news.unmatched.clear();
+        news.before = None;
+        // The kernel keeps a blocked signal, and the details of an end, for the new program. What
+        // was known about the threads is over.
+        for wiped in news.replaced.iter_mut().chain(&mut news.wiped) {
+            wiped.waits.clear();
+            wiped.open = false;
+        }
+        news.replaced.retain(|w| w.before < w.known);
+        if news.replaced.is_empty() {
+            news.wiped = news.wiped.take().filter(|w| w.before < w.known);
+        }
     }
 
     /// A `SIGCHLD` stop was answered with no signal. `sigwait` returns all the
@@ -1643,10 +1683,19 @@ impl Session {
                     wait.is_none_or(|w| w.handler_sp.is_none())
                 };
                 let waits = self.news.begun.union(&self.news.resumed);
+                let waits = waits.filter(open).copied().collect();
+                if let Some(mut last) = self.news.wiped.take() {
+                    last.waits.clear();
+                    let held = last.open || last.before < last.known;
+                    let new = self.news.replaced.last() != Some(&last);
+                    if last.known > self.news.heard && held && new {
+                        self.news.replaced.push(last);
+                    }
+                }
                 self.news.wiped = Some(Wiped {
                     known: self.news.ends,
                     before,
-                    waits: waits.filter(open).copied().collect(),
+                    waits,
                     open: false,
                 });
             }
@@ -1671,18 +1720,29 @@ impl Session {
     /// doing. When every thread blocked `SIGCHLD`, the program itself chose this order, and
     /// natively its call has no details either. But a child that ended during the ordinary
     /// signal's own stop ends natively after that signal's call, whatever the masks are.
-    fn wiped_here(&self, thread: ThreadId, regs: &RegisterSet, last: Option<u64>) -> bool {
+    ///
+    /// A later ordinary signal's call can have taken the details natively, before or after the
+    /// end. If only the earlier one shows this platform's hold, nothing tells the two apart.
+    fn missing(&self, thread: ThreadId, regs: &RegisterSet, last: u64) -> Missing {
         let Some(wiped) = &self.news.wiped else {
-            return false;
+            return Missing::Program;
         };
         let news = &self.news;
         let waits = news.begun.contains(&thread) || news.resumed.contains(&thread);
         let at = self.interrupted_at(regs).map(|(pc, _)| pc);
-        let during = last.is_some_and(|n| wiped.before < n && n <= wiped.known);
-        during
+        let during = |w: &Wiped| w.before < last && last <= w.known;
+        if during(wiped)
             || wiped.open
             || wiped.waits.contains(&thread) && waits
             || at.is_some_and(in_signal_trampoline)
+        {
+            return Missing::Hold(wiped.known);
+        }
+        let earlier = |w: &Wiped| during(w) || w.open && last <= w.known;
+        if news.replaced.iter().any(earlier) {
+            return Missing::Unknown;
+        }
+        Missing::Program
     }
 
     /// Whether this resume runs the thread itself: it names it, or answers its stop.
@@ -2056,6 +2116,7 @@ impl Session {
                         | ReturnKind::WaiterMask { .. }
                         | ReturnKind::WaiterPort { .. }
                         | ReturnKind::WaiterPending { .. }
+                        | ReturnKind::WaiterUsed { .. }
                         | ReturnKind::Wait
                 )
             })
@@ -2560,21 +2621,26 @@ impl Session {
         self.return_stop(thread, ReturnKind::WaiterMask { original, address })
     }
 
-    /// Returns the wait's own registers when no handler call follows.
-    pub(super) fn finish_waiter_mask(
-        &mut self,
-        thread: ThreadId,
-        entry: u64,
-        original: RegisterSet,
-        address: u64,
-        regs: &RegisterSet,
-    ) -> Result<Option<RegisterSet>> {
+    /// The thread's answer to the question for its mask.
+    pub(super) fn waiter_mask(&self, address: u64, regs: &RegisterSet) -> Result<u32> {
         if !answered(regs)? {
             return Err(unsupported("park: SIGCHLD mask unavailable"));
         }
         let mut mask = [0; 4];
         self.task.read(address, &mut mask)?;
-        let blocked = u32::from_ne_bytes(mask) & (1 << (libc::SIGCHLD - 1)) != 0;
+        Ok(u32::from_ne_bytes(mask))
+    }
+
+    /// Returns the wait's own registers when no handler call follows. `used`: see `used_up`.
+    pub(super) fn finish_waiter_mask(
+        &mut self,
+        thread: ThreadId,
+        entry: u64,
+        original: RegisterSet,
+        mask: u32,
+        used: bool,
+    ) -> Result<Option<RegisterSet>> {
+        let blocked = mask & CHILD != 0;
         let parked = match self.parked.get_mut(&thread) {
             Some(wait) => {
                 wait.blocked = Some(blocked);
@@ -2596,6 +2662,15 @@ impl Session {
                 self.news.notice = Notice::None;
             }
             return Ok(Some(original));
+        }
+        if self.news.notice == Notice::Due && used {
+            if mask != 0 {
+                // A signal that the thread blocks can have woken it too.
+                let address = self.set_pending_query(thread, entry, &original)?;
+                self.return_stop(thread, ReturnKind::WaiterUsed { original, address })?;
+                return Ok(None);
+            }
+            self.signal_used(thread);
         }
         if self.news.notice != Notice::Lost {
             // The one rule for every call that this platform makes: only for a signal that is
@@ -2619,13 +2694,61 @@ impl Session {
             }
             return Ok(Some(original));
         }
-        // A process signal can land on a held sibling. Obtain the waiter's
-        // own port name in the parent (Darwin thread_self_trap).
+        self.ask_port(thread, entry, original)?;
+        Ok(None)
+    }
+
+    /// A process signal can land on a held sibling. Obtain the waiter's own port name in the
+    /// parent (Darwin thread_self_trap).
+    fn ask_port(&mut self, thread: ThreadId, entry: u64, original: RegisterSet) -> Result<()> {
         self.query_port(thread, entry, &original)?;
         #[cfg(feature = "test-park-order")]
         waits::question(self, thread, "port")?;
-        self.return_stop(thread, ReturnKind::WaiterPort { original })?;
-        Ok(None)
+        self.return_stop(thread, ReturnKind::WaiterPort { original })
+    }
+
+    /// The thread took the signal of a child's end, and a resume answered it unseen.
+    fn signal_used(&mut self, thread: ThreadId) {
+        #[cfg(feature = "test-park-order")]
+        eprintln!("routed: used up on tid={}", thread.0.native_id);
+        #[cfg(not(feature = "test-park-order"))]
+        let _ = thread;
+        self.news.notice = Notice::Lost;
+    }
+
+    /// The thread's CPU time rose when a child ended, and the thread does not block `SIGCHLD`.
+    /// Which signals are pending on it now? One that was not pending at the last question is
+    /// another cause for the rise. Then the child's signal can be on another thread, and a call
+    /// for a lost one would be one too many.
+    pub(super) fn finish_waiter_used(
+        &mut self,
+        thread: ThreadId,
+        entry: u64,
+        original: RegisterSet,
+        address: u64,
+        regs: &RegisterSet,
+    ) -> Result<()> {
+        if !answered(regs)? {
+            return Err(unsupported("park: pending signals unavailable"));
+        }
+        let mut set = [0; 4];
+        self.task.read(address, &mut set)?;
+        let old = self.news.old.get(&thread).copied().unwrap_or(0);
+        let new = u32::from_ne_bytes(set) & !old & !CHILD;
+        // `Lost`: the signal came out as this question's own stop.
+        if self.news.notice != Notice::Lost {
+            if new != 0 {
+                let numbers: Vec<_> = (1..32).filter(|n| new & (1 << (n - 1)) != 0).collect();
+                return Err(unsupported(format!(
+                    "park: thread {:x} was woken in its wait, and signals that it blocks came \
+                     to it: {numbers:?}. Umbra cannot tell whether it took the SIGCHLD of a \
+                     child's end: pid={}",
+                    thread.0.native_id, self.id.0.native_id
+                )));
+            }
+            self.signal_used(thread);
+        }
+        self.ask_port(thread, entry, original)
     }
 
     /// A parked thread with a rise that only a question can explain.
@@ -2696,13 +2819,22 @@ impl Session {
         entry: u64,
         original: RegisterSet,
     ) -> Result<()> {
+        let address = self.set_pending_query(thread, entry, &original)?;
+        self.return_stop(thread, ReturnKind::WaiterPending { original, address })
+    }
+    fn set_pending_query(
+        &mut self,
+        thread: ThreadId,
+        entry: u64,
+        original: &RegisterSet,
+    ) -> Result<u64> {
         let address = self.allocate(&[0; 4])?;
         let mut query = original.clone();
         set(&mut query, PC, entry)?;
         set(&mut query, 16, 52)?;
         set(&mut query, 0, address)?;
         self.set_regs(thread, &query)?;
-        self.return_stop(thread, ReturnKind::WaiterPending { original, address })
+        Ok(address)
     }
 
     /// Returns whether the thread's wait comes next. It does not when the thread was asked
@@ -2720,7 +2852,7 @@ impl Session {
         let mut set = [0; 4];
         self.task.read(address, &mut set)?;
         let set = u32::from_ne_bytes(set);
-        let pending = set & (1 << (libc::SIGCHLD - 1)) != 0;
+        let pending = set & CHILD != 0;
         self.set_regs(thread, original)?;
         if self.news.doubt.remove(&thread).is_some() {
             self.finish_doubt(thread, set)?;
@@ -2751,6 +2883,7 @@ impl Session {
     ) -> Result<Option<RegisterSet>> {
         let asked = self.pending.get(&thread).is_some_and(|p| match p.kind {
             ReturnKind::WaiterPending { .. } => true,
+            ReturnKind::WaiterUsed { .. } => signal != libc::SIGCHLD,
             // Only before the wait's own call: `signal_held` looks at its place.
             ReturnKind::Wait => at_entry,
             ReturnKind::ChildAction { .. }
@@ -2790,6 +2923,7 @@ impl Session {
         let original = match asked.kind {
             ReturnKind::ChildAction { original, .. }
             | ReturnKind::WaiterMask { original, .. }
+            | ReturnKind::WaiterUsed { original, .. }
             | ReturnKind::WaiterPort { original }
             | ReturnKind::WaiterPending { original, .. } => original,
             _ => self.regs(thread)?,
@@ -2926,6 +3060,9 @@ impl Session {
     }
 }
 
+/// `SIGCHLD` in a signal mask.
+const CHILD: u32 = 1 << (libc::SIGCHLD - 1);
+
 /// The answer also cleared the signal's number in the kernel, so it cannot be sent again.
 fn lost(pid: u64) -> UmbraError {
     unsupported(format!(
@@ -3040,6 +3177,7 @@ impl MacosTraceBackend {
         if !caught {
             // A handler installed later gets no call for this end.
             self.sessions[child].news.told = true;
+            self.sessions[index].news.details_over();
         } else if !told && (ready || alone) {
             if parent.news.notice == Notice::None {
                 parent.news.notice = Notice::Due;
@@ -3177,6 +3315,11 @@ impl MacosTraceBackend {
             .filter(|&i| self.sessions[i].parent == Some(parent) && order(i).is_some());
         let mut ended = ended.collect::<Vec<_>>();
         ended.sort_by_key(|&i| order(i));
+        // An exec owes no call for an end before it. But the kernel keeps a blocked signal and
+        // the details of the end for the new program.
+        let heard = self.sessions[parent].news.heard;
+        let mut before = ended.clone();
+        before.retain(|&i| order(i) > Some(heard));
         // The child whose end the kernel stored last. A process ID can be used
         // again, so the latest end counts.
         let stored =
@@ -3197,30 +3340,40 @@ impl MacosTraceBackend {
         // same, so only what this platform did and saw can tell.
         let s = &self.sessions[parent];
         let none = (word(8), word(12)) == (0, 0) && s.news.notice == Notice::None;
-        let here = shown
-            && none
-            && !ended.is_empty()
-            && s.wiped_here(thread, regs, ended.last().and_then(|&i| order(i)));
-        if let Some(known) = s.news.wiped.as_ref().filter(|_| here).map(|w| w.known) {
-            named = match ended[..] {
-                [only] if order(only).is_some_and(|n| n <= known) => Some(only),
-                _ => {
-                    let ids = ended.iter().map(|&i| self.sessions[i].id.0.native_id);
-                    let pids: Vec<_> = ids.collect();
-                    return Err(unsupported(format!(
-                        "park: another signal's handler call took the details of a child's end, \
-                         and Umbra cannot tell which end this SIGCHLD call is for: children \
-                         {pids:?}: pid={}",
-                        self.sessions[parent].id.0.native_id
-                    )));
+        let open = if ended.is_empty() { &before } else { &ended };
+        let last = open.last().and_then(|&i| order(i));
+        let missing = match last.filter(|_| shown && none) {
+            Some(last) => s.missing(thread, regs, last),
+            None => Missing::Program,
+        };
+        let why = match missing {
+            Missing::Program => None,
+            Missing::Hold(known) => match open[..] {
+                [only] if order(only).is_some_and(|n| n <= known) => {
+                    named = Some(only);
+                    None
                 }
-            };
+                _ => Some("Umbra cannot tell which end this SIGCHLD call is for"),
+            },
+            Missing::Unknown => Some(
+                "another one's came later. Umbra cannot tell whether this SIGCHLD call has the \
+                 details of that end",
+            ),
+        };
+        if let Some(why) = why {
+            let ids = open.iter().map(|&i| self.sessions[i].id.0.native_id);
+            let pids: Vec<_> = ids.collect();
+            return Err(unsupported(format!(
+                "park: another signal's handler call took the details of a child's end, and \
+                 {why}: children {pids:?}: pid={}",
+                self.sessions[parent].id.0.native_id
+            )));
         }
         for i in ended {
             self.sessions[i].news.told = true;
         }
         self.sessions[parent].news.notice = Notice::None;
-        self.sessions[parent].news.wiped = None;
+        self.sessions[parent].news.details_over();
         if let (true, Some(i)) = (shown, named) {
             let c = &self.sessions[i];
             let (_, status, user) = c.news.end.unwrap();
@@ -3248,11 +3401,22 @@ impl MacosTraceBackend {
         Ok(())
     }
 
-    /// Whether the thread took the signal of a child's end and no call followed. Its rise shows
-    /// that. The thread was asked now, so a signal that it still had would have come out.
-    pub(super) fn used_up(&self, parent: usize, thread: ThreadId) -> bool {
-        let mut children = self.sessions.iter().filter(|c| c.parent == Some(parent));
-        children.any(|c| c.news.explained && c.news.taker == Some(thread) && !c.news.told)
+    /// Whether the thread's CPU time rose when a child ended, and no call followed. The thread
+    /// was asked now for its mask, so a signal that it does not block would have come out: it
+    /// took the child's, unless another one woke it. If it blocks `SIGCHLD`, then the rise was
+    /// only a wake. The signal can still be pending on it, and nothing is used up, also later.
+    pub(super) fn used_up(&mut self, parent: usize, thread: ThreadId, mask: u32) -> bool {
+        let mut used = false;
+        for c in self.sessions.iter_mut() {
+            if c.parent != Some(parent) || c.news.taker != Some(thread) {
+                continue;
+            }
+            if mask & CHILD != 0 {
+                c.news.taker = None;
+            }
+            used |= c.news.taker.is_some() && c.news.explained && !c.news.told;
+        }
+        used
     }
 
     /// Whether a child has ended and no call or `sigwait` told the program since.
