@@ -88,7 +88,10 @@ provider-owned high descriptor absent from a successfully executed tracee.
 
 Safe stopped tasks can receive SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM
 through `vCont C`, whose availability is checked before attach. A caught one that
-interrupts a parked wait goes as `vCont S`, one step on its thread. The stop cause
+interrupts a parked wait goes as `vCont S`, one step on its thread. So does one for another
+thread of a routed process while a `SIGCHLD` call is owed and the program has not run since
+the loss, or while a held waiting thread
+still has to be asked for its signals. The stop cause
 is classified before entry-PC dispatch. A `SignalToken` binds the task, thread,
 exec generation, signal and stop sequence; the supervisor returns it in
 `ResumeMode::Signal`. `signals::Delivery` consumes authority before transport
@@ -1228,19 +1231,20 @@ separate stop, after another stop was read as the interrupt's answer. Any other
 `SIGSTOP` there ends the run. Before continuing, the backend checks the
 thread and image generation, PC, syscall and all four arguments against the
 saved wait. It checks again at wake. An unexpected owner stop or stale call
-ends the run. A pending return still runs only its own thread.
+ends the run. A pending return still runs only its own thread, and beside it each thread that
+runs an owed `SIGCHLD` handler (see "An owed call beside another thread's open call" below).
 
 A caught `SIGCHLD` that stops a thread which is not parked runs the handler on
 that thread, beside its running siblings and parked waits. The kernel chose it,
 so it can take the signal; a parked thread may block it. This is also done when
 a wait is ready to be answered. Two stops are the exception: one inside a return
-window, and one while the backend's interrupt is on its way, for a ready wait or
+window whose call no handler can run beside (see below), and one while the backend's interrupt is on its way, for a ready wait or
 for a call that a parked thread is owed. The helper
 would then give the signal twice. When the kernel shows that a thread has already
 taken `SIGCHLD`, no such interrupt is sent, because that stop serves as well.
 A thread that stops with a signal inside another thread's window can stand at an
 armed entry. That is not a call of its own: only the window's thread goes on, and a
-handler's call stays owed.
+handler's call stays owed, unless it is a `SIGCHLD` handler that can run beside the call.
 
 Before a named child finishes, a `SIGCHLD` on a parked thread or at a return gate
 can report another child. For a caught action the backend finishes any open
@@ -1287,7 +1291,9 @@ after the end natively, and the run ends as well. A fact holds until a `SIGCHLD`
 blocked signal and its details for the new program, so an end during the hold still counts.
 The collection of the child does not end a fact: the kernel keeps the details of the last end
 for the next handler call, also for a `SIGCHLD` that the program sends itself (measured).
-With none of the four facts the call stays as the kernel made it too. From source, an end
+With none of the four facts the call stays as the kernel made it too, with one exception:
+details that belong to another thread's lost `SIGCHLD` are cleared here and kept for that
+call. From source, an end
 between the kernel stop for an ordinary signal and the backend's first look counts as earlier.
 Without another indication of a hold, a later `SIGCHLD` call can have no details and the
 program gets no warning. The backend has no timestamp to tell the orders apart. A handler without `SA_SIGINFO` gets no details, so none of
@@ -1308,7 +1314,8 @@ nested call to the same `wait4` stub. Only a trap at the saved entry with the or
 lets the outer wait proceed to its return gate.
 A second `SIGCHLD` on the handler's own thread nests, as natively. One on a running
 sibling begins that thread's own call beside the open one. One on a thread that is held
-at a wait, or during a return window, is answered with no signal, and its call follows.
+at a wait, or during a return window, is answered with no signal, and its call follows. A
+handler that can run beside the window's call begins there and then.
 
 An ordinary signal can stop a waiting thread while the backend asks it about its
 action, its mask or its port. The thread then gets its own
@@ -1343,11 +1350,12 @@ the run with its number:
   own stop. When every parked thread blocks `SIGCHLD`, no call is owed: the kernel
   holds the signal, and nothing is sent, unless a stop discarded it (see below).
 - **While another thread's return window is open**, the thread takes its one step to
-  the start of its handler and is held there. Only the owner of the window runs. The
+  the start of its handler and is held there. Only the owner of the window runs, and each
+  thread with a `SIGCHLD` handler beside its call. The
   question about the handler follows when the window has closed.
 - **While another waiting thread runs its `SIGCHLD` handler**, both handlers run, as
   natively: one can wait for the other. The backend works out at each decision who runs.
-  With a return window open, only its owner runs. Otherwise the threads run that have a
+  With a return window open, the same rule as above holds. Otherwise the threads run that have a
   handler of their own open, whichever handler began first, and also after a nested call.
   Their traced calls are made at once. A wait that such a handler makes is answered when
   its child has ended, also while the other handler is open. The siblings in no handler
@@ -1441,7 +1449,8 @@ thread for one that is sent to it alone (both measured, also when the signal is 
 already). The kernel shows nobody which signals are pending on a thread. So each thread is
 also asked once each time it is held at its wait, before the process runs: when it is
 parked, and again when a handler of its own has returned to the wait, because signals can
-become pending while the handler runs. A newly pending signal explains the rise, and the
+become pending while the handler runs. It is asked again after another thread's stop with a
+signal if its CPU time was not known then. A newly pending signal explains the rise, and the
 program goes on. Another loss in that time can then go unreported. If none is pending, a
 signal is lost, and the run ends with the reason. If only old ones are pending, the run
 ends too: the reason names the thread and the numbers and says that a repeated send of a
@@ -1500,7 +1509,8 @@ that the backend itself answers with no signal counts too, unless the stopped th
 `sigwait`. The kernel had chosen that thread, so the call is for it and for no other. A
 parked one that does not block the signal is asked, as before a ready wait, and sends it to
 itself. To every other one the backend sends a `SIGCHLD` with
-`__pthread_kill` on the thread's own port, before the next resume with no window open. The
+`__pthread_kill` on the thread's own port, before the next resume with no window open, or
+after 20 ms beside another thread's open call (see below). The
 thread is held until then and runs none of its own code. If it blocks the signal, the signal
 is pending on that thread, and a later unblock delivers it. A signal for the process would
 go to the first thread when every thread blocks it, and stay there (measured).
@@ -1512,31 +1522,43 @@ cannot be sent before.
 A signal that was sent again can be lost again, when its thread takes it between the last
 look and the resume. So before a resume the backend waits until that thread is at rest, and
 at each stop it sends the signal once more if the thread has used CPU time since. The kernel
-merges it with one that is still pending. If no stop comes, the backend checks a running
-process after 20 ms, then at growing intervals up to one second: it suspends the process
+merges it with one that is still pending. If no stop comes and the thread has used CPU time
+since, the backend checks the running process after 20 ms, then at growing intervals up to one second: it suspends the process
 from outside for a moment and sends the signal once more. That is no signal to the program,
 and a waiting thread keeps its wait.
 
-A known loss stays on the books until its handler call begins, or the run ends with the
+The backend keeps a known loss until its handler call begins, or the run ends with the
 reason. Two losses on one thread that ran on in between are paid with two calls, and each
-call gets the details of the end that belongs to it. An `exec` waits at its entry until the
-owed call has begun and its handler is over; if the program ends first, the reason says so.
-Natively the handler ran before anything else on that thread. In these cases the backend
-cannot do the same any more, and the run ends with the reason:
+gets the details of the end that belongs to it. If the first signal was already sent again
+at the second loss, one call covers both, as for a thread that takes its signal late. An
+`exec` waits at its entry until the owed call has begun and its handler, if it runs on
+another thread, is over. The limit is five seconds: if only the handler is still open then,
+the `exec` goes on and cuts it off, as natively. Natively the handler ran before anything
+else on the thread that lost the signal. In these cases the backend cannot do the same any
+more, and the run ends with the reason:
 
 - The thread has begun a `sigwait`, or a `sigwait` takes the signal that was sent again.
   During the call the kernel blocks each signal that the set does not name and gives
   `sigwait` each one that it names. No handler can run.
-- The thread or the program has ended.
-- An `exec` has waited for five seconds, for instance because the thread blocks the signal.
+- The thread has ended before the signal could be sent again, or the program has ended.
+- An `exec` has waited for five seconds and the call has still not begun, for instance
+  because the thread blocks the signal.
 - The program has removed the handler or installed another one, or the backend could not
   learn which one was installed (see below).
-- Several children ended before the loss, or another one after the signal was sent again,
-  and nothing tells which end the call is for.
+- The thread has run on since the loss, and nothing tells which end the call is for: several
+  children ended before the loss in no known order, or the thread is the process's first one
+  and another child ended after the signal was sent again. A handler without `SA_SIGINFO` is
+  no exception.
+
+One case has no reason: the signal was sent again, its thread has not run on since the loss,
+and the program ends or removes the handler before the next stop. Natively such a signal can
+also still be on its way then.
 
 Before the backend makes a call for a ready or an open wait,
 it asks the thread. If the signal is not there, the kernel still has it for another thread,
-and no call is made. One case differs: the thread's rise was explained by the child's end,
+and no call is made. Two cases differ. A signal that was sent again and is not there any more
+was dropped by the kernel when a wait collected the last child: the call is still made. And
+the thread's rise can have been explained by the child's end,
 and the thread does not block the signal and does not have it. Then it is used up, and the
 call is made. If the thread blocks it, the rise was only a wake, and the signal can still be
 pending. A thread that blocks any signal is asked which ones are pending on it. If another
@@ -1547,38 +1569,60 @@ handler in a routed run only. A run that is not routed is as before (#642).
 Another signal that a running thread takes during another thread's stop is still
 lost, as in a run without parked waits. For a parked thread see above.
 
-A loss that is found only at a later stop: the program has run since, so it can have
-installed another handler. The backend asks what is installed for `SIGCHLD` (address, flags
-and mask) after a wait is parked and before the process runs on, and again when it finds the
-loss. If the two are the same, it makes the call. If they differ, or one is missing, the run
-ends with the reason. One order stays unseen (#645, from source): the program installs
-another handler, the signal is lost, and the program puts the first handler back before the
-second question. The first handler then gets the call that natively went to the other one,
-and no message says so.
+**Which handler gets the call.** The call belongs to the handler that was installed at the
+loss. If the loss is found at its own stop, the stopped thread asks for the handler before
+the program's code runs. If it is found only at a later stop, the program has run since and
+can have installed another one. So the backend also asks what is installed for `SIGCHLD`
+(address, flags and mask) after a wait is parked and before the process runs on, and again
+when it finds the loss. If the two are the same, it makes the call. If they differ, or one is
+missing, the run ends with the reason. For a handler with `SA_RESETHAND` only the address is
+compared at the start of the call, because the kernel has just removed it. One order stays
+unseen (#645, from source): the program installs another handler, the signal is lost, and the
+program puts the first handler back before the second question. The first handler then gets
+the call that natively went to the other one, and no message says so.
 
-An owed call beside another thread's open call: while one thread's traced call is in the
+**An owed call beside another thread's open call.** While one thread's traced call is in the
 kernel, the other threads stay held (#242). If one of them is owed a `SIGCHLD` call, the
-backend wakes that thread alone and its handler runs beside the open call, as natively. In
-three situations the handler call waits until the other thread's call returns (#646):
+backend wakes that thread after 20 ms, and its handler runs beside the open call, as
+natively. The thread then runs on until its next traced call. Several threads can run this
+way at once. In these situations the handler call waits until the other thread's call
+returns (#646):
 
 - the owed thread has run since it lost the signal, and can block it by now;
 - the owed thread is in a wait for a child;
-- the open call starts, replaces or waits for a program.
+- the open call starts, replaces or waits for a program;
+- the thread of the open call runs a signal handler during it;
+- the open call opens a device, and the program has a descriptor of the backend meanwhile;
+- a held thread took the signal during the call and the debug helper reported no stop for it,
+  also if several threads used CPU time and nothing tells which one took it (a thread in
+  `sigwait` is owed nothing);
+- the signal was sent again, and the thread was held before it took it;
+- another held thread has taken a signal in this way, which comes first.
 
 After one second the backend writes one notice for that owed call to the run's error output.
-It names the owed thread, the call and its thread, and the situation. The run goes on, and
+It names the owed thread, the call and its thread, and the situation. If nothing tells which
+thread took the signal, each possible one gets a notice that says it may be owed the call. If
+the thread could not be woken for any other reason, the notice says that. The run goes on, and
 nothing more is written when the handler has run. If the other call returns only after the
 handler has run, the program waits for ever. While a handler runs beside an open call, a
 traced call of its own waits for that one too, with a notice of the same kind.
+
+Two orders beside an open call end the run with a reason (from source). A signal interrupts
+the open call, and the kernel begins it again while another thread runs beside it: the
+backend would take that for a second call. And a thread that lost its signal as the call went
+on is still owed its own when another thread's handler runs beside the call: the backend did
+not learn in time which handler was installed.
 
 **A pending `SIGCHLD` that the kernel drops.** When a wait collects the last
 child that the kernel counts, it also clears that thread's blocked, pending
 `SIGCHLD`. It does not count a child that still runs under its helper. The backend
 repairs this when the signal has a handler, exactly one child has ended and another still
-runs, also when the wait is made inside a handler. It asks the waiting thread for its pending signals before the
+runs, also when the wait is made inside a handler.
+It asks the waiting thread for its pending signals before the
 wait. If `SIGCHLD` was pending and the wait collected a child, it sends the signal to that
 thread again while the process is stopped. With two ended children the kernel still counts
-one after the wait and drops nothing.
+one after the wait and drops nothing. A signal that was sent again for a lost one is
+restored after each wait of that same thread that collects a child.
 
 During a caught `SIGCHLD` handler on a routed parked wait, the platform
 holds the other threads, except those with an open handler of their own while
@@ -1742,7 +1786,8 @@ only the caller's kernel open interprets N. The provider checks the directory's
 device and inode and moves the pin to free the lowest descriptor. If that move
 took a closed N, it frees N instead so the kernel can return `EBADF`. It opens
 one leaf without following a final link and closes the directory before
-returning the kernel result. Sibling threads remain stopped.
+returning the kernel result. Sibling threads remain stopped, also one that is owed a
+`SIGCHLD` call.
 The directory needs a spare descriptor; failure to verify or release it stops
 the run. The profile does not grant writes by path prefix.
 
@@ -2468,7 +2513,8 @@ the defect they measured is the reason the current design looks the way it does.
 below is not narrowed, it is emptied of anyone who could walk into it —
 `vCont;c:<tid>` resumes exactly one thread and leaves every sibling stopped, so
 for the whole of the interval in which the entry stub is un-armed there is no
-other thread running to reach it. **The `z0`/`Z0` sequence is untouched by that**:
+other thread running to reach it. (Since then a thread that is owed a `SIGCHLD` handler can
+run beside the call. The entry is armed again before it runs.) **The `z0`/`Z0` sequence is untouched by that**:
 not one line of the release, the gate plant or the re-arm changed, which matters
 because debugserver's `Z0` registrations are reference counted and this crate has
 already been bitten once by that (the closed M2 gap below). Only *which threads
@@ -2489,13 +2535,15 @@ only the per-thread resume to a bare `c`, with the per-thread slots kept, fails
 shared slot, with the per-thread resume kept, leaves **both** passing. So the
 resume is what closes `mt-write`, and it closes `mt-spawn` too — the per-thread
 `pending` is not what keeps that case green, because a thread inside a window is
-the only thread running and no sibling is left to collide with it. The slots
+the only thread running and no sibling is left to collide with it. (Today a thread with an
+owed `SIGCHLD` handler can run beside it, and is held at its next traced call.) The slots
 remain what makes the invariant expressible and what `thread_index` resolves
 from. What was measured is the `pending` half; `entry` was not separately
 reverted, so no claim is made about it either way.
 
 **A native syscall resumed through a return gate holds its siblings stopped
-until it returns.** If that call blocks, sibling progress cannot release it.
+until it returns.** If that call blocks, sibling progress cannot release it, except through
+a `SIGCHLD` handler that runs beside it (#646 names when it cannot).
 Owner loss or an explicit lifetime expiry can terminate the held task; there is
 no default lifetime bound. Emulated routed operations
 skip the native syscall. Public `fcntl` passthrough adds no return gate: its
@@ -2533,7 +2581,9 @@ That assertion was **converted, not deleted** — it is now per thread, and a se
 assertion beside it covers the different property the absorbed-stop resume leans
 on: that at most one window is open *process-wide*. Neither assertion establishes
 that property. **The freeze does** — while a window is open only its owner runs, so
-no sibling is left to reach `return_stop` and open a second — and the assertions
+no sibling is left to reach `return_stop` and open a second. A thread that runs its `SIGCHLD`
+handler beside the call is the exception: it is held at its next traced call until the window
+has closed. The assertions
 are tripwires over that reasoning. A delivered `SIGCHLD` handler's own call
 (#508) keeps the property: the owner's window is set aside in `handler_call`
 before that call opens its own, and comes back only after the call returns. An earlier revision of this section credited the
