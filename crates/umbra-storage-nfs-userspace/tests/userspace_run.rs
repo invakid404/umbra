@@ -21266,6 +21266,7 @@ waits_tests! {
     routed_waits_lost_again_runs: "lost_again_runs", Some("held for a check alone=false");
     routed_waits_lost_again_reads: "lost_again_reads", Some("held for a check alone=false");
     routed_waits_open_call: "open_call", Some("call open");
+    routed_waits_open_call_two: "open_call_two", Some("call open");
     routed_waits_open_call_calls: "open_call_calls", Some("behind told");
     routed_waits_open_call_parked: "open_call_parked", Some("behind told");
     routed_waits_lost_again_closes: "lost_again_closes", Some("lost again");
