@@ -4689,6 +4689,7 @@ pub(super) mod routed {
                 let s = &mut b.sessions[0];
                 s.news.old.insert(tid(7, 1), 0);
                 s.news.own = own.then_some((tid(7, 1), false));
+                s.time_known(tid(7, 1));
                 let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
                 b.stop(0, "T14thread:8;".into(), true).unwrap();
                 let end = b.stop(0, "T11thread:7;".into(), false);
@@ -6101,6 +6102,44 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_nested_wait verified");
     }
 
+    /// Thread 8 stops with an ordinary signal, and the time of the held thread 7 is not known. It
+    /// can wait for its turn with a signal of its own. So thread 8 runs one step alone, to its
+    /// handler, and thread 7 is asked before anything else runs.
+    #[test]
+    fn routed_park_two_signals_unknown_time() {
+        for known in [true, false] {
+            peer_case(|b, p| {
+                if known {
+                    b.sessions[0].time_known(tid(7, 1));
+                }
+                packet(p, &context(8192));
+                b.stop(0, "T1ethread:8;".into(), false).unwrap();
+                let Some(TraceEvent::Signal {
+                    thread,
+                    signal,
+                    token,
+                    ..
+                }) = b.events.pop_front()
+                else {
+                    panic!()
+                };
+                actions(p);
+                b.resume(ResumeCommand {
+                    thread,
+                    signal: Some(signal),
+                    mode: ResumeMode::Signal(token),
+                })
+                .unwrap();
+                let how = if known { "C" } else { "S" };
+                wire(
+                    p,
+                    &format!("g;thread:8; qfThreadInfo qsThreadInfo vCont;{how}1e:8"),
+                );
+            });
+        }
+        eprintln!("\nrouted: routed_park_two_signals_unknown_time verified");
+    }
+
     #[test]
     fn routed_park_signals() {
         // The last sibling can exit after the park. With only the owner
@@ -6253,6 +6292,7 @@ pub(super) mod routed {
             });
         }
         peer_case(|b, p| {
+            b.sessions[0].time_known(tid(7, 1));
             packet(p, &context(8192));
             b.stop(0, "T1ethread:8;".into(), false).unwrap();
             let Some(TraceEvent::Signal {
@@ -7010,10 +7050,11 @@ pub(super) mod routed {
                         asked += 1;
                         answer(asked, r)
                     }
-                    r if r.starts_with("vCont") => String::new(),
+                    r if r.starts_with("vCont") || r == "c" => String::new(),
                     _ => "OK".into(),
                 };
-                if !request.starts_with("vCont") {
+                // A resume has no answer until the program stops.
+                if !request.starts_with("vCont") && request != "c" {
                     packet(&mut helper, &reply);
                 } else {
                     returned = request == "vCont;c:7";
@@ -7246,6 +7287,149 @@ pub(super) mod routed {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
         eprintln!("\nrouted: routed_park_lost_before_handler verified");
+    }
+    /// A resume is about to answer a SIGCHLD that no stop reported, and nothing tells which
+    /// thread took it. `answer` is as in `late_name`. Returns the end of the run's reason, or
+    /// the resume that gives the signal.
+    fn child_name(
+        mut answer: impl FnMut(u32, &std::sync::atomic::AtomicU64) -> &'static str + Send + 'static,
+    ) -> std::result::Result<Option<String>, String> {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let mut found = Ok(None);
+        peer_case(|b, p| {
+            let start = Instant::now();
+            let clock = Arc::new(AtomicU64::new(0));
+            let shown = clock.clone();
+            crate::clock::NOW_CALLBACK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    start + Duration::from_millis(shown.load(SeqCst))
+                }));
+            });
+            let pc = readable_wait(b);
+            let replies = helper(p, pc, "m7,8", "", move |asked, _| {
+                answer(asked, &clock).into()
+            });
+            let s = &mut b.sessions[0];
+            // This process has a SIGCHLD handler.
+            s.id.0.native_id = (i32::MAX - 2) as u64;
+            s.stopped = true;
+            park::TAKEN.set(Some(libc::SIGCHLD as u32));
+            let given = s.unseen(None, start + STOP_BUDGET, "c");
+            crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+            park::TAKEN.set(None);
+            s.rsp.test_close();
+            replies.join().unwrap();
+            found = given.map_err(|e| e.to_string());
+        });
+        eprintln!("routed: child signal {found:?}");
+        found
+    }
+    /// The helper names no thread for a SIGCHLD: the run ends and says so.
+    #[test]
+    fn routed_park_child_unnamed() {
+        let end = child_name(|_, clock| {
+            clock.fetch_add(500, std::sync::atomic::Ordering::SeqCst);
+            "T05thread:8;"
+        });
+        let reason = end.expect_err("the run must end");
+        assert!(reason.contains("named no thread for a SIGCHLD that a resume answers"));
+        eprintln!("\nrouted: routed_park_child_unnamed verified");
+    }
+    /// It names the thread, but only after the limit. That answer does not count.
+    #[test]
+    fn routed_park_child_named_too_late() {
+        let end = child_name(|asked, clock| {
+            if asked < 4 {
+                clock.store(1000, std::sync::atomic::Ordering::SeqCst);
+                return "T05thread:8;";
+            }
+            clock.store(5100, std::sync::atomic::Ordering::SeqCst);
+            "T14thread:8;"
+        });
+        let reason = end.expect_err("a late answer does not count");
+        assert!(reason.contains("named no thread for a SIGCHLD that a resume answers"));
+        eprintln!("\nrouted: routed_park_child_named_too_late verified");
+    }
+    /// Thread 8 is given its SIGUSR1, and the kernel shows a SIGCHLD that thread 7 took. The run
+    /// goes on: thread 8 takes one step to its handler, and the lost call stays owed until then.
+    #[test]
+    fn routed_park_two_signals() {
+        peer_case(|b, p| {
+            let pc = readable_wait(b);
+            let replies = helper(p, pc, "m7,8", "", |_, request| {
+                match request.ends_with("7") {
+                    true => "T14thread:7;",
+                    false => "T1ethread:8;",
+                }
+                .into()
+            });
+            let s = &mut b.sessions[0];
+            s.parked.clear();
+            // This process has handlers for both.
+            s.id.0.native_id = (i32::MAX - 2) as u64;
+            (s.stopped, s.thread) = (true, tid(8, 1));
+            (s.news.routed, s.news.caught, s.news.signal) = (true, true, libc::SIGUSR1);
+            let token = s
+                .signals
+                .issue(s.id, s.thread, s.exec_generation, libc::SIGUSR1)
+                .unwrap();
+            park::TAKEN.set(Some(libc::SIGCHLD as u32));
+            let given = b.resume(ResumeCommand {
+                thread: tid(8, 1),
+                signal: Some(libc::SIGUSR1),
+                mode: ResumeMode::Signal(token),
+            });
+            park::TAKEN.set(None);
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            eprintln!("routed: two signals {given:?} {seen:?}");
+            given.unwrap();
+            assert_eq!(seen.last().map(String::as_str), Some("vCont;S1e:8"));
+        });
+        eprintln!("\nrouted: routed_park_two_signals verified");
+    }
+    /// Thread 7 lost a SIGCHLD and is sent it again while thread 8 is stopped. It takes the signal
+    /// a moment later, as the kernel's record then shows. The resume gives it that signal and does
+    /// not answer it with nothing.
+    #[test]
+    fn routed_park_two_signals_sent_again() {
+        peer_case(|b, p| {
+            let pc = readable_wait(b);
+            let replies = helper(p, pc, "m7,8", "", |_, request| {
+                match request.ends_with("7") {
+                    true => "T14thread:7;",
+                    false => "T05thread:8;",
+                }
+                .into()
+            });
+            let s = &mut b.sessions[0];
+            s.parked.clear();
+            s.id.0.native_id = (i32::MAX - 2) as u64;
+            (s.stopped, s.thread) = (true, tid(8, 1));
+            (s.news.routed, s.news.caught, s.news.signal) = (true, true, libc::SIGTRAP);
+            s.lost_before(tid(7, 1));
+            // The first two looks find the thread on its way to the signal.
+            let mut looks = 0;
+            park::TIMES.with(|t| {
+                *t.borrow_mut() = Some(Box::new(move |_| {
+                    looks += 1;
+                    if looks == 3 {
+                        park::TAKEN.set(Some(libc::SIGCHLD as u32));
+                    }
+                    Some((looks, looks > 2))
+                }));
+            });
+            park::TAKEN.set(Some(0));
+            let given = s.go("c");
+            park::TIMES.with(|t| *t.borrow_mut() = None);
+            park::TAKEN.set(None);
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            eprintln!("routed: sent again {given:?} {seen:?}");
+            given.unwrap();
+            assert_eq!(seen.last().map(String::as_str), Some("vCont;S14:7"));
+        });
+        eprintln!("\nrouted: routed_park_two_signals_sent_again verified");
     }
     /// The helper names the thread, but only after the limit of the whole search.
     #[test]

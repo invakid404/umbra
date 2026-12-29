@@ -545,6 +545,9 @@ impl Record {
                 let mut record = [0; 162];
                 record[36 / 4] = 4;
                 record[280 / 4] = signal;
+                if pid == i32::MAX - 2 {
+                    record[236 / 4] = 1 << (libc::SIGCHLD - 1) | 1 << (libc::SIGUSR1 - 1);
+                }
                 Self(record)
             }));
         }
@@ -1685,7 +1688,9 @@ impl Session {
         let own = [self.news.signal, libc::SIGTRAP, 0];
         let taken = r.taken().filter(|n| !own.contains(n));
         #[cfg(feature = "test-park-order")]
-        let taken = taken.filter(|&n| n != libc::SIGCHLD || !waits::unseen());
+        let taken = taken.filter(|&n| {
+            n != libc::SIGCHLD || !waits::unseen() && !waits::again(!self.news.sent.is_empty())
+        });
         let mut first = None;
         let interrupt = self.news.own.filter(|_| taken == Some(libc::SIGSTOP));
         if let Some((thread, _)) = interrupt {
@@ -1744,7 +1749,7 @@ impl Session {
             && !then.contains(";C")
             && !then.contains(";S");
         #[cfg(feature = "test-park-order")]
-        let now = now && !waits::loses();
+        let now = now && !waits::loses(self.news.sent.contains(&thread));
         if now {
             #[cfg(feature = "test-park-order")]
             eprintln!("routed: unseen SIGCHLD given tid={}", thread.0.native_id);
@@ -1885,6 +1890,21 @@ impl Session {
             || then
                 .split(';')
                 .any(|a| a.split_once(':').is_some_and(|(_, n)| n == id))
+    }
+
+    /// A unit test's thread took a `SIGCHLD` that a resume answered with nothing.
+    #[cfg(all(test, feature = "test-park-order"))]
+    pub(super) fn lost_before(&mut self, thread: ThreadId) {
+        self.news.notice = Notice::Lost;
+        self.news.lost.insert(thread);
+    }
+
+    /// A unit test's parked thread was held before, so its time is known.
+    #[cfg(all(test, feature = "test-park-order"))]
+    pub(super) fn time_known(&mut self, thread: ThreadId) {
+        let at = crate::clock::now();
+        let (time, behind) = (0, false);
+        self.news.held.insert(thread, Rest { time, at, behind });
     }
 
     /// Take the time of each parked thread that stays held. A time that rose stays as it was,
@@ -2045,6 +2065,8 @@ impl Session {
     /// The resume that delivers `SIGCHLD` to `thread`. With a handler it runs one step alone,
     /// up to the start of the handler. Who runs after that is decided then.
     pub(super) fn child_packet(&mut self, thread: ThreadId) -> Result<String> {
+        #[cfg(feature = "test-park-order")]
+        waits::held_child(self);
         let id = thread.0.native_id;
         let ends = self
             .news
@@ -4172,6 +4194,20 @@ pub(super) mod waits {
     pub(crate) fn running(s: &Session) {
         let mut word = [0; 4];
         if selected()
+            && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("open_call"))
+            && !s.stopped
+            && s.task.read(ASLEEP, &mut word).is_ok()
+            && word != [0; 4]
+            && holds(s.task.0).is_ok_and(|h| h == Some(0))
+            && s.pending
+                .keys()
+                .any(|&t| used(s.id.0.native_id as i32, t).is_some_and(|u| u.1))
+            && !SENT.swap(true, SeqCst)
+        {
+            mark!("routed: check point call open");
+            put(s, PAGE, 1);
+        }
+        if selected()
             && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("cross"))
             && !s.stopped
             && s.task.read(IDLE, &mut word).is_ok()
@@ -4585,12 +4621,23 @@ pub(super) mod waits {
         static SAID: AtomicBool = AtomicBool::new(false);
         let hidden = selected()
             && BEGUN.load(SeqCst) == 0
-            && !REPORTED_END.load(SeqCst)
+            && (!REPORTED_END.load(SeqCst) || test("mixed_changed"))
             && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("mixed_"));
         if hidden && !SAID.swap(true, SeqCst) {
             eprintln!("routed: check point take after the look");
         }
         hidden
+    }
+
+    /// Set at the first stop at an `exec` entry after a signal was lost. The program's own start is
+    /// an exec too.
+    static AT_EXEC: AtomicBool = AtomicBool::new(false);
+    pub(crate) fn at_call(s: &Session, regs: &RegisterSet) -> Result<()> {
+        let lost = selected() && s.news.notice == Notice::Lost;
+        if lost && matches!(get(regs, 16)?, 59 | 380) && !AT_EXEC.swap(true, SeqCst) {
+            eprintln!("routed: check point exec entry notice={:?}", s.news.notice);
+        }
+        Ok(())
     }
 
     /// Whether the look at a running process stays out for now: until both threads of
@@ -4607,19 +4654,52 @@ pub(super) mod waits {
         if test("lost_all_parked") {
             return Ok(s.parked.len() < 2);
         }
-        if test("lost_exit") || test("lost_exec") {
+        if test("lost_exit") {
             return Ok(true);
         }
-        if lost_case() && !test("lost_beside_wait") {
+        if test("lost_exec") || test("lost_exec_fails") || test("lost_exec_blocked") {
+            return Ok(!AT_EXEC.load(SeqCst));
+        }
+        if lost_case()
+            && !test("lost_beside_wait")
+            && !test("lost_then_replaced")
+            && !test("lost_again_alone")
+        {
             let mut word = [0; 4];
             return Ok(s.task.read(ASLEEP, &mut word).is_err() || word == [0; 4]);
         }
         Ok(test("mixed_late") && s.parked.len() < 2)
     }
+    /// The notice for a call that waits behind another thread's call is out.
+    #[allow(dead_code)]
+    pub(crate) fn told_behind(s: &Session) {
+        if selected() && (test("open_call_parked") || test("open_call_calls")) {
+            mark!("routed: check point behind told");
+            put(s, LOOKED, 1);
+        }
+    }
+    /// The process is held to check a signal that was sent again.
+    #[allow(dead_code)]
+    pub(crate) fn checked(alone: bool) {
+        mark!("routed: check point held for a check alone={alone}");
+    }
+    /// The `lost_again*` cases: the first signal that was `sent` again is taken after the look, too, so the
+    /// resume answers it with nothing.
+    pub(crate) fn again(sent: bool) -> bool {
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let again = std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("lost_again"));
+        let hidden = selected() && again && sent && !DONE.swap(true, SeqCst);
+        if hidden {
+            mark!("routed: check point lost again");
+        }
+        hidden
+    }
     /// Whether a signal that no stop reported is lost as beside an interrupt, although the
     /// resume could give it.
-    pub(crate) fn loses() -> bool {
-        selected() && (test("sigwait_late") || test("sigwait_late_changed") || lost_case())
+    /// Only the program's own signal is lost, not one that was sent `again`.
+    pub(crate) fn loses(again: bool) -> bool {
+        let late = test("sigwait_late") || test("sigwait_late_changed");
+        selected() && !again && (late || lost_case())
     }
     /// The `lost_*` cases: a call drops the signal of a thread that is not the first one.
     fn lost_case() -> bool {
@@ -4725,13 +4805,28 @@ pub(super) mod waits {
         }
         Ok(())
     }
+    /// `two_signals_held_child`: a parked thread's signal comes while a `SIGCHLD` has no answer.
+    pub(crate) fn held_child(s: &Session) {
+        static DONE: AtomicBool = AtomicBool::new(false);
+        if !selected() || !test("two_signals_held_child") || DONE.swap(true, SeqCst) {
+            return;
+        }
+        send(s, libc::SIGUSR2, "beside");
+        let limit = Instant::now() + Duration::from_secs(1);
+        while taken(s.id.0.native_id as i32) != Some(libc::SIGUSR2) && Instant::now() < limit {
+            std::thread::yield_now();
+        }
+        mark!("routed: check point signal 20 held");
+    }
 
     /// The `held_*` cases: the program runs, and children end while it is stopped with `SIGUSR1`.
     /// The platform has looked at that stop, and the resume that gives the signal comes next.
     pub(crate) fn held_stop(sessions: &[Session], index: usize, signal: i32) -> Result<()> {
         static DONE: AtomicBool = AtomicBool::new(false);
         let named = std::env::var("UMBRA_PARK_TEST")
-            .is_ok_and(|t| t.starts_with("held_") && !t.contains("early"));
+            .is_ok_and(|t| t.starts_with("held_") && !t.contains("early"))
+            || test("two_signals_usr1")
+            || test("two_signals_held_usr1");
         if !selected() || !named || index != 0 || signal != libc::SIGUSR1 {
             return Ok(());
         }
@@ -4746,13 +4841,39 @@ pub(super) mod waits {
                 if ppid as u64 == s.id.0.native_id)
         };
         let limit = Instant::now() + LIMIT;
-        while !sessions[1..].iter().all(back) {
+        if test("two_signals_held_usr1") {
+            let pid = s.id.0.native_id as i32;
+            send(s, libc::SIGUSR2, "beside");
+            let limit = Instant::now() + Duration::from_secs(1);
+            while taken(pid) != Some(libc::SIGUSR2) && Instant::now() < limit {
+                std::thread::yield_now();
+            }
+            mark!("routed: check point signal {signal} held");
+            eprintln!("routed: check point second signal shown={:?}", taken(pid));
+            return Ok(());
+        }
+        // In `two_signals_usr1` only child 1 ends.
+        let ends = if test("two_signals_usr1") {
+            2
+        } else {
+            sessions.len()
+        };
+        while !sessions[1..ends].iter().all(back) {
             if Instant::now() > limit {
                 return Err(unsupported("check point held: a child has not ended"));
             }
             std::thread::yield_now();
         }
         mark!("routed: check point signal {signal} held");
+        if test("two_signals_usr1") {
+            // Whether another thread can take a second signal while this one has no answer.
+            let limit = Instant::now() + Duration::from_secs(1);
+            while taken(s.id.0.native_id as i32) != Some(libc::SIGCHLD) && Instant::now() < limit {
+                std::thread::yield_now();
+            }
+            let shown = taken(s.id.0.native_id as i32);
+            eprintln!("routed: check point second signal shown={shown:?}");
+        }
         Ok(())
     }
 
@@ -4897,7 +5018,10 @@ pub(super) mod waits {
         thread: ThreadId,
         at: &str,
     ) -> Result<()> {
-        if !selected() || index != 0 || HELD.load(SeqCst) {
+        static AGAIN: AtomicBool = AtomicBool::new(false);
+        let second = HELD.load(SeqCst);
+        let twice = test("lost_twice") || test("lost_two");
+        if !selected() || index != 0 || second && (!twice || AGAIN.load(SeqCst)) {
             return Ok(());
         }
         let name = std::env::var("UMBRA_PARK_TEST");
@@ -4905,10 +5029,12 @@ pub(super) mod waits {
         // once it runs, so the kernel has to have sent it before: the child is handed back.
         let itself = matches!(
             name.as_deref(),
-            Ok("lost_beside_wait" | "lost_beside_blocked" | "lost_all_parked")
+            Ok("lost_beside_wait" | "lost_beside_blocked" | "lost_all_parked" | "kept_in_handler")
         );
         let ends = match (at, name.as_deref()) {
             ("call_entry", Ok(name)) if name.starts_with("lost_") => 1,
+            ("call_entry", Ok("kept_in_handler" | "mixed_changed"))
+            | ("exec", Ok("exec_loses")) => 1,
             ("call_return", Ok("unseen_call" | "unseen_sigwait")) => 1,
             ("call_entry", Ok("notice_call_entry"))
             | ("call_return", Ok("notice_call_return" | "sigwait_late" | "sigwait_late_changed"))
@@ -4922,13 +5048,25 @@ pub(super) mod waits {
         } else {
             libc::EBADF as u64
         };
-        if at != "wait_return" && (get(&regs, 16)? != 6 || get(&regs, 0)? != descriptor) {
+        let call = !matches!(at, "wait_return" | "exec");
+        if call && (get(&regs, 16)? != 6 || get(&regs, 0)? != descriptor) {
+            return Ok(());
+        }
+        // The program is itself started by an exec, and maps the page later.
+        if at == "exec" && sessions[index].task.read(PAGE, &mut [0; 4]).is_err() {
             return Ok(());
         }
         HELD.store(true, SeqCst);
+        AGAIN.store(second, SeqCst);
+        if test("lost_own_sent") || second && test("lost_two") {
+            // As the program's own signal: the kernel stores no details for it.
+            send(&sessions[index], libc::SIGCHLD, "own");
+            return held(&sessions[index], libc::SIGCHLD, "own");
+        }
         let before = ended(sessions, index);
-        assert_eq!(before, 0, "a held child ended early");
-        sessions[index].write(PAGE, &1i32.to_le_bytes())?;
+        assert!(second || before == 0, "a held child ended early");
+        let ends = ends + before;
+        sessions[index].write(PAGE, &(1 + second as i32).to_le_bytes())?;
         // A call loses the signal only if a thread takes it before the resume.
         let parent = sessions[index].id.0.native_id as i32;
         let child = sessions[1].id.0.native_id as i32;

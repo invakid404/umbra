@@ -10881,9 +10881,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // before k, are in the return, stop and teardown paths. All three match a69441be.
     // So are the changes that give a lost SIGCHLD back to its own thread, with one check
     // before an exec.
+    // The check points for the tests of what comes after a lost SIGCHLD are in the exec path and
+    // the stop handling. All three still match.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("65ed0c4397f6ca7121aac45d40133f70dbcbfee5cc5a7fb5f96722b5fdae37e6"),
+        Some("889e65a1e46a291548d0f6c648d7c050b44eb1b49b7e421f40751ecfc61b7112"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -21073,7 +21075,13 @@ lost_ends! {
     routed_waits_lost_sigwait: "lost_sigwait", "began a sigwait before its lost SIGCHLD could be sent again";
     routed_waits_lost_ended: "lost_ended", "ended before its lost SIGCHLD could be sent again";
     routed_waits_lost_exit: "lost_exit", "the program ended before a lost SIGCHLD could be sent again";
-    routed_waits_lost_exec: "lost_exec", "an exec came before a lost SIGCHLD could be sent again";
+    routed_waits_lost_exec_blocked: "lost_exec_blocked", "an exec came before the handler call for a lost SIGCHLD";
+    routed_waits_lost_exit_blocked: "lost_exit_blocked", "the program ended before the handler call for a lost SIGCHLD";
+    routed_waits_lost_sent_sigwait: "lost_sent_sigwait", "the program ended before the handler call for a lost SIGCHLD";
+    routed_waits_lost_removed: "lost_removed", "the program removed its handler before a lost SIGCHLD could be sent again";
+    routed_waits_lost_replaced: "lost_replaced", "another handler is installed than when the SIGCHLD was lost";
+    routed_waits_mixed_changed: "mixed_changed", "another handler is installed than when the SIGCHLD was lost";
+    routed_waits_lost_unknown: "lost_unknown", "could not learn which handler was installed";
 }
 /// The run gives no answer and says why. Returns what it printed.
 #[cfg(feature = "test-routed-park")]
@@ -21246,6 +21254,26 @@ waits_tests! {
     routed_waits_lost_beside_blocked: "lost_beside_blocked", Some("call_entry ended=1");
     routed_waits_lost_all_parked: "lost_all_parked", Some("call_entry ended=1");
     routed_waits_kept_second: "kept_second", None;
+    routed_waits_kept_in_handler: "kept_in_handler", Some("call_entry ended=1");
+    routed_waits_lost_exec: "lost_exec", Some("call_entry ended=1");
+    routed_waits_lost_then_replaced: "lost_then_replaced", Some("call_entry ended=1");
+    routed_waits_lost_exec_fails: "lost_exec_fails", Some("call_entry ended=1");
+    routed_waits_exec_loses: "exec_loses", Some("exec ended=1");
+    routed_waits_lost_collects: "lost_collects", Some("call_entry ended=1");
+    routed_waits_lost_again_runs: "lost_again_runs", Some("held for a check alone=false");
+    routed_waits_lost_again_reads: "lost_again_reads", Some("held for a check alone=false");
+    routed_waits_open_call: "open_call", Some("call open");
+    routed_waits_open_call_calls: "open_call_calls", Some("behind told");
+    routed_waits_open_call_parked: "open_call_parked", Some("behind told");
+    routed_waits_lost_again_closes: "lost_again_closes", Some("lost again");
+    routed_waits_lost_again_alone: "lost_again_alone", Some("held for a check alone=true");
+    routed_waits_lost_again: "lost_again", Some("lost again");
+    routed_waits_lost_twice: "lost_twice", None;
+    routed_waits_lost_own_sent: "lost_own_sent", Some("signal 20 own");
+    routed_waits_lost_two: "lost_two", Some("signal 20 own");
+    routed_waits_two_signals_held_usr1: "two_signals_held_usr1", Some("signal 30 held");
+    routed_waits_two_signals_held_child: "two_signals_held_child", Some("signal 20 held");
+    routed_waits_two_signals_usr1: "two_signals_usr1", Some("signal 30 held");
     routed_notice_merged: "notice_merged", Some("call_return ended=2");
     routed_notice_call_return: "notice_call_return", Some("call_return ended=1");
     routed_notice_call_entry: "notice_call_entry", Some("call_entry ended=1");

@@ -5987,6 +5987,9 @@ impl MacosTraceBackend {
                 script::check_time(deadline)?;
             }
             s.set_regs(thread, &regs)?;
+            #[cfg(feature = "test-park-order")]
+            park::waits::hold(&mut self.sessions, index, thread, "exec")?;
+            let s = &mut self.sessions[index];
             s.return_stop(
                 thread,
                 ReturnKind::Exec {
@@ -6830,6 +6833,10 @@ impl MacosTraceBackend {
         let beside =
             signal != libc::SIGTRAP && !s.pending.is_empty() && !s.pending.contains_key(&thread);
         let calls = signal == libc::SIGTRAP && s.breaks.contains_key(&pc);
+        #[cfg(feature = "test-park-order")]
+        if calls && index == 0 {
+            park::waits::at_call(s, &regs)?;
+        }
         if self.routed_group && calls && s.call_waits(thread)? {
             // It stays at its armed entry and traps there again.
             return s.continue_absorbed();
