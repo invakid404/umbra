@@ -20892,6 +20892,19 @@ fn waits_pair(case: &str, checked: Option<&str>) {
         let mark = format!("routed: check point {point}");
         assert_eq!(log.matches(&mark).count(), 1, "{mark}");
     }
+    // Each owed call has its own notice, once. The `sigwait` for another signal met its check point.
+    let notices = |text: &str| log.lines().filter(|l| l.contains(text)).count();
+    match case {
+        "lost_twice_behind" => {
+            assert_eq!(notices("is owed a SIGCHLD handler call, which waits"), 1);
+            assert_eq!(
+                notices("is owed one more SIGCHLD handler call, which waits"),
+                1
+            );
+        }
+        "lost_taken_usr1" => assert_eq!(notices("routed: sigwait goes on tid="), 1),
+        _ => {}
+    }
     assert_eq!(run.status, Some(0));
     assert_eq!(run.child_exit(), 0);
     assert_no_nfs_mount(&host, port, &[root], "after");
@@ -21081,6 +21094,8 @@ lost_ends! {
     routed_waits_lost_exec_blocked: "lost_exec_blocked", "an exec came before the handler call for a lost SIGCHLD";
     routed_waits_lost_exit_blocked: "lost_exit_blocked", "the program ended before the handler call for a lost SIGCHLD";
     routed_waits_lost_sent_sigwait: "lost_sent_sigwait", "the program ended before the handler call for a lost SIGCHLD";
+    routed_waits_lost_taken_own: "lost_taken_own", "sigwait would take the signal that was sent again";
+    routed_waits_lost_taken_blocked: "lost_taken_blocked", "that thread blocks the signal";
     routed_waits_lost_removed: "lost_removed", "the program removed its handler before a lost SIGCHLD could be sent again";
     routed_waits_lost_replaced: "lost_replaced", "another handler is installed than when the SIGCHLD was lost";
     routed_waits_mixed_changed: "mixed_changed", "another handler is installed than when the SIGCHLD was lost";
@@ -21269,10 +21284,17 @@ waits_tests! {
     routed_waits_open_call_two: "open_call_two", Some("call open");
     routed_waits_open_call_calls: "open_call_calls", Some("behind told");
     routed_waits_open_call_parked: "open_call_parked", Some("behind told");
+    routed_waits_open_flag_stays: "open_flag_stays", Some("handler beside a call");
+    routed_waits_open_flag_stays_woken: "open_flag_stays_woken", Some("handler beside a call");
+    routed_waits_open_flag_ends: "open_flag_ends", Some("handler beside a call");
+    routed_waits_open_flag_ends_woken: "open_flag_ends_woken", Some("handler beside a call");
     routed_waits_lost_again_closes: "lost_again_closes", Some("lost again");
     routed_waits_lost_again_alone: "lost_again_alone", Some("held for a check alone=true");
     routed_waits_lost_again: "lost_again", Some("lost again");
     routed_waits_lost_twice: "lost_twice", None;
+    routed_waits_lost_twice_behind: "lost_twice_behind", Some("behind told");
+    routed_waits_lost_taken_waits: "lost_taken_waits", Some("sigwait waits");
+    routed_waits_lost_taken_usr1: "lost_taken_usr1", None;
     routed_waits_lost_own_sent: "lost_own_sent", Some("signal 20 own");
     routed_waits_lost_two: "lost_two", Some("signal 20 own");
     routed_waits_two_signals_held_usr1: "two_signals_held_usr1", Some("signal 30 held");

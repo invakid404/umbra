@@ -3051,6 +3051,8 @@ impl Session {
     /// The step of `at.thread` ended at its handler's first instruction. Ask about the
     /// handler now, or keep the thread there and go on with the thread that has a window.
     pub(super) fn handler_entered(&mut self, at: Interrupted, regs: RegisterSet) -> Result<()> {
+        #[cfg(feature = "test-park-order")]
+        waits::stepped();
         if self.can_ask() {
             return self.query_restart(at, regs);
         }
@@ -5535,7 +5537,8 @@ pub(super) mod waits {
     pub(crate) fn running(s: &Session) {
         let mut word = [0; 4];
         if selected()
-            && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("open_call"))
+            && std::env::var("UMBRA_PARK_TEST")
+                .is_ok_and(|t| t.starts_with("open_call") || t.starts_with("open_flag"))
             && !s.stopped
             && s.task.read(ASLEEP, &mut word).is_ok()
             && word != [0; 4]
@@ -5547,6 +5550,9 @@ pub(super) mod waits {
         {
             mark!("routed: check point call open");
             put(s, PAGE, 1);
+            if std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.ends_with("_woken")) {
+                send(s, libc::SIGUSR1, "during a call");
+            }
         }
         if selected()
             && std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("cross"))
@@ -5710,6 +5716,7 @@ pub(super) mod waits {
     /// The `_then_` cases: the resume has answered the held thread with nothing. Another
     /// thread takes a signal of its own before this platform looks again.
     pub(crate) fn then(s: &Session) -> Result<()> {
+        call_goes_on(s);
         static THEN: AtomicBool = AtomicBool::new(false);
         if !beside(s).is_some_and(|(name, _)| name.contains("_then_"))
             || !SENT.load(SeqCst)
@@ -6006,6 +6013,9 @@ pub(super) mod waits {
             && !test("lost_then_replaced")
             && !test("lost_again_alone")
         {
+            if test("lost_twice_behind") && !s.pending.is_empty() {
+                return Ok(false);
+            }
             let mut word = [0; 4];
             return Ok(s.task.read(ASLEEP, &mut word).is_err() || word == [0; 4]);
         }
@@ -6018,8 +6028,27 @@ pub(super) mod waits {
     /// The notice for a call that waits behind another thread's call is out.
     #[allow(dead_code)]
     pub(crate) fn told_behind(s: &Session) {
-        if selected() && (test("open_call_parked") || test("open_call_calls")) {
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        let twice = test("lost_twice_behind");
+        if selected() && (twice || test("open_call_parked") || test("open_call_calls")) {
+            if twice && TOLD.fetch_add(1, SeqCst) == 0 {
+                return;
+            }
             mark!("routed: check point behind told");
+            put(s, LOOKED, 1);
+        }
+    }
+    /// The `open_flag` cases: a waiting thread's step to its handler has ended while another
+    /// thread's call is open. The program goes on only when that call does.
+    pub(crate) fn stepped() {
+        STEPPED.store(true, SeqCst);
+    }
+    static STEPPED: AtomicBool = AtomicBool::new(false);
+    fn call_goes_on(s: &Session) {
+        let named = std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("open_flag"));
+        let open = |p: &Pending| matches!(p.kind, ReturnKind::Syscall);
+        if selected() && named && s.pending.values().any(open) && STEPPED.swap(false, SeqCst) {
+            mark!("routed: check point handler beside a call");
             put(s, LOOKED, 1);
         }
     }
@@ -6368,7 +6397,7 @@ pub(super) mod waits {
     ) -> Result<()> {
         static AGAIN: AtomicBool = AtomicBool::new(false);
         let second = HELD.load(SeqCst);
-        let twice = test("lost_twice") || test("lost_two");
+        let twice = test("lost_twice") || test("lost_twice_behind") || test("lost_two");
         if !selected() || index != 0 || second && (!twice || AGAIN.load(SeqCst)) {
             return Ok(());
         }

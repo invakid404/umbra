@@ -5996,16 +5996,22 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_wait_unknown verified");
     }
     /// A parked thread takes a signal while another one's return window is open. It goes one
-    /// step, up to its handler, and is held there. Only the window's owner runs. The
-    /// question about the handler follows when the window has closed.
+    /// step, up to its handler, and is held there. The question about the handler's flags comes
+    /// before the window's owner runs, because code that runs with it can replace the handler.
     #[test]
     fn routed_park_signal_in_window() {
+        static WAIT: [u32; 2] = [0xd400_1001; 2];
         let handler = trampoline();
         peer_case(|b, p| {
             let (parked, owner) = (tid(7, 1), tid(8, 1));
             let s = &mut b.sessions[0];
             s.id.0.native_id = (i32::MAX - 2) as u64;
             s.news.begun.insert(parked);
+            // The wait has an entry of its own, which stays armed.
+            let wait = WAIT.as_ptr() as u64;
+            let armed = s.breaks[&4096].clone();
+            s.breaks.insert(wait, armed);
+            s.parked.get_mut(&parked).unwrap().call[0] = wait;
             let entry_breakpoint = s.breaks.remove(&4096).unwrap();
             s.breaks.insert(4100, entry_breakpoint.clone());
             s.pending.insert(
@@ -6023,7 +6029,7 @@ pub(super) mod routed {
                     hardware: false,
                 },
             );
-            packet(p, &context(4096));
+            packet(p, &context(wait));
             b.stop(0, "T1ethread:7;".into(), false).unwrap();
             wire(p, "g;thread:7; vCont;S1e:7");
             let s = &b.sessions[0];
@@ -6032,7 +6038,7 @@ pub(super) mod routed {
 
             // The resume came before the helper had the signal: the thread's own stop
             // follows, still at the wait, and gets the signal then.
-            packet(p, &context(4096));
+            packet(p, &context(wait));
             b.stop(0, "T1ethread:7;".into(), false).unwrap();
             wire(p, "g;thread:7; vCont;S1e:7");
             assert!(b.sessions[0].frame.is_some() && b.events.is_empty());
@@ -6042,16 +6048,45 @@ pub(super) mod routed {
             let saved = [0u64; 8];
             let mut regs = rsp::unhex(&context(handler)).unwrap();
             regs[4 * 8..][..8].copy_from_slice(&(saved.as_ptr() as u64).to_le_bytes());
-            packet(p, &rsp::hex(&regs));
+            let replies = remembers(p, regs, "vCont;c:8");
             b.stop(0, "T05thread:7;".into(), false).unwrap();
-            wire(p, "g;thread:7; vCont;c:8");
+            let question = |b: &MacosTraceBackend| {
+                let window = b.sessions[0].pending.get(&parked).map(|w| &w.kind);
+                matches!(window, Some(ReturnKind::SignalAction { .. }))
+            };
+            assert!(question(b) && !b.sessions[0].pending.contains_key(&owner));
+            let Some(ReturnKind::SignalAction { address, .. }) =
+                b.sessions[0].pending.get(&parked).map(|w| &w.kind)
+            else {
+                unreachable!()
+            };
+            // SAFETY: a zero `sigaction` is valid.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_flags = libc::SA_RESTART;
+            // SAFETY: the scratch memory of this process that the question names.
+            unsafe { (*address as *mut libc::sigaction).write_volatile(action) };
+            b.stop(0, "T05thread:7;".into(), false).unwrap();
+            let seen = replies.join().unwrap();
+            let runs: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+            assert_eq!(runs, ["vCont;c:7", "vCont;c:8"], "{seen:?}");
             let s = &b.sessions[0];
-            assert!(s.news.entered.len() == 1 && s.pending.contains_key(&owner));
+            assert!(s.news.entered.is_empty() && s.pending.contains_key(&owner));
             assert!(!s.can_wake() && !s.can_ask());
-            // No resume of siblings names the held thread.
-            actions(p);
-            let list = b.sessions[0].sibling_actions(None).unwrap();
-            assert_eq!(list.as_deref(), Some("vCont;c:8"));
+            // With no call open, a resume of siblings names the thread, because it was asked. It
+            // does not name a thread that is still to be asked.
+            for (asked, resume) in [(true, "vCont;c:7;c:8"), (false, "vCont;c:8")] {
+                if !asked {
+                    let at = park::Interrupted {
+                        thread: parked,
+                        entry: wait,
+                        signal: libc::SIGUSR1,
+                    };
+                    b.sessions[0].news.entered.push(at);
+                }
+                actions(p);
+                let list = b.sessions[0].sibling_actions(None).unwrap();
+                assert_eq!(list.as_deref(), Some(resume));
+            }
         });
         eprintln!("\nrouted: routed_park_signal_in_window verified");
     }
@@ -7068,6 +7103,61 @@ pub(super) mod routed {
         eprintln!("\nrouted: routed_park_second_owner verified");
     }
 
+    /// Answer as the helper does while thread 7 stands at `regs`, with what is written there.
+    /// When it runs, its system call returns zero. Ends with the request `last`, or with the
+    /// connection, and returns the requests.
+    fn remembers(
+        p: &std::net::TcpStream,
+        mut regs: Vec<u8>,
+        last: &'static str,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        const PC: usize = 32 * 8;
+        // The platform and the test write there.
+        let scratch = Box::leak(Box::new([0u64; 2048])).as_mut_ptr() as u64;
+        let mut helper = p.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let (mut byte, mut body, mut seen) = ([0], String::new(), vec![]);
+            while helper.read(&mut byte).is_ok_and(|n| n == 1) {
+                body.push(byte[0] as char);
+                let Some((request, sum)) = body.split_once('#') else {
+                    continue;
+                };
+                if sum.len() < 2 {
+                    continue;
+                }
+                let request = request.trim_start_matches('$').to_owned();
+                body.clear();
+                match &request[..] {
+                    "g;thread:7;" => packet(&mut helper, &rsp::hex(&regs)),
+                    "qfThreadInfo" => packet(&mut helper, "m7,8"),
+                    "qsThreadInfo" => packet(&mut helper, "l"),
+                    "vCont;c:7" => {
+                        let pc = u64::from_le_bytes(regs[PC..][..8].try_into().unwrap());
+                        regs[PC..][..8].copy_from_slice(&(pc + 4).to_le_bytes());
+                        regs[..8].fill(0);
+                    }
+                    r if r.starts_with("vCont") => {}
+                    r if r.starts_with("_M") => packet(&mut helper, &format!("{scratch:x}")),
+                    r => {
+                        if let Some((number, value)) =
+                            r.strip_prefix('P').and_then(|r| r.split_once('='))
+                        {
+                            let value = rsp::unhex(value.split_once(';').unwrap().0).unwrap();
+                            let at = usize::from_str_radix(number, 16).unwrap() * 8;
+                            regs[at..][..value.len()].copy_from_slice(&value);
+                        }
+                        packet(&mut helper, "OK");
+                    }
+                }
+                let end = request == last;
+                seen.push(request);
+                if end {
+                    break;
+                }
+            }
+            seen
+        })
+    }
     /// Answer the requests of a stopped process as the helper does. `answer` gives the reply
     /// for each question about a thread, counted from 1. Ends with the connection, and returns
     /// the requests.
