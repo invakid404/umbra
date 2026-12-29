@@ -902,12 +902,17 @@ struct Pending {
     hardware: bool,
 }
 impl Pending {
-    /// An ordinary call that nothing else belongs to.
-    fn stands_alone(&self) -> bool {
-        matches!(self.kind, ReturnKind::Syscall)
-            && self.forwarded.is_none()
-            && self.creation.is_none()
-            && !self.hardware
+    /// Why no other thread can run its handler beside this call. `None`: it is an ordinary call
+    /// that nothing else belongs to. `device`: a device is being opened, and the program has a
+    /// descriptor of the platform meanwhile.
+    fn waits_for(&self, device: bool) -> Option<&'static str> {
+        if !matches!(self.kind, ReturnKind::Syscall) || self.creation.is_some() || self.hardware {
+            Some("that call starts, replaces or waits for a program")
+        } else if self.forwarded.is_some() {
+            Some(park::IN_HANDLER)
+        } else {
+            device.then_some("that call opens a device")
+        }
     }
 }
 struct PreparedDirectories {
@@ -2142,7 +2147,11 @@ impl Session {
 
     /// Resume runnable threads when no return window is open.
     fn continue_run(&mut self) -> Result<()> {
-        if self.pending.keys().any(|&t| self.beside_call(t).is_some()) {
+        if self
+            .pending
+            .keys()
+            .any(|&t| !self.beside_call(t).is_empty())
+        {
             return self.continue_absorbed();
         }
         if self.handler_call.is_some() {
@@ -2231,7 +2240,7 @@ impl Session {
     /// the known residual tracked in #242. A bare `c` is still unsafe: it would
     /// release siblings into the unmediated window described above.
     ///
-    /// **One sibling can run beside the call.** A thread that is owed a `SIGCHLD`
+    /// **Siblings can run beside the call.** A thread that is owed a `SIGCHLD`
     /// handler call is woken alone while the call is in the kernel. When it takes
     /// the signal, the entry is armed again before it runs its handler, so its own
     /// calls still stop there. #646 names when it has to wait instead.
@@ -2245,9 +2254,9 @@ impl Session {
                 self.rsp.id, thread.0.native_id
             );
         }
-        // One other thread can run its handler beside this call: the entry is armed for it.
-        let beside = self.beside_call(thread);
-        let beside = beside.map_or(String::new(), |t| format!(";c:{:x}", t.0.native_id));
+        // Other threads can run their handlers beside this call: the entry is armed for them.
+        let beside = self.beside_call(thread).into_iter();
+        let beside: String = beside.map(|t| format!(";c:{:x}", t.0.native_id)).collect();
         self.go(&format!("vCont;c:{:x}{beside}", thread.0.native_id))
     }
     /// Resume from a stop this backend absorbed without opening a transaction,
@@ -6907,6 +6916,7 @@ impl MacosTraceBackend {
         let beside =
             signal != libc::SIGTRAP && !s.pending.is_empty() && !s.pending.contains_key(&thread);
         let calls = signal == libc::SIGTRAP && s.breaks.contains_key(&pc);
+        s.begins_again(thread, pc)?;
         #[cfg(feature = "test-park-order")]
         if calls && index == 0 {
             park::waits::at_call(s, &regs)?;

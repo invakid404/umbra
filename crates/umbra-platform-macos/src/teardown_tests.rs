@@ -4634,6 +4634,69 @@ pub(super) mod routed {
             },
         );
     }
+    /// Which calls another thread's handler can run beside, the reason for each other one, and
+    /// that every thread beside a call runs with it until it comes to a call of its own.
+    #[test]
+    fn routed_park_beside_call() {
+        peer_case(|b, _| {
+            returning(b);
+            let (caller, first, second) = (tid(7, 1), tid(8, 1), tid(9, 1));
+            let s = &mut b.sessions[0];
+            let window = |s: &Session, device| s.pending[&caller].waits_for(device);
+            let starts = Some("that call starts, replaces or waits for a program");
+            assert_eq!(window(s, false), starts);
+            s.pending.get_mut(&caller).unwrap().kind = ReturnKind::Syscall;
+            assert_eq!(window(s, false), None);
+            assert_eq!(window(s, true), Some("that call opens a device"));
+            s.pending.get_mut(&caller).unwrap().forwarded = Some((4096, 4100, 0, 64));
+            let handler = "the thread of that call runs a signal handler during it";
+            assert_eq!(window(s, false), Some(handler));
+            s.pending.get_mut(&caller).unwrap().forwarded = None;
+            s.news.beside(first);
+            s.news.beside(second);
+            assert_eq!(s.beside_call(caller), [first, second]);
+            assert_eq!(s.beside_call(first), []);
+            let pc = *s.breaks.keys().next().unwrap();
+            assert!(s.waits_beside(first, pc) && !s.waits_beside(caller, pc));
+            assert_eq!(s.beside_call(caller), [second]);
+            assert!(s.ends_apart() && !s.ends_apart());
+            // Every call that waits has a reason, whoever took the signal.
+            let why = |s: &Session, whole, took: &[_], signal| {
+                let waits = s.waits_behind(caller, whole, took, signal);
+                waits.into_iter().map(|w| w.1).collect::<Vec<_>>()
+            };
+            let unclear = "it or another held thread took the signal, and Umbra cannot tell which";
+            let unseen = "it took the signal, and no stop showed that";
+            assert_eq!(why(s, None, &[first], true), [unseen]);
+            assert_eq!(why(s, None, &[first, second], true), [unclear; 2]);
+            assert_eq!(why(s, Some(handler), &[first], true), [handler]);
+            assert_eq!(why(s, None, &[], true), [""; 0]);
+            s.lose(second).unwrap();
+            let first_come = "another held thread has taken a signal that comes first";
+            assert_eq!(why(s, None, &[], true), [first_come]);
+            let asleep = "it could not be woken during that call";
+            assert_eq!(why(s, None, &[], false), [asleep]);
+            let more = "it took one more signal, and no stop showed that";
+            assert_eq!(why(s, None, &[second], true)[0], more);
+            // Its call was on its way when it was held. It waits, unless it runs beside the call.
+            s.news.on_its_way(second);
+            let sent = "the signal was sent again, and the thread was held before it took it";
+            assert_eq!(why(s, None, &[], false), [sent]);
+            s.news.beside(second);
+            assert_eq!(why(s, None, &[], false), [""; 0]);
+            assert!(s.ends_apart());
+            // The call begins again only while a thread runs beside it.
+            assert!(s.begins_again(caller, 4096).is_ok());
+            s.news.beside(first);
+            assert!(s.begins_again(caller, 4100).is_ok() && s.begins_again(first, 4096).is_ok());
+            let again = s.begins_again(caller, 4096).unwrap_err().to_string();
+            assert!(
+                again.contains("begins again while another thread"),
+                "{again}"
+            );
+        });
+        eprintln!("\nrouted: routed_park_beside_call verified");
+    }
     #[test]
     fn routed_park_handler_stop() {
         peer_case(|b, p| {
