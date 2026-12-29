@@ -1507,12 +1507,32 @@ go to the first thread when every thread blocks it, and stay there (measured).
 If the resume that lost the signal lets the same thread run on, which takes an interrupt
 already on its way or another delivery, the look at the running process sends it a moment
 later. A resume clears the number of the signal that it answers, also a new one, so it
-cannot be sent before. Natively the handler ran before anything else on that thread. In
-these cases the backend cannot do the same any more, and the run ends with the reason:
+cannot be sent before.
 
-- The thread has begun a `sigwait`. During the call the kernel blocks each signal that the
-  set does not name and gives `sigwait` each one that it names. No handler can run.
-- The thread has ended, the program has ended, or another program runs.
+A signal that was sent again can be lost again, when its thread takes it between the last
+look and the resume. So before a resume the backend waits until that thread is at rest, and
+at each stop it sends the signal once more if the thread has used CPU time since. The kernel
+merges it with one that is still pending. If no stop comes, the backend checks a running
+process after 20 ms, then at growing intervals up to one second: it suspends the process
+from outside for a moment and sends the signal once more. That is no signal to the program,
+and a waiting thread keeps its wait.
+
+A known loss stays on the books until its handler call begins, or the run ends with the
+reason. Two losses on one thread that ran on in between are paid with two calls, and each
+call gets the details of the end that belongs to it. An `exec` waits at its entry until the
+owed call has begun and its handler is over; if the program ends first, the reason says so.
+Natively the handler ran before anything else on that thread. In these cases the backend
+cannot do the same any more, and the run ends with the reason:
+
+- The thread has begun a `sigwait`, or a `sigwait` takes the signal that was sent again.
+  During the call the kernel blocks each signal that the set does not name and gives
+  `sigwait` each one that it names. No handler can run.
+- The thread or the program has ended.
+- An `exec` has waited for five seconds, for instance because the thread blocks the signal.
+- The program has removed the handler or installed another one, or the backend could not
+  learn which one was installed (see below).
+- Several children ended before the loss, or another one after the signal was sent again,
+  and nothing tells which end the call is for.
 
 Before the backend makes a call for a ready or an open wait,
 it asks the thread. If the signal is not there, the kernel still has it for another thread,
@@ -1554,8 +1574,8 @@ traced call of its own waits for that one too, with a notice of the same kind.
 **A pending `SIGCHLD` that the kernel drops.** When a wait collects the last
 child that the kernel counts, it also clears that thread's blocked, pending
 `SIGCHLD`. It does not count a child that still runs under its helper. The backend
-repairs this when the signal has a handler, no handler call is open, exactly one child has
-ended and another still runs. It asks the waiting thread for its pending signals before the
+repairs this when the signal has a handler, exactly one child has ended and another still
+runs, also when the wait is made inside a handler. It asks the waiting thread for its pending signals before the
 wait. If `SIGCHLD` was pending and the wait collected a child, it sends the signal to that
 thread again while the process is stopped. With two ended children the kernel still counts
 one after the wait and drops nothing.

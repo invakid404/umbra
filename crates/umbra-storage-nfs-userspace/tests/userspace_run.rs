@@ -10888,7 +10888,7 @@ fn slate_c10_10_fork_helper_refusal() {
     // All three still match.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("3934f7a726b439ee1839b226be69aabe48777d195249eda9dd5acaf4b39b2742"),
+        Some("0a06251edb79bf3e20306dae446e1bcea087fd3a4afe76f149a3cbf8603ea919"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

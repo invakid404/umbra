@@ -1123,7 +1123,9 @@ struct LiveSession {
     /// stopped, so no other thread is running to reach `return_stop` and open a
     /// second. It is a structural consequence of which threads run, not of any
     /// check. `return_stop` asserts it (see there); the assertion is a tripwire
-    /// over the freeze, not the thing that establishes it.
+    /// over the freeze, not the thing that establishes it. A thread that runs its
+    /// `SIGCHLD` handler beside an open call (see `continue_thread`) opens none: it
+    /// is held at the armed entry of its next call until the window has closed.
     ///
     /// **A map rather than a slot, for what it makes expressible rather than for
     /// what it answers.** A single slot answers "which thread owns this window"
@@ -2228,6 +2230,11 @@ impl Session {
     /// supervisor loss triggers owner-loss teardown. Safe sibling progress is
     /// the known residual tracked in #242. A bare `c` is still unsafe: it would
     /// release siblings into the unmediated window described above.
+    ///
+    /// **One sibling can run beside the call.** A thread that is owed a `SIGCHLD`
+    /// handler call is woken alone while the call is in the kernel. When it takes
+    /// the signal, the entry is armed again before it runs its handler, so its own
+    /// calls still stop there. #646 names when it has to wait instead.
     fn continue_thread(&mut self, thread: ThreadId) -> Result<()> {
         self.returned_syscall = None;
         self.stopped = false;
