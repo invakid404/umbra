@@ -10883,9 +10883,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // before an exec.
     // The check points for the tests of what comes after a lost SIGCHLD are in the exec path and
     // the stop handling. All three still match.
+    // What comes between a lost SIGCHLD and its call, and the handler call beside another
+    // thread's open call, change the resume, stop and return paths and the check before an exec.
+    // All three still match.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("889e65a1e46a291548d0f6c648d7c050b44eb1b49b7e421f40751ecfc61b7112"),
+        Some("3934f7a726b439ee1839b226be69aabe48777d195249eda9dd5acaf4b39b2742"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

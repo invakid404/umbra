@@ -708,6 +708,13 @@ enum ReturnKind {
         original: RegisterSet,
         address: u64,
     },
+    /// Asked by the stopped thread, wherever it is, before the program's code runs after a loss.
+    LostHandler {
+        original: RegisterSet,
+        address: u64,
+        /// The resume that comes after it. `None`: the usual one.
+        then: Option<String>,
+    },
     /// Asked at the start of the handler of a signal that interrupted a parked wait.
     SignalAction {
         original: RegisterSet,
@@ -745,6 +752,8 @@ enum ReturnKind {
         scratch: Vec<u64>,
         restore: Option<[u64; 4]>,
         twin: PathBuf,
+        /// The registers at the call's entry.
+        original: RegisterSet,
     },
 }
 /// SDK `sys/wait.h` spells `WNOHANG` as mask value 1 — the least significant
@@ -891,6 +900,15 @@ struct Pending {
     gate: u64,
     kind: ReturnKind,
     hardware: bool,
+}
+impl Pending {
+    /// An ordinary call that nothing else belongs to.
+    fn stands_alone(&self) -> bool {
+        matches!(self.kind, ReturnKind::Syscall)
+            && self.forwarded.is_none()
+            && self.creation.is_none()
+            && !self.hardware
+    }
 }
 struct PreparedDirectories {
     message: umbra_core::SpawnDirectories,
@@ -2090,9 +2108,12 @@ impl Session {
                 || self.script.is_some())
     }
     fn go(&mut self, packet: &str) -> Result<()> {
+        self.back_from_aside();
         self.send_stopped()?;
         let first = self.before_resume(packet)?;
         let packet = first.as_deref().unwrap_or(packet);
+        let before = self.before_own_code(packet)?;
+        let packet = before.as_deref().unwrap_or(packet);
         self.gives(packet)?;
         let (window, handler) = (self.window_open(), self.handler_open());
         let live = self.live.as_mut().unwrap();
@@ -2119,6 +2140,9 @@ impl Session {
 
     /// Resume runnable threads when no return window is open.
     fn continue_run(&mut self) -> Result<()> {
+        if self.pending.keys().any(|&t| self.beside_call(t).is_some()) {
+            return self.continue_absorbed();
+        }
         if self.handler_call.is_some() {
             return self.restore_handler_owner();
         }
@@ -2149,7 +2173,7 @@ impl Session {
                         self.news.notice = park::Notice::None;
                     }
                 } else {
-                    self.news.owes_none();
+                    self.handler_gone()?;
                 }
             }
             if self.ready_waiter().is_some() && self.can_wake() {
@@ -2157,6 +2181,9 @@ impl Session {
             }
             if let Some(thread) = self.unasked() {
                 return self.ask_doubt(thread);
+            }
+            if self.ask_at_park()? {
+                return Ok(());
             }
             let Some(actions) = self.run_packet(None)? else {
                 // Every thread is parked, and each one that is owed a call blocks it or runs a
@@ -2211,7 +2238,10 @@ impl Session {
                 self.rsp.id, thread.0.native_id
             );
         }
-        self.go(&format!("vCont;c:{:x}", thread.0.native_id))
+        // One other thread can run its handler beside this call: the entry is armed for it.
+        let beside = self.beside_call(thread);
+        let beside = beside.map_or(String::new(), |t| format!(";c:{:x}", t.0.native_id));
+        self.go(&format!("vCont;c:{:x}{beside}", thread.0.native_id))
     }
     /// Resume from a stop this backend absorbed without opening a transaction,
     /// leaving an open return window's freeze intact.
@@ -2334,6 +2364,53 @@ impl Session {
     /// `svc` it is sitting on can run, plant the return gate at `pc + 4`, and
     /// resume that thread **alone**.
     fn return_stop(&mut self, thread: ThreadId, kind: ReturnKind) -> Result<()> {
+        let _regs = self.open_window(thread, kind)?;
+        // **The trapping thread and nothing else**, and the `z0`/`Z0` sequence
+        // above is untouched by that -- only which threads run changes. The
+        // release a few lines up un-armed the entry stub process-wide; the bare
+        // `c` that used to stand here is what let a sibling reach it unmediated.
+        // Siblings resume at the first unqualified continue after
+        // `finish_return` has re-armed the entry.
+        #[cfg(feature = "signal-witness")]
+        if !self.initial {
+            let phase = if self
+                .pending
+                .values()
+                .any(|p| matches!(p.kind, ReturnKind::Exec { .. }))
+            {
+                "exec"
+            } else {
+                "return-window"
+            };
+            self.signal_probe(phase)?;
+        }
+        #[cfg(feature = "test-park-order")]
+        if !self.parked.is_empty()
+            && park::case("mt_park_absorbed_signal")
+            && matches!(self.pending[&thread].kind, ReturnKind::Syscall)
+        {
+            // SAFETY: the session owns this stopped test task.
+            let result = unsafe { libc::kill(self.id.0.native_id as i32, libc::SIGCHLD) };
+            eprintln!("fork: forced SIGCHLD inside window result={result}");
+            assert_eq!(result, 0);
+        }
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::selected()
+            && park::test("spawn_entry")
+            && matches!(self.pending[&thread].kind, ReturnKind::PackedSpawn)
+        {
+            // arm_spawn dispatches the stop before the first continue.
+            return Ok(());
+        }
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::pause(self, thread, &_regs)? {
+            return Ok(());
+        }
+        self.continue_thread(thread)
+    }
+    /// Put the thread's return gate in place of the breakpoint at which it stands. The next resume
+    /// runs this thread alone. Returns the thread's registers.
+    fn open_window(&mut self, thread: ThreadId, kind: ReturnKind) -> Result<RegisterSet> {
         // **One intercepted syscall in flight per thread, asserted where it can
         // be violated rather than left implicit.**
         //
@@ -2458,48 +2535,7 @@ impl Session {
                 hardware,
             },
         );
-        // **The trapping thread and nothing else**, and the `z0`/`Z0` sequence
-        // above is untouched by that -- only which threads run changes. The
-        // release a few lines up un-armed the entry stub process-wide; the bare
-        // `c` that used to stand here is what let a sibling reach it unmediated.
-        // Siblings resume at the first unqualified continue after
-        // `finish_return` has re-armed the entry.
-        #[cfg(feature = "signal-witness")]
-        if !self.initial {
-            let phase = if self
-                .pending
-                .values()
-                .any(|p| matches!(p.kind, ReturnKind::Exec { .. }))
-            {
-                "exec"
-            } else {
-                "return-window"
-            };
-            self.signal_probe(phase)?;
-        }
-        #[cfg(feature = "test-park-order")]
-        if !self.parked.is_empty()
-            && park::case("mt_park_absorbed_signal")
-            && matches!(self.pending[&thread].kind, ReturnKind::Syscall)
-        {
-            // SAFETY: the session owns this stopped test task.
-            let result = unsafe { libc::kill(self.id.0.native_id as i32, libc::SIGCHLD) };
-            eprintln!("fork: forced SIGCHLD inside window result={result}");
-            assert_eq!(result, 0);
-        }
-        #[cfg(feature = "test-park-order")]
-        if park::fixture::selected()
-            && park::test("spawn_entry")
-            && matches!(self.pending[&thread].kind, ReturnKind::PackedSpawn)
-        {
-            // arm_spawn dispatches the stop before the first continue.
-            return Ok(());
-        }
-        #[cfg(feature = "test-park-order")]
-        if park::fixture::pause(self, thread, &regs)? {
-            return Ok(());
-        }
-        self.continue_thread(thread)
+        Ok(regs)
     }
     fn install(&mut self) -> Result<()> {
         self.rsp.begin_setup();
@@ -5022,6 +5058,9 @@ impl MacosTraceBackend {
         }
         self.sessions.push(child);
         let child_index = self.sessions.len() - 1;
+        if self.routed_group {
+            self.know_children(parent);
+        }
         #[cfg(feature = "shutdown-witness")]
         if self.sessions[parent].spawn.is_none() {
             group_receipt(pid, self.sessions[child_index].birth, self.deadline)?;
@@ -5129,7 +5168,9 @@ impl MacosTraceBackend {
         if let ReturnKind::Fork { restore } = &pending.kind {
             s.write(pending.gate, &restore[&pending.gate])?;
         }
-        s.install_breakpoint(pending.entry, pending.entry_breakpoint)?;
+        if !s.ends_apart() {
+            s.install_breakpoint(pending.entry, pending.entry_breakpoint)?;
+        }
         if let ReturnKind::Spawn {
             restore: Some(values),
             ..
@@ -5144,6 +5185,13 @@ impl MacosTraceBackend {
             s.set_regs(thread, &returned)?;
         }
         match pending.kind {
+            ReturnKind::LostHandler {
+                original,
+                address,
+                then,
+            } => {
+                return s.finish_lost_handler(thread, &original, address, then.as_deref(), &regs);
+            }
             ReturnKind::ChildAction { original, address } => {
                 return s.finish_child_action(thread, pending.entry, original, address, &regs);
             }
@@ -5314,7 +5362,9 @@ impl MacosTraceBackend {
                     }
                     if self.routed_group {
                         self.refresh_waits(index)?;
-                        if pending.keep && return_value != 0 {
+                        // The kernel drops a signal that was sent again, too.
+                        let again = self.sessions[index].sent_again(thread);
+                        if (pending.keep || again) && return_value != 0 {
                             self.sessions[index].keep_pending(thread)?;
                         }
                     }
@@ -5874,9 +5924,6 @@ impl MacosTraceBackend {
                 }
             }
             Some(abi::Delivery::Exec) => {
-                if number != 244 {
-                    self.sessions[index].owed_at("an exec came")?;
-                }
                 let slot = abi::path_slot(number)?;
                 let old = abi::read_path(&mut &*self.sessions[index].task, get(&regs, slot)?)?;
                 if !old.is_absolute() {
@@ -5921,6 +5968,7 @@ impl MacosTraceBackend {
             return self.capture_spawn(index, thread, regs, twin, argv, deadline);
         }
         let ordinary = number != 244 && argv.is_none() && self.routed_group;
+        let original = regs.clone();
         let s = &mut self.sessions[index];
         let data = if ordinary {
             let lib = &self
@@ -5996,6 +6044,7 @@ impl MacosTraceBackend {
                     twin,
                     restore,
                     scratch,
+                    original,
                 },
             )?;
         }
@@ -6195,6 +6244,7 @@ impl MacosTraceBackend {
             s.entry.clear();
             s.returned_syscall = None;
             s.parked.clear();
+            s.owed_at("an exec came")?;
             s.forget();
             s.frame = None;
             s.wake_deadline = None;
@@ -6313,6 +6363,14 @@ impl MacosTraceBackend {
         } else {
             signal
         };
+        if s.news.stepped.take() == Some(thread)
+            && signal == libc::SIGTRAP
+            && s.frame.is_none()
+            && !s.breaks.contains_key(&pc)
+        {
+            // Its handler begins with the next resume that runs it.
+            return s.continue_absorbed();
+        }
         if let Some(frame) = s.frame.take() {
             if let Some(at) = frame.ends {
                 let own = thread == at.thread;
@@ -6376,10 +6434,7 @@ impl MacosTraceBackend {
                 } else {
                     // Another signal came first. The call is still on its way, and its
                     // start tells the program of the ends.
-                    let news = &mut self.sessions[index].news;
-                    if news.notice == park::Notice::Lost {
-                        news.called(frame.thread, park::Notice::Sent);
-                    }
+                    self.sessions[index].news.on_its_way(frame.thread);
                 }
                 if own && signal == libc::SIGTRAP {
                     return self.sessions[index].run_handler();
@@ -6388,6 +6443,7 @@ impl MacosTraceBackend {
         }
         if self.routed_group && signal == libc::SIGCHLD && self.sessions[index].in_sigwait(&regs)? {
             // sigwait returns with this signal, whatever answers the stop.
+            self.sessions[index].sigwait_takes(thread)?;
             self.told_all(index)?;
             let news = &mut self.sessions[index].news;
             news.called(thread, park::Notice::None);
@@ -6408,6 +6464,7 @@ impl MacosTraceBackend {
                 matches!(
                     p.kind,
                     ReturnKind::ChildAction { .. }
+                        | ReturnKind::LostHandler { .. }
                         | ReturnKind::SignalAction { .. }
                         | ReturnKind::WaiterMask { .. }
                         | ReturnKind::WaiterPending { .. }
@@ -6458,6 +6515,13 @@ impl MacosTraceBackend {
                 } else {
                     format!("vCont;C14:{:x}", thread.0.native_id)
                 };
+                s.returned_syscall = None;
+                s.stopped = false;
+                return s.go(&packet);
+            }
+            // Another thread's call can take long. The handler runs beside it, as natively.
+            if self.routed_group && s.runs_beside(thread)? {
+                let packet = s.child_packet(thread)?;
                 s.returned_syscall = None;
                 s.stopped = false;
                 return s.go(&packet);
@@ -6670,6 +6734,9 @@ impl MacosTraceBackend {
             if s.handler_call.as_ref().is_some_and(|c| c.stepping) {
                 return s.finish_handler_step(thread, pc);
             }
+            if s.waits_beside(thread, pc) {
+                return s.continue_absorbed();
+            }
             // The delivered handler's own call takes the window aside and is
             // then dispatched below as an ordinary traced entry (#508).
             s.admit_handler_call(thread, pc, &regs)?;
@@ -6839,6 +6906,9 @@ impl MacosTraceBackend {
         }
         if self.routed_group && calls && s.call_waits(thread)? {
             // It stays at its armed entry and traps there again.
+            return s.continue_absorbed();
+        }
+        if self.routed_group && calls && s.exec_waits(thread, &regs)? {
             return s.continue_absorbed();
         }
         if s.breaks.contains_key(&pc) && !beside {
@@ -9288,13 +9358,23 @@ impl TraceBackend for MacosTraceBackend {
             if s.live.is_none() {
                 return Err(unsupported("signal-stop-identity: retired task"));
             }
-            if s.before_resume("")?.is_some() {
+            let then = match &specific {
+                Some(packet) => packet.clone(),
+                None => format!(
+                    "vCont;C{:02x}:{:x};c",
+                    token.signal, command.thread.0.native_id
+                ),
+            };
+            s.send_stopped()?;
+            if s.before_resume(&then)?.is_some() {
                 return Err(unsupported("park: two signals at one resume"));
             }
-            match specific.as_deref() {
-                Some(packet) => s.gives(packet)?,
-                None => s.gives(&format!("vCont;C{:02x}", token.signal))?,
-            }
+            let step = s.steps_first(command.thread, token.signal);
+            let (specific, then) = match step {
+                Some(step) => (Some(step.clone()), step),
+                None => (specific, then),
+            };
+            s.gives(&then)?;
             let window = s.window_open();
             let live = s.live.as_mut().unwrap();
             s.signals.send(
@@ -10858,17 +10938,26 @@ mod tests {
             .split_once("if self.routed_group && s.parked.contains_key(&thread)")
             .unwrap();
         let (owner, other) = rest.split_once("if s.breaks.contains_key(&pc)").unwrap();
-        for path in [handler, notification, gate, other] {
+        for path in [handler, notification, other] {
             assert_eq!(path.matches("continue_absorbed()").count(), 1);
         }
-        // A parked thread's return, any other stop while it runs its handler, and a
-        // sibling's call that waits for that handler.
+        // The gate, and before it a call of the thread that runs beside an open one: it waits.
+        let (beside, gate) = gate.split_once("// Non-traps during forwarding").unwrap();
+        assert!(beside.contains("s.waits_beside(thread, pc)"));
+        for path in [beside, gate] {
+            assert_eq!(path.matches("continue_absorbed()").count(), 1);
+        }
+        // A parked thread's return, any other stop while it runs its handler, a sibling's call
+        // that waits for that handler, and an exec that waits for a lost signal's call.
+        let (owner, exec) = owner.split_once("s.exec_waits(thread, &regs)?").unwrap();
         assert_eq!(owner.matches("continue_absorbed()").count(), 3);
+        assert_eq!(exec.matches("continue_absorbed()").count(), 1);
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            7,
-            "a handler's sibling, other notifications, gate, parked owner, a waiting call and \
-             other stops must resume through `continue_absorbed`, which keeps an open window's freeze"
+            10,
+            "a finished step, a handler's sibling, other notifications, a call beside an open one, gate, parked \
+             owner, a waiting call, a waiting exec and other stops must resume through \
+             `continue_absorbed`, which keeps an open window's freeze"
         );
         // The end of a handler's first step does too, unless no window can be open.
         assert_eq!(body.matches("run_handler()").count(), 1);

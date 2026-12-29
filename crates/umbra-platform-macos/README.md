@@ -1527,6 +1527,30 @@ handler in a routed run only. A run that is not routed is as before (#642).
 Another signal that a running thread takes during another thread's stop is still
 lost, as in a run without parked waits. For a parked thread see above.
 
+A loss that is found only at a later stop: the program has run since, so it can have
+installed another handler. The backend asks what is installed for `SIGCHLD` (address, flags
+and mask) after a wait is parked and before the process runs on, and again when it finds the
+loss. If the two are the same, it makes the call. If they differ, or one is missing, the run
+ends with the reason. One order stays unseen (#645, from source): the program installs
+another handler, the signal is lost, and the program puts the first handler back before the
+second question. The first handler then gets the call that natively went to the other one,
+and no message says so.
+
+An owed call beside another thread's open call: while one thread's traced call is in the
+kernel, the other threads stay held (#242). If one of them is owed a `SIGCHLD` call, the
+backend wakes that thread alone and its handler runs beside the open call, as natively. In
+three situations the handler call waits until the other thread's call returns (#646):
+
+- the owed thread has run since it lost the signal, and can block it by now;
+- the owed thread is in a wait for a child;
+- the open call starts, replaces or waits for a program.
+
+After one second the backend writes one notice for that owed call to the run's error output.
+It names the owed thread, the call and its thread, and the situation. The run goes on, and
+nothing more is written when the handler has run. If the other call returns only after the
+handler has run, the program waits for ever. While a handler runs beside an open call, a
+traced call of its own waits for that one too, with a notice of the same kind.
+
 **A pending `SIGCHLD` that the kernel drops.** When a wait collects the last
 child that the kernel counts, it also clears that thread's blocked, pending
 `SIGCHLD`. It does not count a child that still runs under its helper. The backend
