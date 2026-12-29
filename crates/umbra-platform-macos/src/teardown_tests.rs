@@ -4713,12 +4713,14 @@ pub(super) mod routed {
     fn routed_park_resume_look() {
         peer_case(|b, p| {
             for stopped in [false, true] {
-                actions(p);
-                packet(p, &context(4096));
                 packet(p, &context(4096));
                 b.sessions[0].stopped = stopped;
-                assert!(!b.sessions[0].held_sigwait().unwrap());
-                wire(p, "qfThreadInfo qsThreadInfo g;thread:7; g;thread:8;");
+                let limit = crate::clock::now() + STOP_BUDGET;
+                actions(p);
+                let given = b.sessions[0].unseen(Some(tid(8, 1)), limit, "c").unwrap();
+                wire(p, "g;thread:8; qfThreadInfo qsThreadInfo");
+                let given = given.expect("the same resume gives the signal");
+                assert!(given.contains("C14:8"), "{given}");
                 assert_eq!(b.sessions[0].stopped, stopped);
             }
         });
@@ -7175,21 +7177,22 @@ pub(super) mod routed {
         assert!(wrong.is_empty(), "{wrong:#?}");
         eprintln!("\nrouted: routed_park_used_or_woken verified");
     }
-    /// The SIGUSR1 handler of waiting thread 7 is about to begin, and a SIGCHLD stop was answered
-    /// with no signal before. Thread 7 sets the signal pending on itself again only if it had the
-    /// signal and its handler blocks it. Otherwise the call stays owed.
+    /// The SIGUSR1 handler of waiting thread 7 is about to begin, and SIGCHLD stops were answered
+    /// with no signal before. Each thread that had one is sent it again before the program goes
+    /// on, and no other thread is.
     #[test]
     fn routed_park_lost_before_handler() {
         let mut wrong = Vec::new();
-        for (loser, blocks, expected) in [
-            (Some(7), true, "pending again"),
-            (Some(7), false, "owed"),
-            (Some(8), true, "owed"),
-            (None, true, "none"),
+        for (losers, expected) in [
+            (vec![7], vec![7]),
+            (vec![8], vec![8]),
+            (vec![8, 7, 8], vec![7, 8]),
+            (vec![], vec![]),
         ] {
             let mut memory = vec![0u32; 4096];
             let at = memory.as_mut_ptr();
-            let mut seen = String::new();
+            let mut seen = Vec::new();
+            park::TOLD.with(|told| told.borrow_mut().clear());
             peer_case(|b, p| {
                 let owner = tid(7, 1);
                 let pc = readable_wait(b);
@@ -7202,7 +7205,7 @@ pub(super) mod routed {
                 // This process has a SIGCHLD handler.
                 s.id.0.native_id = (i32::MAX - 2) as u64;
                 s.scratch.push((at as u64 + 16, 4096, 0));
-                if let Some(thread) = loser {
+                for &thread in &losers {
                     s.owe(tid(thread, 1)).unwrap();
                 }
                 let regs = s.regs(owner).unwrap();
@@ -7217,28 +7220,28 @@ pub(super) mod routed {
                 else {
                     panic!("no question about the handler");
                 };
-                // The kernel's answer: the handler's mask and flags.
+                // The kernel's answer: the handler's flags.
                 // SAFETY: a zero `sigaction` is valid.
                 let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
                 action.sa_flags = libc::SA_RESTART;
-                action.sa_mask = u32::from(blocks) << (libc::SIGCHLD - 1);
                 // SAFETY: the question's answer has its place in `memory`.
                 unsafe { (*address as *mut libc::sigaction).write_volatile(action) };
-                let end = b.stop(0, "T05thread:7;".into(), false);
+                // Nothing is sent while the question is open.
+                assert!(park::TOLD.with(|told| told.borrow().is_empty()));
+                b.stop(0, "T05thread:7;".into(), false).unwrap();
                 let s = &b.sessions[0];
-                let window = s.pending.get(&owner).map(|w| &w.kind);
-                seen = match (end, window) {
-                    (Err(e), _) => e.to_string(),
-                    (Ok(()), Some(ReturnKind::HandlerPort { .. })) => "pending again".into(),
-                    (Ok(()), Some(_)) => "another question".into(),
-                    (Ok(()), None) if s.news.notice == park::Notice::Lost => "owed".into(),
-                    (Ok(()), None) => "none".into(),
-                };
+                assert!(s.pending.is_empty());
+                assert_eq!(
+                    s.news.notice == park::Notice::Sent,
+                    !losers.is_empty(),
+                    "{losers:?}"
+                );
+                seen = park::TOLD.with(|told| told.borrow().clone());
                 b.sessions[0].rsp.test_close();
                 replies.join().unwrap();
             });
             if seen != expected {
-                wrong.push(format!("{loser:?} {blocks}: {seen}, not {expected}"));
+                wrong.push(format!("{losers:?}: {seen:?}, not {expected:?}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

@@ -10879,10 +10879,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // still match 7f1f47eb.
     // How long the evidence of a child's end stays valid, and the check for an older request
     // before k, are in the return, stop and teardown paths. All three match a69441be.
-    // So are the two windows that set a lost SIGCHLD pending at a handler's start.
+    // So are the changes that give a lost SIGCHLD back to its own thread, with one check
+    // before an exec.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("f4194f8ac580a965e7f61f825e1189082b099511fba1669492167fb6251a19b2"),
+        Some("65ed0c4397f6ca7121aac45d40133f70dbcbfee5cc5a7fb5f96722b5fdae37e6"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
