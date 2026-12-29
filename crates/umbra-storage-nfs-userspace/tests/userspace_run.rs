@@ -21054,6 +21054,26 @@ fn routed_waits_one_needs() {
 fn routed_waits_one_needs_alt() {
     needs_held("one_needs_alt");
 }
+/// A thread took a SIGCHLD that a resume dropped, and it cannot get the signal again as it did
+/// natively. The run ends and says why.
+#[cfg(feature = "test-routed-park")]
+macro_rules! lost_ends {
+    ($($name:ident: $case:literal, $reason:literal;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            run_ends($case, &["call_entry ended=1", $reason]);
+            eprintln!("\nrouted: {} verified", stringify!($name));
+        }
+    )*};
+}
+#[cfg(feature = "test-routed-park")]
+lost_ends! {
+    routed_waits_lost_sigwait: "lost_sigwait", "began a sigwait before its lost SIGCHLD could be sent again";
+    routed_waits_lost_ended: "lost_ended", "ended before its lost SIGCHLD could be sent again";
+    routed_waits_lost_exit: "lost_exit", "the program ended before a lost SIGCHLD could be sent again";
+    routed_waits_lost_exec: "lost_exec", "an exec came before a lost SIGCHLD could be sent again";
+}
 /// The run gives no answer and says why. Returns what it printed.
 #[cfg(feature = "test-routed-park")]
 fn run_ends(case: &str, reasons: &[&str]) -> String {
@@ -21218,6 +21238,13 @@ waits_tests! {
     routed_waits_inner_wait: "inner_wait", Some("signal 30 woken");
     routed_waits_inner_open: "inner_open", Some("handler open notice=");
     routed_waits_inner_open_eintr: "inner_open_eintr", Some("handler open notice=");
+    routed_waits_unseen_call: "unseen_call", Some("call_return ended=1");
+    routed_waits_unseen_sigwait: "unseen_sigwait", Some("call_return ended=1");
+    routed_waits_lost_unseen: "lost_unseen", Some("call_entry ended=1");
+    routed_waits_lost_beside_wait: "lost_beside_wait", Some("call_entry ended=1");
+    routed_waits_lost_beside_blocked: "lost_beside_blocked", Some("call_entry ended=1");
+    routed_waits_lost_all_parked: "lost_all_parked", Some("call_entry ended=1");
+    routed_waits_kept_second: "kept_second", None;
     routed_notice_merged: "notice_merged", Some("call_return ended=2");
     routed_notice_call_return: "notice_call_return", Some("call_return ended=1");
     routed_notice_call_entry: "notice_call_entry", Some("call_entry ended=1");

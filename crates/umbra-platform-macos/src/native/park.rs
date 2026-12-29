@@ -3108,6 +3108,7 @@ impl Session {
         #[cfg(feature = "test-park-order")]
         {
             waits::sent();
+            waits::looked(self);
             eprintln!("routed: notice sent");
         }
         Ok(())
@@ -4427,11 +4428,25 @@ pub(super) mod waits {
             // The program maps the page itself, so it can be missing at first.
             return Ok(s.task.read(ASLEEP, &mut word).is_err() || word == [0; 4]);
         }
+        if test("lost_all_parked") {
+            return Ok(s.parked.len() < 2);
+        }
+        if test("lost_exit") || test("lost_exec") {
+            return Ok(true);
+        }
+        if lost_case() && !test("lost_beside_wait") {
+            let mut word = [0; 4];
+            return Ok(s.task.read(ASLEEP, &mut word).is_err() || word == [0; 4]);
+        }
         Ok(test("mixed_late") && s.parked.len() < 2)
+    }
+    /// The `lost_*` cases: a call drops the signal of a thread that is not the first one.
+    fn lost_case() -> bool {
+        std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("lost_"))
     }
     /// A look decided whether to send.
     pub(crate) fn looked(s: &Session) {
-        if selected() && (test("sigwait_late") || test("sigwait_late_changed")) {
+        if selected() && (test("sigwait_late") || test("sigwait_late_changed") || lost_case()) {
             put(s, LOOKED, 1);
         }
     }
@@ -4704,7 +4719,16 @@ pub(super) mod waits {
         if !selected() || index != 0 || HELD.load(SeqCst) {
             return Ok(());
         }
-        let ends = match (at, std::env::var("UMBRA_PARK_TEST").as_deref()) {
+        let name = std::env::var("UMBRA_PARK_TEST");
+        // These lose the signal of the thread that makes the call. It can take that one only
+        // once it runs, so the kernel has to have sent it before: the child is handed back.
+        let itself = matches!(
+            name.as_deref(),
+            Ok("lost_beside_wait" | "lost_beside_blocked" | "lost_all_parked")
+        );
+        let ends = match (at, name.as_deref()) {
+            ("call_entry", Ok(name)) if name.starts_with("lost_") => 1,
+            ("call_return", Ok("unseen_call" | "unseen_sigwait")) => 1,
             ("call_entry", Ok("notice_call_entry"))
             | ("call_return", Ok("notice_call_return" | "sigwait_late" | "sigwait_late_changed"))
             | ("wait_return", Ok("late_child" | "return_waiting")) => 1,
@@ -4726,7 +4750,16 @@ pub(super) mod waits {
         sessions[index].write(PAGE, &1i32.to_le_bytes())?;
         // A call loses the signal only if a thread takes it before the resume.
         let parent = sessions[index].id.0.native_id as i32;
-        let took = |at: &str| at == "wait_return" || taken(parent) == Some(libc::SIGCHLD);
+        let child = sessions[1].id.0.native_id as i32;
+        let back = || matches!(lookup(child), Lookup::Found { ppid, .. } if ppid == parent);
+        let took = |at: &str| {
+            at == "wait_return"
+                || if itself {
+                    back()
+                } else {
+                    taken(parent) == Some(libc::SIGCHLD)
+                }
+        };
         let limit = Instant::now() + LIMIT;
         while ended(sessions, index) < ends || !took(at) {
             if Instant::now() > limit {

@@ -429,6 +429,56 @@ static void *two_waits(void *arg) {
     mask_child(SIG_BLOCK); waiter(arg); atomic_store(&PAGE->answered, 1); return waiter((struct slot *)arg + 1);
 }
 
+// The `lost_*` cases: a stop is answered with no signal, and that drops the SIGCHLD which one thread took. Its call then comes
+// again. That thread blocks SIGCHLD before the platform sends it, as every other thread does, and unblocks it later.
+static pthread_t loser_; static atomic_int on_it, elsewhere, woken_;
+static void on_lost(int s, siginfo_t *i, void *c) { atomic_fetch_add(pthread_equal(pthread_self(), loser_) ? &on_it : &elsewhere, 1); on_child(s, i, c); }
+static void on_wake(int s) { (void)s; atomic_store(&woken_, 1); }
+static void say_lost(void) { say("routed: waits calls on its thread=%d on others=%d\n", atomic_load(&on_it), atomic_load(&elsewhere)); }
+// Its call natively came at the end of child 1. Routed it may come only now.
+static void blocks_late(void) {
+    if (!routed) UNTIL(atomic_load(&on_it));
+    mask_child(SIG_BLOCK); atomic_store(&PAGE->asleep, 1); if (routed) UNTIL(atomic_load(&PAGE->looked)); mask_child(SIG_UNBLOCK); say_lost();
+}
+// The thread sleeps while another thread's call loses its signal, so nothing reports it.
+static void *sleeps_lost(void *c) {
+    sigset_t m, open; sigemptyset(&m); sigaddset(&m, SIGUSR2); CHECK(!pthread_sigmask(SIG_BLOCK, &m, NULL)); mask_child(SIG_UNBLOCK);
+    CHECK(!pthread_sigmask(SIG_BLOCK, NULL, &open)); sigdelset(&open, SIGUSR2);
+    atomic_store(&PAGE->slot[3].port, (int)pthread_mach_thread_np(pthread_self()));
+    while (!atomic_load(&woken_)) sigsuspend(&open);
+    if (!strcmp(c, "lost_ended")) return c;
+    if (!strncmp(c, "unseen_", 7)) {
+        // The call came before this thread ran on. A later end meets it in sigwait, which returns the signal.
+        say_lost(); if (!strcmp(c, "unseen_sigwait")) { int g = 0; atomic_store(&woken_, 2); CHECK(!sigwait(set_, &g)); say("routed: waits returned=%d\n", g == SIGCHLD); say_lost(); } else go(1);
+        collect(0); collect(1); say("routed: waits case=%s left=none\n", (char *)c); leave(0);
+    }
+    if (!strcmp(c, "lost_sigwait")) { int g; atomic_store(&woken_, 2); for (;;) sigwait(set_, &g); }
+    blocks_late(); go(1); collect(0); collect(1); say("routed: waits case=%s left=none\n", (char *)c); leave(0); return c;
+}
+static void *call_loses(void *c) {
+    UNTIL(atomic_load(&PAGE->slot[3].port)); kernel_sleep(PAGE->slot[3].port); if (!routed) atomic_store(&PAGE->held, 1);
+    CHECK(close(MARK) == -1 && errno == EBADF); UNTIL(ended(kid[0]));
+    if (!strcmp(c, "lost_exit")) _exit(0);
+    if (!strcmp(c, "lost_exec")) { execl("/usr/bin/true", "true", NULL); CHECK(0); }
+    if (!routed) UNTIL(atomic_load(&on_it));
+    CHECK(!pthread_kill(loser_, SIGUSR2));
+    if (!strcmp(c, "lost_ended")) { CHECK(!pthread_join(loser_, NULL)); atomic_store(&PAGE->asleep, 1); }
+    if (!strcmp(c, "unseen_sigwait")) { UNTIL(atomic_load(&woken_) == 2); kernel_sleep(PAGE->slot[3].port); go(1); }
+    if (!strcmp(c, "lost_sigwait")) { UNTIL(atomic_load(&woken_) == 2); kernel_sleep(PAGE->slot[3].port); atomic_store(&PAGE->asleep, 1); }
+    for (;;) pause();
+}
+// The thread loses its signal in its own call.
+static atomic_int open_;
+static void *loses_own(void *c) {
+    mask_child(SIG_UNBLOCK); UNTIL(atomic_load(&open_)); if (!routed) { atomic_store(&PAGE->held, 1); UNTIL(atomic_load(&on_it)); }
+    CHECK(close(MARK) == -1 && errno == EBADF); UNTIL(ended(kid[0]));
+    if (!strcmp(c, "lost_beside_wait")) { traced(3); UNTIL(atomic_load(&calls)); say_lost(); mask_child(SIG_BLOCK); return c; }
+    if (strcmp(c, "lost_all_parked")) { blocks_late(); return c; }
+    mask_child(SIG_BLOCK); waiter(&PAGE->slot[1]); mask_child(SIG_UNBLOCK); traced(3); say_lost(); shown(&PAGE->slot[1]); go(2); return c;
+}
+static void *collects_pending(void *p) {
+    CHECK(!pthread_kill(pthread_self(), SIGCHLD)); end(0); collect(0); say("routed: waits pending=%d\n", pending()); mask_child(SIG_UNBLOCK); traced(3); say_lost(); return p;
+}
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     mode = argv[1]; routed = !strcmp(mode, "routed"); const char *c = argv[2];
@@ -883,6 +933,34 @@ int main(int argc, char **argv) {
         mask_child(SIG_BLOCK); CHECK(!pthread_create(&z, NULL, notice_call, argv[2]));
         while (semaphore_wait(rest) != KERN_SUCCESS) ;
         taker(NULL);
+    } else if (IS("lost_unseen") || IS("lost_sigwait") || IS("lost_ended") || IS("lost_exit") || IS("lost_exec") || !strncmp(c, "unseen_", 7)) {
+        start(11, 0, 1); start(12, 0, 0); install(on_lost, 0); signal(SIGUSR2, on_wake); take_set(); mask_child(SIG_BLOCK);
+        CHECK(!pthread_create(&loser_, NULL, sleeps_lost, argv[2])); CHECK(!pthread_create(&z, NULL, call_loses, argv[2]));
+        for (;;) semaphore_wait(rest);
+    } else if (IS("lost_beside_wait") || IS("lost_beside_blocked") || IS("lost_all_parked")) {
+        // Beside a waiting thread that does not block SIGCHLD, or one that does. The thread that loses its signal is the
+        // older one, so the kernel chooses it. "all_parked": every thread waits when the call is sent.
+        int all = IS("lost_all_parked"), blocked = all || IS("lost_beside_blocked");
+        start(11, 0, 1); start(12, 0, 0); start(13, 0, 0); install(on_lost, 0); mask_child(SIG_BLOCK);
+        pid_t releaser = 0;
+        if (all) {
+            releaser = fork(); CHECK(releaser >= 0);
+            if (!releaser) { for (int i = 0; i < 2; i++) CHILD_UNTIL(atomic_load(routed ? &PAGE->slot[i].saved : &PAGE->slot[i].port)); if (routed) CHILD_UNTIL(atomic_load(&PAGE->looked)); go(1); _exit(0); }
+        }
+        PAGE->slot[1].want = kid[1]; CHECK(!pthread_create(&loser_, NULL, loses_own, argv[2]));
+        if (all) {
+            atomic_store(&open_, 1); PAGE->slot[0].want = kid[2]; waiter(&PAGE->slot[0]); CHECK(!pthread_join(loser_, NULL)); shown(&PAGE->slot[0]);
+            int st; CHECK(waitpid(releaser, &st, 0) == releaser && !st); collect(0);
+        } else {
+            if (!blocked) mask_child(SIG_UNBLOCK); t[0] = park(0, kid[2]); mask_child(SIG_BLOCK);
+            atomic_store(&open_, 1); CHECK(!pthread_join(loser_, NULL)); go(2); answer(t[0], 0);
+            if (IS("lost_beside_wait")) { UNTIL(atomic_load(&elsewhere)); say_lost(); }
+            go(1); collect(0); collect(1);
+        }
+    } else if (IS("kept_second")) {
+        // A SIGCHLD that the program sent to its second thread stays pending there when that thread collects the only ended child.
+        start(11, 0, 0); start(12, 0, 0); install(on_lost, 0); mask_child(SIG_BLOCK);
+        CHECK(!pthread_create(&loser_, NULL, collects_pending, NULL)); CHECK(!pthread_join(loser_, NULL)); go(1); collect(1);
     } else if (IS("installed_late")) {
         start(11, 0, 0); end(0); install(on_child, 0); traced(3); collect(0); traced(3); show_calls();
     } else return 2;
