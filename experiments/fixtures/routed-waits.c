@@ -68,9 +68,10 @@ static const char *ended_as(int st) {
     return b;
 }
 static void note(siginfo_t *i) {
-    int n = atomic_load(&calls);
+    // Two threads can be in their handlers at once, so each call takes a place of its own and is counted when it is written.
+    static atomic_int place; int n = atomic_fetch_add(&place, 1);
     if (n < 32) call_[n] = (struct call){i->si_pid, i->si_code, i->si_status};
-    atomic_store(&calls, n + 1); atomic_fetch_add(&PAGE->called, 1);
+    atomic_fetch_add(&calls, 1); atomic_fetch_add(&PAGE->called, 1);
 }
 static void on_child(int s, siginfo_t *i, void *c) { (void)s; (void)c; note(i); }
 static void traced(int n);
