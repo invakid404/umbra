@@ -59,6 +59,7 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             rsp,
             twin: PathBuf::new(),
             interposer: None,
+            sigwait: None,
             channel: None,
             spawn: None,
             replaced: false,
@@ -4663,7 +4664,7 @@ pub(super) mod routed {
             // Every call that waits has a reason, whoever took the signal.
             let why = |s: &Session, whole, took: &[_], signal| {
                 let waits = s.waits_behind(caller, whole, took, signal);
-                waits.into_iter().map(|w| w.1).collect::<Vec<_>>()
+                waits.into_iter().map(|w| w.2).collect::<Vec<_>>()
             };
             let unclear = "it or another held thread took the signal, and Umbra cannot tell which";
             let unseen = "it took the signal, and no stop showed that";
@@ -4696,6 +4697,45 @@ pub(super) mod routed {
             );
         });
         eprintln!("\nrouted: routed_park_beside_call verified");
+    }
+    /// Two calls that one thread is owed wait behind another thread's open call. Each has its own
+    /// notice after a second, once.
+    #[test]
+    fn routed_park_notice_each() {
+        let start = Instant::now();
+        let result = std::panic::catch_unwind(|| {
+            peer_case(|b, _| {
+                returning(b);
+                let (caller, owed) = (tid(7, 1), tid(8, 1));
+                let s = &mut b.sessions[0];
+                s.pending.get_mut(&caller).unwrap().kind = ReturnKind::Syscall;
+                let due = |s: &mut Session, after: Duration| {
+                    at_time(start + after);
+                    let waits = s.waits_behind(caller, None, &[], false);
+                    s.due_notices(caller, waits).len()
+                };
+                s.lose(owed).unwrap();
+                assert_eq!(due(s, Duration::ZERO), 0);
+                // It runs on and loses another one. That is a call of its own.
+                s.gives("c").unwrap();
+                s.lose(owed).unwrap();
+                let half = Duration::from_millis(500);
+                let seen = [half, 2 * half, 3 * half, 6 * half].map(|after| due(s, after));
+                assert_eq!(seen, [0, 1, 1, 0]);
+            })
+        });
+        crate::clock::SCRIPT.set(None);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        eprintln!("\nrouted: routed_park_notice_each verified");
+    }
+    /// This system has the stubs on which the check points for `sigwait` go.
+    #[test]
+    fn routed_park_sigwait_stubs() {
+        let found = park::SigwaitStubs::find().found();
+        assert!(found.as_ref().is_ok_and(|n| *n >= 1), "{found:?}");
+        eprintln!("\nrouted: routed_park_sigwait_stubs verified");
     }
     #[test]
     fn routed_park_handler_stop() {

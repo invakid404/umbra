@@ -1121,6 +1121,8 @@ struct LiveSession {
     breaks: crate::ownership::Owned<BTreeMap<u64, Breakpoint>>,
     /// The process stopped for `exec`, and `breaks` still names the old image's breakpoints.
     replaced: bool,
+    /// The check points on `sigwait`, once the image is installed.
+    sigwait: Option<park::SigwaitStubs>,
     /// Open return windows, keyed by the thread inside each one.
     ///
     /// **At most one is ever open, and the freeze is what makes that true** --
@@ -1243,6 +1245,7 @@ impl LiveSession {
             twin,
             breaks: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "breaks"),
             replaced: false,
+            sigwait: None,
             pending: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "pending"),
             parked: BTreeMap::new(),
             frame: None,
@@ -2116,11 +2119,14 @@ impl Session {
     }
     fn go(&mut self, packet: &str) -> Result<()> {
         self.back_from_aside();
+        self.watch_sigwait()?;
         self.send_stopped()?;
         let first = self.before_resume(packet)?;
         let packet = first.as_deref().unwrap_or(packet);
         let before = self.before_own_code(packet)?;
         let packet = before.as_deref().unwrap_or(packet);
+        // The resume itself can have lost a signal, or have opened a window.
+        self.watch_sigwait()?;
         self.gives(packet)?;
         let (window, handler) = (self.window_open(), self.handler_open());
         let live = self.live.as_mut().unwrap();
@@ -2147,6 +2153,9 @@ impl Session {
 
     /// Resume runnable threads when no return window is open.
     fn continue_run(&mut self) -> Result<()> {
+        if self.call_goes_on() {
+            return self.continue_absorbed();
+        }
         if self
             .pending
             .keys()
@@ -2245,6 +2254,9 @@ impl Session {
     /// the signal, the entry is armed again before it runs its handler, so its own
     /// calls still stop there. #646 names when it has to wait instead.
     fn continue_thread(&mut self, thread: ThreadId) -> Result<()> {
+        if self.asks_first(thread)? {
+            return Ok(());
+        }
         self.returned_syscall = None;
         self.stopped = false;
         #[cfg(feature = "test-park-order")]
@@ -2275,8 +2287,9 @@ impl Session {
     /// only unparked siblings. Without parked waiters it sends a bare `c`.
     ///
     /// **`values().next()` is well-defined because at most one window is open,
-    /// and it is the freeze that makes that true.** A window freezes every
-    /// sibling, so no other thread is running to reach `return_stop` and open a
+    /// and it is the freeze that makes that true.** A window holds every
+    /// sibling except the threads that `beside_call` admits, and those stop at their
+    /// next traced entry. So no other thread reaches `return_stop` to open a
     /// second. `return_stop` asserts the property as a tripwire over that
     /// reasoning -- it does not create it, and an earlier revision of this
     /// comment credited the assertion with establishing it, which was wrong.
@@ -2461,8 +2474,9 @@ impl Session {
         // establish that -- two windows on two *different* threads pass it
         // untouched, and that is exactly the state that would make the pick
         // ambiguous. What establishes it is the **freeze**: the thread resumed at
-        // the end of this function is the only one running, so nothing is left to
-        // reach `return_stop` and open a second window. The owner itself
+        // the end of this function is the only one running, except the threads that
+        // `beside_call` admits, which stop at their next traced entry. So nothing is
+        // left to reach `return_stop` and open a second window. The owner itself
         // can run a SIGCHLD handler. The stop path either refuses that
         // handler's own call before dispatching it, or first takes the
         // owner's window aside into `handler_call`, so this one stays the
@@ -2641,6 +2655,7 @@ impl Session {
                 self.breakpoint(site, false)?;
             }
         }
+        self.sigwait = Some(park::SigwaitStubs::find());
         let main = main_image_base(&self.loaded_images()?)?;
         let scan_deadline = self.rsp.request_deadline()?;
         self.install_image(main, scan_deadline, false)?;
@@ -6300,7 +6315,8 @@ impl MacosTraceBackend {
             // single z0 that retires an entry site would decrement without
             // restoring the instruction and the tracee would re-trap forever.
             // Release every address this session still owns first.
-            for address in s.breaks.keys().copied().collect::<Vec<_>>() {
+            let watched = s.sigwait.take().map_or(vec![], |w| w.armed());
+            for address in s.breaks.keys().copied().chain(watched).collect::<Vec<_>>() {
                 // The new image need not map an address the old one did. A
                 // refused release is not fatal: it means the registration is
                 // already gone, which is the state being asked for.
@@ -6455,6 +6471,11 @@ impl MacosTraceBackend {
                 if own && signal == libc::SIGTRAP {
                     return self.sessions[index].run_handler();
                 }
+            }
+        }
+        if self.routed_group && signal == libc::SIGTRAP {
+            if let Some(number) = self.sessions[index].at_sigwait(pc) {
+                return self.sessions[index].sigwait_comes(thread, number, regs);
             }
         }
         if self.routed_group && signal == libc::SIGCHLD && self.sessions[index].in_sigwait(&regs)? {
@@ -9382,10 +9403,12 @@ impl TraceBackend for MacosTraceBackend {
                     token.signal, command.thread.0.native_id
                 ),
             };
+            s.watch_sigwait()?;
             s.send_stopped()?;
             if s.before_resume(&then)?.is_some() {
                 return Err(unsupported("park: two signals at one resume"));
             }
+            s.watch_sigwait()?;
             let step = s.steps_first(command.thread, token.signal);
             let (specific, then) = match step {
                 Some(step) => (Some(step.clone()), step),
@@ -10761,6 +10784,7 @@ mod tests {
                         "breaks",
                     ),
                     replaced: false,
+                    sigwait: None,
                     pending: crate::ownership::Owned::new(
                         BTreeMap::new(),
                         later_id.0.native_id,
