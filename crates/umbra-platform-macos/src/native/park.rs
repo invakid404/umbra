@@ -4106,6 +4106,8 @@ impl Session {
             self.news.sigwait_since.remove(&thread);
             set_call(&mut regs, number)?;
             self.set_regs(thread, &regs)?;
+            #[cfg(feature = "test-park-order")]
+            waits::set_changes(self, given);
             return self.continue_absorbed();
         }
         let (id, pid) = (thread.0.native_id, self.id.0.native_id);
@@ -5841,6 +5843,29 @@ pub(super) mod waits {
         }
     }
 
+    /// A thread goes on from its check point with a set at `given` in which no `SIGCHLD` was seen.
+    /// In place of another thread of the program, which could do the same before the call begins,
+    /// this puts a set with `SIGCHLD` there (`lost_taken_set`), or lets a page with such a set be
+    /// read (`lost_taken_unreadable`).
+    pub(crate) fn set_changes(s: &Session, given: u64) {
+        use mach2::vm_prot::{VM_PROT_READ, VM_PROT_WRITE};
+        if !selected() || !(test("lost_taken_set") || test("lost_taken_unreadable")) {
+            return;
+        }
+        if test("lost_taken_unreadable") {
+            // SAFETY: the live task of this backend's own tracee; Mach checks the range.
+            let rc = unsafe {
+                mach2::vm::mach_vm_protect(s.task.0, given, 4, 0, VM_PROT_READ | VM_PROT_WRITE)
+            };
+            assert_eq!(rc, 0);
+        } else {
+            put(s, given, CHILD as i32);
+        }
+        let mut now = [0; 4];
+        s.task.read(given, &mut now).unwrap();
+        assert_eq!(u32::from_ne_bytes(now), CHILD);
+        eprintln!("routed: check point sigwait set changed");
+    }
     /// A thread is held at its `sigwait`. The `sigwait_late` cases go on only then.
     pub(crate) fn at_sigwait(s: &Session) {
         eprintln!("routed: check point sigwait waits");

@@ -534,6 +534,26 @@ static void rests(void) { for (;;) semaphore_wait(rest); }  // a debugger can en
 static void takes_direct(void) { int g = 0; CHECK(!syscall(SYS___sigwait, set_, &g) && g == SIGCHLD); }
 #pragma clang diagnostic pop
 static void takes_it(int n) { int g = 0, r; sigset_t m; sigemptyset(&m); sigaddset(&m, n); r = sigwait(&m, &g); say("routed: waits sigwait=%d signal=%d\n", r, g); }
+// Umbra looks at the set and sees no SIGCHLD in it. Then, before the kernel has the set, one with SIGCHLD is there. "unreadable": at the
+// look the page cannot be read. Natively nothing changes: the call begins with the set as it was.
+static void takes_shown(void) {
+    int g = 0, r;
+    if (!strcmp(case_, "lost_taken_set")) { sigemptyset(set_); sigaddset(set_, SIGUSR1); } else CHECK(!mprotect(set_, 16384, PROT_NONE));
+    r = sigwait(set_, &g); say("routed: waits sigwait=%d signal=%d\n", r, g);
+}
+// "inside": a handler returns to the library's own system call, with the registers of a thread that it interrupted right before that call.
+// The place of that call is looked up at the start: an armed check point hides the instruction.
+static int inside_; static const uint32_t *svc_;
+__attribute__((constructor)) static void finds_svc(void) { svc_ = dlsym(RTLD_DEFAULT, "__sigwait"); while (svc_ && *svc_ != 0xd4001001) svc_++; }
+static void on_inside(int s, siginfo_t *i, void *c) {
+    (void)s; (void)i; if (!svc_) _exit(93);
+    __typeof__(((ucontext_t *)c)->uc_mcontext->__ss) *r = &((ucontext_t *)c)->uc_mcontext->__ss;
+    r->__x[16] = SYS___sigwait; r->__x[0] = (uint64_t)set_; r->__x[1] = (uint64_t)&inside_; r->__pc = (uint64_t)svc_;
+}
+static void takes_inside(void) {
+    struct sigaction a = {.sa_sigaction = on_inside, .sa_flags = SA_SIGINFO}; CHECK(!sigaction(SIGUSR1, &a, NULL));
+    int r = pthread_kill(pthread_self(), SIGUSR1); say("routed: waits sigwait=%d signal=%d\n", r, inside_);
+}
 static void *loses_first(void *p) {
     opens(); atomic_store(&PAGE->slot[3].port, (int)pthread_mach_thread_np(pthread_self()));
     if (!strcmp(case_, "two_signals_usr1")) {  // its call comes before it goes on
@@ -648,10 +668,11 @@ static void *makes_calls(void *p) {
         takes_it(SIGCHLD); say_lost(); show_calls(); collect(0); collect(1); ends_case();
     }
     if (strcmp(case_, "lost_own_sent")) wakes();
-    if (!strcmp(case_, "lost_taken_blocked") || !strcmp(case_, "lost_taken_usr1")) {
-        UNTIL(atomic_load(&open_) == 2); int n = strstr(case_, "usr1") ? SIGUSR1 : SIGCHLD;
-        if (n == SIGUSR1) { block(SIG_BLOCK, n); CHECK(!pthread_kill(pthread_self(), n)); }
-        takes_it(n); atomic_store(&open_, 3);
+    if (!strncmp(case_, "lost_taken_", 11) && strcmp(case_, "lost_taken_own")) {
+        UNTIL(atomic_load(&open_) == 2); int set = !strcmp(case_, "lost_taken_set"), n = set || strstr(case_, "usr1") ? SIGUSR1 : SIGCHLD;
+        if (n == SIGUSR1) { block(SIG_BLOCK, n); CHECK(!pthread_kill(pthread_self(), n)); }  // only the set without SIGCHLD takes this one
+        if (set || strstr(case_, "unreadable")) takes_shown(); else if (strstr(case_, "inside")) takes_inside(); else takes_it(n);
+        atomic_store(&open_, 3);
     }
     if (!strcmp(case_, "lost_exec_blocked")) { UNTIL(atomic_load(&open_)); execl("/usr/bin/true", "true", NULL); CHECK(0); }
     if (!strcmp(case_, "lost_exit_blocked")) { UNTIL(atomic_load(&open_) == 2); _exit(0); }

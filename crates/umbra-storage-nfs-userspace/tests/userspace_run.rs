@@ -21098,6 +21098,7 @@ lost_ends! {
     routed_waits_lost_sent_sigwait: "lost_sent_sigwait", "the program ended before the handler call for a lost SIGCHLD";
     routed_waits_lost_taken_own: "lost_taken_own", "sigwait would take the signal that was sent again";
     routed_waits_lost_taken_blocked: "lost_taken_blocked", "that thread blocks the signal";
+    routed_waits_lost_taken_inside: "lost_taken_inside", "that thread blocks the signal";
     routed_waits_lost_removed: "lost_removed", "the program removed its handler before a lost SIGCHLD could be sent again";
     routed_waits_lost_replaced: "lost_replaced", "another handler is installed than when the SIGCHLD was lost";
     routed_waits_mixed_changed: "mixed_changed", "another handler is installed than when the SIGCHLD was lost";
@@ -21297,6 +21298,8 @@ waits_tests! {
     routed_waits_lost_twice_behind: "lost_twice_behind", Some("behind told");
     routed_waits_lost_taken_waits: "lost_taken_waits", Some("sigwait waits");
     routed_waits_lost_taken_usr1: "lost_taken_usr1", None;
+    routed_waits_lost_taken_set: "lost_taken_set", Some("sigwait set changed");
+    routed_waits_lost_taken_unreadable: "lost_taken_unreadable", Some("sigwait set changed");
     routed_waits_lost_own_sent: "lost_own_sent", Some("signal 20 own");
     routed_waits_lost_two: "lost_two", Some("signal 20 own");
     routed_waits_two_signals_held_usr1: "two_signals_held_usr1", Some("signal 30 held");
