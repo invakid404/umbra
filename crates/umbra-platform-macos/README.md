@@ -1582,23 +1582,45 @@ lost, as in a run without parked waits. For a parked thread see above.
 also one that is pending on another thread alone, and it stops nobody for that. So `sigwait`
 could take the signal that was sent again, and the backend would send it once more. Therefore
 it sets a check point on the system call itself (`svc`) in each of the library's `sigwait`
-stubs before the first resume after a loss, which is before any send, and removes it when no
-call is owed any more. Every way to that instruction meets it, also the return of a signal
-handler that interrupted the stub (`routed_waits_lost_taken_inside`). A call that may go on is
-made from the `svc` of the library's `sigsuspend` stub, which does the same afterwards, so the
-check point stays for every other thread. It is also off during a `fork`, because the child
-copies the memory. If the backend cannot find the stubs, or does not recognize the instructions
-of one, the run ends when the check point is to be set, even before any `sigwait`.
+stubs before the first resume after a loss, which is before any send. It removes it when no
+call is owed any more and each thread that waited there has gone on. Every way to that
+instruction meets it, also the return of a signal handler that interrupted the stub. In
+`routed_waits_lost_taken_inside` the test sets the handler's saved PC and argument and syscall
+registers to model a return to the stub's `svc`. A call that may go on is made from the `svc`
+of the library's `sigsuspend` stub, which does the same afterwards, so the check point stays for
+every other thread. It is also off during a `fork`, because the child copies the memory. If the
+backend cannot find the stubs, or does not recognize the instructions of one, the run ends when
+the check point is to be set, even before any `sigwait`.
 
 The kernel copies the set only when the call begins, and other threads can change it until
-then. So every call that comes to the check point gets the set as the backend saw it: a copy in
-the program's scratch memory, one for each different set, which the backend never changes. If
-the set cannot be read, the call gets an address that no program can have, and fails as it
-would have failed at that moment. Then (the rules without a test named here are from source):
+then. So a call that goes on gets the set as the backend saw it, in a copy in the program's
+scratch memory. Each thread that ever goes on has one place of 16 bytes there, and the copy is
+written new for each call: the program could have changed an earlier one. A set that the kernel
+would refuse at that moment never comes to the kernel. The backend gives the thread the kernel's
+answer: `EINVAL` for a null pointer and for a set with no signal to wait for, `EFAULT` for one
+that cannot be read.
+
+The program must not find these values. A handler could keep the pointer and write through it
+later. So a thread that is held at the check point keeps its own registers, and the backend
+keeps its set. One that went on gets its own pointer and place back at the next stop of the
+process, whichever thread stops: before its call, inside it, after it, or while the stub of a
+failed call stores the error. A traced thread stops for each signal before the kernel makes the
+frame of the handler. So the handler finds what it would find natively
+(`routed_waits_lost_taken_kept`, `routed_waits_lost_taken_early`,
+`routed_waits_lost_taken_waits_seen`), and a call that begins again comes to the check point.
+
+**Limit.** Until that stop the thread's registers hold the address of the copy and a place in the
+other stub. Another thread or process that reads them in that time, or a crash report, sees
+these values, and with the address such a reader could change the copy before the kernel has
+read it. The backend cannot hide its own values from an outside reader of a stopped or sleeping
+thread without a separate mechanism. After a stop the same look gives the native values, also
+while the thread sleeps in the call (`routed_waits_lost_taken_asleep`).
+
+Then (the rules without a test named here are from source):
 
 - A `sigwait` without `SIGCHLD` in its set goes on, as natively
-  (`routed_waits_lost_taken_usr1`, `routed_waits_lost_taken_set`). So does one whose set cannot
-  be read (`routed_waits_lost_taken_unreadable`).
+  (`routed_waits_lost_taken_usr1`, `routed_waits_lost_taken_set`). One whose set cannot be
+  read is refused (`routed_waits_lost_taken_unreadable`).
 - If the owed thread itself comes there, the run ends at once.
 - Another thread normally waits there until no call is owed. Then its `sigwait` goes on.
 - If that thread owns the open return window, the run ends at once. Beside another thread's
