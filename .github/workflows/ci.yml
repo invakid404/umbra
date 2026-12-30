@@ -741,7 +741,9 @@ jobs:
     if: ${{ !cancelled() && needs.self-hosted-plan.outputs.run != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     # This runner must provide debugger permission and an existing NFSv4 mount.
     runs-on: [self-hosted, macOS, ARM64, umbra-integration]
-    timeout-minutes: 15
+    # Two green runs took 899 s, one of them without the change for #603, and one was
+    # stopped at 15 minutes (#644).
+    timeout-minutes: 20
     env:
       UMBRA_INTEGRATION_REQUIRED: "1"
       # Opt out of nfs_fixture_matrix in CI. The live-NFSv4-mount end-to-end
@@ -1437,7 +1439,7 @@ jobs:
     # A red Proof 1 test run no longer stops the test steps after it, so a red
     # job can run every step; 40 minutes ended one in Proof 7 (#439).
     # A green run took 37 min 5 s with #629 and 104 of the test calls that #603
-    # adds. One with 174 of the 197 took 58 min 18 s, with one failed test (#599).
+    # adds. One with 174 of the 245 took 58 min 18 s, with one failed test (#599).
     # The rest of the 90 is for a slower machine. Before #629, one #621 run hit 60 minutes;
     # another on that commit took 53 min 42 s (#626).
     timeout-minutes: 90
