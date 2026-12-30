@@ -4096,7 +4096,10 @@ impl Session {
             set(&mut regs, PC, on)?;
             self.set_regs(thread, &regs)?;
             #[cfg(feature = "test-park-order")]
-            waits::set_changes(self, given);
+            {
+                waits::set_changes(self, given);
+                waits::interrupts(self, thread);
+            }
             return self.continue_absorbed();
         }
         let (id, pid) = (thread.0.native_id, self.id.0.native_id);
@@ -4148,7 +4151,10 @@ impl Session {
         }
         #[cfg(feature = "test-park-order")]
         if since == now {
-            waits::at_sigwait(self);
+            {
+                waits::at_sigwait(self);
+                waits::interrupts(self, thread);
+            }
         }
         // It traps here again.
         self.continue_absorbed()
@@ -5915,6 +5921,34 @@ pub(super) mod waits {
         s.task.read(given, &mut now).unwrap();
         assert_eq!(u32::from_ne_bytes(now), CHILD);
         eprintln!("routed: check point sigwait set changed");
+    }
+    /// A thread goes on from its check point. In place of another sender this sends it a real signal,
+    /// once. The process is stopped, so the kernel gives the signal before the thread's next
+    /// instruction: it interrupts the call right before it begins.
+    pub(crate) fn interrupts(s: &Session, thread: ThreadId) {
+        const PTHREAD_KILL: i32 = 328; // SYS___pthread_kill, which takes a thread's port
+        static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !selected()
+            || !(test("lost_taken_kept")
+                || test("lost_taken_early")
+                || test("lost_taken_waits_seen"))
+        {
+            return;
+        }
+        if SENT.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let mut sent = None;
+        super::each_thread(s.task.0, |port| {
+            if super::held(port).is_some_and(|at| at.id == thread.0.native_id) {
+                // SAFETY: the port of a live thread of this backend's own tracee.
+                #[allow(deprecated)]
+                let rc = unsafe { libc::syscall(PTHREAD_KILL, port, libc::SIGALRM) };
+                sent = Some(rc);
+            }
+        });
+        assert_eq!(sent, Some(0));
+        eprintln!("routed: check point sigwait interrupted");
     }
     /// A thread is held at its `sigwait`. The `sigwait_late` cases go on only then.
     pub(crate) fn at_sigwait(s: &Session) {

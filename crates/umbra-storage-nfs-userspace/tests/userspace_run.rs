@@ -21300,6 +21300,10 @@ waits_tests! {
     routed_waits_lost_taken_usr1: "lost_taken_usr1", None;
     routed_waits_lost_taken_set: "lost_taken_set", Some("sigwait set changed");
     routed_waits_lost_taken_unreadable: "lost_taken_unreadable", Some("sigwait set changed");
+    routed_waits_lost_taken_kept: "lost_taken_kept", Some("sigwait interrupted");
+    routed_waits_lost_taken_early: "lost_taken_early", Some("sigwait interrupted");
+    routed_waits_lost_taken_waits_seen: "lost_taken_waits_seen", Some("sigwait interrupted");
+    routed_waits_lost_taken_asleep: "lost_taken_asleep", None;
     routed_waits_lost_own_sent: "lost_own_sent", Some("signal 20 own");
     routed_waits_lost_two: "lost_two", Some("signal 20 own");
     routed_waits_two_signals_held_usr1: "two_signals_held_usr1", Some("signal 30 held");
