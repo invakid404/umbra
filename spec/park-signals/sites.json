@@ -1,0 +1,171 @@
+{
+  "model": "park-signals",
+  "mapping": "spec/park-signals/ParkSignals.tla",
+  "source_files": [
+    "crates/umbra-platform-macos/src/native.rs",
+    "crates/umbra-platform-macos/src/native/park.rs"
+  ],
+  "observable": [],
+  "internal": [
+    "park-signals.UserCall",
+    "park-signals.HandlerReturns",
+    "park-signals.ThreadEnds",
+    "park-signals.KernelCall",
+    "park-signals.KernelWakes",
+    "park-signals.ChildEnds",
+    "park-signals.Answer",
+    "park-signals.Forward",
+    "park-signals.Park",
+    "park-signals.InWindow",
+    "park-signals.WakeWaiter",
+    "park-signals.Deliver",
+    "park-signals.Lose",
+    "park-signals.SendAgain",
+    "park-signals.OtherStop",
+    "park-signals.SigwaitEnters",
+    "park-signals.SigwaitStub",
+    "park-signals.SigwaitRefused",
+    "park-signals.SigwaitAlone"
+  ],
+  "actions": [
+    "park-signals.UserCall",
+    "park-signals.HandlerReturns",
+    "park-signals.ThreadEnds",
+    "park-signals.KernelCall",
+    "park-signals.KernelWakes",
+    "park-signals.ChildEnds",
+    "park-signals.Answer",
+    "park-signals.Forward",
+    "park-signals.Park",
+    "park-signals.InWindow",
+    "park-signals.WakeWaiter",
+    "park-signals.Deliver",
+    "park-signals.Lose",
+    "park-signals.SendAgain",
+    "park-signals.OtherStop",
+    "park-signals.SigwaitEnters",
+    "park-signals.SigwaitStub",
+    "park-signals.SigwaitRefused",
+    "park-signals.SigwaitAlone"
+  ],
+  "sites": [],
+  "functions": {
+    "UserCall": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "go"
+      ]
+    },
+    "HandlerReturns": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "handler_ended"
+      ]
+    },
+    "ThreadEnds": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "owed_at"
+      ]
+    },
+    "KernelCall": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "go"
+      ]
+    },
+    "KernelWakes": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "go"
+      ]
+    },
+    "ChildEnds": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "look_at_ends",
+        "late_call"
+      ]
+    },
+    "Answer": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "finish_return"
+      ]
+    },
+    "Forward": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "intercept"
+      ]
+    },
+    "Park": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "park_wait",
+        "admits_routed"
+      ]
+    },
+    "InWindow": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "continue_thread"
+      ]
+    },
+    "WakeWaiter": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "wake_waiter",
+        "complete_child"
+      ]
+    },
+    "Deliver": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "child_packet",
+        "signal_parked",
+        "before_own_code",
+        "called"
+      ]
+    },
+    "Lose": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "lose",
+        "owe"
+      ]
+    },
+    "SendAgain": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "send_stopped",
+        "send_notice",
+        "send_once_more",
+        "wake_owed",
+        "send_now",
+        "sigwait_takes",
+        "can_settle"
+      ]
+    },
+    "OtherStop": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "sigwait_began",
+        "stopped_by"
+      ]
+    },
+    "SigwaitEnters": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "watch_sigwait",
+        "at_sigwait"
+      ]
+    },
+    "SigwaitStub": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "sigwait_comes"
+      ]
+    },
+    "SigwaitRefused": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "sigwait_comes"
+      ]
+    },
+    "SigwaitAlone": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "sigwait_comes",
+        "can_settle",
+        "sigwait_may_take",
+        "blocks_owed",
+        "begins_alone",
+        "sigwait_began",
+        "sigwait_took",
+        "sigwait_stays"
+      ]
+    }
+  }
+}

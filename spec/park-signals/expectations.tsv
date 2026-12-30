@@ -1,0 +1,27 @@
+settle-two	0	Model checking completed. No error has been found.
+settle-two-eintr	0	Model checking completed. No error has been found.
+settle-three	0	Model checking completed. No error has been found.
+settle-writes	0	Model checking completed. No error has been found.
+settle-children	0	Model checking completed. No error has been found.
+settle-children-eintr	0	Model checking completed. No error has been found.
+settle-ends	0	Model checking completed. No error has been found.
+settle-cancel	0	Model checking completed. No error has been found.
+settle-other-child	0	Model checking completed. No error has been found.
+settle-no-several-waits	12	Invariant OnlyNamed is violated.
+settle-no-aside-own	12	Invariant OnlyNamed is violated.
+settle-no-aside-other	12	Invariant OnlyNamed is violated.
+settle-no-look-at-set	12	Invariant AsNative is violated.
+settle-no-hold	12	Invariant AsNative is violated.
+settle-no-settling	12	Invariant OnlyNeeded is violated.
+settle-no-own-child	12	Invariant AsNative is violated.
+refuse-two	0	Model checking completed. No error has been found.
+refuse-needless	12	Invariant OnlyNeeded is violated.
+no-check	12	Invariant AsNative is violated.
+stub-dead-thread	12	Invariant NoEndlessWait is violated.
+stub-cancel	12	Invariant AsNative is violated.
+stub-cancel-undone	12	Invariant AsNative is violated.
+stub-later-call	12	Invariant AsNative is violated.
+stub-needless	12	Invariant OnlyNeeded is violated.
+before-copy	12	Invariant AsNative is violated.
+before-restore	12	Invariant AsNative is violated.
+late-call-is-not-native	12	Invariant AsNative is violated.

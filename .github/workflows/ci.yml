@@ -116,9 +116,13 @@ jobs:
               print("run=false" if covered else "run=true", file=output)
 
   protocol-models:
-    name: Protocol models
+    name: Protocol models (${{ matrix.part }} of 3)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Prepare Java 21 and verified TLC
@@ -129,6 +133,8 @@ jobs:
           echo "JAVA=$JAVA_HOME_21_X64/bin/java" >> "$GITHUB_ENV"
           echo "TLA_JAR=$RUNNER_TEMP/tla/tla2tools.jar" >> "$GITHUB_ENV"
       - name: Check every protocol model
+        env:
+          TLC_PART: ${{ matrix.part }}/3
         run: |
           "$JAVA" -version
           for checker in spec/*/check.sh; do
@@ -139,7 +145,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: protocol-model-results
+          name: protocol-model-results-${{ matrix.part }}
           path: ${{ runner.temp }}/model-results
           if-no-files-found: warn
 

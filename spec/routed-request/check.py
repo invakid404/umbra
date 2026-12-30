@@ -12,6 +12,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parent
+MODEL = "RoutedRequest.tla"
 GIB = 1024**3
 STATE_LIMIT = min(GIB, int(os.environ.get("TLC_STATE_LIMIT_BYTES", GIB)))
 if STATE_LIMIT < 0:
@@ -62,7 +63,7 @@ def run(config, expected_exit, required):
         command = [
             JAVA, "-Xmx2g", "-cp", str(JAR), "tlc2.TLC",
             "-workers", "1", "-checkpoint", "0", "-metadir", state,
-            "-config", f"{config}.cfg", "RoutedRequest.tla",
+            "-config", f"{config}.cfg", MODEL,
         ]
         with output.open("w") as log:
             child = subprocess.Popen(command, cwd=ROOT, stdout=log,
@@ -118,6 +119,14 @@ def run(config, expected_exit, required):
     return result
 
 
+def part(rows, name):
+    """Those rows that part i of n runs: `name` is "i/n". Each row is in one part."""
+    match = re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", name)
+    if not match or int(match[1]) > int(match[2]):
+        raise ValueError(f"TLC_PART is no part: {name}")
+    return rows[int(match[1]) - 1::int(match[2])]
+
+
 def main():
     if hashlib.sha256(JAR.read_bytes()).hexdigest() != HASH:
         raise RuntimeError("tla2tools checksum mismatch")
@@ -144,6 +153,9 @@ def main():
                 name + ".cfg" for name in sorted(values)))
     if problems:
         raise RuntimeError("; ".join(problems))
+    rows = part(rows, os.environ.get("TLC_PART", "1/1"))
+    if not rows:
+        raise RuntimeError("no configurations in this part")
     RESULTS.mkdir(parents=True, exist_ok=True)
     results = [run(name, int(code), required) for name, code, required in rows]
     target = RESULTS / "model-results.json"

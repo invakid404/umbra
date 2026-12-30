@@ -168,7 +168,7 @@ Hosted CI runs these steps:
 | Rust source parser tests and mapping | `protocol-traces`: Build and check source-site parser | Static inventory assertions |
 | Python refusal, ordering, inventory and resource tests | `protocol-traces`: Check trace checker contracts | Test assertions |
 | Bad traces, receipt guards, adapter and extension tests | `protocol-traces`: Check declared model fixtures and receipt guards | Named TLC outcomes and test assertions |
-| Eleven exhaustive configurations | `protocol-models`: Check every protocol model | `expectations.tsv` |
+| Eleven exhaustive configurations | `protocol-models`: Check every protocol model, a third in each part | `expectations.tsv` |
 
 For a local capture, set `UMBRA_SPEC_TRACE_OUTPUT` to a new harness directory
 and `UMBRA_SPEC_TRACE_RUN` to the producing run identity. Build the traced test,
