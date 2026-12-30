@@ -157,12 +157,11 @@ successfully and reads the harness's six input bytes; it requires the same
 qualified macOS host as the other `isolation` pty cases. Terminal-mode changes
 are not newly qualified. Existing SIGWINCH and SIGCONT absorption remains a
 limitation. Routed runs forward ordinary SIGCHLD at safe stops. When a routed
-run sees that a stop discarded one for which a handler was installed, it makes
-that call good, possibly later than natively. If any thread is in `sigwait` then,
-even for another signal, umbra may never record the loss, and it does not send a
-recorded one again while the call lasts. A program that relies on that handler
-call can wait for ever, and no message says so (#609). Other modes can lose
-notifications (#506).
+run detects a discarded SIGCHLD for an installed handler, it tries to deliver it
+to the same thread, possibly late. A library `sigwait` for SIGCHLD can then wait
+or end the run. A direct system call can bypass that check. See the
+[platform README](../umbra-platform-macos/README.md) for the limits (#609, #645,
+#646, #650). Other modes can lose notifications (#506).
 
 At safe stops, SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2 and SIGALRM use the
 tracee's kernel disposition. A default SIGPIPE confirms a signal-13 exit;
