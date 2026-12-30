@@ -1942,7 +1942,10 @@ impl Session {
             let sent = l.first().is_some_and(|l| first(l) && l.sent.is_some());
             (sent && !self.held_at_wait(t)).then_some(t)
         });
-        if self.news.expect.is_some() && !self.news.apart.is_empty() && self.news.aside.is_none() {
+        // The late call began beside another thread's call, or inside this thread's own.
+        let inside = self.pending.values().any(|p| p.forwarded.is_some());
+        let beside = inside || !self.news.apart.is_empty();
+        if self.news.expect.is_some() && beside && self.news.aside.is_none() {
             // The question needs a window, and one is open at a time.
             if let Some((_, open)) = self.pending.pop_first() {
                 self.news.aside = Some(Box::new(open));
