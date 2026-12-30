@@ -1648,7 +1648,10 @@ installed for `SIGCHLD` (address, flags and mask) after a wait is parked and bef
 process runs on, and again when it finds the loss. If the two are the same, it makes the
 call. If they differ, or one is missing, the run ends with the reason. For a handler with
 `SA_RESETHAND` only the address is compared at the start of the call, because the kernel has
-just removed it. One order stays unseen (#645, from source): the program installs another
+just removed it. If the program has run since the loss, the flags and mask are asked for once
+more at the start of the handler. That question works also when the handler begins at the entry
+of a wait of its own thread (`routed_waits_lost_inside_wait`): the open wait is set aside for
+it, and gives its answer after the handler. One order stays unseen (#645, from source): the program installs another
 handler, the signal is lost, and the program puts the first handler back before the second
 question. The first handler then gets the call that natively went to the other one, and no
 message says so.
