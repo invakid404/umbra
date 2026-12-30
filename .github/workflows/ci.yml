@@ -741,8 +741,8 @@ jobs:
     if: ${{ !cancelled() && needs.self-hosted-plan.outputs.run != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     # This runner must provide debugger permission and an existing NFSv4 mount.
     runs-on: [self-hosted, macOS, ARM64, umbra-integration]
-    # Two green runs took 899 s, one of them without the change for #603, and one was
-    # stopped at 15 minutes (#644).
+    # Two green runs took 899 s, one of them without the change for #603, and two
+    # others were stopped at 15 minutes (#644).
     timeout-minutes: 20
     env:
       UMBRA_INTEGRATION_REQUIRED: "1"
