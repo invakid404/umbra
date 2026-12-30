@@ -10888,9 +10888,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // All three still match.
     // The question about a handler before an open call goes on, and the check points on sigwait
     // while a SIGCHLD call is owed, are in the resume and stop paths. All three still match.
+    // Giving a checked sigwait its own registers back is in the stop handling. All three still
+    // match 34d5cb51.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("cf21dad2fccedebbf9342fb2154c456b1045016c0c77aa51a35167d0f433ceee"),
+        Some("c8e4fd7e569aeef3b93b11f0a8dbbb0223be50e69a1bb2dddb428fcca45a74e8"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
