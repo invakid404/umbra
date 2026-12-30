@@ -244,8 +244,9 @@ static void on_near_inner(int s) {
     if (routed) while (!atomic_load(&PAGE->report)) if (close(REPORT) != -1 || errno != EBADF) _exit(91);
     mask_child(SIG_UNBLOCK); w->got = wait_call(kid[1], &w->status, 0, NULL); atomic_store(&w->done, 1); on_ordinary(s); errno = e;
 }
+static int no_restart_;  // the handler interrupts calls
 static void install(void (*f)(int, siginfo_t *, void *), int flags) {
-    struct sigaction a; memset(&a, 0, sizeof a); a.sa_sigaction = f; a.sa_flags = SA_SIGINFO | SA_RESTART | flags;
+    struct sigaction a; memset(&a, 0, sizeof a); a.sa_sigaction = f; a.sa_flags = SA_SIGINFO | (no_restart_ ? 0 : SA_RESTART) | flags;
     CHECK(!sigaction(SIGCHLD, &a, NULL));
 }
 static int named_signal(const char *c) {
@@ -607,6 +608,9 @@ static void *loses_first(void *p) {
         while (!atomic_load(&freed_)) semaphore_wait(frees_);
         mask_child(SIG_UNBLOCK); UNTIL(atomic_load(&on_it)); mask_child(SIG_BLOCK); kernel_sleep(PAGE->slot[2].port); go(1); rests();
     }
+    if (!strncmp(case_, "lost_inside_wait", 16)) {  // it runs on without its call, and its own wait is the next stop. The signal is sent again there, so the handler begins at the entry of that call
+        sigset_t open; CHECK(!pthread_sigmask(SIG_BLOCK, NULL, &open)); sigsuspend(&open); UNTIL(ended(kid[0])); collect(0); say_lost(); show_calls(); ends_case();
+    }
     sleeps(1);
     // From here on the call can be sent. This thread blocks it.
     if (!strncmp(case_, "lost_twice", 10)) sleeps(99);
@@ -682,6 +686,7 @@ static void *makes_calls(void *p) {
     }
     if (!strcmp(case_, "lost_replaced")) { CHECK(!pthread_kill(loser_, SIGCHLD)); UNTIL(atomic_load(&on_it)); kernel_sleep(port); }
     if (!strcmp(case_, "lost_own_sent")) { go(0); UNTIL(atomic_load(&on_it)); kernel_sleep(port); at_mark(0, 2); }
+    else if (!strncmp(case_, "lost_inside_wait", 16)) { at_mark(1, 1); rests(); }
     else if (strcmp(case_, "exec_loses")) { at_mark(1, 1); UNTIL(ended(kid[0])); }
     else if (!routed) { atomic_store(&PAGE->held, 1); UNTIL(atomic_load(&calls)); }
     if (!strcmp(case_, "lost_exec") || !strcmp(case_, "exec_loses")) {  // child 2 tells the next program how many calls there were
@@ -746,7 +751,7 @@ int main(int argc, char **argv) {
     CHECK(mmap(PAGE, 16384, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED | MAP_FIXED, -1, 0) == (void *)PAGE);
     CHECK(!semaphore_create(mach_task_self(), &rest, SYNC_POLICY_FIFO, 0));
     CHECK((wait_call = (pid_t (*)(pid_t, int *, int, struct rusage *))dlsym(RTLD_DEFAULT, strstr(c, "nocancel") ? "__wait4_nocancel" : "__wait4")));
-    pthread_t t[3], z; args = argv; case_ = c;
+    pthread_t t[3], z; args = argv; case_ = c; no_restart_ = !!strstr(c, "inside_wait_ends");
 
     if (argc > 7) {  // after `lost_exec` and `exec_loses`
         kid[0] = atoi(argv[6]); kid[1] = atoi(argv[7]); made = 2; CHECK(write(atoi(argv[5]), "g", 1) == 1); collect(0); collect(1); ends_case();
@@ -1237,7 +1242,7 @@ int main(int argc, char **argv) {
         start(11, 0, 1); start(12, 0, 3); start(13, 0, 0); install(on_keeps, 0); if (!routed) atomic_store(&PAGE->held, 1);
         CHECK(close(MARK) == -1 && errno == EBADF); settled(2); show_calls(); go(2); collect(2);
     } else if (!strncmp(c, "lost_", 5) || IS("exec_loses") || IS("two_signals_usr1")) {
-        start(11, 0, !IS("lost_own_sent")); int one = (!strncmp(c, "lost_taken_", 11) && strncmp(c, "lost_taken_waits", 16)) || IS("lost_collects") || IS("lost_exec_blocked") || IS("lost_exit_blocked") || IS("lost_sent_sigwait") || IS("lost_replaced") || IS("lost_unknown") || (!strncmp(c, "lost_again", 10) && !IS("lost_again_reads") && !IS("lost_again_closes"));
+        start(11, 0, !IS("lost_own_sent")); int one = (!strncmp(c, "lost_taken_", 11) && strncmp(c, "lost_taken_waits", 16)) || IS("lost_collects") || IS("lost_exec_blocked") || IS("lost_exit_blocked") || IS("lost_sent_sigwait") || IS("lost_replaced") || IS("lost_unknown") || !strncmp(c, "lost_inside_wait", 16) || (!strncmp(c, "lost_again", 10) && !IS("lost_again_reads") && !IS("lost_again_closes"));
         if (!one) { CHECK(!pipe(told_)); if (IS("lost_again_closes") || IS("lost_twice_behind")) lingers(); start(IS("lost_exec") || IS("exec_loses") ? -1 : 12, 0, !strncmp(c, "lost_twice", 10) ? 3 : !strncmp(c, "lost_again_", 11) ? 4 : 0); if (IS("lost_twice_behind")) start(13, 0, 4); }
         install(on_lost, 0); signal(SIGUSR2, on_wake); act(SIGUSR1, on_ordinary, 0); take_set(); mask_child(SIG_BLOCK);
         CHECK(!pthread_create(&loser_, NULL, loses_first, NULL)); if (IS("lost_two")) { pthread_t u; CHECK(!pthread_create(&u, NULL, loses_too, NULL)); UNTIL(atomic_load(&PAGE->slot[2].port)); kernel_sleep(PAGE->slot[2].port); }

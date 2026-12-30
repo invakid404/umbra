@@ -4635,6 +4635,105 @@ pub(super) mod routed {
             },
         );
     }
+    /// The handler of a late call begins inside a wait of its own thread. Before it runs, Umbra
+    /// asks what is installed, and the window of that wait is open again after the answer. With
+    /// another handler, flags or mask the run ends, and also when nothing can be asked.
+    #[test]
+    fn routed_park_late_inside() {
+        const HANDLER: usize = 0x1000;
+        let restart = libc::SA_RESTART;
+        let changed = Err("another handler is installed");
+        let mut wrong = Vec::new();
+        for (name, armed, installed, expected) in [
+            ("same", true, (HANDLER, 0, restart), Ok(())),
+            ("handler", true, (HANDLER + 4, 0, restart), changed),
+            ("flags", true, (HANDLER, 0, 0), changed),
+            ("mask", true, (HANDLER, 1, restart), changed),
+            (
+                "no answer",
+                false,
+                (HANDLER, 0, restart),
+                Err("could not learn which handler"),
+            ),
+        ] {
+            let mut memory = vec![0u32; 4096];
+            let at = memory.as_mut_ptr();
+            let mut found = Ok(());
+            peer_case(|b, p| {
+                let owner = tid(7, 1);
+                let pc = readable_wait(b);
+                let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+                let s = &mut b.sessions[0];
+                s.news.routed = true;
+                s.stopped = true;
+                s.thread = owner;
+                s.parked.clear();
+                // This process has a SIGCHLD handler.
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.scratch.push((at as u64 + 16, 4096, 0));
+                let forwarded = Some((4096, 4100, 4096, 64));
+                let armed_call = s.breaks[&pc].clone();
+                // The gate is on an instruction that is no call.
+                let gate = Breakpoint {
+                    original: [0; 4],
+                    interposer: false,
+                };
+                s.breaks.insert(4100, gate);
+                if !armed {
+                    s.breaks.remove(&pc);
+                }
+                s.pending.insert(
+                    owner,
+                    Pending {
+                        terminal: None,
+                        forwarded,
+                        keep: false,
+                        thread: owner,
+                        creation: None,
+                        entry: 4096,
+                        gate: 4100,
+                        entry_breakpoint: armed_call,
+                        kind: ReturnKind::Wait,
+                        hardware: false,
+                    },
+                );
+                s.begins_late_with(HANDLER as u64, 0, restart);
+                s.stopped = false;
+                let mut end = s.go("vCont;c:7");
+                if let Some(ReturnKind::LostHandler { address, .. }) =
+                    s.pending.get(&owner).map(|w| &w.kind)
+                {
+                    // SAFETY: a zero `sigaction` is valid, and the answer has its place in `memory`.
+                    unsafe {
+                        let mut action: libc::sigaction = std::mem::zeroed();
+                        action.sa_sigaction = installed.0;
+                        action.sa_mask = installed.1;
+                        action.sa_flags = installed.2;
+                        (*address as *mut libc::sigaction).write_volatile(action);
+                    }
+                    end = b.stop(0, "T05thread:7;".into(), false);
+                }
+                let s = &mut b.sessions[0];
+                found = end.map_err(|e| e.to_string());
+                if found.is_ok() {
+                    let window = s.pending.get(&owner).expect("the wait's window");
+                    assert_eq!((window.entry, window.forwarded), (4096, forwarded));
+                }
+                s.rsp.test_close();
+                replies.join().unwrap();
+            });
+            let right = match (&found, expected) {
+                (Ok(()), Ok(())) => true,
+                (Err(e), Err(reason)) => e.contains(reason),
+                _ => false,
+            };
+            if !right {
+                wrong.push(format!("{name}: {found:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_late_inside verified");
+    }
     /// Which calls another thread's handler can run beside, the reason for each other one, and
     /// that every thread beside a call runs with it until it comes to a call of its own.
     #[test]

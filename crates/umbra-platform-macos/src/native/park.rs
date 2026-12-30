@@ -1915,6 +1915,16 @@ impl Session {
         Ok(())
     }
 
+    /// A late call has begun, and this is what was installed when its signal was lost.
+    #[cfg(all(test, feature = "test-park-order"))]
+    pub(super) fn begins_late_with(&mut self, handler: u64, mask: u32, flags: i32) {
+        self.news.expect = Some(Installed {
+            handler,
+            mask,
+            flags,
+        });
+    }
+
     /// Right before the program's code runs again, while a call is owed. Natively that call began
     /// at the loss. First the stopped thread asks which handler is installed: that also answers
     /// the lost signal, so it can be sent again at the end of this window. Then its thread runs
@@ -6669,7 +6679,16 @@ pub(super) mod waits {
     /// Set at the first stop at an `exec` entry after a signal was lost. The program's own start is
     /// an exec too.
     static AT_EXEC: AtomicBool = AtomicBool::new(false);
-    pub(crate) fn at_call(s: &Session, regs: &RegisterSet) -> Result<()> {
+    pub(crate) fn at_call(s: &mut Session, regs: &RegisterSet) -> Result<()> {
+        // The `lost_inside_wait` cases: a look at the running process sends the lost signal just
+        // as its thread comes to a wait. So the thread takes it at the entry of that call. The
+        // looks stay out until then, and this is the same send.
+        let inside = std::env::var("UMBRA_PARK_TEST").is_ok_and(|t| t.starts_with("lost_inside"));
+        let owed = s.news.notice == Notice::Lost && s.news.lost.contains(&s.thread);
+        if selected() && inside && owed && matches!(get(regs, 16)?, 7 | 400) {
+            mark!("routed: check point sent at the wait's entry");
+            return s.send_notice();
+        }
         let lost = selected() && s.news.notice == Notice::Lost;
         if lost && matches!(get(regs, 16)?, 59 | 380) && !AT_EXEC.swap(true, SeqCst) {
             eprintln!("routed: check point exec entry notice={:?}", s.news.notice);

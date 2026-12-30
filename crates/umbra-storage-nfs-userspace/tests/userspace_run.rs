@@ -21296,6 +21296,8 @@ waits_tests! {
     routed_waits_lost_again_closes: "lost_again_closes", Some("lost again");
     routed_waits_lost_again_alone: "lost_again_alone", Some("held for a check alone=true");
     routed_waits_lost_again: "lost_again", Some("lost again");
+    routed_waits_lost_inside_wait: "lost_inside_wait", Some("sent at the wait's entry");
+    routed_waits_lost_inside_wait_ends: "lost_inside_wait_ends", Some("sent at the wait's entry");
     routed_waits_lost_twice: "lost_twice", None;
     routed_waits_lost_twice_behind: "lost_twice_behind", Some("behind told");
     routed_waits_lost_taken_waits: "lost_taken_waits", Some("sigwait waits");
