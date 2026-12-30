@@ -6225,6 +6225,8 @@ impl MacosTraceBackend {
         s.stopped = true;
         s.thread = thread;
         s.replaced |= fields.get("reason") == Some(&"exec");
+        // Before anything looks at the threads. An `exec` has replaced them.
+        let back = !s.replaced && s.sigwait_back(thread)?;
         if self.routed_group {
             self.check_unseen(index)?;
         }
@@ -6350,7 +6352,7 @@ impl MacosTraceBackend {
         }
         // A stop the handler is told was interrupted keeps nothing, even when the
         // client has already cleared its own interrupt flag.
-        if !interrupted {
+        if !interrupted && !back {
             keep_stop_registers(s, self.routed_group, &reply, thread);
         }
         let mut regs = s.regs_at_stop(thread, false)?;
@@ -6364,6 +6366,7 @@ impl MacosTraceBackend {
         if self.routed_group {
             s.leave_wait()?;
         }
+        s.sigwait_left(thread, pc, signal);
         #[cfg(feature = "test-park-order")]
         if index == 0 && signal == libc::SIGTRAP {
             park::waits::during(s, thread)?;
@@ -11058,7 +11061,7 @@ mod tests {
         let (_, body) = body
             .split_once("if fields.get(\"reason\") == Some(&\"exec\") {")
             .unwrap();
-        let (body, _) = body.split_once("if !interrupted {").unwrap();
+        let (body, _) = body.split_once("if !interrupted && !back {").unwrap();
         assert!(
             body.contains("s.pending.take()"),
             "the exec stop must drain every window and scan the drained values \

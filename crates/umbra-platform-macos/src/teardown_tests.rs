@@ -4738,8 +4738,8 @@ pub(super) mod routed {
         assert!(found.as_ref().is_ok_and(|n| *n >= 1), "{found:?}");
         eprintln!("\nrouted: routed_park_sigwait_stubs verified");
     }
-    /// A `sigwait` gets the set that the check point saw: a copy that is never written again, one
-    /// for each different set. A set that cannot be read stays refused.
+    /// The set as the check point sees it, or the kernel's reason to refuse it. Each call gets a
+    /// copy that is written for it, in the one place that its thread has.
     #[test]
     fn routed_park_sigwait_sets() {
         peer_case(|b, p| {
@@ -4748,27 +4748,106 @@ pub(super) mod routed {
             s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
             s.sigwait = Some(park::SigwaitStubs::find());
             s.stopped = true;
-            let sets = [1u32 << 29, 1 << 19, 1 << 29];
-            let mut fixed = |at: u64| {
-                let mut regs = floor_regs(&[at]);
-                let named = s.fix_set(&mut regs).unwrap();
-                (named, get(&regs, 0).unwrap())
-            };
-            let [other, child, again] = sets.each_ref().map(|s| fixed(s as *const u32 as u64));
-            assert_eq!([other.0, child.0, again.0], [false, true, false]);
-            assert_eq!(other.1, again.1);
-            assert_ne!(other.1, child.1);
-            let given = sets.each_ref().map(|s| s as *const u32 as u64);
-            assert!(!given.contains(&other.1) && !given.contains(&child.1));
-            assert_eq!(fixed(0), (false, 0));
-            assert_eq!(fixed(1), (false, u64::MAX - 4095));
-            assert_eq!(fixed(u64::MAX - 4095), (false, u64::MAX - 4095));
+            let sets = [1u32 << 29, 0, 1 << (libc::SIGKILL - 1), 1 << 29 | 1 << 16];
+            let seen = sets
+                .each_ref()
+                .map(|set| s.sigwait_set(set as *const u32 as u64));
+            let good = |set: u32| Ok(set.to_ne_bytes());
+            let none = Err(libc::EINVAL);
+            assert_eq!(seen, [good(sets[0]), none, none, good(sets[3])]);
+            assert_eq!(s.sigwait_set(0), none);
+            assert_eq!(s.sigwait_set(1), Err(libc::EFAULT));
+            assert_eq!(s.sigwait_set(u64::MAX - 4095), Err(libc::EFAULT));
+            let set = sets[0].to_ne_bytes();
+            let mut copy = |t| s.sigwait_copy(tid(t, 1), set).unwrap();
+            let places = [copy(7), copy(7), copy(8), copy(7)];
+            assert_eq!([places[1], places[3]], [places[0]; 2]);
+            assert_ne!(places[2], places[0]);
             b.sessions[0].rsp.test_close();
             let written = requests.join().unwrap();
             let written = written.iter().filter(|r| r.starts_with('M')).count();
-            assert_eq!(written, 2, "one copy for each different set");
+            assert_eq!(written, 4, "an equal set is written again for each call");
         });
         eprintln!("\nrouted: routed_park_sigwait_sets verified");
+    }
+    /// A thread that made its call from the other place gets its own registers back at a stop:
+    /// before the call, inside it, after it, and while the stub stores the error.
+    #[test]
+    fn routed_park_sigwait_back() {
+        const SITE: u64 = 0x1000;
+        const ON: u64 = 0x2000;
+        const LAST: u64 = ON + 36;
+        const COPY: u64 = 0x9000;
+        // x0, the place, the return address, the frame, the stack and x19.
+        let regs = |first, pc, back, frame, low, saved| {
+            let mut regs = floor_regs(&[first, 7]);
+            for (i, v) in [(PC, pc), (30, back), (29, frame), (31, low), (19, saved)] {
+                set(&mut regs, i, v).unwrap();
+            }
+            regs
+        };
+        let own = regs(0x5000, SITE, 0x77, 0x8100, 0x8000, 5);
+        let went = park::Passing {
+            own: own.clone(),
+            on: ON,
+            last: LAST,
+            copy: COPY,
+        };
+        // The stub's frame, and that of a function that it calls. Return addresses are signed.
+        let signed = |at: u64| 0x5a << 56 | at;
+        let frames = |caller: u64| {
+            move |at| match at {
+                0x7ff0 => Some((0x8100, signed(caller))),
+                0x7fe0 => Some((0x7ff0, signed(ON + 24))),
+                _ => None,
+            }
+        };
+        let back = |now: &RegisterSet| went.back(now, frames(0x77)).unwrap();
+        let at = |first, pc| regs(first, pc, 0x77, 0x8100, 0x8000, 5);
+        let answers = [
+            (at(COPY, ON), at(0x5000, SITE), false),
+            (at(COPY, ON + 4), at(0x5000, SITE + 4), true),
+            (at(0, ON + 4), at(0, SITE + 4), true),
+            (at(0, LAST), at(0, SITE + 36), true),
+            (at(14, ON + 8), at(14, SITE + 8), true),
+        ];
+        for (now, then, begun) in answers {
+            assert!(back(&now) == Some((then, begun)));
+        }
+        let mut refused = own.clone();
+        for (i, v) in [(0, 14), (1, 0), (PC, SITE + 4), (CPSR, 1 << 29)] {
+            set(&mut refused, i, v).unwrap();
+        }
+        let failing = [
+            regs(14, ON + 12, signed(0x77), 0x8100, 0x8000, 5),
+            regs(14, ON + 20, signed(0x77), 0x7ff0, 0x7ff0, 5),
+            regs(14, 0x3000, ON + 24, 0x7ff0, 0x7ff0, 5),
+            regs(0x4444, 0x3010, 0x3008, 0x7fe0, 0x7fd0, 14),
+        ];
+        for now in failing {
+            assert!(back(&now) == Some((refused.clone(), true)));
+        }
+        let mut stored = own.clone();
+        for (i, v) in [(0, u64::MAX), (1, u64::MAX), (PC, SITE + 36)] {
+            set(&mut stored, i, v).unwrap();
+        }
+        let now = regs(u64::MAX, ON + 24, ON + 24, 0x7ff0, 0x7ff0, 5);
+        assert!(back(&now) == Some((stored, true)));
+        // It has returned to the program, and the program can have called on from there.
+        assert!(back(&at(0, 0x77)).is_none());
+        assert!(back(&regs(0, 0x3000, 0x88, 0x7ff0, 0x7ff0, 5)).is_none());
+        // It is in a call of its own through the other stub, which sleeps or has failed.
+        let other = |now: &RegisterSet| went.back(now, frames(0x88)).unwrap();
+        for now in [
+            regs(6, ON + 4, 0x88, 0x8100, 0x8000, 5),
+            regs(6, ON + 4, 0x88, 0x7ff0, 0x7ff0, 5),
+            regs(4, ON + 20, signed(0x88), 0x7ff0, 0x7ff0, 5),
+            regs(4, 0x3000, ON + 24, 0x7ff0, 0x7ff0, 5),
+            regs(0x4444, 0x3010, 0x3008, 0x7fe0, 0x7fd0, 4),
+        ] {
+            assert!(other(&now).is_none());
+        }
+        eprintln!("\nrouted: routed_park_sigwait_back verified");
     }
     #[test]
     fn routed_park_handler_stop() {
