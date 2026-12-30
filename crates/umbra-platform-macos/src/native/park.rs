@@ -192,8 +192,8 @@ pub(super) struct News {
     /// gives an owed `SIGCHLD` call before its answer. It says nothing about `EINTR`.
     pub(super) resumed: std::collections::BTreeSet<ThreadId>,
     /// Threads that took a signal at a parked wait and stand at the first instruction of
-    /// its handler and have not asked about its flags yet. They are held until no return window
-    /// is open.
+    /// its handler and have not asked about its flags yet. Before program code runs beside an
+    /// ordinary call, the backend can set its window aside to ask.
     pub(super) entered: Vec<Interrupted>,
     /// The signal handlers to which this platform sent each thread, the oldest first. Whether
     /// one is still open is read from the thread.
@@ -2710,8 +2710,12 @@ impl Session {
         if !matches!(number, 330 | 422) || first <= LAST_ERROR {
             return false;
         }
+        // The register keeps the number after the call; the PC does not. An armed check point
+        // hides its `svc`.
+        if self.at_sigwait(pc.wrapping_sub(4)).is_some() {
+            return true;
+        }
         let mut word = [0; 4];
-        // The register keeps the number after the call; the PC does not.
         self.task.read(pc.wrapping_sub(4), &mut word).is_err() || u32::from_ne_bytes(word) == SVC
     }
 
@@ -4052,59 +4056,44 @@ impl Session {
         }
         #[cfg(feature = "test-park-order")]
         eprintln!("routed: sigwait watched={wanted}");
-        if wanted {
-            // A thread that stands between the two instructions has passed the check point. It has
-            // not made the call, so it goes back.
-            let mut past = Vec::new();
-            each_thread(self.task.0, |port| {
-                past.extend(
-                    held(port)
-                        .filter(|at| sites.iter().any(|(site, _)| at.at.pc == site + 4))
-                        .map(|at| at.id),
-                );
-            });
-            for native_id in past {
-                let thread = ThreadId(TaskIdentity {
-                    native_id,
-                    ..self.id.0
-                });
-                let mut regs = self.regs(thread)?;
-                let back = get(&regs, PC)? - 4;
-                set(&mut regs, PC, back)?;
-                self.set_regs(thread, &regs)?;
-            }
-        }
         Ok(())
     }
 
-    /// The number of the `sigwait` call whose check point is here.
+    /// The check point of a `sigwait` stub is here: the other place where a thread makes its call.
     pub(super) fn at_sigwait(&self, pc: u64) -> Option<u64> {
         let stubs = self.sigwait.as_ref().filter(|s| s.armed)?;
         let mut sites = stubs.sites.iter().flatten();
-        sites.find(|(site, _)| *site == pc).map(|(_, n)| *n)
+        sites.find(|(site, _)| *site == pc).map(|(_, on)| *on)
     }
 
-    /// `thread` is about to call `sigwait` while a call for a lost `SIGCHLD` is owed. If its set
+    /// `thread` is at the `svc` of `sigwait` while a call for a lost `SIGCHLD` is owed. If its set
     /// has `SIGCHLD`, the kernel would give it the signal that is sent again, also one that is
     /// pending on another thread alone. Natively the handler had its call before.
     ///
     /// The thread that is owed the call has gone on without it, so the run ends. Another one
-    /// stays here until that call has begun, for as long as an `exec` waits. If the owed thread
-    /// is seen to block the signal, the call cannot begin and the run ends at once.
+    /// stays here until no call is owed. With no window open the run ends if the owed thread is
+    /// seen to block the signal, or if the thread has waited here for as long as an `exec` waits.
+    /// Beside another thread's window that is not checked, and in the thread's own window the
+    /// run ends at once (#650). The reason can name another owed thread (#651).
     pub(super) fn sigwait_comes(
         &mut self,
         thread: ThreadId,
-        number: u64,
+        on: u64,
         mut regs: RegisterSet,
     ) -> Result<()> {
-        let (given, mut set) = (get(&regs, 0)?, [0; 4]);
-        // The kernel refuses a set that it cannot read.
-        let named = self.task.read(given, &mut set).is_ok() && u32::from_ne_bytes(set) & CHILD != 0;
-        if !named || self.news.owed.is_empty() {
+        if self.news.owed.is_empty() {
+            // The next resume takes the check point away. If a loss is found before that, the
+            // thread comes here again.
+            self.news.sigwait_since.remove(&thread);
+            return self.continue_absorbed();
+        }
+        let given = get(&regs, 0)?;
+        // Any call can be made from here: the number is in a register.
+        if !matches!(get(&regs, 16)?, 330 | 422) || !self.fix_set(&mut regs)? {
             #[cfg(feature = "test-park-order")]
             eprintln!("routed: sigwait goes on tid={}", thread.0.native_id);
             self.news.sigwait_since.remove(&thread);
-            set_call(&mut regs, number)?;
+            set(&mut regs, PC, on)?;
             self.set_regs(thread, &regs)?;
             #[cfg(feature = "test-park-order")]
             waits::set_changes(self, given);
@@ -4131,13 +4120,7 @@ impl Session {
                 owed.0.native_id
             )))
         };
-        let own = |b: &(u64, usize, usize)| (b.0..b.0 + b.1 as u64).contains(&given);
-        if !self.scratch.iter().any(own) {
-            // The kernel copies the set when the call begins, and that would be now. So the call
-            // gets a copy that the program cannot change while the thread is kept here. The
-            // answer replaces this register.
-            let copy = self.allocate(&set)?;
-            super::set(&mut regs, 0, copy)?;
+        if get(&regs, 0)? != given {
             self.set_regs(thread, &regs)?;
         }
         if let Some(window) = self.pending.values().next().map(|p| p.thread) {
@@ -4169,6 +4152,40 @@ impl Session {
         }
         // It traps here again.
         self.continue_absorbed()
+    }
+
+    /// Whether the set of a `sigwait` that is about to begin has `SIGCHLD`. The kernel copies the
+    /// set only when the call begins, and other threads run until then. So the call gets the set
+    /// as it is now: a copy, which stays the same if the thread comes here again. The answer
+    /// replaces this register.
+    pub(super) fn fix_set(&mut self, regs: &mut RegisterSet) -> Result<bool> {
+        // No program has memory there. The kernel refuses it as it would refuse the set now.
+        const NOWHERE: u64 = u64::MAX - 4095;
+        let (given, mut set) = (get(regs, 0)?, [0; 4]);
+        if given == 0 {
+            return Ok(false); // The kernel refuses it without a read.
+        }
+        let kept = match self.task.read(given, &mut set) {
+            Ok(()) => self.kept_set(set)?,
+            // The kernel cannot read it either.
+            Err(_) => NOWHERE,
+        };
+        super::set(regs, 0, kept)?;
+        Ok(kept != NOWHERE && u32::from_ne_bytes(set) & CHILD != 0)
+    }
+
+    /// The copy of `set`, one for all calls with an equal set. It is never written again: a signal
+    /// handler can interrupt a call before it begins and call `sigwait` itself.
+    fn kept_set(&mut self, set: [u8; 4]) -> Result<u64> {
+        let known = |s: &SigwaitStubs| s.kept.get(&set).copied();
+        if let Some(copy) = self.sigwait.as_ref().and_then(known) {
+            return Ok(copy);
+        }
+        let copy = self.allocate(&set)?;
+        if let Some(stubs) = self.sigwait.as_mut() {
+            stubs.kept.insert(set, copy);
+        }
+        Ok(copy)
     }
 
     /// At a stop, a thread that is owed a call and is seen to block `SIGCHLD`. A parked one was
@@ -4849,47 +4866,54 @@ impl Session {
 /// The check points on the library's `sigwait` stubs. They are armed only while a call for a lost
 /// `SIGCHLD` is owed: `sigwait` would take the signal that is sent again, without a stop.
 ///
-/// Each is on the instruction before the `svc`, which loads the call's number. This backend does
-/// that load for a thread that may go on, so the check point stays armed for every other one.
+/// Each is on the `svc` itself, so every way there meets it, also the return of a signal handler
+/// that interrupted the stub. A thread that may go on makes its call from the `svc` of another
+/// stub, which no check point uses and after which the same instructions follow. So the check
+/// point stays armed for every other thread.
 pub(super) struct SigwaitStubs {
-    /// Each place and the number that its instruction loads, or why there is none.
+    /// Each `svc` and the other one, or why there is none.
     sites: std::result::Result<Vec<(u64, u64)>, String>,
     armed: bool,
+    /// Each set that a call was given here, and its copy in the program's scratch memory.
+    kept: std::collections::BTreeMap<[u8; 4], u64>,
 }
 impl SigwaitStubs {
     pub(super) fn find() -> Self {
-        // The second one has another name on some systems. If it has none, no code can call it.
-        const NAMES: [(&str, u64); 3] = [
-            ("__sigwait", 330),
-            ("__sigwait_nocancel", 422),
-            ("____sigwait_nocancel", 422),
-        ];
-        let find = |(name, number): (&str, u64)| {
-            let site = super::traced_stub_site(name, number)? - 4;
-            // SAFETY: an instruction of this process's own shared library, inside the stub.
-            let word = unsafe { (site as *const u32).read() };
-            if word != 0xd280_0010 | (number as u32) << 5 {
-                return Err(error("symbol", format!("{name} has another shape")));
-            }
-            Ok((site, number))
-        };
-        let mut sites = Vec::new();
-        for (name, number) in NAMES {
-            match find((name, number)) {
-                Ok(site) => sites.push(site),
-                Err(e) if number == 330 || !e.context.starts_with("missing ") => {
-                    return Self {
-                        sites: Err(e.context),
-                        armed: false,
-                    }
-                }
-                Err(_) => {}
-            }
-        }
+        let sites = Self::sites().map_err(|e| e.context);
         Self {
-            sites: Ok(sites),
+            sites,
             armed: false,
+            kept: Default::default(),
         }
+    }
+    fn sites() -> Result<Vec<(u64, u64)>> {
+        // Some of these have another name on some systems. What has no name, no code can call.
+        fn all(names: [(&str, u64); 2]) -> Result<Vec<u64>> {
+            let mut sites = vec![];
+            for (name, number) in names {
+                match super::traced_stub_site(name, number) {
+                    Ok(site) => sites.push(site),
+                    Err(e) if e.context.starts_with("missing ") => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(sites)
+        }
+        let mut calls = all([("____sigwait_nocancel", 422), ("__sigwait_nocancel", 422)])?;
+        calls.push(super::traced_stub_site("__sigwait", 330)?);
+        let mut others = all([
+            ("____sigsuspend_nocancel", 410),
+            ("__sigsuspend_nocancel", 410),
+        ])?;
+        others.push(super::traced_stub_site("__sigsuspend", 111)?);
+        let pair = |site: u64| {
+            let after = after_call(site)?;
+            let same = |on: &u64| after_call(*on).is_ok_and(|a| a == after);
+            let on = others.iter().copied().find(same);
+            let on = on.ok_or_else(|| error("symbol", "no other stub ends as sigwait's does"))?;
+            Ok((site, on))
+        };
+        calls.into_iter().map(pair).collect()
     }
     #[cfg(all(test, feature = "test-park-order"))]
     pub(super) fn found(&self) -> std::result::Result<usize, String> {
@@ -4911,11 +4935,37 @@ enum Sent {
     Waits,
 }
 
-/// Put a thread at its stub's `svc`, as the instruction before it does.
-fn set_call(regs: &mut RegisterSet, number: u64) -> Result<()> {
-    let site = get(regs, PC)?;
-    set(regs, 16, number)?;
-    set(regs, PC, site + 4)
+/// What a stub of this process's own shared library does after its `svc` at `site`, up to its
+/// return. A call out is given by its target, so two stubs with an equal answer do the same.
+fn after_call(site: u64) -> Result<Vec<u64>> {
+    const RET: u32 = 0xd65f_03c0;
+    const LONGEST: u64 = 16;
+    let shape = || error("symbol", "a stub has another shape after its svc");
+    let mut after = vec![];
+    for at in (1..=LONGEST).map(|n| site + 4 * n) {
+        // SAFETY: an instruction of this process's own shared library, before the stub's return.
+        let word = unsafe { (at as *const u32).read() };
+        if word >> 26 == 0b10_0101 {
+            let words = i64::from(((word << 6) as i32) >> 6);
+            after.push(at.wrapping_add_signed(4 * words));
+            continue;
+        }
+        // Another instruction that depends on its own place: only a short jump inside.
+        let inside = word >> 24 == 0x54 && (word >> 5) & 0x7_ffff <= LONGEST as u32;
+        let placed = word >> 25 == 0b010_1010 // b.cond
+            || word & 0x7c00_0000 == 0x1400_0000 // b
+            || word & 0x7c00_0000 == 0x3400_0000 // cbz, tbz
+            || word & 0x1f00_0000 == 0x1000_0000 // adr
+            || word & 0x3b00_0000 == 0x1800_0000; // ldr of a literal
+        if placed && !inside {
+            return Err(shape());
+        }
+        after.push(word.into());
+        if word == RET {
+            return Ok(after);
+        }
+    }
+    Err(shape())
 }
 
 /// `SIGCHLD` in a signal mask.

@@ -4730,12 +4730,45 @@ pub(super) mod routed {
         }
         eprintln!("\nrouted: routed_park_notice_each verified");
     }
-    /// This system has the stubs on which the check points for `sigwait` go.
+    /// This system has the stubs on which the check points for `sigwait` go, and for each one
+    /// another stub that does the same after its `svc`.
     #[test]
     fn routed_park_sigwait_stubs() {
         let found = park::SigwaitStubs::find().found();
         assert!(found.as_ref().is_ok_and(|n| *n >= 1), "{found:?}");
         eprintln!("\nrouted: routed_park_sigwait_stubs verified");
+    }
+    /// A `sigwait` gets the set that the check point saw: a copy that is never written again, one
+    /// for each different set. A set that cannot be read stays refused.
+    #[test]
+    fn routed_park_sigwait_sets() {
+        peer_case(|b, p| {
+            let requests = helper(p, 4096, "m7,8", "", |_, _| String::new());
+            let s = &mut b.sessions[0];
+            s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            s.sigwait = Some(park::SigwaitStubs::find());
+            s.stopped = true;
+            let sets = [1u32 << 29, 1 << 19, 1 << 29];
+            let mut fixed = |at: u64| {
+                let mut regs = floor_regs(&[at]);
+                let named = s.fix_set(&mut regs).unwrap();
+                (named, get(&regs, 0).unwrap())
+            };
+            let [other, child, again] = sets.each_ref().map(|s| fixed(s as *const u32 as u64));
+            assert_eq!([other.0, child.0, again.0], [false, true, false]);
+            assert_eq!(other.1, again.1);
+            assert_ne!(other.1, child.1);
+            let given = sets.each_ref().map(|s| s as *const u32 as u64);
+            assert!(!given.contains(&other.1) && !given.contains(&child.1));
+            assert_eq!(fixed(0), (false, 0));
+            assert_eq!(fixed(1), (false, u64::MAX - 4095));
+            assert_eq!(fixed(u64::MAX - 4095), (false, u64::MAX - 4095));
+            b.sessions[0].rsp.test_close();
+            let written = requests.join().unwrap();
+            let written = written.iter().filter(|r| r.starts_with('M')).count();
+            assert_eq!(written, 2, "one copy for each different set");
+        });
+        eprintln!("\nrouted: routed_park_sigwait_sets verified");
     }
     #[test]
     fn routed_park_handler_stop() {
