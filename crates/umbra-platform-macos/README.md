@@ -1652,8 +1652,8 @@ returns (#646):
 Each recorded loss that waits behind another thread's call gets its own notice on the run's
 error output after one second of such waiting. A parked thread that is known to block the
 signal or is already in its handler does not count, nor does a call that already begins beside
-the open one. It names the waiting thread, the open call and its thread, and the situation. If the
-number of the call is not available, the name can be `file`. If several threads could have
+the open one. The notice names the waiting thread, the open call and its thread, and the
+situation. If the number of the call is not available, the name can be `file`. If several threads could have
 taken the signal, each one gets a notice that says it may be owed the call. If no more
 specific reason is known, the notice says that the thread could not be woken. The run goes
 on, and nothing more is written when the handler has run. If the other call returns only
