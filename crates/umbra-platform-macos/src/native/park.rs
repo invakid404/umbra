@@ -4163,7 +4163,7 @@ impl Session {
         }
         #[cfg(feature = "test-park-order")]
         if since == now {
-            eprintln!("routed: check point sigwait waits");
+            waits::at_sigwait(self);
         }
         // It traps here again.
         self.continue_absorbed()
@@ -5803,6 +5803,8 @@ pub(super) mod waits {
     const REPORT: u64 = PAGE + 20;
     const LOOKED: u64 = PAGE + 24;
     const ASLEEP: u64 = PAGE + 28;
+    /// `slot[3].saved`
+    const AT_SIGWAIT: u64 = PAGE + 48 + 3 * 28 + 4;
     const COUNTED: u64 = PAGE + 44;
     /// Descriptors whose close marks a check point.
     const MARK: u64 = 199;
@@ -5839,6 +5841,13 @@ pub(super) mod waits {
         }
     }
 
+    /// A thread is held at its `sigwait`. The `sigwait_late` cases go on only then.
+    pub(crate) fn at_sigwait(s: &Session) {
+        eprintln!("routed: check point sigwait waits");
+        if selected() && (test("sigwait_late") || test("sigwait_late_changed")) {
+            put(s, AT_SIGWAIT, 1);
+        }
+    }
     fn put(s: &Session, address: u64, value: i32) {
         assert_eq!(s.task.copy_pages(address, &value.to_le_bytes()), (4, 0));
     }
@@ -6370,7 +6379,7 @@ pub(super) mod waits {
     }
 
     /// Whether the look at a running process stays out for now: until both threads of
-    /// `mixed_late` wait, and until the thread of `sigwait_late` is in `sigwait`.
+    /// `mixed_late` wait, and until the thread of `sigwait_late` is held at its `sigwait`.
     pub(crate) fn late(s: &Session) -> Result<bool> {
         if !selected() {
             return Ok(false);

@@ -386,7 +386,7 @@ static void *notice_call(void *c) {
     if (!strncmp(c, "sigwait_late", 12)) {  // the program's first thread enters sigwait after the loss and before the replacement
         if (!routed) UNTIL(atomic_load(&calls));
         CHECK(!semaphore_signal(rest));
-        UNTIL(atomic_load(&PAGE->slot[3].port)); kernel_sleep(PAGE->slot[3].port);
+        asleep(&PAGE->slot[3]);  // routed: the platform holds that thread before the call
         if (!strcmp(c, "sigwait_late_changed")) {  // the kernel keeps the set it copied; the program's memory now has another
             CHECK(mmap(set_, 16384, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == (void *)set_); sigaddset(set_, SIGUSR2);
         }
