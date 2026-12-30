@@ -2117,14 +2117,17 @@ impl Session {
                 || self.spawn.is_some()
                 || self.script.is_some())
     }
-    fn go(&mut self, packet: &str) -> Result<()> {
+    fn go(&mut self, given: &str) -> Result<()> {
         self.back_from_aside();
         self.watch_sigwait()?;
         self.send_stopped()?;
-        let first = self.before_resume(packet)?;
-        let packet = first.as_deref().unwrap_or(packet);
+        let first = self.before_resume(given)?;
+        let packet = first.as_deref().unwrap_or(given);
         let before = self.before_own_code(packet)?;
         let packet = before.as_deref().unwrap_or(packet);
+        if packet != given || !self.begins_now() {
+            self.begins_later()?;
+        }
         // The resume itself can have lost a signal, or have opened a window.
         self.watch_sigwait()?;
         self.gives(packet)?;
@@ -6226,7 +6229,11 @@ impl MacosTraceBackend {
         s.thread = thread;
         s.replaced |= fields.get("reason") == Some(&"exec");
         // Before anything looks at the threads. An `exec` has replaced them.
-        let back = !s.replaced && s.sigwait_back(thread)?;
+        let began = match s.replaced {
+            true => None,
+            false => s.sigwait_began(thread, stopped_signal)?,
+        };
+        let back = began.as_ref().is_some_and(|b| b.back);
         if self.routed_group {
             self.check_unseen(index)?;
         }
@@ -6366,7 +6373,20 @@ impl MacosTraceBackend {
         if self.routed_group {
             s.leave_wait()?;
         }
-        s.sigwait_left(thread, pc, signal);
+        if let Some(began) = began {
+            if began.took {
+                self.told_all(index)?;
+                self.sessions[index].sigwait_took();
+            }
+            let s = &mut self.sessions[index];
+            if began.over {
+                return match began.asked {
+                    Some(why) => s.sigwait_stays(thread, why),
+                    None => s.continue_absorbed(),
+                };
+            }
+        }
+        let s = &mut self.sessions[index];
         #[cfg(feature = "test-park-order")]
         if index == 0 && signal == libc::SIGTRAP {
             park::waits::during(s, thread)?;
@@ -6476,17 +6496,18 @@ impl MacosTraceBackend {
                 }
             }
         }
-        if self.routed_group && signal == libc::SIGTRAP {
-            if let Some(number) = self.sessions[index].at_sigwait(pc) {
-                return self.sessions[index].sigwait_comes(thread, number, regs);
-            }
+        if self.routed_group && signal == libc::SIGTRAP && self.sessions[index].at_sigwait(pc) {
+            return self.sessions[index].sigwait_comes(thread, regs);
         }
         if self.routed_group && signal == libc::SIGCHLD && self.sessions[index].in_sigwait(&regs)? {
             // sigwait returns with this signal, whatever answers the stop.
-            self.sessions[index].sigwait_takes(thread)?;
+            let lost = self.sessions[index].sigwait_takes(thread)?;
             self.told_all(index)?;
             let news = &mut self.sessions[index].news;
-            news.called(thread, park::Notice::None);
+            match lost {
+                true => news.taken_by_sigwait(thread),
+                false => news.called(thread, park::Notice::None),
+            }
             news.details_over();
             self.sessions[index].news.taken = true;
         }
@@ -10966,9 +10987,18 @@ mod tests {
         let (notification, rest) = body.split_once("if deliverable_signal(signal)").unwrap();
         // A stop in the thread's own window comes before a branch that puts the signal off:
         // it can be the SIGCHLD that this platform sent.
-        let (_, notification) = notification
+        let (early, notification) = notification
             .split_once("if s.pending.get(&thread).is_some_and(")
             .unwrap();
+        // Before it: a sigwait that is over, and the end of a handler's first step.
+        let (sigwait, step) = early
+            .split_once("if s.news.stepped.take() == Some(thread)")
+            .unwrap();
+        let (_, over) = sigwait.split_once("if began.over {").unwrap();
+        assert!(over.contains("None => s.continue_absorbed(),"));
+        for path in [sigwait, over, step] {
+            assert_eq!(path.matches("continue_absorbed()").count(), 1);
+        }
         let (window, notification) = notification
             .split_once("if self.routed_group && s.in_child_handler() {")
             .unwrap();
@@ -10998,8 +11028,8 @@ mod tests {
         assert_eq!(exec.matches("continue_absorbed()").count(), 1);
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            10,
-            "a finished step, a handler's sibling, other notifications, a call beside an open one, gate, parked \
+            11,
+            "a sigwait that is over, a finished step, a handler's sibling, other notifications, a call beside an open one, gate, parked \
              owner, a waiting call, a waiting exec and other stops must resume through \
              `continue_absorbed`, which keeps an open window's freeze"
         );

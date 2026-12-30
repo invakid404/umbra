@@ -69,6 +69,9 @@ pub(super) struct Asked {
     pub(super) pending: Option<bool>,
 }
 
+/// A child's process ID and start time.
+type Child = (i32, Option<(u64, u64)>);
+
 /// One process's side of the notices: what it owes its own program, and what
 /// its parent's program has been told of its end.
 #[derive(Default)]
@@ -105,10 +108,12 @@ pub(super) struct News {
     look: u64,
     /// How many children's ends were seen.
     pub(super) ends: u64,
-    /// The children that have not ended as far as is known: process ID and start time.
-    children: Vec<(i32, Option<(u64, u64)>)>,
+    /// The children that have not ended as far as is known.
+    children: Vec<Child>,
     /// Their ends that this process saw first, until each child's own record has it.
     seen: Vec<End>,
+    /// Every end for which a lost signal can still stand, with its child.
+    ended: Vec<(u64, Child)>,
     /// The calls that are owed for lost signals, the oldest first for each thread. Only the
     /// start of the call takes one off. Anything else that would end one ends the run.
     pub(super) owed: std::collections::BTreeMap<ThreadId, Vec<Loss>>,
@@ -266,6 +271,14 @@ impl News {
         self.settle(then);
     }
 
+    /// `sigwait` returned the signal of this thread. Natively the child can have ended just then,
+    /// after the thread blocked its signal, so no handler call is owed to it any more.
+    pub(super) fn taken_by_sigwait(&mut self, thread: ThreadId) {
+        while self.owed.contains_key(&thread) {
+            self.called(thread, Notice::None);
+        }
+    }
+
     /// The last resume gave `thread` its signal, but another stop came before its handler. A call
     /// for a lost signal stays owed until it is seen to begin.
     pub(super) fn on_its_way(&mut self, thread: ThreadId) {
@@ -341,6 +354,9 @@ pub(super) struct Loss {
     /// The call has the details of the last of these ends: after the first number, up to the
     /// second. None there: the program sent the signal itself.
     ends: (u64, u64),
+    /// The signal can stand for every end up to this one that comes after `ends.0`. This is more
+    /// than `ends` if it was sent again, joined the signal of a later end and was lost once more.
+    covers: u64,
     /// The handler that was installed then, if it is certain.
     handler: Handled,
     /// Some thread has run the program's code since, before the signal was sent again. So another
@@ -383,7 +399,7 @@ enum Handled {
 
 /// A child's end as its parent's look saw it. The ends of one look have no known order.
 struct End {
-    child: (i32, Option<(u64, u64)>),
+    child: Child,
     order: u64,
     look: u64,
     status: i32,
@@ -1781,6 +1797,22 @@ impl Session {
         }
     }
 
+    /// A child of this process, for a test of its own looks.
+    #[cfg(all(test, feature = "test-park-order"))]
+    pub(super) fn knows_child(&mut self, pid: i32) {
+        let Lookup::Found { start, .. } = lookup(pid) else {
+            panic!("no child {pid}");
+        };
+        self.news.children.push((pid, Some(start)));
+    }
+    /// The signal of `thread` was sent again, and the thread ran on.
+    #[cfg(all(test, feature = "test-park-order"))]
+    pub(super) fn sent_and_ran(&mut self, thread: ThreadId) {
+        self.mark_sent(thread);
+        let owed = self.news.owed.get_mut(&thread).unwrap();
+        owed.iter_mut().for_each(|loss| loss.ran = true);
+    }
+
     /// A `SIGCHLD` is gone that the kernel had given to this thread.
     pub(super) fn lose(&mut self, thread: ThreadId) -> Result<()> {
         self.look_at_ends()?;
@@ -1793,6 +1825,7 @@ impl Session {
         let owed = news.owed.entry(thread).or_default();
         if let Some(last) = owed.last_mut() {
             last.loose = false;
+            last.covers = known;
             // The one that was sent again, or one more before the thread ran on: natively a
             // thread that takes its signal late has one call for both.
             if last.sent.take().is_some() || !last.ran {
@@ -1812,6 +1845,7 @@ impl Session {
         owed.push(Loss {
             number,
             ends: (given.min(known), known),
+            covers: known,
             handler: Handled::Unknown,
             others: false,
             ran: false,
@@ -1827,6 +1861,9 @@ impl Session {
     pub(super) fn look_at_ends(&mut self) -> Result<()> {
         let parent = self.id.0.native_id;
         let look = self.news.ends;
+        let owed = self.news.owed.values().flatten().map(|l| l.ends.0);
+        let oldest = owed.fold(self.news.given, u64::min);
+        self.news.ended.retain(|(order, _)| *order > oldest);
         loop {
             let before = self.news.ends;
             for child in self.news.children.clone() {
@@ -1846,6 +1883,7 @@ impl Session {
                 };
                 self.news.children.retain(|c| *c != child);
                 self.news.ends += 1;
+                self.news.ended.push((self.news.ends, child));
                 self.news.seen.push(End {
                     child,
                     order: self.news.ends,
@@ -2725,7 +2763,7 @@ impl Session {
         }
         // The register keeps the number after the call; the PC does not. An armed check point
         // hides its `svc`.
-        if self.at_sigwait(pc.wrapping_sub(4)).is_some() {
+        if self.at_sigwait(pc.wrapping_sub(4)) {
             return true;
         }
         let mut word = [0; 4];
@@ -4035,18 +4073,22 @@ impl Session {
     }
 
     /// Before each resume of the stopped process, and before a signal is sent again: the check
-    /// points on `sigwait` are armed while a call for a lost `SIGCHLD` is owed, and until each
-    /// thread that was held there for it has gone on with the set that it came with. Every
-    /// loss is found at a stop, so they are there before any send. A new process copies this
-    /// one's memory, so they are off during a `fork`.
+    /// points on `sigwait` are armed while a call for a lost `SIGCHLD` is owed. Every loss is
+    /// found at a stop, so they are there before any send. They are off while a thread that came
+    /// there begins its call alone. A new process copies this one's memory, so they are off
+    /// during a `fork` too.
     pub(super) fn watch_sigwait(&mut self) -> Result<()> {
         if self.news.owed.is_empty() {
             self.news.sigwait_since.clear();
         }
         let forks = |p: &Pending| matches!(p.kind, ReturnKind::Fork { .. });
-        let kept = self.sigwait.as_ref().is_some_and(|s| !s.kept.is_empty());
+        let begins = self.sigwait.as_ref().is_some_and(|s| s.begins.is_some());
+        let owed = !self.news.owed.is_empty();
+        #[cfg(feature = "test-park-order")]
+        let owed = owed || waits::watches();
         let wanted = self.news.routed
-            && (kept || !self.news.owed.is_empty())
+            && owed
+            && !begins
             && !self.torn_down
             && !self.pending.values().any(forks);
         let Some(stubs) = self.sigwait.as_ref().filter(|s| s.armed != wanted) else {
@@ -4063,7 +4105,7 @@ impl Session {
             }
         };
         let kind = if wanted { 'Z' } else { 'z' };
-        for (site, _) in &sites {
+        for site in &sites {
             self.rsp.ok(&format!("{kind}0,{site:x},4"))?;
         }
         if let Some(stubs) = self.sigwait.as_mut() {
@@ -4074,232 +4116,324 @@ impl Session {
         Ok(())
     }
 
-    /// The check point of a `sigwait` stub is here: the other place where a thread makes its call.
-    pub(super) fn at_sigwait(&self, pc: u64) -> Option<u64> {
-        let stubs = self.sigwait.as_ref().filter(|s| s.armed)?;
-        let mut sites = stubs.sites.iter().flatten();
-        sites.find(|(site, _)| *site == pc).map(|(_, on)| *on)
+    /// The check point of a `sigwait` stub is here.
+    pub(super) fn at_sigwait(&self, pc: u64) -> bool {
+        let stubs = self.sigwait.as_ref();
+        stubs.is_some_and(|s| s.armed && s.sites.iter().flatten().any(|site| *site == pc))
     }
 
     /// `thread` is at the `svc` of `sigwait` while a call for a lost `SIGCHLD` is owed. If its set
     /// has `SIGCHLD`, the kernel would give it the signal that is sent again, also one that is
-    /// pending on another thread alone. Natively the handler had its call before.
+    /// pending on another thread alone.
     ///
-    /// The thread that is owed the call has gone on without it, so the run ends. Another one
-    /// stays here until no call is owed. With no window open the run ends if the owed thread is
-    /// seen to block the signal, or if the thread has waited here for as long as an `exec` waits.
-    /// Beside another thread's window that is not checked, and in the thread's own window the
-    /// run ends at once (#650). The reason can name another owed thread (#651).
+    /// Without `SIGCHLD` in the set, or with one that the kernel refuses, the call begins at once.
+    /// With it, `can_settle` decides:
     ///
-    /// A held thread keeps its own registers, and its set is kept here: a signal handler sees the
-    /// registers. One that goes on is changed only until the next stop: see `sigwait_back`.
-    pub(super) fn sigwait_comes(
-        &mut self,
-        thread: ThreadId,
-        on: u64,
-        mut regs: RegisterSet,
-    ) -> Result<()> {
+    /// - The program cannot know yet that the child had ended. So natively it can have ended just
+    ///   now, and `sigwait` gets the signal. The thread that is owed the call goes first for a
+    ///   moment, because that is what happened. It costs nothing if that is wrong.
+    /// - The program can know it. Then `sigwait` may not have the signal, and the thread stays here
+    ///   until no call is owed. With no window open the run ends if the owed thread is seen to
+    ///   block the signal, or if the thread has waited here for as long as an `exec` waits. Beside
+    ///   another thread's window that is not checked, and in the thread's own window or on the owed
+    ///   thread itself the run ends at once (#650). The reason can name another owed thread
+    ///   (#651). With an open cancel request the kernel answers before it looks at the set, so that
+    ///   is asked before the run ends, and before the thread waits for a window.
+    pub(super) fn sigwait_comes(&mut self, thread: ThreadId, regs: RegisterSet) -> Result<()> {
         let owed = !self.news.owed.is_empty();
-        let given = get(&regs, 0)?;
-        let kept = self.sigwait.as_ref().and_then(|s| s.kept.get(&thread));
-        let kept = kept.filter(|(at, _)| *at == given).map(|(_, set)| *set);
-        if !owed && kept.is_none() {
+        #[cfg(feature = "test-park-order")]
+        let owed = owed || waits::watches();
+        if !owed {
             // The next resume takes the check point away. If a loss is found before that, the
             // thread comes here again.
-            self.news.sigwait_since.remove(&thread);
             return self.continue_absorbed();
         }
-        if !matches!(get(&regs, 16)?, 330 | 422) {
-            // Another call from this place. It needs no check, and it goes on as it is.
-            return self.sigwait_goes(thread, on, regs, None);
-        }
-        let now = match kept.map_or_else(|| self.sigwait_set(given), Ok) {
-            Ok(now) => now,
-            Err(errno) => {
-                // The kernel would refuse it now, before it looks at anything else. The library's
-                // own code after the call goes on with that answer.
-                self.news.sigwait_since.remove(&thread);
-                refuse(&mut regs, errno as u64)?;
-                self.set_regs(thread, &regs)?;
-                #[cfg(feature = "test-park-order")]
-                {
-                    eprintln!("routed: sigwait refused tid={}", thread.0.native_id);
-                    waits::set_changes(self, given);
-                }
-                return self.continue_absorbed();
-            }
+        let number = get(&regs, 16)?;
+        let waits = matches!(number, 330 | 422);
+        let set = match waits {
+            true => self.sigwait_set(get(&regs, 0)?),
+            false => None,
         };
-        if !owed || u32::from_ne_bytes(now) & CHILD == 0 {
-            self.news.sigwait_since.remove(&thread);
-            return self.sigwait_goes(thread, on, regs, Some(now));
+        let Some(set) = set.filter(|set| set & CHILD != 0) else {
+            return self.begins_alone(thread, regs, How::Plain);
+        };
+        let settles = self.can_settle();
+        if settles && self.sigwait_may_take(thread)? {
+            return self.begins_alone(thread, regs, How::Takes(set == CHILD));
         }
-        // The kernel copies the set when the call begins, which natively is now.
-        let stubs = self.sigwait.as_mut().unwrap();
-        stubs.kept.insert(thread, (given, now));
+        if self.news.owed.is_empty() {
+            return self.continue_absorbed();
+        }
         let (id, pid) = (thread.0.native_id, self.id.0.native_id);
-        if let Some(loss) = self.news.owed.get(&thread).and_then(|l| l.first()) {
-            return Err(unsupported(match loss.sent {
-                None => format!(
-                    "park: thread {id:x} began a sigwait before its lost SIGCHLD could be sent \
-                     again, and sigwait would take the signal in place of the handler: pid={pid}"
-                ),
-                Some(_) => format!(
-                    "park: thread {id:x} began a sigwait before the handler call for a lost \
-                     SIGCHLD, and sigwait would take the signal that was sent again: pid={pid}"
-                ),
-            }));
-        }
+        let own = self.news.owed.get(&thread).and_then(|l| l.first());
         let owed = *self.news.owed.keys().next().unwrap();
         let ends = |why: &str| {
-            Err(unsupported(format!(
+            Some(format!(
                 "park: thread {id:x} began a sigwait, which would take the lost SIGCHLD that is \
                  sent again to thread {:x}, and {why}: pid={pid}",
                 owed.0.native_id
-            )))
+            ))
         };
-        if let Some(window) = self.pending.values().next().map(|p| p.thread) {
-            if window == thread {
-                return ends("the handler call there cannot come during this thread's own call");
+        let window = self.pending.values().next().map(|p| p.thread);
+        let mut why = match own.filter(|_| !settles).map(|loss| loss.sent) {
+            Some(None) => Some(format!(
+                "park: thread {id:x} began a sigwait before its lost SIGCHLD could be sent again, \
+                 and sigwait would take the signal in place of the handler: pid={pid}"
+            )),
+            Some(Some(_)) => Some(format!(
+                "park: thread {id:x} began a sigwait before the handler call for a lost SIGCHLD, \
+                 and sigwait would take the signal that was sent again: pid={pid}"
+            )),
+            None if window == Some(thread) => {
+                ends("the handler call there cannot come during this thread's own call")
             }
-            if self.handler_call.is_none() && self.news.apart.contains_key(&thread) {
-                // As for a traced call: it is held until the open call has returned.
-                self.news.apart.insert(thread, true);
+            None => None,
+        };
+        if why.is_none() && window.is_none() {
+            if !settles && self.blocks_owed()?.is_some() {
+                why = ends("that thread blocks the signal");
             }
-            return self.continue_absorbed();
-        }
-        if let Some(_blocks) = self.blocks_owed()? {
+            let now = crate::clock::now();
+            let since = *self.news.sigwait_since.entry(thread).or_insert(now);
+            if why.is_none() && now >= since + STOP_BUDGET {
+                why = ends(&format!(
+                    "the handler call there did not begin within {:.1} s",
+                    STOP_BUDGET.as_secs_f64()
+                ));
+            }
             #[cfg(feature = "test-park-order")]
-            eprintln!("routed: sigwait blocked by tid={}", _blocks.0.native_id);
-            return ends("that thread blocks the signal");
-        }
-        let now = crate::clock::now();
-        let since = *self.news.sigwait_since.entry(thread).or_insert(now);
-        if now >= since + STOP_BUDGET {
-            return ends(&format!(
-                "the handler call there did not begin within {:.1} s",
-                STOP_BUDGET.as_secs_f64()
-            ));
-        }
-        #[cfg(feature = "test-park-order")]
-        if since == now {
-            {
+            if since == now {
                 waits::at_sigwait(self);
                 waits::interrupts(self, thread);
             }
+        }
+        if number == 330 && (why.is_some() || window.is_some()) {
+            return self.begins_alone(thread, regs, How::Asks(why));
+        }
+        self.sigwait_stays(thread, why)
+    }
+
+    /// `thread` stays at the check point, or the run ends and says `why`.
+    pub(super) fn sigwait_stays(&mut self, thread: ThreadId, why: Option<String>) -> Result<()> {
+        if let Some(why) = why {
+            return Err(unsupported(why));
+        }
+        let beside = !self.pending.is_empty() && self.handler_call.is_none();
+        if beside && self.news.apart.contains_key(&thread) {
+            // As for a traced call: it is held until the open call has returned.
+            self.news.apart.insert(thread, true);
         }
         // It traps here again.
         self.continue_absorbed()
     }
 
-    /// The set of a `sigwait` that is about to begin, as it is now, or the kernel's reason not to
-    /// take it.
-    pub(super) fn sigwait_set(&self, given: u64) -> std::result::Result<[u8; 4], i32> {
-        // No signal that a program can wait for.
-        const NEVER: u32 = 1 << (libc::SIGKILL - 1) | 1 << (libc::SIGSTOP - 1);
-        let mut set = [0; 4];
-        if given == 0 {
-            return Err(libc::EINVAL);
-        }
-        if self.task.read(given, &mut set).is_err() {
-            return Err(libc::EFAULT);
-        }
-        if u32::from_ne_bytes(set) & !NEVER == 0 {
-            return Err(libc::EINVAL);
-        }
-        Ok(set)
+    /// Whether the program cannot know yet that a lost `SIGCHLD` had come: no child for whose end
+    /// one of them can stand is collected. For the program each of these children can still have
+    /// ended a moment ago. A signal that the program sent itself stands for no child.
+    ///
+    /// These have to be the children of the lost signal itself. Another child that has ended and is
+    /// still there says nothing about it.
+    pub(super) fn can_settle(&self) -> bool {
+        let parent = self.id.0.native_id;
+        let there = |end: u64| {
+            let mut ended = self.news.ended.iter();
+            ended
+                .find(|(order, _)| *order == end)
+                .is_some_and(|(_, c)| {
+                    matches!(lookup(c.0), Lookup::Found { status: SZOMB, start, ppid }
+                    if Some(start) == c.1 && ppid as u64 == parent)
+                })
+        };
+        let mut owed = self.news.owed.values().flatten();
+        !self.news.owed.is_empty()
+            && owed.all(|l| l.ends.0 < l.ends.1 && (l.ends.0 + 1..=l.covers).all(there))
     }
 
-    /// `thread` makes its call from the other place `on`, where no check point is. The kernel
-    /// copies the set only when the call begins, so a `sigwait` gets a copy that is written for
-    /// it now: an earlier one could have been changed by the program.
-    fn sigwait_goes(
-        &mut self,
-        thread: ThreadId,
-        on: u64,
-        own: RegisterSet,
-        set_now: Option<[u8; 4]>,
-    ) -> Result<()> {
-        let given = get(&own, 0)?;
-        let copy = set_now.map_or(Ok(given), |now| self.sigwait_copy(thread, now))?;
-        let mut regs = own.clone();
-        set(&mut regs, 0, copy)?;
-        set(&mut regs, PC, on)?;
-        self.set_regs(thread, &regs)?;
-        let last = on + 4 * after_call(on)?.len() as u64;
-        let went = Passing {
-            own,
-            on,
-            last,
-            copy,
-        };
-        self.sigwait.as_mut().unwrap().passing.insert(thread, went);
-        #[cfg(feature = "test-park-order")]
+    /// The `sigwait` of `thread` may have a signal that is owed. Whether its call begins now: the
+    /// signal is pending, and the threads that are owed it had their chance to take it before.
+    fn sigwait_may_take(&mut self, thread: ThreadId) -> Result<bool> {
+        const CHANCE: Duration = Duration::from_secs(1);
+        if !self.news.lost.is_empty() {
+            self.send_notice()?;
+        }
+        if !self.news.lost.is_empty() || !self.news.on_way.is_empty() || self.news.owed.is_empty() {
+            return Ok(false);
+        }
+        // One of them has taken it, and its stop is on the way.
+        let taken = Record::read(self.id.0.native_id as i32)?.and_then(|r| r.taken());
+        if taken.is_some_and(|n| ![0, libc::SIGTRAP].contains(&n)) {
+            return Ok(false);
+        }
+        if self.news.owed.contains_key(&thread)
+            || !self.pending.is_empty()
+            || self.blocks_owed()?.is_some()
         {
-            eprintln!("routed: sigwait goes on tid={}", thread.0.native_id);
-            waits::set_changes(self, given);
+            return Ok(true);
+        }
+        let now = crate::clock::now();
+        let since = self.news.sigwait_since.get(&thread);
+        Ok(since.is_some_and(|since| now >= *since + CHANCE))
+    }
+
+    /// The set of a `sigwait` that is about to begin, if it can be read.
+    pub(super) fn sigwait_set(&self, given: u64) -> Option<u32> {
+        let mut set = [0; 4];
+        let read = given != 0 && self.task.read(given, &mut set).is_ok();
+        read.then(|| u32::from_ne_bytes(set))
+    }
+
+    /// `thread` makes its call from its own place, with every other thread held until the call has
+    /// begun. It ends at the next stop: that of this one step, or of this platform's interrupt if
+    /// the call sleeps, or any other one that comes first.
+    fn begins_alone(&mut self, thread: ThreadId, own: RegisterSet, how: How) -> Result<()> {
+        if matches!(how, How::Asks(_)) {
+            let mut regs = own.clone();
+            set(&mut regs, 0, 0)?;
+            self.set_regs(thread, &regs)?;
+        } else {
+            self.news.sigwait_since.remove(&thread);
+            #[cfg(feature = "test-park-order")]
             waits::interrupts(self, thread);
         }
-        self.continue_absorbed()
+        let begins = Begins { thread, own, how };
+        self.sigwait.as_mut().unwrap().begins = Some(begins);
+        self.returned_syscall = None;
+        self.stopped = false;
+        self.go(&format!("vCont;s:{:x}", thread.0.native_id))
     }
 
-    /// A copy of this set for the next call of `thread`. A thread has one call at a time, so its
-    /// place is free then. It is always written: the program can have changed it.
-    pub(super) fn sigwait_copy(&mut self, thread: ThreadId, now: [u8; 4]) -> Result<u64> {
-        let slot = self.sigwait.as_ref().and_then(|s| s.slots.get(&thread));
-        if let Some(slot) = slot.copied() {
-            self.write(slot, &now)?;
-            return Ok(slot);
-        }
-        let slot = self.allocate(&now)?;
-        self.sigwait.as_mut().unwrap().slots.insert(thread, slot);
-        Ok(slot)
+    pub(super) fn begins_sigwait(&self) -> bool {
+        self.sigwait.as_ref().is_some_and(|s| s.begins.is_some())
     }
 
-    /// Each stop of the running image comes here before its registers are used, and so before the
-    /// kernel makes the frame of a signal handler. Each thread that went on from the other place
-    /// gets its own place and pointer back: before the call if it has not begun, else inside it
-    /// or after it. So a handler finds what it would find natively, and a call that begins again
-    /// comes to the check point. True if that changed the thread that stopped.
-    pub(super) fn sigwait_back(&mut self, stopped: ThreadId) -> Result<bool> {
-        let passing = self
-            .sigwait
-            .as_mut()
-            .map(|s| std::mem::take(&mut s.passing));
-        let mut changed = false;
-        for (thread, went) in passing.into_iter().flatten() {
-            // A thread that has ended has no registers.
-            if thread != stopped && used(self.id.0.native_id as i32, thread).is_none() {
-                continue;
-            }
-            let now = self.regs(thread)?;
-            let Some((regs, begun)) = went.back(&now, |at| {
-                let mut words = [0; 16];
-                self.task.read(at, &mut words).ok()?;
-                Some((u64at(&words, 0).ok()?, u64at(&words, 8).ok()?))
-            })?
-            else {
-                self.sigwait.as_mut().unwrap().kept.remove(&thread);
-                continue;
-            };
-            self.set_regs(thread, &regs)?;
-            if begun {
-                self.sigwait.as_mut().unwrap().kept.remove(&thread);
-            }
-            changed |= thread == stopped;
-        }
-        Ok(changed)
+    /// Whether what was decided for that call still holds. The resume itself can find one more loss.
+    pub(super) fn begins_now(&self) -> bool {
+        let begins = self.sigwait.as_ref().and_then(|s| s.begins.as_ref());
+        let takes = begins.is_some_and(|b| matches!(b.how, How::Takes(_)));
+        !takes || self.news.lost.is_empty() && self.can_settle()
     }
 
-    /// `thread` stopped with these registers. A set is kept only while its thread stays at the
-    /// check point: a signal handler that comes first can change the set, and natively the call
-    /// begins after it. `SIGSTOP` has no handler, and this platform's own interrupt is one.
-    pub(super) fn sigwait_left(&mut self, thread: ThreadId, pc: u64, signal: i32) {
-        let stays = [libc::SIGTRAP, libc::SIGSTOP].contains(&signal);
-        if !stays || self.at_sigwait(pc).is_none() {
-            if let Some(stubs) = self.sigwait.as_mut() {
-                stubs.kept.remove(&thread);
-            }
+    /// Something else comes first. The thread is still at the check point, and comes there again.
+    pub(super) fn begins_later(&mut self) -> Result<()> {
+        let begins = self.sigwait.as_mut().and_then(|s| s.begins.take());
+        if let Some(b) = begins.filter(|b| matches!(b.how, How::Asks(_))) {
+            let marked = std::mem::replace(&mut self.stopped, true);
+            let back = self.set_regs(b.thread, &b.own);
+            self.stopped = marked;
+            back?;
         }
+        Ok(())
+    }
+
+    /// Each stop of the running image comes here first, before its registers are used. If a call
+    /// began alone, this says how far it is, and the other threads go on from here.
+    pub(super) fn sigwait_began(
+        &mut self,
+        stopped: ThreadId,
+        signal: i32,
+    ) -> Result<Option<Began>> {
+        let Some(b) = self.sigwait.as_mut().and_then(|s| s.begins.take()) else {
+            return Ok(None);
+        };
+        let mut began = Began {
+            over: false,
+            back: false,
+            asked: None,
+            took: false,
+        };
+        // A thread that has ended has no registers.
+        if b.thread != stopped && gone(self.id.0.native_id as i32, b.thread)? {
+            return Ok(Some(began));
+        }
+        let now = self.regs(b.thread)?;
+        let (site, given, answer) = (get(&b.own, PC)?, get(&b.own, 0)?, get(&b.own, 1)?);
+        let (after, first) = (get(&now, PC)? == site + 4, get(&now, 0)?);
+        began.over = after && b.thread == stopped && signal == libc::SIGTRAP;
+        #[cfg(feature = "test-park-order")]
+        if after && !matches!(b.how, How::Asks(_)) {
+            eprintln!("routed: sigwait began alone tid={}", b.thread.0.native_id);
+            waits::set_changes(self, given);
+        }
+        match b.how {
+            How::Plain => {}
+            How::Asks(_) if after && first == libc::EINTR as u64 => {
+                self.news.sigwait_since.remove(&b.thread);
+            }
+            How::Asks(why) => {
+                self.set_regs(b.thread, &b.own)?;
+                (began.asked, began.back) = (Some(why), b.thread == stopped);
+            }
+            // It has returned if its answer is in place of its first argument. With `EFAULT` the
+            // kernel took a signal that it could not store: the set could be read.
+            How::Takes(only) if after && first != given => {
+                let mut number = [0; 4];
+                let stored =
+                    first == 0 && answer != 0 && self.task.read(answer, &mut number).is_ok();
+                began.took = match first {
+                    0 if stored => i32::from_ne_bytes(number) == libc::SIGCHLD,
+                    0 | FAULT if only => true,
+                    0 | FAULT => {
+                        return Err(unsupported(format!(
+                            "park: thread {:x} began a sigwait for more signals than SIGCHLD, \
+                             and it did not store which one it took. Umbra cannot tell whether \
+                             that was a lost SIGCHLD: pid={}",
+                            b.thread.0.native_id, self.id.0.native_id
+                        )))
+                    }
+                    _ => false,
+                };
+            }
+            How::Takes(_) => {}
+        }
+        Ok(Some(began))
+    }
+
+    /// The call that began alone took a `SIGCHLD`. The kernel gives the one of the first thread
+    /// that has it pending.
+    pub(super) fn sigwait_took(&mut self) {
+        let mut ids = vec![0; 8192];
+        let bytes = thread_list(self.id.0.native_id as i32, &mut ids);
+        let order = |t: &&ThreadId| {
+            let known = &ids[..bytes / 8];
+            let at = known.iter().position(|id| *id == t.0.native_id);
+            at.unwrap_or(usize::MAX)
+        };
+        if let Some(thread) = self.news.sent.iter().min_by_key(order).copied() {
+            self.news.taken_by_sigwait(thread);
+        }
+        self.news.details_over();
+        #[cfg(feature = "test-park-order")]
+        eprintln!("routed: sigwait took the lost signal");
+    }
+
+    /// The call that began alone sleeps, or its thread has ended. Then no stop comes by itself.
+    fn sigwait_began_asleep(&self) -> Result<bool> {
+        let Some(b) = self.sigwait.as_ref().and_then(|s| s.begins.as_ref()) else {
+            return Ok(false);
+        };
+        if self.stopped
+            || self.torn_down
+            || self.news.woken
+            || self.wake_deadline.is_some()
+            || self.signals.pending()
+            || self.signals.closed()
+        {
+            return Ok(false);
+        }
+        let pid = self.id.0.native_id as i32;
+        if gone(pid, b.thread)? {
+            return Ok(true);
+        }
+        let inside = (get(&b.own, PC)? + 4, get(&b.own, 16)?);
+        let Some(hold) = Hold::take(self.task.0)? else {
+            return Ok(false);
+        };
+        let threads = hold.threads();
+        let rests = used(pid, b.thread).is_some_and(|(_, rests)| rests);
+        hold.release()?;
+        let at = threads.into_iter().flatten();
+        let mut at = at.filter(|at| at.id == b.thread.0.native_id);
+        Ok(rests && at.any(|at| (at.at.pc, at.number) == inside))
     }
 
     /// At a stop, a thread that is owed a call and is seen to block `SIGCHLD`. A parked one was
@@ -4335,7 +4469,7 @@ impl Session {
             let pc = get(&self.regs(thread)?, PC)?;
             let mut word = [0; 4];
             // An armed check point hides the instruction.
-            let own = self.at_sigwait(pc.wrapping_sub(4)).is_none()
+            let own = !self.at_sigwait(pc.wrapping_sub(4))
                 && self.task.read(pc.wrapping_sub(4), &mut word).is_ok()
                 && u32::from_ne_bytes(word) != SVC;
             let seen = self.news.ran_past.entry(thread).or_insert(0);
@@ -4347,11 +4481,12 @@ impl Session {
         Ok(found)
     }
 
-    /// `sigwait` returned a `SIGCHLD` that stands for a lost one. Natively the handler had its
-    /// call, and `sigwait` got nothing.
-    pub(super) fn sigwait_takes(&self, thread: ThreadId) -> Result<()> {
-        if !self.news.owed.contains_key(&thread) {
-            return Ok(());
+    /// `thread` stopped with a `SIGCHLD` that its `sigwait` returns. True: it stands for a lost
+    /// one, and natively `sigwait` can have got that. If the program knows that the child had
+    /// ended before, then its handler had the call, and the run ends.
+    pub(super) fn sigwait_takes(&self, thread: ThreadId) -> Result<bool> {
+        if !self.news.owed.contains_key(&thread) || self.can_settle() {
+            return Ok(self.news.owed.contains_key(&thread));
         }
         Err(unsupported(format!(
             "park: thread {:x} began a sigwait before the handler call for a lost SIGCHLD, and \
@@ -4953,7 +5088,7 @@ impl Session {
             if at.id != thread.0.native_id {
                 return;
             }
-            if self.sigwait_call(at.number, at.at.pc, at.first) {
+            if self.sigwait_call(at.number, at.at.pc, at.first) && !self.can_settle() {
                 sent = Ok(Sent::Waits);
                 return;
             }
@@ -4983,146 +5118,62 @@ impl Session {
 /// `SIGCHLD` is owed: `sigwait` would take the signal that is sent again, without a stop.
 ///
 /// Each is on the `svc` itself, so every way there meets it, also the return of a signal handler
-/// that interrupted the stub. A thread that may go on makes its call from the `svc` of another
-/// stub, which no check point uses and after which the same instructions follow. So the check
-/// point stays armed for every other thread.
+/// that interrupted the stub. A thread that may go on makes its call there too: the check points
+/// are taken away, and every other thread is held until that call has begun. So nobody else can
+/// pass them or change its set, and nothing of the thread is changed.
 pub(super) struct SigwaitStubs {
-    /// Each `svc` and the other one, or why there is none.
-    sites: std::result::Result<Vec<(u64, u64)>, String>,
+    /// Each `svc`, or why it was not found.
+    sites: std::result::Result<Vec<u64>, String>,
     armed: bool,
-    /// The pointer and the set of each thread that is held here, as it came.
-    kept: std::collections::BTreeMap<ThreadId, (u64, [u8; 4])>,
-    /// Each thread that went on since the last stop.
-    passing: std::collections::BTreeMap<ThreadId, Passing>,
-    /// The place for the copy of each thread that ever went on.
-    slots: std::collections::BTreeMap<ThreadId, u64>,
+    begins: Option<Begins>,
 }
-/// A thread that makes its call from the other place.
-pub(super) struct Passing {
-    /// Its registers at the library's own `svc`.
-    pub(super) own: RegisterSet,
-    pub(super) on: u64,
-    /// The other stub's last instruction, its return.
-    pub(super) last: u64,
-    pub(super) copy: u64,
+/// The thread that runs alone from a check point until its call has begun.
+struct Begins {
+    thread: ThreadId,
+    /// Its registers at the `svc`.
+    own: RegisterSet,
+    how: How,
 }
-impl Passing {
-    /// What the thread's registers would be natively, and whether its call has begun. `None`: it
-    /// has left the stub. `pair` reads two words of its memory.
-    pub(super) fn back(
-        &self,
-        now: &RegisterSet,
-        pair: impl Fn(u64) -> Option<(u64, u64)>,
-    ) -> Result<Option<(RegisterSet, bool)>> {
-        const FRAME: usize = 29;
-        const RETURN: usize = 30;
-        const STACK: usize = 31;
-        // A return address can be signed above this.
-        const ADDRESS: u64 = (1 << 47) - 1;
-        let inside = |at: u64| (self.on..=self.last).contains(&(at & ADDRESS));
-        let site = get(&self.own, PC)?;
-        let (pc, first, low) = (get(now, PC)?, get(now, 0)?, get(now, STACK)?);
-        let top = get(&self.own, STACK)?;
-        let same = low == top && get(now, RETURN)? == get(&self.own, RETURN)?;
-        if inside(pc) && same {
-            let mut regs = now.clone();
-            set(&mut regs, PC, pc - self.on + site)?;
-            // The answer replaces the pointer when the call returns.
-            if first == self.copy {
-                set(&mut regs, 0, get(&self.own, 0)?)?;
-            }
-            return Ok(Some((regs, pc != self.on)));
-        }
-        // The call has failed, and the stub, or a function that it calls, stores the error. The
-        // program can also be in a call of its own through this stub. So the stub's caller has to
-        // be the one of this call: in the return address, or in the frame that the stub makes.
-        let ours = |at: u64| at & ADDRESS == get(&self.own, RETURN).unwrap_or(0) & ADDRESS;
-        let above = get(&self.own, FRAME)?;
-        let framed = |at: u64| {
-            at == top - 16 && pair(at).is_some_and(|(next, back)| next == above && ours(back))
-        };
-        let (back, mut frame) = (get(now, RETURN)?, get(now, FRAME)?);
-        let mut fails = match inside(pc) {
-            true => low == top && ours(back) || framed(low),
-            false => inside(back) && framed(frame),
-        };
-        for _ in 0..4 {
-            if fails || inside(pc) || frame < low || frame >= top {
-                break;
-            }
-            let Some((next, back)) = pair(frame) else {
-                break;
-            };
-            fails = inside(back) && framed(next);
-            frame = next;
-        }
-        if !fails {
-            return Ok(None);
-        }
-        // That code changes nothing but the stored error. So the library's own code does it from
-        // the start, or returns if the error is stored already.
-        let mut regs = self.own.clone();
-        if first == u64::MAX {
-            set(&mut regs, 0, first)?;
-            set(&mut regs, 1, first)?;
-            set(&mut regs, PC, self.last - self.on + site)?;
-            return Ok(Some((regs, true)));
-        }
-        // The error is in one of these until it is stored.
-        let errno = [first, get(now, 19)?];
-        let Some(errno) = errno.into_iter().find(|e| (1..256).contains(e)) else {
-            return Err(error("sigwait", "a failed call without its error"));
-        };
-        refuse(&mut regs, errno)?;
-        Ok(Some((regs, true)))
-    }
+enum How {
+    /// Its set does not have `SIGCHLD`, or the kernel refuses it.
+    Plain,
+    /// It may take the signal that is owed. True: its set has no other signal.
+    Takes(bool),
+    /// The call is made with no set. The kernel looks for a cancel request first, and only then
+    /// at the set. So `EINTR` is the thread's own answer, and any other one says that there is no
+    /// request. Then the run ends for this reason, or the thread stays.
+    Asks(Option<String>),
 }
-/// The registers after a system call at their place that fails with `errno`.
-fn refuse(regs: &mut RegisterSet, errno: u64) -> Result<()> {
-    set(regs, 0, errno)?;
-    set(regs, 1, 0)?;
-    set(regs, CPSR, get(regs, CPSR)? | 1 << 29)?;
-    set(regs, PC, get(regs, PC)? + 4)
+/// What a stop shows of the call that began alone.
+pub(super) struct Began {
+    /// The stop is the end of that one step.
+    pub(super) over: bool,
+    /// The registers of the thread that stopped were put back.
+    pub(super) back: bool,
+    /// It asked for a cancel request, and there is none: what comes now.
+    pub(super) asked: Option<Option<String>>,
+    /// It took a `SIGCHLD`.
+    pub(super) took: bool,
 }
 impl SigwaitStubs {
     pub(super) fn find() -> Self {
-        let sites = Self::sites().map_err(|e| e.context);
         Self {
-            sites,
+            sites: Self::sites().map_err(|e| e.context),
             armed: false,
-            kept: Default::default(),
-            passing: Default::default(),
-            slots: Default::default(),
+            begins: None,
         }
     }
-    fn sites() -> Result<Vec<(u64, u64)>> {
-        // Some of these have another name on some systems. What has no name, no code can call.
-        fn all(names: [(&str, u64); 2]) -> Result<Vec<u64>> {
-            let mut sites = vec![];
-            for (name, number) in names {
-                match super::traced_stub_site(name, number) {
-                    Ok(site) => sites.push(site),
-                    Err(e) if e.context.starts_with("missing ") => {}
-                    Err(e) => return Err(e),
-                }
+    fn sites() -> Result<Vec<u64>> {
+        let mut sites = vec![super::traced_stub_site("__sigwait", 330)?];
+        // This one has another name on some systems. What has no name, no code can call.
+        for name in ["____sigwait_nocancel", "__sigwait_nocancel"] {
+            match super::traced_stub_site(name, 422) {
+                Ok(site) => sites.push(site),
+                Err(e) if e.context.starts_with("missing ") => {}
+                Err(e) => return Err(e),
             }
-            Ok(sites)
         }
-        let mut calls = all([("____sigwait_nocancel", 422), ("__sigwait_nocancel", 422)])?;
-        calls.push(super::traced_stub_site("__sigwait", 330)?);
-        let mut others = all([
-            ("____sigsuspend_nocancel", 410),
-            ("__sigsuspend_nocancel", 410),
-        ])?;
-        others.push(super::traced_stub_site("__sigsuspend", 111)?);
-        let pair = |site: u64| {
-            let after = after_call(site)?;
-            let same = |on: &u64| after_call(*on).is_ok_and(|a| a == after);
-            let on = others.iter().copied().find(same);
-            let on = on.ok_or_else(|| error("symbol", "no other stub ends as sigwait's does"))?;
-            Ok((site, on))
-        };
-        calls.into_iter().map(pair).collect()
+        Ok(sites)
     }
     #[cfg(all(test, feature = "test-park-order"))]
     pub(super) fn found(&self) -> std::result::Result<usize, String> {
@@ -5131,7 +5182,7 @@ impl SigwaitStubs {
     /// The places that are armed now.
     pub(super) fn armed(&self) -> Vec<u64> {
         let sites = self.sites.iter().flatten().filter(|_| self.armed);
-        sites.map(|s| s.0).collect()
+        sites.copied().collect()
     }
 }
 
@@ -5140,45 +5191,15 @@ enum Sent {
     Yes,
     /// The thread has ended.
     Gone,
-    /// It is in `sigwait`, so nothing was sent.
+    /// It is in `sigwait`, which would take a signal that the handler had natively. Nothing was
+    /// sent.
     Waits,
-}
-
-/// What a stub of this process's own shared library does after its `svc` at `site`, up to its
-/// return. A call out is given by its target, so two stubs with an equal answer do the same.
-fn after_call(site: u64) -> Result<Vec<u64>> {
-    const RET: u32 = 0xd65f_03c0;
-    const LONGEST: u64 = 16;
-    let shape = || error("symbol", "a stub has another shape after its svc");
-    let mut after = vec![];
-    for at in (1..=LONGEST).map(|n| site + 4 * n) {
-        // SAFETY: an instruction of this process's own shared library, before the stub's return.
-        let word = unsafe { (at as *const u32).read() };
-        if word >> 26 == 0b10_0101 {
-            let words = i64::from(((word << 6) as i32) >> 6);
-            after.push(at.wrapping_add_signed(4 * words));
-            continue;
-        }
-        // Another instruction that depends on its own place: only a short jump inside.
-        let inside = word >> 24 == 0x54 && (word >> 5) & 0x7_ffff <= LONGEST as u32;
-        let placed = word >> 25 == 0b010_1010 // b.cond
-            || word & 0x7c00_0000 == 0x1400_0000 // b
-            || word & 0x7c00_0000 == 0x3400_0000 // cbz, tbz
-            || word & 0x1f00_0000 == 0x1000_0000 // adr
-            || word & 0x3b00_0000 == 0x1800_0000; // ldr of a literal
-        if placed && !inside {
-            return Err(shape());
-        }
-        after.push(word.into());
-        if word == RET {
-            return Ok(after);
-        }
-    }
-    Err(shape())
 }
 
 /// `SIGCHLD` in a signal mask.
 const CHILD: u32 = 1 << (libc::SIGCHLD - 1);
+/// `EFAULT` as a register shows it.
+const FAULT: u64 = libc::EFAULT as u64;
 
 /// The answer also cleared the signal's number in the kernel, so it cannot be sent again.
 fn lost(pid: u64) -> UmbraError {
@@ -5642,6 +5663,12 @@ impl MacosTraceBackend {
         let Some(live) = s.live.as_ref() else {
             return Ok(());
         };
+        if s.sigwait_began_asleep()? {
+            return self.interrupt(index);
+        }
+        if s.begins_sigwait() {
+            return Ok(());
+        }
         // The waiting thread left its handler by a long jump. The others are still held for it.
         if s.news.alone.as_ref().is_some_and(|a| a.left)
             && !s.stopped
@@ -6102,8 +6129,13 @@ pub(super) mod waits {
         }
     }
 
-    /// A thread goes on from its check point with a set at `given` in which no `SIGCHLD` was seen.
-    /// In place of another thread of the program, which could do the same before the call begins,
+    /// The `sigwait` check points are armed with no call owed, so that a handler beside another
+    /// thread's open call meets one.
+    pub(crate) fn watches() -> bool {
+        selected() && (test("open_call_returns") || test("open_call_again"))
+    }
+    /// The call of a thread has begun with a set at `given` in which no `SIGCHLD` was seen. In place
+    /// of another thread of the program, which can do the same as soon as it is no longer held,
     /// this puts a set with `SIGCHLD` there (`lost_taken_set`), or lets a page with such a set be
     /// read (`lost_taken_unreadable`).
     pub(crate) fn set_changes(s: &Session, given: u64) {

@@ -10890,9 +10890,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // while a SIGCHLD call is owed, are in the resume and stop paths. All three still match.
     // Giving a checked sigwait its own registers back is in the stop handling. All three still
     // match 34d5cb51.
+    // A sigwait that begins alone is in the resume path and the stop handling. All three still
+    // match 34d5cb51.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("c8e4fd7e569aeef3b93b11f0a8dbbb0223be50e69a1bb2dddb428fcca45a74e8"),
+        Some("9d82db7fde89670b9239a4bcb6c1be1c09419b26c2f23bd6bfabc2bf680c09c8"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20906,7 +20908,7 @@ fn waits_pair(case: &str, checked: Option<&str>) {
                 1
             );
         }
-        "lost_taken_usr1" => assert_eq!(notices("routed: sigwait goes on tid="), 1),
+        "lost_taken_usr1" => assert_eq!(notices("routed: sigwait began alone tid="), 1),
         _ => {}
     }
     assert_eq!(run.status, Some(0));
@@ -21092,7 +21094,6 @@ macro_rules! lost_ends {
 }
 #[cfg(feature = "test-routed-park")]
 lost_ends! {
-    routed_waits_lost_sigwait: "lost_sigwait", "began a sigwait before its lost SIGCHLD could be sent again";
     routed_waits_lost_ended: "lost_ended", "ended before its lost SIGCHLD could be sent again";
     routed_waits_lost_exit: "lost_exit", "the program ended before a lost SIGCHLD could be sent again";
     routed_waits_lost_exec_blocked: "lost_exec_blocked", "an exec came before the handler call for a lost SIGCHLD";
@@ -21274,6 +21275,7 @@ waits_tests! {
     routed_waits_unseen_call: "unseen_call", Some("call_return ended=1");
     routed_waits_unseen_sigwait: "unseen_sigwait", Some("call_return ended=1");
     routed_waits_lost_unseen: "lost_unseen", Some("call_entry ended=1");
+    routed_waits_lost_sigwait: "lost_sigwait", Some("call_entry ended=1");
     routed_waits_lost_beside_wait: "lost_beside_wait", Some("call_entry ended=1");
     routed_waits_lost_beside_blocked: "lost_beside_blocked", Some("call_entry ended=1");
     routed_waits_lost_all_parked: "lost_all_parked", Some("call_entry ended=1");
@@ -21289,6 +21291,8 @@ waits_tests! {
     routed_waits_open_call: "open_call", Some("call open");
     routed_waits_open_call_two: "open_call_two", Some("call open");
     routed_waits_open_call_calls: "open_call_calls", Some("behind told");
+    routed_waits_open_call_returns: "open_call_returns", Some("call open");
+    routed_waits_open_call_again: "open_call_again", Some("call open");
     routed_waits_open_call_parked: "open_call_parked", Some("behind told");
     routed_waits_open_flag_stays: "open_flag_stays", Some("handler beside a call");
     routed_waits_open_flag_stays_woken: "open_flag_stays_woken", Some("handler beside a call");
