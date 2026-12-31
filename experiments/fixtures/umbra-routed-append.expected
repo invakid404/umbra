@@ -1,0 +1,2549 @@
+# What each case of umbra-routed-append.c prints in a routed run, line by line.
+#
+# [case] native          the routed run prints and answers what the native run does
+# [case] differs: <why>  the routed run goes on, with a known difference
+# [case] refused: <text> the run ends with this refusal after the lines given
+#
+# "exit" is the exit code of the program. The native lines were taken twice on
+# macOS 27.2.1 (arm64), with the same result both times. For a case that is
+# not native, the lines that only the native run prints follow as "natively:".
+# "stored" is what the store holds under that name after a refusal.
+# The case "each" has eight writers in a free order: its record lines are left
+# out here, and its test checks them by offset.
+
+[absent] native
+routed: absent open ret=-1 errno=2 off=-1
+exit 0
+
+[bare] native
+routed: bare open ret=0 errno=0 off=0
+routed: bare w1 ret=4 errno=0 off=9
+routed: bare w2 ret=4 errno=0 off=13
+routed: bare final len=13 fnv=6d1774052169ce22 bytes=base|one|two|
+exit 0
+
+[big] native
+routed: big open ret=0 errno=0 off=0
+routed: big big ret=3145728 errno=0 off=3145733
+routed: big w1 ret=4 errno=0 off=3145737
+routed: big final len=3145737 fnv=e4e7b7770dce3c45 bytes=
+exit 0
+
+[big16] native
+routed: big16 open ret=0 errno=0 off=0
+routed: big16 big ret=16777216 errno=0 off=16777221
+routed: big16 w1 ret=4 errno=0 off=16777225
+routed: big16 final len=16777225 fnv=03a9a392d6b53c8a bytes=
+exit 0
+
+[big256] native
+routed: big256 open ret=0 errno=0 off=0
+routed: big256 big ret=268435456 errno=0 off=268435461
+routed: big256 w1 ret=4 errno=0 off=268435465
+routed: big256 final len=268435465 fnv=2ec5a41d10ce3c45 bytes=
+exit 0
+
+[big64] native
+routed: big64 open ret=0 errno=0 off=0
+routed: big64 big ret=67108864 errno=0 off=67108869
+routed: big64 w1 ret=4 errno=0 off=67108873
+routed: big64 final len=67108873 fnv=48fc7ae693bdb01e bytes=
+exit 0
+
+[control] native
+routed: control open ret=0 errno=0 off=0
+routed: control w1 ret=4 errno=0 off=4
+routed: control w2 ret=4 errno=0 off=8
+routed: control seek1 ret=1 errno=0 off=1
+routed: control w3 ret=1 errno=0 off=2
+routed: control final len=8 fnv=ced9b28f6863d4bb bytes=oXe|two|
+exit 0
+
+[copies] native
+routed: copies open ret=0 errno=0 off=0
+routed: copies min100-at-least ret=1 errno=0 off=-1
+routed: copies next ret=1 errno=0 off=-1
+routed: copies cloexec-next ret=1 errno=0 off=-1
+routed: copies copy-ok ret=1 errno=0 off=-1
+routed: copies getfd-dupfd ret=0 errno=0 off=-1
+routed: copies getfd-cloexec ret=1 errno=0 off=-1
+routed: copies getfd-dup ret=0 errno=0 off=-1
+routed: copies min-negative ret=-1 errno=22 off=0
+routed: copies min-limit ret=-1 errno=22 off=0
+routed: copies bad-fd ret=-1 errno=9 off=0
+routed: copies closed-fd ret=-1 errno=9 off=0
+exit 0
+
+[copy-readv] native
+routed: copy-readv open ret=0 errno=0 off=0
+routed: copy-readv copy ret=40 errno=0 off=-1
+routed: copy-readv readv ret=5 errno=0 off=5
+routed: copy-readv preadv ret=4 errno=0 off=5
+routed: copy-readv readv-end ret=0 errno=0 off=5
+routed: copy-readv seek0 ret=0 errno=0 off=0
+routed: copy-readv again ret=5 errno=0 off=5
+routed: copy-readv bytes-ok ret=1 errno=0 off=-1
+routed: copy-readv final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[copy-readv-big] native
+routed: copy-readv-big open ret=0 errno=0 off=0
+routed: copy-readv-big copy ret=40 errno=0 off=-1
+routed: copy-readv-big readv ret=3845729 errno=0 off=3845729
+routed: copy-readv-big wrong ret=0 errno=0 off=-1
+routed: copy-readv-big readv-end ret=1397151 errno=0 off=5242880
+routed: copy-readv-big wrong ret=0 errno=0 off=-1
+routed: copy-readv-big preadv ret=3845729 errno=0 off=5242880
+routed: copy-readv-big wrong ret=0 errno=0 off=-1
+routed: copy-readv-big preadv-at ret=1048576 errno=0 off=5242880
+routed: copy-readv-big preadv-over ret=1048577 errno=0 off=5242880
+routed: copy-readv-big wrong ret=0 errno=0 off=-1
+routed: copy-readv-big eof ret=0 errno=0 off=5242880
+routed: copy-readv-big final len=5242880 fnv=a4f9840b8b6111cf bytes=
+exit 0
+
+[copy-reuse] native
+routed: copy-reuse open ret=0 errno=0 off=0
+routed: copy-reuse copy ret=40 errno=0 off=-1
+routed: image copy0 getfl=0x1 errno=0
+routed: image copy0 ret=4 errno=0 off=4
+routed: copy-reuse child ret=0 errno=0 off=-1
+routed: copy-reuse spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=8
+routed: copy-reuse child ret=0 errno=0 off=-1
+routed: copy-reuse close ret=0 errno=0 off=8
+routed: copy-reuse host ret=40 errno=0 off=-1
+routed: copy-reuse host-w ret=3 errno=0 off=3
+routed: image copy0 getfl=0x10002 errno=0
+routed: image copy0 ret=4 errno=0 off=7
+routed: copy-reuse host-child ret=0 errno=0 off=-1
+routed: copy-reuse spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10002 errno=0
+routed: image copy0 ret=4 errno=0 off=11
+routed: copy-reuse host-child ret=0 errno=0 off=-1
+routed: copy-reuse copy ret=40 errno=0 off=-1
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: copy-reuse cloexec-child ret=0 errno=0 off=-1
+routed: copy-reuse copy ret=40 errno=0 off=-1
+routed: nest nest getfl=0x10001 errno=0
+routed: nest nest-w ret=3 errno=0 off=11
+routed: nest spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=15
+routed: nest nest-child ret=0 errno=0 off=-1
+routed: nest nest-close ret=0 errno=0 off=-9
+routed: nest nest-host ret=40 errno=0 off=-1
+routed: nest nest-host-w ret=3 errno=0 off=3
+routed: nest spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10002 errno=0
+routed: image copy0 ret=4 errno=0 off=7
+routed: nest nest-child2 ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10002 errno=0
+routed: image copy0 ret=4 errno=0 off=11
+routed: nest nest-child3 ret=0 errno=0 off=-1
+routed: copy-reuse nest-exit ret=0 errno=0 off=-1
+routed: copy-reuse w ret=4 errno=0 off=19
+routed: copy-reuse final len=19 fnv=c61c52268a70446e bytes=img|img|n1|img|end|
+exit 0
+
+[creat] native
+routed: creat open ret=0 errno=0 off=0
+routed: creat w1 ret=4 errno=0 off=4
+routed: creat w2 ret=4 errno=0 off=8
+routed: creat final len=8 fnv=0a48d72104045f4d bytes=one|two|
+exit 0
+
+[creat-old] native
+routed: creat-old open ret=0 errno=0 off=0
+routed: creat-old w1 ret=4 errno=0 off=9
+routed: creat-old final len=9 fnv=9dd37c66a9c6128e bytes=base|one|
+exit 0
+
+[dir-dupfd-child] native
+routed: dir-dupfd-child copy ret=40 errno=0 off=-1
+routed: dir-dupfd-child copy2 ret=60 errno=0 off=-1
+routed: image dir-fstat ret=0 errno=0 off=-1
+routed: image dir-same ret=1 errno=0 off=-1
+routed: image dir-fchdir ret=0 errno=0 off=-1
+routed: image dir-open ret=0 errno=0 off=-1
+routed: image dir-cloexec ret=-1 errno=9 off=-1
+routed: dir-dupfd-child image-exit ret=0 errno=0 off=-1
+exit 0
+
+[dir-dupfd-exec] native
+routed: dir-dupfd-exec dir-open ret=0 errno=0 off=-1
+routed: dir-dupfd-exec copy ret=40 errno=0 off=-1
+routed: dir-dupfd-exec image-exit ret=2 errno=0 off=-1
+routed: dir-dupfd-exec same-dir ret=1 errno=0 off=-1
+exit 0
+
+[dir-inode] differs: stat and fstat give a folder different device numbers, #254
+routed: dir-inode fstat ret=0 errno=0 off=-1
+routed: dir-inode stat ret=0 errno=0 off=-1
+routed: dir-inode ino-same ret=1 errno=0 off=-1
+routed: dir-inode dev-same ret=0 errno=0 off=-1
+exit 0
+natively: routed: dir-inode dev-same ret=1 errno=0 off=-1
+
+[dup] differs: other descriptor numbers than natively: an open or dup takes a number from 4096 up
+routed: dup open ret=0 errno=0 off=0
+routed: dup copy ret=4097 errno=0 off=0
+routed: dup copy-getfl ret=9 errno=0 off=0
+routed: dup w1 ret=4 errno=0 off=9
+routed: dup copy-w ret=4 errno=0 off=13
+routed: dup seek0 ret=0 errno=0 off=0
+routed: dup copy-w2 ret=6 errno=0 off=19
+routed: dup first-off ret=0 errno=0 off=19
+routed: dup final len=19 fnv=c55fe881fbafc238 bytes=base|one|two|three|
+exit 0
+natively: routed: dup copy ret=4 errno=0 off=0
+
+[dup2] native
+routed: dup2 open ret=0 errno=0 off=0
+routed: dup2 copy ret=40 errno=0 off=0
+routed: dup2 copy-getfl ret=9 errno=0 off=0
+routed: dup2 w1 ret=4 errno=0 off=9
+routed: dup2 copy-w ret=4 errno=0 off=13
+routed: dup2 seek0 ret=0 errno=0 off=0
+routed: dup2 copy-w2 ret=6 errno=0 off=19
+routed: dup2 first-off ret=0 errno=0 off=19
+routed: dup2 final len=19 fnv=c55fe881fbafc238 bytes=base|one|two|three|
+exit 0
+
+[dupfd] differs: other descriptor numbers than natively: an open or dup takes a number from 4096 up
+routed: dupfd open ret=0 errno=0 off=0
+routed: dupfd copy ret=3 errno=0 off=0
+routed: dupfd copy-getfl ret=9 errno=0 off=0
+routed: dupfd w1 ret=4 errno=0 off=9
+routed: dupfd copy-w ret=4 errno=0 off=13
+routed: dupfd seek0 ret=0 errno=0 off=0
+routed: dupfd copy-w2 ret=6 errno=0 off=19
+routed: dupfd first-off ret=0 errno=0 off=19
+routed: dupfd final len=19 fnv=c55fe881fbafc238 bytes=base|one|two|three|
+exit 0
+natively: routed: dupfd copy ret=4 errno=0 off=0
+
+[dupfd-cloexec] differs: other descriptor numbers than natively: an open or dup takes a number from 4096 up
+routed: dupfd-cloexec open ret=0 errno=0 off=0
+routed: dupfd-cloexec copy ret=3 errno=0 off=0
+routed: dupfd-cloexec copy-getfl ret=9 errno=0 off=0
+routed: dupfd-cloexec w1 ret=4 errno=0 off=9
+routed: dupfd-cloexec copy-w ret=4 errno=0 off=13
+routed: dupfd-cloexec seek0 ret=0 errno=0 off=0
+routed: dupfd-cloexec copy-w2 ret=6 errno=0 off=19
+routed: dupfd-cloexec first-off ret=0 errno=0 off=19
+routed: dupfd-cloexec final len=19 fnv=c55fe881fbafc238 bytes=base|one|two|three|
+exit 0
+natively: routed: dupfd-cloexec copy ret=4 errno=0 off=0
+
+[dupfd-exec] native
+routed: dupfd-exec open ret=0 errno=0 off=0
+routed: dupfd-exec w1 ret=4 errno=0 off=9
+routed: dupfd-exec copy ret=40 errno=0 off=-1
+routed: image copy0 getfl=0x10009 errno=0
+routed: image copy0 ret=4 errno=0 off=13
+routed: image copy1 getfl=0x10009 errno=0
+routed: image copy1 ret=4 errno=0 off=17
+routed: dupfd-exec image-exit ret=0 errno=0 off=-1
+routed: dupfd-exec w2 ret=4 errno=0 off=21
+routed: dupfd-exec final len=21 fnv=fc2f59501479d386 bytes=base|one|img|img|two|
+exit 0
+
+[dupfd-low] differs: other descriptor numbers than natively: an open or dup takes a number from 4096 up
+routed: dupfd-low open ret=0 errno=0 off=0
+routed: dupfd-low min0 ret=3 errno=0 off=-1
+routed: dupfd-low min3 ret=4 errno=0 off=-1
+routed: dupfd-low final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+natively: routed: dupfd-low min0 ret=4 errno=0 off=-1
+natively: routed: dupfd-low min3 ret=5 errno=0 off=-1
+
+[dupfd-num] native
+routed: dupfd-num open ret=0 errno=0 off=0
+routed: dupfd-num min100 ret=100 errno=0 off=-1
+routed: dupfd-num min100 ret=101 errno=0 off=-1
+routed: dupfd-num min100-cloexec ret=102 errno=0 off=-1
+routed: dupfd-num getfd ret=1 errno=0 off=-1
+routed: dupfd-num copy-w ret=4 errno=0 off=9
+routed: dupfd-num close-middle ret=0 errno=0 off=-1
+routed: dupfd-num closed-w ret=-1 errno=9 off=-1
+routed: dupfd-num min100-reuse ret=101 errno=0 off=-1
+routed: dupfd-num host-at-110 ret=110 errno=0 off=-1
+routed: dupfd-num min110 ret=111 errno=0 off=-1
+routed: dupfd-num host-min110 ret=112 errno=0 off=-1
+routed: dupfd-num copy-of-copy ret=103 errno=0 off=-1
+routed: dupfd-num dup2-over-copy ret=111 errno=0 off=-1
+routed: dupfd-num min111 ret=113 errno=0 off=-1
+routed: dupfd-num limit ret=0 errno=0 off=-1
+routed: dupfd-num min-negative ret=-1 errno=22 off=-1
+routed: dupfd-num min-at-limit ret=-1 errno=22 off=-1
+routed: dupfd-num bad-fd ret=-1 errno=9 off=-1
+routed: dupfd-num fill115 ret=115 errno=0 off=-1
+routed: dupfd-num fill115 ret=116 errno=0 off=-1
+routed: dupfd-num fill115 ret=117 errno=0 off=-1
+routed: dupfd-num fill115 ret=118 errno=0 off=-1
+routed: dupfd-num fill115 ret=119 errno=0 off=-1
+routed: dupfd-num fill115 ret=-1 errno=24 off=-1
+routed: dupfd-num full ret=-1 errno=24 off=-1
+routed: dupfd-num full-at-limit ret=-1 errno=22 off=-1
+routed: dupfd-num free-117 ret=0 errno=0 off=-1
+routed: dupfd-num last ret=117 errno=0 off=-1
+routed: dupfd-num free-103 ret=0 errno=0 off=-1
+routed: dupfd-num only-lower ret=-1 errno=24 off=-1
+routed: dupfd-num last-lower ret=103 errno=0 off=-1
+routed: dupfd-num last-w ret=4 errno=0 off=13
+routed: dupfd-num final len=13 fnv=2920fe882475f4d3 bytes=base|one|end|
+exit 0
+
+[dupfd-spawn] native
+routed: dupfd-spawn open ret=0 errno=0 off=0
+routed: dupfd-spawn w1 ret=4 errno=0 off=9
+routed: dupfd-spawn copy ret=40 errno=0 off=-1
+routed: dupfd-spawn spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10009 errno=0
+routed: image copy0 ret=4 errno=0 off=13
+routed: image copy1 getfl=0x10009 errno=0
+routed: image copy1 ret=4 errno=0 off=17
+routed: dupfd-spawn image-exit ret=0 errno=0 off=-1
+routed: dupfd-spawn w2 ret=4 errno=0 off=21
+routed: dupfd-spawn final len=21 fnv=fc2f59501479d386 bytes=base|one|img|img|two|
+exit 0
+
+[each] native
+routed: each writer0-good-records ret=10 errno=0 off=-1
+routed: each writer1-good-records ret=10 errno=0 off=-1
+routed: each writer2-good-records ret=10 errno=0 off=-1
+routed: each writer3-good-records ret=10 errno=0 off=-1
+routed: each writer4-good-records ret=10 errno=0 off=-1
+routed: each writer5-good-records ret=10 errno=0 off=-1
+routed: each writer6-good-records ret=10 errno=0 off=-1
+routed: each writer7-good-records ret=10 errno=0 off=-1
+routed: each records-once ret=80 errno=0 off=565
+exit 0
+
+[edges] native
+routed: edges open ret=0 errno=0 off=0
+routed: edges pwrite-rdonly-neg ret=-1 errno=22 off=0
+routed: edges pwrite-rdonly ret=-1 errno=9 off=0
+routed: edges pwrite-closed-neg ret=-1 errno=22 off=0
+routed: edges pwrite-zero-neg ret=-1 errno=22 off=0
+routed: edges pwrite-zero ret=0 errno=0 off=0
+routed: edges pwrite-badbuf-neg ret=-1 errno=22 off=0
+routed: edges write-over-intmax ret=-1 errno=22 off=0
+routed: edges write-rdonly-over ret=-1 errno=22 off=0
+routed: edges write-zero-badbuf ret=0 errno=0 off=0
+routed: edges write-badbuf ret=-1 errno=14 off=5
+routed: edges writev-0 ret=-1 errno=22 off=5
+routed: edges writev-neg ret=-1 errno=22 off=5
+routed: edges writev-1025 ret=-1 errno=22 off=5
+routed: edges writev-empty ret=0 errno=0 off=5
+routed: edges writev-badlist ret=-1 errno=14 off=5
+routed: edges writev-rdonly-0 ret=-1 errno=22 off=5
+routed: edges writev-rdonly ret=-1 errno=9 off=5
+routed: edges writev-over ret=-1 errno=22 off=5
+routed: edges ftruncate-rdonly ret=-1 errno=22 off=5
+routed: edges ftruncate-neg ret=-1 errno=22 off=5
+routed: edges ftruncate-closed-neg ret=-1 errno=22 off=5
+routed: edges setfl-closed ret=-1 errno=9 off=5
+routed: edges final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[eight] native
+routed: eight peer0-open ret=0 errno=0 off=0
+routed: eight peer1-open ret=0 errno=0 off=0
+routed: eight peer2-open ret=0 errno=0 off=0
+routed: eight peer3-open ret=0 errno=0 off=0
+routed: eight peer4-open ret=0 errno=0 off=0
+routed: eight peer5-open ret=0 errno=0 off=0
+routed: eight peer6-open ret=0 errno=0 off=0
+routed: eight peer7-open ret=0 errno=0 off=0
+routed: eight peer0-w ret=5 errno=0 off=10
+routed: eight peer1-w ret=5 errno=0 off=15
+routed: eight peer2-w ret=5 errno=0 off=20
+routed: eight peer3-w ret=5 errno=0 off=25
+routed: eight peer4-w ret=5 errno=0 off=30
+routed: eight peer5-w ret=5 errno=0 off=35
+routed: eight peer6-w ret=5 errno=0 off=40
+routed: eight peer7-w ret=5 errno=0 off=45
+routed: eight peer7-w ret=5 errno=0 off=50
+routed: eight peer6-w ret=5 errno=0 off=55
+routed: eight peer5-w ret=5 errno=0 off=60
+routed: eight peer4-w ret=5 errno=0 off=65
+routed: eight peer3-w ret=5 errno=0 off=70
+routed: eight peer2-w ret=5 errno=0 off=75
+routed: eight peer1-w ret=5 errno=0 off=80
+routed: eight peer0-w ret=5 errno=0 off=85
+routed: eight final len=85 fnv=76319029f3ad728c bytes=base|p0-0|p1-0|p2-0|p3-0|p4-0|p5-0|p6-0|p7-0|p7-1|p6-1|p5-1|p4-1|p3-1|p2-1|p1-1|p0-1|
+exit 0
+
+[excl] native
+routed: excl open ret=0 errno=0 off=0
+routed: excl w1 ret=4 errno=0 off=4
+routed: excl final len=4 fnv=43e7f00dd82897b1 bytes=one|
+exit 0
+
+[excl-old] native
+routed: excl-old open ret=-1 errno=17 off=-1
+routed: excl-old final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[exec] native
+routed: exec open ret=0 errno=0 off=0
+routed: exec w1 ret=4 errno=0 off=9
+routed: exec exec-getfl ret=9 errno=0 off=9
+routed: exec exec-write ret=6 errno=0 off=15
+routed: exec child-exit ret=0 errno=0 off=15
+routed: exec w2 ret=4 errno=0 off=19
+routed: exec final len=19 fnv=fec77d2cb5374e66 bytes=base|one|after|two|
+exit 0
+
+[exec-cloexec] native
+routed: exec-cloexec open ret=0 errno=0 off=0
+routed: exec-cloexec w1 ret=4 errno=0 off=9
+routed: exec-cloexec copy ret=40 errno=0 off=-1
+routed: image copy0 getfl=0x10009 errno=0
+routed: image copy0 ret=4 errno=0 off=13
+routed: image copy1 getfl=0xffffffff errno=9
+routed: image copy1 ret=-1 errno=9 off=-9
+routed: exec-cloexec image-exit ret=0 errno=0 off=-1
+routed: exec-cloexec w2 ret=4 errno=0 off=17
+routed: exec-cloexec after getfl=0x10009 errno=0
+routed: exec-cloexec final len=17 fnv=085e67de4e999439 bytes=base|one|img|two|
+exit 0
+
+[exec-copies] native
+routed: exec-copies open ret=0 errno=0 off=0
+routed: exec-copies w1 ret=4 errno=0 off=9
+routed: exec-copies copies ret=1 errno=0 off=-1
+routed: image copy0 getfl=0x10009 errno=0
+routed: image copy0 ret=4 errno=0 off=13
+routed: image copy1 getfl=0x10009 errno=0
+routed: image copy1 ret=4 errno=0 off=17
+routed: image copy2 getfl=0xffffffff errno=9
+routed: image copy2 ret=-1 errno=9 off=-9
+routed: exec-copies image-exit ret=0 errno=0 off=-1
+routed: exec-copies w2 ret=4 errno=0 off=21
+routed: exec-copies after getfl=0x10009 errno=0
+routed: exec-copies final len=21 fnv=fc2f59501479d386 bytes=base|one|img|img|two|
+exit 0
+
+[exec-low] refused: UnsupportedCapability during dup2: exec or spawn with a routed alias below the descriptor fence
+routed: exec-low open ret=0 errno=0 off=0
+routed: exec-low w1 ret=4 errno=0 off=9
+routed: exec-low low-copy ret=40 errno=0 off=-1
+stored exec-low.txt base|one|
+natively: routed: image copy0 getfl=0x10009 errno=0
+natively: routed: image copy0 ret=4 errno=0 off=13
+natively: routed: exec-low image-exit ret=0 errno=0 off=-1
+natively: routed: exec-low w2 ret=4 errno=0 off=17
+natively: routed: exec-low after getfl=0x10009 errno=0
+natively: routed: exec-low final len=17 fnv=085e67de4e999439 bytes=base|one|img|two|
+
+[fault-bytes] refused: UnsupportedCapability during overlay: routed writev at offset 2 of a file of 5 bytes: its buffer cannot be read after 7 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: fault-bytes seek ret=2 errno=0 off=2
+routed: fault-bytes write-0 ret=-1 errno=14 off=2
+routed: fault-bytes copy-sees ret=0 errno=0 off=2
+routed: fault-bytes copy-flags getfl=0x1 errno=0
+routed: fault-bytes bytes-old ret=5 errno=0 off=5
+routed: fault-bytes bytes-new ret=0 errno=0 off=5
+routed: fault-bytes bytes-zero ret=0 errno=0 off=5
+routed: fault-bytes next-w ret=1 errno=0 off=3
+routed: fault-bytes seek ret=2 errno=0 off=2
+routed: fault-bytes write-part ret=-1 errno=14 off=2
+routed: fault-bytes copy-sees ret=0 errno=0 off=2
+routed: fault-bytes copy-flags getfl=0x1 errno=0
+routed: fault-bytes bytes-old ret=5 errno=0 off=5
+routed: fault-bytes bytes-new ret=0 errno=0 off=5
+routed: fault-bytes bytes-zero ret=0 errno=0 off=5
+routed: fault-bytes next-w ret=1 errno=0 off=3
+routed: fault-bytes seek ret=2 errno=0 off=2
+stored fault-bytes-2 base|
+natively: routed: fault-bytes write-part ret=-1 errno=14 off=32768
+natively: routed: fault-bytes copy-sees ret=0 errno=0 off=32768
+natively: routed: fault-bytes copy-flags getfl=0x10001 errno=0
+natively: routed: fault-bytes bytes-old ret=3 errno=0 off=32768
+natively: routed: fault-bytes bytes-new ret=16381 errno=0 off=32768
+natively: routed: fault-bytes bytes-zero ret=16384 errno=0 off=32768
+natively: routed: fault-bytes next-w ret=1 errno=0 off=32769
+natively: routed: fault-bytes writev-0 ret=-1 errno=14 off=2
+natively: routed: fault-bytes writev-part ret=-1 errno=14 off=9
+natively: routed: fault-bytes copy-sees ret=0 errno=0 off=9
+natively: routed: fault-bytes copy-flags getfl=0x10001 errno=0
+natively: routed: fault-bytes bytes-old ret=2 errno=0 off=9
+natively: routed: fault-bytes bytes-new ret=7 errno=0 off=9
+natively: routed: fault-bytes bytes-zero ret=0 errno=0 off=9
+natively: routed: fault-bytes next-w ret=1 errno=0 off=10
+natively: routed: fault-bytes writev-page ret=-1 errno=14 off=32768
+natively: routed: fault-bytes copy-sees ret=0 errno=0 off=32768
+natively: routed: fault-bytes copy-flags getfl=0x10001 errno=0
+natively: routed: fault-bytes bytes-old ret=2 errno=0 off=32768
+natively: routed: fault-bytes bytes-new ret=16382 errno=0 off=32768
+natively: routed: fault-bytes bytes-zero ret=16384 errno=0 off=32768
+natively: routed: fault-bytes next-w ret=1 errno=0 off=32769
+natively: routed: fault-bytes pwrite-inside ret=-1 errno=14 off=2
+natively: routed: fault-bytes pwrite-past ret=-1 errno=14 off=2
+natively: routed: fault-bytes bytes-old ret=5 errno=0 off=40
+natively: routed: fault-bytes bytes-new ret=0 errno=0 off=40
+natively: routed: fault-bytes bytes-zero ret=35 errno=0 off=40
+natively: routed: fault-bytes pwrite-past-page ret=-1 errno=14 off=2
+natively: routed: fault-bytes copy-flags getfl=0x10001 errno=0
+natively: routed: fault-bytes bytes-old ret=5 errno=0 off=32768
+natively: routed: fault-bytes bytes-new ret=16344 errno=0 off=32768
+natively: routed: fault-bytes bytes-zero ret=16419 errno=0 off=32768
+natively: routed: fault-bytes pwrite-past-0 ret=-1 errno=14 off=2
+natively: routed: fault-bytes bytes-old ret=5 errno=0 off=16384
+natively: routed: fault-bytes bytes-new ret=0 errno=0 off=16384
+natively: routed: fault-bytes bytes-zero ret=16379 errno=0 off=16384
+natively: routed: fault-bytes write-0 ret=-1 errno=14 off=5
+natively: routed: fault-bytes copy-sees ret=0 errno=0 off=5
+natively: routed: fault-bytes copy-flags getfl=0x9 errno=0
+natively: routed: fault-bytes next-w ret=1 errno=0 off=6
+natively: routed: fault-bytes write-part ret=-1 errno=14 off=32768
+natively: routed: fault-bytes copy-sees ret=0 errno=0 off=32768
+natively: routed: fault-bytes copy-flags getfl=0x10009 errno=0
+natively: routed: fault-bytes bytes-old ret=5 errno=0 off=32768
+natively: routed: fault-bytes bytes-new ret=16379 errno=0 off=32768
+natively: routed: fault-bytes bytes-zero ret=16384 errno=0 off=32768
+natively: routed: fault-bytes next-w ret=1 errno=0 off=32769
+natively: routed: fault-bytes writev-0 ret=-1 errno=14 off=5
+natively: routed: fault-bytes copy-sees ret=0 errno=0 off=5
+natively: routed: fault-bytes copy-flags getfl=0x9 errno=0
+natively: routed: fault-bytes next-w ret=1 errno=0 off=6
+natively: routed: fault-bytes writev-part ret=-1 errno=14 off=12
+natively: routed: fault-bytes copy-sees ret=0 errno=0 off=12
+natively: routed: fault-bytes copy-flags getfl=0x10009 errno=0
+natively: routed: fault-bytes bytes-old ret=5 errno=0 off=12
+natively: routed: fault-bytes bytes-new ret=7 errno=0 off=12
+natively: routed: fault-bytes bytes-zero ret=0 errno=0 off=12
+natively: routed: fault-bytes next-w ret=1 errno=0 off=13
+natively: routed: fault-bytes writev-page ret=-1 errno=14 off=32768
+natively: routed: fault-bytes copy-sees ret=0 errno=0 off=32768
+natively: routed: fault-bytes copy-flags getfl=0x10009 errno=0
+natively: routed: fault-bytes bytes-old ret=5 errno=0 off=32768
+natively: routed: fault-bytes bytes-new ret=16379 errno=0 off=32768
+natively: routed: fault-bytes bytes-zero ret=16384 errno=0 off=32768
+natively: routed: fault-bytes next-w ret=1 errno=0 off=32769
+natively: routed: fault-bytes pwrite-inside ret=-1 errno=14 off=2
+natively: routed: fault-bytes copy-flags getfl=0x9 errno=0
+natively: routed: fault-bytes next-w ret=1 errno=0 off=6
+natively: routed: fault-bytes pwrite-past ret=-1 errno=14 off=2
+natively: routed: fault-bytes copy-flags getfl=0x9 errno=0
+natively: routed: fault-bytes bytes-old ret=5 errno=0 off=40
+natively: routed: fault-bytes bytes-new ret=0 errno=0 off=40
+natively: routed: fault-bytes bytes-zero ret=35 errno=0 off=40
+natively: routed: fault-bytes next-w ret=1 errno=0 off=41
+natively: routed: fault-bytes pwrite-past-page ret=-1 errno=14 off=2
+natively: routed: fault-bytes copy-flags getfl=0x10009 errno=0
+natively: routed: fault-bytes bytes-old ret=5 errno=0 off=32768
+natively: routed: fault-bytes bytes-new ret=16344 errno=0 off=32768
+natively: routed: fault-bytes bytes-zero ret=16419 errno=0 off=32768
+natively: routed: fault-bytes next-w ret=1 errno=0 off=32769
+natively: routed: fault-bytes pwrite-past-0 ret=-1 errno=14 off=2
+natively: routed: fault-bytes copy-flags getfl=0x9 errno=0
+natively: routed: fault-bytes bytes-old ret=5 errno=0 off=16384
+natively: routed: fault-bytes bytes-new ret=0 errno=0 off=16384
+natively: routed: fault-bytes bytes-zero ret=16379 errno=0 off=16384
+natively: routed: fault-bytes next-w ret=1 errno=0 off=16385
+
+[fault-none] native
+routed: fault-none seek ret=2 errno=0 off=2
+routed: fault-none write-0 ret=-1 errno=14 off=2
+routed: fault-none copy-sees ret=0 errno=0 off=2
+routed: fault-none copy-flags getfl=0x1 errno=0
+routed: fault-none bytes-old ret=5 errno=0 off=5
+routed: fault-none bytes-new ret=0 errno=0 off=5
+routed: fault-none bytes-zero ret=0 errno=0 off=5
+routed: fault-none next-w ret=1 errno=0 off=3
+routed: fault-none seek ret=2 errno=0 off=2
+routed: fault-none writev-0 ret=-1 errno=14 off=2
+routed: fault-none copy-sees ret=0 errno=0 off=2
+routed: fault-none copy-flags getfl=0x1 errno=0
+routed: fault-none bytes-old ret=5 errno=0 off=5
+routed: fault-none bytes-new ret=0 errno=0 off=5
+routed: fault-none bytes-zero ret=0 errno=0 off=5
+routed: fault-none next-w ret=1 errno=0 off=3
+routed: fault-none seek ret=2 errno=0 off=2
+routed: fault-none pwrite-inside-0 ret=-1 errno=14 off=2
+routed: fault-none copy-sees ret=0 errno=0 off=2
+routed: fault-none copy-flags getfl=0x1 errno=0
+routed: fault-none bytes-old ret=5 errno=0 off=5
+routed: fault-none bytes-new ret=0 errno=0 off=5
+routed: fault-none bytes-zero ret=0 errno=0 off=5
+routed: fault-none next-w ret=1 errno=0 off=3
+routed: fault-none seek ret=2 errno=0 off=2
+routed: fault-none pwrite-past-0 ret=-1 errno=14 off=2
+routed: fault-none copy-sees ret=0 errno=0 off=2
+routed: fault-none copy-flags getfl=0x1 errno=0
+routed: fault-none bytes-old ret=5 errno=0 off=40
+routed: fault-none bytes-new ret=0 errno=0 off=40
+routed: fault-none bytes-zero ret=35 errno=0 off=40
+routed: fault-none next-w ret=1 errno=0 off=3
+routed: fault-none seek ret=2 errno=0 off=2
+routed: fault-none pwrite-page-0 ret=-1 errno=14 off=2
+routed: fault-none copy-sees ret=0 errno=0 off=2
+routed: fault-none copy-flags getfl=0x1 errno=0
+routed: fault-none bytes-old ret=5 errno=0 off=16384
+routed: fault-none bytes-new ret=0 errno=0 off=16384
+routed: fault-none bytes-zero ret=16379 errno=0 off=16384
+routed: fault-none next-w ret=1 errno=0 off=3
+routed: fault-none seek ret=2 errno=0 off=2
+routed: fault-none write-0 ret=-1 errno=14 off=5
+routed: fault-none copy-sees ret=0 errno=0 off=5
+routed: fault-none copy-flags getfl=0x9 errno=0
+routed: fault-none bytes-old ret=5 errno=0 off=5
+routed: fault-none bytes-new ret=0 errno=0 off=5
+routed: fault-none bytes-zero ret=0 errno=0 off=5
+routed: fault-none next-w ret=1 errno=0 off=6
+routed: fault-none seek ret=2 errno=0 off=2
+routed: fault-none writev-0 ret=-1 errno=14 off=5
+routed: fault-none copy-sees ret=0 errno=0 off=5
+routed: fault-none copy-flags getfl=0x9 errno=0
+routed: fault-none bytes-old ret=5 errno=0 off=5
+routed: fault-none bytes-new ret=0 errno=0 off=5
+routed: fault-none bytes-zero ret=0 errno=0 off=5
+routed: fault-none next-w ret=1 errno=0 off=6
+routed: fault-none seek ret=2 errno=0 off=2
+routed: fault-none pwrite-inside-0 ret=-1 errno=14 off=2
+routed: fault-none copy-sees ret=0 errno=0 off=2
+routed: fault-none copy-flags getfl=0x9 errno=0
+routed: fault-none bytes-old ret=5 errno=0 off=5
+routed: fault-none bytes-new ret=0 errno=0 off=5
+routed: fault-none bytes-zero ret=0 errno=0 off=5
+routed: fault-none next-w ret=1 errno=0 off=6
+routed: fault-none seek ret=2 errno=0 off=2
+routed: fault-none pwrite-past-0 ret=-1 errno=14 off=2
+routed: fault-none copy-sees ret=0 errno=0 off=2
+routed: fault-none copy-flags getfl=0x9 errno=0
+routed: fault-none bytes-old ret=5 errno=0 off=40
+routed: fault-none bytes-new ret=0 errno=0 off=40
+routed: fault-none bytes-zero ret=35 errno=0 off=40
+routed: fault-none next-w ret=1 errno=0 off=41
+routed: fault-none seek ret=2 errno=0 off=2
+routed: fault-none pwrite-page-0 ret=-1 errno=14 off=2
+routed: fault-none copy-sees ret=0 errno=0 off=2
+routed: fault-none copy-flags getfl=0x9 errno=0
+routed: fault-none bytes-old ret=5 errno=0 off=16384
+routed: fault-none bytes-new ret=0 errno=0 off=16384
+routed: fault-none bytes-zero ret=16379 errno=0 off=16384
+routed: fault-none next-w ret=1 errno=0 off=16385
+exit 0
+
+[faults] refused: UnsupportedCapability during overlay: routed append write at offset 5 of a file of 5 bytes: its buffer cannot be read after 16384 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: faults write-good-0 size=5 ret=-1 errno=14 off=5
+routed: faults write-good-16 size=5 ret=-1 errno=14 off=5
+routed: faults write-good-4096 size=5 ret=-1 errno=14 off=5
+stored faults.txt base|
+natively: routed: faults write-good-16384 size=16384 ret=-1 errno=14 off=16384
+natively: routed: faults write-good-16400 size=16384 ret=-1 errno=14 off=16384
+natively: routed: faults write-good-65536 size=65536 ret=-1 errno=14 off=65536
+natively: routed: faults write-good-131072 size=131072 ret=-1 errno=14 off=131072
+natively: routed: faults write-good-1048576 size=1048576 ret=-1 errno=14 off=1048576
+natively: routed: faults write-good-1048592 size=1048576 ret=-1 errno=14 off=1048576
+natively: routed: faults write-good-2097152 size=2097152 ret=-1 errno=14 off=2097152
+natively: routed: faults writev-good-0 size=5 ret=-1 errno=14 off=5
+natively: routed: faults writev-good-16 size=21 ret=-1 errno=14 off=21
+natively: routed: faults writev-good-4096 size=4101 ret=-1 errno=14 off=4101
+natively: routed: faults writev-good-16384 size=16389 ret=-1 errno=14 off=16389
+natively: routed: faults writev-good-16400 size=16405 ret=-1 errno=14 off=16405
+natively: routed: faults writev-good-65536 size=65541 ret=-1 errno=14 off=65541
+natively: routed: faults writev-good-131072 size=131077 ret=-1 errno=14 off=131077
+natively: routed: faults writev-good-1048576 size=1048581 ret=-1 errno=14 off=1048581
+natively: routed: faults writev-good-1048592 size=1048597 ret=-1 errno=14 off=1048597
+natively: routed: faults writev-good-2097152 size=2097157 ret=-1 errno=14 off=2097157
+
+[fcntl-nc] native
+routed: fcntl-nc open ret=0 errno=0 off=0
+routed: fcntl-nc nc-getfl ret=2 errno=0 off=-9
+routed: fcntl-nc nc-getfd ret=0 errno=0 off=-9
+routed: fcntl-nc nc-setfd ret=0 errno=0 off=-9
+routed: fcntl-nc nc-getfd ret=1 errno=0 off=-9
+routed: fcntl-nc nc-setfl ret=0 errno=0 off=-9
+routed: fcntl-nc nc-getfl ret=6 errno=0 off=-9
+routed: fcntl-nc nc-path ret=0 errno=0 off=-9
+routed: fcntl-nc nc-path-ok ret=1 errno=0 off=-1
+routed: fcntl-nc nc-closed ret=-1 errno=9 off=-9
+routed: fcntl-nc nc-getfl ret=2 errno=0 off=-9
+routed: fcntl-nc nc-getfd ret=0 errno=0 off=-9
+routed: fcntl-nc nc-setfd ret=0 errno=0 off=-9
+routed: fcntl-nc nc-getfd ret=1 errno=0 off=-9
+routed: fcntl-nc nc-setfl ret=0 errno=0 off=-9
+routed: fcntl-nc nc-getfl ret=6 errno=0 off=-9
+routed: fcntl-nc nc-path ret=0 errno=0 off=-9
+routed: fcntl-nc nc-path-ok ret=1 errno=0 off=-1
+routed: fcntl-nc nc-closed ret=-1 errno=9 off=-9
+routed: fcntl-nc final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[flags-copy] native
+routed: flags-copy open ret=0 errno=0 off=0
+routed: flags-copy copy ret=40 errno=0 off=-1
+routed: flags-copy set-2 ret=0 errno=0 off=-9
+routed: flags-copy get ret=2 errno=0 off=-9
+routed: flags-copy dup-get ret=0 errno=0 off=-9
+routed: flags-copy fork-get ret=-1 errno=9 off=-9
+routed: flags-copy fork-w ret=-1 errno=9 off=-9
+routed: flags-copy fork-host ret=40 errno=0 off=-1
+routed: flags-copy fork-host-w ret=3 errno=0 off=3
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: flags-copy image-exit ret=0 errno=0 off=-1
+routed: flags-copy set-3 ret=0 errno=0 off=-9
+routed: flags-copy get ret=3 errno=0 off=-9
+routed: flags-copy dup-get ret=0 errno=0 off=-9
+routed: flags-copy fork-get ret=-1 errno=9 off=-9
+routed: flags-copy fork-w ret=-1 errno=9 off=-9
+routed: flags-copy fork-host ret=40 errno=0 off=-1
+routed: flags-copy fork-host-w ret=3 errno=0 off=3
+routed: flags-copy spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: flags-copy image-exit ret=0 errno=0 off=-1
+routed: flags-copy set-4 ret=0 errno=0 off=-9
+routed: flags-copy get ret=0 errno=0 off=-9
+routed: flags-copy dup-get ret=0 errno=0 off=-9
+routed: flags-copy fork-get ret=0 errno=0 off=-9
+routed: flags-copy fork-w ret=2 errno=0 off=2
+routed: flags-copy fork-host ret=41 errno=0 off=-1
+routed: flags-copy fork-host-w ret=3 errno=0 off=3
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=6
+routed: flags-copy image-exit ret=0 errno=0 off=-1
+routed: flags-copy set-5 ret=0 errno=0 off=-9
+routed: flags-copy get ret=1 errno=0 off=-9
+routed: flags-copy dup-get ret=0 errno=0 off=-9
+routed: flags-copy fork-get ret=1 errno=0 off=-9
+routed: flags-copy fork-w ret=2 errno=0 off=8
+routed: flags-copy fork-host ret=41 errno=0 off=-1
+routed: flags-copy fork-host-w ret=3 errno=0 off=3
+routed: flags-copy spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: flags-copy image-exit ret=0 errno=0 off=-1
+routed: flags-copy set-8 ret=0 errno=0 off=-9
+routed: flags-copy get ret=0 errno=0 off=-9
+routed: flags-copy dup-get ret=0 errno=0 off=-9
+routed: flags-copy fork-get ret=0 errno=0 off=-9
+routed: flags-copy fork-w ret=2 errno=0 off=10
+routed: flags-copy fork-host ret=41 errno=0 off=-1
+routed: flags-copy fork-host-w ret=3 errno=0 off=3
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=14
+routed: flags-copy image-exit ret=0 errno=0 off=-1
+routed: flags-copy set-100 ret=0 errno=0 off=-9
+routed: flags-copy get ret=0 errno=0 off=-9
+routed: flags-copy dup-get ret=0 errno=0 off=-9
+routed: flags-copy fork-get ret=0 errno=0 off=-9
+routed: flags-copy fork-w ret=2 errno=0 off=16
+routed: flags-copy fork-host ret=41 errno=0 off=-1
+routed: flags-copy fork-host-w ret=3 errno=0 off=3
+routed: flags-copy spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=20
+routed: flags-copy image-exit ret=0 errno=0 off=-1
+routed: flags-copy set-10001 ret=0 errno=0 off=-9
+routed: flags-copy get ret=1 errno=0 off=-9
+routed: flags-copy dup-get ret=0 errno=0 off=-9
+routed: flags-copy fork-get ret=1 errno=0 off=-9
+routed: flags-copy fork-w ret=2 errno=0 off=22
+routed: flags-copy fork-host ret=41 errno=0 off=-1
+routed: flags-copy fork-host-w ret=3 errno=0 off=3
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: flags-copy image-exit ret=0 errno=0 off=-1
+routed: flags-copy set-ffffffff ret=0 errno=0 off=-9
+routed: flags-copy get ret=3 errno=0 off=-9
+routed: flags-copy dup-get ret=0 errno=0 off=-9
+routed: flags-copy fork-get ret=-1 errno=9 off=-9
+routed: flags-copy fork-w ret=-1 errno=9 off=-9
+routed: flags-copy fork-host ret=40 errno=0 off=-1
+routed: flags-copy fork-host-w ret=3 errno=0 off=3
+routed: flags-copy spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: flags-copy image-exit ret=0 errno=0 off=-1
+routed: flags-copy set-0 ret=0 errno=0 off=-9
+routed: flags-copy get ret=0 errno=0 off=-9
+routed: flags-copy dup-get ret=0 errno=0 off=-9
+routed: flags-copy fork-get ret=0 errno=0 off=-9
+routed: flags-copy fork-w ret=2 errno=0 off=24
+routed: flags-copy fork-host ret=41 errno=0 off=-1
+routed: flags-copy fork-host-w ret=3 errno=0 off=3
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=28
+routed: flags-copy image-exit ret=0 errno=0 off=-1
+routed: flags-copy w ret=4 errno=0 off=32
+routed: flags-copy final len=32 fnv=12bad62c4aeda26e bytes=f|img|f|f|img|f|img|f|f|img|end|
+exit 0
+
+[flags-dup2] refused: UnsupportedCapability during fcntl: unsupported low alias flags: F_SETFD 2 (FD_CLOFORK) on descriptor 40, a dup2 copy of a routed file; a fork child could not tell that this number is closed
+routed: flags-dup2 open ret=0 errno=0 off=0
+stored flags-dup2.txt base|
+natively: routed: flags-dup2 set-2 ret=0 errno=0 off=-9
+natively: routed: flags-dup2 get ret=2 errno=0 off=-9
+natively: routed: flags-dup2 dup-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-get ret=-1 errno=9 off=-9
+natively: routed: flags-dup2 fork-w ret=-1 errno=9 off=-9
+natively: routed: flags-dup2 fork-host ret=40 errno=0 off=-1
+natively: routed: flags-dup2 fork-host-w ret=3 errno=0 off=3
+natively: routed: flags-dup2 set-3 ret=0 errno=0 off=-9
+natively: routed: flags-dup2 get ret=3 errno=0 off=-9
+natively: routed: flags-dup2 dup-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-get ret=-1 errno=9 off=-9
+natively: routed: flags-dup2 fork-w ret=-1 errno=9 off=-9
+natively: routed: flags-dup2 fork-host ret=40 errno=0 off=-1
+natively: routed: flags-dup2 fork-host-w ret=3 errno=0 off=3
+natively: routed: flags-dup2 set-4 ret=0 errno=0 off=-9
+natively: routed: flags-dup2 get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 dup-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-w ret=2 errno=0 off=2
+natively: routed: flags-dup2 fork-host ret=41 errno=0 off=-1
+natively: routed: flags-dup2 fork-host-w ret=3 errno=0 off=3
+natively: routed: flags-dup2 set-5 ret=0 errno=0 off=-9
+natively: routed: flags-dup2 get ret=1 errno=0 off=-9
+natively: routed: flags-dup2 dup-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-get ret=1 errno=0 off=-9
+natively: routed: flags-dup2 fork-w ret=2 errno=0 off=4
+natively: routed: flags-dup2 fork-host ret=41 errno=0 off=-1
+natively: routed: flags-dup2 fork-host-w ret=3 errno=0 off=3
+natively: routed: flags-dup2 set-8 ret=0 errno=0 off=-9
+natively: routed: flags-dup2 get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 dup-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-w ret=2 errno=0 off=6
+natively: routed: flags-dup2 fork-host ret=41 errno=0 off=-1
+natively: routed: flags-dup2 fork-host-w ret=3 errno=0 off=3
+natively: routed: flags-dup2 set-100 ret=0 errno=0 off=-9
+natively: routed: flags-dup2 get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 dup-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-w ret=2 errno=0 off=8
+natively: routed: flags-dup2 fork-host ret=41 errno=0 off=-1
+natively: routed: flags-dup2 fork-host-w ret=3 errno=0 off=3
+natively: routed: flags-dup2 set-10001 ret=0 errno=0 off=-9
+natively: routed: flags-dup2 get ret=1 errno=0 off=-9
+natively: routed: flags-dup2 dup-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-get ret=1 errno=0 off=-9
+natively: routed: flags-dup2 fork-w ret=2 errno=0 off=10
+natively: routed: flags-dup2 fork-host ret=41 errno=0 off=-1
+natively: routed: flags-dup2 fork-host-w ret=3 errno=0 off=3
+natively: routed: flags-dup2 set-ffffffff ret=0 errno=0 off=-9
+natively: routed: flags-dup2 get ret=3 errno=0 off=-9
+natively: routed: flags-dup2 dup-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-get ret=-1 errno=9 off=-9
+natively: routed: flags-dup2 fork-w ret=-1 errno=9 off=-9
+natively: routed: flags-dup2 fork-host ret=40 errno=0 off=-1
+natively: routed: flags-dup2 fork-host-w ret=3 errno=0 off=3
+natively: routed: flags-dup2 set-0 ret=0 errno=0 off=-9
+natively: routed: flags-dup2 get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 dup-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-get ret=0 errno=0 off=-9
+natively: routed: flags-dup2 fork-w ret=2 errno=0 off=12
+natively: routed: flags-dup2 fork-host ret=41 errno=0 off=-1
+natively: routed: flags-dup2 fork-host-w ret=3 errno=0 off=3
+natively: routed: flags-dup2 w ret=4 errno=0 off=16
+natively: routed: flags-dup2 final len=16 fnv=ca0830c19f0477de bytes=f|f|f|f|f|f|end|
+
+[flags-high] native
+routed: flags-high open ret=0 errno=0 off=0
+routed: flags-high set-2 ret=0 errno=0 off=-9
+routed: flags-high get ret=2 errno=0 off=-9
+routed: flags-high dup-get ret=0 errno=0 off=-9
+routed: flags-high fork-get ret=-1 errno=9 off=-9
+routed: flags-high fork-w ret=-1 errno=9 off=-9
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: flags-high image-exit ret=0 errno=0 off=-1
+routed: flags-high set-3 ret=0 errno=0 off=-9
+routed: flags-high get ret=3 errno=0 off=-9
+routed: flags-high dup-get ret=0 errno=0 off=-9
+routed: flags-high fork-get ret=-1 errno=9 off=-9
+routed: flags-high fork-w ret=-1 errno=9 off=-9
+routed: flags-high spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: flags-high image-exit ret=0 errno=0 off=-1
+routed: flags-high set-4 ret=0 errno=0 off=-9
+routed: flags-high get ret=0 errno=0 off=-9
+routed: flags-high dup-get ret=0 errno=0 off=-9
+routed: flags-high fork-get ret=0 errno=0 off=-9
+routed: flags-high fork-w ret=2 errno=0 off=2
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=6
+routed: flags-high image-exit ret=0 errno=0 off=-1
+routed: flags-high set-5 ret=0 errno=0 off=-9
+routed: flags-high get ret=1 errno=0 off=-9
+routed: flags-high dup-get ret=0 errno=0 off=-9
+routed: flags-high fork-get ret=1 errno=0 off=-9
+routed: flags-high fork-w ret=2 errno=0 off=8
+routed: flags-high spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: flags-high image-exit ret=0 errno=0 off=-1
+routed: flags-high set-8 ret=0 errno=0 off=-9
+routed: flags-high get ret=0 errno=0 off=-9
+routed: flags-high dup-get ret=0 errno=0 off=-9
+routed: flags-high fork-get ret=0 errno=0 off=-9
+routed: flags-high fork-w ret=2 errno=0 off=10
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=14
+routed: flags-high image-exit ret=0 errno=0 off=-1
+routed: flags-high set-100 ret=0 errno=0 off=-9
+routed: flags-high get ret=0 errno=0 off=-9
+routed: flags-high dup-get ret=0 errno=0 off=-9
+routed: flags-high fork-get ret=0 errno=0 off=-9
+routed: flags-high fork-w ret=2 errno=0 off=16
+routed: flags-high spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=20
+routed: flags-high image-exit ret=0 errno=0 off=-1
+routed: flags-high set-10001 ret=0 errno=0 off=-9
+routed: flags-high get ret=1 errno=0 off=-9
+routed: flags-high dup-get ret=0 errno=0 off=-9
+routed: flags-high fork-get ret=1 errno=0 off=-9
+routed: flags-high fork-w ret=2 errno=0 off=22
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: flags-high image-exit ret=0 errno=0 off=-1
+routed: flags-high set-ffffffff ret=0 errno=0 off=-9
+routed: flags-high get ret=3 errno=0 off=-9
+routed: flags-high dup-get ret=0 errno=0 off=-9
+routed: flags-high fork-get ret=-1 errno=9 off=-9
+routed: flags-high fork-w ret=-1 errno=9 off=-9
+routed: flags-high spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: flags-high image-exit ret=0 errno=0 off=-1
+routed: flags-high set-0 ret=0 errno=0 off=-9
+routed: flags-high get ret=0 errno=0 off=-9
+routed: flags-high dup-get ret=0 errno=0 off=-9
+routed: flags-high fork-get ret=0 errno=0 off=-9
+routed: flags-high fork-w ret=2 errno=0 off=24
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=28
+routed: flags-high image-exit ret=0 errno=0 off=-1
+routed: flags-high w ret=4 errno=0 off=32
+routed: flags-high final len=32 fnv=12bad62c4aeda26e bytes=f|img|f|f|img|f|img|f|f|img|end|
+exit 0
+
+[folder] native
+routed: folder dir-open ret=0 errno=0 off=-1
+routed: folder dir-getfl getfl=0x8 errno=0
+routed: folder dir-write ret=-1 errno=9 off=-1
+routed: folder dir-pwrite ret=-1 errno=9 off=-1
+routed: folder dir-ftruncate ret=-1 errno=22 off=-1
+routed: folder dir-setfl ret=0 errno=0 off=-1
+routed: folder dir-fsync ret=0 errno=0 off=-1
+exit 0
+
+[fork] native
+routed: fork open ret=0 errno=0 off=0
+routed: fork peer1-open ret=0 errno=0 off=0
+routed: fork parent-w ret=4 errno=0 off=9
+routed: fork child-w ret=5 errno=0 off=14
+routed: fork parent-off ret=0 errno=0 off=14
+routed: fork parent-w2 ret=4 errno=0 off=18
+routed: fork final len=18 fnv=a1bd8019c431098e bytes=base|one|p1-0|two|
+exit 0
+
+[fork-setfl] native
+routed: fork-setfl open ret=0 errno=0 off=0
+routed: fork-setfl child-setfl ret=0 errno=0 off=0
+routed: fork-setfl parent getfl=0x9 errno=0
+routed: fork-setfl parent-w ret=4 errno=0 off=9
+routed: fork-setfl child-w ret=4 errno=0 off=13
+routed: fork-setfl parent-off ret=0 errno=0 off=13
+routed: fork-setfl final len=13 fnv=f6dfa95822723208 bytes=base|one|kid|
+exit 0
+
+[ftruncate] native
+routed: ftruncate open ret=0 errno=0 off=0
+routed: ftruncate w1 ret=4 errno=0 off=9
+routed: ftruncate ftruncate2 ret=0 errno=0 off=9
+routed: ftruncate w2 ret=4 errno=0 off=6
+routed: ftruncate ftruncate12 ret=0 errno=0 off=6
+routed: ftruncate w3 ret=6 errno=0 off=18
+routed: ftruncate final len=18 fnv=b3e620ce906363d0 bytes=batwo|\x00\x00\x00\x00\x00\x00three|
+exit 0
+
+[full-copy] native
+routed: full-copy open ret=0 errno=0 off=0
+routed: full-copy copy ret=40 errno=0 off=-1
+routed: full-copy full ret=-1 errno=24 off=-1
+routed: full-copy set-2 ret=0 errno=0 off=-9
+routed: full-copy get ret=2 errno=0 off=-9
+routed: full-copy still-full ret=-1 errno=24 off=-1
+routed: full-copy fork-get ret=-1 errno=9 off=-9
+routed: full-copy fork-w ret=-1 errno=9 off=-9
+routed: full-copy child-exit ret=0 errno=0 off=-1
+routed: full-copy w ret=4 errno=0 off=4
+routed: full-copy final len=5 fnv=3a6a2c79e82edd4c bytes=end||
+exit 0
+
+[full-dup2] refused: UnsupportedCapability during fcntl: unsupported low alias flags: F_SETFD 2 (FD_CLOFORK) on descriptor 40, a dup2 copy of a routed file; a fork child could not tell that this number is closed
+routed: full-dup2 open ret=0 errno=0 off=0
+routed: full-dup2 full ret=-1 errno=24 off=-1
+stored full-dup2.txt base|
+natively: routed: full-dup2 set-2 ret=0 errno=0 off=-9
+natively: routed: full-dup2 get ret=2 errno=0 off=-9
+natively: routed: full-dup2 still-full ret=-1 errno=24 off=-1
+natively: routed: full-dup2 fork-get ret=-1 errno=9 off=-9
+natively: routed: full-dup2 fork-w ret=-1 errno=9 off=-9
+natively: routed: full-dup2 child-exit ret=0 errno=0 off=-1
+natively: routed: full-dup2 w ret=4 errno=0 off=4
+natively: routed: full-dup2 final len=5 fnv=3a6a2c79e82edd4c bytes=end||
+
+[full-high] native
+routed: full-high open ret=0 errno=0 off=0
+routed: full-high full ret=-1 errno=24 off=-1
+routed: full-high set-2 ret=0 errno=0 off=-9
+routed: full-high get ret=2 errno=0 off=-9
+routed: full-high still-full ret=-1 errno=24 off=-1
+routed: full-high fork-get ret=-1 errno=9 off=-9
+routed: full-high fork-w ret=-1 errno=9 off=-9
+routed: full-high child-exit ret=0 errno=0 off=-1
+routed: full-high w ret=4 errno=0 off=4
+routed: full-high final len=5 fnv=3a6a2c79e82edd4c bytes=end||
+exit 0
+
+[getfl] native
+routed: getfl open ret=0 errno=0 off=0
+routed: getfl getfl ret=2 errno=0 off=0
+routed: getfl final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[getfl-odd] differs: F_GETFL does not show the lock flags of the open, #675
+routed: getfl-odd evtonly-fresh getfl=0x8000 errno=0
+routed: getfl-odd shlock-fresh getfl=0x0 errno=0
+routed: getfl-odd final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+natively: routed: getfl-odd shlock-fresh getfl=0x4000 errno=0
+
+[getfl-raw] native
+routed: getfl-raw rdonly-fresh getfl=0x0 errno=0
+routed: getfl-raw wronly-fresh getfl=0x1 errno=0
+routed: getfl-raw wronly-write ret=1 errno=0 off=1
+routed: getfl-raw wronly-written getfl=0x10001 errno=0
+routed: getfl-raw rdwr-fresh getfl=0x2 errno=0
+routed: getfl-raw rdwr-write ret=1 errno=0 off=1
+routed: getfl-raw rdwr-written getfl=0x10002 errno=0
+routed: getfl-raw append-fresh getfl=0x9 errno=0
+routed: getfl-raw append-write ret=1 errno=0 off=6
+routed: getfl-raw append-written getfl=0x10009 errno=0
+routed: getfl-raw trunc-fresh getfl=0x10001 errno=0
+routed: getfl-raw trunc-write ret=1 errno=0 off=1
+routed: getfl-raw trunc-written getfl=0x10001 errno=0
+routed: getfl-raw creat-fresh getfl=0x1 errno=0
+routed: getfl-raw creat-write ret=1 errno=0 off=1
+routed: getfl-raw creat-written getfl=0x10001 errno=0
+routed: getfl-raw nonblock-fresh getfl=0x5 errno=0
+routed: getfl-raw nonblock-write ret=1 errno=0 off=1
+routed: getfl-raw nonblock-written getfl=0x10005 errno=0
+routed: getfl-raw sync-fresh getfl=0x81 errno=0
+routed: getfl-raw sync-write ret=1 errno=0 off=1
+routed: getfl-raw sync-written getfl=0x10081 errno=0
+routed: getfl-raw dsync-fresh getfl=0x400001 errno=0
+routed: getfl-raw dsync-write ret=1 errno=0 off=1
+routed: getfl-raw dsync-written getfl=0x410001 errno=0
+routed: getfl-raw rdonly-append-fresh getfl=0x8 errno=0
+routed: getfl-raw set-0x8 ret=0 errno=0 off=0
+routed: getfl-raw set-0x8 getfl=0x9 errno=0
+routed: getfl-raw set-0x4 ret=0 errno=0 off=0
+routed: getfl-raw set-0x4 getfl=0x5 errno=0
+routed: getfl-raw set-0x80 ret=0 errno=0 off=0
+routed: getfl-raw set-0x80 getfl=0x81 errno=0
+routed: getfl-raw set-0x400000 ret=0 errno=0 off=0
+routed: getfl-raw set-0x400000 getfl=0x400001 errno=0
+routed: getfl-raw set-0x40 ret=0 errno=0 off=0
+routed: getfl-raw set-0x40 getfl=0x41 errno=0
+routed: getfl-raw set-0x2 ret=0 errno=0 off=0
+routed: getfl-raw set-0x2 getfl=0x1 errno=0
+routed: getfl-raw set-0x600 ret=0 errno=0 off=0
+routed: getfl-raw set-0x600 getfl=0x1 errno=0
+routed: getfl-raw set-0x7fffffff ret=0 errno=0 off=0
+routed: getfl-raw set-0x7fffffff getfl=0x4000cd errno=0
+routed: getfl-raw set-0x0 ret=0 errno=0 off=0
+routed: getfl-raw set-0x0 getfl=0x1 errno=0
+routed: getfl-raw zero-write ret=0 errno=0 off=0
+routed: getfl-raw after-zero getfl=0x1 errno=0
+routed: getfl-raw pwrite ret=1 errno=0 off=0
+routed: getfl-raw after-pwrite getfl=0x10001 errno=0
+routed: getfl-raw ftruncate ret=0 errno=0 off=0
+routed: getfl-raw after-ftruncate getfl=0x10001 errno=0
+routed: getfl-raw final len=1 fnv=44bd7bd473cd7f89 bytes=P
+exit 0
+
+[host-times] differs: fstat does not show a set access time, #676
+routed: host-times open ret=0 errno=0 off=0
+routed: host-times copy ret=60 errno=0 off=-1
+routed: host-times futimes ret=0 errno=0 off=0
+routed: host-times t1 ret=0 errno=0 m=1100000000.000007000 a=1100000000.000007000
+routed: host-times futimens-m ret=0 errno=0 off=0
+routed: host-times t2 ret=0 errno=0 m=1200000000.000000009 a=1200000000.000000009
+routed: host-times futimens-none ret=0 errno=0 off=0
+routed: host-times t3 ret=0 errno=0 m=1200000000.000000009 a=1200000000.000000009
+routed: host-times futimens-now ret=0 errno=0 off=0
+routed: host-times t4 ret=0 errno=0 m=0.000000000 a=0.000000000
+routed: host-times futimes-null ret=0 errno=0 off=0
+routed: host-times t5 ret=0 errno=0 m=0.000000000 a=0.000000000
+routed: host-times closed ret=-1 errno=9 off=0
+routed: host-times final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+natively: routed: host-times t1 ret=0 errno=0 m=1100000000.000007000 a=1000000000.000005000
+natively: routed: host-times t2 ret=0 errno=0 m=1200000000.000000009 a=1000000000.000005000
+natively: routed: host-times t3 ret=0 errno=0 m=1200000000.000000009 a=1000000000.000005000
+natively: routed: host-times t4 ret=0 errno=0 m=0.000000000 a=1300000000.000000001
+
+[hostfile] native
+routed: hostfile open ret=0 errno=0 off=0
+routed: hostfile w1 ret=4 errno=0 off=9
+routed: hostfile w2 ret=4 errno=0 off=13
+routed: hostfile final len=13 fnv=6d1774052169ce22 bytes=base|one|two|
+exit 0
+
+[ioctl-copy] native
+routed: ioctl-copy open ret=0 errno=0 off=0
+routed: ioctl-copy copy ret=40 errno=0 off=-1
+routed: ioctl-copy set ret=0 errno=0 off=-9
+routed: ioctl-copy fioclex ret=0 errno=0 off=-9
+routed: ioctl-copy get ret=3 errno=0 off=-9
+routed: ioctl-copy fionclex ret=0 errno=0 off=-9
+routed: ioctl-copy get ret=2 errno=0 off=-9
+routed: ioctl-copy fork-get ret=-1 errno=9 off=-9
+routed: ioctl-copy fork-w ret=-1 errno=9 off=-9
+routed: ioctl-copy child-exit ret=0 errno=0 off=-1
+routed: ioctl-copy set ret=0 errno=0 off=-9
+routed: ioctl-copy fioclex ret=0 errno=0 off=-9
+routed: ioctl-copy get ret=1 errno=0 off=-9
+routed: ioctl-copy fionclex ret=0 errno=0 off=-9
+routed: ioctl-copy get ret=0 errno=0 off=-9
+routed: ioctl-copy fork-get ret=0 errno=0 off=-9
+routed: ioctl-copy fork-w ret=2 errno=0 off=2
+routed: ioctl-copy child-exit ret=0 errno=0 off=-1
+routed: ioctl-copy w ret=4 errno=0 off=6
+routed: ioctl-copy final len=6 fnv=ce739f136464f282 bytes=f|end|
+exit 0
+
+[ioctl-dup2] native
+routed: ioctl-dup2 open ret=0 errno=0 off=0
+routed: ioctl-dup2 set ret=0 errno=0 off=-9
+routed: ioctl-dup2 fioclex ret=0 errno=0 off=-9
+routed: ioctl-dup2 get ret=1 errno=0 off=-9
+routed: ioctl-dup2 fionclex ret=0 errno=0 off=-9
+routed: ioctl-dup2 get ret=0 errno=0 off=-9
+routed: ioctl-dup2 fork-get ret=0 errno=0 off=-9
+routed: ioctl-dup2 fork-w ret=2 errno=0 off=2
+routed: ioctl-dup2 child-exit ret=0 errno=0 off=-1
+routed: ioctl-dup2 w ret=4 errno=0 off=6
+routed: ioctl-dup2 final len=6 fnv=ce739f136464f282 bytes=f|end|
+exit 0
+
+[ioctl-high] native
+routed: ioctl-high open ret=0 errno=0 off=0
+routed: ioctl-high set ret=0 errno=0 off=-9
+routed: ioctl-high fioclex ret=0 errno=0 off=-9
+routed: ioctl-high get ret=3 errno=0 off=-9
+routed: ioctl-high fionclex ret=0 errno=0 off=-9
+routed: ioctl-high get ret=2 errno=0 off=-9
+routed: ioctl-high fork-get ret=-1 errno=9 off=-9
+routed: ioctl-high fork-w ret=-1 errno=9 off=-9
+routed: ioctl-high child-exit ret=0 errno=0 off=-1
+routed: ioctl-high set ret=0 errno=0 off=-9
+routed: ioctl-high fioclex ret=0 errno=0 off=-9
+routed: ioctl-high get ret=1 errno=0 off=-9
+routed: ioctl-high fionclex ret=0 errno=0 off=-9
+routed: ioctl-high get ret=0 errno=0 off=-9
+routed: ioctl-high fork-get ret=0 errno=0 off=-9
+routed: ioctl-high fork-w ret=2 errno=0 off=2
+routed: ioctl-high child-exit ret=0 errno=0 off=-1
+routed: ioctl-high w ret=4 errno=0 off=6
+routed: ioctl-high final len=6 fnv=ce739f136464f282 bytes=f|end|
+exit 0
+
+[low-pwritev] native
+routed: low-pwritev open ret=0 errno=0 off=0
+routed: low-pwritev pwritev-1 ret=3 errno=0 off=0
+routed: low-pwritev pwritev-past ret=3 errno=0 off=0
+routed: low-pwritev neg ret=-1 errno=22 off=0
+routed: low-pwritev parts-0 ret=-1 errno=22 off=0
+routed: low-pwritev parts-1025 ret=-1 errno=22 off=0
+routed: low-pwritev empty ret=0 errno=0 off=0
+routed: low-pwritev w1 ret=4 errno=0 off=16
+routed: low-pwritev final len=16 fnv=402080f54d470e2d bytes=baab|\x00\x00\x00\x00aabone|
+exit 0
+
+[low-read] native
+routed: low-read open ret=0 errno=0 off=0
+routed: low-read copy ret=40 errno=0 off=-1
+routed: low-read gets ret=0 errno=0 off=-1
+routed: low-read gets-ok ret=1 errno=0 off=-1
+routed: low-read close ret=0 errno=0 off=-1
+routed: low-read read-end ret=0 errno=0 off=5
+routed: low-read final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[low-readv] native
+routed: low-readv open ret=0 errno=0 off=0
+routed: low-readv readv ret=5 errno=0 off=5
+routed: low-readv preadv ret=4 errno=0 off=5
+routed: low-readv readv-end ret=0 errno=0 off=5
+routed: low-readv seek0 ret=0 errno=0 off=0
+routed: low-readv again ret=5 errno=0 off=5
+routed: low-readv bytes-ok ret=1 errno=0 off=-1
+routed: low-readv final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[low-stdio] native
+routed: low-stdio open ret=0 errno=0 off=0
+routed: low-stdio copy ret=40 errno=0 off=-1
+routed: low-stdio stream ret=0 errno=0 off=-1
+routed: low-stdio puts ret=0 errno=0 off=-1
+routed: low-stdio flush ret=0 errno=0 off=-1
+routed: low-stdio tell ret=9 errno=0 off=-1
+routed: low-stdio puts ret=0 errno=0 off=-1
+routed: low-stdio close ret=0 errno=0 off=-1
+routed: low-stdio final len=13 fnv=6d1774052169ce22 bytes=base|one|two|
+exit 0
+
+[map-append] native
+routed: map-append open ret=0 errno=0 off=0
+routed: map-append map ret=0 errno=0 off=-1
+routed: map-append map-first ret=98 errno=0 off=-1
+exit 0
+
+[map-plain] native
+routed: map-plain open ret=0 errno=0 off=0
+routed: map-plain map ret=0 errno=0 off=-1
+routed: map-plain map-first ret=98 errno=0 off=-1
+exit 0
+
+[map-setfl] native
+routed: map-setfl open ret=0 errno=0 off=0
+routed: map-setfl setfl ret=0 errno=0 off=0
+routed: map-setfl map ret=0 errno=0 off=-1
+routed: map-setfl map-first ret=98 errno=0 off=-1
+exit 0
+
+[open-only] native
+routed: open-only open ret=0 errno=0 off=0
+routed: open-only final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[other] native
+routed: other peer0-open ret=0 errno=0 off=0
+routed: other peer1-open ret=0 errno=0 off=0
+routed: other peer0-w ret=5 errno=0 off=10
+routed: other peer1-o ret=2 errno=0 off=2
+routed: other peer0-w ret=5 errno=0 off=15
+routed: other peer1-e ret=4 errno=0 off=44
+routed: other peer0-w ret=5 errno=0 off=49
+routed: other final len=49 fnv=9478a9d7d457fd70 bytes=XXse|p0-0|p0-1|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00far|p0-2|
+exit 0
+
+[other-trunc] native
+routed: other-trunc peer0-open ret=0 errno=0 off=0
+routed: other-trunc peer1-open ret=0 errno=0 off=0
+routed: other-trunc peer0-w ret=5 errno=0 off=10
+routed: other-trunc peer1-f ret=0 errno=0 off=0
+routed: other-trunc peer0-w ret=5 errno=0 off=9
+routed: other-trunc final len=9 fnv=d2eed2b6fa602546 bytes=basep0-1|
+exit 0
+
+[part-a-o-5-16] native
+routed: part-a-o-5-16 seek ret=2 errno=0 off=2
+routed: part-a-o-5-16 faulted ret=-1 errno=14 off=2
+routed: part-a-o-5-16 copy-sees ret=0 errno=0 off=2
+routed: part-a-o-5-16 copy-flags getfl=0xa errno=0
+routed: part-a-o-5-16 size ret=5 errno=0 off=-1
+routed: part-a-o-5-16 grow ret=0 errno=0 off=2
+routed: part-a-o-5-16 later-bytes ret=0 errno=0 off=100
+routed: part-a-o-5-16 next-w ret=1 errno=0 off=101
+routed: part-a-o-5-16 final len=101 fnv=dc1c6ed4fa875c9a bytes=base|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Z
+exit 0
+
+[part-a-p-5-16] refused: UnsupportedCapability during overlay: routed append writev at offset 5 of a file of 5 bytes: its buffer cannot be read after 23 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: part-a-p-5-16 seek ret=5 errno=0 off=5
+stored part-a-p-5-16.txt base|
+natively: routed: part-a-p-5-16 faulted ret=-1 errno=14 off=12
+natively: routed: part-a-p-5-16 copy-sees ret=0 errno=0 off=12
+natively: routed: part-a-p-5-16 copy-flags getfl=0x1000a errno=0
+natively: routed: part-a-p-5-16 size ret=12 errno=0 off=-1
+natively: routed: part-a-p-5-16 grow ret=0 errno=0 off=12
+natively: routed: part-a-p-5-16 later-bytes ret=7 errno=0 off=100
+natively: routed: part-a-p-5-16 next-w ret=1 errno=0 off=101
+natively: routed: part-a-p-5-16 final len=101 fnv=b175b4fd4378f4ca bytes=base|abcdefg\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Z
+
+[part-a-v-5-16] native
+routed: part-a-v-5-16 seek ret=5 errno=0 off=5
+routed: part-a-v-5-16 faulted ret=-1 errno=14 off=5
+routed: part-a-v-5-16 copy-sees ret=0 errno=0 off=5
+routed: part-a-v-5-16 copy-flags getfl=0xa errno=0
+routed: part-a-v-5-16 size ret=5 errno=0 off=-1
+routed: part-a-v-5-16 grow ret=0 errno=0 off=5
+routed: part-a-v-5-16 later-bytes ret=0 errno=0 off=100
+routed: part-a-v-5-16 next-w ret=1 errno=0 off=101
+routed: part-a-v-5-16 final len=101 fnv=dc1c6ed4fa875c9a bytes=base|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Z
+exit 0
+
+[part-a-w-5-16] native
+routed: part-a-w-5-16 seek ret=5 errno=0 off=5
+routed: part-a-w-5-16 faulted ret=-1 errno=14 off=5
+routed: part-a-w-5-16 copy-sees ret=0 errno=0 off=5
+routed: part-a-w-5-16 copy-flags getfl=0xa errno=0
+routed: part-a-w-5-16 size ret=5 errno=0 off=-1
+routed: part-a-w-5-16 grow ret=0 errno=0 off=5
+routed: part-a-w-5-16 later-bytes ret=0 errno=0 off=100
+routed: part-a-w-5-16 next-w ret=1 errno=0 off=101
+routed: part-a-w-5-16 final len=101 fnv=dc1c6ed4fa875c9a bytes=base|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Z
+exit 0
+
+[part-a-w-5-16379] refused: UnsupportedCapability during overlay: routed append write at offset 5 of a file of 5 bytes: its buffer cannot be read after 16379 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: part-a-w-5-16379 seek ret=5 errno=0 off=5
+stored part-a-w-5-16379.txt base|
+natively: routed: part-a-w-5-16379 faulted ret=-1 errno=14 off=16384
+natively: routed: part-a-w-5-16379 copy-sees ret=0 errno=0 off=16384
+natively: routed: part-a-w-5-16379 copy-flags getfl=0x1000a errno=0
+natively: routed: part-a-w-5-16379 size ret=16384 errno=0 off=-1
+natively: routed: part-a-w-5-16379 grow ret=0 errno=0 off=16384
+natively: routed: part-a-w-5-16379 later-bytes ret=95 errno=0 off=100
+natively: routed: part-a-w-5-16379 next-w ret=1 errno=0 off=101
+natively: routed: part-a-w-5-16379 final len=101 fnv=611f8294be746bb7 bytes=base|pqrstuvwabcdefghijklmnopqrstuvwabcdefghijklmnopqrstuvwabcdefghijklmnopqrstuvwabcdefghijklmnopqrZ
+
+[part-a-w-5-4096] native
+routed: part-a-w-5-4096 seek ret=5 errno=0 off=5
+routed: part-a-w-5-4096 faulted ret=-1 errno=14 off=5
+routed: part-a-w-5-4096 copy-sees ret=0 errno=0 off=5
+routed: part-a-w-5-4096 copy-flags getfl=0xa errno=0
+routed: part-a-w-5-4096 size ret=5 errno=0 off=-1
+routed: part-a-w-5-4096 grow ret=0 errno=0 off=5
+routed: part-a-w-5-4096 later-bytes ret=0 errno=0 off=100
+routed: part-a-w-5-4096 next-w ret=1 errno=0 off=101
+routed: part-a-w-5-4096 final len=101 fnv=dc1c6ed4fa875c9a bytes=base|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Z
+exit 0
+
+[part-n-o-1-16] refused: UnsupportedCapability during overlay: routed pwrite at offset 1 of a file of 5 bytes: its buffer cannot be read after 16 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: part-n-o-1-16 seek ret=2 errno=0 off=2
+stored part-n-o-1-16.txt base|
+natively: routed: part-n-o-1-16 faulted ret=-1 errno=14 off=2
+natively: routed: part-n-o-1-16 copy-sees ret=0 errno=0 off=2
+natively: routed: part-n-o-1-16 copy-flags getfl=0x2 errno=0
+natively: routed: part-n-o-1-16 size ret=5 errno=0 off=-1
+natively: routed: part-n-o-1-16 grow ret=0 errno=0 off=2
+natively: routed: part-n-o-1-16 later-bytes ret=0 errno=0 off=100
+natively: routed: part-n-o-1-16 next-w ret=1 errno=0 off=3
+natively: routed: part-n-o-1-16 final len=100 fnv=23001ad92dae7047 bytes=bcZef\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+
+[part-n-o-40-16] native
+routed: part-n-o-40-16 seek ret=2 errno=0 off=2
+routed: part-n-o-40-16 faulted ret=-1 errno=14 off=2
+routed: part-n-o-40-16 copy-sees ret=0 errno=0 off=2
+routed: part-n-o-40-16 copy-flags getfl=0x2 errno=0
+routed: part-n-o-40-16 size ret=40 errno=0 off=-1
+routed: part-n-o-40-16 grow ret=0 errno=0 off=2
+routed: part-n-o-40-16 later-bytes ret=0 errno=0 off=100
+routed: part-n-o-40-16 next-w ret=1 errno=0 off=3
+routed: part-n-o-40-16 final len=100 fnv=b81963697ac6da99 bytes=baZe|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+exit 0
+
+[part-n-o-40-20000] refused: UnsupportedCapability during overlay: routed pwrite at offset 40 of a file of 5 bytes: its buffer cannot be read after 20000 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: part-n-o-40-20000 seek ret=2 errno=0 off=2
+stored part-n-o-40-20000.txt base|
+natively: routed: part-n-o-40-20000 faulted ret=-1 errno=14 off=2
+natively: routed: part-n-o-40-20000 copy-sees ret=0 errno=0 off=2
+natively: routed: part-n-o-40-20000 copy-flags getfl=0x10002 errno=0
+natively: routed: part-n-o-40-20000 size ret=16384 errno=0 off=-1
+natively: routed: part-n-o-40-20000 grow ret=0 errno=0 off=2
+natively: routed: part-n-o-40-20000 later-bytes ret=60 errno=0 off=100
+natively: routed: part-n-o-40-20000 next-w ret=1 errno=0 off=3
+natively: routed: part-n-o-40-20000 final len=100 fnv=4f72e12b472379d6 bytes=baZe|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00fghijklmnopqrstuvwabcdefghijklmnopqrstuvwabcdefghijklmnopqrs
+
+[part-n-q-2-16] refused: UnsupportedCapability during overlay: routed pwritev at offset 2 of a file of 5 bytes: its buffer cannot be read after 23 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: part-n-q-2-16 seek ret=2 errno=0 off=2
+stored part-n-q-2-16.txt base|
+natively: routed: part-n-q-2-16 faulted ret=-1 errno=14 off=2
+natively: routed: part-n-q-2-16 copy-sees ret=0 errno=0 off=2
+natively: routed: part-n-q-2-16 copy-flags getfl=0x10002 errno=0
+natively: routed: part-n-q-2-16 size ret=9 errno=0 off=-1
+natively: routed: part-n-q-2-16 grow ret=0 errno=0 off=2
+natively: routed: part-n-q-2-16 later-bytes ret=4 errno=0 off=100
+natively: routed: part-n-q-2-16 next-w ret=1 errno=0 off=3
+natively: routed: part-n-q-2-16 final len=100 fnv=03de3595580390c5 bytes=baZbcdefg\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+
+[part-n-q-40-20000] refused: UnsupportedCapability during overlay: routed pwritev at offset 40 of a file of 5 bytes: its buffer cannot be read after 20007 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: part-n-q-40-20000 seek ret=40 errno=0 off=40
+stored part-n-q-40-20000.txt base|
+natively: routed: part-n-q-40-20000 faulted ret=-1 errno=14 off=40
+natively: routed: part-n-q-40-20000 copy-sees ret=0 errno=0 off=40
+natively: routed: part-n-q-40-20000 copy-flags getfl=0x10002 errno=0
+natively: routed: part-n-q-40-20000 size ret=16384 errno=0 off=-1
+natively: routed: part-n-q-40-20000 grow ret=0 errno=0 off=40
+natively: routed: part-n-q-40-20000 later-bytes ret=60 errno=0 off=100
+natively: routed: part-n-q-40-20000 next-w ret=1 errno=0 off=41
+natively: routed: part-n-q-40-20000 final len=100 fnv=b21887a410536c0a bytes=base|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Zbcdefgfghijklmnopqrstuvwabcdefghijklmnopqrstuvwabcdefghijkl
+
+[part-n-r-40-0] native
+routed: part-n-r-40-0 seek ret=40 errno=0 off=40
+routed: part-n-r-40-0 faulted ret=-1 errno=14 off=40
+routed: part-n-r-40-0 copy-sees ret=0 errno=0 off=40
+routed: part-n-r-40-0 copy-flags getfl=0x2 errno=0
+routed: part-n-r-40-0 size ret=40 errno=0 off=-1
+routed: part-n-r-40-0 grow ret=0 errno=0 off=40
+routed: part-n-r-40-0 later-bytes ret=0 errno=0 off=100
+routed: part-n-r-40-0 next-w ret=1 errno=0 off=41
+routed: part-n-r-40-0 final len=100 fnv=6c980a637f8430de bytes=base|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Z\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+exit 0
+
+[part-n-r-40-20000] refused: UnsupportedCapability during overlay: routed pwritev at offset 40 of a file of 5 bytes: its buffer cannot be read after 20000 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: part-n-r-40-20000 seek ret=40 errno=0 off=40
+stored part-n-r-40-20000.txt base|
+natively: routed: part-n-r-40-20000 faulted ret=-1 errno=14 off=40
+natively: routed: part-n-r-40-20000 copy-sees ret=0 errno=0 off=40
+natively: routed: part-n-r-40-20000 copy-flags getfl=0x10002 errno=0
+natively: routed: part-n-r-40-20000 size ret=16384 errno=0 off=-1
+natively: routed: part-n-r-40-20000 grow ret=0 errno=0 off=40
+natively: routed: part-n-r-40-20000 later-bytes ret=60 errno=0 off=100
+natively: routed: part-n-r-40-20000 next-w ret=1 errno=0 off=41
+natively: routed: part-n-r-40-20000 final len=100 fnv=68846085f5b0258b bytes=base|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Zghijklmnopqrstuvwabcdefghijklmnopqrstuvwabcdefghijklmnopqrs
+
+[part-n-v-2-16] refused: UnsupportedCapability during overlay: routed writev at offset 2 of a file of 5 bytes: its buffer cannot be read after 16 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: part-n-v-2-16 seek ret=2 errno=0 off=2
+stored part-n-v-2-16.txt base|
+natively: routed: part-n-v-2-16 faulted ret=-1 errno=14 off=2
+natively: routed: part-n-v-2-16 copy-sees ret=0 errno=0 off=2
+natively: routed: part-n-v-2-16 copy-flags getfl=0x2 errno=0
+natively: routed: part-n-v-2-16 size ret=5 errno=0 off=-1
+natively: routed: part-n-v-2-16 grow ret=0 errno=0 off=2
+natively: routed: part-n-v-2-16 later-bytes ret=0 errno=0 off=100
+natively: routed: part-n-v-2-16 next-w ret=1 errno=0 off=3
+natively: routed: part-n-v-2-16 final len=100 fnv=51f8303c887dba85 bytes=baZde\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+
+[part-n-v-5-16] native
+routed: part-n-v-5-16 seek ret=5 errno=0 off=5
+routed: part-n-v-5-16 faulted ret=-1 errno=14 off=5
+routed: part-n-v-5-16 copy-sees ret=0 errno=0 off=5
+routed: part-n-v-5-16 copy-flags getfl=0x2 errno=0
+routed: part-n-v-5-16 size ret=5 errno=0 off=-1
+routed: part-n-v-5-16 grow ret=0 errno=0 off=5
+routed: part-n-v-5-16 later-bytes ret=0 errno=0 off=100
+routed: part-n-v-5-16 next-w ret=1 errno=0 off=6
+routed: part-n-v-5-16 final len=100 fnv=9e2b31b371f3aa32 bytes=base|Z\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+exit 0
+
+[part-n-w-2-16] differs: a plain write with a partly readable buffer answers EFAULT
+routed: part-n-w-2-16 seek ret=2 errno=0 off=2
+routed: part-n-w-2-16 faulted ret=-1 errno=14 off=2
+routed: part-n-w-2-16 copy-sees ret=0 errno=0 off=2
+routed: part-n-w-2-16 copy-flags getfl=0x2 errno=0
+routed: part-n-w-2-16 size ret=5 errno=0 off=-1
+routed: part-n-w-2-16 grow ret=0 errno=0 off=2
+routed: part-n-w-2-16 later-bytes ret=0 errno=0 off=100
+routed: part-n-w-2-16 next-w ret=1 errno=0 off=3
+routed: part-n-w-2-16 final len=100 fnv=b81963697ac6da99 bytes=baZe|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+exit 0
+natively: routed: part-n-w-2-16 final len=100 fnv=51f8303c887dba85 bytes=baZde\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+
+[part-n-w-5-20000] differs: a plain write with a partly readable buffer answers EFAULT
+routed: part-n-w-5-20000 seek ret=5 errno=0 off=5
+routed: part-n-w-5-20000 faulted ret=-1 errno=14 off=5
+routed: part-n-w-5-20000 copy-sees ret=0 errno=0 off=5
+routed: part-n-w-5-20000 copy-flags getfl=0x2 errno=0
+routed: part-n-w-5-20000 size ret=5 errno=0 off=-1
+routed: part-n-w-5-20000 grow ret=0 errno=0 off=5
+routed: part-n-w-5-20000 later-bytes ret=0 errno=0 off=100
+routed: part-n-w-5-20000 next-w ret=1 errno=0 off=6
+routed: part-n-w-5-20000 final len=100 fnv=9e2b31b371f3aa32 bytes=base|Z\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+exit 0
+natively: routed: part-n-w-5-20000 faulted ret=-1 errno=14 off=16384
+natively: routed: part-n-w-5-20000 copy-sees ret=0 errno=0 off=16384
+natively: routed: part-n-w-5-20000 copy-flags getfl=0x10002 errno=0
+natively: routed: part-n-w-5-20000 size ret=16384 errno=0 off=-1
+natively: routed: part-n-w-5-20000 grow ret=0 errno=0 off=16384
+natively: routed: part-n-w-5-20000 later-bytes ret=95 errno=0 off=100
+natively: routed: part-n-w-5-20000 next-w ret=1 errno=0 off=16385
+natively: routed: part-n-w-5-20000 final len=16385 fnv=ab5c1772d72f58b9 bytes=
+
+[part-n-w-5-4096] native
+routed: part-n-w-5-4096 seek ret=5 errno=0 off=5
+routed: part-n-w-5-4096 faulted ret=-1 errno=14 off=5
+routed: part-n-w-5-4096 copy-sees ret=0 errno=0 off=5
+routed: part-n-w-5-4096 copy-flags getfl=0x2 errno=0
+routed: part-n-w-5-4096 size ret=5 errno=0 off=-1
+routed: part-n-w-5-4096 grow ret=0 errno=0 off=5
+routed: part-n-w-5-4096 later-bytes ret=0 errno=0 off=100
+routed: part-n-w-5-4096 next-w ret=1 errno=0 off=6
+routed: part-n-w-5-4096 final len=100 fnv=9e2b31b371f3aa32 bytes=base|Z\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+exit 0
+
+[part-s-w-5-16] native
+routed: part-s-w-5-16 setfl ret=0 errno=0 off=0
+routed: part-s-w-5-16 seek ret=5 errno=0 off=5
+routed: part-s-w-5-16 faulted ret=-1 errno=14 off=5
+routed: part-s-w-5-16 copy-sees ret=0 errno=0 off=5
+routed: part-s-w-5-16 copy-flags getfl=0xa errno=0
+routed: part-s-w-5-16 size ret=5 errno=0 off=-1
+routed: part-s-w-5-16 grow ret=0 errno=0 off=5
+routed: part-s-w-5-16 later-bytes ret=0 errno=0 off=100
+routed: part-s-w-5-16 next-w ret=1 errno=0 off=101
+routed: part-s-w-5-16 final len=101 fnv=dc1c6ed4fa875c9a bytes=base|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Z
+exit 0
+
+[plain-big] differs: a plain write is cut at one storage transfer
+routed: plain-big open ret=0 errno=0 off=0
+routed: plain-big big ret=1048572 errno=0 off=1048572
+routed: plain-big w1 ret=4 errno=0 off=1048576
+routed: plain-big final len=1048576 fnv=9a3f58173eb7996e bytes=
+exit 0
+natively: routed: plain-big big ret=3145728 errno=0 off=3145728
+natively: routed: plain-big w1 ret=4 errno=0 off=3145732
+natively: routed: plain-big final len=3145732 fnv=55836819ce6a270e bytes=
+
+[plain-copy-readv] native
+routed: plain-copy-readv open ret=0 errno=0 off=0
+routed: plain-copy-readv copy ret=40 errno=0 off=-1
+routed: plain-copy-readv readv ret=5 errno=0 off=5
+routed: plain-copy-readv preadv ret=4 errno=0 off=5
+routed: plain-copy-readv readv-end ret=0 errno=0 off=5
+routed: plain-copy-readv seek0 ret=0 errno=0 off=0
+routed: plain-copy-readv again ret=5 errno=0 off=5
+routed: plain-copy-readv bytes-ok ret=1 errno=0 off=-1
+routed: plain-copy-readv final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[plain-dupfd] differs: other descriptor numbers than natively: an open or dup takes a number from 4096 up
+routed: plain-dupfd open ret=0 errno=0 off=0
+routed: plain-dupfd dupfd ret=3 errno=0 off=0
+routed: plain-dupfd copy-w ret=3 errno=0 off=3
+routed: plain-dupfd final len=5 fnv=e1a8422b3f9d32b2 bytes=ONEe|
+exit 0
+natively: routed: plain-dupfd dupfd ret=4 errno=0 off=0
+
+[plain-dupfd-exec] native
+routed: plain-dupfd-exec open ret=0 errno=0 off=0
+routed: plain-dupfd-exec w1 ret=4 errno=0 off=4
+routed: plain-dupfd-exec copy ret=40 errno=0 off=-1
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=8
+routed: image copy1 getfl=0x10001 errno=0
+routed: image copy1 ret=4 errno=0 off=12
+routed: plain-dupfd-exec image-exit ret=0 errno=0 off=-1
+routed: plain-dupfd-exec w2 ret=4 errno=0 off=16
+routed: plain-dupfd-exec final len=16 fnv=69968ca8b5ea5761 bytes=one|img|img|two|
+exit 0
+
+[plain-dupfd-self] native
+routed: plain-dupfd-self open ret=0 errno=0 off=0
+routed: plain-dupfd-self w1 ret=4 errno=0 off=4
+routed: plain-dupfd-self copy ret=40 errno=0 off=-1
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=8
+routed: image copy1 getfl=0x10001 errno=0
+routed: image copy1 ret=4 errno=0 off=12
+exit 0
+
+[plain-dupfd-spawn] native
+routed: plain-dupfd-spawn open ret=0 errno=0 off=0
+routed: plain-dupfd-spawn w1 ret=4 errno=0 off=4
+routed: plain-dupfd-spawn copy ret=40 errno=0 off=-1
+routed: plain-dupfd-spawn spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=8
+routed: image copy1 getfl=0x10001 errno=0
+routed: image copy1 ret=4 errno=0 off=12
+routed: plain-dupfd-spawn image-exit ret=0 errno=0 off=-1
+routed: plain-dupfd-spawn w2 ret=4 errno=0 off=16
+routed: plain-dupfd-spawn final len=16 fnv=69968ca8b5ea5761 bytes=one|img|img|two|
+exit 0
+
+[plain-dupfd-spawn-none] native
+routed: plain-dupfd-spawn-none open ret=0 errno=0 off=0
+routed: plain-dupfd-spawn-none w1 ret=4 errno=0 off=4
+routed: plain-dupfd-spawn-none copy ret=40 errno=0 off=-1
+routed: plain-dupfd-spawn-none spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: image copy1 getfl=0xffffffff errno=9
+routed: image copy1 ret=-1 errno=9 off=-9
+routed: plain-dupfd-spawn-none image-exit ret=0 errno=0 off=-1
+routed: plain-dupfd-spawn-none w2 ret=4 errno=0 off=8
+routed: plain-dupfd-spawn-none final len=8 fnv=0a48d72104045f4d bytes=one|two|
+exit 0
+
+[plain-dupfd-spawn-over] native
+routed: plain-dupfd-spawn-over open ret=0 errno=0 off=0
+routed: plain-dupfd-spawn-over w1 ret=4 errno=0 off=4
+routed: plain-dupfd-spawn-over copy ret=40 errno=0 off=-1
+routed: plain-dupfd-spawn-over spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=8
+routed: image copy1 getfl=0x1 errno=0
+routed: image copy1 ret=4 errno=0 off=4
+routed: plain-dupfd-spawn-over image-exit ret=0 errno=0 off=-1
+routed: plain-dupfd-spawn-over w2 ret=4 errno=0 off=12
+routed: plain-dupfd-spawn-over final len=12 fnv=2316352ae295647a bytes=one|img|two|
+exit 0
+
+[plain-exec-low] refused: UnsupportedCapability during dup2: exec or spawn with a routed alias below the descriptor fence
+routed: plain-exec-low open ret=0 errno=0 off=0
+routed: plain-exec-low w1 ret=4 errno=0 off=4
+routed: plain-exec-low low-copy ret=40 errno=0 off=-1
+stored plain-exec-low.txt one||
+natively: routed: image copy0 getfl=0x10001 errno=0
+natively: routed: image copy0 ret=4 errno=0 off=8
+natively: routed: plain-exec-low image-exit ret=0 errno=0 off=-1
+natively: routed: plain-exec-low w2 ret=4 errno=0 off=12
+natively: routed: plain-exec-low after getfl=0x10001 errno=0
+natively: routed: plain-exec-low final len=12 fnv=2316352ae295647a bytes=one|img|two|
+
+[plain-ftruncate] native
+routed: plain-ftruncate open ret=0 errno=0 off=0
+routed: plain-ftruncate w1 ret=4 errno=0 off=4
+routed: plain-ftruncate ftruncate2 ret=0 errno=0 off=4
+routed: plain-ftruncate w2 ret=4 errno=0 off=8
+routed: plain-ftruncate ftruncate12 ret=0 errno=0 off=8
+routed: plain-ftruncate w3 ret=6 errno=0 off=14
+routed: plain-ftruncate final len=14 fnv=cba0ec6375dfd078 bytes=on\x00\x00two|three|
+exit 0
+
+[plain-low-readv] native
+routed: plain-low-readv open ret=0 errno=0 off=0
+routed: plain-low-readv readv ret=5 errno=0 off=5
+routed: plain-low-readv preadv ret=4 errno=0 off=5
+routed: plain-low-readv readv-end ret=0 errno=0 off=5
+routed: plain-low-readv seek0 ret=0 errno=0 off=0
+routed: plain-low-readv again ret=5 errno=0 off=5
+routed: plain-low-readv bytes-ok ret=1 errno=0 off=-1
+routed: plain-low-readv final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[plain-pwrite] native
+routed: plain-pwrite open ret=0 errno=0 off=0
+routed: plain-pwrite pwrite1 ret=2 errno=0 off=0
+routed: plain-pwrite pwrite-neg ret=-1 errno=22 off=0
+routed: plain-pwrite w1 ret=4 errno=0 off=4
+routed: plain-pwrite final len=5 fnv=8bb4a2864cf9d2c1 bytes=one||
+exit 0
+
+[plain-pwritev] native
+routed: plain-pwritev open ret=0 errno=0 off=0
+routed: plain-pwritev pwritev-1 ret=3 errno=0 off=0
+routed: plain-pwritev pwritev-past ret=3 errno=0 off=0
+routed: plain-pwritev neg ret=-1 errno=22 off=0
+routed: plain-pwritev parts-0 ret=-1 errno=22 off=0
+routed: plain-pwritev parts-1025 ret=-1 errno=22 off=0
+routed: plain-pwritev empty ret=0 errno=0 off=0
+routed: plain-pwritev w1 ret=4 errno=0 off=4
+routed: plain-pwritev final len=12 fnv=951731a9eddd7b53 bytes=one||\x00\x00\x00\x00aab
+exit 0
+
+[plain-readv] native
+routed: plain-readv open ret=0 errno=0 off=0
+routed: plain-readv readv ret=5 errno=0 off=5
+routed: plain-readv preadv ret=4 errno=0 off=5
+routed: plain-readv readv-end ret=0 errno=0 off=5
+routed: plain-readv seek0 ret=0 errno=0 off=0
+routed: plain-readv again ret=5 errno=0 off=5
+routed: plain-readv bytes-ok ret=1 errno=0 off=-1
+routed: plain-readv final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[plain-readv-big] native
+routed: plain-readv-big open ret=0 errno=0 off=0
+routed: plain-readv-big readv ret=3845729 errno=0 off=3845729
+routed: plain-readv-big wrong ret=0 errno=0 off=-1
+routed: plain-readv-big readv-end ret=1397151 errno=0 off=5242880
+routed: plain-readv-big wrong ret=0 errno=0 off=-1
+routed: plain-readv-big preadv ret=3845729 errno=0 off=5242880
+routed: plain-readv-big wrong ret=0 errno=0 off=-1
+routed: plain-readv-big preadv-at ret=1048576 errno=0 off=5242880
+routed: plain-readv-big preadv-over ret=1048577 errno=0 off=5242880
+routed: plain-readv-big wrong ret=0 errno=0 off=-1
+routed: plain-readv-big eof ret=0 errno=0 off=5242880
+routed: plain-readv-big final len=5242880 fnv=a4f9840b8b6111cf bytes=
+exit 0
+
+[plain-redirect] native
+routed: plain-redirect open ret=0 errno=0 off=0
+routed: plain-redirect dup2 ret=1 errno=0 off=-1
+routed: plain-redirect printf ret=4 errno=0 off=-1
+routed: plain-redirect flush ret=0 errno=0 off=-1
+routed: plain-redirect dprintf ret=6 errno=0 off=10
+routed: plain-redirect restore ret=1 errno=0 off=-1
+routed: plain-redirect final len=10 fnv=5a831ce1758ad397 bytes=one|two 2|
+exit 0
+
+[plain-synced] native
+routed: plain-synced open ret=0 errno=0 off=0
+routed: plain-synced w1 ret=4 errno=0 off=4
+routed: plain-synced fsync ret=0 errno=0 off=4
+routed: plain-synced fullfsync ret=0 errno=0 off=4
+routed: plain-synced futimes ret=0 errno=0 off=4
+routed: plain-synced final len=5 fnv=8bb4a2864cf9d2c1 bytes=one||
+exit 0
+
+[plain-tail] differs: a plain write is cut at one storage transfer
+routed: plain-tail open ret=0 errno=0 off=0
+routed: plain-tail tail-far ret=1048572 errno=0 off=1048572
+routed: plain-tail seek0 ret=0 errno=0 off=0
+routed: plain-tail tail-near ret=1048572 errno=0 off=1048572
+routed: plain-tail over ret=-1 errno=22 off=1048572
+routed: plain-tail final len=1048572 fnv=c8117515da73e823 bytes=
+exit 0
+natively: routed: plain-tail tail-far ret=-1 errno=14 off=2097152
+natively: routed: plain-tail tail-near ret=-1 errno=14 off=1032192
+natively: routed: plain-tail over ret=-1 errno=22 off=1032192
+natively: routed: plain-tail final len=2097152 fnv=03645d71ec9d0383 bytes=
+
+[plain-truncate] differs: truncate by path answers ENOENT for a routed file, #674
+routed: plain-truncate truncate2 ret=-1 errno=2 off=-1
+routed: plain-truncate final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+natively: routed: plain-truncate truncate2 ret=0 errno=0 off=-1
+natively: routed: plain-truncate final len=2 fnv=9ba86600c657e9f6 bytes=ba
+
+[plain-unlink] differs: unlink by path answers ENOENT for a routed file, #158
+routed: plain-unlink unlink ret=-1 errno=2 off=-1
+exit 0
+natively: routed: plain-unlink unlink ret=0 errno=0 off=-1
+
+[plain-writev] native
+routed: plain-writev open ret=0 errno=0 off=0
+routed: plain-writev writev ret=6 errno=0 off=6
+routed: plain-writev w1 ret=4 errno=0 off=10
+routed: plain-writev final len=10 fnv=5b6092ec534d7647 bytes=aabbb|one|
+exit 0
+
+[plain-writev-big] native
+routed: plain-writev-big open ret=0 errno=0 off=0
+routed: plain-writev-big big ret=3145728 errno=0 off=3145728
+routed: plain-writev-big w1 ret=4 errno=0 off=3145732
+routed: plain-writev-big final len=3145732 fnv=55836819ce6a270e bytes=
+exit 0
+
+[pwrite] native
+routed: pwrite open ret=0 errno=0 off=0
+routed: pwrite pwrite1 ret=2 errno=0 off=0
+routed: pwrite pwrite-neg ret=-1 errno=22 off=0
+routed: pwrite w1 ret=4 errno=0 off=9
+routed: pwrite final len=9 fnv=4361a44e2cfcc9ca bytes=bPPe|one|
+exit 0
+
+[pwritev] native
+routed: pwritev open ret=0 errno=0 off=0
+routed: pwritev pwritev-1 ret=3 errno=0 off=0
+routed: pwritev pwritev-past ret=3 errno=0 off=0
+routed: pwritev neg ret=-1 errno=22 off=0
+routed: pwritev parts-0 ret=-1 errno=22 off=0
+routed: pwritev parts-1025 ret=-1 errno=22 off=0
+routed: pwritev empty ret=0 errno=0 off=0
+routed: pwritev w1 ret=4 errno=0 off=16
+routed: pwritev final len=16 fnv=402080f54d470e2d bytes=baab|\x00\x00\x00\x00aabone|
+exit 0
+
+[raw-close] native
+routed: raw-close open ret=0 errno=0 off=0
+routed: raw-close copy ret=40 errno=0 off=-1
+routed: raw-close raw-close ret=0 errno=0 off=0
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: raw-close child ret=0 errno=0 off=-1
+routed: raw-close final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[raw-reuse] native
+routed: raw-reuse open ret=0 errno=0 off=0
+routed: raw-reuse copy ret=40 errno=0 off=-1
+routed: raw-reuse w ret=5 errno=0 off=5
+routed: raw-reuse raw-close ret=0 errno=0 off=-1
+routed: raw-reuse host ret=40 errno=0 off=-1
+routed: raw-reuse host-w ret=5 errno=0 off=-29
+routed: raw-reuse pipe ret=5 bytes=pipe|
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=-29
+routed: raw-reuse image-exit ret=0 errno=0 off=-1
+routed: raw-reuse image-pipe ret=4 bytes=img|
+routed: raw-reuse next ret=41 errno=0 off=-1
+routed: raw-reuse next-w ret=5 errno=0 off=10
+routed: raw-reuse orig ret=2 errno=0 off=12
+routed: raw-reuse copy ret=40 errno=0 off=-1
+routed: raw-reuse w ret=5 errno=0 off=17
+routed: raw-reuse raw-close ret=0 errno=0 off=-1
+routed: raw-reuse host ret=40 errno=0 off=-1
+routed: raw-reuse host-fifo ret=1 errno=0 off=-1
+routed: raw-reuse host-w ret=5 errno=0 off=-29
+routed: raw-reuse pipe ret=5 bytes=pipe|
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=-29
+routed: raw-reuse image-exit ret=0 errno=0 off=-1
+routed: raw-reuse image-pipe ret=4 bytes=img|
+routed: raw-reuse next ret=41 errno=0 off=-1
+routed: raw-reuse next-w ret=5 errno=0 off=22
+routed: raw-reuse orig ret=2 errno=0 off=24
+routed: raw-reuse final len=24 fnv=d66bfef95a568063 bytes=copy|next|o|copy|next|o|
+exit 0
+
+[raw-reuse-exec] native
+routed: raw-reuse-exec open ret=0 errno=0 off=0
+routed: raw-reuse-exec copy ret=40 errno=0 off=-1
+routed: raw-reuse-exec w ret=5 errno=0 off=5
+routed: raw-reuse-exec raw-close ret=0 errno=0 off=-1
+routed: raw-reuse-exec host ret=40 errno=0 off=-1
+routed: raw-reuse-exec host-w ret=5 errno=0 off=-29
+routed: raw-reuse-exec pipe ret=5 bytes=pipe|
+routed: raw-reuse-exec spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=-29
+routed: raw-reuse-exec image-exit ret=0 errno=0 off=-1
+routed: raw-reuse-exec image-pipe ret=4 bytes=img|
+routed: raw-reuse-exec next ret=41 errno=0 off=-1
+routed: raw-reuse-exec next-w ret=5 errno=0 off=10
+routed: raw-reuse-exec orig ret=2 errno=0 off=12
+routed: raw-reuse-exec copy ret=40 errno=0 off=-1
+routed: raw-reuse-exec w ret=5 errno=0 off=17
+routed: raw-reuse-exec raw-close ret=0 errno=0 off=-1
+routed: raw-reuse-exec host ret=40 errno=0 off=-1
+routed: raw-reuse-exec host-fifo ret=1 errno=0 off=-1
+routed: raw-reuse-exec host-w ret=5 errno=0 off=-29
+routed: raw-reuse-exec pipe ret=5 bytes=pipe|
+routed: raw-reuse-exec spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x10001 errno=0
+routed: image copy0 ret=4 errno=0 off=-29
+routed: raw-reuse-exec image-exit ret=0 errno=0 off=-1
+routed: raw-reuse-exec image-pipe ret=4 bytes=img|
+routed: raw-reuse-exec next ret=41 errno=0 off=-1
+routed: raw-reuse-exec next-w ret=5 errno=0 off=22
+routed: raw-reuse-exec orig ret=2 errno=0 off=24
+routed: raw-reuse-exec final len=24 fnv=d66bfef95a568063 bytes=copy|next|o|copy|next|o|
+exit 0
+
+[rdonly] native
+routed: rdonly open ret=0 errno=0 off=0
+routed: rdonly getfl ret=8 errno=0 off=0
+routed: rdonly w1 ret=-1 errno=9 off=0
+routed: rdonly final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[rdonly-sync] native
+routed: rdonly-sync open ret=0 errno=0 off=0
+routed: rdonly-sync copy ret=60 errno=0 off=-1
+routed: rdonly-sync fsync ret=0 errno=0 off=0
+routed: rdonly-sync fdatasync ret=0 errno=0 off=0
+routed: rdonly-sync fullfsync ret=0 errno=0 off=0
+routed: rdonly-sync barrier ret=0 errno=0 off=0
+routed: rdonly-sync fsync ret=0 errno=0 off=0
+routed: rdonly-sync fdatasync ret=0 errno=0 off=0
+routed: rdonly-sync fullfsync ret=0 errno=0 off=0
+routed: rdonly-sync barrier ret=0 errno=0 off=0
+routed: rdonly-sync closed-fsync ret=-1 errno=9 off=0
+routed: rdonly-sync closed-full ret=-1 errno=9 off=0
+routed: rdonly-sync final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[rdonly-times] differs: fstat does not show a set access time, #676
+routed: rdonly-times open ret=0 errno=0 off=0
+routed: rdonly-times copy ret=60 errno=0 off=-1
+routed: rdonly-times futimes ret=0 errno=0 off=0
+routed: rdonly-times t1 ret=0 errno=0 m=1100000000.000007000 a=1100000000.000007000
+routed: rdonly-times futimens-m ret=0 errno=0 off=0
+routed: rdonly-times t2 ret=0 errno=0 m=1200000000.000000009 a=1200000000.000000009
+routed: rdonly-times futimens-none ret=0 errno=0 off=0
+routed: rdonly-times t3 ret=0 errno=0 m=1200000000.000000009 a=1200000000.000000009
+routed: rdonly-times futimens-now ret=0 errno=0 off=0
+routed: rdonly-times t4 ret=0 errno=0 m=0.000000000 a=0.000000000
+routed: rdonly-times futimes-null ret=0 errno=0 off=0
+routed: rdonly-times t5 ret=0 errno=0 m=0.000000000 a=0.000000000
+routed: rdonly-times closed ret=-1 errno=9 off=0
+routed: rdonly-times final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+natively: routed: rdonly-times t1 ret=0 errno=0 m=1100000000.000007000 a=1000000000.000005000
+natively: routed: rdonly-times t2 ret=0 errno=0 m=1200000000.000000009 a=1000000000.000005000
+natively: routed: rdonly-times t3 ret=0 errno=0 m=1200000000.000000009 a=1000000000.000005000
+natively: routed: rdonly-times t4 ret=0 errno=0 m=0.000000000 a=1300000000.000000001
+
+[rdwr] native
+routed: rdwr open ret=0 errno=0 off=0
+routed: rdwr read2 ret=2 errno=0 off=2
+routed: rdwr w1 ret=4 errno=0 off=9
+routed: rdwr read-end ret=0 errno=0 off=9
+routed: rdwr pread ret=9 errno=0 off=9
+routed: rdwr final len=9 fnv=9dd37c66a9c6128e bytes=base|one|
+exit 0
+
+[readv] native
+routed: readv open ret=0 errno=0 off=0
+routed: readv readv ret=5 errno=0 off=5
+routed: readv preadv ret=4 errno=0 off=5
+routed: readv readv-end ret=0 errno=0 off=5
+routed: readv seek0 ret=0 errno=0 off=0
+routed: readv again ret=5 errno=0 off=5
+routed: readv bytes-ok ret=1 errno=0 off=-1
+routed: readv final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[readv-bad] native
+routed: readv-bad open ret=0 errno=0 off=0
+routed: readv-bad seek ret=0 errno=0 off=0
+routed: readv-bad whole-then-bad ret=-1 errno=14 off=1500000
+routed: readv-bad copy-sees ret=0 errno=0 off=1500000
+routed: readv-bad p ret=-1 errno=14 off=1500000
+routed: readv-bad seek ret=0 errno=0 off=0
+routed: readv-bad small-then-bad ret=-1 errno=14 off=2
+routed: readv-bad copy-sees ret=0 errno=0 off=2
+routed: readv-bad p ret=-1 errno=14 off=2
+routed: readv-bad seek ret=0 errno=0 off=0
+routed: readv-bad part-bad ret=-1 errno=14 off=1500000
+routed: readv-bad copy-sees ret=0 errno=0 off=1500000
+routed: readv-bad p ret=-1 errno=14 off=1500000
+routed: readv-bad seek ret=0 errno=0 off=0
+routed: readv-bad block-bad ret=-1 errno=14 off=49152
+routed: readv-bad copy-sees ret=0 errno=0 off=49152
+routed: readv-bad p ret=-1 errno=14 off=49152
+routed: readv-bad final len=5242880 fnv=a4f9840b8b6111cf bytes=
+exit 0
+
+[readv-big] native
+routed: readv-big open ret=0 errno=0 off=0
+routed: readv-big readv ret=3845729 errno=0 off=3845729
+routed: readv-big wrong ret=0 errno=0 off=-1
+routed: readv-big readv-end ret=1397151 errno=0 off=5242880
+routed: readv-big wrong ret=0 errno=0 off=-1
+routed: readv-big preadv ret=3845729 errno=0 off=5242880
+routed: readv-big wrong ret=0 errno=0 off=-1
+routed: readv-big preadv-at ret=1048576 errno=0 off=5242880
+routed: readv-big preadv-over ret=1048577 errno=0 off=5242880
+routed: readv-big wrong ret=0 errno=0 off=-1
+routed: readv-big eof ret=0 errno=0 off=5242880
+routed: readv-big final len=5242880 fnv=a4f9840b8b6111cf bytes=
+exit 0
+
+[readv-edges] native
+routed: readv-edges open ret=0 errno=0 off=0
+routed: readv-edges open ret=0 errno=0 off=0
+routed: readv-edges parts-0 ret=-1 errno=22 off=0
+routed: readv-edges parts-1025 ret=-1 errno=22 off=0
+routed: readv-edges neg ret=-1 errno=22 off=0
+routed: readv-edges empty ret=0 errno=0 off=0
+routed: readv-edges over ret=-1 errno=22 off=0
+routed: readv-edges list-bad ret=-1 errno=14 off=0
+routed: readv-edges wronly ret=-1 errno=9 off=0
+routed: readv-edges bad-second ret=-1 errno=14 off=2
+routed: readv-edges seek0 ret=0 errno=0 off=0
+routed: readv-edges bad-first ret=-1 errno=14 off=0
+routed: readv-edges seek0 ret=0 errno=0 off=0
+routed: readv-edges p-bad-second ret=-1 errno=14 off=0
+routed: readv-edges past ret=0 errno=0 off=0
+routed: readv-edges good ret=5 errno=0 off=5
+routed: readv-edges good-ok ret=1 errno=0 off=-1
+routed: readv-edges final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[readv-shared] native
+routed: readv-shared open ret=0 errno=0 off=0
+routed: readv-shared bad ret=-1 errno=14 off=2
+routed: readv-shared child-sees ret=0 errno=0 off=2
+routed: readv-shared child-append ret=3 errno=0 off=14
+routed: readv-shared after ret=0 errno=0 off=14
+routed: readv-shared bad ret=0 errno=0 off=14
+routed: readv-shared child-seek ret=1 errno=0 off=1
+routed: readv-shared after ret=0 errno=0 off=1
+routed: readv-shared final len=14 fnv=2dc846d103a39a3a bytes=0123456789|cc|
+exit 0
+
+[redirect] native
+routed: redirect open ret=0 errno=0 off=0
+routed: redirect dup2 ret=1 errno=0 off=-1
+routed: redirect printf ret=4 errno=0 off=-1
+routed: redirect flush ret=0 errno=0 off=-1
+routed: redirect dprintf ret=6 errno=0 off=15
+routed: redirect restore ret=1 errno=0 off=-1
+routed: redirect final len=15 fnv=07bfe44781e92fa8 bytes=base|one|two 2|
+exit 0
+
+[seek] native
+routed: seek open ret=0 errno=0 off=0
+routed: seek seek1 ret=1 errno=0 off=1
+routed: seek w1 ret=4 errno=0 off=9
+routed: seek seek99 ret=99 errno=0 off=99
+routed: seek w2 ret=4 errno=0 off=13
+routed: seek final len=13 fnv=6d1774052169ce22 bytes=base|one|two|
+exit 0
+
+[setfd] native
+routed: setfd open ret=0 errno=0 off=0
+routed: setfd get ret=0 errno=0 off=0
+routed: setfd set ret=0 errno=0 off=0
+routed: setfd get-first ret=1 errno=0 off=0
+routed: setfd get-dup ret=0 errno=0 off=0
+routed: setfd get-low ret=0 errno=0 off=0
+routed: setfd clear ret=0 errno=0 off=0
+routed: setfd get ret=0 errno=0 off=0
+routed: setfd get ret=0 errno=0 off=0
+routed: setfd set ret=0 errno=0 off=0
+routed: setfd get-first ret=0 errno=0 off=0
+routed: setfd get-dup ret=1 errno=0 off=0
+routed: setfd get-low ret=0 errno=0 off=0
+routed: setfd clear ret=0 errno=0 off=0
+routed: setfd get ret=0 errno=0 off=0
+routed: setfd get ret=0 errno=0 off=0
+routed: setfd set ret=0 errno=0 off=0
+routed: setfd get-first ret=0 errno=0 off=0
+routed: setfd get-dup ret=0 errno=0 off=0
+routed: setfd get-low ret=1 errno=0 off=0
+routed: setfd clear ret=0 errno=0 off=0
+routed: setfd get ret=0 errno=0 off=0
+routed: setfd fioclex ret=0 errno=0 off=0
+routed: setfd get ret=1 errno=0 off=0
+routed: setfd fionclex ret=0 errno=0 off=0
+routed: setfd get ret=0 errno=0 off=0
+routed: setfd closed ret=-1 errno=9 off=0
+routed: setfd status getfl=0x9 errno=0
+routed: setfd set-dup ret=0 errno=0 off=0
+routed: image copy0 getfl=0x9 errno=0
+routed: image copy0 ret=4 errno=0 off=9
+routed: image copy1 getfl=0xffffffff errno=9
+routed: image copy1 ret=-1 errno=9 off=-9
+routed: image copy2 getfl=0x10009 errno=0
+routed: image copy2 ret=4 errno=0 off=13
+routed: setfd image-exit ret=0 errno=0 off=-1
+routed: setfd w ret=4 errno=0 off=17
+routed: setfd final len=17 fnv=875631d1ca60b368 bytes=base|img|img|two|
+exit 0
+
+[setfl-add] native
+routed: setfl-add open ret=0 errno=0 off=0
+routed: setfl-add getfl0 ret=2 errno=0 off=0
+routed: setfl-add w0 ret=1 errno=0 off=1
+routed: setfl-add setfl ret=0 errno=0 off=1
+routed: setfl-add getfl1 ret=10 errno=0 off=1
+routed: setfl-add w1 ret=4 errno=0 off=9
+routed: setfl-add final len=9 fnv=0a621e77f6ef302e bytes=Base|one|
+exit 0
+
+[setfl-remove] native
+routed: setfl-remove open ret=0 errno=0 off=0
+routed: setfl-remove getfl0 ret=9 errno=0 off=0
+routed: setfl-remove w0 ret=5 errno=0 off=10
+routed: setfl-remove setfl ret=0 errno=0 off=10
+routed: setfl-remove getfl1 ret=1 errno=0 off=10
+routed: setfl-remove seek0 ret=0 errno=0 off=0
+routed: setfl-remove w1 ret=3 errno=0 off=3
+routed: setfl-remove final len=10 fnv=de2c544ecd4de4fe bytes=ONEe|zero|
+exit 0
+
+[setfl-shared] native
+routed: setfl-shared open ret=0 errno=0 off=0
+routed: setfl-shared setfl ret=0 errno=0 off=0
+routed: setfl-shared getfl-copy ret=9 errno=0 off=0
+routed: setfl-shared copy-w ret=4 errno=0 off=9
+routed: setfl-shared w ret=4 errno=0 off=13
+routed: setfl-shared final len=13 fnv=6d1774052169ce22 bytes=base|one|two|
+exit 0
+
+[spawn-chain] native
+routed: spawn-chain open ret=0 errno=0 off=0
+routed: spawn-chain copy ret=40 errno=0 off=-1
+routed: spawn-chain spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: image copy1 getfl=0x1 errno=0
+routed: image copy1 ret=4 errno=0 off=4
+routed: image copy2 getfl=0x10001 errno=0
+routed: image copy2 ret=4 errno=0 off=8
+routed: spawn-chain image-exit ret=0 errno=0 off=-1
+routed: spawn-chain w ret=4 errno=0 off=12
+routed: spawn-chain final len=12 fnv=27420e29a710a8b2 bytes=img|img|end|
+exit 0
+
+[spawn-cloexec] native
+routed: spawn-cloexec open ret=0 errno=0 off=0
+routed: spawn-cloexec copy ret=40 errno=0 off=-1
+routed: spawn-cloexec spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x1 errno=0
+routed: image copy0 ret=4 errno=0 off=4
+routed: image copy1 getfl=0xffffffff errno=9
+routed: image copy1 ret=-1 errno=9 off=-9
+routed: spawn-cloexec image-exit ret=0 errno=0 off=-1
+routed: spawn-cloexec w ret=4 errno=0 off=8
+routed: spawn-cloexec final len=8 fnv=ecb94c69cd731c3d bytes=img|end|
+exit 0
+
+[spawn-cloexec-self] native
+routed: spawn-cloexec-self open ret=0 errno=0 off=0
+routed: spawn-cloexec-self copy ret=40 errno=0 off=-1
+routed: spawn-cloexec-self spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0xffffffff errno=9
+routed: image copy0 ret=-1 errno=9 off=-9
+routed: spawn-cloexec-self image-exit ret=0 errno=0 off=-1
+routed: spawn-cloexec-self w ret=4 errno=0 off=4
+routed: spawn-cloexec-self final len=5 fnv=3a6a2c79e82edd4c bytes=end||
+exit 0
+
+[spawn-inherit] native
+routed: spawn-inherit open ret=0 errno=0 off=0
+routed: spawn-inherit copy ret=40 errno=0 off=-1
+routed: spawn-inherit spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x1 errno=0
+routed: image copy0 ret=4 errno=0 off=4
+routed: spawn-inherit image-exit ret=0 errno=0 off=-1
+routed: spawn-inherit w ret=4 errno=0 off=8
+routed: spawn-inherit final len=8 fnv=ecb94c69cd731c3d bytes=img|end|
+exit 0
+
+[spawn-source] native
+routed: spawn-source open ret=0 errno=0 off=0
+routed: spawn-source copy ret=40 errno=0 off=-1
+routed: spawn-source spawn ret=0 errno=0 off=-1
+routed: image copy0 getfl=0x1 errno=0
+routed: image copy0 ret=4 errno=0 off=4
+routed: image copy1 getfl=0x10001 errno=0
+routed: image copy1 ret=4 errno=0 off=8
+routed: spawn-source image-exit ret=0 errno=0 off=-1
+routed: spawn-source w ret=4 errno=0 off=12
+routed: spawn-source final len=12 fnv=27420e29a710a8b2 bytes=img|img|end|
+exit 0
+
+[spawn-stdout] native
+routed: spawn-stdout open ret=0 errno=0 off=0
+routed: spawn-stdout copy ret=40 errno=0 off=-1
+routed: spawn-stdout spawn ret=0 errno=0 off=-1
+routed: spawn-stdout image-exit ret=0 errno=0 off=-1
+routed: spawn-stdout w ret=4 errno=0 off=87
+routed: spawn-stdout final len=87 fnv=d7a503bbdc4bb0b1 bytes=routed: image copy0 getfl=0x1 errno=0|img|routed: image copy0 ret=4 errno=0 off=42|end|
+exit 0
+
+[stale-close] native
+routed: stale-close open ret=0 errno=0 off=0
+routed: stale-close copy ret=40 errno=0 off=-1
+routed: stale-close raw-close ret=0 errno=0 off=-1
+routed: stale-close closed-w ret=-1 errno=9 off=-1
+routed: stale-close again ret=40 errno=0 off=-1
+routed: stale-close w ret=4 errno=0 off=4
+routed: stale-close orig ret=4 errno=0 off=8
+routed: stale-close getfd ret=0 errno=0 off=-1
+routed: stale-close close ret=0 errno=0 off=-9
+routed: stale-close copy ret=40 errno=0 off=-1
+routed: stale-close raw-close ret=0 errno=0 off=-1
+routed: stale-close closed-w ret=-1 errno=9 off=-1
+routed: stale-close again ret=40 errno=0 off=-1
+routed: stale-close w ret=4 errno=0 off=12
+routed: stale-close orig ret=4 errno=0 off=16
+routed: stale-close getfd ret=1 errno=0 off=-1
+routed: stale-close close ret=0 errno=0 off=-9
+routed: stale-close final len=16 fnv=959710642099c4ef bytes=one|two|one|two|
+exit 0
+
+[stale-fork] native
+routed: stale-fork open ret=0 errno=0 off=0
+routed: stale-fork copy ret=40 errno=0 off=-1
+routed: stale-fork clofork ret=0 errno=0 off=-9
+routed: stale-fork child-copy ret=40 errno=0 off=-1
+routed: stale-fork child-w ret=3 errno=0 off=3
+routed: stale-fork child-orig ret=0 errno=0 off=3
+routed: stale-fork child-getfd ret=0 errno=0 off=-1
+routed: stale-fork child-w2 ret=3 errno=0 off=6
+routed: stale-fork parent-copy ret=3 errno=0 off=9
+routed: stale-fork parent ret=3 errno=0 off=12
+routed: stale-fork child-exit ret=0 errno=0 off=-1
+routed: stale-fork close ret=0 errno=0 off=-9
+routed: stale-fork copy ret=40 errno=0 off=-1
+routed: stale-fork clofork ret=0 errno=0 off=-9
+routed: stale-fork child-copy ret=40 errno=0 off=-1
+routed: stale-fork child-w ret=3 errno=0 off=15
+routed: stale-fork child-orig ret=0 errno=0 off=15
+routed: stale-fork child-getfd ret=1 errno=0 off=-1
+routed: stale-fork child-w2 ret=3 errno=0 off=18
+routed: stale-fork parent-copy ret=3 errno=0 off=21
+routed: stale-fork parent ret=3 errno=0 off=24
+routed: stale-fork child-exit ret=0 errno=0 off=-1
+routed: stale-fork close ret=0 errno=0 off=-9
+routed: stale-fork final len=24 fnv=590474c8e92dc807 bytes=c1|c2|p1|p2|c1|c2|p1|p2|
+exit 0
+
+[stale-fork-host] native
+routed: stale-fork-host open ret=0 errno=0 off=0
+routed: stale-fork-host copy ret=40 errno=0 off=-1
+routed: stale-fork-host clofork ret=0 errno=0 off=-9
+routed: stale-fork-host child-copy ret=41 errno=0 off=-1
+routed: stale-fork-host child-w ret=3 errno=0 off=3
+routed: stale-fork-host child-orig ret=0 errno=0 off=3
+routed: stale-fork-host child-getfd ret=0 errno=0 off=-1
+routed: stale-fork-host child-host ret=40 errno=0 off=-1
+routed: stale-fork-host child-host-w ret=3 errno=0 off=-29
+routed: stale-fork-host child-pipe ret=3 bytes=hh|
+routed: stale-fork-host child-w2 ret=3 errno=0 off=6
+routed: stale-fork-host parent-copy ret=3 errno=0 off=9
+routed: stale-fork-host parent ret=3 errno=0 off=12
+routed: stale-fork-host child-exit ret=0 errno=0 off=-1
+routed: stale-fork-host close ret=0 errno=0 off=-9
+routed: stale-fork-host copy ret=40 errno=0 off=-1
+routed: stale-fork-host clofork ret=0 errno=0 off=-9
+routed: stale-fork-host child-copy ret=41 errno=0 off=-1
+routed: stale-fork-host child-w ret=3 errno=0 off=15
+routed: stale-fork-host child-orig ret=0 errno=0 off=15
+routed: stale-fork-host child-getfd ret=1 errno=0 off=-1
+routed: stale-fork-host child-host ret=40 errno=0 off=-1
+routed: stale-fork-host child-host-w ret=3 errno=0 off=-29
+routed: stale-fork-host child-pipe ret=3 bytes=hh|
+routed: stale-fork-host child-w2 ret=3 errno=0 off=18
+routed: stale-fork-host parent-copy ret=3 errno=0 off=21
+routed: stale-fork-host parent ret=3 errno=0 off=24
+routed: stale-fork-host child-exit ret=0 errno=0 off=-1
+routed: stale-fork-host close ret=0 errno=0 off=-9
+routed: stale-fork-host final len=24 fnv=590474c8e92dc807 bytes=c1|c2|p1|p2|c1|c2|p1|p2|
+exit 0
+
+[stale-thread] native
+routed: stale-thread open ret=0 errno=0 off=0
+routed: stale-thread copy ret=40 errno=0 off=-1
+routed: stale-thread again ret=40 errno=0 off=-1
+routed: stale-thread w ret=4 errno=0 off=4
+routed: stale-thread orig ret=4 errno=0 off=8
+routed: stale-thread final len=8 fnv=0a48d72104045f4d bytes=one|two|
+exit 0
+
+[stdio] native
+routed: stdio stream ret=0 errno=0 off=-1
+routed: stdio puts ret=0 errno=0 off=-1
+routed: stdio flush ret=0 errno=0 off=-1
+routed: stdio tell ret=9 errno=0 off=-1
+routed: stdio puts ret=0 errno=0 off=-1
+routed: stdio close ret=0 errno=0 off=-1
+routed: stdio final len=13 fnv=6d1774052169ce22 bytes=base|one|two|
+exit 0
+
+[stream-aplus] native
+routed: stream-aplus stream ret=0 errno=0 off=-1
+routed: stream-aplus read ret=5 errno=0 off=-1
+routed: stream-aplus read-ok ret=1 errno=0 off=-1
+routed: stream-aplus puts ret=0 errno=0 off=-1
+routed: stream-aplus flush ret=0 errno=0 off=-1
+routed: stream-aplus printf ret=0 errno=0 off=-1
+routed: stream-aplus close ret=0 errno=0 off=-1
+routed: stream-aplus final len=13 fnv=6d1774052169ce22 bytes=base|one|two|
+exit 0
+
+[stream-big] native
+routed: stream-big stream ret=0 errno=0 off=-1
+routed: stream-big fwrite ret=3145728 errno=0 off=-1
+routed: stream-big puts ret=0 errno=0 off=-1
+routed: stream-big flush ret=0 errno=0 off=-1
+routed: stream-big printf ret=0 errno=0 off=-1
+routed: stream-big close ret=0 errno=0 off=-1
+routed: stream-big final len=3145741 fnv=7f86b904e81abbf9 bytes=
+exit 0
+
+[stream-dup] native
+routed: stream-dup open ret=0 errno=0 off=0
+routed: stream-dup stream ret=0 errno=0 off=-1
+routed: stream-dup puts ret=0 errno=0 off=-1
+routed: stream-dup flush ret=0 errno=0 off=-1
+routed: stream-dup fd-off ret=0 errno=0 off=9
+routed: stream-dup printf ret=0 errno=0 off=-1
+routed: stream-dup close ret=0 errno=0 off=-1
+routed: stream-dup w-after ret=4 errno=0 off=17
+routed: stream-dup final len=17 fnv=b5f1a7dde88313df bytes=base|one|two|end|
+exit 0
+
+[stream-exit] native
+routed: stream-exit stream ret=0 errno=0 off=-1
+routed: stream-exit puts ret=0 errno=0 off=-1
+routed: stream-exit flush ret=0 errno=0 off=-1
+routed: stream-exit printf ret=0 errno=0 off=-1
+routed: stream-exit child-exit ret=0 errno=0 off=-1
+routed: stream-exit final len=13 fnv=6d1774052169ce22 bytes=base|one|two|
+exit 0
+
+[stream-setfl] native
+routed: stream-setfl open ret=0 errno=0 off=0
+routed: stream-setfl setfl ret=0 errno=0 off=0
+routed: stream-setfl stream ret=0 errno=0 off=-1
+routed: stream-setfl puts ret=0 errno=0 off=-1
+routed: stream-setfl flush ret=0 errno=0 off=-1
+routed: stream-setfl fd-off ret=0 errno=0 off=9
+routed: stream-setfl printf ret=0 errno=0 off=-1
+routed: stream-setfl close ret=0 errno=0 off=-1
+routed: stream-setfl final len=13 fnv=6d1774052169ce22 bytes=base|one|two|
+exit 0
+
+[stream-update] native
+routed: stream-update stream ret=0 errno=0 off=-1
+routed: stream-update puts ret=0 errno=0 off=-1
+routed: stream-update flush ret=0 errno=0 off=-1
+routed: stream-update printf ret=0 errno=0 off=-1
+routed: stream-update close ret=0 errno=0 off=-1
+routed: stream-update final len=8 fnv=0a48d72104045f4d bytes=one|two|
+exit 0
+
+[stream-w] native
+routed: stream-w stream ret=0 errno=0 off=-1
+routed: stream-w puts ret=0 errno=0 off=-1
+routed: stream-w flush ret=0 errno=0 off=-1
+routed: stream-w printf ret=0 errno=0 off=-1
+routed: stream-w close ret=0 errno=0 off=-1
+routed: stream-w final len=8 fnv=0a48d72104045f4d bytes=one|two|
+exit 0
+
+[sync] native
+routed: sync open ret=0 errno=0 off=0
+routed: sync copy ret=60 errno=0 off=-1
+routed: sync w1 ret=4 errno=0 off=9
+routed: sync fsync ret=0 errno=0 off=9
+routed: sync fdatasync ret=0 errno=0 off=9
+routed: sync fullfsync ret=0 errno=0 off=9
+routed: sync barrier ret=0 errno=0 off=9
+routed: sync fsync ret=0 errno=0 off=9
+routed: sync fdatasync ret=0 errno=0 off=9
+routed: sync fullfsync ret=0 errno=0 off=9
+routed: sync barrier ret=0 errno=0 off=9
+routed: sync closed-fsync ret=-1 errno=9 off=9
+routed: sync closed-full ret=-1 errno=9 off=9
+routed: sync final len=9 fnv=9dd37c66a9c6128e bytes=base|one|
+exit 0
+
+[synced] native
+routed: synced open ret=0 errno=0 off=0
+routed: synced w1 ret=4 errno=0 off=9
+routed: synced fsync ret=0 errno=0 off=9
+routed: synced fullfsync ret=0 errno=0 off=9
+routed: synced futimes ret=0 errno=0 off=9
+routed: synced final len=9 fnv=9dd37c66a9c6128e bytes=base|one|
+exit 0
+
+[three] native
+routed: three peer0-open ret=0 errno=0 off=0
+routed: three peer1-open ret=0 errno=0 off=0
+routed: three peer2-open ret=0 errno=0 off=0
+routed: three peer2-w ret=5 errno=0 off=10
+routed: three peer0-w ret=5 errno=0 off=15
+routed: three peer1-w ret=5 errno=0 off=20
+routed: three peer1-w ret=5 errno=0 off=25
+routed: three peer0-w ret=5 errno=0 off=30
+routed: three peer2-w ret=5 errno=0 off=35
+routed: three final len=35 fnv=37125abf16ff4257 bytes=base|p2-0|p0-0|p1-0|p1-1|p0-1|p2-1|
+exit 0
+
+[times] differs: fstat does not show a set access time, #676
+routed: times open ret=0 errno=0 off=0
+routed: times copy ret=60 errno=0 off=-1
+routed: times futimes ret=0 errno=0 off=0
+routed: times t1 ret=0 errno=0 m=1100000000.000007000 a=1100000000.000007000
+routed: times futimens-m ret=0 errno=0 off=0
+routed: times t2 ret=0 errno=0 m=1200000000.000000009 a=1200000000.000000009
+routed: times futimens-none ret=0 errno=0 off=0
+routed: times t3 ret=0 errno=0 m=1200000000.000000009 a=1200000000.000000009
+routed: times futimens-now ret=0 errno=0 off=0
+routed: times t4 ret=0 errno=0 m=0.000000000 a=0.000000000
+routed: times futimes-null ret=0 errno=0 off=0
+routed: times t5 ret=0 errno=0 m=0.000000000 a=0.000000000
+routed: times closed ret=-1 errno=9 off=0
+routed: times futimes ret=0 errno=0 off=0
+routed: times w ret=4 errno=0 off=9
+routed: times after-w ret=0 errno=0 m=0.000000000 a=0.000000000
+routed: times final len=9 fnv=9dd37c66a9c6128e bytes=base|one|
+exit 0
+natively: routed: times t1 ret=0 errno=0 m=1100000000.000007000 a=1000000000.000005000
+natively: routed: times t2 ret=0 errno=0 m=1200000000.000000009 a=1000000000.000005000
+natively: routed: times t3 ret=0 errno=0 m=1200000000.000000009 a=1000000000.000005000
+natively: routed: times t4 ret=0 errno=0 m=0.000000000 a=1300000000.000000001
+natively: routed: times after-w ret=0 errno=0 m=0.000000000 a=1000000000.000005000
+
+[times-dot-dir] native
+routed: times-dot-dir mkdir ret=0 errno=0 off=-1
+routed: times-dot-dir futimens ret=0 errno=0 off=-9
+routed: times-dot-dir dot ret=0 errno=0 off=-1
+routed: times-dot-dir mtime ret=1100000000 errno=0 off=7
+routed: times-dot-dir final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[times-dot-file] refused: InvalidPath during overlay: dirfd is not a directory
+routed: times-dot-file open ret=0 errno=0 off=0
+routed: times-dot-file futimens ret=0 errno=0 off=-9
+stored times-dot-file.txt base|
+natively: routed: times-dot-file dot ret=-1 errno=20 off=-1
+natively: routed: times-dot-file mtime ret=950000000 errno=0 off=2
+natively: routed: times-dot-file final len=5 fnv=a925df49804a41ac bytes=base|
+
+[times-far] native
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far0-0 ret=0 errno=0 off=0
+routed: times-far far0-0-nsec ret=0 errno=0 off=4294967296
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far0-1 ret=0 errno=0 off=0
+routed: times-far far0-1-nsec ret=0 errno=0 off=4294967298
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far1-0 ret=0 errno=0 off=0
+routed: times-far far1-0-nsec ret=0 errno=0 off=9223372036
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far1-1 ret=0 errno=0 off=0
+routed: times-far far1-1-nsec ret=854775807 errno=0 off=9223372036
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far2-0 ret=0 errno=0 off=0
+routed: times-far far2-0-nsec ret=854775807 errno=0 off=9223372036
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far2-1 ret=0 errno=0 off=0
+routed: times-far far2-1-nsec ret=854775807 errno=0 off=9223372036
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far3-0 ret=0 errno=0 off=0
+routed: times-far far3-0-nsec ret=854775807 errno=0 off=9223372036
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far3-1 ret=0 errno=0 off=0
+routed: times-far far3-1-nsec ret=854775807 errno=0 off=9223372036
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far4-0 ret=0 errno=0 off=0
+routed: times-far far4-0-nsec ret=0 errno=0 off=-9223372036
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far4-1 ret=0 errno=0 off=0
+routed: times-far far4-1-nsec ret=0 errno=0 off=-9223372034
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far5-0 ret=0 errno=0 off=0
+routed: times-far far5-0-nsec ret=145224192 errno=0 off=-9223372037
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far5-1 ret=0 errno=0 off=0
+routed: times-far far5-1-nsec ret=0 errno=0 off=-9223372035
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far6-0 ret=0 errno=0 off=0
+routed: times-far far6-0-nsec ret=145224192 errno=0 off=-9223372037
+routed: times-far open ret=0 errno=0 off=0
+routed: times-far futimens-far6-1 ret=0 errno=0 off=0
+routed: times-far far6-1-nsec ret=145224192 errno=0 off=-9223372037
+routed: times-far final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[times-kept] native
+routed: times-kept open ret=0 errno=0 off=0
+routed: times-kept futimens ret=0 errno=0 off=0
+routed: times-kept fsync ret=0 errno=0 off=0
+exit 0
+
+[times-kept-host] native
+routed: times-kept-host open ret=0 errno=0 off=0
+routed: times-kept-host futimens ret=0 errno=0 off=0
+routed: times-kept-host fsync ret=0 errno=0 off=0
+exit 0
+
+[times-kept-rdonly] native
+routed: times-kept-rdonly open ret=0 errno=0 off=0
+routed: times-kept-rdonly futimens ret=0 errno=0 off=0
+routed: times-kept-rdonly fsync ret=0 errno=0 off=0
+exit 0
+
+[times-now] native
+routed: times-now open ret=0 errno=0 off=0
+routed: times-now set ret=0 errno=0 off=0
+routed: times-now omit-m ret=0 errno=0 off=0
+routed: times-now m-kept ret=2000 errno=0 off=9
+routed: times-now none ret=0 errno=0 off=0
+routed: times-now m-kept ret=2000 errno=0 off=9
+routed: times-now now-m ret=0 errno=0 off=0
+routed: times-now m-changed ret=1 errno=0 off=-1
+routed: times-now set ret=0 errno=0 off=0
+routed: times-now null ret=0 errno=0 off=0
+routed: times-now m-changed ret=1 errno=0 off=-1
+routed: times-now final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[times-odd] native
+routed: times-odd open ret=0 errno=0 off=0
+routed: times-odd futimens-over ret=0 errno=0 off=0
+routed: times-odd over-nsec ret=0 errno=0 off=2002
+routed: times-odd open ret=0 errno=0 off=0
+routed: times-odd futimens-under ret=0 errno=0 off=0
+routed: times-odd under-nsec ret=999999997 errno=0 off=1999
+routed: times-odd open ret=0 errno=0 off=0
+routed: times-odd futimens-wide ret=0 errno=0 off=0
+routed: times-odd wide-nsec ret=294967296 errno=0 off=2004
+routed: times-odd open ret=0 errno=0 off=0
+routed: times-odd futimens-before-1970 ret=0 errno=0 off=0
+routed: times-odd before-1970-nsec ret=3 errno=0 off=-5
+routed: times-odd open ret=0 errno=0 off=0
+routed: times-odd futimes ret=0 errno=0 off=0
+routed: times-odd futimes-nsec ret=500000000 errno=0 off=2002
+routed: times-odd final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[together] native
+routed: together bad-exits=0 len=565 whole=80 each-in-order=1
+exit 0
+
+[trunc] native
+routed: trunc open ret=0 errno=0 off=0
+routed: trunc w1 ret=4 errno=0 off=4
+routed: trunc w2 ret=4 errno=0 off=8
+routed: trunc final len=8 fnv=0a48d72104045f4d bytes=one|two|
+exit 0
+
+[truncate] differs: truncate by path answers ENOENT for a routed file, #674
+routed: truncate open ret=0 errno=0 off=0
+routed: truncate w1 ret=4 errno=0 off=9
+routed: truncate truncate2 ret=-1 errno=2 off=9
+routed: truncate w2 ret=4 errno=0 off=13
+routed: truncate final len=13 fnv=6d1774052169ce22 bytes=base|one|two|
+exit 0
+natively: routed: truncate truncate2 ret=0 errno=0 off=9
+natively: routed: truncate w2 ret=4 errno=0 off=6
+natively: routed: truncate final len=6 fnv=5f3e1dcc492e09ea bytes=batwo|
+
+[two-ab] native
+routed: two-ab peer0-open ret=0 errno=0 off=0
+routed: two-ab peer1-open ret=0 errno=0 off=0
+routed: two-ab peer0-w ret=5 errno=0 off=10
+routed: two-ab peer1-w ret=5 errno=0 off=15
+routed: two-ab peer0-w ret=5 errno=0 off=20
+routed: two-ab peer1-w ret=5 errno=0 off=25
+routed: two-ab final len=25 fnv=026f28b7f25d31b6 bytes=base|p0-0|p1-0|p0-1|p1-1|
+exit 0
+
+[two-ba] native
+routed: two-ba peer0-open ret=0 errno=0 off=0
+routed: two-ba peer1-open ret=0 errno=0 off=0
+routed: two-ba peer1-w ret=5 errno=0 off=10
+routed: two-ba peer0-w ret=5 errno=0 off=15
+routed: two-ba peer0-w ret=5 errno=0 off=20
+routed: two-ba peer1-w ret=5 errno=0 off=25
+routed: two-ba final len=25 fnv=cd1c12e546e56048 bytes=base|p1-0|p0-0|p0-1|p1-1|
+exit 0
+
+[two-big] native
+routed: two-big peer0-open ret=0 errno=0 off=0
+routed: two-big peer1-open ret=0 errno=0 off=0
+routed: two-big peer0-b ret=1572864 errno=0 off=1572869
+routed: two-big peer1-w ret=5 errno=0 off=1572874
+routed: two-big peer1-b ret=1572864 errno=0 off=3145738
+routed: two-big peer0-w ret=5 errno=0 off=3145743
+routed: two-big final len=3145743 fnv=3d2908ce20aa4425 bytes=
+exit 0
+
+[two-fds] native
+routed: two-fds open ret=0 errno=0 off=0
+routed: two-fds open ret=0 errno=0 off=0
+routed: two-fds a ret=3 errno=0 off=8
+routed: two-fds b ret=3 errno=0 off=11
+routed: two-fds a ret=3 errno=0 off=14
+routed: two-fds b ret=3 errno=0 off=17
+routed: two-fds a-off ret=0 errno=0 off=14
+routed: two-fds final len=17 fnv=ff8ed1cc1a399102 bytes=base|a1|b1|a2|b2|
+exit 0
+
+[unlinked] differs: unlink by path answers ENOENT for a routed file, #158
+routed: unlinked open ret=0 errno=0 off=0
+routed: unlinked unlink ret=-1 errno=2 off=0
+routed: unlinked w1 ret=4 errno=0 off=9
+exit 0
+natively: routed: unlinked unlink ret=0 errno=0 off=0
+
+[writev] native
+routed: writev open ret=0 errno=0 off=0
+routed: writev writev ret=6 errno=0 off=11
+routed: writev w1 ret=4 errno=0 off=15
+routed: writev final len=15 fnv=e9f49bf608642980 bytes=base|aabbb|one|
+exit 0
+
+[zero] native
+routed: zero open ret=0 errno=0 off=0
+routed: zero zero ret=0 errno=0 off=0
+routed: zero w1 ret=4 errno=0 off=9
+routed: zero seek1 ret=1 errno=0 off=1
+routed: zero zero ret=0 errno=0 off=1
+routed: zero final len=9 fnv=9dd37c66a9c6128e bytes=base|one|
+exit 0

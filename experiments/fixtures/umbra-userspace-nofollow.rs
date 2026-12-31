@@ -23,16 +23,14 @@
 //       The happy-path walk composition baseline. (a), (b) and (c) are all
 //       SERVED -- the routed open returns a virtual descriptor, `openat`
 //       relative to it returns a second one, and `fstat` on it reports a
-//       regular file -- and the walk dies at (d) with exit 155. The
-//       inherited (d) characterization is #165's, NOT this fixture's: see
-//       THE (d) STAGE BELONGS TO #165 below.
+//       regular file -- and (d) and (e) replace its bytes. Exit 0.
 //
 //   umbra-userspace-nofollow symlink-in-parent <path>
 //       NOFOLLOW SCOPE. `link` is a symlink to the real parent directory and
 //       the walk goes through it, with `O_NOFOLLOW` set on the leaf open.
 //       The parent symlink IS followed and the leaf opens: `O_NOFOLLOW`
 //       governs the FINAL component only, which is what POSIX says and what
-//       the host does. Reaches (d), exit 155.
+//       the host does. Exit 0.
 //
 //   umbra-userspace-nofollow symlink-leaf <path>
 //       The defect this fixture was written for. The leaf IS a symlink and
@@ -48,7 +46,7 @@
 //       THE FOLLOW PAIR, and it is what makes the case above a statement
 //       about `O_NOFOLLOW` rather than about symlinks. Identical tree,
 //       identical walk, one bit of difference -- `O_NOFOLLOW` is NOT set --
-//       and the same leaf opens, `fstat`s and reaches (d), exit 155. Without
+//       and the same leaf opens and is replaced, exit 0. Without
 //       this half, `symlink-leaf` would be consistent with a routed run
 //       refusing every symlink leaf, which it does not.
 //
@@ -64,26 +62,6 @@
 //       host refuses `EISDIR`(21) -- a divergence in the PERMISSIVE
 //       direction, because `O_EXEC`'s bit is dropped by the decoder with no
 //       field to hold it.
-//
-// THE (d) STAGE BELONGS TO #165, NOT TO THIS FIXTURE. Four of the shapes above
-// reach (d) and fail there, and that failure is NOT this fixture's finding:
-// `set_len` is `ftruncate`(201), which is already characterized by
-// `a_rust_file_set_len_on_a_routed_descriptor_is_answered_ebadf` in
-// `userspace_run.rs` under umbrella #165. This fixture carries (d) for one
-// reason only -- it is the stage the walk must REACH to prove (a), (b) and (c)
-// composed -- and the harness's assertions for the three reaching cases are
-// about which stage was reached, never about `ftruncate` or its errno. When
-// #165 is fixed those three cases advance to (e) and must be rewritten to
-// assert the replacement bytes; they are not written to stay at 155 forever.
-//
-// THE MECHANISM BEHIND THAT `EBADF`, stated correctly because the sibling
-// fixture states it wrongly. `ftruncate` is in NEITHER the interposer's
-// replaced set NOR `abi::TRACED_STUBS`. So the
-// call is kernel-bare -- it reaches the kernel untouched, and the kernel has
-// never heard of a descriptor above the `RLIMIT_NOFILE` fence umbra allocates
-// above. The `EBADF` is the KERNEL's, not a refusal by anything in umbra. Same
-// observable errno as a refusal, different mechanism -- and the mechanism is
-// what a reader needs in order to predict the next call's disposition.
 //
 // WHY `O_NONBLOCK` IS ON EVERY LEAF OPEN. It is a no-op on a regular file, and
 // every leaf this fixture opens is one, so it changes no measurement here. It
@@ -372,8 +350,7 @@ fn walk(dirfd: i32, tree: &Tree) -> i32 {
         }
     }
 
-    // Stage (d). This is #165's ground, carried here only so that reaching it
-    // proves (a), (b) and (c) composed. See THE (d) STAGE BELONGS TO #165.
+    // Stage (d).
     if file.set_len(0).is_err() {
         return 155;
     }

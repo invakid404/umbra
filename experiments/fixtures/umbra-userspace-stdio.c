@@ -18,65 +18,23 @@
  *
  * WHAT THE THREE CASES MEASURE -- issue #127
  * ------------------------------------------
- * umbra routes a tracee's filesystem calls two ways: breakpoints on the libc
- * stubs listed in `abi::TRACED_STUBS`, and `DYLD_INTERPOSE` over the
- * executable's own call sites. A routed descriptor's number is >= 4096, which
- * is not a number the kernel has a descriptor for, so a call that escapes both
- * mechanisms and reaches the kernel directly fails with `EBADF`.
- *
- * Measured on this host with lldb, stdio's output path is
+ * stdio writes its buffer from inside the system library:
  *
  *     fflush / fclose -> __sflush -> _swrite -> __swrite -> __write_nocancel(397)
  *
- * and 397 escapes both: it is absent from `TRACED_STUBS`, and interposition
- * cannot rebind a call made from inside the dyld shared cache. Its neighbours
- * do not escape -- `fopen`'s `__open_nocancel`(398) is breakpointed, `fclose`'s
- * `__close_nocancel`(399) is breakpointed, and the `fstat`(339) that
- * `__smakebuf` uses to size the buffer is breakpointed -- so the object is
- * created, sized and released perfectly cleanly, and holds nothing.
+ * The interposer replaces that name for every image but the one that defines
+ * it, which is another library, so the bytes reach the routed file.
  *
- * Note which symbol that is. #127's own "Cause" section says the call is public
- * `write`(4); measured, `write`(4) is never entered on this path. A remedy that
- * routed only `write` would leave #127 exactly as live as it is now.
- *
- *   raw      open(2) + write(2) + close(2). The positive control: these are the
- *            executable's own call sites, so interposition reaches them, and
- *            the export ends up holding every byte. It is what proves the other
- *            two cases' empty object is the defect and not a read-back that
- *            never works.
- *
+ *   raw      open(2) + write(2) + close(2), the executable's own calls.
  *   checked  fopen + fprintf + fflush + fclose with every result consulted.
- *            The failure is observable here: `fflush` returns -1 with `errno`
- *            EBADF and `ferror` set, and this case exits naming that arm.
+ *   ignored  the same, with `fclose`'s result discarded, as many programs do.
+ *            Lost bytes would show nowhere but in the store, at exit 0.
  *
- *   ignored  the same calls, with `fclose`'s result discarded -- which is what
- *            a great many programs do. Measured: `fprintf` returns the full
- *            byte count, `ferror` stays clear, the process exits 0, and the
- *            export holds an object that *exists* with *zero bytes* in it.
- *            Exit 0 over an empty file, with nothing anywhere reporting a
- *            problem, is the trap this fixture exists to make executable.
+ * Each case exits 0, and the store holds every byte. `PAYLOAD` is smaller than
+ * the 4096 bytes that stdio buffers here, so that the bytes are written by the
+ * flush and not by `fprintf`.
  *
- * THE PAYLOAD MUST STAY SMALL, AND 4095 BYTES IS THE MEASURED BOUND
- * -----------------------------------------------------------------
- * stdio sizes its buffer from the descriptor's `st_blksize`, which this backend
- * reports as 4096. Payload sweep on a routed descriptor: at 100 and at 4095
- * bytes `fprintf` returns the full count with `ferror` clear and the export
- * holds 0 bytes -- silent. At 4096 and above the buffer spills during the
- * `fprintf` itself, so `fprintf` returns -1 and any program that checks
- * printf's result catches it there.
- *
- * So the defect is silent *iff* the payload fits the buffer. A payload at or
- * above 4096 would stop exercising #127's silent shape and would turn
- * `ignored` into a case that reports its own failure. `PAYLOAD` is 20 bytes and
- * must never reach 4096.
- *
- * NO DIAGNOSTIC OUTPUT, DELIBERATELY
- * ----------------------------------
- * `umbra-userspace-toy.c:21-27`'s reason, and here it is doubly binding: a
- * traced tracee inherits the platform provider's standard output, and providers
- * are spawned with it closed, so nothing a fixture prints can be read by any
- * harness. The verdict travels in the exit status alone; the bytes are read out
- * of the export by the harness, through the NFSv4 client, with nothing mounted.
+ * Nothing is printed: the harness reads the exit code and the stored bytes.
  *
  * WHAT THIS FIXTURE DOES NOT CLAIM
  * --------------------------------
@@ -105,7 +63,7 @@
  *   123  raw: close after writing failed
  *   124  checked/ignored: fopen for writing failed
  *   125  checked/ignored: fprintf wrote short, or set the stream's error flag
- *   126  checked: fflush reported failure   <- the arm that fires under #127
+ *   126  checked: fflush reported failure
  *   129  checked: fclose reported failure, after a flush that had succeeded
  *
  * Build: clang -arch arm64 -O1 umbra-userspace-stdio.c -o umbra-userspace-stdio
@@ -168,11 +126,7 @@ static int case_buffered(const char *path, int check_close) {
         (void)fclose(stream);
         return 0;
     }
-    /* `fflush` as its own statement rather than leaning on the flush inside
-     * `fclose`: measured, it is the call that reports first on a routed
-     * descriptor (-1, `errno` EBADF, `ferror` set), and reaching it separately
-     * is what lets the exit status name which arm failed. `fclose` would also
-     * return -1, but on this path it is never the first to. */
+    /* `fflush` on its own, so that the exit code says which call failed. */
     if (fflush(stream) != 0 || ferror(stream)) {
         fclose(stream);
         return 126;

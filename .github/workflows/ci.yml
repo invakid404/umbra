@@ -1560,18 +1560,10 @@ jobs:
           # The buffered-output pair, and they are only worth building together.
           # The C one writes the same payload three ways -- bare write(2), then
           # checked stdio, then stdio whose fclose result is discarded -- and the
-          # Rust one writes it through a BufWriter with an explicit flush. The
-          # comparison is the measurement: stdio's flush reaches the kernel as
-          # __write_nocancel(397), which has no row in TRACED_STUBS -- so no
-          # breakpoint covers it -- and which DYLD_INTERPOSE cannot rebind
-          # because the call is issued from inside the dyld shared cache.
-          # Breakpoints themselves do fire in there: fopen's 398 and fclose's
-          # 399 route normally on this very path, which is why only the bytes
-          # are lost and the object is left existing and empty -- at exit 0 in
-          # the discarded case.
-          # std's final write is compiled into the executable, so it routes and
-          # lands. Two of the stdio cases characterize issue #127 and are
-          # deliberately green on today's wrong answer; the fix turns them red.
+          # Rust one writes it through a BufWriter with an explicit flush.
+          # stdio's flush leaves the system library as __write_nocancel(397) and
+          # std's final write is compiled into the executable. The interposer
+          # replaces both names, so every payload must land (#127).
           clang -arch arm64 -O1 experiments/fixtures/umbra-userspace-stdio.c \
             -o "$fixture_dir/umbra-userspace-stdio"
           rustc --edition 2021 -O experiments/fixtures/umbra-userspace-buffered.rs \
@@ -1584,6 +1576,12 @@ jobs:
           # eight times.
           rustc --edition 2021 -O experiments/fixtures/umbra-userspace-nofollow.rs \
             -o "$fixture_dir/umbra-userspace-nofollow"
+          # Appends and descriptor copies on routed files (#161). Its expected
+          # lines are beside it; a case that a routed run answers in its own way
+          # is named there.
+          clang -arch arm64 -O1 -Wall -Wextra -Werror experiments/fixtures/umbra-routed-append.c \
+            -o "$fixture_dir/umbra-routed-append"
+          echo "UMBRA_ROUTED_APPEND_PATH=$fixture_dir/umbra-routed-append" >> "$GITHUB_ENV"
           # The symlink-read fixture. Its two cases ask the namespace to read
           # back a symlink the run created in its own shadow -- `readlink`(58)
           # on the whole path, and `readlinkat`(473) on the name relative to a
@@ -2188,6 +2186,29 @@ jobs:
             grep -Fq "test $name ... " "$log"
             grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
             test "$(grep -Fxc "routed: ${name##*::} verified" "$log")" -eq 1
+          done
+          # Appends and descriptor copies (#161): every case of the check program,
+          # and both sentences of the cases that stop before the close.
+          cases=$(sed -n 's/^\[\(.*\)\] .*/\1/p' experiments/fixtures/umbra-routed-append.expected)
+          test "$(printf '%s\n' "$cases" | wc -l | tr -d ' ')" -eq 166
+          for case in $cases; do
+            grep -Fq "test routed_append_${case//-/_} ... " "$proof"
+            test "$(grep -Fxc "routed: $case verified" "$proof")" -eq 1
+          done
+          test "$(grep -Ec '^routed: .* stored before close$' "$proof")" -eq 4
+          for name in a_routed_bare_append_to_a_non_empty_file_extends_it_161 \
+              a_routed_creating_append_to_an_absent_path_creates_it_161 \
+              a_rust_openoptions_append_to_a_non_empty_file_extends_it_161 \
+              a_rust_openoptions_creating_append_to_an_absent_path_creates_it_161 \
+              a_checked_buffered_write_to_a_routed_descriptor_lands_127 \
+              a_buffered_write_whose_fclose_is_ignored_lands_127 \
+              a_routed_fcntl_dupfd_shares_the_position a_routed_ftruncate_sets_the_exact_length \
+              a_routed_fsync_answers_when_the_bytes_are_stored \
+              a_routed_pwrite_changes_one_byte_and_keeps_the_position \
+              a_rust_file_try_clone_shares_the_position a_rust_file_set_len_sets_the_exact_length \
+              a_rust_file_sync_all_answers_when_the_bytes_are_stored \
+              fix_227_other_fcntl_commands_are_served; do
+            grep -Fq "test $name ... " "$proof"
           done
           for case in read writer offset partial reuse closed before write truncate alias child \
               metadata rename destination unmap writable flags past copy_swap unlinkat no_mapping; do

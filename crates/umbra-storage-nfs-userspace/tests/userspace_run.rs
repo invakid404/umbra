@@ -11,27 +11,13 @@
 //! which take a capacity hint from a descriptor and complete their own short I/O
 //! *inside the library*. `umbra-userspace-stdio.c` and
 //! `umbra-userspace-buffered.rs` are a **pair**, and they exist for one
-//! comparison: the first writes through C stdio, whose flush reaches the kernel
-//! as `__write_nocancel`(397) -- a call with **no `TRACED_STUBS` row**, issued
-//! from inside the dyld shared cache where interposition cannot rebind it -- and
-//! the second writes through a Rust `BufWriter`, whose final `write` is compiled
-//! into the executable where interposition does reach it. Breakpoints are not
-//! the limitation: `fopen`'s 398 and `fclose`'s 399 fire from inside libsystem
-//! on this very path, which is why the object is created and released cleanly
-//! and only its bytes are lost. Both Rust fixtures are built by bare `rustc`
-//! rather than cargo, because `experiments/` is not a workspace member; see
+//! comparison: the first writes through C stdio, whose flush leaves the system
+//! library as `__write_nocancel`(397), and the second writes through a Rust
+//! `BufWriter`, whose final `write` is compiled into the executable. The
+//! interposer replaces both names, so the bytes land either way. Both Rust
+//! fixtures are built by bare `rustc` rather than cargo, because
+//! `experiments/` is not a workspace member; see
 //! `rust_fixture_binary`.
-//!
-//! **Two cases here assert a defect rather than a fix, and they say so.** The
-//! stdio fixture's `checked` and `ignored` cases characterize
-//! [#127](https://github.com/invakid404/umbra/issues/127): buffered output to a
-//! routed descriptor persists *nothing*, while the object itself is created and
-//! released perfectly cleanly -- and the `ignored` shape does it at exit 0.
-//! Neither is `#[ignore]`d. No step of this job passes `--include-ignored`, so
-//! an ignored case would report green without ever running, which is the
-//! skip-as-pass shape those two cases exist to catch. They assert today's wrong
-//! answer positively instead; the fix to #127 turns both of them red on
-//! purpose, and each one's doc comment says what to change when it does.
 //!
 //! # What these cases assert, and why here
 //!
@@ -134,6 +120,7 @@
 use std::ffi::OsString;
 #[path = "deadline_capture/mod.rs"]
 mod deadline_capture;
+mod routed_append;
 mod routed_startup;
 #[path = "signals284/mod.rs"]
 mod signals284;
@@ -2829,10 +2816,10 @@ fn a_grandchild_of_a_routed_tracee_routes_and_so_does_every_generation_above_it(
 /// the parent's context into the child rather than opening a transaction of its
 /// own. So no per-process transaction exists that could commit independently of
 /// the parent's, and the run's terminal evidence speaks for every process in it.
-/// The parent stops the run after reaping the child -- an `O_APPEND` routed open,
-/// which the namespace refuses as unsupported because there is no atomic
-/// append-at-end storage operation behind it -- and the journal is then read for
-/// its `RunCompleted` record, which a failed run must not have.
+/// The parent stops the run after reaping the child -- a shared writable mapping
+/// of a routed file, which is refused because the kernel would write to it
+/// without a call that umbra sees -- and the journal is then read for its
+/// `RunCompleted` record, which a failed run must not have.
 ///
 /// The child's object is read back through the client as well, and its presence
 /// is the point rather than an embarrassment: it establishes that the child
@@ -2857,7 +2844,7 @@ fn a_forked_child_s_writes_are_scoped_to_the_parent_s_run_and_its_terminal_evide
     // wrong.**
     //
     // This first one is the weakest and proves the least: the fixture returns 71
-    // if the `O_APPEND` open unexpectedly *succeeds*, and a nonzero tracee exit
+    // if the mapping unexpectedly *succeeds*, and a nonzero tracee exit
     // is also reported as a failed run, so it holds either way. What tells those
     // apart is the **journal** assertion at the end -- a run that merely ended
     // with a nonzero child still reaches `finish_run` and still records
@@ -2871,7 +2858,13 @@ fn a_forked_child_s_writes_are_scoped_to_the_parent_s_run_and_its_terminal_evide
     assert_ne!(
         run.status,
         Some(0),
-        "the refused O_APPEND open did not stop the run:\n{}",
+        "the refused mapping did not stop the run:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("shared writable mapping of routed file"),
+        "{}",
         run.stderr
     );
 
@@ -4972,20 +4965,11 @@ fn mutation_probe_mkdir_makes_the_rust_new_file_appear_nowhere() {
 /// The buffered-output positive control: bare `write(2)` on a routed
 /// descriptor, from the executable's own call site.
 ///
-/// **This case is what makes the two #127 characterizations below worth
-/// anything.** They assert `Some(vec![])` -- an object that exists in the
-/// export and holds no bytes -- and a `read_through_client` that always
-/// returned an empty vector would satisfy them while measuring nothing. This
-/// case puts the same call, against the same export, in the same slice, and
-/// requires the full payload and its exact size back. That pairing is the
-/// non-vacuity argument for cases 2 and 3; no shipped mutation probe supplies
-/// one, because #127 already produces the `write` probe's effect on those two
-/// shapes.
+/// **This case is the control for the two buffered cases below.** The same
+/// bytes, the same destination and the same read-back, by the executable's own
+/// `write`.
 ///
-/// It is also the half of the comparison that localises the defect. The same
-/// bytes, the same destination, the same run shape -- the only difference is
-/// whether the final `write` instruction lives in the executable or inside the
-/// dyld shared cache. Measured: `finished: Some(Code(0))` and 20 bytes.
+/// Measured: `finished: Some(Code(0))` and 20 bytes.
 #[test]
 fn a_raw_write_to_a_routed_descriptor_persists_every_byte() {
     if declared_probe().is_some() {
@@ -5041,116 +5025,23 @@ fn a_raw_write_to_a_routed_descriptor_persists_every_byte() {
     );
 }
 
-/// **Characterization of [#127](https://github.com/invakid404/umbra/issues/127),
-/// not a passing behaviour.** Buffered stdio output to a routed descriptor
-/// persists nothing, and this is the shape in which the program is at least
-/// told.
+/// A buffered write from C lands, and `fflush` and `fclose` say so (#127).
 ///
-/// What is asserted is today's wrong answer, stated positively: exit 126, and
-/// an object in the export that **exists** and holds **zero** bytes. The fix to
-/// #127 will make this case red, and that is intended -- when it goes red, the
-/// assertions to change are the exit code (to 0) and the byte comparison (to
-/// `PAYLOAD`, as in the raw case above). Do not reach for `#[ignore]` instead:
-/// no step of this job passes `--include-ignored`, so an ignored case reports
-/// green without running.
-///
-/// **Why 126 and not some other arm.** The fixture gives `fflush` and `fclose`
-/// separate exit codes precisely so the status says which one reported first.
-/// Measured: `fflush` returns -1 with `errno` EBADF and `ferror` already set,
-/// so `fclose`'s own code (129) is never reached. The chain underneath is
-/// `__sflush` -> `_swrite` -> `__swrite` -> `__write_nocancel`(397), which is in
-/// neither `abi::TRACED_STUBS` nor anything `DYLD_INTERPOSE` can rebind. Public
-/// `write`(4) is never entered on this path, whatever #127's own text says, so
-/// routing `write` alone would leave this case unchanged.
-///
-/// **Why the object is not simply missing.** `fopen`'s `__open_nocancel`(398)
-/// and `fclose`'s `__close_nocancel`(399) *are* breakpointed, so creation and
-/// release route normally. Only the bytes are lost. `read_through_client`
-/// distinguishes the two outcomes -- `None` for an absent name, `Some(vec![])`
-/// for an empty object -- and this case needs the second, because an absent
-/// object would be a different and much louder defect.
+/// stdio's flush leaves the system library as `__write_nocancel`(397). The
+/// interposer replaces that name for stdio's own image as well.
 #[test]
-fn a_checked_buffered_write_to_a_routed_descriptor_fails_observably_127() {
-    if declared_probe().is_some() {
-        eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
-        return;
-    }
-    let Some((host, port)) = fixture() else {
-        return;
-    };
-    let scratch = tempfile::tempdir().unwrap();
-    let paths: Vec<&Path> = vec![scratch.path()];
-    assert_no_nfs_mount(&host, port, &paths, "before the run");
-    let run = routed_stdio(scratch.path(), &host, port, "checked");
-    assert_no_nfs_mount(&host, port, &paths, "after the run");
-
-    assert_eq!(
-        run.child_exit(),
-        126,
-        "the checked buffered write did not fail at the flush arm; #127 may be \
-         fixed, in which case this characterization is the thing to update:\n{}",
-        run.stderr
-    );
-    assert_ne!(
-        run.status,
-        Some(0),
-        "umbra reported a failed run as success"
-    );
-
-    let stored = read_through_client(&host, port, &shadow_path(&run))
-        .expect("the shadow object exists even though no byte of the payload reached it");
-    assert!(
-        stored.is_empty(),
-        "the export holds {} bytes, so buffered stdio output now reaches a \
-         routed descriptor and this characterization of #127 is stale",
-        stored.len()
-    );
-
-    assert!(
-        !run.destination.exists(),
-        "the host destination {} was created",
-        run.destination.display()
-    );
-    assert_workspace_pristine(&run);
-    assert_host_write_root_empty(&run);
-    // The run itself completed normally. The tracee failed; the supervisor did
-    // not, and a case that could not tell those apart would not be measuring
-    // #127.
-    assert!(
-        journal_records_completion(&run),
-        "no RunCompleted record in the run's journal"
-    );
+fn a_checked_buffered_write_to_a_routed_descriptor_lands_127() {
+    assert_buffered_write_landed("checked");
 }
 
-/// **Characterization of [#127](https://github.com/invakid404/umbra/issues/127)
-/// in its silent shape -- the one this slice exists for.** The same buffered
-/// write as above, with `fclose`'s result discarded, which is what a great many
-/// programs do. The process exits **0**, umbra reports success, and the export
-/// holds an object that exists with **zero bytes** in it. Nothing anywhere
-/// reports a problem.
-///
-/// **The two assertions have to be made together or the case is worthless.**
-/// Exit 0 alone is what a correct run looks like. An empty object alone could be
-/// a run that died. Exit 0 *and* an empty object is the wrong answer that looks
-/// like a right one, and it is the only combination that distinguishes this
-/// defect from both of its neighbours.
-///
-/// **Why the payload has to stay small, which is a constraint on `PAYLOAD` and
-/// not on this case.** stdio sizes its buffer from the descriptor's
-/// `st_blksize`, which this backend reports as 4096. Measured sweep: at 4095
-/// bytes `fprintf` returns the full count with `ferror` clear, and the export
-/// holds nothing -- silent. At 4096 the buffer spills during the `fprintf`
-/// itself, which returns -1, and the fixture exits 125 instead: the defect stops
-/// being silent and this case stops testing it.
-///
-/// The fix to #127 turns this case red, on purpose. When it does, the assertion
-/// to change is the byte comparison -- to `PAYLOAD` -- while the exit code stays
-/// 0. As rank 4 of the slate puts it: do not label a current defect acceptable
-/// permanent behaviour just to get a green test. This case is green because it
-/// asserts the defect, and it is the reason the defect cannot now change shape
-/// unnoticed.
+/// The same write with `fclose`'s result discarded (#127). Lost bytes would show
+/// nowhere but in the store, so the store is what decides.
 #[test]
-fn a_buffered_write_whose_fclose_is_ignored_exits_zero_with_an_empty_object_127() {
+fn a_buffered_write_whose_fclose_is_ignored_lands_127() {
+    assert_buffered_write_landed("ignored");
+}
+
+fn assert_buffered_write_landed(case: &str) {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -5159,39 +5050,17 @@ fn a_buffered_write_whose_fclose_is_ignored_exits_zero_with_an_empty_object_127(
         return;
     };
     let scratch = tempfile::tempdir().unwrap();
-    let paths: Vec<&Path> = vec![scratch.path()];
-    assert_no_nfs_mount(&host, port, &paths, "before the run");
-    let run = routed_stdio(scratch.path(), &host, port, "ignored");
-    assert_no_nfs_mount(&host, port, &paths, "after the run");
+    assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
+    let run = routed_stdio(scratch.path(), &host, port, case);
 
-    // Half one: everything the program and the supervisor can see says success.
+    assert_eq!(run.child_exit(), 0, "{case}:\n{}", run.stderr);
+    assert_eq!(run.status, Some(0), "{case}:\n{}", run.stderr);
     assert_eq!(
-        run.child_exit(),
-        0,
-        "the ignored-fclose case did not exit zero, so it is no longer the \
-         silent shape of #127:\n{}",
+        read_through_client(&host, port, &shadow_path(&run)).as_deref(),
+        Some(PAYLOAD),
+        "{case}: the store does not hold the buffered bytes:\n{}",
         run.stderr
     );
-    assert_eq!(
-        run.status,
-        Some(0),
-        "umbra run failed, which is a different defect from the silent one this \
-         case characterizes:\n{}",
-        run.stderr
-    );
-
-    // Half two: and the file is empty. The export is the only place this is
-    // visible, which is exactly why "inspect it independently through the NFS
-    // client" is a requirement of the experiment and not decoration.
-    let stored = read_through_client(&host, port, &shadow_path(&run))
-        .expect("the shadow object exists in the export, empty, rather than being absent");
-    assert!(
-        stored.is_empty(),
-        "the export holds {} bytes, so buffered stdio output now persists and \
-         this characterization of #127 is stale",
-        stored.len()
-    );
-
     assert!(
         !run.destination.exists(),
         "the host destination {} was created",
@@ -5203,19 +5072,15 @@ fn a_buffered_write_whose_fclose_is_ignored_exits_zero_with_an_empty_object_127(
         journal_records_completion(&run),
         "no RunCompleted record in the run's journal"
     );
+    assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// The control that **passes**: a Rust `BufWriter` with an explicit, checked
+/// The control: a Rust `BufWriter` with an explicit, checked
 /// flush persists every byte over the same routed destination the stdio cases
 /// lose theirs on.
 ///
-/// **This is the case that says what #127 is actually about.** Buffering is not
-/// the fault line. `std`'s final `write` is compiled into the executable, which
-/// puts it at exactly the call sites `DYLD_INTERPOSE` rebinds, so a buffered
-/// Rust write routes and lands. C stdio's is inside the dyld shared cache, where
-/// interposition cannot reach and no `TRACED_STUBS` row covers it. Without this
-/// case, #127 reads as "buffered writes are broken" and the next person to work
-/// on it looks in the wrong place.
+/// `std`'s final `write` is compiled into the executable, so it does not go
+/// through the names that stdio uses inside the system library.
 ///
 /// So this is a control and not a second defect case: it exits 0 with all 20
 /// bytes in the export on master, and if it ever goes red that is a regression
@@ -5293,12 +5158,8 @@ fn a_rust_bufwriter_with_an_explicit_flush_persists_every_byte() {
 /// `every_mutation_probe_is_wired_into_the_userspace_job`. Reusing `write` costs
 /// none of that.
 ///
-/// **And it is honestly vacuous on the two stdio cases, which is why they are
-/// not here.** #127 already produces this probe's exact effect on them -- exit
-/// code unchanged, zero bytes -- so a probe case over `checked` or `ignored`
-/// would assert the same state in both worlds. Their non-vacuity comes from
-/// pairing with the raw control instead, which is what
-/// `a_raw_write_to_a_routed_descriptor_persists_every_byte` is for.
+/// The two stdio cases are not here: their writes reach the same routed arm as
+/// the raw one, so a probe case over them would add nothing.
 #[test]
 fn mutation_probe_write_empties_both_routed_writers_while_leaving_their_exit_codes_zero() {
     if declared_probe().as_deref() != Some("write") {
@@ -5389,102 +5250,45 @@ fn mutation_probe_write_empties_both_routed_writers_while_leaving_their_exit_cod
 }
 
 // ---------------------------------------------------------------------------
-// The routed `O_APPEND` refusal -- issue #161, characterized in both languages.
-//
-// https://github.com/invakid404/umbra/issues/161 -- "overlay: O_APPEND is
-// deliberately refused with `Err(UnsupportedCapability)`, ending the run".
+// Routed `O_APPEND` in both languages -- issue #161.
 //
 // Six cases over the `umbra-userspace-append.c` / `umbra-userspace-appendstd.rs`
-// pair, measured against live Ganesha before any assertion below was written.
-// Four reach the append check and are stopped by it; two do not reach it at all
-// and are the **ordering controls** that say so.
-//
-// The ordering is the part that is easy to get wrong, and it is why there are
-// six cases rather than four. `Overlay::resolve` answers an absent target
-// first: a target that does not resolve, opened without `O_CREAT`, is `ENOENT`
-// from name resolution, decided before the `O_APPEND` test is reached. So a
-// *bare* append to an absent path is not an append measurement at all -- it is
-// `notfound` with extra flags, and the tracee gets an ordinary errno while the
-// run survives. Adding `O_CREAT` is what carries the call past that first test
-// and into the refusal.
-//
-// A change that moved the append test above the absent test would silently
-// convert the two controls from a tracee `ENOENT` into a run stop, and nothing
-// else in this file would notice. That is what they are here to catch.
-//
-// Measured, and identical in both languages: the four that reach the check are
-// stopped with `UnsupportedCapability during overlay: routed open with
-// O_APPEND: ... (errno: None)` and the tracee is never resumed -- there is no
-// `finished:` line at all, so it receives no answer, not even a failure. The
-// C half and the Rust half produce byte-identical refusal text, which is the
-// pair's own finding: `OpenOptions::append(true)` is not an emulation, it sets
-// the same flag bit and arrives at the same decision point.
+// pair. Four open for append and write twice; two open a name that is not there
+// without creating it and get ENOENT. `routed_append_*` has every other form.
 // ---------------------------------------------------------------------------
 
-/// The four shared assertions for a shape whose routed `O_APPEND` stopped the
-/// run, with the sentinel read that makes the absence assertions mean
-/// something.
-///
-/// A helper rather than four transcriptions, because these four claims have to
-/// stay identical across the pair for the C-against-Rust comparison to be
-/// exact; four copies would be four places for one of them to drift.
-///
-/// **Which assertion carries which claim**, following the discipline
-/// `a_forked_child_s_writes_are_scoped_to_the_parent_s_run_and_its_terminal_evidence`
-/// states for the same refusal:
-///
-/// * `status != Some(0)` is the weakest and proves the least -- a merely
-///   nonzero tracee also produces it. It is here for the diagnostic, not the
-///   claim.
-/// * The **absent `finished:` line** is the tracee-visible half: umbra prints
-///   that line with the child's code whenever the child was resumed and exited,
-///   and the controls below do produce one. Its absence is how "the tracee got
-///   no answer at all" is observed rather than inferred.
-/// * The **journal** is what pins that *the refusal fired*: a run that ended
-///   with a nonzero child still reaches `finish_run` and still records
-///   `RunCompleted`; one stopped by a refused operation does not.
-/// * The **sentinel** read is what makes every *absence* assertion at the call
-///   sites non-vacuous. It is written before the refusal, so reading it back
-///   through the client proves the run's shadow directory exists and was being
-///   routed into right up to the refused open -- without it, a `None` for the
-///   append target could just as well mean the shadow was never created and the
-///   case would be asserting nothing.
-fn assert_append_refusal_stopped_the_run(run: &Run, host: &str, port: u16, case: &str) {
-    assert_ne!(
-        run.status,
-        Some(0),
-        "the refused O_APPEND open did not fail the run:\n{}",
-        run.stderr
-    );
-    assert!(
-        run.stderr.contains("routed open with O_APPEND"),
-        "the run did not stop on the O_APPEND refusal:\n{}",
-        run.stderr
-    );
-    assert!(
-        !run.stderr.contains("finished:"),
-        "the tracee was resumed and reported a status, so the refusal was \
-         answered to it rather than stopping the run:\n{}",
-        run.stderr
-    );
-    assert!(
-        !journal_records_completion(run),
-        "a run stopped by the O_APPEND refusal still recorded RunCompleted"
-    );
-
-    let mut live = shadow_path(run);
-    live.last_mut()
-        .expect("the shadow path has a leaf")
-        .extend_from_slice(format!(".{case}live").as_bytes());
+/// Both writes of the fixture landed behind `before`, in the run's store alone.
+fn assert_append_landed(
+    run: &Run,
+    host: &str,
+    port: u16,
+    case: &str,
+    target: &[Vec<u8>],
+    before: &str,
+) {
+    assert_eq!(run.child_exit(), 0, "{case}:\n{}", run.stderr);
+    assert_eq!(run.status, Some(0), "{case}:\n{}", run.stderr);
     assert_eq!(
-        read_through_client(host, port, &live)
-            .expect("the pre-refusal sentinel is in the run's shadow")
-            .as_slice(),
-        case.as_bytes(),
-        "the run was not routing into its shadow before the refused open, so \
-         nothing below about what the shadow does *not* hold means anything"
+        read_through_client(host, port, target).map(|bytes| String::from_utf8(bytes).unwrap()),
+        Some(format!("{before}one\ntwo\n")),
+        "{case}: the stored bytes:\n{}",
+        run.stderr
     );
-
+    assert_eq!(
+        read_through_client(
+            host,
+            port,
+            &shadow_leaf(run, format!(".{case}live").as_bytes())
+        )
+        .as_deref(),
+        Some(case.as_bytes())
+    );
+    assert!(journal_records_completion(run), "{case}:\n{}", run.stderr);
+    assert_eq!(
+        std::fs::read(run.workspace.join("seed.txt")).expect("the seeded base file"),
+        b"seed\n",
+        "the append changed the host's file"
+    );
     assert_host_write_root_empty(run);
     assert_workspace_pristine(run);
 }
@@ -5507,64 +5311,9 @@ fn shadow_seed(run: &Run) -> Vec<Vec<u8>> {
     components
 }
 
-/// Assert the base `seed.txt` survived a refused append **byte for byte**.
-///
-/// This is the half of the slate's invariant that nothing in this file covered
-/// before. `assert_workspace_pristine` compares directory entry *names* only,
-/// so a truncation of `seed.txt` -- which is exactly what a mishandled append
-/// open would produce, since `O_APPEND`'s neighbour `O_TRUNC` is honoured on
-/// this path -- passes it in silence. Reading the bytes is what catches that.
-///
-/// The shadow read beside it is the other half: the base file must not have
-/// been copied up either. The refusal returns from `resolve`, which runs before
-/// `prepare` mints an `OperationId` and before any copy-up, so nothing should
-/// exist at that name -- and the sentinel assertion above is what makes this
-/// `None` evidence rather than an accident of a missing shadow.
-fn assert_seed_untouched(run: &Run, host: &str, port: u16) {
-    assert_eq!(
-        std::fs::read(run.workspace.join("seed.txt")).expect("the seeded base file"),
-        b"seed\n",
-        "the refused append changed the base file's bytes"
-    );
-    assert_eq!(
-        read_through_client(host, port, &shadow_seed(run)),
-        None,
-        "the refused append copied the base file up into the run's shadow"
-    );
-}
-
-/// A routed **bare** `O_APPEND` on a file that exists and is **not empty**
-/// stops the run -- #161.
-///
-/// MEASURED, not predicted. `open(seed.txt, O_WRONLY | O_APPEND)` -- flag word
-/// `0x9` on Darwin -- resolves, reaches the append check and is refused with
-/// `UnsupportedCapability during overlay: routed open with O_APPEND: no atomic
-/// append-at-end storage operation exists, and stat-then-write is wrong for a
-/// second writer (errno: None)`. umbra exits non-zero, the journal carries no
-/// `RunCompleted`, and there is **no `finished:` line**: the tracee is never
-/// resumed, so it receives no answer at all -- not an errno, not a short write.
-/// A program cannot branch on this the way it branches on `ENOENT`.
-///
-/// This is the shape that matters most of the six, and `seed.txt` is why: it is
-/// the only target here that **has content to append to**, so it is the only
-/// one where "append" has an observable meaning beyond "create". That makes it
-/// the case that pins the no-truncation half of the invariant -- the bytes are
-/// still `seed\n` afterwards, which `assert_workspace_pristine` cannot see
-/// because it compares entry names only.
-///
-/// WHAT REPLACES THIS WHEN APPEND IS ADMITTED. #161 carries two candidate
-/// remedies and one of them lifts the refusal. On that day the fixture's open
-/// succeeds, it exits `131`, and this case fails on the `finished:` assertion
-/// -- deliberately, rather than passing vacuously. What to write in its place
-/// is the **positive invariant**, which is expressible here and in
-/// `a_rust_openoptions_append_to_a_non_empty_file_stops_the_run_161` and nowhere
-/// else in this set: *each successful write extends the existing content*. Keep
-/// the `seed.txt` read and change what it expects -- `seed\n` followed by the
-/// appended bytes, not the appended bytes alone, which is what a silent
-/// truncate-and-write would leave. The other remedy, answering `Deny(ENOTSUP)`,
-/// turns this into a tracee-errno case shaped like the two controls below.
+/// `O_WRONLY | O_APPEND` on a file with content: each write extends it (#161).
 #[test]
-fn a_routed_bare_append_to_a_non_empty_file_stops_the_run_161() {
+fn a_routed_bare_append_to_a_non_empty_file_extends_it_161() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -5576,38 +5325,20 @@ fn a_routed_bare_append_to_a_non_empty_file_stops_the_run_161() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_append(scratch.path(), &host, port, "bare-existing");
 
-    assert_append_refusal_stopped_the_run(&run, &host, port, "bare-existing");
-    assert_seed_untouched(&run, &host, port);
+    assert_append_landed(
+        &run,
+        &host,
+        port,
+        "bare-existing",
+        &shadow_seed(&run),
+        "seed\n",
+    );
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// A routed `O_CREAT | O_WRONLY | O_APPEND` on an **absent** path stops the run
-/// and creates **nothing** -- #161.
-///
-/// MEASURED. `O_CREAT` is what carries this past the absent test that answers
-/// the control below, so the call reaches the append check and is refused with
-/// the same `UnsupportedCapability` and the same missing `finished:` line as
-/// the bare case above. Flag word `0x209`.
-///
-/// This is the **E4 shape**: a persistence layer that opens its log
-/// append-mode-and-create-if-needed issues exactly this, which is why the
-/// create-absent pair exists at all rather than only the two bare cases.
-///
-/// `umbra-userspace-edges.c::case_rollbackchild` already issues this same flag
-/// combination and its test already asserts the run-stop disposition, so the
-/// *disposition* is not what this adds. What it adds is that the refused open
-/// left **nothing behind**: no object at the target in the run's shadow.
-/// `rollbackchild`'s subject is run-scoping and it asserts nothing about
-/// creation, so this is net-new coverage rather than a second copy of it.
-///
-/// WHAT REPLACES THIS WHEN APPEND IS ADMITTED. The fixture's open succeeds and
-/// it exits `131`, failing this case on purpose. The replacement is not the
-/// positive append invariant -- there is no prior content here to extend, so
-/// this case cannot express it -- but the creation half: the target now exists
-/// in the shadow holding exactly the bytes written. Invert the
-/// `read_through_client` assertion below rather than deleting it.
+/// `O_CREAT | O_WRONLY | O_APPEND` on a name that is not there (#161).
 #[test]
-fn a_routed_creating_append_to_an_absent_path_stops_the_run_and_creates_nothing_161() {
+fn a_routed_creating_append_to_an_absent_path_creates_it_161() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -5619,43 +5350,21 @@ fn a_routed_creating_append_to_an_absent_path_stops_the_run_and_creates_nothing_
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_append(scratch.path(), &host, port, "create-absent");
 
-    assert_append_refusal_stopped_the_run(&run, &host, port, "create-absent");
-    assert_eq!(
-        read_through_client(&host, port, &shadow_leaf(&run, b".ap")),
-        None,
-        "the refused creating append left an object behind in the run's shadow"
+    assert_append_landed(
+        &run,
+        &host,
+        port,
+        "create-absent",
+        &shadow_leaf(&run, b".ap"),
+        "",
     );
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// Rust's `OpenOptions::append(true)` on a non-empty file stops the run exactly
-/// as the C bare case does -- #161.
-///
-/// MEASURED, and the measurement is the point of the pair. `std` does not
-/// emulate append: it sets `O_APPEND` in the flag word it hands to `open`,
-/// which is a traced stub, so this arrives at the same decision point and is
-/// refused with **byte-identical** text to
-/// `a_routed_bare_append_to_a_non_empty_file_stops_the_run_161`. Same missing
-/// `finished:` line, same absent `RunCompleted`.
-///
-/// That the two languages agree is not a foregone conclusion in this tree, and
-/// that is why the pair exists rather than one fixture. One slice over,
-/// `umbra-userspace-stdio.c` and `umbra-userspace-buffered.rs` measured the
-/// opposite answer to the same question: C stdio's buffered write escapes
-/// routing entirely through `__write_nocancel`(397) while Rust's does not,
-/// because std's write is compiled into the executable where `DYLD_INTERPOSE`
-/// reaches it. "Both languages do the same thing here" had to be measured.
-///
-/// This is the **E3 shape**. The fixture opens with `.read(true).append(true)`
-/// because the persistence code it transcribes does; the append bit alone
-/// decides the refusal, so the read bit is fidelity rather than mechanism.
-///
-/// WHAT REPLACES THIS WHEN APPEND IS ADMITTED. The same replacement as its C
-/// twin, and it should be made to both in one change or the pair stops being a
-/// comparison: the positive invariant, *each successful write extends the
-/// existing content* -- `seed\n` followed by the appended bytes.
+/// `OpenOptions::append(true)` on a file with content: each write extends it
+/// (#161).
 #[test]
-fn a_rust_openoptions_append_to_a_non_empty_file_stops_the_run_161() {
+fn a_rust_openoptions_append_to_a_non_empty_file_extends_it_161() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -5667,23 +5376,20 @@ fn a_rust_openoptions_append_to_a_non_empty_file_stops_the_run_161() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_append_std(scratch.path(), &host, port, "bare-existing");
 
-    assert_append_refusal_stopped_the_run(&run, &host, port, "bare-existing");
-    assert_seed_untouched(&run, &host, port);
+    assert_append_landed(
+        &run,
+        &host,
+        port,
+        "bare-existing",
+        &shadow_seed(&run),
+        "seed\n",
+    );
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// Rust's `.append(true).create(true)` on an absent path stops the run and
-/// creates nothing -- #161.
-///
-/// MEASURED. The Rust half of the **E4 shape**, and the same refusal text as
-/// its C twin. `create(true)` plays the role `O_CREAT` plays there: it carries
-/// the call past the absent test and into the append check.
-///
-/// WHAT REPLACES THIS WHEN APPEND IS ADMITTED. As with the C twin: no prior
-/// content, so no positive append invariant to state -- invert the shadow
-/// assertion to require the created object instead of its absence.
+/// `.append(true).create(true)` on a name that is not there (#161).
 #[test]
-fn a_rust_openoptions_creating_append_to_an_absent_path_stops_the_run_and_creates_nothing_161() {
+fn a_rust_openoptions_creating_append_to_an_absent_path_creates_it_161() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -5695,42 +5401,20 @@ fn a_rust_openoptions_creating_append_to_an_absent_path_stops_the_run_and_create
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_append_std(scratch.path(), &host, port, "create-absent");
 
-    assert_append_refusal_stopped_the_run(&run, &host, port, "create-absent");
-    assert_eq!(
-        read_through_client(&host, port, &shadow_leaf(&run, b".ap")),
-        None,
-        "the refused creating append left an object behind in the run's shadow"
+    assert_append_landed(
+        &run,
+        &host,
+        port,
+        "create-absent",
+        &shadow_leaf(&run, b".ap"),
+        "",
     );
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// **Ordering control.** A routed *bare* `O_APPEND` on an absent path answers
-/// the tracee `ENOENT` and the run survives -- it never reaches the append
-/// check at all.
-///
-/// MEASURED, and it is the opposite disposition to all four cases above:
-/// `child_exit()` is `2`, umbra prints its `finished: Some(Code(2))` line, and
-/// the journal **does** record `RunCompleted`. Nothing in the run's stderr
-/// mentions `O_APPEND`.
-///
-/// This case is not an append measurement and must not be read as one. Without
-/// `O_CREAT` the target does not resolve and name resolution answers first, so
-/// what it actually measures is `notfound` reached through a path carrying the
-/// append bit. It is here for one reason: a change that moved the append test
-/// above the absent test would convert this from a tracee errno into a run
-/// stop, and every other case in this set would keep passing. It is the
-/// positive half whose absence `umbra-userspace-edges.c`'s header records probe
-/// D as having had.
-///
-/// Its sentinel is written **after** the refused open rather than before, per
-/// `missingparent`: the refusal here is non-fatal, so the run is still alive to
-/// write it, and that it lands is the second half of the claim -- the run kept
-/// routing past the refused call rather than merely surviving it.
-///
-/// WHAT CHANGES WHEN APPEND IS ADMITTED: nothing. This case does not reach the
-/// append check, so lifting the refusal leaves it exactly as it is -- which is
-/// what makes it a control. If it *does* change, the ordering changed with it,
-/// and that is the regression it exists to report.
+/// **Control.** A routed `O_WRONLY | O_APPEND` on a name that is not there, and
+/// without `O_CREAT`, answers ENOENT. The run goes on: the sentinel is written
+/// after the refused open.
 #[test]
 fn a_routed_bare_append_to_an_absent_path_answers_enoent_before_the_append_check_161() {
     if declared_probe().is_some() {
@@ -5748,21 +5432,8 @@ fn a_routed_bare_append_to_an_absent_path_answers_enoent_before_the_append_check
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// **Ordering control**, the Rust half: `OpenOptions::append(true)` with no
-/// `create` on an absent path answers `ENOENT` and the run survives.
-///
-/// MEASURED, and identical to the C control -- `child_exit()` `2`, a
-/// `finished:` line, a recorded `RunCompleted`. `std` reports it as
-/// `ErrorKind::NotFound` with `raw_os_error() == Some(2)`, and the fixture
-/// returns that errno verbatim rather than a code of its own, so the `2`
-/// asserted here is the tracee's own answer rather than a fixture convention.
-///
-/// Both halves of the pair are controlled because the ordering claim has to
-/// hold for both call paths: `std` could have chosen to pre-`stat`, or to add
-/// `O_CREAT` under some condition, and then this would not be the same
-/// measurement as its C twin. It is.
-///
-/// WHAT CHANGES WHEN APPEND IS ADMITTED: nothing, for the C control's reason.
+/// **Control**, the Rust half: `OpenOptions::append(true)` without `create`.
+/// The fixture returns the errno, so `2` is the program's own answer.
 #[test]
 fn a_rust_openoptions_append_to_an_absent_path_answers_enoent_before_the_append_check_161() {
     if declared_probe().is_some() {
@@ -5780,18 +5451,8 @@ fn a_rust_openoptions_append_to_an_absent_path_answers_enoent_before_the_append_
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// The shared assertions for the two ordering controls.
-///
-/// The mirror image of `assert_append_refusal_stopped_the_run`, and worth
-/// reading against it: every claim is inverted. The tracee *does* get an answer
-/// and it is `ENOENT`; the run *does* record `RunCompleted`; the stderr does
-/// **not** mention `O_APPEND`. That last one is the ordering claim stated
-/// directly -- if the append check had fired, its message would be there.
-///
-/// The sentinel is read for the same reason as in the stop case, but it proves
-/// something slightly different here: written *after* the refused open, its
-/// presence says the run kept routing past the refusal rather than limping to
-/// an exit.
+/// The shared assertions for the two controls: ENOENT, a completed run, a
+/// sentinel written after the refused open, and no object under the name.
 fn assert_control_answered_enoent(run: &Run, host: &str, port: u16, case: &str) {
     assert_eq!(
         run.child_exit(),
@@ -5801,8 +5462,7 @@ fn assert_control_answered_enoent(run: &Run, host: &str, port: u16, case: &str) 
     );
     assert!(
         !run.stderr.contains("O_APPEND"),
-        "the append check fired on a path that should have been answered by \
-         name resolution first -- the ordering changed:\n{}",
+        "a missing name was not answered by name resolution:\n{}",
         run.stderr
     );
     assert!(
@@ -5830,114 +5490,36 @@ fn assert_control_answered_enoent(run: &Run, host: &str, port: u16, case: &str) 
     assert_workspace_pristine(run);
 }
 
-/// The shared assertions for the seven descriptor-primitive refusals.
+/// The shared assertions for the seven served descriptor calls (#610).
 ///
-/// `assert_control_answered_enoent`'s shape rather than
-/// `assert_append_refusal_stopped_the_run`'s, and the choice is a measurement
-/// rather than a preference. The append refusal is *propagated*: the run stops
-/// inside the open, the tracee is never resumed, and there is no `finished:`
-/// line and no `RunCompleted` to read. This refusal is **answered**: every one
-/// of the seven produces `finished: Some(Code(9))`, a recorded `RunCompleted`,
-/// and `umbra` exiting non-zero only because `ProcessFailed` wraps a nonzero
-/// child. Transcribing the stop-shaped helper here would have asserted the
-/// opposite of what happens.
-///
-/// Nine claims, and the order is the order they become readable:
-///
-/// 1. **`child_exit() == 9`.** The tracee's own answer, `EBADF`, read from the
-///    status line umbra prints. A program *can* branch on this, which is what
-///    separates this disposition from the append pair's.
-/// 2. **umbra itself failed.** `ProcessFailed` wrapping a nonzero child, so a
-///    green `umbra` exit here would mean the fixture reported success.
-/// 3. **No `UnsupportedCapability` in the stderr.** The P1 claim stated
-///    directly: if this refusal were propagated the way `O_APPEND`'s is, that
-///    diagnostic would be there and there would be no exit code above to read.
-/// 4. **`RunCompleted` is recorded.** The journal half of the same claim. A run
-///    stopped by a refused operation never reaches `finish_run`.
-/// 5. **The pre-sentinel reads back as the case name.** Written before the
-///    primitive, so it proves the run was alive and routing into its shadow
-///    right up to the refusal -- this file's standing discipline, where an
-///    absence assertion is never allowed to stand alone.
-/// 6. **The post-sentinel reads back as the case name.** Written after the
-///    refusal, so it proves routing *survived* it. Five and six together are
-///    the slate's boundedness invariant, asserted on bytes through the client
-///    rather than inferred from the exit code. The fixture also read this
-///    object back in-process, through routing, before exiting; this read comes
-///    over NFSv4 from the server instead, so the claim is made twice by two
-///    paths that share no code.
-/// 7. **The host `seed.txt` is still `seed\n`.** `assert_workspace_pristine`
-///    compares entry *names* only, so a truncation of the base file -- exactly
-///    what a mishandled `ftruncate` or `pwrite` would produce -- passes it in
-///    silence. Reading the bytes is what catches that.
-/// 8. **The shadow `seed.txt` is `Some(b"seed\n")` -- present and byte-identical.**
-///    This is the one place `assert_seed_untouched` must **not** be copied, and
-///    the reason is measured. That helper asserts the shadow object is `None`,
-///    on the correct ground that an append refusal returns from `resolve`
-///    before any copy-up. Here the open must *succeed* to produce a descriptor
-///    at all, and MEASURED: it copies the base file up, in all seven cases. So
-///    the assertion is the stronger one -- the object exists and its bytes are
-///    unchanged -- and transcribing the `None` would have failed every case for
-///    the wrong reason.
-/// 9. **Host negative space.** No host write allowance was spent and the
-///    workspace holds exactly `seed.txt`.
-fn assert_descriptor_refusal_answered_ebadf(run: &Run, host: &str, port: u16, case: &str) {
+/// The fixture checks the call's own effect and exits 0. This checks the two
+/// sentinels, the stored bytes of `seed.txt`, that the host kept its file, and
+/// that the run completed.
+fn assert_descriptor_call_was_served(run: &Run, host: &str, port: u16, case: &str, stored: &[u8]) {
+    assert_eq!(run.child_exit(), 0, "{case}:\n{}", run.stderr);
+    assert_eq!(run.status, Some(0), "{case}:\n{}", run.stderr);
+    assert!(journal_records_completion(run), "{case}:\n{}", run.stderr);
+    for when in ["live", "after"] {
+        assert_eq!(
+            read_through_client(
+                host,
+                port,
+                &shadow_leaf(run, format!(".{case}{when}").as_bytes())
+            )
+            .as_deref(),
+            Some(case.as_bytes()),
+            "{case}: the sentinel `{when}`"
+        );
+    }
     assert_eq!(
-        run.child_exit(),
-        9,
-        "the refused descriptor primitive did not answer EBADF to the tracee:\n{}",
-        run.stderr
-    );
-    assert_ne!(
-        run.status,
-        Some(0),
-        "umbra reported success for a run whose child failed:\n{}",
-        run.stderr
-    );
-    assert!(
-        !run.stderr.contains("UnsupportedCapability"),
-        "the refusal was propagated as an unsupported capability instead of \
-         being answered to the tracee -- the disposition changed:\n{}",
-        run.stderr
-    );
-    assert!(
-        journal_records_completion(run),
-        "a run whose refusal was answered to the tracee recorded no \
-         RunCompleted, so it was stopped rather than answered"
-    );
-    assert_eq!(
-        read_through_client(
-            host,
-            port,
-            &shadow_leaf(run, format!(".{case}live").as_bytes())
-        )
-        .expect("the pre-refusal sentinel is in the run's shadow")
-        .as_slice(),
-        case.as_bytes(),
-        "the run was not routing into its shadow before the refused primitive, \
-         so nothing else here means anything"
-    );
-    assert_eq!(
-        read_through_client(
-            host,
-            port,
-            &shadow_leaf(run, format!(".{case}after").as_bytes())
-        )
-        .expect("the post-refusal sentinel is in the run's shadow")
-        .as_slice(),
-        case.as_bytes(),
-        "the run did not keep routing after the refused primitive, so the \
-         refusal was not bounded"
+        read_through_client(host, port, &shadow_seed(run)).as_deref(),
+        Some(stored),
+        "{case}: the stored bytes"
     );
     assert_eq!(
         std::fs::read(run.workspace.join("seed.txt")).expect("the seeded base file"),
         b"seed\n",
-        "the refused primitive changed the base file's bytes"
-    );
-    assert_eq!(
-        read_through_client(host, port, &shadow_seed(run)).as_deref(),
-        Some(&b"seed\n"[..]),
-        "the routed open's copy-up of the base file is missing or no longer \
-         byte-identical, so the refusal was not without effect"
+        "{case}: the host's file changed"
     );
     assert_host_write_root_empty(run);
     assert_workspace_pristine(run);
@@ -5945,33 +5527,13 @@ fn assert_descriptor_refusal_answered_ebadf(run: &Run, host: &str, port: u16, ca
 
 /// The shared assertions for the two served-member controls.
 ///
-/// The mirror image of the helper above, and worth reading against it: the
-/// primitive **succeeds** on the very descriptor the seven are refused on, so the
-/// fixture exits `141` rather than an errno, and the post-sentinel it would
-/// have written on a refusal is **absent**.
-///
-/// That absence is the sharpest claim here and it is non-vacuous for a reason
-/// the file already relies on elsewhere: the pre-sentinel is read back in the
-/// same breath, so the shadow demonstrably exists and was being routed into.
-/// A `None` for the post-sentinel therefore means the fixture never reached its
-/// refusal path, which is the same statement as "the primitive was served" made
-/// on bytes instead of on an exit code.
-///
-/// **Why this is the slice's non-vacuity mechanism.** Ten `EBADF`s on their own
-/// are consistent with a duller claim than the one being made -- that
-/// descriptor-relative calls simply do not work on a routed descriptor, or that
-/// the open never routed. `fstat` and `File::metadata` are descriptor-relative,
-/// are issued on the same descriptor at the same point in the same run, and are
-/// answered. That makes the seven refusals a statement about `TRACED_STUBS`
-/// *membership* -- these calls have no row -- rather than about descriptors.
-/// It is stronger than a mutation probe would be here, because it runs in the
-/// **unmutated** job.
+/// The fixture exits `141` and does not write the second sentinel. The first one
+/// shows that the run was routing.
 fn assert_descriptor_control_was_served(run: &Run, host: &str, port: u16, case: &str) {
     assert_eq!(
         run.child_exit(),
         141,
-        "a served member was not served on the routed descriptor -- the \
-         membership claim the seven refusals rest on has changed:\n{}",
+        "the control was not served on the routed descriptor:\n{}",
         run.stderr
     );
     assert!(
@@ -5997,8 +5559,7 @@ fn assert_descriptor_control_was_served(run: &Run, host: &str, port: u16, case: 
             &shadow_leaf(run, format!(".{case}after").as_bytes())
         ),
         None,
-        "the control wrote its post-refusal sentinel, so it took the refusal \
-         path after all"
+        "the control wrote the second sentinel, which only the other cases do"
     );
     assert_eq!(
         std::fs::read(run.workspace.join("seed.txt")).expect("the seeded base file"),
@@ -6086,20 +5647,7 @@ fn check_position(case: &str) {
         )
     };
     assert_eq!(sentinel("live").as_deref(), Some(case.as_bytes()));
-    if case == "aliasclose" {
-        assert_eq!(run.status, Some(1));
-        assert!(run
-            .stderr
-            .contains("routed: aliasclose before internal close"));
-        assert!(run.stderr.contains("internal close of routed low alias"));
-        assert!(!run.stderr.contains("routed: aliasclose kernel reuse"));
-        assert!(!journal_records_completion(&run));
-        assert!(f302_shadow_is_absent(
-            &host,
-            port,
-            &shadow_leaf(&run, format!(".{case}after").as_bytes())
-        ));
-    } else if matches!(case, "mapshared" | "mapwrite") {
+    if matches!(case, "mapshared" | "mapwrite") {
         let refusal = if case == "mapshared" {
             "shared mapping of routed file"
         } else {
@@ -6806,28 +6354,11 @@ fn routed_seek_offsets() {
     check_position("lseek");
 }
 
-/// `fcntl(fd, F_DUPFD, 0)` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED. `fcntl`(92) has no `TRACED_STUBS` row, so the aliasing request
-/// never reaches the overlay and the kernel answers `EBADF`(9) for a number it
-/// does not own. The run survives and records `RunCompleted`.
-///
-/// The command is `F_DUPFD`(0), the bare duplicate. Its Rust twin issues
-/// `F_DUPFD_CLOEXEC`(67) instead -- a different command on the same syscall,
-/// which is why
-/// `a_rust_file_try_clone_on_a_routed_descriptor_is_answered_ebadf` is a
-/// separate case. Public `dup` and `dup2` are served independently;
-/// neither `fcntl` duplication command goes through those wrappers.
-///
-/// WHAT REPLACES THIS WHEN `fcntl` IS ADMITTED. The positive invariant for an
-/// alias is **shared offsets**: the two descriptors name one open file
-/// description, so a `read` on the duplicate continues where a `read` on the
-/// original stopped, a seek through either is visible through the other, and
-/// closing one leaves the other usable. Assert that, not merely that the
-/// duplicate is a number above the fence -- a duplicate with its own private
-/// offset would satisfy the weaker claim and be wrong.
+/// `fcntl(fd, F_DUPFD, 0)` on a routed descriptor gives the lowest free number,
+/// and with 100 the number 100. The copies share the position, and each works
+/// after the others are closed.
 #[test]
-fn a_routed_fcntl_dupfd_on_a_routed_descriptor_is_answered_ebadf() {
+fn a_routed_fcntl_dupfd_shares_the_position() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -6839,33 +6370,14 @@ fn a_routed_fcntl_dupfd_on_a_routed_descriptor_is_answered_ebadf() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_descriptor(scratch.path(), &host, port, "dupfd");
 
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "dupfd");
+    assert_descriptor_call_was_served(&run, &host, port, "dupfd", b"seed\n");
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// `ftruncate(fd, 2)` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED. `ftruncate`(201) has no `TRACED_STUBS` row and the kernel answers
-/// `EBADF`(9) for a descriptor number it does not own.
-///
-/// This is the destructive one, and the assertion that matters most is the one
-/// that could not be read off an exit code: the base file's bytes are still
-/// `seed\n`, on the host *and* in the shadow. A truncation that half-landed --
-/// the shape where the call fails after the object has already been shortened
-/// -- would exit `9` exactly like a clean refusal and pass any assertion that
-/// only read the status. `assert_workspace_pristine` would not catch it either,
-/// since it compares entry names. The byte reads are what make the refusal
-/// *bounded* rather than merely reported.
-///
-/// WHAT REPLACES THIS WHEN `ftruncate` IS ADMITTED. The positive invariant is
-/// **exact truncation**: after `ftruncate(fd, 2)` the object is exactly two
-/// bytes, those bytes are `se`, and a read past the new end returns nothing.
-/// Extension is the other half and is worth asserting in the same breath --
-/// `ftruncate` past the end zero-fills, so growing `seed\n` to 8 bytes must
-/// leave `seed\n\0\0\0` and not 8 bytes of anything else. Keep both byte reads
-/// and change what they expect.
+/// `ftruncate` on a routed descriptor shortens to 2 bytes, extends to 8 with
+/// zeros, and shortens again.
 #[test]
-fn a_routed_ftruncate_on_a_routed_descriptor_is_answered_ebadf() {
+fn a_routed_ftruncate_sets_the_exact_length() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -6877,50 +6389,14 @@ fn a_routed_ftruncate_on_a_routed_descriptor_is_answered_ebadf() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_descriptor(scratch.path(), &host, port, "ftruncate");
 
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "ftruncate");
+    assert_descriptor_call_was_served(&run, &host, port, "ftruncate", b"se");
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// `fsync(fd)` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED. `fsync`(95) has no `TRACED_STUBS` row and the kernel answers
-/// `EBADF`(9).
-///
-/// This is the refusal a caller is least able to compensate for, and the reason
-/// is the direction of the error. A program that cannot seek can often restructure
-/// itself to read forward; a program that cannot *flush* has no way to obtain
-/// the guarantee it asked for, and the only honest responses are to fail the
-/// write it was about to acknowledge or to proceed without durability. `EBADF`
-/// is also the least informative answer it could get: the descriptor it just
-/// wrote through successfully is reported invalid, which reads as a bug in the
-/// caller rather than as a missing capability.
-///
-/// Note the asymmetry with the Rust half, which is measured and not incidental:
-/// `File::sync_all` does **not** issue this syscall. It issues
-/// `fcntl(F_FULLFSYNC)`, so this case is the only `fsync`(2) call site in the
-/// pair. Its Rust counterpart is
-/// `a_rust_file_sync_all_on_a_routed_descriptor_is_answered_ebadf`.
-///
-/// WHAT REPLACES THIS WHEN `fsync` IS ADMITTED. The positive invariant is an
-/// **honest sync result**: `fsync` returns zero only once the bytes written
-/// through that descriptor are durable in the store, and returns an error
-/// otherwise -- never zero on a flush that did not happen. Assert it by reading
-/// the written bytes back through the client *after* the successful `fsync` and
-/// before the descriptor is closed, which is the only ordering where "durable
-/// now" is distinguishable from "durable at close".
-///
-/// **Admitting the syscall is not sufficient here, and this case must not be
-/// rewritten as though it were.** An honest sync result cannot be issued until
-/// the userspace-NFS flush work lands -- verifier-mismatch recovery, and the
-/// strict-remote-persistence mode that is still refused at `open_run`, which
-/// are **#108 items 2-3**. A `TRACED_STUBS` row for 95 added before then would
-/// buy a call that returns zero with no durability guarantee behind it, which
-/// is a worse outcome than the `EBADF` recorded here: it is the
-/// silent-wrong-answer shape rather than the loud-refusal shape. If this case
-/// goes red because the row was added alone, the replacement assertion is that
-/// `fsync` reports an **error**.
+/// `fsync(fd)` on a routed descriptor answers 0 only when the bytes are in the
+/// store. They are read there before the program closes the file.
 #[test]
-fn a_routed_fsync_on_a_routed_descriptor_is_answered_ebadf() {
+fn a_routed_fsync_answers_when_the_bytes_are_stored() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -6930,9 +6406,21 @@ fn a_routed_fsync_on_a_routed_descriptor_is_answered_ebadf() {
     };
     let scratch = tempfile::tempdir().unwrap();
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
-    let run = routed_descriptor(scratch.path(), &host, port, "fsync");
+    let program = fixture_binary(
+        scratch.path(),
+        "umbra-userspace-descriptor",
+        "UMBRA_DESCRIPTOR_PATH",
+    );
+    let run =
+        routed_append::launch_stored(scratch.path(), &host, port, &program, "fsync", &|run| {
+            assert_eq!(
+                read_through_client(&host, port, &shadow_seed(run)).as_deref(),
+                Some(&b"Seed\n"[..]),
+                "the store before the file is closed"
+            );
+        });
 
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "fsync");
+    assert_descriptor_call_was_served(&run, &host, port, "fsync", b"Seed\n");
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
@@ -6941,26 +6429,10 @@ fn routed_pread_preserves_position() {
     check_position("pread");
 }
 
-/// `pwrite(fd, "X", 1, 0)` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED. `pwrite`(154) has no `TRACED_STUBS` row, while plain `write` on
-/// the same descriptor is served. Unlike `pread`, `pwrite` has no public wrapper.
-///
-/// It is also the second destructive case, and the byte assertions carry the
-/// same weight they do for `ftruncate`: a `pwrite` that landed its byte and
-/// *then* failed would exit `9` indistinguishably from one that never touched
-/// the object. The base file is still `seed\n` on the host and byte-identical
-/// in the shadow, so the single `X` this case tried to place at offset 0 went
-/// nowhere.
-///
-/// WHAT REPLACES THIS WHEN `pwrite` IS ADMITTED. The positive invariant is the
-/// `pread` case's, in the other direction: the byte lands at the offset named
-/// and **nowhere else** -- `Xeed\n`, not `seed\nX` and not `X` alone -- and the
-/// descriptor's own position is unchanged afterwards. The "nowhere else" half
-/// is the one that needs the shadow read: an implementation that appended, or
-/// that truncated and rewrote, would satisfy "the byte is in the file".
+/// `pwrite(fd, "X", 1, 1)` on a routed descriptor changes that byte alone, and
+/// the position stays.
 #[test]
-fn a_routed_pwrite_on_a_routed_descriptor_is_answered_ebadf() {
+fn a_routed_pwrite_changes_one_byte_and_keeps_the_position() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -6972,7 +6444,7 @@ fn a_routed_pwrite_on_a_routed_descriptor_is_answered_ebadf() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_descriptor(scratch.path(), &host, port, "pwrite");
 
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "pwrite");
+    assert_descriptor_call_was_served(&run, &host, port, "pwrite", b"sXed\n");
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
@@ -6981,25 +6453,10 @@ fn routed_rust_seek() {
     check_position("seek");
 }
 
-/// `File::try_clone()` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED, and this is where the pair earns its existence. `try_clone` does
-/// **not** issue the `F_DUPFD`(0) its C twin issues: it issues `fcntl`(92) with
-/// command **67**, `F_DUPFD_CLOEXEC`, because `std` sets the close-on-exec
-/// variant unconditionally. Same syscall number, different command, and a
-/// C-only fixture would have reported the wrong call for Rust's aliasing path.
-/// The fcntl shim passes this command through, so the kernel returns
-/// `EBADF`. The separate public `dup` wrapper shares the open description.
-///
-/// WHAT REPLACES THIS WHEN `fcntl` IS ADMITTED. The alias invariant --
-/// **shared offsets** -- stated through `std`: the clone and the original name
-/// one open file description, so reading through the clone continues where the
-/// original stopped, a `seek` through either is visible through the other, and
-/// dropping one leaves the other usable. Assert the close-on-exec bit too,
-/// since `try_clone` is specified to set it and a `F_DUPFD`-based
-/// implementation would silently not.
+/// `File::try_clone()` is `fcntl(F_DUPFD_CLOEXEC)`. The clone shares the position
+/// and works after the first `File` is dropped.
 #[test]
-fn a_rust_file_try_clone_on_a_routed_descriptor_is_answered_ebadf() {
+fn a_rust_file_try_clone_shares_the_position() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -7011,30 +6468,13 @@ fn a_rust_file_try_clone_on_a_routed_descriptor_is_answered_ebadf() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_descriptor_std(scratch.path(), &host, port, "try_clone");
 
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "try_clone");
+    assert_descriptor_call_was_served(&run, &host, port, "try_clone", b"seed\n");
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// `File::set_len(2)` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED. `set_len` compiles to `ftruncate`(201) -- the same syscall the C
-/// half's `ftruncate` case issues, so the pair agrees here as it does for
-/// `seek` -- and the kernel answers `EBADF`(9) for a descriptor number it does
-/// not own.
-///
-/// The destructive-case reasoning is the C twin's and applies unchanged: the
-/// byte reads on the host and in the shadow are what separate a clean refusal
-/// from a truncation that half-landed, and neither the exit code nor
-/// `assert_workspace_pristine` could tell them apart.
-///
-/// WHAT REPLACES THIS WHEN `ftruncate` IS ADMITTED. **Exact truncation**,
-/// through `std`: after `set_len(2)` the file is exactly two bytes and they are
-/// `se`; after `set_len(8)` it is exactly eight and the tail is zero-filled,
-/// `seed\n\0\0\0`. `std` documents both directions of `set_len`, so both are
-/// expressible here and both should be asserted -- an implementation that only
-/// shortened would pass a one-directional test.
+/// `File::set_len` in both directions; a longer file ends with zeros.
 #[test]
-fn a_rust_file_set_len_on_a_routed_descriptor_is_answered_ebadf() {
+fn a_rust_file_set_len_sets_the_exact_length() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -7046,44 +6486,14 @@ fn a_rust_file_set_len_on_a_routed_descriptor_is_answered_ebadf() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_descriptor_std(scratch.path(), &host, port, "set_len");
 
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "set_len");
+    assert_descriptor_call_was_served(&run, &host, port, "set_len", b"se");
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// `File::sync_all()` on a routed descriptor is answered `EBADF`.
-///
-/// MEASURED, and the second place the pair's two halves diverge. `sync_all`
-/// does **not** issue `fsync`(95): it issues `fcntl`(92) with command **51**,
-/// `F_FULLFSYNC`, which is Darwin's stronger barrier. `File::sync_data` was
-/// measured to issue the identical call on this SDK, so **Rust has no
-/// `fsync`(2) call site for a `File` at all** -- which is why there is no
-/// `sync_data` case: it would be a byte-identical measurement under a different
-/// name, and the slate's one-scenario-per-primitive rule excludes it.
-///
-/// The disposition is `EBADF`(9) with the run surviving, the same as the C
-/// half's `fsync`, for the same root cause: `fcntl` has no `TRACED_STUBS` row,
-/// so no command of it reaches the overlay. The durability reasoning is the C
-/// twin's -- a caller that cannot flush cannot obtain the guarantee it asked
-/// for, and `EBADF` tells it to look for a bug in itself instead.
-///
-/// WHAT REPLACES THIS WHEN `fcntl` IS ADMITTED. An **honest sync result**:
-/// `sync_all` returns `Ok(())` only once the bytes written through that `File`
-/// are durable in the store, and an `Err` otherwise -- never `Ok` for a flush
-/// that did not happen, which is the failure mode `umbra-userspace-stdio.c`
-/// characterizes for a different call. Assert it by reading the written bytes
-/// back through the client after the `Ok` and before the `File` is dropped.
-/// `sync_data`'s own result is worth asserting beside it once the call is
-/// reachable, since the two are the same syscall today and need not stay so.
-///
-/// **Admitting `fcntl` is not sufficient here either**, for the C twin's
-/// reason: the honest result this case is waiting on is gated on the
-/// userspace-NFS flush work -- verifier-mismatch recovery, and the
-/// strict-remote-persistence mode still refused at `open_run`, which are
-/// **#108 items 2-3** -- not on the syscall becoming reachable. An `Ok(())`
-/// issued before then would be the silent wrong answer, and the replacement
-/// assertion in that interim is that `sync_all` returns an `Err`.
+/// `File::sync_all()` is `fcntl(F_FULLFSYNC)`, not `fsync`. It answers `Ok` only
+/// when the bytes are in the store, read there before the `File` is dropped.
 #[test]
-fn a_rust_file_sync_all_on_a_routed_descriptor_is_answered_ebadf() {
+fn a_rust_file_sync_all_answers_when_the_bytes_are_stored() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -7093,30 +6503,28 @@ fn a_rust_file_sync_all_on_a_routed_descriptor_is_answered_ebadf() {
     };
     let scratch = tempfile::tempdir().unwrap();
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
-    let run = routed_descriptor_std(scratch.path(), &host, port, "sync_all");
+    let program = rust_fixture_binary(
+        scratch.path(),
+        "umbra-userspace-descriptorstd",
+        "UMBRA_DESCRIPTORSTD_PATH",
+    );
+    let run =
+        routed_append::launch_stored(scratch.path(), &host, port, &program, "sync_all", &|run| {
+            assert_eq!(
+                read_through_client(&host, port, &shadow_seed(run)).as_deref(),
+                Some(&b"Seed\n"[..]),
+                "the store before the file is closed"
+            );
+        });
 
-    assert_descriptor_refusal_answered_ebadf(&run, &host, port, "sync_all");
+    assert_descriptor_call_was_served(&run, &host, port, "sync_all", b"Seed\n");
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// **Served-member control**, the C half: `fstat(fd, &info)` **succeeds** on the
-/// very descriptor the four C primitives are refused on.
-///
-/// MEASURED: `child_exit()` `141` -- the fixture's "the primitive succeeded"
-/// status -- a recorded `RunCompleted`, and no post-refusal sentinel, because
-/// the fixture never reached the path that writes one.
-///
-/// Compare with the four C refusals. A served metadata request shows
-/// that descriptor calls can succeed on the same kind of routed file.
-///
-/// WHAT CHANGES WHEN THE OTHERS ARE ADMITTED: nothing here, and that is the
-/// point -- this case is the invariant the others are measured against. It
-/// **inverts**, though: anything but `141` is a regression rather than
-/// progress, and if `fstat` ever starts answering `EBADF` the seven refusal cases
-/// stop being evidence of anything and should be read as broken rather than as
-/// newly correct.
+/// **Control**, the C half: `fstat(fd, &info)` on the same kind of descriptor.
+/// The fixture exits `141`.
 #[test]
-fn a_routed_fstat_is_served_on_the_descriptor_the_others_are_refused_on() {
+fn a_routed_fstat_is_served() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -7132,27 +6540,9 @@ fn a_routed_fstat_is_served_on_the_descriptor_the_others_are_refused_on() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
-/// **Served-member control**, the Rust half: `File::metadata()` **succeeds** on
-/// the very descriptor the three Rust primitives are refused on.
-///
-/// MEASURED, and identical to the C control -- `child_exit()` `141`, a recorded
-/// `RunCompleted`, no post-refusal sentinel. `std`'s `metadata` on an open
-/// `File` is `fstat`(339), the same syscall the C control issues, so the pair
-/// agrees here.
-///
-/// Both halves are controlled rather than one, for the reason the append pair
-/// controls both and for a reason this pair has measured twice: `std` does not
-/// reliably reach the same syscall as the obvious C spelling. It does not for
-/// `try_clone` and it does not for `sync_all`. So "the Rust side's served
-/// member is served" is a separate measurement from the C side's, not a
-/// corollary of it, and without it the three Rust refusals would rest on the C
-/// control alone.
-///
-/// WHAT CHANGES WHEN THE OTHERS ARE ADMITTED: nothing, and it inverts the same
-/// way the C control does -- anything but `141` here is a regression, and it
-/// would invalidate the three Rust refusal cases rather than improve them.
+/// **Control**, the Rust half: `File::metadata()`, which is `fstat`.
 #[test]
-fn a_rust_file_metadata_is_served_on_the_descriptor_the_others_are_refused_on() {
+fn a_rust_file_metadata_is_served() {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
         return;
@@ -7180,25 +6570,13 @@ fn a_rust_file_metadata_is_served_on_the_descriptor_the_others_are_refused_on() 
 // first one that failed: (a) open the parent with `O_SEARCH`, (b) `openat` the
 // leaf, (c) fd metadata, (d) `set_len(0)`, (e) write.
 //
-// **Stage (d) is NOT this group's finding and no case here asserts on it.** Four
-// of the shapes below reach (d) and fail there with `ftruncate`(201)'s `EBADF`,
-// which is already characterized by
-// `a_rust_file_set_len_on_a_routed_descriptor_is_answered_ebadf` above, under
-// umbrella #165. These cases carry (d) only because REACHING it is the proof
-// that (a), (b) and (c) composed, and their assertions say exactly that -- the
-// stage reached, never the errno. When #165 is fixed they advance to (e) and
-// each one's doc comment says what to write in its place.
+// A walk that passes every stage exits 0, and the stored leaf holds the new
+// bytes.
 //
 // EVERY DISPOSITION BELOW IS EXECUTED, against live NFS-Ganesha at
 // `9e89f60a`, with the rig first validated by routing a shipped case
 // (`umbra-userspace-rustio edit`) end to end. Nothing here is predicted.
 // ===========================================================================
-
-/// The fixture reached stage (d) -- so (a), (b) and (c) all composed.
-///
-/// Named for the stage REACHED rather than for `set_len`'s errno, because that
-/// errno is #165's and this group asserts on neither it nor its call number.
-const WALK_REACHED_SET_LEN: i32 = 155;
 
 /// The fixture was refused at stage (b), the leaf `openat`.
 ///
@@ -7310,35 +6688,30 @@ fn attempt_routed_nofollow(
     )
 }
 
-/// Assert the walk composed all the way to stage (d).
-///
-/// **What this asserts and what it deliberately does not.** It asserts the
-/// STAGE the walk reached: `WALK_REACHED_SET_LEN` means the `O_SEARCH` directory
-/// open was served, the `openat` of the leaf relative to that virtual descriptor
-/// was served, and `fstat` on the result reported a regular file. It asserts
-/// nothing about why (d) then failed -- not the call number, not the errno, not
-/// the mechanism. That failure is `ftruncate`(201)'s and it belongs to #165 and
-/// to `a_rust_file_set_len_on_a_routed_descriptor_is_answered_ebadf`; a second
-/// assertion on it here would pin one defect in two places and make the fix
-/// touch both.
-///
-/// The pre-walk sentinel is what stops the rest from being vacuous: it proves
-/// this run was routing into its own shadow before the walk began, so an absent
-/// `done` sentinel means the walk stopped rather than that nothing ever ran.
-fn assert_walk_composed_through_to_set_len(run: &Run, host: &str, port: u16, case: &str) {
+/// What the walk fixture writes in stage (e). Must match its `REPLACEMENT`.
+const WALK_REPLACEMENT: &[u8] = b"replaced by the no-follow walk\n";
+
+/// Assert that the walk passed every stage: exit 0, both sentinels, and the new
+/// bytes in the stored object `leaf`, given below the run's folder.
+fn assert_walk_replaced_the_leaf(run: &Run, host: &str, port: u16, case: &str, leaf: &str) {
     assert_eq!(
         run.child_exit(),
-        WALK_REACHED_SET_LEN,
-        "the {case} walk did not reach stage (d): exit {} is a failure at an \
-         earlier stage, so the O_SEARCH open, the relative openat and the \
-         descriptor's metadata no longer compose:\n{}",
-        run.child_exit(),
+        0,
+        "the {case} walk stopped at a stage:\n{}",
         run.stderr
     );
     assert!(
         journal_records_completion(run),
-        "the {case} walk reached stage (d) but the run recorded no RunCompleted, \
-         so the refusal was propagated rather than answered to the tracee"
+        "the {case} walk passed but the run recorded no RunCompleted:\n{}",
+        run.stderr
+    );
+    let mut stored = shadow_path(run);
+    stored.pop();
+    stored.extend(leaf.split('/').map(|part| part.as_bytes().to_vec()));
+    assert_eq!(
+        read_through_client(host, port, &stored).as_deref(),
+        Some(WALK_REPLACEMENT),
+        "{case}: the stored leaf {leaf}"
     );
     assert_eq!(
         read_through_client(
@@ -7357,11 +6730,10 @@ fn assert_walk_composed_through_to_set_len(run: &Run, host: &str, port: u16, cas
             host,
             port,
             &shadow_leaf(run, format!(".{case}done").as_bytes())
-        ),
-        None,
-        "the {case} walk wrote its completion sentinel, so it finished every \
-         stage -- stage (d) is now served and this case must be rewritten to \
-         assert the replacement bytes instead of the stage reached"
+        )
+        .as_deref(),
+        Some(case.as_bytes()),
+        "the {case} walk did not write its completion sentinel"
     );
     assert_eq!(
         std::fs::read(run.workspace.join("seed.txt")).expect("the seeded base file"),
@@ -7496,25 +6868,7 @@ fn assert_nofollow_symlink_leaf_was_answered_eloop(run: &Run, host: &str, port: 
 /// lookup and an object-identity re-check -- and a third call, `fstat`, then
 /// describes the result.
 ///
-/// MEASURED, not predicted: (a) served, returning `fd=4096`, the first number
-/// above the `RLIMIT_NOFILE` fence; (b) served, returning `fd=4097`; (c) served,
-/// reporting `is_file=true len=15`. The walk then fails at (d).
-///
-/// **The (d) failure is inherited, not this case's finding.** `set_len` is
-/// `ftruncate`(201), already characterized by
-/// `a_rust_file_set_len_on_a_routed_descriptor_is_answered_ebadf` under umbrella
-/// #165, and this case asserts the stage it reached rather than that errno --
-/// see `assert_walk_composed_through_to_set_len`. The mechanism is the kernel's,
-/// not a refusal: `ftruncate` is in neither the interposer's replaced
-/// symbols nor `abi::TRACED_STUBS`, so it reaches the kernel bare and the kernel
-/// has never heard of a descriptor above the fence.
-///
-/// WHAT REPLACES THIS WHEN #165 IS FIXED. The walk runs to (e) and the fixture
-/// exits 0, so this case fails on `child_exit() == 155` rather than passing
-/// vacuously. What to write then is the positive invariant the fixture already
-/// computes and this assertion cannot reach: the leaf holds exactly
-/// `replaced by the no-follow walk\n`, read back through the NFSv4 client, and
-/// the `done` sentinel is present.
+/// Stages (d) and (e) then replace the leaf's bytes.
 #[test]
 fn a_routed_walk_composes_an_o_search_open_with_an_openat_of_the_leaf() {
     if declared_probe().is_some() {
@@ -7528,7 +6882,7 @@ fn a_routed_walk_composes_an_o_search_open_with_an_openat_of_the_leaf() {
     assert_no_nfs_mount(&host, port, &[scratch.path()], "before the run");
     let run = routed_nofollow(scratch.path(), &host, port, "safe-path");
 
-    assert_walk_composed_through_to_set_len(&run, &host, port, "safe-path");
+    assert_walk_replaced_the_leaf(&run, &host, port, "safe-path", "safe-path/parent/leaf.txt");
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
@@ -7541,22 +6895,11 @@ fn a_routed_walk_composes_an_o_search_open_with_an_openat_of_the_leaf() {
 /// so the parent symlink must be followed and the open must succeed; the host
 /// control does exactly that.
 ///
-/// MEASURED: the routed walk agrees with the host and the leaf opens, reaching
-/// (d). That makes this case the SCOPE half of the pair whose other half is
-/// `o_nofollow_on_a_symlink_leaf_answers_eloop_to_the_tracee`
-/// below: without this one, that one would be consistent with a routed run
-/// refusing any walk that touches a symlink anywhere, which it does not.
-///
-/// The assertion that carries that claim is `child_exit() != 153`: 153 is the
-/// stage-(b) refusal code, so exiting anything else means the leaf open was not
-/// refused, and the parent symlink was therefore followed. The (d) failure it
-/// then hits is #165's, asserted as a stage and not as an errno -- see
-/// `a_routed_walk_composes_an_o_search_open_with_an_openat_of_the_leaf`.
-///
-/// WHAT REPLACES THIS WHEN #165 IS FIXED. Same as the baseline's: the walk
-/// reaches (e), and what to assert is that `real/leaf.txt` holds the replacement
-/// bytes -- read back by its real name, never through `link`, so the assertion
-/// is about the object and not about the symlink that found it.
+/// This is the SCOPE half of the pair whose other half is
+/// `o_nofollow_on_a_symlink_leaf_answers_eloop_to_the_tracee` below: without
+/// this one, that one would be consistent with a routed run refusing any walk
+/// that touches a symlink anywhere. The new bytes are read by the leaf's real
+/// name, never through `link`.
 #[test]
 fn a_symlink_in_a_parent_component_is_followed_although_the_leaf_open_is_no_follow() {
     if declared_probe().is_some() {
@@ -7581,7 +6924,13 @@ fn a_symlink_in_a_parent_component_is_followed_although_the_leaf_open_is_no_foll
          component, which is neither what POSIX says nor what the host does:\n{}",
         run.stderr
     );
-    assert_walk_composed_through_to_set_len(&run, &host, port, "symlink-in-parent");
+    assert_walk_replaced_the_leaf(
+        &run,
+        &host,
+        port,
+        "symlink-in-parent",
+        "symlink-in-parent/real/leaf.txt",
+    );
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
@@ -7665,15 +7014,8 @@ fn o_nofollow_on_a_symlink_leaf_answers_eloop_to_the_tracee() {
 /// would satisfy it just as well, and the defect would be mis-filed as a blanket
 /// symlink refusal with a much larger blast radius than it has.
 ///
-/// MEASURED: the leaf is followed, `fstat` reports the regular file behind it,
-/// and the walk reaches (d) -- the same stage the baseline reaches, which is the
-/// point. The (d) failure is #165's and is asserted as a stage, not an errno;
-/// see `a_routed_walk_composes_an_o_search_open_with_an_openat_of_the_leaf`.
-///
-/// WHAT REPLACES THIS WHEN #165 IS FIXED. The walk reaches (e) and what to
-/// assert is that `target.txt` -- the symlink's target, read back by its own
-/// name -- holds the replacement bytes, which is the proof the follow reached
-/// the object rather than replacing the link.
+/// The new bytes are read back from `target.txt`, so the walk reached the object
+/// behind the link and did not replace the link.
 #[test]
 fn the_same_symlink_leaf_opens_when_the_walk_does_not_ask_for_no_follow() {
     if declared_probe().is_some() {
@@ -7705,7 +7047,13 @@ fn the_same_symlink_leaf_opens_when_the_walk_does_not_ask_for_no_follow() {
          defect is wrong:\n{}",
         run.stderr
     );
-    assert_walk_composed_through_to_set_len(&run, &host, port, "symlink-leaf-follow");
+    assert_walk_replaced_the_leaf(
+        &run,
+        &host,
+        port,
+        "symlink-leaf-follow",
+        "symlink-leaf-follow/parent/target.txt",
+    );
     assert_no_nfs_mount(&host, port, &[scratch.path()], "after the run");
 }
 
@@ -7801,13 +7149,50 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         .expect("the interpose array is terminated")
         .0;
     let symbols = [
-        "open", "lseek", "pread", "mmap", "dup", "dup2", "read", "write", "getcwd", "flock",
-        "fchmod", "close", "ioctl", "fcntl",
+        "open",
+        "lseek",
+        "pread",
+        "mmap",
+        "dup",
+        "dup2",
+        "read",
+        "write",
+        "getcwd",
+        "flock",
+        "fchmod",
+        "close",
+        "ioctl",
+        "fcntl",
+        "pwrite",
+        "writev",
+        "pwritev",
+        "readv",
+        "preadv",
+        "ftruncate",
+        "fsync",
+        "fdatasync",
+        "futimes",
+        "futimens",
+        "fsetattrlist",
+    ];
+    // The names the system library uses for its own calls.
+    let internal = [
+        "read", "pread", "readv", "preadv", "write", "pwrite", "writev", "pwritev", "close",
+        "fsync",
     ];
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
-        symbols.len()
+        symbols.len() + internal.len() + 1
     );
+    assert!(replaced.contains("(const void *)umbra_fcntl_nc, (const void *)umbra_real_fcntl_nc}"));
+    for name in internal {
+        assert!(
+            replaced.contains(&format!(
+                "(const void *)umbra_{name}_nc, (const void *)__{name}_nocancel}}"
+            )),
+            "missing interposition for the internal name of {name}"
+        );
+    }
     for name in symbols {
         assert!(
             replaced.contains(&format!(
@@ -7991,8 +7376,8 @@ fn a_host_seeded_symlink_in_the_approved_workspace_stops_the_run_before_it_launc
 ///
 /// MEASURED: the same seeded location that holds a FIFO in one case and a
 /// symlink in another holds a regular file here, the inventory scan admits it,
-/// the run is prepared, the tracee launches, and the walk reaches stage (d) with
-/// the same `155` the shadow-created baseline reports. The walk itself still
+/// the run is prepared, the tracee launches, and the walk passes every stage as
+/// the shadow-created baseline does. The walk itself still
 /// builds its own tree in the shadow -- the seeded file's job is to be *present*
 /// in front of the scan, not to be walked -- so what this case adds is the
 /// admission, not a second walk.
@@ -8016,14 +7401,19 @@ fn a_host_seeded_regular_leaf_launches_and_walks_as_a_shadow_created_one_does() 
 
     assert_eq!(
         run.child_exit(),
-        WALK_REACHED_SET_LEN,
-        "a seeded regular file in the workspace changed where the walk stops, so \
+        0,
+        "a seeded regular file in the workspace stopped the walk, so \
          the inventory scan is doing more than admitting it:\n{}",
         run.stderr
     );
     assert!(
         journal_records_completion(&run),
         "the run with a seeded regular leaf recorded no RunCompleted"
+    );
+    assert_eq!(
+        read_through_client(&host, port, &shadow_leaf(&run, b".safe-pathdone")).as_deref(),
+        Some(&b"safe-path"[..]),
+        "the walk did not write its completion sentinel"
     );
     assert_eq!(
         std::fs::read(&leaf).expect("the seeded regular leaf"),
@@ -18196,18 +17586,13 @@ fn fix_227_fdflags(mode: &str) {
         "close" => {
             "close result=0 errno=0\ndouble-close result=-1 errno=9\nreuse-plain equal=1\nclose-nocancel result=0 errno=0\ndouble-nocancel result=-1 errno=9\nreuse-nocancel equal=1\n"
         }
-        "refusals" => {
-            for name in ["getfl", "setfd", "dupfd", "dupfd-cloexec"] {
-                assert_ne!(slate_field(&native_text, name, "result"), "-1");
-                assert_eq!(slate_field(&native_text, name, "errno"), "0");
-            }
-            "getfl result=-1 errno=9\nsetfd result=-1 errno=9\ndupfd result=-1 errno=9\ndupfd-cloexec result=-1 errno=9\n"
+        // One line per call, so that one wrong answer does not hide another.
+        "commands" => {
+            "getfl result=2 errno=0\nsetfd result=0 errno=0\nsetfd-read result=0 errno=0\nsetfd-again result=0 errno=0\nsetfd-again-read result=1 errno=0\ndupfd result=0 errno=0\ndupfd-flags result=0 errno=0\ndupfd-close result=0 errno=0\ndupfd-cloexec result=0 errno=0\ndupfd-cloexec-flags result=1 errno=0\ndupfd-cloexec-close result=0 errno=0\n"
         }
         _ => panic!("unknown descriptor case"),
     };
-    if mode != "refusals" {
-        assert_eq!(native_text, expected);
-    }
+    assert_eq!(native_text, expected);
     if mode == "fork" || mode == "exec" {
         assert_eq!(std::fs::read(&native_file).unwrap(), b"ABCDE");
     }
@@ -18294,8 +17679,8 @@ fn fix_227_closed_and_unissued_descriptors() {
     fix_227_fdflags("closed");
 }
 #[test]
-fn fix_227_other_fcntl_commands_remain_refused() {
-    fix_227_fdflags("refusals");
+fn fix_227_other_fcntl_commands_are_served() {
+    fix_227_fdflags("commands");
 }
 #[test]
 fn fix_227_close_and_number_reuse() {
@@ -22723,4 +22108,182 @@ fn routed_call_floor_parity() {
     assert_workspace_pristine(&run);
     assert_host_write_root_empty(&run);
     eprintln!("routed: routed_call_floor_parity verified");
+}
+
+/// One test per case of `umbra-routed-append.c`; see `routed_append/mod.rs`.
+macro_rules! routed_append_cases {
+    ($($test:ident $case:literal,)*) => {$(
+        #[test]
+        fn $test() {
+            routed_append::check($case);
+        }
+    )*};
+}
+routed_append_cases! {
+    routed_append_absent "absent",
+    routed_append_bare "bare",
+    routed_append_big "big",
+    routed_append_big16 "big16",
+    routed_append_big256 "big256",
+    routed_append_big64 "big64",
+    routed_append_control "control",
+    routed_append_copies "copies",
+    routed_append_copy_readv "copy-readv",
+    routed_append_copy_readv_big "copy-readv-big",
+    routed_append_copy_reuse "copy-reuse",
+    routed_append_creat "creat",
+    routed_append_creat_old "creat-old",
+    routed_append_dir_dupfd_child "dir-dupfd-child",
+    routed_append_dir_dupfd_exec "dir-dupfd-exec",
+    routed_append_dir_inode "dir-inode",
+    routed_append_dup "dup",
+    routed_append_dup2 "dup2",
+    routed_append_dupfd "dupfd",
+    routed_append_dupfd_cloexec "dupfd-cloexec",
+    routed_append_dupfd_exec "dupfd-exec",
+    routed_append_dupfd_low "dupfd-low",
+    routed_append_dupfd_num "dupfd-num",
+    routed_append_dupfd_spawn "dupfd-spawn",
+    routed_append_each "each",
+    routed_append_edges "edges",
+    routed_append_eight "eight",
+    routed_append_excl "excl",
+    routed_append_excl_old "excl-old",
+    routed_append_exec "exec",
+    routed_append_exec_cloexec "exec-cloexec",
+    routed_append_exec_copies "exec-copies",
+    routed_append_exec_low "exec-low",
+    routed_append_fault_bytes "fault-bytes",
+    routed_append_fault_none "fault-none",
+    routed_append_faults "faults",
+    routed_append_fcntl_nc "fcntl-nc",
+    routed_append_flags_copy "flags-copy",
+    routed_append_flags_dup2 "flags-dup2",
+    routed_append_flags_high "flags-high",
+    routed_append_folder "folder",
+    routed_append_fork "fork",
+    routed_append_fork_setfl "fork-setfl",
+    routed_append_ftruncate "ftruncate",
+    routed_append_full_copy "full-copy",
+    routed_append_full_dup2 "full-dup2",
+    routed_append_full_high "full-high",
+    routed_append_getfl "getfl",
+    routed_append_getfl_odd "getfl-odd",
+    routed_append_getfl_raw "getfl-raw",
+    routed_append_host_times "host-times",
+    routed_append_hostfile "hostfile",
+    routed_append_ioctl_copy "ioctl-copy",
+    routed_append_ioctl_dup2 "ioctl-dup2",
+    routed_append_ioctl_high "ioctl-high",
+    routed_append_low_pwritev "low-pwritev",
+    routed_append_low_read "low-read",
+    routed_append_low_readv "low-readv",
+    routed_append_low_stdio "low-stdio",
+    routed_append_map_append "map-append",
+    routed_append_map_plain "map-plain",
+    routed_append_map_setfl "map-setfl",
+    routed_append_open_only "open-only",
+    routed_append_other "other",
+    routed_append_other_trunc "other-trunc",
+    routed_append_part_a_o_5_16 "part-a-o-5-16",
+    routed_append_part_a_p_5_16 "part-a-p-5-16",
+    routed_append_part_a_v_5_16 "part-a-v-5-16",
+    routed_append_part_a_w_5_16 "part-a-w-5-16",
+    routed_append_part_a_w_5_16379 "part-a-w-5-16379",
+    routed_append_part_a_w_5_4096 "part-a-w-5-4096",
+    routed_append_part_n_o_1_16 "part-n-o-1-16",
+    routed_append_part_n_o_40_16 "part-n-o-40-16",
+    routed_append_part_n_o_40_20000 "part-n-o-40-20000",
+    routed_append_part_n_q_2_16 "part-n-q-2-16",
+    routed_append_part_n_q_40_20000 "part-n-q-40-20000",
+    routed_append_part_n_r_40_0 "part-n-r-40-0",
+    routed_append_part_n_r_40_20000 "part-n-r-40-20000",
+    routed_append_part_n_v_2_16 "part-n-v-2-16",
+    routed_append_part_n_v_5_16 "part-n-v-5-16",
+    routed_append_part_n_w_2_16 "part-n-w-2-16",
+    routed_append_part_n_w_5_20000 "part-n-w-5-20000",
+    routed_append_part_n_w_5_4096 "part-n-w-5-4096",
+    routed_append_part_s_w_5_16 "part-s-w-5-16",
+    routed_append_plain_big "plain-big",
+    routed_append_plain_copy_readv "plain-copy-readv",
+    routed_append_plain_dupfd "plain-dupfd",
+    routed_append_plain_dupfd_exec "plain-dupfd-exec",
+    routed_append_plain_dupfd_self "plain-dupfd-self",
+    routed_append_plain_dupfd_spawn "plain-dupfd-spawn",
+    routed_append_plain_dupfd_spawn_none "plain-dupfd-spawn-none",
+    routed_append_plain_dupfd_spawn_over "plain-dupfd-spawn-over",
+    routed_append_plain_exec_low "plain-exec-low",
+    routed_append_plain_ftruncate "plain-ftruncate",
+    routed_append_plain_low_readv "plain-low-readv",
+    routed_append_plain_pwrite "plain-pwrite",
+    routed_append_plain_pwritev "plain-pwritev",
+    routed_append_plain_readv "plain-readv",
+    routed_append_plain_readv_big "plain-readv-big",
+    routed_append_plain_redirect "plain-redirect",
+    routed_append_plain_synced "plain-synced",
+    routed_append_plain_tail "plain-tail",
+    routed_append_plain_truncate "plain-truncate",
+    routed_append_plain_unlink "plain-unlink",
+    routed_append_plain_writev "plain-writev",
+    routed_append_plain_writev_big "plain-writev-big",
+    routed_append_pwrite "pwrite",
+    routed_append_pwritev "pwritev",
+    routed_append_raw_close "raw-close",
+    routed_append_raw_reuse "raw-reuse",
+    routed_append_raw_reuse_exec "raw-reuse-exec",
+    routed_append_rdonly "rdonly",
+    routed_append_rdonly_sync "rdonly-sync",
+    routed_append_rdonly_times "rdonly-times",
+    routed_append_rdwr "rdwr",
+    routed_append_readv "readv",
+    routed_append_readv_bad "readv-bad",
+    routed_append_readv_big "readv-big",
+    routed_append_readv_edges "readv-edges",
+    routed_append_readv_shared "readv-shared",
+    routed_append_redirect "redirect",
+    routed_append_seek "seek",
+    routed_append_setfd "setfd",
+    routed_append_setfl_add "setfl-add",
+    routed_append_setfl_remove "setfl-remove",
+    routed_append_setfl_shared "setfl-shared",
+    routed_append_spawn_chain "spawn-chain",
+    routed_append_spawn_cloexec "spawn-cloexec",
+    routed_append_spawn_cloexec_self "spawn-cloexec-self",
+    routed_append_spawn_inherit "spawn-inherit",
+    routed_append_spawn_source "spawn-source",
+    routed_append_spawn_stdout "spawn-stdout",
+    routed_append_stale_close "stale-close",
+    routed_append_stale_fork "stale-fork",
+    routed_append_stale_fork_host "stale-fork-host",
+    routed_append_stale_thread "stale-thread",
+    routed_append_stdio "stdio",
+    routed_append_stream_aplus "stream-aplus",
+    routed_append_stream_big "stream-big",
+    routed_append_stream_dup "stream-dup",
+    routed_append_stream_exit "stream-exit",
+    routed_append_stream_setfl "stream-setfl",
+    routed_append_stream_update "stream-update",
+    routed_append_stream_w "stream-w",
+    routed_append_sync "sync",
+    routed_append_synced "synced",
+    routed_append_three "three",
+    routed_append_times "times",
+    routed_append_times_dot_dir "times-dot-dir",
+    routed_append_times_dot_file "times-dot-file",
+    routed_append_times_far "times-far",
+    routed_append_times_kept "times-kept",
+    routed_append_times_kept_host "times-kept-host",
+    routed_append_times_kept_rdonly "times-kept-rdonly",
+    routed_append_times_now "times-now",
+    routed_append_times_odd "times-odd",
+    routed_append_together "together",
+    routed_append_trunc "trunc",
+    routed_append_truncate "truncate",
+    routed_append_two_ab "two-ab",
+    routed_append_two_ba "two-ba",
+    routed_append_two_big "two-big",
+    routed_append_two_fds "two-fds",
+    routed_append_unlinked "unlinked",
+    routed_append_writev "writev",
+    routed_append_zero "zero",
 }

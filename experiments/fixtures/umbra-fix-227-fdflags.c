@@ -1,5 +1,6 @@
 /* Public fcntl descriptor queries. The harness runs native controls first.
- * "refusals" intentionally has different native and routed expectations.
+ * "commands" has the calls that read or change flags and make copies; its copy
+ * numbers differ, so it notes whether there is one.
  * Inheritance and threaded ordering are separate cases in the harness. */
 #include <errno.h>
 #include <stdarg.h>
@@ -82,15 +83,21 @@ int main(int argc, char **argv) {
         result("closed", fcntl(fd, F_GETFD));
         result("unissued", fcntl(1000000, F_GETFD));
         return 0;
-    } else if (!strcmp(argv[1], "refusals")) {
-        result("getfl", fcntl(fd, F_GETFL));
-        result("setfd", fcntl(fd, F_SETFD, FD_CLOEXEC));
+    } else if (!strcmp(argv[1], "commands")) {
+        int flags = fcntl(fd, F_GETFL);
+        result("getfl", flags < 0 ? flags : flags & O_ACCMODE);
+        result("setfd", fcntl(fd, F_SETFD, 0));
+        result("setfd-read", fcntl(fd, F_GETFD));
+        result("setfd-again", fcntl(fd, F_SETFD, FD_CLOEXEC));
+        result("setfd-again-read", fcntl(fd, F_GETFD));
         int copy = fcntl(fd, F_DUPFD, 0);
-        result("dupfd", copy);
-        if (copy >= 0 && close(copy)) return 15;
+        result("dupfd", copy < 0 ? copy : 0);
+        result("dupfd-flags", fcntl(copy, F_GETFD));
+        result("dupfd-close", close(copy));
         copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-        result("dupfd-cloexec", copy);
-        if (copy >= 0 && close(copy)) return 16;
+        result("dupfd-cloexec", copy < 0 ? copy : 0);
+        result("dupfd-cloexec-flags", fcntl(copy, F_GETFD));
+        result("dupfd-cloexec-close", close(copy));
     } else if (!strcmp(argv[1], "close")) {
         int original = fd;
         result("close", close(fd));

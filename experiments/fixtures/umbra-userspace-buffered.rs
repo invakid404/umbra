@@ -3,28 +3,11 @@
 //
 // WHAT IT CONTROLS FOR
 // --------------------
-// `umbra-userspace-stdio.c`'s two buffered cases measure issue #127: C stdio's
-// flush reaches the kernel through `__write_nocancel`(397), which is in neither
-// `abi::TRACED_STUBS` nor anything `DYLD_INTERPOSE` can rebind, so a routed
-// descriptor's buffered bytes are dropped with `EBADF` and the export keeps an
-// object that exists and is empty.
-//
-// The obvious next question is whether "buffered output" is the thing that
-// breaks. It is not, and this fixture is the measurement that says so. Rust's
-// `BufWriter` is not C stdio: the `write` that `std` issues at the end of its
-// buffer is compiled *into the executable*, which puts it at exactly the call
-// sites `DYLD_INTERPOSE` rebinds. Measured end to end on this host: this case
-// exits 0 and the export holds every byte.
-//
-// So the fault line is not buffering. It is whether the final write instruction
-// is covered by either mechanism. C stdio's is `__write_nocancel`(397), which
-// has no row in `TRACED_STUBS` and is issued from inside the dyld shared cache
-// where interposition cannot rebind it, so neither mechanism covers it; Rust's
-// is in the traced executable, where interposition does. A breakpoint would
-// have reached stdio's call perfectly well -- 398, 399 and 339 all fire from
-// inside libsystem on this path -- there simply is no row for 397. Without this
-// control, #127 would read as "buffered writes are broken", and the next person
-// to touch it would look in the wrong place.
+// `umbra-userspace-stdio.c`'s two buffered cases write through C stdio, whose
+// flush leaves the system library as `__write_nocancel`(397) (#127). The `write`
+// that `std` issues at the end of a `BufWriter` is compiled *into the
+// executable*. The interposer replaces both names; this case checks the second
+// one, so a failure of one pair alone says which name is not routed.
 //
 // That also makes this a genuine control rather than a second defect case: it
 // passes on master. Nothing below characterizes a known defect, and if this
