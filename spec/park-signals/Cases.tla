@@ -35,6 +35,13 @@ Collected == [t \in Threads |-> IF t = 1 THEN <<Do(Wait), Do(Sigwait(330, {"C"})
 OtherChild == <<<<Do(Wait), Do(Block)>>, <<Do(Sigwait(330, {"C"}))>>>>
 \* The same after an earlier handler call, with three children.
 ThirdChild == <<<<Do(Wait)>>, <<Do(File), Do(Sigwait(330, {"C"}))>>>>
+\* The child is collected, and its thread ends, or sleeps in a sigwait for
+\* another signal, or leaves a call by a cancel request.
+WaitEnds == <<<<Do(Wait)>>, <<Do(File)>>>>
+WaitSleeps == <<<<Do(Wait), Do(Sigwait(330, {"W"}))>>, <<Do(File)>>>>
+WaitCancel == <<<<Do(Wait), Do(Sigwait(330, {"W"}))>>, <<Do(Cancel(1))>>>>
+\* The child is collected, and its thread blocks SIGCHLD and sleeps.
+BlockSleeps == <<<<Do(Wait), Do(Block), Do(Sigwait(330, {"W"}))>>, <<Do(File)>>>>
 \* A signal is lost beside another thread's open call.
 BesideCall == <<<<Do(Block)>>, <<Do(File)>>>>
 \* Another thread changes the set of a sigwait.

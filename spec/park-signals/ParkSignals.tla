@@ -10,13 +10,17 @@ CONSTANTS
   FirstBlocked, \* the threads that block SIGCHLD at the start
   LateCalls,    \* the one allowance: a handler call for a child can come late
   MaxLoss,      \* how many SIGCHLD stops can be answered with no signal
+  RunsOn,       \* the exception: the resume that loses it lets its thread run on
   \* The design of the check on sigwait: "none", "refuse", "stub" or "alone".
   \* The code has "alone" with every safeguard.
   Check,
   \* Safeguards. All are TRUE in a complete design.
   SeveralWaits, AsideOther, AsideOwn,
   FreshCopy, RestoresAtStop, KernelRefuses, ByNumber, DropsDead, KeepsCancel,
-  SeesSet, HoldsOthers, Settles, AsksCollected
+  SeesSet, HoldsOthers, Settles, AsksCollected,
+  \* Where a call that cannot come any more ends the run: "ended", "cancelled"
+  \* and "asleep". Without one of them Umbra forgets the call there.
+  Refuses
 VARIABLES
   k,     \* the kernel's state of the traced process: the type of a native state
   mem,   \* the set in the program's memory, for calls that use it
@@ -150,7 +154,8 @@ Over(x, t) == [x EXCEPT !.th[t].st = "ended", !.th[t].op = <<"none">>]
 \* that it can see leaves of a state.
 \* The allowance: the thread took SIGCHLD, and its handler begins later. The
 \* call still has to come, once and on this thread, and nothing else can get
-\* the signal.
+\* the signal. So the thread cannot end before it (After), and nothing rests
+\* while it is still to come (Rests).
 Postponed(x, t) ==
   IF LateCalls /\ x.th[t].st \in {"user", "at", "back"}
      /\ "C" \in x.th[t].pend /\ x.th[t].due < MaxLoss /\ "C" \in Takes(x, t)
@@ -169,15 +174,17 @@ After(e) ==
   CASE e.is = "call" -> {Calls(x, t, e.op): x \in {x \in nat: x.th[t].st = "user"}}
     [] e.is = "answer" ->
          {Answers(x, t): x \in {x \in nat: x.th[t].st = "back" /\ x.th[t].val = e.val
+                                           /\ (e.val = "cancelled" => x.th[t].due = 0)
                                            /\ Takes(x, t) \subseteq (IF x.th[t].due > 0 /\ "C" \notin x.th[t].pend THEN {"C"} ELSE {})}}
     [] e.is = "handler" ->
          {Begins(x, t, e.sig): x \in {x \in nat: e.sig \in Takes(x, t)
                                 /\ <<PlaceOf(x, t), "own">> = e.place /\ x.th[t].blocks = e.blocks}}
     [] e.is = "returns" -> {Ends(x, t): x \in {x \in nat: x.th[t].st = "handler"}}
-    [] e.is = "ends" -> {Over(x, t): x \in {x \in nat: x.th[t].st = "user"}}
-\* Whether nothing more happens natively: every thread has ended or sleeps.
+    [] e.is = "ends" -> {Over(x, t): x \in {x \in nat: x.th[t].st = "user" /\ x.th[t].due = 0}}
+\* Whether nothing more happens natively: every thread has ended or sleeps, and
+\* no call is still to come.
 Rests(x) == /\ Hidden(x, mem) = {}
-            /\ \A t \in Threads: Takes(x, t) = {} /\ x.th[t].st \in {"ended", "in", "at"}
+            /\ \A t \in Threads: Takes(x, t) = {} /\ x.th[t].due = 0 /\ x.th[t].st \in {"ended", "in", "at"}
 
 ----------------------------------------------------------------------------
 \* UMBRA. A stop is one step here: the whole process is held during it.
@@ -210,6 +217,12 @@ CanSettle ==
   IF AsksCollected
   THEN \A t \in Threads: u.owed[t] > 0 => u.from[t] # {} /\ \A c \in u.from[t]: k.kid[c] = "ended"
   ELSE \E c \in Kids: k.kid[c] = "ended"
+\* Session::send_stopped: a lost signal is sent again before the process goes on
+\* from a stop, if no window is open. A thread takes a signal that it can take
+\* before its next call. RunsOn: Session::unseen finds the loss in the resume
+\* itself, and the thread runs its own code until the next stop.
+Sent(t) == u.owed[t] > 0 /\ u.window = 0 => "C" \in k.th[t].pend
+GoesOn(t) == Runs(t) /\ Takes(k, t) = {} /\ (RunsOn \/ Sent(t))
 HasRun(v, t) == [v EXCEPT !.ran[t] = v.owed[t] > 0]
 
 \* SigwaitStubs::sites are armed while a call is owed. The earlier design "stub"
@@ -240,7 +253,7 @@ Shown(t) == IF Check = "stub" /\ ThroughStub(t) /\ k.th[t].op[1] = "sigwait" THE
 \* --- the program's own code
 \* The traced program runs: MacosTraceBackend resumes it in Session::go.
 UserCall(t) ==
-  /\ Runs(t) /\ k.th[t].st = "user" /\ k.th[t].pc <= Len(Prog[t])
+  /\ GoesOn(t) /\ k.th[t].st = "user" /\ k.th[t].pc <= Len(Prog[t])
   /\ \E op \in Prog[t][k.th[t].pc]:
        IF op[1] = "write"
        THEN \* No call: the thread changes the set that others can use.
@@ -251,17 +264,20 @@ UserCall(t) ==
        ELSE /\ k' = Calls(k, t, op) /\ Sees([is |-> "call", t |-> t, op |-> op])
             /\ u' = HasRun(u, t) /\ UNCHANGED mem
 HandlerReturns(t) ==
-  /\ Runs(t) /\ k.th[t].st = "handler"
+  /\ GoesOn(t) /\ k.th[t].st = "handler"
   /\ k' = Ends(k, t) /\ Sees([is |-> "returns", t |-> t]) /\ u' = HasRun(u, t) /\ UNCHANGED mem
-\* Session::owed_at: a thread or the program ends while a call is owed.
+\* Nothing is owed to this thread any more.
+Forgotten(v, t) == [v EXCEPT !.owed[t] = 0, !.sent[t] = FALSE, !.from[t] = {}]
+\* Session::send_notice, Session::owed_at: a thread or the program ends while a
+\* call is owed. The code can say so later than here: README.md.
 ThreadEnds(t) ==
-  /\ Runs(t) /\ k.th[t].st = "user" /\ k.th[t].pc > Len(Prog[t])
-  /\ IF u.owed[t] > 0 THEN Refuse("the owed thread ended")
-     ELSE /\ k' = Over(k, t) /\ Sees([is |-> "ends", t |-> t]) /\ UNCHANGED <<mem, u>>
+  /\ GoesOn(t) /\ k.th[t].st = "user" /\ k.th[t].pc > Len(Prog[t])
+  /\ IF u.owed[t] > 0 /\ "ended" \in Refuses THEN Refuse("the owed thread ended")
+     ELSE /\ k' = Over(k, t) /\ Sees([is |-> "ends", t |-> t]) /\ u' = Forgotten(u, t) /\ UNCHANGED mem
 
 \* --- calls that nothing stops
 KernelCall(t) ==
-  /\ Runs(t) /\ k.th[t].st = "at" /\ ~Traced(k.th[t].op) /\ k.th[t].op[1] # "sigwait"
+  /\ GoesOn(t) /\ k.th[t].st = "at" /\ ~Traced(k.th[t].op) /\ k.th[t].op[1] # "sigwait"
   /\ k' \in Enter(k, t, {}) /\ UNCHANGED <<mem, nat, u>>
 KernelWakes(t) ==
   /\ Goes /\ k.th[t].op[1] # "wait" /\ k' \in Wakes(k, t) /\ UNCHANGED <<mem, nat, u>>
@@ -272,15 +288,19 @@ ChildEnds ==
   /\ u' = [u EXCEPT !.unclear = @ \/ LET t == Taker(k, "C") IN u.owed[t] > 0 /\ "C" \in k.th[t].pend]
   /\ UNCHANGED <<mem, nat>>
 Answer(t) ==
-  /\ Runs(t) /\ k.th[t].st = "back" /\ Takes(k, t) = {}
+  /\ GoesOn(t) /\ k.th[t].st = "back"
   \* An interrupted wait has no window: the platform writes its EINTR.
   /\ Traced(k.th[t].op) => (u.window = t \/ k.th[t].val = "EINTR")
-  /\ LET v == IF Traced(k.th[t].op) THEN [Forgets(k, u) EXCEPT !.window = IF @ = t THEN 0 ELSE @,
+  \* The library ends a cancelled thread.
+  /\ IF k.th[t].val = "cancelled" /\ u.owed[t] > 0 /\ "cancelled" \in Refuses
+     THEN Refuse("the owed thread ended") ELSE
+     LET v == IF Traced(k.th[t].op) THEN [Forgets(k, u) EXCEPT !.window = IF @ = t THEN 0 ELSE @,
                                                       !.beside = IF u.window = t THEN {} ELSE @] ELSE u
          y == IF Traced(k.th[t].op) THEN Restored(k) ELSE k
          w == IF RestoresAtStop THEN v ELSE [v EXCEPT !.passing[t] = <<>>, !.kept[t] = <<>>]
      IN \* MacosTraceBackend::finish_return for a traced call: a stop.
-        /\ k' = Answers(y, t) /\ u' = HasRun(w, t)
+        /\ k' = Answers(y, t)
+        /\ u' = IF k.th[t].val = "cancelled" THEN Forgotten(w, t) ELSE HasRun(w, t)
         /\ Sees([is |-> "answer", t |-> t, val |-> k.th[t].val]) /\ UNCHANGED mem
 
 \* --- traced calls
@@ -340,16 +360,16 @@ Lose(t) ==
              !.ran[t] = FALSE, !.from[t] = @ \cup (Ended \ u.told), !.told = Ended]
   /\ UNCHANGED <<mem, nat>>
 \* Session::send_stopped, send_notice, send_once_more; beside another thread's
-\* open call Session::wake_owed. Session::send_now sees a sleeping sigwait.
+\* open call Session::wake_owed. Session::send_now sees a sleeping sigwait,
+\* whatever its set is: it blocks every other signal.
 SendAgain(t) ==
   /\ Goes /\ u.owed[t] > 0 /\ "C" \notin k.th[t].pend /\ k.th[t].st # "ended"
   /\ u.window = 0 \/ u.window = t \/ (~u.ran[t] /\ ~IsWait(k, t, "wait"))
-  /\ IF IsWait(k, t, "sigwait") /\ "C" \in k.th[t].cs
-     THEN IF Settles /\ CanSettle
-          THEN \* The call takes the signal, and nothing is owed for it any more.
-               /\ k' = Post(k, t, "C")
-               /\ u' = [u EXCEPT !.owed[t] = 0, !.sent[t] = FALSE, !.from[t] = {}] /\ UNCHANGED <<mem, nat>>
-          ELSE Refuse("the owed thread waits in sigwait")
+  /\ IF IsWait(k, t, "sigwait") /\ ~(Settles /\ CanSettle) /\ ("C" \in k.th[t].cs \/ "asleep" \in Refuses)
+     THEN Refuse("the owed thread waits in sigwait")
+     ELSE IF IsWait(k, t, "sigwait") /\ "C" \in k.th[t].cs
+     THEN \* The call takes the signal, and nothing is owed for it any more.
+          /\ k' = Post(k, t, "C") /\ u' = Forgotten(u, t) /\ UNCHANGED <<mem, nat>>
      ELSE /\ k' = [Restored(k) EXCEPT !.th[t].pend = @ \cup {"C"}]
           /\ u' = [Forgets(k, u) EXCEPT !.sent[t] = TRUE,
                      !.beside = IF u.window \in {0, t} THEN @ ELSE @ \cup {t}]
@@ -392,7 +412,8 @@ SigwaitRefused(t) ==
   /\ Check = "refuse" /\ Armed /\ AtSigwait(t) /\ Refuse("sigwait beside an owed call")
 \* Session::sigwait_comes, begins_alone and sigwait_began, the design "alone":
 \* every other thread is held until the call has begun at
-\* its own place with its own pointer. HoldsOthers off: the check and the begin
+\* its own place with its own pointer. A signal that its thread can take comes
+\* first, and the call has not begun then. HoldsOthers off: the check and the begin
 \* are two steps, and `passing` marks the time between.
 Begun(t, set, settles) ==
   LET owers == {v \in Threads: u.owed[v] > 0}
@@ -410,7 +431,7 @@ Begun(t, set, settles) ==
                                               ELSE u.sent[v] \/ (wants /\ v \in owers)]]
        /\ UNCHANGED <<mem, nat>>
 SigwaitAlone(t) ==
-  /\ Check = "alone" /\ Armed /\ AtSigwait(t) /\ ~ThroughStub(t)
+  /\ Check = "alone" /\ Armed /\ AtSigwait(t) /\ ~ThroughStub(t) /\ Takes(k, t) = {}
   /\ LET set == Set(k, t, mem) IN
      IF "C" \notin set \/ ~SeesSet \/ Cancels(k, t)
      THEN IF HoldsOthers THEN Begun(t, set, FALSE)

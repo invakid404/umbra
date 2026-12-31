@@ -15,8 +15,8 @@ appropriate before/after model configurations. Model success never substitutes
 for exercising the implementation.
 
 Run all checkers on every pull request on hosted Ubuntu with Java 21 and
-tla2tools v1.7.4. The job runs in three parts, and each one runs a third of every
-model's configurations. Verify the pinned jar SHA256 before use. Source-only changes
+tla2tools v1.7.4. The job runs in three parts, and each one runs roughly a third of
+every model's configurations. Verify the pinned jar SHA256 before use. Source-only changes
 can invalidate a model, so do not path-filter the job to this directory.
 
 Before each configuration require 6 GiB free. Use a fresh temporary state
