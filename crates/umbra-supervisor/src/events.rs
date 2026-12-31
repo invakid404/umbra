@@ -1557,8 +1557,8 @@ impl Supervisor {
         // The same ownership test covers the routed getdirentries64 refill.
         // `fstat` was the first call breakpointed at a libc stub rather than
         // interposed; `getattrlistbulk`, `fchdir` and the two `close` forms
-        // joined it for the same reason -- `fts` issues all of them from inside
-        // `libsystem_c`, where `DYLD_INTERPOSE` cannot reach. Every one of them
+        // joined it: `fts` issues them from inside `libsystem_c`, by names that the
+        // interposer lacks or, for a high number, passes on. Every one of them
         // therefore traps for *every* descriptor in the process, umbra's and the
         // kernel's alike, and every one of them must pass the kernel's through
         // untouched.

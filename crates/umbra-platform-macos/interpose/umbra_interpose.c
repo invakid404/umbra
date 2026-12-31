@@ -196,9 +196,9 @@
  * 6. Plain `ls` on a virtual descriptor is **routed**, and it takes four
  *    calls: `getattrlistbulk`(461), which is what `ls` actually uses,
  *    `fchdir`(13), and both `close`(6) and `__close_nocancel`(399). All four
- *    are in `TRACED_STUBS`; three of them are *only* there, and `close`(6) is
- *    **both breakpointed and interposed by this file**. That pair is not a
- *    double route and it is the newly interesting fact here: `umbra_close`
+ *    are in `TRACED_STUBS`; the first two are *only* there, and the two close
+ *    forms are **both breakpointed and interposed by this file**. That is not
+ *    a double route and it is the newly interesting fact here: `umbra_close`
  *    traps for a virtual descriptor. Public close of a low alias releases its routed
  *    binding before closing the reserved kernel slot. Only the latter reaches
  *    the real close stub. The two layers cover different
@@ -215,7 +215,7 @@
  *    functions below -- and was never in `TRACED_STUBS` (it is now, which is
  *    what the paragraph above is about); what fts actually closes the dirfd with is
  *    `__close_nocancel`(399), which was neither interposed nor breakpointed.
- *    Both are in `TRACED_STUBS` now, and that is the honest statement of where
+ *    Both are in `TRACED_STUBS` and in the table below now, and that is where
  *    they are handled. The rest of that entry described a state master could no
  *    longer reach either: it claimed `ls` lists names through fts's `readdir`
  *    fallback and exits 1 at every errno, dying on SIGTRAP with the dirfd close

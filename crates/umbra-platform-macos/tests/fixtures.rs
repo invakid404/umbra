@@ -275,7 +275,7 @@ fn fixture_argv_locked(
                     // `close`(6) and `__close_nocancel`(399) joined the
                     // breakpointed stubs so a *virtual* dirfd could be released
                     // -- `fts` closes its directory descriptor through 399,
-                    // which is neither interposed nor previously breakpointed.
+                    // which had been neither interposed nor breakpointed then.
                     // The consequence here is the one `TRACED_STUBS`' own doc
                     // comment warns about: **routing one member of a refused set
                     // makes the next member reachable for the first time.**

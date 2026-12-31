@@ -358,10 +358,10 @@ pub enum Delivery {
 ///   because `ls` moves the working directory (measured: it does not -- see
 ///   `13` in `decode_entry`) but because once the opens are routed its operand
 ///   is a *virtual* descriptor, which the kernel would answer `EBADF`.
-///   `__close_nocancel`(399) is how `fts` closes the dirfd, and it is neither
-///   interposed nor previously breakpointed; `close`(6) joins it so the same
+///   `__close_nocancel`(399) is how `fts` closes the dirfd, a high number that
+///   the interposer passes on to this stub; `close`(6) joins it so the same
 ///   descriptor cannot be released through one path and leak through the other.
-///   `close` is *also* interposed, which is not a conflict: `umbra_close`
+///   Both are *also* interposed, which is not a conflict: `umbra_close`
 ///   traps for high descriptors and tracked low aliases. After successful
 ///   logical release of a low alias it clears routing and closes the reserved
 ///   slot like an ordinary kernel descriptor. A traced internal close of a
@@ -1350,10 +1350,10 @@ impl SyscallAbi for DarwinArm64Abi {
             // `close`(6) and `__close_nocancel`(399).
             //
             // `close` reaches umbra through the interposer as well, and that is
-            // not a duplicate route but the other half of one: the interposer
-            // rebinds the *executable's* call sites, so a virtual descriptor
+            // not a duplicate route but the other half of one: its
+            // `__close_nocancel` serves low copies only, so a high number
             // closed from inside `libsystem_c` -- which is how `fts` releases
-            // its dirfd, through `__close_nocancel` -- never reaches it.
+            // its dirfd -- is passed on to the stub and decoded here.
             // Measured: 8 `__close_nocancel` and 3 `close` in one `ls`, with
             // the dirfd among the former. Both numbers decode to the same
             // operation because both stubs are the same call.
