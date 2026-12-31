@@ -166,13 +166,19 @@ def main():
                     for r in results) else 1
 
 
-if __name__ == "__main__":
+def start(first=lambda: None):
+    """Run `first`, then every configuration. SIGTERM ends the TLC process too."""
     def interrupted(signum, frame):
         raise KeyboardInterrupt(f"signal {signum}")
 
     signal.signal(signal.SIGTERM, interrupted)
     try:
+        first()
         sys.exit(main())
     except (RuntimeError, OSError, ValueError) as error:
         print(f"model check failed: {error}", file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    start()

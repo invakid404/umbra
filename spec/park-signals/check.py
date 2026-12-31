@@ -3,7 +3,6 @@ import importlib.util
 import json
 from pathlib import Path
 import re
-import sys
 
 ROOT = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location(
@@ -32,9 +31,4 @@ def check_sites():
 
 
 if __name__ == "__main__":
-    try:
-        check_sites()
-        sys.exit(CHECKER.main())
-    except (RuntimeError, OSError, ValueError) as error:
-        print(f"model check failed: {error}", file=sys.stderr)
-        sys.exit(1)
+    CHECKER.start(check_sites)
