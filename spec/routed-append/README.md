@@ -33,7 +33,7 @@ The last column names its cases.
 
 | Rule | Native answer | Step | Case |
 | --- | --- | --- | --- |
-| An append write | Lands at the current end, whole. The offset becomes the end of the write. | `write` | `bare`, `two-ab`, `two-ba` |
+| An append write of at least one byte | Lands at the current end, whole. The offset becomes the end of the write. | `write` | `bare`, `two-ab`, `two-ba` |
 | A plain write | Lands at the offset. The offset becomes the end of the write. | `write` | `control`, `other` |
 | `lseek` on an append descriptor | Moves the offset. The next write still lands at the end. | `rewind` | `seek` |
 | `pwrite`, with `O_APPEND` or without | Lands at its own offset. The descriptor's offset stays. | `pwrite` | `pwrite`, `plain-pwrite` |
@@ -109,6 +109,8 @@ Two other designs, not used:
 
 ## Not in the model
 
+- A plain write above one storage transfer. Umbra answers it short; the native call
+  writes it whole. Every write above 1 MiB in the model is an append.
 - A program outside Umbra that changes the store's files directly. NFSv4.0 has no
   write that lands at the end, and the server may run another client's request between
   two operations of one compound. This limit holds for every routed write.

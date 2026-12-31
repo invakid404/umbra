@@ -176,8 +176,9 @@ It adds no default production logging. Provider-loss limitations in #198 and
 The bounded packed-descriptor path admits kernel-only CLOSE, DUP2 and INHERIT
 file actions, plus initialized default attributes, SETSIGDEF, SETSIGMASK and
 CLOEXEC_DEFAULT. The supervisor authorizes each immutable plan against the
-parent's logical descriptor table. Actions touching virtual descriptors, OPEN,
-FCHDIR, FILEPORT_DUP2, RESETIDS and other unadmitted extensions fail closed.
+parent's logical descriptor table. CLOSE, INHERIT and DUP2 may name a low copy
+that `F_DUPFD` made; the child's table then follows the kernel's order. Actions
+touching any other routed descriptor (a high number or a `dup2` alias), OPEN, FCHDIR, FILEPORT_DUP2, RESETIDS and other unadmitted extensions fail closed.
 
 In routed runs and local development without interposition, SETPGROUP passes the requested
 process group to the kernel at spawn. Zero starts a group led by the child;
@@ -256,7 +257,7 @@ pending local operation). There is no retry or fallback to the caller's path.
 
 After structural and attribute validation, unsupported opcodes retain their
 positions in the captured plan. The supervisor selects the first unsupported
-opcode or virtual operand in caller order; the platform independently rejects
+opcode or refused routed operand (any but an `F_DUPFD` copy) in caller order; the platform independently rejects
 unsupported actions before allocation or kernel execution.
 
 Admission is an exact layout contract, not a version range. The current row
@@ -517,9 +518,10 @@ The M1 mechanisms named in the tracker spec are all present:
    reads no environment. Its public `fcntl` shim serves descriptor and status flags,
    `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_FULLFSYNC`, `F_BARRIERFSYNC`, `F_GETPATH` and
    `F_GETLK` on armed routed descriptors. `F_SETFD` takes close-on-exec and
-   close-on-fork; close-on-fork on a `dup2` alias stops the run by name. On low
-   numbers this call and `FIOCLEX` and `FIONCLEX` update both the reservation and
-   the table. At exec or spawn, the platform lists the stopped image's kernel
+   close-on-fork. Where the running kernel keeps close-on-fork, setting it on a
+   `dup2` alias stops the run by name; elsewhere the bit is dropped, as natively.
+   On low numbers this call and `FIOCLEX` and `FIONCLEX` update both the reservation
+   and the table, on high numbers the table only. At exec or spawn, the platform lists the stopped image's kernel
    descriptor numbers so the supervisor can check for survivors. Other commands
    and ordinary kernel descriptors tail-branch to libc. Public `dup2` can bind
    a routed alias below the floor; a pipe read end reserves that kernel number.
@@ -529,9 +531,15 @@ The M1 mechanisms named in the tracker spec are all present:
    `F_DUPFD` reserves its number with a marked, unconnected socket. The kernel
    picks the number, and the mark shows at the next use whether the number was
    closed or taken by a host file. `tests/stand_in_cleanup.rs` makes each step of
-   that reservation fail and counts the sockets left.
+   that reservation fail and counts the sockets left. A new image has no table of
+   its copies yet. The library settles a number without the mark by itself, and asks
+   the supervisor for the table at the first marked number only. That question is a
+   traced call, so a signal handler that makes the first use of such a copy while
+   another call is held ends the run. Its first use of a host number asks nothing.
    The library also replaces `pwrite`, `ftruncate`, the vector calls, the sync
-   calls, `futimes`, `futimens` and `fsetattrlist`.
+   calls, `futimes`, `futimens` and `fsetattrlist`. An `fsetattrlist` that asks for
+   anything but one or both times, or has another option or a wrong buffer size, ends
+   the run and names the call and its descriptor.
    Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies a snapshot
    using positional reads and `mprotect`, without modeling later changes or truncation.
    For plain shared reads the provider opens the resolved host file read-only,
@@ -578,6 +586,7 @@ The M1 mechanisms named in the tracker spec are all present:
     measured, a child's write through its parent's routed descriptor continues
     the parent's write in the store
     (`a_routed_descriptor_survives_a_fork_and_the_child_s_write_reaches_the_store`).
+    One with close-on-fork set is the exception: the child does not have it.
     **"Offsets included" means shared, as POSIX requires: parent and child
     refer to one open file description** (#172). With `seed` written before the
     fork, `child` written by the child through the inherited descriptor and
@@ -1024,7 +1033,8 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
   physical path stand in for a logical one. An invalid descriptor is decoded
   rather than rejected: an absolute path ignores its anchor. Local validation
   uses a typed, path-free descriptor query only to confirm or select among
-  the supervisor's own records; it never supplies logical identity.
+  the supervisor's own records; it never supplies logical identity. Routed runs use
+  the same query to check the reserved number of an `F_DUPFD` copy.
 - **Unmodelled flags are refused, not dropped.** `abi::at_flags` truncates the
   flag register to its `int` and rejects any bit outside the ones the decode
   represents. `renameatx_np` with `RENAME_SWAP`, `RENAME_EXCL` or
@@ -3049,9 +3059,9 @@ partial-progress adapters and task-registration policy tests execute on hosted R
 
 The provider inspects native descriptors only while the owning syscall entry or
 return is stopped. It returns device, inode, birth time and type for directories,
-or classifies a closed or non-directory descriptor. Query failure is distinct
-from a closed number. The supervisor decides provenance; the provider returns no
-pathname. Existing fcntl interposition and syscall decoding are unchanged.
+or classifies a descriptor as closed, as a non-directory, or as the marked socket
+that reserves a routed `F_DUPFD` copy. Query failure is distinct from a closed
+number. The supervisor decides provenance; the provider returns no pathname.
 
 Library calls remain the supported interception boundary. Raw `__vfork` child
 enrollment and `__mac_execve` new-image mediation are existing limits; validating

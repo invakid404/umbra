@@ -100,7 +100,8 @@ In the routed job, Proof 1 defers a failing `userspace_run` exit until after
 the later tests if all required markers are present. A failed build, a failed
 supervisor test or a missing marker stops the step immediately. This includes
 the supervisor marker `routed: bound-before-stub checked=1`.
-Proof 1 also requires the CLI's sequential read, bad buffer and directory
+Proof 1 also requires every case of the append and descriptor check program.
+It requires the CLI's sequential read, bad buffer and directory
 comparisons to pass and print their individual `checked=1` markers.
 The same goes for its `routed_channel_*` cases, which count routed sequential
 reads by the path that answered them and force the orders that could go wrong.
@@ -153,7 +154,9 @@ Strict remote persistence remains refused, and no fencing is qualified.
 a run, a supervised command over it cannot have its file operations serviced by
 rewriting a syscall's path operand, so umbra loads an interposer into the tracee
 and serves `open`, `close`, `lseek`, reads, writes, `ftruncate` and `fsync` on
-routed regular files. An append lands whole at the file's current end. Public `fchmod` sets ordinary permission bits in the run's store
+routed regular files. An append of at least one byte lands whole at the file's
+current end. A sync call needs a run with `Durability::Remote`; any other receipt
+stops the run. Public `fchmod` sets ordinary permission bits in the run's store
 when the run's user owns the file. Copies of a descriptor share the position changed by seek;
 positional reads leave it alone. Plain `MAP_PRIVATE` with `PROT_READ` copies a
 snapshot without modeling later changes or truncation.
@@ -244,7 +247,7 @@ They check the store and journal and preserve the original run error. The
 supervisor tests supply a collection proof; they do not collect a live child.
 
 The [protocol models](spec/README.md) check abstract request and completion
-ordering on hosted CI. They state their fairness assumptions and deliberately
+ordering, and where routed appends land, on hosted CI. They state their fairness assumptions and deliberately
 check missing safeguards; a passing model does not exclude runtime stalls.
 An opt-in callback trace also checks the real paired-control ABI exchange on
 hosted macOS and Linux. Its recorder is absent from ordinary dependency graphs.

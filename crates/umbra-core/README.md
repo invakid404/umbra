@@ -278,10 +278,12 @@ deliberately ABI-independent, so the address has to travel beside the operation.
 `RoutedRequest` carries the four things such an operation needs and its `FsOp`
 cannot: the descriptor to answer an `Open` with, the buffer a `Read` fills, the
 bytes a `Write` persists, and their `WriteExtent`. The extent says whether the
-answer may be short, must be whole, or that a later byte could not be read. `FdState` gained the `offset` those transfers move,
+answer may be short, must be whole, or that a later byte could not be read; a vector
+read also uses `Whole`. `FdState` gained the `offset` those transfers move,
 because `FsOp::Read`/`Write` carry `offset: Option<u64>` where `None` means "at
 the descriptor's current position" -- and without the field there was no position
-to mean.
+to mean. For a write of at least one byte on an append descriptor, `None` means the
+file's current end.
 
 `FsOp::GetDescriptorFlags { fd }` queries the live descriptor table. It carries
 no pathname or memory buffer and changes neither the shared file offset nor the
@@ -345,5 +347,6 @@ framing or the registry timeout. The role request/response remains in
 `PreparedOpen` carries the resolved logical path and optional directory object
 identity in `PreparedAction`. `DescriptorIdentity` carries native device, inode,
 birth time and type, without a pathname. `DescriptorInspection` distinguishes
-a directory, a non-directory descriptor and a closed number; inspection failure
+a directory, a non-directory descriptor, the marked stand-in of a routed copy
+(`Reserved`) and a closed number; inspection failure
 uses the ordinary error channel. These values describe transient runtime state.

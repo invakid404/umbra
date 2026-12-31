@@ -299,9 +299,9 @@ numbers closed and reopen the bytes it wrote to the run's store. Survivor
 cases require the refusal instead. After a public close, an unrelated pipe
 that reuses the reservation handle must not prevent exec.
 
-The `umbra-fix-227-fdflags.c` fixture checks public F_GETFD, unchanged refusal
-commands, close/reuse, fork/exec I/O, and ordered cross-thread close. Build it
-with `clang -arch arm64 -O1 -Wall -Wextra -Werror` and set
+The `umbra-fix-227-fdflags.c` fixture checks public F_GETFD, the commands that
+read or change flags and make copies, close/reuse, fork/exec I/O, and ordered
+cross-thread close. Build it with `clang -arch arm64 -O1 -Wall -Wextra -Werror` and set
 `UMBRA_FIX_227_FDFLAGS_PATH` for the userspace suite.
 
 `umbra-fix-227-native-fcntl.c` compares native, inactive-interposer, routed, and

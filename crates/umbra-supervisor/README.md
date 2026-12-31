@@ -7,6 +7,7 @@ uses `rustix` and `libc` to check long names in a spawn's starting directory
 in local development without interposition and in routed NFS runs. The
 read-only lookup needs a host directory. If the directory exists only in
 the routed store, the walk refuses names longer than 255 bytes.
+`rustix` also asks the kernel, once a program sets it, whether it keeps `FD_CLOFORK`.
 The supervisor also uses `libc` for the open flags on a guarded host copy
 and `tempfile` to stage the bytes before recording intent.
 `umbra-storage-local` and `umbra-journal-file` are dev-dependencies: the
@@ -37,7 +38,8 @@ registry descriptors.
 For a successful sequential read over routed NFS with `darwin-arm64-abi-v1`,
 the supervisor sends only the outcome to `emulate_result` after all writes
 succeed. The bytes are already in the program's buffer. A failed write stops
-before that register request. Positioned reads keep the full answer.
+before that register request. `pread` keeps the full answer; `readv` and `preadv`
+send only the outcome.
 
 Those bytes go through `copyout_read`, which reports where the copy ended. At a
 protected page the read fails with errno 14. The position of the open file
@@ -45,11 +47,12 @@ description, shared by every descriptor that refers to it, then moves to the las
 whole 16 KiB file page copied, and never behind the start, as native's does. The
 move is a routed effect like any other: it is recorded at the entry and applied
 after the failure is observed. An unmapped destination ends the run as before
-(#126). If the task has gone, the call is aborted and the position stays.
+(#126). A vector read also keeps each part it filled whole, and an unmapped part
+answers errno 14 instead. If the task has gone, the call is aborted and the position stays.
 The supervisor cannot tell whether a read's thread was stopped: the platform sends
 the same entry and return events for a read it took from a shared page.
-A successful routed `dup` or `dup2` calls `descriptor_alias_changed` on the
-overlay. Replacing a descriptor can leave its path, object and offset equal
+A successful routed `dup`, `dup2` or `F_DUPFD`, and the drop of a copy that lost its
+mark, call `descriptor_alias_changed` on the overlay. Replacing a descriptor can leave its path, object and offset equal
 even though the next read uses a different open description.
 
 Routed children inherit the directory identity captured at launch or a
@@ -310,7 +313,9 @@ enters namespace failure cleanup; an error after a durable completion record
 cannot erase that record and still suppresses the success callback.
 
 Provider `timeout_ms` must be positive. Renewal is checked at every provider
-boundary and scheduled at half the lease interval, with a 100 ms floor.
+boundary and scheduled at half the lease interval, with a 100 ms floor
+(`umbra_overlay::renewal_interval`). The overlay uses the same interval between the
+storage pieces of one call.
 Configurations are rejected when the provider timeout consumes half the lease
 or the floored interval leaves no timeout headroom before expiry.
 
@@ -489,11 +494,11 @@ process count, and duplicate exits do not count twice.
 **Routed descriptors across fork, spawn, exec and exit.** A routed descriptor's
 position lives in an *open file description* the supervisor owns (`src/ofd.rs`,
 runtime-only like `ProcessTree`, never serialized). Every routed `open` makes a
-new one; a fork child shares every description its parent's routed descriptors
-refer to, so a write by either moves the position the other sees (#172). A
+new one; a fork child shares the description of each routed descriptor it inherits,
+which is all but those marked close-on-fork, so a write by either moves the position the other sees (#172). A
 `posix_spawn` child arrives as a `Child` event for a null descriptor or a
 `SpawnChild` event for the packed protocol, rather than an Exec, so its
-close-on-exec routed descriptors are swept before it runs -- a write on such a
+close-on-exec and close-on-fork routed descriptors are swept before it runs -- a write on such a
 number answers `EBADF` (#189) -- and the rest share their parent's
 descriptions (#190). Exec sweeps close-on-exec descriptors and keeps the
 others' descriptions. Exit closes every descriptor the process held: its
@@ -506,7 +511,9 @@ model, and no backend emits it today.
 
 The description also holds the status flags that `F_GETFL` shows. `F_SETFL` changes
 them for every descriptor that shares it, in every process (#161). `F_SETFD` with
-`FD_CLOFORK` keeps a descriptor out of a fork child and out of a spawned one.
+`FD_CLOFORK` keeps a descriptor out of a fork child and out of a spawned one. A
+kernel that drops this flag (macOS 26 and older, from their source) is asked first,
+and then the flag is dropped here too.
 
 What this is not: the whole of a POSIX open file description. A routed directory's
 enumeration cursor is still kept per process by the overlay (#194), and `O_CLOFORK`
@@ -523,7 +530,7 @@ the routing bit. The library's own `__close_nocancel` releases it the same way.
 A program that calls a close stub without the interposer stops the run before
 partial release. Public `F_SETFD`, `FIOCLEX` and `FIONCLEX` keep the
 close-on-exec bit in the table and on the reservation. Close-on-fork on such an
-alias stops the run, and the refusal names the number and the flag. Exec and
+alias stops the run where the kernel keeps that flag, and the refusal names the number and the flag. Exec and
 plain or packed spawn require every low alias that `dup2` made to be a file
 marked close-on-exec. Before resuming the new image, the supervisor checks its
 kernel descriptors. A failed listing or an open alias number stops the run. A
@@ -803,7 +810,8 @@ does not hide host mounts.
 The experimental macOS packed-spawn path prepares a single-use token bound to
 the run, parent, thread, exec generation, request sequence and immutable plan.
 The supervisor checks actions in caller order: the first unsupported opcode or
-operand in the virtual descriptor table supplies the refusal. Structural and
+refused routed operand supplies the refusal. A copy that `F_DUPFD` made is an
+accepted operand. Structural and
 attribute validation still precede these checks in the platform.
 Routed NFS and local development without interposition accept CHDIR. The supervisor
 looks up the actions in order using a private copy of the parent's directory.
@@ -817,8 +825,9 @@ parent's is uncertain. An abort discards the candidate; a plain child inherits
 both the parent's directory and its verification state.
 
 Before Ready it applies the child's logical inheritance policy, retaining
-shared open file descriptions and pruning close-on-exec descriptors (or all
-logical descriptors for CLOEXEC_DEFAULT). A kernel error consumes the pending
+shared open file descriptions. It drops close-on-fork descriptors, applies the
+actions, then drops close-on-exec ones; with CLOEXEC_DEFAULT it keeps only the
+numbers that an action named. A kernel error consumes the pending
 request without publishing a child. Platform completion still owns caller PID
 delivery, remote allocation release and the stopped execution barrier; see the
 [platform qualification limits](../umbra-platform-macos/README.md).

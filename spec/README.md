@@ -8,8 +8,10 @@ Keep one model per protocol, named for its subject. Every action identifies the
 implementation site it abstracts. Update those mappings whenever code moves.
 Document omitted behavior and fairness assumptions beside the model.
 
-Each model provides a checker and an explicit expectation manifest: as-built
-passes, and each safeguard removed separately violates the named property.
+Each model provides a checker and an explicit expectation manifest: the
+current design passes, and the manifest names the property that a removed safeguard
+violates. The model's README explains each removal that still passes. A model can
+also keep the behavior before a change, with the violation it must show.
 When changing product behavior, include failing-first executable tests and the
 appropriate before/after model configurations. Model success never substitutes
 for exercising the implementation.
