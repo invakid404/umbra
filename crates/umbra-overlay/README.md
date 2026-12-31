@@ -370,11 +370,12 @@ did not change: only `Write` is a journaled mutation. `GetDescriptorFlags`
 also returns an emulated result, but reads only the descriptor table and never
 accesses storage.
 
-Three things a routed operation needs that an ABI-independent `FsOp` cannot
+Four things a routed operation needs that an ABI-independent `FsOp` cannot
 carry travel together in `RoutedRequest`, bound with `set_routed_request` and
 consumed by `resolve` exactly like `set_readlink_buffer`: the descriptor number
-to answer an `Open` with, the tracee buffer a `Read` fills, and the bytes a
-`Write` persists. The caller allocates the descriptor because it owns
+to answer an `Open` with, the tracee buffer a `Read` fills, the bytes a `Write`
+persists, and whether those bytes are the whole call, may be answered short, or
+stop at a byte that cannot be read. The caller allocates the descriptor because it owns
 `ProcessContext::fds`; it reads the resulting binding back with
 `routed_descriptor` after `prepare` and inserts it only on observed success,
 because a creating open has no object identity until `prepare` makes one.
@@ -399,21 +400,55 @@ advances the generation before copy-up, including on abort. No read bytes
 or host descriptor pass from one call to the next. `routed_base_read_work`
 checks the store counts through commit, including short reads and EOF.
 
-Refusals rather than wrong answers, in every case the engine cannot represent:
+How descriptor calls are answered, with a refusal rather than a wrong answer in
+every case the engine cannot represent:
 
 - A descriptor absent from `ProcessContext::fds`, or one opened for the other
   direction, answers `Deny(EBADF)` -- a denial the caller returns to the tracee,
-  not an error that stops the run.
-- A routed `Open` with `O_APPEND` is refused: honouring it needs an atomic
-  append-at-end storage operation, and stat-then-write is right for one writer
-  and silently wrong for two. Unlike the `EBADF` denial above, this refusal is
-  an `UnsupportedCapability` **error** rather than a `Deny`, so it propagates
-  instead of reaching the caller -- the run stops and the tracee receives no
-  errno at all. A bare append to an absent path is a different answer: it never
-  reaches this refusal, because name resolution denies it `ENOENT` first and the
-  run survives -- `O_APPEND` reaches the refusal only when the target exists, or
-  when `O_CREAT` carries it there. Measured in `userspace_run.rs`'s six `_161`
-  cases; see #161.
+  not an error that stops the run. `ftruncate` without write access answers `EINVAL`.
+- A `write` or `writev` of at least one byte on a descriptor with the append flag
+  lands at the size read in the same call (#161). No second writer of the run can
+  come between: the supervisor admits no other routed call until this one has its
+  exit. The position becomes the end of the write. A write of zero bytes leaves the
+  position where it is. A positioned write uses its own offset, also with the append
+  flag, and keeps the position. `spec/routed-append` models appends of two and three
+  processes.
+- An open with the append flag but without write access, creation or truncation
+  changes nothing. It is served as a read, also while the file is mapped shared.
+- A write whose buffer cannot be read to its end answers `EFAULT` where natively no
+  byte lands. A `pwrite` that starts past the end then still grows the file to its
+  offset, and that growth has its own `Truncate` record. Where natively some bytes
+  land, their number depends on the kernel's copy steps, and the call stops the run
+  with a refusal that names the call, its offset, the file's size and the readable
+  bytes. A plain `write` keeps answering `EFAULT`.
+- `Sync` answers success only for a `Remote` receipt of the whole of this run, in
+  this epoch. Any other receipt, or a failed flush, stops the run. It never answers
+  `EBADF` for a live descriptor.
+- `SetDescriptorTimes` names no path. Like a write and an `Ftruncate`, it finds the
+  file by the name it was opened with. After an unlink and a new file under that name,
+  the old descriptor therefore reaches the new file, where natively it keeps the old
+  one (#459). It was measured at this crate's boundary for an append and a times call,
+  by a test that is not in the tree; for `Ftruncate` it follows from the source. No
+  live run has shown it. A caller that
+  does not own the file gets `EPERM`. A store that cannot set times stops the run with
+  a refusal that says so. When a call by descriptor or by path leaves the
+  modification time out and has to copy the host's file first, the copy gets the
+  host file's modification time.
+- **Access times are not reported (#676).** `BlobStat` has one time, the modification
+  time, so `fstat` shows it as the access time too. A set access time still reaches
+  the store. For the same reason a call that sets only the modification time of a file
+  that only the host has cannot keep the host's access time: the copy has the time of
+  the copying, and `fstat` shows the modification time. The call forms are `utimensat`
+  and `futimens` with `UTIME_OMIT` for the access time, and `setattrlistat` and
+  `fsetattrlist` with the modification time alone. `futimes` always sets both times.
+  `utimes`, and `setattrlist` with a path, are not served: they answer `EPERM` and
+  change nothing.
+- One call can need many storage pieces: a vector read, a whole write, a copy-up and
+  the change that follows it. Before each further piece the engine checks whether the
+  lease is due for renewal, at the supervisor's own interval (`renewal_interval`: half
+  the lease, at least 100 ms), and renews it only then. If that fails, no further
+  piece is sent and the run ends. Creating the copy and its folders is not counted
+  as a piece: no check comes between that and the first write.
 - A routed `Open` of a *writable* directory is refused: the descriptor could not
   keep the contract it would be handing out. A **read-only** directory open is
   served -- `getattrlistbulk` and `getdirentries64` use the merged view, with
@@ -1032,7 +1067,7 @@ alone and so still ends the run on a link loop.
 Tracee-visible errnos are produced at the refusal site instead, as
 `Ok(ResolvedAction::Deny(Errno(N)))` — the dominant idiom inside
 `Overlay::resolve`: `Errno(62)` for the `O_NOFOLLOW` symlink leaf at
-the open check, and `Errno(45)` for unsupported timestamps and routed rewrites. An
+the open check, and `Errno(45)` for unsupported timestamps by path and routed rewrites. An
 existence check (`F_OK`) on an object in a routed run's store is not refused: the walk
 found the object, so the answer is 0. Of `resolve`'s two
 outcomes only a `Deny` reaches `deny_to_tracee` and resumes the tracee; an `Err`

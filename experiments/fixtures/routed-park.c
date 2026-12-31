@@ -245,6 +245,9 @@ static void h_handler(int sig, siginfo_t *info, void *ctx) {
         if (write(h_pipe[1], "!", 1) != 1) h_status = 41;
     } else if (h_is("close") || h_is("socket") || h_is("wait_owner")) {
         if (close(h_victim[1])) h_status = 42;
+    } else if (h_is("wait_owner_write")) {
+        // The program's first calls on these numbers, all on host files.
+        if (write(h_pipe[1], "!", 1) != 1 || fcntl(h_pipe[1], F_GETFL) < 0) h_status = 50;
     } else if (h_is("wait_owner_wait")) {
         h_polled = waitpid(h_live, NULL, WNOHANG);
     } else if (h_is("wait")) {
@@ -322,7 +325,7 @@ static void handler_case(const char *mode, const char *name, const char *file) {
     h_action = action;
     h_native = !strcmp(mode, "native");
     int gate = !strncmp(position, "gate", 4), err = strstr(position, "_err") != NULL;
-    int free_ = !strcmp(position, "free"), wait_owner = h_is("wait_owner") || h_is("wait_owner_wait");
+    int free_ = !strcmp(position, "free"), wait_owner = !strncmp(h_action, "wait_owner", 10);
     snprintf(h_before, sizeof h_before, "routed: handler case=%s before\n", name);
     snprintf(h_after, sizeof h_after, "routed: handler case=%s after\n", name);
     snprintf(h_repeat, sizeof h_repeat, "routed: handler case=%s repeat\n", name);
@@ -425,7 +428,7 @@ static void handler_case(const char *mode, const char *name, const char *file) {
         CHECK(fcntl(h_target, F_GETFD) == -1 && errno == EBADF);
     }
     char b[4] = {0};
-    if (h_is("write")) CHECK(read(h_pipe[0], b, 2) == 1 && b[0] == '!');
+    if (h_is("write") || h_is("wait_owner_write")) CHECK(read(h_pipe[0], b, 2) == 1 && b[0] == '!');
     if (h_is("close") || h_is("socket") || h_is("wait_owner")) CHECK(close(h_victim[1]) == -1 && errno == EBADF);
     if (h_is("socket")) CHECK(!close(sv[0]) && !close(sv[1]));
     if (h_is("io")) {
@@ -727,8 +730,10 @@ static void selection(const char *name, const char *file, int native) {
 // with flags 0x30, #597); the parent then stats the same file
 // (without following links for `_parent_nofollow`), or with `_free` only asks
 // an open descriptor for its path, or with `_close` closes that descriptor
-// through the close stub (6), or with `_close_nocancel` through
-// `__close_nocancel` (399), neither through the interposer; with
+// through the close stub (6) directly, or with `_close_nocancel` through
+// `__close_nocancel`. Umbra's library replaces that name, and passes the high
+// number used here on to the traced stub (399). So both cases still show a
+// parent stopped at a close stub's entry before the child gets its answer; with
 // `_getdirentries` reads the open directory through the traced
 // `__getdirentries64` (344); with `_read` reads the open file through the
 // interposer's read; with `_release` closes it through the interposer's
@@ -738,10 +743,13 @@ static void selection(const char *name, const char *file, int native) {
 // returns; then one reap and the ECHILD after it, for comparison with native.
 // libsystem_kernel's own `close`: the stub (`movz x16, #6; svc #0x80`) that
 // dladdr, which is not interposed, names `close`. Under the tracer either
-// word may hold a breakpoint (`brk`) instead.
+// word may hold a breakpoint (`brk`) instead. The search needs the library's
+// base, so it looks up `__getdirentries64`, a name there that Umbra does not
+// replace: dlsym answers a replaced name, such as `__close_nocancel`, with
+// Umbra's own library, which has no such stub.
 static int (*close_stub(void))(int) {
     Dl_info info;
-    CHECK(dladdr(dlsym(RTLD_DEFAULT, "__close_nocancel"), &info));
+    CHECK(dladdr(dlsym(RTLD_DEFAULT, "__getdirentries64"), &info));
     const struct mach_header_64 *header = info.dli_fbase;
     const struct load_command *command = (const void *)(header + 1);
     uint64_t text = 0;
@@ -830,8 +838,9 @@ static void stat_order(const char *c, const char *dest) {
                 rc == 5 && !memcmp(buf, "seed\n", 5));
         CHECK(rc == 5);
     } else if (close_case) {
-        // Straight to the stub the platform traces, not the interposer's
-        // `close`: dlsym answers `close` with the interposer's.
+        // `close` goes straight to the stub the platform traces: dlsym answers
+        // `close` with the interposer's. It does so for `__close_nocancel` too,
+        // which passes this high number on to its traced stub.
         int (*stub)(int) = nocancel ? (int (*)(int))dlsym(RTLD_DEFAULT, "__close_nocancel")
                                     : close_stub();
         CHECK(stub);

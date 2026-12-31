@@ -243,7 +243,9 @@ move and never *where*. Only the ABI can read an address out of a register set,
 so `SyscallAbi::io_buffer` reports it beside the decoded operation rather than
 inside it, and the two must agree about the byte count -- a disagreement would
 write past the binding. It takes no `TraceMemory`, because the address is in the
-registers the caller already holds.
+registers the caller already holds. Writes through the interposer and vector calls are
+the exception: the supervisor reads their address or part list from the reserved
+call's registers.
 
 Its default answers `None`, which is correct for every path operation and for a
 backend that services no data transfer. A consumer needing a buffer and getting
@@ -314,7 +316,11 @@ pread requests use opcodes 9 and 10. Only pread has an output buffer; its
 fourth argument is the explicit signed file offset. The supervisor handles
 logical descriptor paths, shared or writable mapping requests, `dup` and
 `dup2` with opcodes 11 through 14. A routed `dup2` targeting a number below
-the fence reserves that kernel slot and adds a process-local binding.
+the fence reserves that kernel slot and adds a process-local binding. Opcodes 17
+through 28 carry the other descriptor calls: positional and vector transfers,
+`ftruncate`, status flags, `F_DUPFD`, syncs, times and the table of low numbers
+that a new image asks for. A vector call names its part list, and the
+supervisor reads the list and the parts.
 For a plain shared read, `TraceBackend::map_host` takes the stopped task and
 `HostMapping` (resolved path, object, size and range). The provider must
 check the binding and return a shared address without giving the task a
@@ -337,5 +343,6 @@ forwards this typed result and rejects an unexpected response variant. Logical
 provenance and agreement between records remain supervisor responsibilities.
 
 `TraceControl::kernel_descriptors` lists the kernel descriptor numbers in a
-stopped image. The supervisor uses the list to check that marked low aliases
-closed at exec or spawn. A failed query cannot establish that they closed.
+stopped image. The supervisor uses the list to check that low `dup2` aliases
+closed at exec or spawn, and to drop an `F_DUPFD` copy whose number the new image does
+not have. A failed query stops the run.

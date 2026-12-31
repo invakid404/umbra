@@ -80,21 +80,11 @@
 //     that looks like a right one. An assertion on it would pin the kernel
 //     rather than umbra, so every metadata read below comes from a descriptor.
 //     That is also what codex's own core does (`no_follow/unix.rs:107,135`).
-//   * `File::set_len`. It is `ftruncate`(201), which answers EBADF on a virtual
-//     descriptor -- but NOT because anything in umbra refuses it, which is what
-//     this note used to say. There is no "interposer's refused
-//     descriptor-relative set": the interposer routes selected calls, and
-//     `ftruncate` is in neither that set nor `abi::TRACED_STUBS`. So the call is
-//     kernel-bare -- it reaches the kernel untouched, and the EBADF is the
-//     KERNEL's, for a descriptor above the `RLIMIT_NOFILE` fence umbra allocates
-//     above. Same observable errno, different mechanism, and the mechanism is
-//     what a reader needs in order to predict the next call's disposition.
-//     Codex's no-follow write path uses it, so leg v is *not* a literal
-//     transcription: it reaches truncation through an `O_TRUNC` open instead.
-//   * `fs::read_dir`, `sync_all`/`fsync`, `fs::copy`, `fs::canonicalize`,
-//     threads. The first is unclaimed by the interposer and has its own
-//     fixture; the second is absent from codex's surface entirely *and*
-//     refused; the rest reach calls outside the routed set for no coverage.
+//   * `File::set_len` and `sync_all`. They have their own cases in
+//     `umbra-userspace-descriptorstd.rs`. Leg v reaches truncation through an
+//     `O_TRUNC` open instead.
+//   * `fs::read_dir`, `fs::copy`, `fs::canonicalize`, threads. The first has its
+//     own fixture; the rest would add no coverage here.
 //
 // Exit codes are this program's own and are kept clear of
 // `umbra-userspace-edges.c`'s 70-87, so a status is never ambiguous between the

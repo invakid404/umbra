@@ -390,6 +390,22 @@ pub struct Supervisor {
     /// an open that the exit reported failed, and a position advanced there would
     /// move for a write that did not happen.
     routed: BTreeMap<ThreadId, RoutedEffect>,
+    /// Native open bits of the call being resolved.
+    open_bits: u32,
+    /// Bytes read for the write being resolved, and its last whole part on a fault.
+    gathered: Option<(Vec<u8>, Option<u64>)>,
+    /// The address and size of each part of the vector read being resolved.
+    scattered: Option<Vec<(u64, u64)>>,
+    /// Copies made by `F_DUPFD`. A new image takes them over.
+    carried: std::collections::BTreeSet<(TaskId, umbra_core::TracedFd)>,
+    /// Descriptors with the close-on-fork flag.
+    unforked: std::collections::BTreeSet<(TaskId, umbra_core::TracedFd)>,
+    /// Whether this kernel keeps the close-on-fork flag, once a program sets it.
+    keeps_close_on_fork: Option<bool>,
+    /// Numbers that held an F_DUPFD copy which this process closed.
+    retired: std::collections::BTreeSet<(TaskId, umbra_core::TracedFd)>,
+    /// A write that answers EFAULT although this many bytes landed.
+    landed: Option<(ThreadId, u64)>,
     /// The open file descriptions routed descriptors refer to, shared by every
     /// process that inherited one. Runtime-only, like [`ProcessTree`]; see `ofd`.
     ofds: crate::ofd::OfdTable,
@@ -421,8 +437,11 @@ enum RoutedEffect {
     Advanced(umbra_core::TracedFd),
     /// A routed sequential `read` failed with errno 14 after this many bytes
     /// reached the caller: move the position as the native call does.
-    Faulted(umbra_core::TracedFd, u64),
+    /// The last count is the parts of a vector read that were filled whole.
+    Faulted(umbra_core::TracedFd, u64, u64),
     Sought(umbra_core::TracedFd),
+    /// A routed append write landed: the position is the end it left.
+    Ended(umbra_core::TracedFd, u64),
     /// A routed `close` succeeded: release the binding.
     Closed(umbra_core::TracedFd),
     /// A routed `fchdir` succeeded: move the logical working directory to the
@@ -544,6 +563,14 @@ impl Supervisor {
             filesystem_queries: Default::default(),
             spawns: Default::default(),
             routed: BTreeMap::new(),
+            open_bits: 0,
+            gathered: None,
+            scattered: None,
+            carried: std::collections::BTreeSet::new(),
+            unforked: std::collections::BTreeSet::new(),
+            keeps_close_on_fork: None,
+            retired: std::collections::BTreeSet::new(),
+            landed: None,
             ofds: Default::default(),
             directory: crate::directory::DirectoryBuffer::default(),
             poisoned: false,

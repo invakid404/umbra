@@ -26,6 +26,8 @@ pub enum DescriptorInspection {
     Directory(DescriptorIdentity),
     /// An open descriptor that cannot anchor a relative path.
     NonDirectory,
+    /// The library's marked stand-in for a routed copy.
+    Reserved,
     /// The descriptor number is not open.
     Closed,
 }

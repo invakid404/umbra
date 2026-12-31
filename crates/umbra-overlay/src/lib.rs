@@ -333,6 +333,14 @@ pub trait NamespaceSession: NamespaceResolver {
             "provider does not support userspace-routed operations",
         ))
     }
+    /// The position after an append write, when the pending call is one.
+    fn routed_end(&self) -> Option<u64> {
+        None
+    }
+    /// The most bytes of one short write.
+    fn routed_bound(&self) -> Result<u64> {
+        Ok(umbra_core::MAX_IO_BYTES as u64)
+    }
     /// Inject native stat layout and the current syscall's output-buffer binding.
     fn set_stat_encoder(&mut self, _encoder: Box<dyn StatEncoder>) -> Result<()> {
         Err(umbra_core::UmbraError::new(
@@ -525,6 +533,16 @@ pub fn standard_namespace(
 const _: Option<&dyn NamespaceResolver> = None;
 const _: Option<&dyn NamespaceSession> = None;
 
+/// Avoid a renewal round-trip on every fast provider boundary.
+pub const MIN_RENEWAL_MILLIS: u64 = 100;
+
+/// How long after a renewal the writer lease is renewed again: half the lease,
+/// but not less than the minimum. The supervisor's steps and the storage pieces of
+/// one call use the same interval.
+pub fn renewal_interval(lease_millis: u64) -> std::time::Duration {
+    std::time::Duration::from_millis((lease_millis / 2).max(MIN_RENEWAL_MILLIS))
+}
+
 /// Policy dispatch, not an executable action or proof of descriptor provenance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dispatch {
@@ -597,6 +615,7 @@ pub fn dispatch(operation: &FsOp) -> Dispatch {
         | FsOp::Seek { .. } | FsOp::GetCwd
         | FsOp::Close { .. }
         | FsOp::Dup { .. }
+        | FsOp::SetDescriptorTimes { .. }
         | FsOp::Sync { .. } => Dispatch::ProcessState,
     }
 }

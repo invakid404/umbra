@@ -124,6 +124,16 @@ and read on a new file and a copied file. `umbra-userspace-descriptorstd.rs`
 uses Rust `File::set_permissions`. The routed tests check the mode and bytes
 through a separate NFS connection, the host file and the special-bit refusal.
 
+## Routed appends and descriptor calls
+
+`umbra-routed-append.c` takes a case name and a folder and prints one line per
+call: its answer, the errno and the position after it. Overlapping processes wait
+for each other over pipes. `umbra-routed-append.expected` holds the native lines of
+all 171 cases and names each one that a routed run answers in its own way. The
+`routed_append_*` tests compare a routed run with it and read the stored file
+through a separate NFS connection. Five cases on file times also read the stored
+times inside the fixture's container and need `UMBRA_NFS_FIXTURE_CONTAINER`.
+
 ## Rank-12 publication fixtures
 
 The build/smoke instructions and command table above describe `umbra-test-child`.
@@ -290,9 +300,9 @@ numbers closed and reopen the bytes it wrote to the run's store. Survivor
 cases require the refusal instead. After a public close, an unrelated pipe
 that reuses the reservation handle must not prevent exec.
 
-The `umbra-fix-227-fdflags.c` fixture checks public F_GETFD, unchanged refusal
-commands, close/reuse, fork/exec I/O, and ordered cross-thread close. Build it
-with `clang -arch arm64 -O1 -Wall -Wextra -Werror` and set
+The `umbra-fix-227-fdflags.c` fixture checks public F_GETFD, the commands that
+read or change flags and make copies, close/reuse, fork/exec I/O, and ordered
+cross-thread close. Build it with `clang -arch arm64 -O1 -Wall -Wextra -Werror` and set
 `UMBRA_FIX_227_FDFLAGS_PATH` for the userspace suite.
 
 `umbra-fix-227-native-fcntl.c` compares native, inactive-interposer, routed, and

@@ -1010,6 +1010,7 @@ mod unix {
         JournalOpenRequest, JournalWriterAuthority, OpenRunIntent, OpenRunRequest, PhysicalPath,
         RequestContext, StorageAnchor, StoragePath, StoragePolicy, TakeoverPolicy,
     };
+    use umbra_overlay::{renewal_interval, MIN_RENEWAL_MILLIS};
     use umbra_overlay::{standard_namespace, SessionConfig};
     use umbra_storage::Storage;
     use uuid::Uuid;
@@ -2082,13 +2083,6 @@ mod unix {
             tree_terminated,
         });
         with_cleanup(primary, cleanup)
-    }
-
-    /// Avoid a renewal round-trip on every fast provider boundary.
-    const MIN_RENEWAL_MILLIS: u64 = 100;
-
-    fn renewal_interval(lease_millis: u64) -> Duration {
-        Duration::from_millis((lease_millis / 2).max(MIN_RENEWAL_MILLIS))
     }
 
     /// Each provider boundary services renewal; retain timeout headroom even

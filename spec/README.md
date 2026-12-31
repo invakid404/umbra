@@ -8,8 +8,10 @@ Keep one model per protocol, named for its subject. Every action identifies the
 implementation site it abstracts. Update those mappings whenever code moves.
 Document omitted behavior and fairness assumptions beside the model.
 
-Each model provides a checker and an explicit expectation manifest: as-built
-passes, and each safeguard removed separately violates the named property.
+Each model provides a checker and an explicit expectation manifest: the
+current design passes, and the manifest names the property that a removed safeguard
+violates. The model's README explains each removal that still passes. A model can
+also keep the behavior before a change, with the violation it must show.
 When changing product behavior, include failing-first executable tests and the
 appropriate before/after model configurations. Model success never substitutes
 for exercising the implementation.
@@ -30,8 +32,9 @@ hold proof, ordinary routed C12 cases, transport timeout/framing tests, ABI
 callback tests, and existing managed collection tests. The capture proof tests
 the diagnostic instrument; it is not a reproduction of the historical stall.
 
-Current models: [routed requests and completion](routed-request/README.md), and
-[parked waits and signal calls](park-signals/README.md).
+Current models: [routed requests and completion](routed-request/README.md),
+[parked waits and signal calls](park-signals/README.md), and
+[routed appends](routed-append/README.md).
 
 Before TLC starts, the checker rejects configuration files without manifest rows, rows without configuration files, and duplicate rows.
 

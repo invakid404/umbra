@@ -1,0 +1,99 @@
+{
+  "model": "routed-append",
+  "mapping": "spec/routed-append/RoutedAppend.tla",
+  "source_files": [
+    "crates/umbra-overlay/src/engine.rs",
+    "crates/umbra-storage-nfs-userspace/src/authority/admission.rs",
+    "crates/umbra-storage-nfs-userspace/src/crud.rs",
+    "crates/umbra-storage-nfs-userspace/src/journal.rs",
+    "crates/umbra-supervisor/src/events.rs"
+  ],
+  "observable": [],
+  "internal": [
+    "routed-append.Open",
+    "routed-append.Enter",
+    "routed-append.Resolve",
+    "routed-append.Put",
+    "routed-append.LoseReply",
+    "routed-append.Recover",
+    "routed-append.Descriptor",
+    "routed-append.Answer",
+    "routed-append.OutsideWrite",
+    "routed-append.Stop",
+    "routed-append.NextRun"
+  ],
+  "actions": [
+    "routed-append.Open",
+    "routed-append.Enter",
+    "routed-append.Resolve",
+    "routed-append.Put",
+    "routed-append.LoseReply",
+    "routed-append.Recover",
+    "routed-append.Descriptor",
+    "routed-append.Answer",
+    "routed-append.OutsideWrite",
+    "routed-append.Stop",
+    "routed-append.NextRun"
+  ],
+  "sites": [],
+  "functions": {
+    "Open": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "resolve_operation"
+      ]
+    },
+    "Enter": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "syscall_entry",
+        "admit_during_routed_effect"
+      ]
+    },
+    "Resolve": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "resolve_routed_write"
+      ]
+    },
+    "Put": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "prepare"
+      ]
+    },
+    "LoseReply": {
+      "crates/umbra-storage-nfs-userspace/src/crud.rs": [
+        "write"
+      ]
+    },
+    "Recover": {
+      "crates/umbra-storage-nfs-userspace/src/journal.rs": [
+        "recover"
+      ]
+    },
+    "Descriptor": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "syscall_entry",
+        "descriptor_success"
+      ]
+    },
+    "Answer": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "syscall_exit",
+        "apply_routed_effect"
+      ]
+    },
+    "OutsideWrite": {
+      "crates/umbra-storage-nfs-userspace/src/authority/admission.rs": [
+        "acquire"
+      ]
+    },
+    "Stop": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "prepare"
+      ]
+    },
+    "NextRun": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "reconcilable_on_reopen"
+      ]
+    }
+  }
+}

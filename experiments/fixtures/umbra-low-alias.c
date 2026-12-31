@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 extern char **environ;
-extern int rawfcntl(int, int, ...) __asm__("_fcntl$NOCANCEL");
+extern int rawfcntl(int, int, ...) __asm__("___fcntl");
 #define OK(x) do { if (!(x)) { dprintf(2, "routed: failure line=%d errno=%d\n", __LINE__, errno); return 77; } } while (0)
 #define IS(x) (!strcmp(mode, x))
 

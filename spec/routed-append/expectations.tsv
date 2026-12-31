@@ -1,0 +1,31 @@
+append-open-only	0	Model checking completed. No error has been found.
+append-writes	0	Model checking completed. No error has been found.
+append-copied	0	Model checking completed. No error has been found.
+append-three	0	Model checking completed. No error has been found.
+append-large	0	Model checking completed. No error has been found.
+append-mixed	0	Model checking completed. No error has been found.
+append-edges	0	Model checking completed. No error has been found.
+append-edges-copied	0	Model checking completed. No error has been found.
+append-flags	0	Model checking completed. No error has been found.
+append-lost	0	Model checking completed. No error has been found.
+append-stopped	0	Model checking completed. No error has been found.
+append-stopped-lost	0	Model checking completed. No error has been found.
+as-built	12	Invariant NoAppendRefusal is violated.
+as-built-open-only	12	Invariant NoAppendRefusal is violated.
+as-built-setfl	12	Invariant AsNative is violated.
+no-one-run	12	Invariant AsNative is violated.
+stat-then-write	12	Invariant AsNative is violated.
+exit-keeps-interval	13	Temporal properties were violated.
+size-from-open	12	Invariant AsNative is violated.
+at-position	12	Invariant AsNative is violated.
+position-adds	12	Invariant AsNative is violated.
+flag-per-descriptor	12	Invariant AsNative is violated.
+pwrite-at-end	12	Invariant AsNative is violated.
+zero-moves	12	Invariant AsNative is violated.
+short-answer	12	Invariant AsNative is violated.
+stop-says-whole	12	Invariant AsNative is violated.
+next-run-resends	12	Invariant PrefixOnly is violated.
+lost-offset-only	0	Model checking completed. No error has been found.
+lost-look-only	0	Model checking completed. No error has been found.
+compare-then-write	12	Invariant OnlyNeeded is violated.
+end-chosen-by-store	12	Invariant AsNative is violated.

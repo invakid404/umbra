@@ -15,8 +15,8 @@
 //
 // **It uses `fts`, deliberately, and that is the point of the fixture.** `ls`
 // issues no directory syscall of its own: every one comes from `fts` inside
-// `libsystem_c.dylib`, which is why interposing cannot reach them and why umbra
-// has to breakpoint the libc stubs. Calling `getattrlistbulk` directly here
+// `libsystem_c.dylib`, under names that umbra's library does not replace, so umbra
+// breakpoints the libc stubs. Calling `getattrlistbulk` directly here
 // would test umbra's encoder against umbra's own idea of the format. Going
 // through `fts` tests it against Apple's consumer of that format -- the same
 // code, in the same library, that `/bin/ls` runs.

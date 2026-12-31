@@ -8,26 +8,27 @@
 //! the parent's next write landed where its own last write ended (#172, #190).
 //!
 //! This table is what the processes share. It is runtime-only, like
-//! `ProcessTree`, and holds the position and shared lock state, both of
-//! which can change after open. Every other per-OFD field (`object`, `logical_path`,
-//! `directory`, file status flags) is fixed at the open, because no routed operation
-//! rewrites it and `F_SETFL` is not routed. Those fields can therefore stay
-//! copied in each process's [`umbra_core::FdState`] view without any observable
-//! difference. The views' `offset` is kept equal to the position by the
-//! supervisor, which writes every advance through to every bound view.
+//! `ProcessTree`, and holds the position, the shared lock state and the status
+//! flags, all of which can change after open. Every other per-OFD field (`object`,
+//! `logical_path`, `directory`, the access mode) is fixed at the open, because no
+//! routed operation rewrites it. Those fields can therefore stay copied in each
+//! process's [`umbra_core::FdState`] view without any observable difference. The
+//! views' `offset` and `append` are kept equal to the description's by the
+//! supervisor, which writes every change through to every bound view.
 //!
 //! The table changes only where the supervisor applies an *observed* outcome,
 //! which is the rule `FdState::offset` states, and only while no other routed
 //! operation is in flight (`Supervisor::admit_during_routed_effect`).
 //!
 //! **What this shares, and what it does not.** It shares the regular-file
-//! position. It is not the whole of a POSIX open file description:
+//! position and the status flags. It is not the whole of a POSIX open file
+//! description:
 //! - a routed directory's enumeration cursor is still kept per process by the
 //!   overlay. Within a process duplicates share it, including EOF (#194);
-//! - `O_CLOFORK` is not decoded, so a close-on-fork routed descriptor is still
-//!   inherited (#195);
-//! - public `dup` and `dup2` share the description, with a separate
-//!   close-on-exec bit. The fcntl duplication commands are not served.
+//! - `O_CLOFORK` in an open is not decoded, so such a descriptor is still
+//!   inherited (#195). `F_SETFD` with `FD_CLOFORK` is served;
+//! - `dup`, `dup2` and the fcntl duplication commands share the description,
+//!   with separate close-on-exec and close-on-fork flags.
 use std::collections::{BTreeMap, BTreeSet};
 
 use umbra_core::{ObjectId, OperationId, TaskId, TracedFd};
@@ -146,6 +147,8 @@ struct Ofd {
     origin: ObjectId,
     creation: Option<OperationId>,
     locked: bool,
+    /// What F_GETFL shows besides the access mode.
+    status: u32,
     /// Bytes from the start of the object, advanced by observed transfers.
     position: u64,
     /// Every descriptor that refers to this description. The last one released
@@ -244,6 +247,7 @@ impl OfdTable {
                 origin,
                 creation,
                 locked: false,
+                status: 0,
                 position,
                 references: BTreeSet::from([binding]),
             },
@@ -338,6 +342,29 @@ impl OfdTable {
             .expect("a binding names a live description");
         ofd.position = update(ofd.position);
         Ok((ofd.position, ofd.references.iter().copied().collect()))
+    }
+
+    /// Change the status bits; every descriptor of the description is returned.
+    pub(crate) fn status(
+        &mut self,
+        binding: Binding,
+        change: impl FnOnce(u32) -> u32,
+    ) -> Result<(u32, Vec<Binding>), &'static str> {
+        let id = self
+            .bindings
+            .get(&binding)
+            .ok_or("a status change names no open file description")?;
+        let ofd = self
+            .ofds
+            .get_mut(id)
+            .expect("a binding names a live description");
+        ofd.status = change(ofd.status);
+        Ok((ofd.status, ofd.references.iter().copied().collect()))
+    }
+
+    /// Whether two descriptors name one open file description.
+    pub(crate) fn same(&self, one: Binding, other: Binding) -> bool {
+        self.bindings.contains_key(&one) && self.bindings.get(&one) == self.bindings.get(&other)
     }
 
     #[cfg(test)]

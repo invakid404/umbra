@@ -642,6 +642,15 @@ pub enum FsOp {
         /// Flags.
         flags: ChownFlags,
     },
+    /// Set the times of the file a descriptor names. Never a path.
+    SetDescriptorTimes {
+        /// Fd.
+        fd: TracedFd,
+        /// Access time.
+        accessed_nanos: Option<i128>,
+        /// Modification time.
+        modified_nanos: Option<i128>,
+    },
     /// Sync.
     Sync {
         /// Fd.
@@ -978,6 +987,24 @@ pub struct IoBuffer {
     pub length: u32,
 }
 
+/// How much of a routed write its bytes are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WriteExtent {
+    /// At most one storage transfer; the answer may be short.
+    #[default]
+    Short,
+    /// The whole call.
+    Whole,
+    /// A later byte could not be read. The bytes are those before it, and this
+    /// many of them are in whole parts of the call.
+    Faulted {
+        /// Bytes in whole parts.
+        parts: u64,
+        /// The call was `writev` or `pwritev`.
+        vector: bool,
+    },
+}
+
 /// The runtime details a *routed* operation needs and its [`FsOp`] cannot carry.
 ///
 /// A routed operation is one umbra services itself, through the run's storage,
@@ -1013,6 +1040,9 @@ pub struct RoutedRequest {
     /// per-run I/O bound is smaller happens *after* that check, inside the
     /// namespace, and is what makes the answer a POSIX-legal short write.
     pub write_bytes: Option<RoutedInput<Vec<u8>>>,
+    /// How much of the call `write_bytes` holds.
+    #[serde(default)]
+    pub write_extent: WriteExtent,
 }
 
 /// One routing input, or the errno POSIX gives when the caller cannot supply it.
@@ -1231,21 +1261,23 @@ pub struct LaunchPolicy {
     /// `exec`.
     ///
     /// The kernel limit is visible through `getrlimit` and `sysconf(_SC_OPEN_MAX)`.
-    /// Exhausting kernel slots gives `EMFILE`. Kernel calls such as `pwrite` or
-    /// `fsync` on high routed numbers get `EBADF`: no kernel object exists there.
+    /// Exhausting kernel slots gives `EMFILE`. A kernel call on a high routed
+    /// number gets `EBADF`: no kernel object exists there.
     ///
-    /// Public `dup` and `dup2` share the open description, clear close-on-exec
-    /// on the new descriptor and leave a live self-duplication unchanged.
-    /// On routed regular files `lseek` sets the shared offset; `pread` leaves
+    /// Public `dup`, `dup2` and `fcntl(F_DUPFD)` share the open description,
+    /// clear close-on-exec on the new descriptor and leave a live
+    /// self-duplication unchanged. On routed regular files `lseek` sets the shared offset; `pread` leaves
     /// it alone. Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies
     /// a snapshot. Later changes and truncation are not modeled. Shared or
     /// writable file mappings stop the run.
     ///
-    /// Public `fcntl` serves descriptor-local `F_GETFD`, the recorded logical
-    /// path for `F_GETPATH` and an unlocked `F_GETLK` result because routed
-    /// record locks cannot be acquired. No fcntl kernel stub is breakpointed.
+    /// Public `fcntl` serves the descriptor and status flags, copies, syncs,
+    /// the recorded logical path for `F_GETPATH` and an unlocked `F_GETLK`
+    /// result because routed record locks cannot be acquired. No fcntl kernel
+    /// stub is breakpointed.
     ///
-    /// Libsystem's own calls can bypass dyld interposition. `fstat` is
+    /// Libsystem's own calls reach the interposer where it replaces the name
+    /// they use, as for `__write_nocancel`. `fstat` is
     /// served: `fstat`(339) and `__fstat`(189) are breakpointed libc stubs,
     /// resolved against the descriptor's logical object and encoded back into
     /// the tracee. `fchdir`(13),

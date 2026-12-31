@@ -176,8 +176,9 @@ It adds no default production logging. Provider-loss limitations in #198 and
 The bounded packed-descriptor path admits kernel-only CLOSE, DUP2 and INHERIT
 file actions, plus initialized default attributes, SETSIGDEF, SETSIGMASK and
 CLOEXEC_DEFAULT. The supervisor authorizes each immutable plan against the
-parent's logical descriptor table. Actions touching virtual descriptors, OPEN,
-FCHDIR, FILEPORT_DUP2, RESETIDS and other unadmitted extensions fail closed.
+parent's logical descriptor table. CLOSE, INHERIT and DUP2 may name a low copy
+that `F_DUPFD` made; the child's table then follows the kernel's order. Actions
+touching any other routed descriptor (a high number or a `dup2` alias), OPEN, FCHDIR, FILEPORT_DUP2, RESETIDS and other unadmitted extensions fail closed.
 
 In routed runs and local development without interposition, SETPGROUP passes the requested
 process group to the kernel at spawn. Zero starts a group led by the child;
@@ -256,7 +257,7 @@ pending local operation). There is no retry or fallback to the caller's path.
 
 After structural and attribute validation, unsupported opcodes retain their
 positions in the captured plan. The supervisor selects the first unsupported
-opcode or virtual operand in caller order; the platform independently rejects
+opcode or refused routed operand (any but an `F_DUPFD` copy) in caller order; the platform independently rejects
 unsupported actions before allocation or kernel execution.
 
 Admission is an exact layout contract, not a version range. The current row
@@ -514,16 +515,39 @@ The M1 mechanisms named in the tracker spec are all present:
    `Session::arm_interposer`, which writes its 40-byte `__DATA,__umbra_arm` control
    block (magic, floor, slot page, bell page, process id; the slot page stays zero
    without a read channel) after `install_image` has breakpointed its traps — it has no constructor and
-   reads no environment. Its public `fcntl` shim selects `F_GETFD`, `F_GETPATH` and
-   `F_GETLK` on armed routed descriptors. On low aliases it also reads the
-   integer argument for `F_SETFD`. Only the close-on-exec bit is supported.
-   This call and `FIOCLEX` and `FIONCLEX` update both the reservation and the
-   table. At exec or spawn, the platform lists the stopped image's kernel
+   reads no environment. Its public `fcntl` shim serves descriptor and status flags,
+   `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_FULLFSYNC`, `F_BARRIERFSYNC`, `F_GETPATH` and
+   `F_GETLK` on armed routed descriptors. `F_SETFD` takes close-on-exec and
+   close-on-fork. Where the running kernel keeps close-on-fork, setting it on a
+   `dup2` alias stops the run by name; elsewhere the bit is dropped, as natively.
+   On low numbers this call and `FIOCLEX` and `FIONCLEX` update both the reservation
+   and the table, on high numbers the table only. At exec or spawn, the platform lists the stopped image's kernel
    descriptor numbers so the supervisor can check for survivors. Other commands
    and ordinary kernel descriptors tail-branch to libc. Public `dup2` can bind
    a routed alias below the floor; a pipe read end reserves that kernel number.
-   Public close releases the alias and its slot. Either traced internal close
-   stub stops the run on that alias because it cannot clear the routing bit.
+   Close releases the alias and its slot, also when the system library calls
+   `__close_nocancel`. A traced close stub that is reached without the interposer
+   stops the run on that alias because it cannot clear the routing bit.
+   `F_DUPFD` reserves its number with a marked, unconnected socket. The kernel
+   picks the number, and the mark shows at the next use whether the number was
+   closed or taken by a host file. `tests/stand_in_cleanup.rs` makes each step of
+   that reservation fail and counts the sockets left. A new image has no table of
+   its copies yet. The library settles a number without the mark by itself, and asks
+   the supervisor for the table at the first marked number only. The answer settles
+   every number at once, and a fork child has what its parent knew. That question is
+   a traced call. A `SIGCHLD` handler on the thread that owns the held call may not
+   make it, so there the first such check of a copy ends the run with `handler call
+   outside the served set` (#681). A call that this library does not check, such as
+   `fstat`, settles nothing before it, and a copy made by the image itself needs no
+   question. A host number asks nothing, with one exception: a host socket whose
+   receive timeout equals the mark (0x554d4252 seconds and 0x4d31 microseconds)
+   looks like a copy until the table has come. Both limits are from the source, not
+   measured.
+   The library also replaces `pwrite`, `ftruncate`, the vector calls, the sync
+   calls, `futimes`, `futimens` and `fsetattrlist`. An `fsetattrlist` that asks for
+   anything but one or both times, or has another option or a wrong buffer size, ends
+   the run and names the call, its descriptor and the reason. An attribute list or a
+   time buffer that cannot be read answers `EFAULT`.
    Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies a snapshot
    using positional reads and `mprotect`, without modeling later changes or truncation.
    For plain shared reads the provider opens the resolved host file read-only,
@@ -532,8 +556,10 @@ The M1 mechanisms named in the tracker spec are all present:
    into the stopped task with `mach_vm_remap` and releases the local view and
    file. The child receives an address without a native file descriptor.
    Writable views, extra shared flags and shared views of store files stop the run.
-   Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The shim does not
-   catch libc-internal calls. See **What interception does not cover** below.
+   Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The library
+   replaces the names that the system library uses for its own reads, writes,
+   closes, syncs and `fcntl` (`__write_nocancel` and the like), so a stdio flush is
+   routed. See **What interception does not cover** below.
    The armed library routes public `fchmod` on virtual descriptors and low
    aliases through its own trap. Both the main image and the interposer are
    scanned for `svc` instructions. For `fchmod`, dispatch requires routing
@@ -568,6 +594,7 @@ The M1 mechanisms named in the tracker spec are all present:
     measured, a child's write through its parent's routed descriptor continues
     the parent's write in the store
     (`a_routed_descriptor_survives_a_fork_and_the_child_s_write_reaches_the_store`).
+    One with close-on-fork set is the exception: the child does not have it.
     **"Offsets included" means shared, as POSIX requires: parent and child
     refer to one open file description** (#172). With `seed` written before the
     fork, `child` written by the child through the inherited descriptor and
@@ -963,14 +990,14 @@ host descriptor for a base file.
 The last five rows are descriptor-relative and use the descriptor fence.
 `readdir` refills through `__getdirentries64`. The other four form a set for
 `/bin/ls`, which imports **no** directory
-symbol at all, so every one of them comes from `fts` inside `libsystem_c`, where
-`DYLD_INTERPOSE` cannot reach and the interposer's `close` never sees them. `fts`
+symbol at all, so every one of them comes from `fts` inside `libsystem_c`, under
+names that the interposer does not replace or, for a high number, passes on. `fts`
 saves its working directory with a bare `open(".")`, `fchdir`s to it, reads with
 `getattrlistbulk`, and releases the descriptor through `__close_nocancel` — so
 routing three of the four leaves `ls` failing on the fourth. `close`(6) is both
 interposed *and* breakpointed, which is not a duplication: the interposer catches
-the calls an image makes through its own stubs, and the stub row catches
-`libsystem_c`'s internal ones.
+the calls by that name, and the stub row catches the ones that it passes on. Its
+`__close_nocancel` serves low numbers only and leaves high ones to the stub.
 
 `setattrlistat` accepts exactly the attrlist shape libc's `utimensat` emits —
 `bitmapcount` 5, `commonattr` limited to `ATTR_CMN_MODTIME|ATTR_CMN_ACCTIME`,
@@ -1014,7 +1041,8 @@ installed. `fstatat` and `fstatat64` are **one symbol reaching 470**, while
   physical path stand in for a logical one. An invalid descriptor is decoded
   rather than rejected: an absolute path ignores its anchor. Local validation
   uses a typed, path-free descriptor query only to confirm or select among
-  the supervisor's own records; it never supplies logical identity.
+  the supervisor's own records; it never supplies logical identity. Routed runs use
+  the same query to check the reserved number of an `F_DUPFD` copy.
 - **Unmodelled flags are refused, not dropped.** `abi::at_flags` truncates the
   flag register to its `int` and rejects any bit outside the ones the decode
   represents. `renameatx_np` with `RENAME_SWAP`, `RENAME_EXCL` or
@@ -1882,10 +1910,10 @@ before returning. Launch requires explicit `LocalDevelopment` or
 `NfsClientFsync` persistence, stdio descriptors only, absolute executable/cwd,
 and non-empty argv. A backend accepts one run, including after termination.
 The caller must rewrite ordinary-volume write-intent opens before resuming.
-Routed regular files support public `lseek` and `pread` through the armed
-interposer. The ABI reads the signed displacement or explicit offset, checks
-the descriptor and output range, and leaves kernel descriptors to libc.
-This adds no breakpoints for internal or direct system calls.
+Routed regular files support `lseek`, `pread` and the other descriptor calls
+through the armed interposer. The ABI reads the signed displacement or explicit
+offset, checks the descriptor and output range, and leaves kernel descriptors to
+libc. This adds no breakpoints for direct system calls.
 
 Local operations selected for native devfs handling retain the kernel result.
 In routed runs, a selected character device or literal `/dev/fd/N` opens through
@@ -2522,7 +2550,8 @@ the number of held waits. The single-thread control uses
 
 The same step runs the `routed_stat_order*` cases (#520, #597, #601). For all but the `root_third` cases the
 `test-park-order` platform holds the parent's entry (a stat, a descriptor
-path query, a direct `close` or `close_nocancel`, an `fstatfs`, a direct directory read,
+path query, a direct `close`, a `__close_nocancel` that the interposer passes on to its
+stub, an `fstatfs`, a direct directory read,
 a stopped read through the interposer, or a working-directory query or a close
 through the interposer) until the child's entry (`fstatat64`, or `faccessat` for the
 access cases) is delivered, then holds the child's return until the
@@ -3039,9 +3068,9 @@ partial-progress adapters and task-registration policy tests execute on hosted R
 
 The provider inspects native descriptors only while the owning syscall entry or
 return is stopped. It returns device, inode, birth time and type for directories,
-or classifies a closed or non-directory descriptor. Query failure is distinct
-from a closed number. The supervisor decides provenance; the provider returns no
-pathname. Existing fcntl interposition and syscall decoding are unchanged.
+or classifies a descriptor as closed, as a non-directory, or as the marked socket
+that reserves a routed `F_DUPFD` copy. Query failure is distinct from a closed
+number. The supervisor decides provenance; the provider returns no pathname.
 
 Library calls remain the supported interception boundary. Raw `__vfork` child
 enrollment and `__mac_execve` new-image mediation are existing limits; validating

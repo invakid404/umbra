@@ -155,8 +155,8 @@
  *   umbra-userspace-edges rollbackchild <path>
  *       `fork`, let the child write `<path>.child` through routing and exit 0,
  *       reap it, and then have the **parent** issue an operation the routed
- *       namespace refuses outright: an `O_APPEND` open, which has no atomic
- *       append-at-end storage operation behind it. That refusal stops the run.
+ *       namespace refuses outright: a shared writable mapping of a routed
+ *       file. That refusal stops the run.
  *
  *       The case therefore never returns; its verdict is the run's, not this
  *       program's, and the Rust side reads it from the journal. What is being
@@ -349,6 +349,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -983,12 +984,10 @@ static int case_grandchild(const char *path) {
 /*
  * The child writes; then the parent stops the run.
  *
- * `O_APPEND` on a routed open is refused by the namespace as unsupported --
- * there is no atomic append-at-end storage operation, and stat-then-write is
- * wrong for a second writer -- and an unsupported resolution is propagated
- * rather than answered to the tracee, so the run ends without its terminal
- * completion record. This function does not return in a working tree; the
- * `return 71` below is the refusal failing to fire.
+ * A shared writable mapping of a routed file is refused: the kernel would
+ * write to it without a call that umbra sees. So the run ends without its
+ * terminal completion record. This function does not return in a working tree;
+ * the `return 71` below is the refusal failing to fire.
  */
 static int case_rollbackchild(const char *path) {
     char child_path[1024];
@@ -1007,10 +1006,14 @@ static int case_rollbackchild(const char *path) {
     if (failure) {
         return failure;
     }
-    int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
-    if (fd >= 0) {
-        (void)close(fd);
+    int fd = open(path, O_CREAT | O_RDWR, 0644);
+    if (fd < 0) {
+        return 72;
     }
+    if (write(fd, "p", 1) != 1) {
+        return 73;
+    }
+    (void)mmap(NULL, 1, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     return 71;
 }
 
