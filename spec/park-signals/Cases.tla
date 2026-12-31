@@ -69,4 +69,10 @@ FewWrites == <<<<{Wait, Block}>>, <<{Sigwait(330, {"mem"})}>>, <<{Send(2, "W"), 
 FewCancel == <<<<Do(Block)>>, <<{Sigwait(n, set): n \in {330, 422}, set \in {{}, {"W"}}}>>,
                <<Do(Cancel(2)), Do(Send(2, "W"))>>>>
 AnyThree == <<<<Some>>, <<Some \cup {Sigwait(330, {"mem"})}>>, <<{Send(2, "W"), Send(2, "A"), Cancel(2), Write({"C"}), Wait}>>>>
+Map == <<"map">>
+No == FALSE
+\* One thread maps lent files while another waits, blocks or is owed its handler.
+LoanWaits == <<<<{Wait, File, Block}, {Wait, File}>>, <<Do(Map), Do(Map)>>>>
+LoanBeside == <<<<Some \ {Suspend}, Do(Block)>>, <<{Map, File}, Do(Map)>>>>
+LoanThree == <<<<{Wait, Block}>>, <<Do(Map)>>, <<{Map, Sigwait(330, {"C"})}>>>>
 =============================================================================

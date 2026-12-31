@@ -90,7 +90,7 @@ Enter(x, t, set) ==
               THEN {[x EXCEPT !.th[t].st = "in"]} ELSE {Back(x, t, "ECHILD")}
     [] op[1] = "sigsuspend" ->
          {[x EXCEPT !.th[t].st = "in", !.th[t].was = x.th[t].blocks, !.th[t].blocks = FALSE]}
-    [] op[1] = "file" -> {Back(x, t, "ok")}
+    [] op[1] \in {"file", "map"} -> {Back(x, t, "ok")}
     [] op[1] = "block" -> {Back([x EXCEPT !.th[t].blocks = TRUE], t, "ok")}
     [] op[1] = "unblock" -> {Back([x EXCEPT !.th[t].blocks = FALSE], t, "ok")}
     [] op[1] = "send" ->
@@ -193,7 +193,7 @@ Init ==
                     was |-> FALSE, pend |-> {}, due |-> 0, cs |-> {}, stack |-> <<>>, cancel |-> "no"]
       x == [kid |-> [c \in Kids |-> "runs"], th |-> [t \in Threads |-> thread(t)]]
   IN /\ k = x /\ nat = Closed({x}, {"W"}) /\ mem = {"W"}
-     /\ u = [window |-> 0, beside |-> {}, owed |-> [t \in Threads |-> 0],
+     /\ u = [window |-> 0, loan |-> FALSE, beside |-> {}, owed |-> [t \in Threads |-> 0],
              sent |-> [t \in Threads |-> FALSE], ran |-> [t \in Threads |-> FALSE],
              losses |-> 0, unclear |-> FALSE, told |-> {},
              from |-> [t \in Threads |-> {}],
@@ -207,7 +207,12 @@ Owes == \E t \in Threads: u.owed[t] > 0
 Runs(t) == Goes /\ (u.window \in {0, t} \/ t \in u.beside)
 Sees(e) == nat' = Closed(After(e), mem)
 Refuse(why) == /\ u' = [u EXCEPT !.refused = why] /\ UNCHANGED <<k, mem, nat>>
-Traced(op) == op[1] \in {"wait", "file"}
+Traced(op) == op[1] \in {"wait", "file", "map"}
+\* A map of a lent file: Umbra lends at one stop, the thread makes the kernel's
+\* own call, and a second stop reports it. `loan` is the time between the stops.
+\* Safeguards; a configuration can replace one of them.
+LoanHoldsBeside == TRUE   \* nobody runs beside it: an owed signal is sent after the report
+LoanHoldsSignals == TRUE  \* its thread blocks every signal from before the first stop
 \* `from` has the children for whose end the lost signal can stand: they had
 \* ended when it was lost, and no handler call had begun since. While none of
 \* them is collected, the program cannot know yet that the signal has come.
@@ -289,13 +294,13 @@ ChildEnds ==
   /\ u' = [u EXCEPT !.unclear = @ \/ LET t == Taker(k, "C") IN u.owed[t] > 0 /\ "C" \in k.th[t].pend]
   /\ UNCHANGED <<mem, nat>>
 Answer(t) ==
-  /\ GoesOn(t) /\ k.th[t].st = "back"
+  /\ (IF u.loan /\ LoanHoldsSignals THEN Runs(t) ELSE GoesOn(t)) /\ k.th[t].st = "back"
   \* An interrupted wait has no window: the platform writes its EINTR.
   /\ Traced(k.th[t].op) => (u.window = t \/ k.th[t].val = "EINTR")
   \* The library ends a cancelled thread.
   /\ IF k.th[t].val = "cancelled" /\ u.owed[t] > 0 /\ "cancelled" \in Refuses
      THEN Refuse("the owed thread ended") ELSE
-     LET v == IF Traced(k.th[t].op) THEN [Forgets(k, u) EXCEPT !.window = IF @ = t THEN 0 ELSE @,
+     LET v == IF Traced(k.th[t].op) THEN [Forgets(k, u) EXCEPT !.window = IF @ = t THEN 0 ELSE @, !.loan = FALSE,
                                                       !.beside = IF u.window = t THEN {} ELSE @] ELSE u
          y == IF Traced(k.th[t].op) THEN Restored(k) ELSE k
          w == IF RestoresAtStop THEN v ELSE [v EXCEPT !.passing[t] = <<>>, !.kept[t] = <<>>]
@@ -308,8 +313,9 @@ Answer(t) ==
 \* MacosTraceBackend::intercept: a window opens, and only this thread runs.
 Forward(t) ==
   /\ Runs(t) /\ u.window = 0 /\ k.th[t].st = "at" /\ Traced(k.th[t].op)
+  /\ k.th[t].op[1] = "map" => Takes(k, t) = {}
   /\ k.th[t].op[1] = "wait" => (\E c \in Kids: k.kid[c] = "ended") \/ (\A c \in Kids: k.kid[c] = "collected")
-  /\ k' = Restored(k) /\ u' = [Forgets(k, u) EXCEPT !.window = t] /\ UNCHANGED <<mem, nat>>
+  /\ k' = Restored(k) /\ u' = [Forgets(k, u) EXCEPT !.window = t, !.loan = k.th[t].op[1] = "map"] /\ UNCHANGED <<mem, nat>>
 \* Session::park_wait: no child has ended, so the thread is held at its entry.
 Park(t) ==
   /\ Runs(t) /\ u.window = 0 /\ k.th[t].st = "at" /\ k.th[t].op[1] = "wait"
@@ -329,7 +335,7 @@ WakeWaiter(t) ==
 \* --- signals
 \* A parked thread is stepped alone (Session::signal_parked), so no other
 \* window is open. A thread that was sent its signal beside a call runs.
-CanTake(t) == Goes /\ (IF IsWait(k, t, "wait") THEN u.window = 0 ELSE Runs(t))
+CanTake(t) == Goes /\ ~(u.loan /\ LoanHoldsSignals /\ u.window = t) /\ (IF IsWait(k, t, "wait") THEN u.window = 0 ELSE Runs(t))
 Seen(t, sig) ==
   LET place == IF Forgets(k, u).wrong[t] THEN <<"after", "sigwait">> ELSE PlaceOf(k, t)
       ptr == IF RestoresAtStop THEN "own" ELSE Shown(t)
@@ -365,6 +371,7 @@ Lose(t) ==
 \* whatever its set is: it blocks every other signal.
 SendAgain(t) ==
   /\ Goes /\ u.owed[t] > 0 /\ "C" \notin k.th[t].pend /\ k.th[t].st # "ended"
+  /\ u.loan => ~LoanHoldsBeside
   /\ u.window = 0 \/ u.window = t \/ (~u.ran[t] /\ ~IsWait(k, t, "wait"))
   /\ IF IsWait(k, t, "sigwait") /\ ~(Settles /\ CanSettle) /\ ("C" \in k.th[t].cs \/ "asleep" \in Refuses)
      THEN Refuse("the owed thread waits in sigwait")
@@ -458,6 +465,8 @@ AsNative == Goes => nat # {}
 \* looks the same. With Settled below, no thread waits without a limit.
 NoEndlessWait ==
   (Goes /\ ~ENABLED <<Next>>_vars) => \E x \in nat: Rests(x)
+\* Between the loan and its report only the thread that maps can do anything.
+LoanIsAlone == u.loan => u.beside = {} /\ k.th[u.window].st # "handler"
 Settled == <>[](~ENABLED <<Next>>_vars)
 \* (c) A refusal has one of the named reasons, in a state where Umbra cannot
 \* know a native answer.

@@ -50,6 +50,14 @@ that never comes is a fault, unless the run ends with Umbra's reason. In
 debt on exit; the third sends to a sleeping thread without refusing and leaves the debt
 outstanding. Each has to violate a property.
 
+**A thread that maps a lent file.** Umbra lends the file at one stop, the thread makes
+the kernel's own `mmap`, and a second stop reports it (`loan`). In between no other thread
+runs, not even one that is owed a handler call: its signal is sent after the report. The
+mapping thread blocks every signal from before the first stop until after the second.
+`loan-*` hold with two waits, a blocked signal, two children and three threads.
+`loan-lets-beside` and `loan-takes-signals` each remove one of the two rules and violate
+`LoanIsAlone`. An `msync` uses the same rules.
+
 **When the signal is sent again.** Normally the code sends it before the thread runs any
 of its own code, and a signal that a thread can take comes before its next call.
 `RunsOn` allows a resume before the resend. A loss can be found during the resume

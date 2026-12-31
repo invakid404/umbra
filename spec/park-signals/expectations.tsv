@@ -39,3 +39,10 @@ before-copy	12	Invariant AsNative is violated.
 before-restore	12	Invariant AsNative is violated.
 late-call-is-not-native	12	Invariant AsNative is violated.
 late-call-rests	12	Invariant NoEndlessWait is violated.
+loan-waits	0	Model checking completed. No error has been found.
+loan-waits-restart	0	Model checking completed. No error has been found.
+loan-beside	0	Model checking completed. No error has been found.
+loan-children	0	Model checking completed. No error has been found.
+loan-three	0	Model checking completed. No error has been found.
+loan-lets-beside	12	Invariant LoanIsAlone is violated.
+loan-takes-signals	12	Invariant LoanIsAlone is violated.

@@ -1,0 +1,430 @@
+{
+  "model": "routed-mmap",
+  "mapping": "spec/routed-mmap/RoutedMmap.tla",
+  "source_files": [
+    "crates/umbra-overlay/src/engine.rs",
+    "crates/umbra-overlay/src/engine/views.rs",
+    "crates/umbra-platform-macos/src/native.rs",
+    "crates/umbra-platform-macos/src/native/mapping.rs",
+    "crates/umbra-supervisor/src/events.rs"
+  ],
+  "observable": [],
+  "internal": [
+    "routed-mmap.Store",
+    "routed-mmap.PrivateStore",
+    "routed-mmap.Raise",
+    "routed-mmap.Unmap",
+    "routed-mmap.End",
+    "routed-mmap.Fork",
+    "routed-mmap.Enrol",
+    "routed-mmap.OutsideStore",
+    "routed-mmap.Refuse",
+    "routed-mmap.Lend",
+    "routed-mmap.MapLent",
+    "routed-mmap.Confirm",
+    "routed-mmap.PrivateLend",
+    "routed-mmap.PrivateMap",
+    "routed-mmap.WriteBetween",
+    "routed-mmap.Start",
+    "routed-mmap.Hold",
+    "routed-mmap.Stage",
+    "routed-mmap.Move",
+    "routed-mmap.Release",
+    "routed-mmap.Copy",
+    "routed-mmap.Put",
+    "routed-mmap.Show",
+    "routed-mmap.Place",
+    "routed-mmap.Done",
+    "routed-mmap.Read",
+    "routed-mmap.Sync",
+    "routed-mmap.RunEnd",
+    "routed-mmap.SendLook",
+    "routed-mmap.SendPut",
+    "routed-mmap.SendNote",
+    "routed-mmap.SendNext",
+    "routed-mmap.Flush",
+    "routed-mmap.Fail",
+    "routed-mmap.Cut",
+    "routed-mmap.RaisePrivate",
+    "routed-mmap.SecondThread",
+    "routed-mmap.Commit",
+    "routed-mmap.Again",
+    "routed-mmap.EndOne",
+    "routed-mmap.Failed",
+    "routed-mmap.Abort",
+    "routed-mmap.Skip",
+    "routed-mmap.Block",
+    "routed-mmap.Kernel",
+    "routed-mmap.Settle",
+    "routed-mmap.List",
+    "routed-mmap.LateList",
+    "routed-mmap.Reopens",
+    "routed-mmap.LateLoad",
+    "routed-mmap.Submits",
+    "routed-mmap.TooLong"
+  ],
+  "actions": [
+    "routed-mmap.Store",
+    "routed-mmap.PrivateStore",
+    "routed-mmap.Raise",
+    "routed-mmap.Unmap",
+    "routed-mmap.End",
+    "routed-mmap.Fork",
+    "routed-mmap.Enrol",
+    "routed-mmap.OutsideStore",
+    "routed-mmap.Refuse",
+    "routed-mmap.Lend",
+    "routed-mmap.MapLent",
+    "routed-mmap.Confirm",
+    "routed-mmap.PrivateLend",
+    "routed-mmap.PrivateMap",
+    "routed-mmap.WriteBetween",
+    "routed-mmap.Start",
+    "routed-mmap.Hold",
+    "routed-mmap.Stage",
+    "routed-mmap.Move",
+    "routed-mmap.Release",
+    "routed-mmap.Copy",
+    "routed-mmap.Put",
+    "routed-mmap.Show",
+    "routed-mmap.Place",
+    "routed-mmap.Done",
+    "routed-mmap.Read",
+    "routed-mmap.Sync",
+    "routed-mmap.RunEnd",
+    "routed-mmap.SendLook",
+    "routed-mmap.SendPut",
+    "routed-mmap.SendNote",
+    "routed-mmap.SendNext",
+    "routed-mmap.Flush",
+    "routed-mmap.Fail",
+    "routed-mmap.Cut",
+    "routed-mmap.RaisePrivate",
+    "routed-mmap.SecondThread",
+    "routed-mmap.Commit",
+    "routed-mmap.Again",
+    "routed-mmap.EndOne",
+    "routed-mmap.Failed",
+    "routed-mmap.Abort",
+    "routed-mmap.Skip",
+    "routed-mmap.Block",
+    "routed-mmap.Kernel",
+    "routed-mmap.Settle",
+    "routed-mmap.List",
+    "routed-mmap.LateList",
+    "routed-mmap.Reopens",
+    "routed-mmap.LateLoad",
+    "routed-mmap.Submits",
+    "routed-mmap.TooLong"
+  ],
+  "sites": [],
+  "functions": {
+    "Store": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_mmap"
+      ]
+    },
+    "PrivateStore": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_mmap"
+      ]
+    },
+    "Raise": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_mmap"
+      ]
+    },
+    "Unmap": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_mmap"
+      ]
+    },
+    "End": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "dispatch"
+      ]
+    },
+    "Fork": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "attach_child"
+      ]
+    },
+    "Enrol": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "attach_child"
+      ],
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "follow"
+      ]
+    },
+    "OutsideStore": {
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "correct"
+      ]
+    },
+    "Refuse": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "map_routed"
+      ],
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "check_mapped",
+        "several_names"
+      ]
+    },
+    "Lend": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "map_routed"
+      ],
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "lend"
+      ],
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "lend"
+      ]
+    },
+    "MapLent": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_mmap"
+      ]
+    },
+    "Confirm": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_mmap"
+      ],
+      "crates/umbra-supervisor/src/events.rs": [
+        "map_routed"
+      ]
+    },
+    "PrivateLend": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "map_routed"
+      ],
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "lend"
+      ],
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "lend"
+      ]
+    },
+    "PrivateMap": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_mmap"
+      ]
+    },
+    "WriteBetween": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "dispatch_syscall_entry"
+      ]
+    },
+    "Start": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "dispatch_syscall_entry"
+      ],
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "check_mapped",
+        "wanted_move"
+      ]
+    },
+    "Hold": {
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "move_with"
+      ]
+    },
+    "Stage": {
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "prepare",
+        "correct"
+      ]
+    },
+    "Move": {
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "replace"
+      ]
+    },
+    "Release": {
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "move_with"
+      ]
+    },
+    "Copy": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "copy_up"
+      ],
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "copy"
+      ]
+    },
+    "Put": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "prepare"
+      ]
+    },
+    "Show": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "wrote",
+        "resized"
+      ]
+    },
+    "Place": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "view_for",
+        "fill"
+      ]
+    },
+    "Done": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "commit"
+      ]
+    },
+    "Read": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "read_file"
+      ]
+    },
+    "Sync": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "map_routed"
+      ],
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "sync_ranges",
+        "sync_file"
+      ]
+    },
+    "RunEnd": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "finish_run",
+        "prepare_finish"
+      ],
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "send_all"
+      ]
+    },
+    "SendLook": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "send_view"
+      ]
+    },
+    "SendPut": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "send_view"
+      ]
+    },
+    "SendNote": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "send_view"
+      ]
+    },
+    "SendNext": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "send_view"
+      ]
+    },
+    "Flush": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "sync_parts",
+        "sent_all",
+        "flushed"
+      ]
+    },
+    "Fail": {
+      "crates/umbra-supervisor/src/events.rs": [
+        "fail_event"
+      ]
+    },
+    "Cut": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "bind"
+      ]
+    },
+    "RaisePrivate": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_mmap"
+      ]
+    },
+    "SecondThread": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "go",
+        "continue_run"
+      ]
+    },
+    "Commit": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "commit_custody"
+      ]
+    },
+    "Again": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "prepare_finish"
+      ]
+    },
+    "EndOne": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "terminate"
+      ]
+    },
+    "Failed": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "terminate"
+      ]
+    },
+    "Abort": {
+      "crates/umbra-overlay/src/engine.rs": [
+        "abort"
+      ]
+    },
+    "Skip": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_mmap"
+      ]
+    },
+    "Block": {
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "replace"
+      ]
+    },
+    "Kernel": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_msync"
+      ],
+      "crates/umbra-platform-macos/src/native.rs": [
+        "continue_run"
+      ]
+    },
+    "Settle": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "settle"
+      ]
+    },
+    "List": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "name_open"
+      ]
+    },
+    "LateList": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "name_open"
+      ]
+    },
+    "Reopens": {
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "replace"
+      ]
+    },
+    "LateLoad": {
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "replace"
+      ]
+    },
+    "Submits": {
+      "crates/umbra-overlay/src/engine/views.rs": [
+        "settle"
+      ]
+    },
+    "TooLong": {
+      "crates/umbra-platform-macos/src/native/mapping.rs": [
+        "fits",
+        "in_memory"
+      ]
+    }
+  }
+}
