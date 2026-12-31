@@ -2085,10 +2085,24 @@ fn teardown_with_waiting_signals(case: &str, signals: &[i32]) {
     assert!(!report.timed_out, "the program did not end: {report:?}");
     result.expect("the teardown confirms the exit");
     assert!(report.steps.contains(&TeardownStep::TraceeReaped(true)));
-    let replies = |step: &&TeardownStep| matches!(step, TeardownStep::Reply(r) if !r.starts_with('X') && !r.starts_with('W'));
+    // Every reply but the program's end is a stop with a signal. An error is none, and fails here.
+    let mut reported = Vec::new();
+    for step in &report.steps {
+        let TeardownStep::Reply(r) = step else {
+            continue;
+        };
+        if r.starts_with(['X', 'W']) {
+            continue;
+        }
+        let number = r.strip_prefix(['T', 'S']).and_then(|r| r.get(..2));
+        let number = number.and_then(|n| i32::from_str_radix(n, 16).ok());
+        reported.push(number.unwrap_or_else(|| panic!("{r:?} is no stop: {report:?}")));
+    }
+    let mut expected = signals.to_vec();
+    reported.sort_unstable();
+    expected.sort_unstable();
     assert_eq!(
-        report.steps.iter().filter(replies).count(),
-        signals.len(),
+        reported, expected,
         "each waiting signal is reported once: {report:?}"
     );
     assert!(gone(tracee) && gone(debugserver));

@@ -760,6 +760,7 @@ static void *makes_calls(void *p) {
     else if (strcmp(case_, "exec_loses")) { at_mark(1, 1); UNTIL(ended(kid[0])); }
     else if (!routed) { atomic_store(&PAGE->held, 1); UNTIL(atomic_load(&calls)); }
     if (!strcmp(case_, "lost_exec") || !strcmp(case_, "exec_loses")) {  // child 2 tells the next program how many calls there were
+        if (!routed) UNTIL(atomic_load(&PAGE->called));  // the handler counts there last, and the exec ends its thread
         char a[3][16]; snprintf(a[0], 16, "%d", gates[1][1]); snprintf(a[1], 16, "%d", kid[0]); snprintf(a[2], 16, "%d", kid[1]);
         execl(args[0], args[0], mode, case_, args[3], "after", a[0], a[1], a[2], NULL); CHECK(0);
     }
