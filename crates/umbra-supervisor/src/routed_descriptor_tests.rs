@@ -505,7 +505,13 @@ fn routed_write_count_above_the_largest_int_is_refused_as_einval() {
     let (mut s, ground, _clock) = ground();
     for words in [
         [3, 4096, 1 << 20, 1 << 31, 0],
-        [umbra_platform::INTERPOSE_PWRITE, 4096, 1 << 20, u64::MAX, 0],
+        [
+            umbra_platform::INTERPOSE_PWRITE,
+            4096,
+            1 << 20,
+            u64::MAX,
+            0,
+        ],
     ] {
         library_call(&mut s, &ground, &words).unwrap();
         assert_eq!(ground.answer(), OperationOutcome::Failure(Errno(22)));
@@ -571,12 +577,7 @@ fn routed_carried_copy_marks_end_with_the_process() {
     let (mut s, ground, _clock) = ground();
     copy_to(&mut s, &ground, 4096, 7);
     child_of(&mut s, task(1), task(2), ChildKind::Fork);
-    let owners = |s: &Supervisor| {
-        s.carried
-            .iter()
-            .map(|(owner, _)| *owner)
-            .collect::<Vec<_>>()
-    };
+    let owners = |s: &Supervisor| s.carried.iter().map(|(owner, _)| *owner).collect::<Vec<_>>();
     assert_eq!(owners(&s), [task(1), task(2)]);
     s.handle_event(TraceEvent::Exit {
         task: task(2),
