@@ -178,7 +178,16 @@ exit 0
 [dir-dupfd-exec] native
 routed: dir-dupfd-exec dir-open ret=0 errno=0 off=-1
 routed: dir-dupfd-exec copy ret=40 errno=0 off=-1
-routed: dir-dupfd-exec image-exit ret=2 errno=0 off=-1
+routed: image dir-fstat ret=0 errno=0 off=-1
+routed: image dir-same ret=1 errno=0 off=-1
+routed: image dir-fchdir ret=0 errno=0 off=-1
+routed: image dir-open ret=0 errno=0 off=-1
+routed: dir-dupfd-exec image-exit ret=0 errno=0 off=-1
+routed: image dir-fstat ret=0 errno=0 off=-1
+routed: image dir-same ret=1 errno=0 off=-1
+routed: image dir-fchdir ret=0 errno=0 off=-1
+routed: image dir-open ret=0 errno=0 off=-1
+routed: dir-dupfd-exec image-exit ret=0 errno=0 off=-1
 routed: dir-dupfd-exec same-dir ret=1 errno=0 off=-1
 exit 0
 
@@ -2472,6 +2481,22 @@ routed: times-odd open ret=0 errno=0 off=0
 routed: times-odd futimes ret=0 errno=0 off=0
 routed: times-odd futimes-nsec ret=500000000 errno=0 off=2002
 routed: times-odd final len=5 fnv=a925df49804a41ac bytes=base|
+exit 0
+
+[times-omit-a-host] native
+routed: times-omit-a-host open ret=0 errno=0 off=0
+routed: times-omit-a-host mtime ret=900000000 errno=0 off=1
+routed: times-omit-a-host futimens ret=0 errno=0 off=0
+routed: times-omit-a-host mtime ret=1100000000 errno=0 off=7
+routed: times-omit-a-host fsync ret=0 errno=0 off=0
+exit 0
+
+[times-omit-m-host] native
+routed: times-omit-m-host open ret=0 errno=0 off=0
+routed: times-omit-m-host mtime ret=900000000 errno=0 off=1
+routed: times-omit-m-host futimens ret=0 errno=0 off=0
+routed: times-omit-m-host mtime ret=900000000 errno=0 off=1
+routed: times-omit-m-host fsync ret=0 errno=0 off=0
 exit 0
 
 [together] native

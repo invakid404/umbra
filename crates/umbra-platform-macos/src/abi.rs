@@ -1902,7 +1902,7 @@ mod tests {
             descriptor_times(&[(1, 2), (3, 4)]).unwrap(),
             Some(times(1_000_000_002, 3_000_000_004))
         );
-        assert!(path_operands(INTERPOSE_TRAP).map_or(true, |paths| paths.is_empty()));
+        assert!(path_operands(INTERPOSE_TRAP).is_err());
     }
 
     /// The call by path keeps its answer: only a descriptor's times are summed.

@@ -983,6 +983,27 @@ static void low_read(void) {
     STREAM("close", fclose(f));
     STEP("read-end", fd, read(fd, b, 1));
 }
+// A spawned image runs before the parent's line about the spawn. It waits for a
+// byte at the number it is given, far from every number that a case looks at.
+static int gate(int *go) {
+    int p[2];
+    if (pipe(p))
+        exit(2);
+    int wait = fcntl(p[0], F_DUPFD, 120);
+    *go = fcntl(p[1], F_DUPFD_CLOEXEC, 120);
+    close(p[0]);
+    close(p[1]);
+    if (wait < 0 || *go < 0)
+        exit(2);
+    return wait;
+}
+static int spawned(int err, pid_t pid, int wait, int go) {
+    say("spawn", err ? -1 : 0, err, -1);
+    put_all(go, "g", 1); // before its reader closes, so also without a child
+    close(go);
+    close(wait);
+    return err ? -1 : reap(pid);
+}
 // Copies over exec and spawn. The image prints what it finds at each number.
 static int image(char *self, int how, int count, int *fds) {
     char n[4][16];
@@ -1001,6 +1022,10 @@ static int image(char *self, int how, int count, int *fds) {
         }
         return reap(pid);
     }
+    char w[16];
+    int go, wait = gate(&go);
+    snprintf(w, sizeof w, "%d", wait);
+    args[2] = w;
     posix_spawnattr_t a;
     posix_spawnattr_init(&a);
     posix_spawn_file_actions_t f;
@@ -1011,14 +1036,14 @@ static int image(char *self, int how, int count, int *fds) {
     if (how == 2) {
         posix_spawn_file_actions_addinherit_np(&f, 1);
         posix_spawn_file_actions_addinherit_np(&f, 2);
+        posix_spawn_file_actions_addinherit_np(&f, wait);
     }
     if (how == 3) {
         null = open("/dev/null", O_WRONLY);
         posix_spawn_file_actions_adddup2(&f, null, fds[count - 1] < 0 ? 40 : fds[count - 1]);
     }
     err = posix_spawn(&pid, self, how == 1 ? 0 : &f, how == 1 ? 0 : &a, args, environ);
-    say("spawn", err ? -1 : 0, err, -1);
-    return err ? -1 : reap(pid);
+    return spawned(err, pid, wait, go);
 }
 static void copy_image(char *self, int how, int flags, int cmd) {
     seed("base\n");
@@ -1039,6 +1064,24 @@ static void copy_image(char *self, int how, int flags, int cmd) {
     say("image-exit", image(self, how, 2, f), 0, -1);
     PUT("w2", fd, "two\n");
 }
+// An image that inherits numbers of the folder `d`. `closed` is one that it must
+// not have.
+static int dir_run(char *self, int d, int k, int closed) {
+    char n[2][16], id[40];
+    snprintf(n[0], 16, "%d", k);
+    snprintf(n[1], 16, "%d", closed);
+    struct stat o;
+    fstat(d, &o);
+    snprintf(id, sizeof id, "%llu", (unsigned long long)o.st_ino);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+        execl(self, self, "dir-after-exec", id, strrchr(path, '/') + 1, n[0],
+              closed < 0 ? (char *)0 : n[1], (char *)0);
+        _exit(6);
+    }
+    return reap(pid);
+}
 static void dir_image(char *self, const char *dir) {
     errno = 0;
     int d = open(dir, O_RDONLY | O_DIRECTORY);
@@ -1047,8 +1090,8 @@ static void dir_image(char *self, const char *dir) {
     int k = fcntl(d, F_DUPFD, 40), e = errno;
     say("copy", k, e, -1);
     seed("base\n");
-    int f[1] = {d};
-    say("image-exit", image(self, 0, 0, f), 0, -1);
+    say("image-exit", dir_run(self, d, k, -1), 0, -1);
+    say("image-exit", dir_run(self, d, d, -1), 0, -1);
     struct stat a, b;
     int x = fstat(d, &a), y = k < 0 ? -1 : fstat(k, &b);
     say("same-dir", x == 0 && y == 0 && a.st_ino == b.st_ino, 0, -1);
@@ -1167,8 +1210,12 @@ static int spawn_acts(char *self, short flags, const struct act *acts, int count
         if (acts->op == 'i')
             posix_spawn_file_actions_addinherit_np(&f, acts->a);
     }
-    char n[4][16];
-    char *args[9] = {self, "copies-after-exec", "-", path};
+    char n[4][16], w[16];
+    int go, wait = gate(&go);
+    snprintf(w, sizeof w, "%d", wait);
+    if (flags & POSIX_SPAWN_CLOEXEC_DEFAULT)
+        posix_spawn_file_actions_addinherit_np(&f, wait);
+    char *args[9] = {self, "copies-after-exec", w, path};
     for (int i = 0; i < count; i++) {
         snprintf(n[i], 16, "%d", fds[i]);
         args[4 + i] = n[i];
@@ -1176,8 +1223,7 @@ static int spawn_acts(char *self, short flags, const struct act *acts, int count
     pid_t pid = 0;
     fflush(stdout);
     int err = posix_spawn(&pid, self, &f, &a, args, environ);
-    say("spawn", err ? -1 : 0, err, -1);
-    return err ? -1 : reap(pid);
+    return spawned(err, pid, wait, go);
 }
 static void spawn_case(char *self, const char *how) {
     seed("base\n");
@@ -1709,23 +1755,11 @@ static void dir_child(char *self, const char *dir) { // the child itself uses th
         c = fcntl(d, F_DUPFD_CLOEXEC, 60);
     say("copy2", c, 0, -1);
     seed("base\n");
-    char n[2][16], id[40];
-    snprintf(n[0], 16, "%d", k);
-    snprintf(n[1], 16, "%d", c);
-    struct stat o;
-    fstat(d, &o);
-    snprintf(id, sizeof id, "%llu", (unsigned long long)o.st_ino);
-    fflush(stdout);
-    pid_t pid = fork();
-    if (!pid) {
-        execl(self, self, "dir-after-exec", id, n[0], n[1], (char *)0);
-        _exit(6);
-    }
-    say("image-exit", reap(pid), 0, -1);
+    say("image-exit", dir_run(self, d, k, c), 0, -1);
 }
 static int dir_after(char **argv) {
     name = "image";
-    int k = atoi(argv[3]), c = atoi(argv[4]);
+    int k = atoi(argv[4]);
     struct stat a;
     errno = 0;
     int x = fstat(k, &a), e = errno;
@@ -1736,16 +1770,19 @@ static int dir_after(char **argv) {
     int w = fchdir(k);
     say("dir-fchdir", w, errno, -1);
     errno = 0;
-    int f = open("dir-dupfd-child.txt", O_RDONLY);
+    int f = open(argv[3], O_RDONLY);
     say("dir-open", f < 0 ? -1 : 0, errno, -1);
-    errno = 0;
-    int g = fcntl(c, F_GETFD);
-    say("dir-cloexec", g, errno, -1);
+    int g = -1;
+    if (argv[5]) {
+        errno = 0;
+        g = fcntl(atoi(argv[5]), F_GETFD);
+        say("dir-cloexec", g, errno, -1);
+    }
     return same && !w && f >= 0 && g < 0 ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
-    if (argc == 5 && !strcmp(argv[1], "dir-after-exec"))
+    if (argc >= 5 && !strcmp(argv[1], "dir-after-exec"))
         return dir_after(argv);
     if (argc == 4 && !strcmp(argv[1], "nest")) {
         name = "nest";
@@ -1756,6 +1793,12 @@ int main(int argc, char **argv) {
     if (argc >= 5 && !strcmp(argv[1], "copies-after-exec")) {
         name = "image";
         snprintf(path, sizeof path, "%s", argv[3]);
+        if (strcmp(argv[2], "-")) { // the end of the pipe also lets it go on
+            char c;
+            int wait = atoi(argv[2]);
+            get_all(wait, &c, 1);
+            close(wait);
+        }
         for (int i = 4; i < argc; i++) {
             int fd = atoi(argv[i]);
             char w[32];
@@ -1832,6 +1875,20 @@ int main(int argc, char **argv) {
         fd = must_open(IS("times-kept") ? O_WRONLY | O_APPEND : O_RDONLY);
         struct timespec t[2] = {{1000000000, 5}, {1100000000, 7}};
         STEP("futimens", fd, futimens(fd, t));
+        STEP("fsync", fd, fsync(fd));
+        return 0;
+    } else if (IS("times-omit-m-host") || IS("times-omit-a-host")) {
+        // The host's file has old times, and the call leaves one of the two out.
+        snprintf(path, sizeof path, "%s/hostfile.txt", argv[2]);
+        fd = must_open(O_RDONLY);
+        struct timespec t[2] = {{1000000000, 5}, {1100000000, 7}};
+        t[IS("times-omit-m-host")].tv_nsec = UTIME_OMIT;
+        struct stat st;
+        fstat(fd, &st);
+        say("mtime", (long)st.st_mtimespec.tv_sec, 0, st.st_mtimespec.tv_nsec);
+        STEP("futimens", fd, futimens(fd, t));
+        fstat(fd, &st);
+        say("mtime", (long)st.st_mtimespec.tv_sec, 0, st.st_mtimespec.tv_nsec);
         STEP("fsync", fd, fsync(fd));
         return 0;
     } else if (!strncmp(name, "spawn-", 6))

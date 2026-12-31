@@ -2190,7 +2190,7 @@ jobs:
           # Appends and descriptor copies (#161): every case of the check program,
           # and both sentences of the cases that stop before the close.
           cases=$(sed -n 's/^\[\(.*\)\] .*/\1/p' experiments/fixtures/umbra-routed-append.expected)
-          test "$(printf '%s\n' "$cases" | wc -l | tr -d ' ')" -eq 167
+          test "$(printf '%s\n' "$cases" | wc -l | tr -d ' ')" -eq 169
           for case in $cases; do
             grep -Fq "test routed_append_${case//-/_} ... " "$proof"
             test "$(grep -Fxc "routed: append $case verified" "$proof")" -eq 1

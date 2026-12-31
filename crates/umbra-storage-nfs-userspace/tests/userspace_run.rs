@@ -22274,6 +22274,8 @@ routed_append_cases! {
     routed_append_times_kept_rdonly "times-kept-rdonly",
     routed_append_times_now "times-now",
     routed_append_times_odd "times-odd",
+    routed_append_times_omit_a_host "times-omit-a-host",
+    routed_append_times_omit_m_host "times-omit-m-host",
     routed_append_together "together",
     routed_append_trunc "trunc",
     routed_append_truncate "truncate",

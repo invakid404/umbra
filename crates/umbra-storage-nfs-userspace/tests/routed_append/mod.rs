@@ -14,6 +14,9 @@ use std::sync::mpsc;
 const EXPECTED: &str =
     include_str!("../../../../experiments/fixtures/umbra-routed-append.expected");
 const HOST_FILE: &str = "hostfile.txt";
+/// Access and modification time of the host's file before each run, in
+/// nanoseconds.
+const HOST_TIMES: (u64, u64) = (800_000_000_000_000_003, 900_000_000_000_000_001);
 
 struct Expected {
     lines: Vec<&'static str>,
@@ -220,6 +223,17 @@ fn launch_case(scratch: &Path, host: &str, port: u16, case: &Case, pause: Option
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(workspace.join(case.seed.0), case.seed.1).unwrap();
+    let at = |nanos| std::time::UNIX_EPOCH + std::time::Duration::from_nanos(nanos);
+    std::fs::File::options()
+        .write(true)
+        .open(workspace.join(case.seed.0))
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(at(HOST_TIMES.0))
+                .set_modified(at(HOST_TIMES.1)),
+        )
+        .unwrap();
     let workspace = workspace.canonicalize().unwrap();
     let registry = registry(scratch, host, port);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -384,12 +398,23 @@ pub(super) fn check(case: &str) {
     let Some((host, port)) = fixture() else {
         return;
     };
-    let kept = case.starts_with("times-kept");
-    if kept && input("UMBRA_NFS_FIXTURE_CONTAINER").is_none() {
+    // What the store holds after the call. A copy of a host file does not take its
+    // access time along, so that half is not compared where the call leaves it out.
+    let times = match case {
+        "times-omit-m-host" => Some("m=900000000.000000001 a=1000000000.000000005"),
+        "times-omit-a-host" => Some("m=1100000000.000000007 a="),
+        "times-kept" | "times-kept-host" | "times-kept-rdonly" => {
+            Some("m=1100000000.000000007 a=1000000000.000000005")
+        }
+        _ => None,
+    };
+    if times.is_some() && input("UMBRA_NFS_FIXTURE_CONTAINER").is_none() {
         return;
     }
     let want = expected(case);
-    let name = if matches!(case, "hostfile" | "host-times" | "times-kept-host") {
+    let name = if matches!(case, "hostfile" | "host-times")
+        || (case.starts_with("times-") && case.ends_with("-host"))
+    {
         HOST_FILE.to_owned()
     } else {
         format!("{case}.txt")
@@ -485,10 +510,9 @@ pub(super) fn check(case: &str) {
             wrong.push(format!("stored {name}: {got:?}, expected {last:?}"));
         }
     }
-    if kept {
-        let times = "m=1100000000.000000007 a=1000000000.000000005";
+    if let Some(times) = times {
         match stored_times(&run, &name) {
-            Ok(Some(got)) if got == times => {}
+            Ok(Some(got)) if got.starts_with(times) => {}
             Ok(Some(got)) => wrong.push(format!("stored times {got}, expected {times}")),
             Ok(None) => wrong.push(format!("the store has no {name}")),
             Err(unread) => wrong.push(unread),
