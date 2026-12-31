@@ -1500,13 +1500,10 @@ impl SyscallAbi for DarwinArm64Abi {
         // **The guard below covers a null or overflowing pointer, and not every
         // bad one.** It used to claim a caller that named a bad pointer is
         // "answered `EFAULT` here rather than faulting the supervisor's read",
-        // and that overstated it: measured, an unmapped but non-null,
-        // non-overflowing address (`0x10`, `0x1000`) *does* fault the read and
-        // end the run. That is a **pre-existing tree-wide class** rather than
-        // anything this path introduced -- `fstat`, `open` and `read` all end
-        // the run on the same wild pointer, measured on the same build -- and it
-        // is tracked separately rather than fixed here. What this guard does is
-        // catch the two shapes that are cheap to catch from the register alone.
+        // and that overstated it: an unmapped but non-null, non-overflowing
+        // address (`0x10`, `0x1000`) passes here and faults the supervisor's
+        // read, which then answers `EFAULT`. What this guard does is catch the
+        // two shapes that are cheap to catch from the register alone.
         //
         // The `options` word is in x4 and is checked *here* rather than reported,
         // because it is the half of the request that lives in a register: the

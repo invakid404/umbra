@@ -73,6 +73,12 @@ fn clock_now() -> Instant {
     Instant::now()
 }
 
+/// Whether a range that the program gave ends past the last address. The platform
+/// client ends the run on such a range, so the caller answers it before.
+fn past_the_end(address: u64, length: usize) -> bool {
+    address.checked_add(length as u64).is_none()
+}
+
 fn renew_due(
     namespace: &mut dyn umbra_overlay::NamespaceSession,
     renew_at: &mut Option<Instant>,
@@ -1427,7 +1433,14 @@ impl Supervisor {
                 renew_at: &mut self.renew_at,
                 interval: self.budget.as_ref().map(|b| b.renew_after),
             };
-            self.platform.abi.decode_entry(&registers, &mut memory)?
+            self.platform.abi.decode_entry(&registers, &mut memory)
+        };
+        let operation = match operation {
+            Ok(operation) => operation,
+            Err(e) => match self.times_fault(task, thread, &registers, &e)? {
+                Some(errno) => return self.deny_to_tracee(thread, &mut registers, errno),
+                None => return Err(e),
+            },
         };
         if let Some((owner, raw, physical)) = delegated {
             if owner != task
@@ -1775,7 +1788,9 @@ impl Supervisor {
                     // and is bound to the tracee rather than ending the run.
                     let refill = darwin_word(&registers, 16) == Some(344);
                     if !refill {
-                        if let Some(errno) = self.unserved_directory_request(task, &registers)? {
+                        if let Some(errno) =
+                            self.unserved_directory_request(task, thread, &registers)?
+                        {
                             return self.deny_to_tracee(thread, &mut registers, errno);
                         }
                     }
@@ -2185,7 +2200,12 @@ impl Supervisor {
                             });
                             self.service_renewal()?;
                             let part = &bytes[done..done + step];
-                            match self.platform.control.copyout_read(task, at, part)? {
+                            let copy = if past_the_end(at, part.len()) {
+                                ReadCopy::Unmapped
+                            } else {
+                                self.platform.control.copyout_read(task, at, part)?
+                            };
+                            match copy {
                                 ReadCopy::Complete => done += step,
                                 ReadCopy::Unmapped if !by_page && step > page => by_page = true,
                                 fault => {
@@ -2436,8 +2456,8 @@ impl Supervisor {
                 return Ok(Err(invalid));
             }
             let mut list = vec![0u8; count as usize * 16];
-            if let Err(e) = self.platform.control.read_memory(task, address, &mut list) {
-                return Ok(Err(self.address_fault_or(thread, e)?));
+            if let Err(errno) = self.read_program(task, thread, address, &mut list)? {
+                return Ok(Err(errno));
             }
             let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
             parts = list
@@ -2477,12 +2497,10 @@ impl Supervisor {
                 let start = bytes.len();
                 bytes.resize(start + step as usize, 0);
                 self.service_renewal()?;
-                if let Err(e) = self
-                    .platform
-                    .control
-                    .read_memory(task, at, &mut bytes[start..])
+                if self
+                    .read_program(task, thread, at, &mut bytes[start..])?
+                    .is_err()
                 {
-                    self.address_fault_or(thread, e)?;
                     // The readable pages before the first unreadable one.
                     let mut good = 0u64;
                     while good < step {
@@ -2490,8 +2508,7 @@ impl Supervisor {
                         let next = (0x4000 - from % 0x4000).min(step - good);
                         let range = start + good as usize..start + (good + next) as usize;
                         let page = &mut bytes[range];
-                        if let Err(e) = self.platform.control.read_memory(task, from, page) {
-                            self.address_fault_or(thread, e)?;
+                        if self.read_program(task, thread, from, page)?.is_err() {
                             break;
                         }
                         good += next;
@@ -2601,15 +2618,12 @@ impl Supervisor {
                 let mut read = Ok(());
                 for (index, piece) in bytes.chunks_mut(umbra_core::MAX_IO_BYTES).enumerate() {
                     let at = buffer.address + (index * umbra_core::MAX_IO_BYTES) as u64;
-                    read = self.platform.control.read_memory(task, at, piece);
+                    read = self.read_program(task, thread, at, piece)?;
                     if read.is_err() {
                         break;
                     }
                 }
-                routing.write_bytes = Some(match read {
-                    Ok(()) => Ok(bytes),
-                    Err(e) => Err(self.address_fault_or(thread, e)?),
-                });
+                routing.write_bytes = Some(read.map(|()| bytes));
             }
             _ => {}
         }
@@ -2638,6 +2652,9 @@ impl Supervisor {
     /// A kind other than `Io` propagates too: the memory proxy answers
     /// `ProtocolMismatch` for a malformed request, which is umbra's own wiring
     /// rather than anything the program did.
+    ///
+    /// [`Self::read_program`] checks the range of the program's address first,
+    /// so that kind never stands for an address the program gave.
     fn address_fault_or(
         &mut self,
         thread: ThreadId,
@@ -2650,6 +2667,66 @@ impl Supervisor {
             Ok(_) => Ok(umbra_core::Errno(14)),
             Err(_) => Err(error),
         }
+    }
+
+    /// Read memory at an address that the program gave. The inner error is the
+    /// answer for an address that cannot be read; any other failure is the outer
+    /// one and ends the run.
+    fn read_program(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        address: u64,
+        out: &mut [u8],
+    ) -> Result<umbra_core::RoutedInput<()>> {
+        if past_the_end(address, out.len()) {
+            return Ok(Err(umbra_core::Errno(14)));
+        }
+        match self.platform.control.read_memory(task, address, out) {
+            Ok(()) => Ok(Ok(())),
+            Err(e) => Ok(Err(self.address_fault_or(thread, e)?)),
+        }
+    }
+
+    /// The answer for a time change on a routed descriptor whose attribute list or
+    /// times the decode could not read. The platform reads both, and its error does
+    /// not say whether the address was at fault, so each is read again here. `None`
+    /// if both can be read: then the error has another cause and ends the run.
+    fn times_fault(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        registers: &umbra_core::RegisterSet,
+        cause: &UmbraError,
+    ) -> Result<Option<umbra_core::Errno>> {
+        if cause.kind == ErrorKind::UnsupportedCapability
+            || darwin_word(registers, 16) != Some(umbra_platform::INTERPOSE_TRAP)
+            || darwin_word(registers, 0) != Some(umbra_platform::INTERPOSE_SETTIMES)
+        {
+            return Ok(None);
+        }
+        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+        // The library's own block: the list, the times, their size, the options.
+        let mut call = [0u8; 32];
+        let block = darwin_word(registers, 2).unwrap();
+        self.service_renewal()?;
+        self.platform.control.read_memory(task, block, &mut call)?;
+        let mut list = [0u8; umbra_platform::dirents::ATTRLIST_BYTES];
+        let mut times = [0u8; 32];
+        // The decode reads the times only when their size fits the list, so at
+        // most two.
+        let size = word(&call[16..24]).min(32) as usize;
+        let mut read = self.read_program(task, thread, word(&call[..8]), &mut list)?;
+        if read.is_ok() {
+            read = self.read_program(task, thread, word(&call[8..16]), &mut times[..size])?;
+        }
+        let Err(errno) = read else {
+            return Ok(None);
+        };
+        // Darwin looks at the descriptor first.
+        let fd = umbra_core::TracedFd(darwin_word(registers, 1).unwrap() as i32);
+        let open = self.process(task)?.context.fds.contains_key(&fd);
+        Ok(Some(if open { errno } else { umbra_core::Errno(9) }))
     }
 
     /// The ABI's buffer binding for this entry, with a tracee-caused refusal
@@ -2707,16 +2784,16 @@ impl Supervisor {
     ///    contradicting its own ABI's fixed-width struct, and the bound is
     ///    checked *before* the read so a bad width cannot make this copy an
     ///    arbitrary span out of the tracee.
-    /// 5. Reading the block faults. **Ends the run.** This is the pre-existing
-    ///    tree-wide unmapped-pointer class -- `fstat`, `open` and `read` all do
-    ///    the same, measured -- tracked as its own issue rather than fixed here.
+    /// 5. The block cannot be read. Answered `EFAULT` when the address is at
+    ///    fault, as `read_program` decides. Any other failure **ends the run**.
     /// 6. The bitmaps are unserved. Answered `ENOTSUP`; the sweep
     ///    `every_attribute_request_refusal_carries_a_bindable_errno` is what
     ///    keeps this arm from becoming (3).
     /// 7. Served. `Ok(None)`, and the read proceeds.
     ///
     /// So the run-ending exits are exactly: no block, a broken register read, a
-    /// provider lying about the width, and a faulting read. **None of them is
+    /// provider lying about the width, and a read that fails for another reason than
+    /// the address. **None of them is
     /// reachable by a tracee's choice of attribute list** -- which is the
     /// property the defect broke and the sweep test now pins.
     ///
@@ -2736,6 +2813,7 @@ impl Supervisor {
     fn unserved_directory_request(
         &mut self,
         task: TaskId,
+        thread: ThreadId,
         registers: &umbra_core::RegisterSet,
     ) -> Result<Option<umbra_core::Errno>> {
         let block = match self.platform.abi.directory_request(registers) {
@@ -2770,9 +2848,9 @@ impl Supervisor {
         }
         let mut attrlist = [0u8; umbra_platform::dirents::ATTRLIST_BYTES];
         self.service_renewal()?;
-        self.platform
-            .control
-            .read_memory(task, block.address, &mut attrlist)?;
+        if let Err(errno) = self.read_program(task, thread, block.address, &mut attrlist)? {
+            return Ok(Some(errno));
+        }
         match umbra_platform::dirents::RequestedAttributes::decode(&attrlist) {
             Ok(_) => Ok(None),
             Err(e) => match e.errno {
@@ -5541,7 +5619,7 @@ mod tests {
         let drive = |fake: DirectoryFake| {
             let mut s = supervisor();
             s.platform = fake.into_session();
-            s.unserved_directory_request(task(1), &registers)
+            s.unserved_directory_request(task(1), ThreadId(task(1).0), &registers)
         };
 
         // 7. Served: no refusal, the read proceeds.

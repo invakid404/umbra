@@ -57,6 +57,13 @@ impl Ground {
 fn unmapped() -> UmbraError {
     error(ErrorKind::Io, "test.memory", "unmapped page")
 }
+/// As the platform client: a range past the last address is a malformed request.
+fn client_range(address: u64, length: usize) -> Result<()> {
+    if address.checked_add(length as u64).is_none() {
+        return Err(error(ErrorKind::ProtocolMismatch, "test.memory", "bounds"));
+    }
+    Ok(())
+}
 impl TraceBackend for Ground {
     fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
         unreachable!()
@@ -68,6 +75,7 @@ impl TraceBackend for Ground {
         unreachable!()
     }
     fn read_memory(&mut self, _: TaskId, address: u64, out: &mut [u8]) -> Result<()> {
+        client_range(address, out.len())?;
         let state = self.get();
         if state.broken == Some(address) {
             return Err(error(ErrorKind::ProtocolMismatch, "test.memory", "broken"));
@@ -85,6 +93,7 @@ impl TraceBackend for Ground {
     }
     /// As the macOS backend: one unmapped page refuses the whole copy.
     fn copyout_read(&mut self, _: TaskId, address: u64, bytes: &[u8]) -> Result<ReadCopy> {
+        client_range(address, bytes.len())?;
         let mut state = self.get();
         let end = address + bytes.len() as u64;
         if (address..end).any(|at| !state.memory.contains_key(&at)) {
@@ -133,7 +142,7 @@ impl SyscallAbi for Ground {
     fn decode_entry(
         &self,
         registers: &RegisterSet,
-        _: &mut dyn TraceMemory,
+        memory: &mut dyn TraceMemory,
     ) -> Result<Option<FsOp>> {
         use umbra_platform::*;
         let word = |slot| darwin_word(registers, slot).unwrap();
@@ -159,6 +168,20 @@ impl SyscallAbi for Ground {
                 length: 0,
                 offset: None,
             },
+            // As the macOS ABI: the block of the library, then the list, then the
+            // times. Its own client checks each range.
+            INTERPOSE_SETTIMES => {
+                let mut call = [0u8; 32];
+                memory.read(word(2), &mut call)?;
+                let at = |slot: usize| {
+                    u64::from_le_bytes(call[slot * 8..slot * 8 + 8].try_into().unwrap())
+                };
+                for (address, size) in [(at(0), 24), (at(1), at(2) as usize)] {
+                    client_range(address, size)?;
+                    memory.read(address, &mut vec![0; size])?;
+                }
+                panic!("a decoded time change")
+            }
             other => panic!("op {other}"),
         }))
     }
@@ -484,6 +507,66 @@ fn routed_write_from_the_last_page_of_addresses_is_efault() {
         library_call(&mut s, &ground, &[call, 4096, u64::MAX - 7, 4, 0]).unwrap();
         assert_eq!(ground.answer(), OperationOutcome::Failure(Errno(14)));
     }
+}
+
+/// The platform client ends the run on a range past the last address, so no such
+/// range from the program may reach it.
+#[test]
+fn routed_ranges_past_the_last_address_are_efault() {
+    use umbra_platform::*;
+    let (mut s, ground, _clock) = ground();
+    let (top, list, first) = (u64::MAX - 7, 1 << 16, 1 << 20);
+    ground.map(first, b"abcdefg");
+    let fails = |s: &mut Supervisor, words: &[u64], errno| {
+        library_call(s, &ground, words).unwrap();
+        let answer = ground.answer();
+        assert_eq!(answer, OperationOutcome::Failure(Errno(errno)), "{words:?}");
+    };
+    ground.parts(list, &[(top, 8), (first, 3)]);
+    for size in [4, 8, 16, 2 * GROUND_PAGE] {
+        fails(&mut s, &[3, 4096, top, size, 0], 14);
+    }
+    for call in [INTERPOSE_WRITEV, INTERPOSE_READV] {
+        fails(&mut s, &[call, 4096, top, 1, 0], 14);
+        fails(&mut s, &[call, 4096, top - 8, 1, 0], 14);
+    }
+    assert!(ground.get().resolved.is_empty());
+
+    // The parts before it are kept, as before any other unreadable one.
+    ground.parts(list, &[(first, 3), (top, 8)]);
+    ground.get().lands = 3;
+    library_call(&mut s, &ground, &[INTERPOSE_WRITEV, 4096, list, 2, 0]).unwrap();
+    let (_, request) = ground.get().resolved.pop().unwrap();
+    assert_eq!(request.write_bytes, Some(Ok(b"abc".to_vec())));
+    assert!(matches!(
+        request.write_extent,
+        WriteExtent::Faulted { parts: 3, .. }
+    ));
+    ground.get().content = b"base|0123456789".to_vec();
+    fails(&mut s, &[INTERPOSE_READV, 4096, list, 2, 0], 14);
+    assert_eq!(ground.bytes(first, 4), b"basd");
+}
+
+/// A time change names two addresses that the decode reads. Either may be bad; a
+/// decode that fails while both can be read still ends the run.
+#[test]
+fn routed_time_change_with_an_unreadable_address_is_efault() {
+    let (mut s, ground, _clock) = ground();
+    let (top, hole, list, times, block) = (u64::MAX - 7, 1 << 30, 1 << 16, 1 << 17, 1 << 18);
+    ground.map(list, &[0; 24]);
+    ground.map(times, &[0; 16]);
+    let call = umbra_platform::INTERPOSE_SETTIMES;
+    for (list, times) in [(hole, times), (top, times), (0, times), (list, hole), (list, top)] {
+        ground.parts(block, &[(list, times), (16, 0)]);
+        for (fd, errno) in [(4096, 14), (4097, 9)] {
+            library_call(&mut s, &ground, &[call, fd, block, 0]).unwrap();
+            assert_eq!(ground.answer(), OperationOutcome::Failure(Errno(errno)));
+        }
+    }
+    ground.parts(block, &[(list, times), (16, 0)]);
+    ground.get().broken = Some(list);
+    let refused = library_call(&mut s, &ground, &[call, 4096, block, 0]).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::ProtocolMismatch);
 }
 
 /// Only an unreadable address is the program's EFAULT. The read of the pages one
