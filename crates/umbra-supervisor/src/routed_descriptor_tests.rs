@@ -4,6 +4,8 @@
 struct Ground(Arc<std::sync::Mutex<GroundState>>);
 struct GroundState {
     memory: std::collections::BTreeMap<u64, u8>,
+    /// A read that starts here fails for another reason than the address.
+    broken: Option<u64>,
     /// Low numbers the kernel has, and the ones that carry the library's mark.
     kernel: Vec<i32>,
     marked: Vec<i32>,
@@ -67,6 +69,9 @@ impl TraceBackend for Ground {
     }
     fn read_memory(&mut self, _: TaskId, address: u64, out: &mut [u8]) -> Result<()> {
         let state = self.get();
+        if state.broken == Some(address) {
+            return Err(error(ErrorKind::ProtocolMismatch, "test.memory", "broken"));
+        }
         for (at, byte) in (address..).zip(out) {
             *byte = *state.memory.get(&at).ok_or_else(unmapped)?;
         }
@@ -252,6 +257,7 @@ fn ground() -> (Supervisor, Ground, StoppedClock) {
     s.keeps_close_on_fork = Some(true);
     let ground = Ground(Arc::new(std::sync::Mutex::new(GroundState {
         memory: std::collections::BTreeMap::new(),
+        broken: None,
         kernel: vec![0, 1, 2],
         marked: vec![],
         content: vec![],
@@ -470,18 +476,36 @@ fn routed_vector_write_fault_counts_the_whole_parts() {
     );
 }
 
+/// The last page has no next page, so its end cannot be computed from one.
+#[test]
+fn routed_write_from_the_last_page_of_addresses_is_efault() {
+    let (mut s, ground, _clock) = ground();
+    for call in [3, umbra_platform::INTERPOSE_PWRITE] {
+        library_call(&mut s, &ground, &[call, 4096, u64::MAX - 7, 4, 0]).unwrap();
+        assert_eq!(ground.answer(), OperationOutcome::Failure(Errno(14)));
+    }
+}
+
+/// Only an unreadable address is the program's EFAULT. The read of the pages one
+/// by one keeps that rule: any other error ends the run.
+#[test]
+fn routed_write_page_read_that_fails_otherwise_ends_the_run() {
+    let (mut s, ground, _clock) = ground();
+    ground.map(1 << 20, &vec![b'x'; GROUND_PAGE as usize]);
+    ground.get().broken = Some((1 << 20) + GROUND_PAGE);
+    let call = umbra_platform::INTERPOSE_PWRITE;
+    let words = [call, 4096, 1 << 20, GROUND_PAGE + 9, 0];
+    let refused = library_call(&mut s, &ground, &words).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::ProtocolMismatch);
+    assert!(ground.get().resolved.is_empty());
+}
+
 #[test]
 fn routed_write_count_above_the_largest_int_is_refused_as_einval() {
     let (mut s, ground, _clock) = ground();
     for words in [
         [3, 4096, 1 << 20, 1 << 31, 0],
-        [
-            umbra_platform::INTERPOSE_PWRITE,
-            4096,
-            1 << 20,
-            u64::MAX,
-            0,
-        ],
+        [umbra_platform::INTERPOSE_PWRITE, 4096, 1 << 20, u64::MAX, 0],
     ] {
         library_call(&mut s, &ground, &words).unwrap();
         assert_eq!(ground.answer(), OperationOutcome::Failure(Errno(22)));
@@ -547,7 +571,12 @@ fn routed_carried_copy_marks_end_with_the_process() {
     let (mut s, ground, _clock) = ground();
     copy_to(&mut s, &ground, 4096, 7);
     child_of(&mut s, task(1), task(2), ChildKind::Fork);
-    let owners = |s: &Supervisor| s.carried.iter().map(|(owner, _)| *owner).collect::<Vec<_>>();
+    let owners = |s: &Supervisor| {
+        s.carried
+            .iter()
+            .map(|(owner, _)| *owner)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(owners(&s), [task(1), task(2)]);
     s.handle_event(TraceEvent::Exit {
         task: task(2),

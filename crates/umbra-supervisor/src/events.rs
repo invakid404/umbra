@@ -2486,15 +2486,12 @@ impl Supervisor {
                     // The readable pages before the first unreadable one.
                     let mut good = 0u64;
                     while good < step {
-                        let next = ((at + good) / 0x4000 + 1) * 0x4000 - (at + good);
-                        let next = next.min(step - good);
+                        let from = at.wrapping_add(good);
+                        let next = (0x4000 - from % 0x4000).min(step - good);
                         let range = start + good as usize..start + (good + next) as usize;
-                        if self
-                            .platform
-                            .control
-                            .read_memory(task, at + good, &mut bytes[range])
-                            .is_err()
-                        {
+                        let page = &mut bytes[range];
+                        if let Err(e) = self.platform.control.read_memory(task, from, page) {
+                            self.address_fault_or(thread, e)?;
                             break;
                         }
                         good += next;
