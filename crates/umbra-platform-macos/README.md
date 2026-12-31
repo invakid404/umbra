@@ -533,13 +533,20 @@ The M1 mechanisms named in the tracker spec are all present:
    closed or taken by a host file. `tests/stand_in_cleanup.rs` makes each step of
    that reservation fail and counts the sockets left. A new image has no table of
    its copies yet. The library settles a number without the mark by itself, and asks
-   the supervisor for the table at the first marked number only. That question is a
-   traced call, so a signal handler that makes the first use of such a copy while
-   another call is held ends the run. Its first use of a host number asks nothing.
+   the supervisor for the table at the first marked number only. The answer settles
+   every number at once, and a fork child has what its parent knew. That question is
+   a traced call. A `SIGCHLD` handler on the thread that owns the held call may not
+   make it, so there the first such check of a copy ends the run with `handler call
+   outside the served set` (#681). A call that this library does not check, such as
+   `fstat`, settles nothing before it, and a copy made by the image itself needs no
+   question. A host number asks nothing, with one exception: a host socket whose
+   receive timeout equals the mark (0x554d4252 seconds and 0x4d31 microseconds)
+   looks like a copy until the table has come. Both limits are from the source, not
+   measured.
    The library also replaces `pwrite`, `ftruncate`, the vector calls, the sync
    calls, `futimes`, `futimens` and `fsetattrlist`. An `fsetattrlist` that asks for
    anything but one or both times, or has another option or a wrong buffer size, ends
-   the run and names the call and its descriptor.
+   the run and names the call, its descriptor and the reason.
    Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies a snapshot
    using positional reads and `mprotect`, without modeling later changes or truncation.
    For plain shared reads the provider opens the resolved host file read-only,
