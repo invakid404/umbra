@@ -388,7 +388,7 @@ static void *notice_call(void *c) {
         if (!routed) UNTIL(atomic_load(&calls));
         CHECK(!semaphore_signal(rest));
         asleep(&PAGE->slot[3]);  // routed: the platform holds that thread before the call
-        if (!strcmp(c, "sigwait_late_changed")) {  // the kernel keeps the set it copied; the program's memory now has another
+        if (!strcmp(c, "sigwait_late_changed")) {  // native has copied the old set; routed is held before the copy
             CHECK(mmap(set_, 16384, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == (void *)set_); sigaddset(set_, SIGUSR2);
         }
         atomic_store(&PAGE->asleep, 1);
