@@ -451,7 +451,7 @@ carries a copy of it.
 
 Write-mode `Open` and `Fchownat` are the operands that reach a *kernel refusal*
 end to end, which is why the double still carries the rest: `Overlay::resolve`
-refuses `Chmod` and `Write` outright, and it emulates a logical symlink rather
+refuses `Chmod` and a non-routed `Write`, and it emulates a logical symlink rather
 than letting the kernel execute one, so the supervisor's `syscall_exit` never
 reaches a real refusal of that op. What those tests pin is the supervisor's
 behaviour when the namespace refuses, not that the op refuses today.

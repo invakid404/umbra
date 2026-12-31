@@ -424,8 +424,11 @@ every case the engine cannot represent:
 - `Sync` answers success only for a `Remote` receipt of the whole of this run, in
   this epoch. Any other receipt, or a failed flush, stops the run. It never answers
   `EBADF` for a live descriptor.
-- `SetDescriptorTimes` changes the descriptor's own file and names no path. Like a
-  write, it finds the file by the name it was opened with. A caller that
+- `SetDescriptorTimes` names no path. Like a write and an `Ftruncate`, it finds the
+  file by the name it was opened with. After an unlink and a new file under that name,
+  the old descriptor therefore reaches the new file, where natively it keeps the old
+  one (#459). Tests at this crate's boundary showed it for an append and a times call.
+  For `Ftruncate` it follows from the source. No live run has shown it. A caller that
   does not own the file gets `EPERM`. A store that cannot set times stops the run with
   a refusal that says so. When a call by descriptor or by path leaves the
   modification time out and has to copy the host's file first, the copy gets the
