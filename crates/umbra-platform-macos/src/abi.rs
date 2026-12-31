@@ -798,8 +798,19 @@ fn setattrlist_times_inner(
         }
         return Err(unsupported(format!("setattrlistat options {options:#x}")));
     }
+    // A range past the last address reaches no read: the client that reads for
+    // this decode refuses it as malformed. As in `io_buffer`, the answer for the
+    // program travels inside the error. A call by path keeps its refusal.
+    let ends = |address: u64, size: usize| {
+        if descriptor.is_some() && address.checked_add(size as u64).is_none() {
+            return Err(
+                error("fsetattrlist", "address range past the last address").with_errno(Errno(14))
+            );
+        }
+        Ok(address)
+    };
     let mut list = [0u8; ATTRLIST_BYTES];
-    memory.read(get(regs, 2)?, &mut list)?;
+    memory.read(ends(get(regs, 2)?, ATTRLIST_BYTES)?, &mut list)?;
     let word = |offset: usize| u32::from_le_bytes(list[offset..offset + 4].try_into().unwrap());
     let half = |offset: usize| u16::from_le_bytes(list[offset..offset + 2].try_into().unwrap());
     let common = word(4);
@@ -877,7 +888,7 @@ fn setattrlist_times_inner(
     }
     let mut buffer = vec![0u8; wanted * TIMESPEC_BYTES];
     if !buffer.is_empty() {
-        memory.read(get(regs, 3)?, &mut buffer)?;
+        memory.read(ends(get(regs, 3)?, buffer.len())?, &mut buffer)?;
     }
     let mut entries = buffer.as_chunks::<TIMESPEC_BYTES>().0.iter();
     let mut take = |bit: u32| -> Result<Option<i128>> {
@@ -1807,6 +1818,29 @@ mod tests {
             0,
         ];
         DarwinArm64Abi.decode_entry(&entry(INTERPOSE_TRAP, call), &mut memory)
+    }
+
+    /// A list or times past the last address answer EFAULT inside the error, before
+    /// the read that would be refused as malformed. By path nothing changes.
+    #[test]
+    fn routed_descriptor_attributes_past_the_last_address_are_efault() {
+        let (shaped, mut memory) =
+            setattrlistat_entry(ATTR_CMN_MODTIME, &[(5, 0)], 0, ATTR_BIT_MAP_COUNT, 0, None);
+        for (slot, size) in [(2, 24), (3, 16)] {
+            for (address, errno) in [
+                (u64::MAX - size + 1, Some(Errno(14))),
+                (u64::MAX - size, None),
+            ] {
+                let mut regs = shaped.clone();
+                set(&mut regs, slot, address).unwrap();
+                let mut past = |descriptor| {
+                    let refused = setattrlist_times_inner(&regs, &mut memory, descriptor);
+                    refused.unwrap_err().errno
+                };
+                assert_eq!(past(Some(4096)), errno, "{address:#x}");
+                assert_eq!(past(None), None, "{address:#x}");
+            }
+        }
     }
 
     /// The refusal names the call the program made, its descriptor, what Umbra

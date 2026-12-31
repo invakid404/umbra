@@ -6,6 +6,12 @@ struct GroundState {
     memory: std::collections::BTreeMap<u64, u8>,
     /// A read that starts here fails for another reason than the address.
     broken: Option<u64>,
+    /// The same, once: the kind of the failure. The next read there succeeds.
+    broken_once: Option<(u64, ErrorKind)>,
+    /// The registers cannot be read while such a failure lasts, and once after it.
+    registers_fail: bool,
+    /// What a lease renewal fails with.
+    renewal: Option<UmbraError>,
     /// Low numbers the kernel has, and the ones that carry the library's mark.
     kernel: Vec<i32>,
     marked: Vec<i32>,
@@ -76,7 +82,10 @@ impl TraceBackend for Ground {
     }
     fn read_memory(&mut self, _: TaskId, address: u64, out: &mut [u8]) -> Result<()> {
         client_range(address, out.len())?;
-        let state = self.get();
+        let mut state = self.get();
+        if let Some((_, kind)) = state.broken_once.take_if(|(at, _)| *at == address) {
+            return Err(error(kind, "test.memory", "once"));
+        }
         if state.broken == Some(address) {
             return Err(error(ErrorKind::ProtocolMismatch, "test.memory", "broken"));
         }
@@ -105,6 +114,9 @@ impl TraceBackend for Ground {
         Ok(ReadCopy::Complete)
     }
     fn registers(&mut self, _: ThreadId) -> Result<RegisterSet> {
+        if std::mem::take(&mut self.get().registers_fail) {
+            return Err(error(ErrorKind::Io, "test.registers", "once"));
+        }
         Ok(close_registers())
     }
     fn set_registers(&mut self, _: ThreadId, _: &RegisterSet) -> Result<()> {
@@ -169,7 +181,7 @@ impl SyscallAbi for Ground {
                 offset: None,
             },
             // As the macOS ABI: the block of the library, then the list, then the
-            // times. Its own client checks each range.
+            // times, each range checked before its read.
             INTERPOSE_SETTIMES => {
                 let mut call = [0u8; 32];
                 memory.read(word(2), &mut call)?;
@@ -177,7 +189,10 @@ impl SyscallAbi for Ground {
                     u64::from_le_bytes(call[slot * 8..slot * 8 + 8].try_into().unwrap())
                 };
                 for (address, size) in [(at(0), 24), (at(1), at(2) as usize)] {
-                    client_range(address, size)?;
+                    if address.checked_add(size as u64).is_none() {
+                        let refused = error(ErrorKind::Io, "test.decode", "past the end");
+                        return Err(refused.with_errno(Errno(14)));
+                    }
                     memory.read(address, &mut vec![0; size])?;
                 }
                 panic!("a decoded time change")
@@ -245,7 +260,7 @@ impl NamespaceSession for Ground {
         Ok(())
     }
     fn renew_writer(&mut self) -> Result<WriterLease> {
-        unreachable!("the clock is stopped")
+        Err(self.get().renewal.clone().expect("the clock is stopped"))
     }
     fn prepare(&mut self, id: OperationId, action: &ResolvedAction) -> Result<PreparedAction> {
         Ok(PreparedAction {
@@ -281,6 +296,9 @@ fn ground() -> (Supervisor, Ground, StoppedClock) {
     let ground = Ground(Arc::new(std::sync::Mutex::new(GroundState {
         memory: std::collections::BTreeMap::new(),
         broken: None,
+        broken_once: None,
+        registers_fail: false,
+        renewal: None,
         kernel: vec![0, 1, 2],
         marked: vec![],
         content: vec![],
@@ -567,6 +585,62 @@ fn routed_time_change_with_an_unreadable_address_is_efault() {
     ground.get().broken = Some(list);
     let refused = library_call(&mut s, &ground, &[call, 4096, block, 0]).unwrap_err();
     assert_eq!(refused.kind, ErrorKind::ProtocolMismatch);
+}
+
+/// A failure that lasts for one read ends the run with its own error, also when a
+/// later look would find a bad address.
+#[test]
+fn routed_time_change_ends_the_run_with_its_first_error() {
+    let (hole, list, times, block) = (1 << 30, 1 << 16, 1 << 17, 1 << 18);
+    let call = umbra_platform::INTERPOSE_SETTIMES;
+    let refused = |list_at, times_at, at, kind, registers_fail| {
+        let (mut s, ground, _clock) = ground();
+        ground.map(list, &[0; 24]);
+        ground.map(times, &[0; 16]);
+        ground.parts(block, &[(list_at, times_at), (16, 0)]);
+        ground.get().broken_once = Some((at, kind));
+        ground.get().registers_fail = registers_fail;
+        let result = library_call(&mut s, &ground, &[call, 4096, block, 0]);
+        assert!(ground.get().answers.is_empty(), "{:?}", ground.answer());
+        let refused = result.unwrap_err();
+        assert_eq!((refused.kind, &*refused.context), (kind, "once"));
+    };
+    // The library's own block, with bad addresses behind it.
+    for kind in [ErrorKind::ProtocolMismatch, ErrorKind::Io] {
+        refused(hole, times, block, kind, false);
+        refused(list, hole, block, kind, false);
+    }
+    // The list, then the times: another kind, and a platform that fails as a whole.
+    for (list_at, times_at, at) in [(list, hole, list), (hole, times, hole), (list, hole, hole)] {
+        refused(list_at, times_at, at, ErrorKind::ProtocolMismatch, false);
+        refused(list_at, times_at, at, ErrorKind::Io, true);
+    }
+}
+
+/// A failed renewal before one of the program's addresses is read is Umbra's own
+/// error, whatever errno it carries.
+#[test]
+fn routed_time_change_ends_the_run_with_a_failed_renewal() {
+    let (_s, ground, _clock) = ground();
+    ground.map(1 << 18, &[0; 32]);
+    let renewal = error(ErrorKind::Io, "test.renewal", "lost").with_errno(Errno(14));
+    ground.get().renewal = Some(renewal.clone());
+    let (mut control, mut namespace, mut renew_at) = (ground.clone(), ground.clone(), None);
+    let mut memory = TaskMemory {
+        control: &mut control,
+        task: task(1),
+        namespace: &mut namespace,
+        renew_at: &mut renew_at,
+        interval: Some(Duration::from_secs(1)),
+        times: Some(ThreadId(task(1).0)),
+        block_read: false,
+        failed: None,
+    };
+    memory.read(1 << 18, &mut [0; 32]).unwrap();
+    *memory.renew_at = Some(clock_now());
+    let refused = memory.read(1 << 30, &mut [0; 24]).unwrap_err();
+    assert_eq!(refused, renewal);
+    assert!(!memory.program_fault(&refused));
 }
 
 /// Only an unreadable address is the program's EFAULT. The read of the pages one

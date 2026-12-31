@@ -34,6 +34,28 @@ struct TaskMemory<'a> {
     namespace: &'a mut dyn umbra_overlay::NamespaceSession,
     renew_at: &'a mut Option<Instant>,
     interval: Option<Duration>,
+    /// The thread of a time change on a routed descriptor. Its decode reads the
+    /// library's own block first, then the attribute list and the times at the
+    /// addresses that the program gave.
+    times: Option<ThreadId>,
+    /// That block has been read.
+    block_read: bool,
+    /// The error of the failed read, and whether an address of the program was at
+    /// fault. Decided when the read fails: a later look can find another cause.
+    failed: Option<(UmbraError, bool)>,
+}
+
+impl TaskMemory<'_> {
+    /// Whether the decode failed at an address that the program gave. If no read
+    /// failed, an errno in the error is the ABI's own answer for a range past the
+    /// last address.
+    fn program_fault(&self, error: &UmbraError) -> bool {
+        self.times.is_some()
+            && match &self.failed {
+                Some((first, address)) => *address && first == error,
+                None => error.errno == Some(umbra_core::Errno(14)),
+            }
+    }
 }
 
 /// A call's number for refusal messages; a call through the interposer's trap
@@ -105,9 +127,26 @@ fn renew_due(
 
 impl TraceMemory for TaskMemory<'_> {
     fn read(&mut self, address: u64, out: &mut [u8]) -> Result<()> {
-        renew_due(self.namespace, self.renew_at, self.interval)?;
-        self.control.read_memory(self.task, address, out)
+        if let Err(e) = renew_due(self.namespace, self.renew_at, self.interval) {
+            self.failed = Some((e.clone(), false));
+            return Err(e);
+        }
+        if let Err(e) = self.control.read_memory(self.task, address, out) {
+            let program = match self.times {
+                Some(thread) if self.block_read => address_at_fault(self.control, thread, &e),
+                _ => false,
+            };
+            self.failed = Some((e.clone(), program));
+            return Err(e);
+        }
+        self.block_read = true;
+        Ok(())
     }
+}
+
+/// The rule of `Supervisor::address_fault_or`, which says why.
+fn address_at_fault(control: &mut dyn TraceControl, thread: ThreadId, error: &UmbraError) -> bool {
+    error.kind == ErrorKind::Io && control.registers(thread).is_ok()
 }
 
 fn error(kind: ErrorKind, operation: &str, context: impl Into<String>) -> UmbraError {
@@ -1425,23 +1464,32 @@ impl Supervisor {
                 .map_err(ofd_error)?;
             return self.descriptor_success(thread, &mut registers, 0);
         }
-        let operation = {
+        let times = darwin_word(&registers, 16) == Some(umbra_platform::INTERPOSE_TRAP)
+            && darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_SETTIMES);
+        let decoded = {
             let mut memory = TaskMemory {
                 control: &mut *self.platform.control,
                 task,
                 namespace: &mut *self.namespace,
                 renew_at: &mut self.renew_at,
                 interval: self.budget.as_ref().map(|b| b.renew_after),
+                times: times.then_some(thread),
+                block_read: false,
+                failed: None,
             };
-            self.platform.abi.decode_entry(&registers, &mut memory)
+            let decoded = self.platform.abi.decode_entry(&registers, &mut memory);
+            decoded.map_err(|e| (memory.program_fault(&e), e))
         };
-        let operation = match operation {
+        let operation = match decoded {
             Ok(operation) => operation,
-            // A second failure while it looks would hide the first one.
-            Err(e) => match self.times_fault(task, thread, &registers, &e) {
-                Ok(Some(errno)) => return self.deny_to_tracee(thread, &mut registers, errno),
-                _ => return Err(e),
-            },
+            Err((true, _)) => {
+                // Darwin looks at the descriptor first.
+                let fd = umbra_core::TracedFd(darwin_word(&registers, 1).unwrap() as i32);
+                let open = self.process(task)?.context.fds.contains_key(&fd);
+                let errno = umbra_core::Errno(if open { 14 } else { 9 });
+                return self.deny_to_tracee(thread, &mut registers, errno);
+            }
+            Err((false, e)) => return Err(e),
         };
         if let Some((owner, raw, physical)) = delegated {
             if owner != task
@@ -2661,12 +2709,10 @@ impl Supervisor {
         thread: ThreadId,
         error: UmbraError,
     ) -> Result<umbra_core::Errno> {
-        if error.kind != ErrorKind::Io {
-            return Err(error);
-        }
-        match self.platform.control.registers(thread) {
-            Ok(_) => Ok(umbra_core::Errno(14)),
-            Err(_) => Err(error),
+        if address_at_fault(&mut *self.platform.control, thread, &error) {
+            Ok(umbra_core::Errno(14))
+        } else {
+            Err(error)
         }
     }
 
@@ -2687,47 +2733,6 @@ impl Supervisor {
             Ok(()) => Ok(Ok(())),
             Err(e) => Ok(Err(self.address_fault_or(thread, e)?)),
         }
-    }
-
-    /// The answer for a time change on a routed descriptor whose attribute list or
-    /// times the decode could not read. The platform reads both, and its error does
-    /// not say whether the address was at fault, so each is read again here. `None`
-    /// if both can be read: then the error has another cause and ends the run.
-    fn times_fault(
-        &mut self,
-        task: TaskId,
-        thread: ThreadId,
-        registers: &umbra_core::RegisterSet,
-        cause: &UmbraError,
-    ) -> Result<Option<umbra_core::Errno>> {
-        if cause.kind == ErrorKind::UnsupportedCapability
-            || darwin_word(registers, 16) != Some(umbra_platform::INTERPOSE_TRAP)
-            || darwin_word(registers, 0) != Some(umbra_platform::INTERPOSE_SETTIMES)
-        {
-            return Ok(None);
-        }
-        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
-        // The library's own block: the list, the times, their size, the options.
-        let mut call = [0u8; 32];
-        let block = darwin_word(registers, 2).unwrap();
-        self.service_renewal()?;
-        self.platform.control.read_memory(task, block, &mut call)?;
-        let mut list = [0u8; umbra_platform::dirents::ATTRLIST_BYTES];
-        let mut times = [0u8; 32];
-        // The decode reads the times only when their size fits the list, so at
-        // most two.
-        let size = word(&call[16..24]).min(32) as usize;
-        let mut read = self.read_program(task, thread, word(&call[..8]), &mut list)?;
-        if read.is_ok() {
-            read = self.read_program(task, thread, word(&call[8..16]), &mut times[..size])?;
-        }
-        let Err(errno) = read else {
-            return Ok(None);
-        };
-        // Darwin looks at the descriptor first.
-        let fd = umbra_core::TracedFd(darwin_word(registers, 1).unwrap() as i32);
-        let open = self.process(task)?.context.fds.contains_key(&fd);
-        Ok(Some(if open { errno } else { umbra_core::Errno(9) }))
     }
 
     /// The ABI's buffer binding for this entry, with a tracee-caused refusal
@@ -7107,6 +7112,9 @@ mod tests {
             task: task(1),
             renew_at: &mut deadline,
             interval: Some(Duration::from_secs(1)),
+            times: None,
+            block_read: false,
+            failed: None,
         };
         assert_eq!(
             memory.read(0, &mut [0]).unwrap_err().kind,
