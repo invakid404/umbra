@@ -2226,6 +2226,25 @@ jobs:
             grep -Fq "test routed_host_map_${case} ... " "$proof"
             grep -Fxq "routed: host_map_${case} verified" "$proof"
           done
+          # Mappings of routed files (#613). The last three end at the child's fault (#684).
+          for case in both_types directory directory_changed exec extra_bits_private \
+              extra_bits_refused fixed_private fixed_shared flag_bits fork_then_write fsync_other \
+              full_private_read full_shared_read hard_limit length locale move_holders msync_flags \
+              msync_page msync_reader no_room outside_after outside_before outside_unchanged \
+              parked_wait \
+              private_final private_fork private_hint private_none_raised private_read \
+              private_rights_ro private_rights_rw raise_denied raise_exit ranges read_changed \
+              read_new read_then_write same_page_store_first same_page_write_first script_marker \
+              second_thread several_names shared_hint shared_rights_ro shared_rights_rw shared_two store_exit \
+              truncating_open unaligned_private unaligned_shared unmap_then_write write_only \
+              zero_private zero_shared; do
+            grep -Fq "test routed_mapping::routed_mapping_${case} ... " "$proof"
+            grep -Fxq "routed: mapping_${case} verified" "$proof"
+          done
+          for case in lower_private lower_shared past_end; do
+            grep -Fq "test routed_mapping::routed_mapping_${case} ... " "$proof"
+            grep -Fxq "routed: mapping_${case} stops at #684" "$proof"
+          done
           grep -Fq 'test routed_dev_missing_parent ... ' "$proof"
           grep -Fxq 'routed: dev_missing_parent verified' "$proof"
           for case in routed_directory_dup_bulk routed_directory_dup_exec routed_low_alias_plain_spawn; do

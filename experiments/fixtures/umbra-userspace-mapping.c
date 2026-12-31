@@ -1,0 +1,651 @@
+/*
+ * Mappings of routed files (#613). usage: umbra-userspace-mapping <case> <seed> <other>
+ *
+ * Every expected value is native behaviour, and the test runs each case without
+ * umbra first. The seed is three pages of 'a', 'b' and 'c' and 100 bytes of 'd'.
+ * Orders between processes are forced by a byte on a pipe or by a shared page.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <libproc.h>
+#include <locale.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define PAGE 16384L
+#define SIZE (3 * PAGE + 100)
+#define SAY(...) dprintf(2, "routed: " __VA_ARGS__)
+
+static const char *name, *seed, *other, *self;
+
+static void want(const char *what, long got, long wanted) {
+    if (got == wanted) return;
+    SAY("%s: %s is %ld, not %ld\n", name, what, got, wanted);
+    _exit(1);
+}
+static void must(const char *what, int ok) {
+    if (ok) return;
+    SAY("%s: precondition %s errno=%d\n", name, what, errno);
+    _exit(81);
+}
+static int opened(const char *path, int flags) {
+    int fd = open(path, flags, 0644);
+    must("open", fd >= 0);
+    return fd;
+}
+/* One byte of the file, by a read. -1 at the end. */
+static long at(int fd, off_t offset) {
+    unsigned char b = 0;
+    ssize_t n = pread(fd, &b, 1, offset);
+    return n == 1 ? b : n == 0 ? -1 : -2;
+}
+/* One byte of the file, through a descriptor of its own. */
+static long now(off_t offset) {
+    int fd = opened(seed, O_RDONLY);
+    long b = at(fd, offset);
+    close(fd);
+    return b;
+}
+/* The errno of a mapping call, 0 if it worked. The descriptor's offset must not move. */
+static char *map;
+static int mapped(void *where, size_t length, int prot, int flags, int fd, off_t offset) {
+    off_t before = lseek(fd, 0, SEEK_CUR);
+    map = mmap(where, length, prot, flags, fd, offset);
+    int e = map == MAP_FAILED ? errno : 0;
+    want("offset after mmap", lseek(fd, 0, SEEK_CUR), before);
+    return e;
+}
+static void put(int fd, const char *two, off_t offset) { want("pwrite", pwrite(fd, two, 2, offset), 2); }
+static int code(int r) { return r ? errno : 0; }
+
+/* A second thread that looks for a descriptor nobody opened, all the time. */
+static struct { int first; volatile int on, stop; volatile long rounds, seen; } watch;
+static void *watches(void *unused) {
+    (void)unused;
+    while (!watch.stop) {
+        for (int n = watch.first; n < watch.first + 8; n++)
+            if (fcntl(n, F_GETFD) != -1) watch.seen++;
+        watch.rounds++;
+        watch.on = 1;
+    }
+    return 0;
+}
+
+static int up[2], down[2];
+static void tell(int fd) { must("tell", write(fd, "x", 1) == 1); }
+static void hear(int fd) { char c; must("hear", read(fd, &c, 1) == 1); }
+static pid_t forked(void) {
+    must("pipe", !pipe(up) && !pipe(down));
+    pid_t p = fork();
+    must("fork", p >= 0);
+    return p;
+}
+static int ended(pid_t p) {
+    int st = 0;
+    must("waitpid", waitpid(p, &st, 0) == p);
+    return st;
+}
+
+static int signal_of(int status) { return WIFSIGNALED(status) ? WTERMSIG(status) : 0; }
+static int exit_of(int status) { return WIFEXITED(status) ? WEXITSTATUS(status) : -1; }
+
+/* Every protection, on one kind of descriptor. `answers` holds one errno per protection. */
+static void rights(int access, int type, const int answers[8]) {
+    int fd = opened(seed, access), look = opened(seed, O_RDONLY);
+    for (int prot = 0; prot < 8; prot++) {
+        char what[40];
+        snprintf(what, sizeof what, "errno of protection %d", prot);
+        want(what, mapped(0, SIZE, prot, type, fd, 0), answers[prot]);
+        if (answers[prot]) continue;
+        if ((prot & 1) && !(prot & 4)) want("mapped byte", map[PAGE], 'b');
+        if (prot & 2) {
+            map[1] = 'Z';
+            want("byte in the file after a store", at(look, 1), type == MAP_SHARED ? 'Z' : 'a');
+            map[1] = 'a';
+        }
+        want("munmap", munmap(map, SIZE), 0);
+    }
+}
+
+/* Take every number below the limit. */
+static void fill(rlim_t soft, rlim_t hard) {
+    struct rlimit l = {soft, hard};
+    must("setrlimit", !setrlimit(RLIMIT_NOFILE, &l));
+    int one = opened("/dev/null", O_RDONLY);
+    while (dup(one) >= 0) {}
+    must("full table", errno == EMFILE);
+}
+
+/* Is any range of this process the file `s`? Asked only at `where` if that is not 0. */
+static int holds(const struct stat *s, unsigned long long where) {
+    struct proc_regionwithpathinfo r;
+    unsigned long long a = where;
+    for (;;) {
+        int n = proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, a, &r, sizeof r);
+        if (n <= 0) { must("region query", !where && (errno == EINVAL || errno == ESRCH)); return 0; }
+        const struct vinfo_stat *v = &r.prp_vip.vip_vi.vi_stat;
+        if (v->vst_ino == s->st_ino && v->vst_dev == (uint32_t)s->st_dev) return 1;
+        if (where) return 0;
+        a = r.prp_prinfo.pri_address + r.prp_prinfo.pri_size;
+    }
+}
+
+static volatile int handled;
+static void count(int s) { (void)s; handled++; }
+static struct { pid_t child, got; int status; volatile int on; } waiter;
+static void *waits(void *v) {
+    (void)v;
+    waiter.on = 1;
+    waiter.got = waitpid(waiter.child, &waiter.status, 0);
+    return 0;
+}
+
+#define IS(x) (!strcmp(name, x))
+static int run(void) {
+    int fd, two;
+    char *m;
+    pid_t p;
+
+    if (IS("private_rights_ro")) { rights(O_RDONLY, MAP_PRIVATE, (int[]){0, 0, 0, 0, 1, 1, 1, 1}); return 0; }
+    if (IS("private_rights_rw")) { rights(O_RDWR, MAP_PRIVATE, (int[]){0, 0, 0, 0, 1, 1, 1, 1}); return 0; }
+    if (IS("shared_rights_ro")) { rights(O_RDONLY, MAP_SHARED, (int[]){0, 0, 13, 13, 1, 1, 13, 13}); return 0; }
+    if (IS("shared_rights_rw")) { rights(O_RDWR, MAP_SHARED, (int[]){0, 0, 0, 0, 1, 1, 1, 1}); return 0; }
+    if (IS("write_only")) {
+        fd = opened(seed, O_WRONLY);
+        want("private, no rights", mapped(0, SIZE, 0, MAP_PRIVATE, fd, 0), 0);
+        want("shared, no rights", mapped(0, SIZE, 0, MAP_SHARED, fd, 0), 0);
+        m = map;
+        for (int prot = 1; prot < 8; prot++) {
+            want("private", mapped(0, SIZE, prot, MAP_PRIVATE, fd, 0), 13);
+            want("shared", mapped(0, SIZE, prot, MAP_SHARED, fd, 0), 13);
+        }
+        want("raise to 2", code(mprotect(m, SIZE, 2)), 0);
+        want("raise to 3", code(mprotect(m, SIZE, 3)), 0);
+        return 0;
+    }
+    if (IS("extra_bits_private") || IS("extra_bits_refused")) {
+        int ok = IS("extra_bits_private"), bits[] = {ok ? 0x20 : 0x4, ok ? 0x40 : 0x8, ok ? 0x40 : 0x800};
+        fd = opened(seed, O_RDONLY);
+        for (int i = 0; i < 3; i++) {
+            want("private read with one more flag", mapped(0, SIZE, 1, MAP_PRIVATE | bits[i], fd, 0), ok ? 0 : 22);
+            if (ok) want("mapped byte", map[0], 'a');
+        }
+        return 0;
+    }
+    if (IS("flag_bits")) {
+        static const int bits[][2] = {{0x20, 0}, {0x40, 0}, {0x80, 0}, {0x100, 0}, {0x200, 0}, {0x400, 0},
+            {0x4000, 0}, {0x40000, 0}, {0x2000, 1}, {0x8000, 12}, {0x80000, 22}};
+        fd = opened(seed, O_RDWR);
+        for (int i = 0; i < 11; i++) {
+            char what[40];
+            snprintf(what, sizeof what, "errno with flag 0x%x", bits[i][0]);
+            want(what, mapped(0, SIZE, 3, MAP_SHARED | bits[i][0], fd, 0), bits[i][1]);
+        }
+        return 0;
+    }
+    if (IS("both_types")) {
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED | MAP_PRIVATE, fd, 0), 0);
+        map[0] = 90;
+        want("byte in another open", now(0), 90);
+        return 0;
+    }
+    if (IS("raise_denied")) {
+        fd = opened(seed, O_RDONLY);
+        want("shared", mapped(0, SIZE, 1, MAP_SHARED, fd, 0), 0);
+        want("shared raise to 2", code(mprotect(map, SIZE, 2)), 13);
+        want("shared raise to 3", code(mprotect(map, SIZE, 3)), 13);
+        want("private", mapped(0, SIZE, 1, MAP_PRIVATE, fd, 0), 0);
+        want("private raise to 3", code(mprotect(map, SIZE, 3)), 0);
+        map[0] = 'Z';
+        want("byte in the file", at(fd, 0), 'a');
+        return 0;
+    }
+    if (IS("fixed_private") || IS("fixed_shared") || IS("private_hint") || IS("shared_hint")) {
+        int fixed = !strncmp(name, "fixed", 5), type = strstr(name, "private") ? MAP_PRIVATE : MAP_SHARED;
+        fd = opened(seed, O_RDONLY);
+        char *hole = mmap(0, 8 * PAGE, 3, MAP_ANON | MAP_PRIVATE, -1, 0);
+        must("hole", hole != MAP_FAILED);
+        memset(hole, 'h', 8 * PAGE);
+        if (!fixed) must("room", !munmap(hole + 2 * PAGE, 4 * PAGE));
+        want("mmap", mapped(hole + 2 * PAGE, SIZE, 1, type | (fixed ? MAP_FIXED : 0), fd, 0), 0);
+        want("distance to the address", map - (hole + 2 * PAGE), 0);
+        want("page before", hole[2 * PAGE - 1], 'h');
+        want("first byte", map[0], 'a');
+        want("last byte", map[SIZE - 1], 'd');
+        want("page after", hole[6 * PAGE], 'h');
+        return 0;
+    }
+    if (IS("directory") || IS("directory_changed")) {
+        char d[1100];
+        snprintf(d, sizeof d, "%s.folder", other);
+        must("mkdir", !mkdir(d, 0755));
+        if (IS("directory_changed")) must("mkdir inside", !mkdir(strcat(d, "/one"), 0755));
+        fd = opened(d, O_RDONLY);
+        want("private", mapped(0, PAGE, 1, MAP_PRIVATE, fd, 0), 22);
+        want("shared", mapped(0, PAGE, 1, MAP_SHARED, fd, 0), 22);
+        return 0;
+    }
+    if (IS("locale")) {
+        const char *l = setlocale(LC_ALL, "C.UTF-8");
+        want("locale is set", l && !strcmp(l, "C.UTF-8"), 1);
+        return 0;
+    }
+    if (IS("private_read")) {
+        fd = opened(seed, O_RDONLY);
+        want("mmap", mapped(0, SIZE, 1, MAP_PRIVATE, fd, 0), 0);
+        want("last byte", map[SIZE - 1], 'd');
+        return 0;
+    }
+    if (IS("private_final")) {
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_PRIVATE, fd, 0), 0);
+        map[0] = 86;
+        want("own byte", map[0], 86);
+        want("byte in the file", at(fd, 0), 'a');
+        want("munmap", munmap(map, SIZE), 0);
+        want("byte in the file after unmap", now(0), 'a');
+        return 0;
+    }
+    if (IS("private_none_raised")) {
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 0, MAP_PRIVATE, fd, 0), 0);
+        put(fd, "12", 0);
+        put(fd, "34", PAGE);
+        want("raise to 1", code(mprotect(map, SIZE, 1)), 0);
+        want("mapped page 0", map[0], 'a');
+        want("mapped page 1", map[PAGE], 'b');
+        want("file page 0", at(fd, 0), '1');
+        return 0;
+    }
+    if (IS("private_fork")) {
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_PRIVATE, fd, 0), 0);
+        map[0] = 80;
+        if (!(p = forked())) {
+            want("byte from the parent", map[0], 80);
+            map[0] = map[PAGE] = 67;
+            tell(up[1]);
+            hear(down[0]);
+            want("child page 1", map[PAGE], 67);
+            _exit(0);
+        }
+        hear(up[0]);
+        want("parent page 0", map[0], 80);
+        want("parent page 1", map[PAGE], 'b');
+        tell(down[1]);
+        want("child status", ended(p), 0);
+        want("file page 0", now(0), 'a');
+        return 0;
+    }
+    if (IS("lower_private") || IS("lower_shared") || IS("past_end")) {
+        fd = opened(seed, O_RDWR);
+        if (!(p = forked())) {
+            if (IS("past_end")) {
+                want("mmap", mapped(0, 5 * PAGE, 3, MAP_SHARED, fd, 0), 0);
+                map[2 * PAGE] = 76;
+                SAY("%s last page %d then page 4\n", name, map[2 * PAGE]);
+                _exit(((volatile char *)map)[4 * PAGE]);
+            }
+            want("mmap", mapped(0, SIZE, 3, IS("lower_shared") ? MAP_SHARED : MAP_PRIVATE, fd, 0), 0);
+            map[0] = 76;
+            want("lower", code(mprotect(map, SIZE, 1)), 0);
+            SAY("%s lowered %d then stores\n", name, map[0]);
+            *(volatile char *)map = 'x';
+            _exit(0);
+        }
+        want("child signal", signal_of(ended(p)), SIGBUS);
+        want("byte in the file", now(IS("past_end") ? 2 * PAGE : 0), IS("lower_shared") || IS("past_end") ? 76 : IS("past_end") ? 'c' : 'a');
+        return 0;
+    }
+    if (IS("read_changed") || IS("read_new")) {
+        two = opened(seed, O_RDWR);
+        put(two, "12", 0);
+        if (IS("read_changed")) put(two, "34", PAGE);
+        put(two, "56", 2 * PAGE);
+        fd = opened(seed, O_RDONLY);
+        want("mmap", mapped(0, SIZE, 1, MAP_SHARED, fd, 0), 0);
+        want("page 0", map[0], '1');
+        want("page 1", map[PAGE], IS("read_changed") ? '3' : 'b');
+        want("page 2", map[2 * PAGE + 1], '6');
+        want("tail", map[SIZE - 1], 'd');
+        return 0;
+    }
+    if (IS("read_then_write") || IS("fork_then_write") || IS("unmap_then_write")) {
+        fd = opened(seed, O_RDONLY);
+        want("mmap", mapped(0, SIZE, 1, MAP_SHARED, fd, 0), 0);
+        want("before", map[0], 'a');
+        p = 0;
+        if (IS("fork_then_write") && !(p = forked())) {
+            want("child before", map[0], 'a');
+            tell(up[1]);
+            hear(down[0]);
+            want("child after", map[0], '1');
+            _exit(0);
+        }
+        if (p) hear(up[0]);
+        if (IS("unmap_then_write")) want("munmap", munmap(map, SIZE), 0);
+        put(opened(seed, O_RDWR), "12", 0);
+        if (p) { tell(down[1]); want("child status", ended(p), 0); }
+        if (!IS("unmap_then_write")) want("after", map[1], '2');
+        want("a new open", now(0), '1');
+        return 0;
+    }
+    if (IS("shared_two")) {
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        map[0] = 80;
+        if (!(p = forked())) {
+            want("child page 0", map[0], 80);
+            map[PAGE] = 67;
+            tell(up[1]);
+            hear(down[0]);
+            want("child after the write", map[0], '1');
+            _exit(0);
+        }
+        hear(up[0]);
+        want("parent page 1", map[PAGE], 67);
+        put(fd, "12", 0);
+        tell(down[1]);
+        want("child status", ended(p), 0);
+        return 0;
+    }
+    if (IS("store_exit") || IS("raise_exit")) {
+        int raise = IS("raise_exit");
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, raise ? 1 : 3, MAP_SHARED, fd, 0), 0);
+        if (raise) want("raise to 3", code(mprotect(map, SIZE, 3)), 0);
+        map[0] = 82;
+        map[PAGE] = 85;
+        want("close", close(fd), 0);
+        want("munmap", munmap(map, SIZE), 0);
+        return 0;
+    }
+    if (IS("exec")) {
+        struct stat s;
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        map[0] = 88;
+        struct proc_regionwithpathinfo r;
+        must("region query", proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, (unsigned long long)map, &r, sizeof r) > 0);
+        s.st_ino = r.prp_vip.vip_vi.vi_stat.vst_ino;
+        s.st_dev = (dev_t)r.prp_vip.vip_vi.vi_stat.vst_dev;
+        want("the range is the file", holds(&s, (unsigned long long)map), 1);
+        char ino[32], dev[32];
+        snprintf(ino, sizeof ino, "%llu", (unsigned long long)s.st_ino);
+        snprintf(dev, sizeof dev, "%d", (int)s.st_dev);
+        execl(self, self, "exec_after", seed, other, ino, dev, (char *)0);
+        must("exec", 0);
+    }
+    if (IS("msync_reader") || IS("msync_page")) {
+        int page = IS("msync_page");
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        map[0] = 87;
+        if (page) map[PAGE] = 89;
+        want("msync", code(msync(map + page * PAGE, PAGE, MS_SYNC)), 0);
+        want("the synced page", now(page * PAGE), page ? 89 : 87);
+        tell(1);
+        hear(0);
+        return 0;
+    }
+    if (IS("fsync_other")) {
+        fd = opened(seed, O_RDWR);
+        two = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        map[PAGE] = 70;
+        want("fsync", code(fsync(two)), 0);
+        want("page 0", at(two, 0), 'a');
+        want("page 1", at(two, PAGE), 70);
+        tell(1);
+        hear(0);
+        return 0;
+    }
+    if (IS("msync_flags")) {
+        static const int flags[][2] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {8, 0}, {16, 0}, {18, 0}, {32, 0}, {17, 22}};
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        for (int i = 0; i < 10; i++) {
+            char what[40];
+            snprintf(what, sizeof what, "msync with flags %d", flags[i][0]);
+            want(what, code(msync(map, PAGE, flags[i][0])), flags[i][1]);
+        }
+        want("msync at an odd address", code(msync(map + 1, PAGE, MS_SYNC)), 22);
+        must("hole", !munmap(map + PAGE, PAGE));
+        want("msync over a hole", code(msync(map, 3 * PAGE, MS_SYNC)), 12);
+        return 0;
+    }
+    if (IS("same_page_store_first") || IS("same_page_write_first")) {
+        int first = IS("same_page_store_first");
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        if (first) map[100] = 77;
+        put(fd, "12", 0);
+        if (!first) map[100] = 77;
+        want("page 0", map[1], '2');
+        want("byte 100", at(fd, 100), 77);
+        return 0;
+    }
+    if (IS("length")) {
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        map[100] = 77;
+        want("shrink", code(ftruncate(fd, 50)), 0);
+        want("extend", code(ftruncate(fd, SIZE)), 0);
+        want("byte 100 after shrink and extend", map[100], 0);
+        want("page 1 after shrink and extend", map[PAGE], 0);
+        map[100] = 77;
+        two = opened(seed, O_WRONLY | O_APPEND);
+        want("append", write(two, "ee", 2), 2);
+        want("size", lseek(fd, 0, SEEK_END), SIZE + 2);
+        want("byte 100 after an append", at(fd, 100), 77);
+        want("appended byte in the mapping", map[SIZE + 1], 'e');
+        return 0;
+    }
+    if (IS("ranges")) {
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        map[0] = 65;
+        map[PAGE] = 66;
+        map[2 * PAGE] = 67;
+        want("unmap page 0", munmap(map, PAGE), 0);
+        want("lower page 1", code(mprotect(map + PAGE, PAGE, 1)), 0);
+        for (int i = 0; i < 3; i++) want("file", now(i * PAGE), 65 + i);
+        return 0;
+    }
+    if (strstr(name, "zero_") == name || strstr(name, "unaligned_") == name) {
+        int zero = name[0] == 'z', type = strstr(name, "private") ? MAP_PRIVATE : MAP_SHARED;
+        fd = opened(seed, O_RDONLY);
+        want("errno", mapped(0, zero ? 0 : PAGE, 1, type, fd, zero ? 0 : 1), 22);
+        return 0;
+    }
+    if (IS("full_shared_read") || IS("full_private_read")) {
+        struct rlimit l;
+        fd = opened(seed, O_RDONLY);
+        must("getrlimit", !getrlimit(RLIMIT_NOFILE, &l));
+        fill(32, l.rlim_max);
+        want("mmap", mapped(0, SIZE, 1, IS("full_shared_read") ? MAP_SHARED : MAP_PRIVATE, fd, 0), 0);
+        want("last byte", map[SIZE - 1], 'd');
+        return 0;
+    }
+    if (IS("hard_limit")) {
+        fd = opened(seed, O_RDONLY);
+        two = opened(seed, O_RDWR);
+        put(two, "12", 0);
+        fill(32, 32);
+        want("length 0", mapped(0, 0, 1, MAP_PRIVATE, fd, 0), 22);
+        want("offset 1", mapped(0, PAGE, 1, MAP_PRIVATE, fd, 1), 22);
+        want("length 0, executable", mapped(0, 0, 5, MAP_PRIVATE, fd, 0), 22);
+        want("offset 1, executable", mapped(0, PAGE, 5, MAP_PRIVATE, fd, 1), 22);
+        want("write only rights", mapped(0, PAGE, 2, MAP_SHARED, fd, 0), 13);
+        want("private read", mapped(0, SIZE, 1, MAP_PRIVATE, fd, 0), 0);
+        want("private byte", map[0], '1');
+        want("shared read", mapped(0, SIZE, 1, MAP_SHARED, fd, 0), 0);
+        want("shared byte", map[SIZE - 1], 'd');
+        char *hole = mmap(0, 8 * PAGE, 3, MAP_ANON | MAP_PRIVATE, -1, 0);
+        must("hole", hole != MAP_FAILED);
+        memset(hole, 'h', 8 * PAGE);
+        want("fixed", mapped(hole + 2 * PAGE, SIZE, 1, MAP_SHARED | MAP_FIXED, fd, 0), 0);
+        want("page before", hole[2 * PAGE - 1], 'h');
+        want("page after", hole[6 * PAGE], 'h');
+        put(two, "34", PAGE);
+        want("a later write", map[PAGE], '3');
+        return 0;
+    }
+    if (IS("move_holders")) {
+        fd = opened(seed, O_RDONLY);
+        want("mmap", mapped(0, SIZE, 1, MAP_SHARED, fd, 0), 0);
+        m = map;
+        want("second mmap", mapped(0, PAGE, 1, MAP_SHARED, fd, PAGE), 0);
+        pid_t kids[2];
+        int ends[2];
+        for (int i = 0; i < 2; i++) {
+            if (!(kids[i] = forked())) {
+                want("child page 1", map[0], 'b');
+                tell(up[1]);
+                hear(down[0]);
+                want("child page 0", m[0], '1');
+                want("child page 1 through both", m[PAGE] * 256 + map[0], '3' * 257);
+                _exit(0);
+            }
+            hear(up[0]);
+            ends[i] = down[1];
+        }
+        two = opened(seed, O_RDWR);
+        put(two, "12", 0);
+        put(two, "34", PAGE);
+        want("page 0", m[1], '2');
+        want("page 1 through both", m[PAGE] * 256 + map[0], '3' * 257);
+        for (int i = 0; i < 2; i++) { tell(ends[i]); want("child status", ended(kids[i]), 0); }
+        return 0;
+    }
+    if (IS("parked_wait")) {
+        struct sigaction a = {.sa_handler = count, .sa_flags = SA_RESTART};
+        pthread_t t;
+        must("handler", !sigaction(SIGCHLD, &a, 0));
+        fd = opened(seed, O_RDWR);
+        if (!(waiter.child = forked())) { hear(down[0]); _exit(7); }
+        must("thread", !pthread_create(&t, 0, waits, 0));
+        while (!waiter.on) {}
+        for (int i = 0; i < 60; i++) {
+            want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+            map[0] = 'A' + i % 26;
+            want("munmap", munmap(map, SIZE), 0);
+            if (i == 30) tell(down[1]);
+        }
+        must("join", !pthread_join(t, 0));
+        want("the wait's child", waiter.got, waiter.child);
+        want("its status", WEXITSTATUS(waiter.status), 7);
+        want("handler calls", handled, 1);
+        return 0;
+    }
+    if (IS("second_thread")) {
+        pthread_t t;
+        fd = opened(seed, O_RDWR);
+        /* The lowest free number: a file that is lent to map gets it for a moment. */
+        int spare[2];
+        must("pipe", !pipe(spare));
+        watch.first = spare[0];
+        close(spare[0]);
+        close(spare[1]);
+        must("thread", !pthread_create(&t, 0, watches, 0));
+        while (!watch.on) {}
+        for (int i = 0; i < 60; i++) {
+            want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+            map[0] = 'A' + i % 26;
+            want("msync", code(msync(map, PAGE, MS_SYNC)), 0);
+            want("munmap", munmap(map, SIZE), 0);
+            long before = watch.rounds;
+            while (watch.rounds < before + 2) {}
+        }
+        watch.stop = 1;
+        must("join", !pthread_join(t, 0));
+        want("numbers the second thread saw", watch.seen, 0);
+        return 0;
+    }
+    if (IS("no_room")) {
+        fd = opened(seed, O_RDWR);
+        want("extend", code(ftruncate(fd, 32L << 20)), 0);
+        want("plain private read", mapped(0, SIZE, 1, MAP_PRIVATE, fd, 0), 0);
+        want("its bytes", map[2 * PAGE], 'c');
+        want("unaligned", mapped(0, SIZE, 3, MAP_SHARED, fd, 1), 22);
+        SAY("no_room lets a plain read work\n");
+        want("shared", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        return 0;
+    }
+    if (IS("script_marker")) {
+        fd = opened(seed, O_RDWR);
+        static const char script[] = "#!/bin/sh\nexit 23\n#";
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        memcpy(map, script, sizeof script - 1);
+        map[sizeof script - 1] = '\n';
+        want("shorten", code(ftruncate(fd, sizeof script)), 0);
+        want("mode", code(fchmod(fd, 0755)), 0);
+        if (!(p = fork())) { execl(seed, seed, (char *)0); _exit(errno); }
+        want("the script's exit", exit_of(ended(p)), 23);
+        return 0;
+    }
+    if (IS("truncating_open")) {
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        map[PAGE] = 'X';
+        two = opened(seed, O_WRONLY | O_TRUNC);
+        want("write", write(two, "zz", 2), 2);
+        want("size", lseek(fd, 0, SEEK_END), 2);
+        want("first byte", map[0], 'z');
+        return 0;
+    }
+    if (IS("several_names")) {
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        map[0] = 'N';
+        want("the other name", at(opened(other, O_RDONLY), 0), 'N');
+        return 0;
+    }
+    /* A helper outside changes the file between the two signals, before or after this program's own change. */
+    if (!strncmp(name, "outside_", 8)) {
+        int after = IS("outside_after"), own = !IS("outside_unchanged");
+        fd = opened(seed, O_RDONLY);
+        want("mmap", mapped(0, SIZE, 1, MAP_SHARED, fd, 0), 0);
+        want("before", map[PAGE], 'b');
+        if (after) put(opened(seed, O_RDWR), "12", 0);
+        tell(1);
+        hear(0);
+        if (own && !after) put(opened(seed, O_RDWR), "12", 0);
+        /* Natively both files are one. Under umbra a file the run has changed is the run's own. */
+        long shown = after && getenv("UMBRA_MAPPING_ROUTED") ? 'b' : 'O';
+        want("the outside change, mapped", map[PAGE], shown);
+        want("the outside change, read", now(PAGE), shown);
+        return 0;
+    }
+    SAY("%s: unknown case\n", name);
+    return 86;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) return 64;
+    self = argv[0];
+    name = argv[1];
+    seed = argv[2];
+    other = argv[argc - 1];
+    if (IS("exec_after")) {
+        struct stat s;
+        s.st_ino = strtoull(argv[4], 0, 10);
+        s.st_dev = (dev_t)atoi(argv[5]);
+        want("ranges of the old file", holds(&s, 0), 0);
+        want("byte 0", now(0), 88);
+        SAY("exec finished\n");
+        return 0;
+    }
+    int r = run();
+    if (!r) SAY("%s finished\n", name);
+    return r;
+}

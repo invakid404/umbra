@@ -336,8 +336,14 @@ static int positions(const char *path, const char *case_name) {
         dprintf(2, "routed: %s before mmap\n", case_name);
         void *map = mmap(NULL, 5, shared ? PROT_READ : PROT_READ | PROT_WRITE,
                          shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
-        dprintf(2, "routed: %s returned failed=%d errno=%d\n", case_name, map == MAP_FAILED, errno);
-        return 160;
+        dprintf(2, "routed: %s returned failed=%d\n", case_name, map == MAP_FAILED);
+        CHECK(map != MAP_FAILED && !memcmp(map, "seed\n", 5));
+        if (!shared) {
+            *(char *)map = 'X';
+            char kept = 0;
+            CHECK(pread(fd, &kept, 1, 0) == 1 && kept == 's');
+        }
+        CHECK(!munmap(map, 5));
     } else if (!strcmp(case_name, "getpath")) {
         char name[1024];
         memset(name, 0xff, sizeof name);
