@@ -1172,8 +1172,8 @@ impl Supervisor {
                         ),
                     ));
                 }
-                // macOS 26 and older answer 0 and drop this bit, so the program
-                // reads back no flag and a fork child keeps the descriptor.
+                // xnu-11215.1.10 (macOS 15) and xnu-12377.1.9 (macOS 26) answer 0 and drop
+                // this bit, so the program reads back no flag and a fork child keeps the descriptor.
                 if mark & 2 != 0 && !self.keeps_close_on_fork()? {
                     mark &= !2;
                 }

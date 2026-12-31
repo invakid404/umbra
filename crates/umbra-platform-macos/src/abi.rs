@@ -791,9 +791,9 @@ fn setattrlist_times_inner(
     if options & !(FSOPT_NOFOLLOW | FSOPT_UTIMES_NULL) != 0 {
         if let Some(fd) = descriptor {
             return Err(unsupported(format!(
-                "fsetattrlist on descriptor {fd}: options {options:#x} are not served, \
-                 only {FSOPT_NOFOLLOW:#x} and {FSOPT_UTIMES_NULL:#x}; a routed file's store \
-                 keeps only its two times, so what another option asks for can not be done"
+                "fsetattrlist on descriptor {fd}: options {options:#x} have bits outside \
+                 {FSOPT_NOFOLLOW:#x} and {FSOPT_UTIMES_NULL:#x}; Umbra translates only the \
+                 modification and access time in this call and has no translation for those bits"
             )));
         }
         return Err(unsupported(format!("setattrlistat options {options:#x}")));
@@ -832,7 +832,7 @@ fn setattrlist_times_inner(
                 "no attribute is named".to_owned()
             } else {
                 format!(
-                    "attributes common={rest:#x} vol={:#x} dir={:#x} file={:#x} fork={:#x} can not be set",
+                    "attributes common={rest:#x} vol={:#x} dir={:#x} file={:#x} fork={:#x} are not served",
                     word(8),
                     word(12),
                     word(16),
@@ -840,8 +840,9 @@ fn setattrlist_times_inner(
                 )
             };
             return Err(unsupported(format!(
-                "fsetattrlist on descriptor {fd}: {asked}; a routed file's store keeps only its \
-                 modification time ({ATTR_CMN_MODTIME:#x}) and access time ({ATTR_CMN_ACCTIME:#x})"
+                "fsetattrlist on descriptor {fd}: {asked}; Umbra translates only the \
+                 modification time ({ATTR_CMN_MODTIME:#x}) and access time ({ATTR_CMN_ACCTIME:#x}) \
+                 in this call"
             )));
         }
         return Err(unsupported(format!(
@@ -1818,19 +1819,20 @@ mod tests {
         const CREATION: u32 = 0x200;
         let one = [(5, 0)];
         let two = [(5, 0), (6, 0)];
-        let kept = "a routed file's store keeps only its modification time (0x400) and access time (0x1000)";
+        let translated = "; Umbra translates only the modification time (0x400) and access time \
+                          (0x1000) in this call";
         for (refused, words) in [
             (
                 descriptor_attributes(CREATION, &one, 0, 0, None),
-                "attributes common=0x200 vol=0x0 dir=0x0 file=0x0 fork=0x0",
+                "attributes common=0x200 vol=0x0 dir=0x0 file=0x0 fork=0x0 are not served",
             ),
             (
                 descriptor_attributes(CREATION | ATTR_CMN_MODTIME, &two, 0, 0, None),
-                "attributes common=0x200 vol=0x0 dir=0x0 file=0x0 fork=0x0",
+                "attributes common=0x200 vol=0x0 dir=0x0 file=0x0 fork=0x0 are not served",
             ),
             (
                 descriptor_attributes(ATTR_CMN_MODTIME, &one, 0, 0x8000_0000, None),
-                "attributes common=0x0 vol=0x80000000 dir=0x0 file=0x0 fork=0x0",
+                "attributes common=0x0 vol=0x80000000 dir=0x0 file=0x0 fork=0x0 are not served",
             ),
             (
                 descriptor_attributes(0, &[], 0, 0, None),
@@ -1839,14 +1841,14 @@ mod tests {
         ] {
             let text = refused.unwrap_err().to_string();
             assert!(text.contains("fsetattrlist on descriptor 4096"), "{text}");
-            assert!(text.contains(words) && text.contains(kept), "{text}");
+            assert!(text.contains(words) && text.contains(translated), "{text}");
             assert!(!text.contains("setattrlistat"), "{text}");
         }
         for (refused, words) in [
             (
                 descriptor_attributes(ATTR_CMN_MODTIME, &one, 0x4, 0, None),
-                "options 0x4 are not served, only 0x1 and 0x400; a routed file's store keeps \
-                 only its two times, so what another option asks for can not be done",
+                "options 0x4 have bits outside 0x1 and 0x400; Umbra translates only the \
+                 modification and access time in this call and has no translation for those bits",
             ),
             (
                 descriptor_attributes(ATTR_CMN_MODTIME, &one, 0, 0, Some(24)),

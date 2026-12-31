@@ -590,9 +590,10 @@ fn routed_close_on_fork_stays_over_a_close_on_exec_change() {
     }
 }
 
-/// A kernel of macOS 26 or older answers 0 and drops the bit, on every kind of
-/// descriptor: it reads back as unset, the other flag follows the call, a fork
-/// child keeps the descriptor, and a dup2 copy has nothing to refuse.
+/// xnu-11215.1.10 (macOS 15) and xnu-12377.1.9 (macOS 26) answer 0 and drop the
+/// bit, on every kind of descriptor: it reads back as unset, the other flag
+/// follows the call, a fork child keeps the descriptor, and a dup2 copy has
+/// nothing to refuse.
 #[test]
 fn routed_close_on_fork_is_dropped_where_the_kernel_drops_it() {
     let (mut s, ground, _clock) = ground();

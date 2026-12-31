@@ -512,8 +512,8 @@ model, and no backend emits it today.
 The description also holds the status flags that `F_GETFL` shows. `F_SETFL` changes
 them for every descriptor that shares it, in every process (#161). `F_SETFD` with
 `FD_CLOFORK` keeps a descriptor out of a fork child and out of a spawned one. A
-kernel that drops this flag (macOS 26 and older, from their source) is asked first,
-and then the flag is dropped here too.
+kernel that drops this flag (xnu-11215.1.10 of macOS 15 and xnu-12377.1.9 of macOS
+26, from their source) is asked first, and then the flag is dropped here too.
 
 What this is not: the whole of a POSIX open file description. A routed directory's
 enumeration cursor is still kept per process by the overlay (#194), and `O_CLOFORK`

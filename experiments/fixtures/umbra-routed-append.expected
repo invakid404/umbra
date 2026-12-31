@@ -8,7 +8,8 @@
 # macOS 27.2.1 (arm64), with the same result both times. For a case that is
 # not native, the lines that only the native run prints follow as "natively:".
 # The answers about close-on-fork are those of a kernel that keeps the flag, as
-# that one does; older kernels accept the flag and drop it.
+# that one does; xnu-11215.1.10 (macOS 15) and xnu-12377.1.9 (macOS 26) accept
+# the flag and drop it, from their source.
 # "stored" is what the store holds under that name after a refusal.
 # The case "each" has eight writers in a free order: its record lines are left
 # out here, and its test checks them by offset.
