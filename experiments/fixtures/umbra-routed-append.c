@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/filio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -1440,6 +1441,51 @@ static void vector_edges(void) {
     STEP("good", fd, readv(fd, v, 2));
     say("good-ok", !memcmp(a, "ba", 2) && !memcmp(b, "se\n", 3), 0, -1);
 }
+static void last_address(void) { // ranges that end past the last address, and bad attribute lists
+    char *top = (char *)(UINTPTR_MAX - 7), a[4] = "abc",
+         *hole = mmap(0, 0x4000, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    struct iovec one = {top, 8}, two[2] = {{a, 3}, {top, 8}}, *end = (struct iovec *)(void *)top,
+                 *near = (struct iovec *)(void *)(top - 8);
+    struct attrlist list = {ATTR_BIT_MAP_COUNT, 0, ATTR_CMN_MODTIME, 0, 0, 0, 0};
+    struct timespec t = {1000, 0};
+    seed("base\n0123456789\n");
+    int fd = must_open(O_RDWR | O_APPEND), p = must_open(O_RDWR);
+    STEP("write-4", fd, write(fd, top, 4));
+    STEP("write-8", fd, write(fd, top, 8));
+    STEP("plain-write", p, write(p, top, 8));
+    STEP("pwrite", p, pwrite(p, top, 8, 2));
+    STEP("writev", fd, writev(fd, &one, 1));
+    STEP("read", p, read(p, top, 8));
+    STEP("readv", p, readv(p, &one, 1));
+    STEP("readv-later", p, readv(p, two, 2));
+    STEP("preadv", p, preadv(p, &one, 1, 0));
+    say("filled", memcmp(a, "abc", 3) != 0, 0, a[0]);
+    STEP("writev-list", fd, writev(fd, near, 1));
+    STEP("pwritev-list", p, pwritev(p, end, 1, 0));
+    STEP("readv-list", p, readv(p, near, 1));
+    STEP("preadv-list", p, preadv(p, end, 1, 0));
+    STEP("times-list-end", fd, fsetattrlist(fd, top, &t, sizeof t, 0));
+    STEP("times-list-hole", fd, fsetattrlist(fd, hole, &t, sizeof t, 0));
+    STEP("times-end", fd, fsetattrlist(fd, &list, top - 8, sizeof t, 0));
+    STEP("times-hole", fd, fsetattrlist(fd, &list, hole, sizeof t, 0));
+    STEP("times-closed", fd, fsetattrlist(9999, hole, &t, sizeof t, 0));
+    char dir[1100], out[64];
+    snprintf(dir, sizeof dir, "%s", path);
+    *strrchr(dir, '/') = 0;
+    int d = open(dir, O_RDONLY | O_DIRECTORY);
+    errno = 0;
+    long r = getattrlistbulk(d, hole, out, sizeof out, FSOPT_PACK_INVAL_ATTRS);
+    say("entries-list-hole", r, errno, -1);
+    PUT("goes-on", fd, "end\n");
+}
+static void last_address_part(void) { // a readable part, then one that ends past the last address
+    char a[4] = "abc";
+    struct iovec two[2] = {{a, 3}, {(char *)(UINTPTR_MAX - 7), 8}};
+    seed("base\n");
+    int fd = must_open(O_RDWR | O_APPEND);
+    STEP("writev", fd, writev(fd, two, 2));
+    PUT("goes-on", fd, "end\n");
+}
 static int raw_close_of(int k) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -1793,10 +1839,13 @@ int main(int argc, char **argv) {
     if (argc >= 5 && !strcmp(argv[1], "copies-after-exec")) {
         name = "image";
         snprintf(path, sizeof path, "%s", argv[3]);
-        if (strcmp(argv[2], "-")) { // the end of the pipe also lets it go on
+        if (strcmp(argv[2], "-")) {
             char c;
             int wait = atoi(argv[2]);
-            get_all(wait, &c, 1);
+            if (!get_all(wait, &c, 1)) { // without the byte the order of the lines is open
+                printf("routed: image no wait byte\n");
+                return 8;
+            }
             close(wait);
         }
         for (int i = 4; i < argc; i++) {
@@ -1913,6 +1962,10 @@ int main(int argc, char **argv) {
         vector_read(IS("copy-readv") ? O_RDWR | O_APPEND : O_RDWR, 2);
     else if (IS("readv-edges"))
         vector_edges();
+    else if (IS("last-address"))
+        last_address();
+    else if (IS("last-address-part"))
+        last_address_part();
     else if (IS("stale-fork"))
         stale_fork(0);
     else if (IS("stale-fork-host"))

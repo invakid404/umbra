@@ -1959,6 +1959,40 @@ routed: readv-edges good-ok ret=1 errno=0 off=-1
 routed: readv-edges final len=5 fnv=a925df49804a41ac bytes=base|
 exit 0
 
+[last-address] native
+routed: last-address open ret=0 errno=0 off=0
+routed: last-address open ret=0 errno=0 off=0
+routed: last-address write-4 ret=-1 errno=14 off=16
+routed: last-address write-8 ret=-1 errno=14 off=16
+routed: last-address plain-write ret=-1 errno=14 off=0
+routed: last-address pwrite ret=-1 errno=14 off=0
+routed: last-address writev ret=-1 errno=14 off=16
+routed: last-address read ret=-1 errno=14 off=0
+routed: last-address readv ret=-1 errno=14 off=0
+routed: last-address readv-later ret=-1 errno=14 off=3
+routed: last-address preadv ret=-1 errno=14 off=3
+routed: last-address filled ret=1 errno=0 off=98
+routed: last-address writev-list ret=-1 errno=14 off=16
+routed: last-address pwritev-list ret=-1 errno=14 off=3
+routed: last-address readv-list ret=-1 errno=14 off=3
+routed: last-address preadv-list ret=-1 errno=14 off=3
+routed: last-address times-list-end ret=-1 errno=14 off=16
+routed: last-address times-list-hole ret=-1 errno=14 off=16
+routed: last-address times-end ret=-1 errno=14 off=16
+routed: last-address times-hole ret=-1 errno=14 off=16
+routed: last-address times-closed ret=-1 errno=9 off=16
+routed: last-address entries-list-hole ret=-1 errno=14 off=-1
+routed: last-address goes-on ret=4 errno=0 off=20
+routed: last-address final len=20 fnv=c86c6b5a39e0ccb2 bytes=base|0123456789|end|
+exit 0
+
+[last-address-part] refused: UnsupportedCapability during overlay: routed append writev at offset 5 of a file of 5 bytes: its buffer cannot be read after 3 bytes, and which of them the file keeps depends on the kernel's own copy steps
+routed: last-address-part open ret=0 errno=0 off=0
+stored last-address-part.txt base|
+natively: routed: last-address-part writev ret=-1 errno=14 off=8
+natively: routed: last-address-part goes-on ret=4 errno=0 off=12
+natively: routed: last-address-part final len=12 fnv=6979c958941b3309 bytes=base|abcend|
+
 [readv-shared] native
 routed: readv-shared open ret=0 errno=0 off=0
 routed: readv-shared bad ret=-1 errno=14 off=2

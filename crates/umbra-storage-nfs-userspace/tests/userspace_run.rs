@@ -22237,6 +22237,8 @@ routed_append_cases! {
     routed_append_readv_bad "readv-bad",
     routed_append_readv_big "readv-big",
     routed_append_readv_edges "readv-edges",
+    routed_append_last_address "last-address",
+    routed_append_last_address_part "last-address-part",
     routed_append_readv_shared "readv-shared",
     routed_append_redirect "redirect",
     routed_append_seek "seek",
