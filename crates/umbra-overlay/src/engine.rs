@@ -1693,6 +1693,9 @@ impl Overlay {
         }
         let mut offset = 0;
         while offset < bytes.len() {
+            if offset > 0 {
+                self.renew_between_pieces()?;
+            }
             let context = self.context()?;
             let end = bytes.len().min(offset + max.min(MAX_IO_BYTES));
             let count =
@@ -1736,6 +1739,7 @@ impl Overlay {
             .expect("created placeholder")
             .object_id;
         let backing_index = symlink_index(backend)?;
+        self.renew_between_pieces()?;
         self.write_control(&backing_index, object.0.to_string().as_bytes())?;
         Ok(CreatedSymlink {
             backing_index,
@@ -2342,12 +2346,14 @@ impl Overlay {
         Ok(())
     }
 
+    /// Answers the host object that this call copied, or `None` when the run has
+    /// its own already.
     fn copy_up(
         &mut self,
         path: &StoragePath,
         bindings: Option<&CopyBindings>,
         mut staged: Option<Box<dyn std::io::Read>>,
-    ) -> Result<()> {
+    ) -> Result<Option<BlobStat>> {
         // The last name check before Prepare fixes the source. Never combine
         // staged bytes with another inode's length, mode or ownership.
         let (stat, shadow) = match bindings {
@@ -2358,7 +2364,7 @@ impl Overlay {
             None => self.lookup(path)?,
         };
         if shadow {
-            return Ok(());
+            return Ok(None);
         }
         if stat.kind == ObjectKind::LogicalSymlink {
             let target = self.base().read_link(path)?;
@@ -2370,7 +2376,8 @@ impl Overlay {
             // which is a large share of the ordinary `EPERM` cases #53 exists to
             // survive.
             self.create_symlink(path, &target, stat.object_id)?;
-            return Ok(());
+            self.renew_between_pieces()?;
+            return Ok(Some(stat));
         }
         if stat.kind != ObjectKind::File {
             return Err(unsupported("recursive directory copy-up is deferred"));
@@ -2404,9 +2411,6 @@ impl Overlay {
         let mut buffer = vec![0; max];
         let mut offset = 0;
         while offset < stat.len {
-            if offset > 0 {
-                self.renew_between_pieces()?;
-            }
             let count = (stat.len - offset).min(max as u64) as usize;
             let read = if let Some(input) = staged.as_mut() {
                 input
@@ -2423,6 +2427,9 @@ impl Overlay {
             }
             let mut written = 0;
             while written < read {
+                if offset + written as u64 > 0 {
+                    self.renew_between_pieces()?;
+                }
                 let context = self.context()?;
                 let count = self.storage.write_at(
                     &context,
@@ -2445,6 +2452,7 @@ impl Overlay {
         //
         // A `Denied` carry leaves the object exactly as copy-up left it before
         // this PR; see `carry_ownership` for why no verdict comes back from it.
+        self.renew_between_pieces()?;
         self.carry_ownership(path, (stat.uid, stat.gid))?;
         if self.routed()? {
             let copy = self.shadow_stat(path)?.ok_or_else(|| {
@@ -2456,7 +2464,9 @@ impl Overlay {
             self.routed_copies
                 .insert(path.as_bytes().to_vec(), (stat.object_id, copy.object_id));
         }
-        Ok(())
+        // The caller's own change to the copy is a further piece.
+        self.renew_between_pieces()?;
+        Ok(Some(stat))
     }
     /// Whether this run's operations have to be *routed* rather than rewritten.
     ///
@@ -2473,7 +2483,8 @@ impl Overlay {
         Ok(self.config()?.binding.root.physical_path.is_none())
     }
 
-    /// Renew the writer lease between two storage pieces of one routed call.
+    /// Renew the writer lease before a further storage piece of one routed call: a
+    /// write, or the change that follows a copy.
     ///
     /// The supervisor renews between its own steps, at [`crate::renewal_interval`],
     /// and it admits a provider timeout only below that. One call can need many
@@ -4351,10 +4362,10 @@ impl Overlay {
             // call as the backstop.
             //
             // Unlike the chown arm there is no privilege question to answer.
-            // `SetMetadata` carries the times explicitly, both of them or
-            // neither, so nothing is inherited from the copy and there is no
-            // unchanged-ID sentinel whose honesty depends on ownership having
-            // carried. A shadow object needs no copy-up at all.
+            // `SetMetadata` carries the times explicitly, and `prepare` fills in
+            // the host file's modification time where the call leaves it out, so
+            // there is no unchanged-ID sentinel whose honesty depends on ownership
+            // having carried. A shadow object needs no copy-up at all.
             FsOp::SetTimes { .. } => {
                 let (stat, shadow) = existing
                     .as_ref()
@@ -5712,6 +5723,7 @@ impl NamespaceSession for Overlay {
                     })?;
                     if receipt.run_id != self.config()?.context.run_id
                         || Some(receipt.writer_epoch) != self.config()?.context.writer_epoch
+                        || receipt.scope != FlushScope::EntireRun
                     {
                         return Err(error(
                             ErrorKind::ProtocolMismatch,
@@ -5858,7 +5870,11 @@ impl NamespaceSession for Overlay {
                     modified_nanos,
                     ..
                 } => {
-                    self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
+                    // The copy has the time of the copying. Where the call leaves the
+                    // modification time out, the program still has to find the host
+                    // file's. The storage contract reports no access time.
+                    let copied = self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
+                    let modified_nanos = modified_nanos.or(copied.map(|host| host.modified_nanos));
                     let context = self.context()?;
                     match self.storage.execute(&StorageRequest {
                         context,
@@ -5869,7 +5885,7 @@ impl NamespaceSession for Overlay {
                                 uid: None,
                                 gid: None,
                                 accessed_nanos: *accessed_nanos,
-                                modified_nanos: *modified_nanos,
+                                modified_nanos,
                             },
                         },
                     })? {

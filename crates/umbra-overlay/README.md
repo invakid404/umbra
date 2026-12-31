@@ -421,18 +421,20 @@ every case the engine cannot represent:
   land, their number depends on the kernel's copy steps, and the call stops the run
   with a refusal that names the call, its offset, the file's size and the readable
   bytes. A plain `write` keeps answering `EFAULT`.
-- `Sync` answers success only for a `Remote` receipt of this run and epoch. Any
-  other receipt, or a failed flush, stops the run. It never answers `EBADF` for a
-  live descriptor.
+- `Sync` answers success only for a `Remote` receipt of the whole of this run, in
+  this epoch. Any other receipt, or a failed flush, stops the run. It never answers
+  `EBADF` for a live descriptor.
 - `SetDescriptorTimes` changes the descriptor's own file and names no path. Like a
   write, it finds the file by the name it was opened with. A caller that
   does not own the file gets `EPERM`. A store that cannot set times stops the run with
-  a refusal that says so.
-- One call can need many storage pieces: a vector read, a whole write, a copy-up.
-  Before each further piece the engine checks whether the lease is due for renewal,
-  at the supervisor's own interval (`renewal_interval`: half the lease, at least
-  100 ms), and renews it only then. If that fails, no further piece is sent and the
-  run ends.
+  a refusal that says so. When a call by descriptor or by path leaves the
+  modification time out and has to copy the host's file first, the copy gets the
+  host file's modification time.
+- One call can need many storage pieces: a vector read, a whole write, a copy-up and
+  the change that follows it. Before each further piece the engine checks whether the
+  lease is due for renewal, at the supervisor's own interval (`renewal_interval`: half
+  the lease, at least 100 ms), and renews it only then. If that fails, no further
+  piece is sent and the run ends.
 - A routed `Open` of a *writable* directory is refused: the descriptor could not
   keep the contract it would be handing out. A **read-only** directory open is
   served -- `getattrlistbulk` and `getdirentries64` use the merged view, with

@@ -21,6 +21,8 @@ struct Steps {
     /// Fail this renewal (from 1).
     refuse_renewal: Option<usize>,
     renewals: usize,
+    /// The most bytes one write takes of what it is given.
+    takes: Option<usize>,
     /// Answer a length change with another reply.
     wrong_reply: bool,
     receipt: Receipt,
@@ -33,6 +35,7 @@ enum Receipt {
     NoDurability,
     OtherRun,
     OtherEpoch,
+    Narrower,
     Failed,
 }
 struct Steered {
@@ -99,10 +102,15 @@ impl Storage for Steered {
     }
     fn execute(&mut self, request: &StorageRequest) -> Result<StorageResponse> {
         match &request.operation {
-            StorageOperation::WriteAt { offset, bytes, .. } => self
-                .step(format!("write {offset}+{}", bytes.len()), |s| {
-                    s.inner.execute(request)
-                }),
+            StorageOperation::WriteAt { offset, bytes, .. } => {
+                let name = format!("write {offset}+{}", bytes.len());
+                let takes = self.steps.lock().unwrap().takes;
+                let mut request = request.clone();
+                if let StorageOperation::WriteAt { bytes, .. } = &mut request.operation {
+                    bytes.truncate(takes.unwrap_or(PIECE));
+                }
+                self.step(name, |s| s.inner.execute(&request))
+            }
             StorageOperation::ReadAt { offset, len, .. } => {
                 self.step(format!("read {offset}+{len}"), |s| s.inner.execute(request))
             }
@@ -139,6 +147,13 @@ impl Storage for Steered {
                 };
                 Ok(StorageResponse::MetadataSet(stat))
             }
+            StorageOperation::SetMetadata { update, .. } => {
+                if let Some(mode) = update.mode {
+                    let mut steps = self.steps.lock().unwrap();
+                    steps.log.push((format!("mode {mode:o}"), 0));
+                }
+                self.inner.execute(request)
+            }
             _ => self.inner.execute(request),
         }
     }
@@ -154,6 +169,7 @@ impl Storage for Steered {
             Receipt::NoDurability => receipt.durability = Durability::None,
             Receipt::OtherRun => receipt.run_id = RunId(Uuid::new_v4()),
             Receipt::OtherEpoch => receipt.writer_epoch.0 += 1,
+            Receipt::Narrower => receipt.scope = FlushScope::Data { objects: vec![] },
             Receipt::Failed => return Err(error(ErrorKind::Io, "the flush failed")),
         }
         Ok(receipt)
@@ -208,6 +224,7 @@ fn resolve(
     extent: WriteExtent,
 ) -> Result<ResolvedAction> {
     f.overlay.set_routed_request(RoutedRequest {
+        descriptor: matches!(op, FsOp::Open { .. }).then_some(Ok(TracedFd(4097))),
         write_bytes: matches!(op, FsOp::Write { .. }).then(|| Ok(bytes.to_vec())),
         write_extent: extent,
         ..Default::default()
@@ -397,6 +414,43 @@ fn routed_descriptor_times_change_the_descriptor_s_file() {
     assert_eq!(fs::read(f.shadow_root.join("b")).unwrap(), b"other\n");
 }
 
+/// A copy of a host file gets the time of the copying. A modification time that
+/// the call leaves out is still the host file's, for a descriptor and for a path.
+#[test]
+fn routed_times_left_out_keep_the_host_file_s_modification_time() {
+    let old = std::time::UNIX_EPOCH + Duration::new(900_000_000, 1);
+    let (mut got, mut expected) = (vec![], vec![]);
+    for by_path in [false, true] {
+        for (accessed_nanos, modified_nanos, set) in [
+            (Some(3), None, "times a (Some(3), Some(900000000000000001))"),
+            (None, Some(7), "times a (None, Some(7))"),
+        ] {
+            let (mut f, steps) = steered(b"base", false, false);
+            let host = fs::File::options().write(true).open(f.base_root.join("a"));
+            host.unwrap().set_modified(old).unwrap();
+            let op = if by_path {
+                FsOp::SetTimes {
+                    dir: DirRef::Cwd,
+                    path: bytes(b"/a"),
+                    accessed_nanos,
+                    modified_nanos,
+                    follow: true,
+                }
+            } else {
+                FsOp::SetDescriptorTimes {
+                    fd: FD,
+                    accessed_nanos,
+                    modified_nanos,
+                }
+            };
+            call(&mut f, &op, b"", WriteExtent::Short).unwrap();
+            got.push((by_path, names(&steps)));
+            expected.push((by_path, vec!["write 0+4".to_owned(), set.to_owned()]));
+        }
+    }
+    assert_eq!(got, expected);
+}
+
 /// The call by path keeps its own answer: it is rewritten or answered for the
 /// path it names, and never for a descriptor.
 #[test]
@@ -468,6 +522,12 @@ fn routed_sync_refuses_another_run() {
 #[test]
 fn routed_sync_refuses_another_epoch() {
     let refused = sync(Receipt::OtherEpoch).1.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::ProtocolMismatch);
+}
+
+#[test]
+fn routed_sync_refuses_a_receipt_for_less_than_the_run() {
+    let refused = sync(Receipt::Narrower).1.unwrap_err();
     assert_eq!(refused.kind, ErrorKind::ProtocolMismatch);
 }
 
@@ -564,6 +624,92 @@ fn routed_lease_is_renewed_between_the_pieces_of_a_copy() {
     let copied = ["write 0+4", "write 4+4", "renew", "write 8+4", "write 12+1"];
     assert_eq!(names(&steps), copied);
     assert_eq!(stored(&f), b"abcdefghijkl!");
+}
+
+/// The store may take less than one buffer of the copy. Each write is a piece.
+#[test]
+fn routed_lease_is_renewed_between_the_writes_of_one_copy_buffer() {
+    let (mut f, steps) = steered(b"abcdefgh", false, false);
+    let _clock = Clock::start(&mut f, &steps);
+    steps.lock().unwrap().takes = Some(1);
+    let op = FsOp::Ftruncate { fd: FD, length: 8 };
+    call(&mut f, &op, b"", WriteExtent::Short).unwrap();
+    assert_eq!(
+        names(&steps),
+        [
+            "write 0+4",
+            "write 1+3",
+            "renew",
+            "write 2+2",
+            "write 3+1",
+            "renew",
+            "write 4+4",
+            "write 5+3",
+            "renew",
+            "write 6+2",
+            "write 7+1",
+            "renew",
+            "length 8"
+        ]
+    );
+    assert_eq!(stored(&f), b"abcdefgh");
+}
+
+/// The change that follows a copy is a further piece of the same call.
+#[test]
+fn routed_lease_is_renewed_between_a_copy_and_the_change_after_it() {
+    let open = FsOp::Open {
+        dir: DirRef::Cwd,
+        path: bytes(b"/a"),
+        flags: OpenFlags {
+            write: true,
+            truncate: true,
+            ..Default::default()
+        },
+        mode: 0,
+    };
+    let times = FsOp::SetDescriptorTimes {
+        fd: FD,
+        accessed_nanos: Some(3),
+        modified_nanos: Some(7),
+    };
+    let (mut got, mut expected) = (vec![], vec![]);
+    for (op, data, extent, change) in [
+        (
+            write(Some(2), 1),
+            &b"!"[..],
+            WriteExtent::Whole,
+            "write 2+1",
+        ),
+        (write(Some(40), 0), b"", FAULT, "length 40"),
+        (
+            FsOp::Ftruncate { fd: FD, length: 3 },
+            b"",
+            WriteExtent::Short,
+            "length 3",
+        ),
+        (
+            FsOp::Fchmod {
+                fd: FD,
+                mode: 0o600,
+            },
+            b"",
+            WriteExtent::Short,
+            "mode 600",
+        ),
+        (times, b"", WriteExtent::Short, "times a (Some(3), Some(7))"),
+        (open, b"", WriteExtent::Short, "length 0"),
+    ] {
+        let (mut f, steps) = steered(b"abcdefgh", false, false);
+        let _clock = Clock::start(&mut f, &steps);
+        let action = resolve(&mut f, &op, data, extent).unwrap();
+        f.overlay
+            .prepare(OperationId(Uuid::new_v4()), &action)
+            .unwrap();
+        got.push(names(&steps));
+        expected.push(["write 0+4", "write 4+4", "renew", change].map(str::to_owned));
+    }
+    assert_eq!(got, expected);
 }
 
 /// No further piece is sent without the lease. The call ends the run, and what
