@@ -246,9 +246,10 @@ fn validate_references(
             "spawn malformed packed descriptor",
         ));
     }
-    // No admitted action creates a logical descriptor. Checking every operand
-    // against the frozen table therefore also covers all earlier action effects:
-    // an action cannot close a virtual slot and disguise a later collision.
+    // A dup2 action can give the child a routed entry, but only from a carried
+    // copy; `child_table` follows those. Any other virtual operand is refused here
+    // against the frozen table, whatever the earlier actions did, so an action
+    // cannot close a virtual slot and disguise a later collision.
     for action in &plan.actions {
         if let Some(diagnostic) = action.unsupported_diagnostic() {
             return Err(UmbraError::new(

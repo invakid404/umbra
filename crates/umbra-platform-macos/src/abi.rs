@@ -792,7 +792,8 @@ fn setattrlist_times_inner(
         if let Some(fd) = descriptor {
             return Err(unsupported(format!(
                 "fsetattrlist on descriptor {fd}: options {options:#x} are not served, \
-                 only {FSOPT_NOFOLLOW:#x} and {FSOPT_UTIMES_NULL:#x}"
+                 only {FSOPT_NOFOLLOW:#x} and {FSOPT_UTIMES_NULL:#x}; a routed file's store \
+                 keeps only its two times, so what another option asks for can not be done"
             )));
         }
         return Err(unsupported(format!("setattrlistat options {options:#x}")));
@@ -1844,7 +1845,8 @@ mod tests {
         for (refused, words) in [
             (
                 descriptor_attributes(ATTR_CMN_MODTIME, &one, 0x4, 0, None),
-                "options 0x4 are not served, only 0x1 and 0x400",
+                "options 0x4 are not served, only 0x1 and 0x400; a routed file's store keeps \
+                 only its two times, so what another option asks for can not be done",
             ),
             (
                 descriptor_attributes(ATTR_CMN_MODTIME, &one, 0, 0, Some(24)),
