@@ -30,8 +30,9 @@ hold proof, ordinary routed C12 cases, transport timeout/framing tests, ABI
 callback tests, and existing managed collection tests. The capture proof tests
 the diagnostic instrument; it is not a reproduction of the historical stall.
 
-Current models: [routed requests and completion](routed-request/README.md), and
-[parked waits and signal calls](park-signals/README.md).
+Current models: [routed requests and completion](routed-request/README.md),
+[parked waits and signal calls](park-signals/README.md), and
+[routed appends](routed-append/README.md).
 
 Before TLC starts, the checker rejects configuration files without manifest rows, rows without configuration files, and duplicate rows.
 
