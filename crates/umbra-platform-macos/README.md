@@ -1535,14 +1535,20 @@ rest. That is no signal to the program, and a waiting thread keeps its wait.
 **The handler call can come later than natively.** Natively the handler runs before anything
 else on the thread that got the signal. After a lost `SIGCHLD` that thread can have run on, or
 its next call can have returned, before the handler begins. The call then comes exactly once,
-on the thread that lost the signal, and nobody else gets the signal. The one other end is a
-`sigwait` that takes it, where the program cannot tell this from a child that has just ended
-(see below).
+on the thread that lost the signal, or the run ends with the reason. Nobody else gets the
+signal, except a `sigwait` that takes it where the program cannot tell this from a child that
+has just ended (see below).
+
+In one order neither happens (#658; from the source and the model, no run has shown it). The
+resume that lost the signal lets the thread run on, the thread learns that the child is
+collected, blocks `SIGCHLD`, and then sleeps, for example in a `sigwait` for another signal. The
+signal that is sent again stays pending. The handler call does not come while the program
+sleeps, and no message says so. If the program ends, the run ends with the reason.
 
 The backend keeps a known loss until its handler call begins, a `sigwait` takes the signal, or
-the run ends with the reason. There is one exception, named after the list below. Two losses on one thread that
-ran on in between are paid with two calls, and each gets the details of the end that belongs
-to it. If the first signal was already sent again at the second loss, one call covers both,
+the run ends with the reason. There is one exception, named after the list below. Two losses on one thread
+that ran on in between are paid with two calls, and each gets the details of the end that
+belongs to it. If the first signal was already sent again at the second loss, one call covers both,
 as for a thread that takes its signal late. An `exec` waits at its entry until the owed call
 has begun and its handler, if it runs on another thread, is over. The limit is five seconds:
 if only the handler is still open then, the `exec` goes on and cuts it off, as natively.
@@ -1608,11 +1614,11 @@ What happens at the check point (the rules without a test named here are from so
   (`routed_waits_lost_taken_usr1`). So does one whose set cannot be read: the kernel gives the
   answer.
 - If no child whose end the lost signal can stand for is collected, `sigwait` may take the
-  signal. For the program such a child can have ended a moment ago, and natively `sigwait`
-  takes the signal of that end. Then no handler call is owed for it any more. This holds for
-  the owed thread's own `sigwait` (`routed_waits_lost_taken_own`) and for another one
-  (`routed_waits_lost_taken_blocked`). The signal has to be pending first, and an owed thread
-  that can take it gets up to one second to do so.
+  signal. The check uses zombie and parent identity, not observations made by the program. Then no handler call is owed for it any more. This holds
+  for the owed thread's own `sigwait` (`routed_waits_lost_taken_own`) and for another one
+  (`routed_waits_lost_taken_blocked`). The signal has to be pending first. Then the backend
+  normally gives the owed thread first chance until one second from the first waiting stop
+  without a window. This is a scheduling preference, not a deadline for delivery.
 - If one of these children is collected, `sigwait` must not take the signal: natively the
   handler had its call before. The owed thread's own `sigwait` ends the run
   (`routed_waits_lost_taken_own_collected`). Another thread waits at the check point until the
@@ -1627,18 +1633,19 @@ What happens at the check point (the rules without a test named here are from so
 - If several threads are owed a call, the reason can name another one than the thread that
   blocks the signal. It can also say that the signal was sent again before it was (#651).
 
-A `SIGCHLD` that the program sent itself stands for no child. If it is lost, a `sigwait` never
-takes it at the check point.
+A lost self-sent `SIGCHLD` with no newly recorded child end cannot settle. The source of a
+signal is not tracked separately (#664). If a call with a mixed set takes a signal and the
+backend cannot tell which one, the run ends with that reason.
 
-**A cancel request.** A thread with a cancel request leaves its `sigwait` at once, whatever its
-set. So before the backend ends the run for a `sigwait`, or lets it wait for an open window, it
-asks the kernel: the thread makes the call with a null pointer, for one step and with every
+**A cancel request.** A native cancellable `sigwait` (330, unlike 422) checks cancellation
+before the set. So before the backend ends the run for such a call, or lets it wait for an open
+window, it asks the kernel: the thread makes the call with a null pointer, for one step and
+with every
 other thread held. With a request the answer is `EINTR` and the thread ends as natively
 (`routed_waits_lost_taken_cancel_*`). Without one the kernel refuses the null pointer, and the
-thread gets its own registers back before anything else of the program runs. A reader outside
-the process can see the null pointer during that step. A request that comes to a thread that
-already waits at the check point is seen only at that same moment, which can be up to five
-seconds later than natively.
+thread gets its own registers back before anything else of the program runs. Register 0
+holds 0 for that one step, and a reader outside the process can see it. A held call can see a request late even if already pending on entry: up
+to five seconds, or longer beside an open call (#659, #650).
 
 A thread that sleeps in `sigwait` under a trace can get success with 0 in place of a signal
 number, also under the debug helper alone (#655). `routed_waits_lost_taken_asleep` checks the
@@ -1652,8 +1659,8 @@ Natively the handler had its call and `sigwait` did not get that signal
 (#646). `routed_waits_lost_sent_sigwait` ends the program before the handler begins, and checks
 the reason that the run gives then.
 
-These rules are checked against a [model of the kernel's signal
-rules](../../spec/park-signals/README.md), which also names what it leaves out.
+A [bounded model](../../spec/park-signals/README.md) compares selected orders with modelled
+kernel rules; it does not check implementation traces. It also names what it leaves out.
 
 **Which handler gets the call.** The call belongs to the handler that was installed at the
 loss. If the loss is found at its own stop, the stopped thread asks for the handler before
