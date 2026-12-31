@@ -2208,7 +2208,17 @@ jobs:
               a_rust_file_try_clone_shares_the_position a_rust_file_set_len_sets_the_exact_length \
               a_rust_file_sync_all_answers_when_the_bytes_are_stored \
               fix_227_other_fcntl_commands_are_served \
-              a_forked_child_s_writes_are_scoped_to_the_parent_s_run_and_its_terminal_evidence; do
+              a_forked_child_s_writes_are_scoped_to_the_parent_s_run_and_its_terminal_evidence \
+              a_routed_bare_append_to_an_absent_path_answers_enoent_before_the_append_check_161 \
+              a_rust_openoptions_append_to_an_absent_path_answers_enoent_before_the_append_check_161 \
+              a_raw_write_to_a_routed_descriptor_persists_every_byte \
+              a_routed_fstat_is_served a_rust_file_metadata_is_served \
+              a_routed_open_of_an_absent_path_answers_enoent_rather_than_enosys \
+              a_host_seeded_regular_leaf_launches_and_walks_as_a_shadow_created_one_does \
+              a_routed_walk_composes_an_o_search_open_with_an_openat_of_the_leaf \
+              a_symlink_in_a_parent_component_is_followed_although_the_leaf_open_is_no_follow \
+              the_same_symlink_leaf_opens_when_the_walk_does_not_ask_for_no_follow \
+              mkfifo_is_in_neither_the_interposed_set_nor_the_traced_stubs; do
             grep -Fq "test $name ... " "$proof"
           done
           for case in read writer offset partial reuse closed before write truncate alias child \
