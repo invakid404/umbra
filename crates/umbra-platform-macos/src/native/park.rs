@@ -125,8 +125,8 @@ pub(super) struct News {
     /// `known`. A loss that is found only at a later stop is compared with it.
     learn: bool,
     known: Option<Installed>,
-    /// The same as it was when a waiting thread's rise was first seen.
-    at_rise: Option<Installed>,
+    /// For the thread that is asked now: `rise` of each child's end that it took.
+    at_rise: Vec<Option<Installed>>,
     /// The handler as a question showed it, while the program has not run since.
     now: Option<Installed>,
     /// A late call has begun. Before the program runs, this has to be what is installed.
@@ -239,6 +239,8 @@ pub(super) struct News {
     pub(super) explained: bool,
     /// The parent's thread with that rise, which took the signal.
     pub(super) taker: Option<ThreadId>,
+    /// The parent's `known` at that rise.
+    rise: Option<Installed>,
     /// When this process's own exit report was read. Its parent had its signal before.
     pub(super) closed: Option<Instant>,
     /// An interrupt was sent for a parked wait, and its own stop is still to come.
@@ -1775,7 +1777,7 @@ impl Session {
         news.unmatched.clear();
         news.learn = false;
         news.known = None;
-        news.at_rise = None;
+        news.at_rise.clear();
         news.now = None;
         news.expect = None;
         news.stepped = None;
@@ -1805,6 +1807,29 @@ impl Session {
         };
         self.news.children.push((pid, Some(start)));
     }
+    /// The next handler of `thread` is that of a lost signal.
+    #[cfg(all(test, feature = "test-park-order"))]
+    pub(super) fn begins_late_on(&mut self, thread: ThreadId) {
+        self.news.begins_late = Some(thread);
+    }
+
+    /// The handler as the question after a parked wait showed it, or the one about a loss.
+    #[cfg(all(test, feature = "test-park-order"))]
+    pub(super) fn handler_shown(&mut self, handler: u64) {
+        let installed = Installed {
+            handler,
+            mask: 0,
+            flags: libc::SA_RESTART,
+        };
+        (self.news.known, self.news.now) = (Some(installed), Some(installed));
+    }
+
+    /// Whether the owed call of `thread` may begin at the handler `at`.
+    #[cfg(all(test, feature = "test-park-order"))]
+    pub(super) fn late_call_at(&self, thread: ThreadId, at: u64) -> Result<()> {
+        self.same_handler(&self.news.owed[&thread][0], at).map(drop)
+    }
+
     /// The signal of `thread` was sent again, and the thread ran on.
     #[cfg(all(test, feature = "test-park-order"))]
     pub(super) fn sent_and_ran(&mut self, thread: ThreadId) {
@@ -2186,9 +2211,9 @@ impl Session {
         if !matches!(number, 59 | 380) || !self.can_ask() || self.torn_down {
             return Ok(false);
         }
-        let open = self.late_handler(thread)?;
+        let hidden = self.late_handlers(thread)?;
         let owed = !self.news.owed.is_empty();
-        if !owed && !open {
+        if !owed && self.news.late.is_empty() {
             self.news.exec_since = None;
             return Ok(false);
         }
@@ -2198,16 +2223,28 @@ impl Session {
             return Ok(true);
         }
         self.news.exec_since = None;
-        // A handler that is still open is cut off by the `exec`, as natively.
         self.owed_at("an exec came")?;
+        // A handler that is seen to be open is cut off by the `exec`, as natively.
+        if let Some((thread, why)) = hidden {
+            return Err(unsupported(format!(
+                "park: an exec waited {:.1} s, and thread {:x} may still run its handler for a \
+                 lost SIGCHLD, which began late. Umbra cannot tell whether the exec would cut it \
+                 off ({why}): pid={}",
+                STOP_BUDGET.as_secs_f64(),
+                thread.0.native_id,
+                self.id.0.native_id
+            )));
+        }
         Ok(false)
     }
 
-    /// Whether another thread is still in the handler of a lost signal that began late.
-    fn late_handler(&mut self, caller: ThreadId) -> Result<bool> {
+    /// Keep in `late` the other threads' handlers of lost signals that are not known to be over.
+    /// Returns one whose frames do not tell, and why.
+    fn late_handlers(&mut self, caller: ThreadId) -> Result<Option<(ThreadId, &'static str)>> {
         if self.news.late.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
+        let mut hidden = None;
         let ids = self.park_threads(false)?;
         let mut open = Vec::new();
         for (thread, handler) in std::mem::take(&mut self.news.late) {
@@ -2218,12 +2255,15 @@ impl Session {
             let known = self.news.handlers.get(&thread);
             let place = known.and_then(|all| all.iter().position(|h| *h == handler));
             let seen = place.and_then(|i| self.seen(thread, &at).into_iter().nth(i));
-            if matches!(seen, Some(Seen::Open | Seen::Coming)) {
-                open.push((thread, handler));
+            match seen {
+                None | Some(Seen::Over) => continue,
+                Some(Seen::Unknown(why)) => hidden = Some((thread, why)),
+                Some(Seen::Open | Seen::Coming) => {}
             }
+            open.push((thread, handler));
         }
         self.news.late = open;
-        Ok(!self.news.late.is_empty())
+        Ok(hidden)
     }
 
     /// A thread took a `SIGCHLD` just before the resume that runs an `exec`. Put the call back to
@@ -3672,9 +3712,11 @@ impl Session {
         eprintln!("routed: used up on tid={}", thread.0.native_id);
         self.lose(thread)?;
         // The thread took it at an earlier resume. The program has run since.
-        let handler = match (self.news.at_rise, self.news.now) {
-            (Some(before), Some(now)) if before == now => Handled::Is(now),
-            (Some(_), Some(_)) => Handled::Changed,
+        // It can have taken one for several ends, and each has the handler of its own rise.
+        let rises = &self.news.at_rise;
+        let handler = match self.news.now {
+            Some(now) if rises.iter().flatten().any(|r| *r != now) => Handled::Changed,
+            Some(now) if !rises.is_empty() && !rises.contains(&None) => Handled::Is(now),
             _ => Handled::Unknown,
         };
         let last = self.news.owed.get_mut(&thread).and_then(|l| l.last_mut());
@@ -5630,16 +5672,19 @@ impl MacosTraceBackend {
     /// took the child's, unless another one woke it. If it blocks `SIGCHLD`, then the rise was
     /// only a wake. The signal can still be pending on it, and nothing is used up, also later.
     pub(super) fn used_up(&mut self, parent: usize, thread: ThreadId, mask: u32) -> bool {
-        let mut used = false;
+        let mut rises = Vec::new();
         for c in self.sessions.iter_mut() {
             if c.parent != Some(parent) || c.news.taker != Some(thread) {
                 continue;
             }
             if mask & CHILD != 0 {
                 c.news.taker = None;
+            } else if c.news.explained && !c.news.told {
+                rises.push(c.news.rise);
             }
-            used |= c.news.taker.is_some() && c.news.explained && !c.news.told;
         }
+        let used = !rises.is_empty();
+        self.sessions[parent].news.at_rise = rises;
         used
     }
 
@@ -5836,6 +5881,12 @@ impl MacosTraceBackend {
         Ok(())
     }
 
+    /// The time of `thread` rose now, for a child's end.
+    #[cfg(all(test, feature = "test-park-order"))]
+    pub(super) fn rises_for_end(&mut self, thread: ThreadId) {
+        assert!(self.explains(0, thread, crate::clock::now()).unwrap());
+    }
+
     /// Match a rise to a signal that has its own treatment: this platform's interrupt,
     /// which the kernel gives to one known thread, or the `SIGCHLD` for one child's end
     /// since the thread's time was read. Each explains one rise, which lasts until the thread
@@ -5872,10 +5923,11 @@ impl MacosTraceBackend {
         let Some(child) = child.filter(|_| !blocks) else {
             return Ok(false);
         };
-        self.sessions[child].news.explained = true;
-        self.sessions[child].news.taker = Some(thread);
-        let news = &mut self.sessions[index].news;
-        news.at_rise = news.known;
+        let known = self.sessions[index].news.known;
+        let news = &mut self.sessions[child].news;
+        news.explained = true;
+        news.taker = Some(thread);
+        news.rise = known;
         if open {
             let matched = &mut self.sessions[index].news.matched;
             matched.insert(thread, Match::End(child));

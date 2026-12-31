@@ -7622,6 +7622,144 @@ pub(super) mod routed {
         assert!(wrong.is_empty(), "{wrong:#?}");
         eprintln!("\nrouted: routed_park_used_or_woken verified");
     }
+    /// Two children end, each end explains one rise, and the program can install another handler
+    /// in between. The late call of thread 7 compares with the handler at its own rise, whatever
+    /// a later rise finds.
+    #[test]
+    fn routed_park_handler_at_rise() {
+        const FIRST: u64 = 0x1000;
+        const SECOND: u64 = 0x2000;
+        let mut wrong = Vec::new();
+        for (name, rises, now, right) in [
+            ("same", [(7, FIRST), (7, FIRST)], FIRST, true),
+            (
+                "changed after both",
+                [(7, FIRST), (7, FIRST)],
+                SECOND,
+                false,
+            ),
+            ("own later rise", [(7, FIRST), (7, SECOND)], SECOND, false),
+            (
+                "another's later rise",
+                [(7, FIRST), (8, SECOND)],
+                SECOND,
+                false,
+            ),
+            (
+                "another's earlier rise",
+                [(8, FIRST), (7, SECOND)],
+                SECOND,
+                true,
+            ),
+        ] {
+            let mut memory = vec![0u32; 4096];
+            let at = memory.as_mut_ptr();
+            peer_case(|b, p| {
+                let owner = tid(7, 1);
+                let pc = readable_wait(b);
+                let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+                let (r, _peer) = Rsp::retirement_test_pair();
+                let mut second = session(43, r);
+                second.parent = Some(0);
+                (second.stopped, second.torn_down) = (true, true);
+                b.sessions.push(second);
+                b.sessions[1].done = true;
+                b.sessions[2].done = true;
+                let s = &mut b.sessions[0];
+                // This process has a SIGCHLD handler.
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.news.routed = true;
+                for (thread, handler) in rises {
+                    b.sessions[0].handler_shown(handler);
+                    b.rises_for_end(tid(thread, 1));
+                }
+                let s = &mut b.sessions[0];
+                s.news.begun.insert(owner);
+                s.news.notice = park::Notice::Due;
+                s.stopped = true;
+                s.thread = owner;
+                s.parked.get_mut(&owner).unwrap().ready = true;
+                // The thread's answer is written here: it blocks no signal.
+                s.scratch.push((at as u64 + 16, 4096, 0));
+                s.handler_shown(now);
+                let regs = s.regs(owner).unwrap();
+                s.query_mask(owner, pc, regs, at as u64).unwrap();
+                b.stop(0, "T05thread:7;".into(), false).unwrap();
+                let end = b.sessions[0].late_call_at(owner, now);
+                let end = end.map_err(|e| e.to_string());
+                let reason = |e: &String| e.contains("another handler is installed");
+                if !(right && end.is_ok() || !right && end.as_ref().is_err_and(reason)) {
+                    wrong.push(format!("{name}: {end:?}"));
+                }
+                b.sessions[0].rsp.test_close();
+                replies.join().unwrap();
+            });
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_handler_at_rise verified");
+    }
+    /// Thread 7 comes to an `exec`, and thread 8 is in the handler of a lost signal that began
+    /// late. The `exec` waits while the handler is open, or while the frames do not tell. At
+    /// the limit it cuts off an open one, and the run ends if nothing tells.
+    #[test]
+    fn routed_park_exec_late_handler() {
+        // The record of the thread's first function.
+        let memory = [0u64, 8192];
+        let fp = memory.as_ptr() as u64;
+        let begun = [4096, 512, fp, 8192];
+        let open = [8192, 1024, fp, trampoline()];
+        // On a stack of its own, with a frame record that is not valid.
+        let hidden = [8192, 0x9000, 9, 8192];
+        let mut wrong = Vec::new();
+        for (name, places, expected) in [
+            ("open", [open; 3], ["waits", "waits", "goes on"]),
+            ("over", [begun; 3], ["goes on"; 3]),
+            ("hidden", [hidden; 3], ["waits", "waits", "ends"]),
+            (
+                "hidden, then over",
+                [hidden, hidden, begun],
+                ["waits", "waits", "goes on"],
+            ),
+        ] {
+            peer_case(|b, p| {
+                let (caller, second) = (tid(7, 1), tid(8, 1));
+                let place = Arc::new(Mutex::new(Some(at_place(begun))));
+                answers(p, &place);
+                let s = &mut b.sessions[0];
+                own_memory(s);
+                s.parked.clear();
+                s.stopped = true;
+                s.thread = caller;
+                s.begins_late_on(second);
+                begins(s, second, begun);
+                let mut exec = rsp::unhex(&context(4096)).unwrap();
+                exec[16 * 8] = 59;
+                let exec = RegisterSet::new(Architecture::Aarch64, exec).unwrap();
+                let start = Instant::now();
+                let millis = Duration::from_millis(1);
+                let mut seen = Vec::new();
+                let times = [start, start + STOP_BUDGET - millis, start + STOP_BUDGET];
+                for (at, now) in times.into_iter().zip(places) {
+                    at_time(at);
+                    *place.lock().unwrap() = Some(at_place(now));
+                    seen.push(match s.exec_waits(caller, &exec) {
+                        Ok(true) => "waits".to_string(),
+                        Ok(false) => "goes on".into(),
+                        Err(e) if e.to_string().contains("may still run its handler") => {
+                            "ends".into()
+                        }
+                        Err(e) => e.to_string(),
+                    });
+                }
+                crate::clock::SCRIPT.set(None);
+                if seen != expected {
+                    wrong.push(format!("{name}: {seen:?}, not {expected:?}"));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_exec_late_handler verified");
+    }
     /// The SIGUSR1 handler of waiting thread 7 is about to begin, and SIGCHLD stops were answered
     /// with no signal before. Each thread that had one is sent it again before the program goes
     /// on, and no other thread is.
