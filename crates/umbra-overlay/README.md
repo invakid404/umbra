@@ -434,7 +434,8 @@ every case the engine cannot represent:
   the change that follows it. Before each further piece the engine checks whether the
   lease is due for renewal, at the supervisor's own interval (`renewal_interval`: half
   the lease, at least 100 ms), and renews it only then. If that fails, no further
-  piece is sent and the run ends.
+  piece is sent and the run ends. Creating the copy and its folders is not counted
+  as a piece: no check comes between that and the first write.
 - A routed `Open` of a *writable* directory is refused: the descriptor could not
   keep the contract it would be handing out. A **read-only** directory open is
   served -- `getattrlistbulk` and `getdirentries64` use the merged view, with

@@ -1657,9 +1657,10 @@ with verifier matching and a typed retained error when a restart changes the
 verifier, an idle longer than the lease held open by `OP_RENEW`, and v4.0
 `CLAIM_PREVIOUS` reclaim in grace with a safe surrender outside it.
 
-Tests that restart the server additionally need
-`UMBRA_NFS_FIXTURE_CONTAINER=<name>` and skip without it rather than proving
-less. **Run the live suite with `-- --test-threads=1`**: several tests restart
+Tests that restart the server, and the `routed_append_times_kept*` and
+`routed_append_times_omit_*` cases, which read stored times inside the container,
+additionally need `UMBRA_NFS_FIXTURE_CONTAINER=<name>` and skip without it rather
+than proving less. **Run the live suite with `-- --test-threads=1`**: several tests restart
 the shared fixture. A server that has just restarted answers `NFS4ERR_GRACE` to
 any open that is not a reclaim, which is correct behaviour, so the harness waits
 that window out under a bounded budget instead of reading it as a failure.

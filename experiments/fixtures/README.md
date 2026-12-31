@@ -131,7 +131,8 @@ call: its answer, the errno and the position after it. Overlapping processes wai
 for each other over pipes. `umbra-routed-append.expected` holds the native lines of
 all 169 cases and names each one that a routed run answers in its own way. The
 `routed_append_*` tests compare a routed run with it and read the stored file
-through a separate NFS connection.
+through a separate NFS connection. Five cases on file times also read the stored
+times inside the fixture's container and need `UMBRA_NFS_FIXTURE_CONTAINER`.
 
 ## Rank-12 publication fixtures
 
