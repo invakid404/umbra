@@ -249,6 +249,7 @@ fn ground() -> (Supervisor, Ground, StoppedClock) {
     let mut budget = routed_budget(4096);
     budget.routed_chdir = true;
     s.budget = Some(budget);
+    s.keeps_close_on_fork = Some(true);
     let ground = Ground(Arc::new(std::sync::Mutex::new(GroundState {
         memory: std::collections::BTreeMap::new(),
         kernel: vec![0, 1, 2],
@@ -587,6 +588,43 @@ fn routed_close_on_fork_stays_over_a_close_on_exec_change() {
         set_flags(&mut s, &ground, fd, 0).unwrap();
         assert!(!s.unforked.contains(&(task(1), TracedFd(fd as i32))));
     }
+}
+
+/// A kernel of macOS 26 or older answers 0 and drops the bit, on every kind of
+/// descriptor: it reads back as unset, the other flag follows the call, a fork
+/// child keeps the descriptor, and a dup2 copy has nothing to refuse.
+#[test]
+fn routed_close_on_fork_is_dropped_where_the_kernel_drops_it() {
+    let (mut s, ground, _clock) = ground();
+    s.keeps_close_on_fork = Some(false);
+    copy_to(&mut s, &ground, 4096, 7);
+    let dup2 = [umbra_platform::INTERPOSE_DUP2, 4096, 9];
+    library_call(&mut s, &ground, &dup2).unwrap();
+    for fd in [4096, 7, 9] {
+        for (mark, exec) in [(3, true), (2, false)] {
+            set_flags(&mut s, &ground, fd, mark).unwrap();
+            let number = TracedFd(fd as i32);
+            assert!(!s.unforked.contains(&(task(1), number)));
+            let flags = &s.process(task(1)).unwrap().context.fds[&number].flags;
+            assert_eq!(flags.close_on_exec, exec, "mark {mark} on {fd}");
+        }
+    }
+    child_of(&mut s, task(1), task(2), ChildKind::Fork);
+    assert_eq!(bound(&s, task(2)), [7, 9, 4096]);
+}
+
+/// The answer is the kernel's own, so this holds on every system.
+#[cfg(target_os = "macos")]
+#[test]
+fn routed_close_on_fork_follows_this_kernel() {
+    use rustix::io::{fcntl_getfd, fcntl_setfd, FdFlags};
+    let file = std::fs::File::open("/dev/null").unwrap();
+    fcntl_setfd(&file, FdFlags::from_bits_retain(2)).unwrap();
+    let flags = fcntl_getfd(&file).unwrap().bits();
+    println!("routed: this kernel reads back {flags} after F_SETFD 2");
+    let (mut s, _ground, _clock) = ground();
+    s.keeps_close_on_fork = None;
+    assert_eq!(s.keeps_close_on_fork().unwrap(), flags == 2);
 }
 
 #[test]

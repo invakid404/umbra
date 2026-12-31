@@ -1134,6 +1134,9 @@ static void fact_times(int flags, long s, long ns, const char *what) {
 
 #include <sys/syscall.h>
 #include <time.h>
+#ifndef FD_CLOFORK /* private in older SDKs, and ignored by their kernels */
+#define FD_CLOFORK 2
+#endif
 extern int nc_fcntl(int, int, ...) __asm__("_fcntl$NOCANCEL");
 static int host_at(int least) {
     int n = open("/dev/null", O_RDWR), k = fcntl(n, F_DUPFD, least);

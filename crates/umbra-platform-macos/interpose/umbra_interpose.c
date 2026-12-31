@@ -273,6 +273,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <limits.h>
@@ -470,10 +471,16 @@ static int umbra_marked(int fd) {
     errno = saved;
     return found;
 }
-/* A new image starts without the table. The first question about a low number
- * asks umbra for the copies that came over the exec or spawn. */
+/* A new image starts without the table. Only a copy with the mark comes over an
+ * exec or spawn, so a number without it is settled here. Umbra is asked for the
+ * table at the first marked number only: the question is a stop, and a signal
+ * handler that runs while a wait is held must not make one for a host number. */
 __attribute__((used, noinline)) static int umbra_low(int fd) {
-    if (umbra_aliases[fd] == ALIAS_UNKNOWN) {
+    unsigned char state = umbra_aliases[fd];
+    if (state == ALIAS_UNKNOWN && !umbra_marked(fd)) {
+        /* Another thread may have made a copy here: its state stays. */
+        atomic_compare_exchange_strong(&umbra_aliases[fd], &state, ALIAS_NONE);
+    } else if (state == ALIAS_UNKNOWN) {
         int failed = 0;
         umbra_trap(UMBRA_OP_ALIASES, (long)umbra_aliases, sizeof umbra_aliases, 0, &failed);
         if (failed) __builtin_trap();
@@ -961,6 +968,11 @@ __attribute__((used, noinline)) static int umbra_getpath(int fd, char *path) {
     return (int)umbra_finish(value, failed);
 }
 
+/* Older SDKs keep this name private, and their kernels ignore the bit in
+ * F_SETFD. The supervisor asks the running kernel before it keeps the flag. */
+#ifndef FD_CLOFORK
+#define FD_CLOFORK 2
+#endif
 __attribute__((used, noinline)) static int umbra_setfd(int fd, int flags) {
     int failed = 0;
     int mark = flags & (FD_CLOEXEC | FD_CLOFORK); /* the kernel ignores every other bit */

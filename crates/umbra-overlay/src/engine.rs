@@ -2475,19 +2475,19 @@ impl Overlay {
 
     /// Renew the writer lease between two storage pieces of one routed call.
     ///
-    /// The supervisor renews between its own steps, at half the lease, and it
-    /// admits a provider timeout only below that half. One call can need many
-    /// pieces, and together they can outlast the lease, so the same half is
+    /// The supervisor renews between its own steps, at [`crate::renewal_interval`],
+    /// and it admits a provider timeout only below that. One call can need many
+    /// pieces, and together they can outlast the lease, so the same interval is
     /// checked here before each further piece. A renewal that fails ends the
     /// call, and with it the run.
     fn renew_between_pieces(&mut self) -> Result<()> {
         if !self.routed()? {
             return Ok(());
         }
-        let half = std::time::Duration::from_millis(self.config()?.lease.renew_after_millis / 2);
+        let interval = crate::renewal_interval(self.config()?.lease.renew_after_millis);
         let due = self
             .renewed_at
-            .is_none_or(|at| clock_now().saturating_duration_since(at) >= half);
+            .is_none_or(|at| clock_now().saturating_duration_since(at) >= interval);
         if due {
             self.renew_writer()?;
         }
@@ -4141,7 +4141,9 @@ impl Overlay {
             || matches!(operation, FsOp::Open { flags, .. } if flags.create && flags.exclusive);
         // Before validation can return an errno and before a Prepare record.
         // Match object identity so another process or hard link cannot copy it.
+        // An append open that can not write changes no object.
         let guard = !self.protected_maps.is_empty()
+            && !reads_only
             && super::dispatch(operation) == super::Dispatch::Materialise;
         if let (true, Some((stat, _))) = (guard && !collision_operation, &existing) {
             self.check_mapped(stat)?;

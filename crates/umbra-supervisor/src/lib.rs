@@ -400,6 +400,8 @@ pub struct Supervisor {
     carried: std::collections::BTreeSet<(TaskId, umbra_core::TracedFd)>,
     /// Descriptors with the close-on-fork flag.
     unforked: std::collections::BTreeSet<(TaskId, umbra_core::TracedFd)>,
+    /// Whether this kernel keeps the close-on-fork flag, once a program sets it.
+    keeps_close_on_fork: Option<bool>,
     /// Numbers that held an F_DUPFD copy which this process closed.
     retired: std::collections::BTreeSet<(TaskId, umbra_core::TracedFd)>,
     /// A write that answers EFAULT although this many bytes landed.
@@ -566,6 +568,7 @@ impl Supervisor {
             scattered: None,
             carried: std::collections::BTreeSet::new(),
             unforked: std::collections::BTreeSet::new(),
+            keeps_close_on_fork: None,
             retired: std::collections::BTreeSet::new(),
             landed: None,
             ofds: Default::default(),

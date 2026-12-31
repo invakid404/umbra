@@ -1057,7 +1057,7 @@ fn routed_append_open_without_write_access_leaves_a_shared_mapping() {
     };
     let write = OpenFlags {
         write: true,
-        ..read.clone()
+        ..read
     };
     let request = |f: &mut Fixture| {
         f.overlay

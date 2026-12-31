@@ -155,6 +155,20 @@ fn darwin_word(registers: &umbra_core::RegisterSet, slot: usize) -> Option<u64> 
     ))
 }
 
+/// Sets `FD_CLOFORK` on a file of Umbra's own and reads it back.
+#[cfg(target_os = "macos")]
+fn kernel_keeps_close_on_fork() -> std::io::Result<bool> {
+    use rustix::io::{fcntl_getfd, fcntl_setfd, FdFlags};
+    let close_on_fork = FdFlags::from_bits_retain(2);
+    let file = std::fs::File::open("/dev/null")?;
+    fcntl_setfd(&file, FdFlags::CLOEXEC | close_on_fork)?;
+    Ok(fcntl_getfd(&file)?.contains(close_on_fork))
+}
+#[cfg(not(target_os = "macos"))]
+fn kernel_keeps_close_on_fork() -> std::io::Result<bool> {
+    Ok(false)
+}
+
 /// Whether a descriptor is one umbra issued, rather than one the kernel did.
 ///
 /// The range half of the interposer's `umbra_owns` test. Both compare a
@@ -1145,7 +1159,7 @@ impl Supervisor {
             }
             if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_SETFD) {
                 let fd = umbra_core::TracedFd(raw as i32);
-                let mark = darwin_word(&registers, 2).unwrap();
+                let mut mark = darwin_word(&registers, 2).unwrap();
                 // Bit 2 keeps close-on-fork as it is: FIOCLEX and FIONCLEX.
                 if floor.is_none() || mark > 5 {
                     return Err(error(
@@ -1158,6 +1172,12 @@ impl Supervisor {
                         ),
                     ));
                 }
+                // macOS 26 and older answer 0 and drop this bit, so the program
+                // reads back no flag and a fork child keeps the descriptor.
+                if mark & 2 != 0 && !self.keeps_close_on_fork()? {
+                    mark &= !2;
+                }
+                let context = &self.process(task)?.context;
                 if mark & 2 != 0
                     && floor.is_some_and(|f| raw < u64::from(f))
                     && context.fds.contains_key(&fd)
@@ -2763,6 +2783,23 @@ impl Supervisor {
                 None => Err(e),
             },
         }
+    }
+
+    /// Whether `F_SETFD` with `FD_CLOFORK` leaves the flag set on this machine.
+    /// Umbra asks the kernel that runs the program, on a file of its own, and only
+    /// once a program sets the flag.
+    fn keeps_close_on_fork(&mut self) -> Result<bool> {
+        if self.keeps_close_on_fork.is_none() {
+            let answer = kernel_keeps_close_on_fork().map_err(|cause| {
+                error(
+                    ErrorKind::Io,
+                    "fcntl",
+                    format!("could not ask the kernel about FD_CLOFORK: {cause}"),
+                )
+            })?;
+            self.keeps_close_on_fork = Some(answer);
+        }
+        Ok(self.keeps_close_on_fork == Some(true))
     }
 
     /// The descriptor number a routed `open` will be answered with.

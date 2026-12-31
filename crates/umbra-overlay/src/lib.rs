@@ -533,6 +533,16 @@ pub fn standard_namespace(
 const _: Option<&dyn NamespaceResolver> = None;
 const _: Option<&dyn NamespaceSession> = None;
 
+/// Avoid a renewal round-trip on every fast provider boundary.
+pub const MIN_RENEWAL_MILLIS: u64 = 100;
+
+/// How long after a renewal the writer lease is renewed again: half the lease,
+/// but not less than the minimum. The supervisor's steps and the storage pieces of
+/// one call use the same interval.
+pub fn renewal_interval(lease_millis: u64) -> std::time::Duration {
+    std::time::Duration::from_millis((lease_millis / 2).max(MIN_RENEWAL_MILLIS))
+}
+
 /// Policy dispatch, not an executable action or proof of descriptor provenance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dispatch {

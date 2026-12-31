@@ -150,7 +150,7 @@ fn decode_interpose(regs: &RegisterSet, memory: &mut dyn TraceMemory) -> Result<
                 )?;
             }
             let (accessed_nanos, modified_nanos, _) =
-                setattrlist_times_inner(&shaped, memory, true)?;
+                setattrlist_times_inner(&shaped, memory, Some(get(regs, 1)? as i32))?;
             FsOp::SetDescriptorTimes {
                 fd: TracedFd(get(regs, 1)? as i32),
                 accessed_nanos,
@@ -771,22 +771,30 @@ fn setattrlist_times(
         // cannot have passed because the attrlist stopped being parsed. It also
         // keeps every helper and constant below live, so enabling the probe
         // changes no warning this crate emits.
-        setattrlist_times_inner(regs, memory, false)?;
+        setattrlist_times_inner(regs, memory, None)?;
         Err(unsupported("mutation probe: setattrlistat is refused"))
     }
     #[cfg(not(feature = "mutation-probe-setattrlistat"))]
     {
-        setattrlist_times_inner(regs, memory, false)
+        setattrlist_times_inner(regs, memory, None)
     }
 }
 
+/// `descriptor` is the number of a call on a routed descriptor (`fsetattrlist`);
+/// a call by path has none. Each refusal names the call that the program made.
 fn setattrlist_times_inner(
     regs: &RegisterSet,
     memory: &mut dyn TraceMemory,
-    descriptor: bool,
+    descriptor: Option<i32>,
 ) -> Result<(Option<i128>, Option<i128>, bool)> {
     let options = get(regs, 5)? as u32;
     if options & !(FSOPT_NOFOLLOW | FSOPT_UTIMES_NULL) != 0 {
+        if let Some(fd) = descriptor {
+            return Err(unsupported(format!(
+                "fsetattrlist on descriptor {fd}: options {options:#x} are not served, \
+                 only {FSOPT_NOFOLLOW:#x} and {FSOPT_UTIMES_NULL:#x}"
+            )));
+        }
         return Err(unsupported(format!("setattrlistat options {options:#x}")));
     }
     let mut list = [0u8; ATTRLIST_BYTES];
@@ -811,6 +819,30 @@ fn setattrlist_times_inner(
         || common & !(ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME) != 0
         || word(8) | word(12) | word(16) | word(20) != 0
     {
+        if let Some(fd) = descriptor {
+            let rest = common & !(ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME);
+            let asked = if half(0) != ATTR_BIT_MAP_COUNT || half(2) != 0 {
+                format!(
+                    "the attribute list has bitmapcount={} reserved={}, not {ATTR_BIT_MAP_COUNT} and 0",
+                    half(0),
+                    half(2)
+                )
+            } else if rest | word(8) | word(12) | word(16) | word(20) == 0 {
+                "no attribute is named".to_owned()
+            } else {
+                format!(
+                    "attributes common={rest:#x} vol={:#x} dir={:#x} file={:#x} fork={:#x} can not be set",
+                    word(8),
+                    word(12),
+                    word(16),
+                    word(20),
+                )
+            };
+            return Err(unsupported(format!(
+                "fsetattrlist on descriptor {fd}: {asked}; a routed file's store keeps only its \
+                 modification time ({ATTR_CMN_MODTIME:#x}) and access time ({ATTR_CMN_ACCTIME:#x})"
+            )));
+        }
         return Err(unsupported(format!(
             "setattrlistat attrlist shape bitmapcount={} common={common:#x}              vol={:#x} dir={:#x} file={:#x} fork={:#x}",
             half(0),
@@ -831,6 +863,12 @@ fn setattrlist_times_inner(
     // and guessing which is authoritative is exactly the silent wrong answer
     // this file refuses elsewhere.
     if size != (wanted * TIMESPEC_BYTES) as u64 {
+        if let Some(fd) = descriptor {
+            return Err(unsupported(format!(
+                "fsetattrlist on descriptor {fd}: a buffer of {size} bytes for {wanted} time(s) \
+                 of {TIMESPEC_BYTES} bytes"
+            )));
+        }
         return Err(unsupported(format!(
             "setattrlistat buffer is {size} bytes for {wanted} attribute(s)"
         )));
@@ -851,12 +889,12 @@ fn setattrlist_times_inner(
         // without inventing a second's worth of meaning. Darwin answers
         // `EINVAL`; refusing is umbra's equivalent and keeps the refusal
         // visible. A call on a descriptor stores the sum, as Darwin does.
-        if !descriptor && !(0..1_000_000_000).contains(&nanos) {
+        if descriptor.is_none() && !(0..1_000_000_000).contains(&nanos) {
             return Err(unsupported(format!("setattrlistat tv_nsec {nanos}")));
         }
         let total = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
         // It also keeps the sum inside a signed 64-bit count of nanoseconds.
-        Ok(Some(if descriptor {
+        Ok(Some(if descriptor.is_some() {
             total.clamp(i128::from(i64::MIN), i128::from(i64::MAX))
         } else {
             total
