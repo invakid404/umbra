@@ -2542,7 +2542,8 @@ the number of held waits. The single-thread control uses
 
 The same step runs the `routed_stat_order*` cases (#520, #597, #601). For all but the `root_third` cases the
 `test-park-order` platform holds the parent's entry (a stat, a descriptor
-path query, a direct `close` or `close_nocancel`, an `fstatfs`, a direct directory read,
+path query, a direct `close`, a `__close_nocancel` that the interposer passes on to its
+stub, an `fstatfs`, a direct directory read,
 a stopped read through the interposer, or a working-directory query or a close
 through the interposer) until the child's entry (`fstatat64`, or `faccessat` for the
 access cases) is delivered, then holds the child's return until the
