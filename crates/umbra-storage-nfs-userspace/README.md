@@ -2039,10 +2039,11 @@ descriptors. A live descriptor returns its descriptor-local `FD_CLOEXEC` bit;
 a closed or never-issued virtual number returns `EBADF`. The query does not
 look up a path, move an OFD offset, or journal an intent. `F_SETFD` sets
 close-on-exec and close-on-fork (`FD_CLOFORK`); every other bit is ignored, as
-natively. Apple's published kernels up to macOS 26 accept the close-on-fork bit and
-drop it. The supervisor therefore sets it on a file of its own and reads it back,
-once a program asks for it, and drops it too where the kernel does. That answer was
-measured on macOS 27.2.1 only; for older systems it follows from the source. `FIOCLEX` and `FIONCLEX` change close-on-exec alone. On low numbers all
+natively. Apple's published kernels xnu-11215.1.10 (macOS 15) and xnu-12377.1.9
+(macOS 26) accept the close-on-fork bit and drop it. The supervisor therefore sets
+it on a file of its own and reads it back, once a program asks for it, and drops it
+too where the kernel does. That answer was
+measured on macOS 27.2.1 only; for those two it follows from the source. `FIOCLEX` and `FIONCLEX` change close-on-exec alone. On low numbers all
 three also change the number that holds the place. Where the kernel keeps the
 close-on-fork flag, setting it on a `dup2` copy ends the run with
 `unsupported low alias flags`, the flag and the number: a fork child could not tell
