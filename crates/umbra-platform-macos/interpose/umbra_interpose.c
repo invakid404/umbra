@@ -202,10 +202,10 @@
  *    traps for a virtual descriptor. Public close of a low alias releases its routed
  *    binding before closing the reserved kernel slot. Only the latter reaches
  *    the real close stub. The two layers cover different
- *    callers -- this file rebinds the executable's call sites, and the
- *    breakpoint catches the intra-library calls `DYLD_INTERPOSE` cannot reach,
- *    which is how `fts` releases its dirfd (through `__close_nocancel`, which
- *    this file does not interpose at all). A routed `open` of a directory is no
+ *    calls -- this file rebinds the names in its table, also for the system
+ *    library's own calls, and the breakpoint catches what it passes on. That is
+ *    how `fts` releases its dirfd: through `__close_nocancel`, which this file
+ *    serves for low numbers and leaves to the stub for high ones. A routed `open` of a directory is no
  *    longer refused, and `ls` lists the shadow's merged entries and exits 0 --
  *    measured end to end against a live NFSv4 fixture.
  *

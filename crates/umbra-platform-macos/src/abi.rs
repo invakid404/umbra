@@ -1218,9 +1218,9 @@ impl SyscallAbi for DarwinArm64Abi {
             // every directory syscall comes from `fts` inside
             // `libsystem_c.dylib`, and `fts` issues **this** call -- twice per
             // directory, the second answering zero for end-of-directory --
-            // with `__getdirentries64`(344) at zero hits. Interposing cannot
-            // reach it: `DYLD_INTERPOSE` rebinds the *caller's* stubs and
-            // `fts`'s calls are intra-library. That is why it is here.
+            // with `__getdirentries64`(344) at zero hits. The interposer does
+            // not replace this name, and a program can also reach the stub
+            // without it. That is why it is here.
             //
             // **The attrlist decides the reply's layout, so it is validated
             // rather than noted.** `getattrlistbulk` is an attribute-bitmap

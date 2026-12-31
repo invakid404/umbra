@@ -275,9 +275,10 @@ already are: an address in one stopped task at one moment, never an object
 identity, and never a manifest or journal payload. It exists because `FsOp` is
 deliberately ABI-independent, so the address has to travel beside the operation.
 
-`RoutedRequest` carries the three things such an operation needs and its `FsOp`
-cannot: the descriptor to answer an `Open` with, the buffer a `Read` fills, and
-the bytes a `Write` persists. `FdState` gained the `offset` those transfers move,
+`RoutedRequest` carries the four things such an operation needs and its `FsOp`
+cannot: the descriptor to answer an `Open` with, the buffer a `Read` fills, the
+bytes a `Write` persists, and their `WriteExtent`. The extent says whether the
+answer may be short, must be whole, or that a later byte could not be read. `FdState` gained the `offset` those transfers move,
 because `FsOp::Read`/`Write` carry `offset: Option<u64>` where `None` means "at
 the descriptor's current position" -- and without the field there was no position
 to mean.
@@ -287,6 +288,7 @@ no pathname or memory buffer and changes neither the shared file offset nor the
 journal. The public macOS `fcntl(F_GETFD)` shim supplies it for high routed numbers and tracked low aliases. Ordinary native descriptors
 remain on the kernel path. Public `F_GETPATH` returns the recorded logical name;
 `F_GETLK` reports unlocked because routed record locks cannot be acquired.
+`FsOp::SetDescriptorTimes` sets the times of an open file and names no path.
 
 `LaunchPolicy::interpose` and `LaunchPolicy::descriptor_limit` are set together
 or not at all. Lowering both soft and hard `RLIMIT_NOFILE` keeps the kernel
@@ -294,8 +296,10 @@ below the ordinary routed allocation range (4096 and above). Public `dup` and
 `dup2` share the position but clear close-on-exec on the new descriptor. A live
 self-duplication changes nothing. A routed `dup2` below the fence reserves a
 kernel pipe read end, so calls outside the wrappers and traced stubs can see a
-pipe instead of `EBADF`. Public close releases the slot; a traced internal close
-of that alias stops the run before partial release.
+pipe instead of `EBADF`. A copy by `F_DUPFD` reserves its number with a marked
+socket instead, which `DescriptorInspection::Reserved` reports. Close releases the
+slot, also from the system library; a close that does not pass through the
+interposer stops the run before partial release of a `dup2` alias.
 <!-- /memoria:section -->
 
 `spawn` defines the action plan and authorization records used by the

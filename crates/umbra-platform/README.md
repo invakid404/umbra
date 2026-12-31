@@ -314,7 +314,11 @@ pread requests use opcodes 9 and 10. Only pread has an output buffer; its
 fourth argument is the explicit signed file offset. The supervisor handles
 logical descriptor paths, shared or writable mapping requests, `dup` and
 `dup2` with opcodes 11 through 14. A routed `dup2` targeting a number below
-the fence reserves that kernel slot and adds a process-local binding.
+the fence reserves that kernel slot and adds a process-local binding. Opcodes 17
+through 28 carry the other descriptor calls: positional and vector transfers,
+`ftruncate`, status flags, `F_DUPFD`, syncs, times and the table of low numbers
+that a new image asks for. A vector call names its part list, and the
+supervisor reads the list and the parts.
 For a plain shared read, `TraceBackend::map_host` takes the stopped task and
 `HostMapping` (resolved path, object, size and range). The provider must
 check the binding and return a shared address without giving the task a

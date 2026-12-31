@@ -124,6 +124,15 @@ and read on a new file and a copied file. `umbra-userspace-descriptorstd.rs`
 uses Rust `File::set_permissions`. The routed tests check the mode and bytes
 through a separate NFS connection, the host file and the special-bit refusal.
 
+## Routed appends and descriptor calls
+
+`umbra-routed-append.c` takes a case name and a folder and prints one line per
+call: its answer, the errno and the position after it. Overlapping processes wait
+for each other over pipes. `umbra-routed-append.expected` holds the native lines of
+all 166 cases and names each one that a routed run answers in its own way. The
+`routed_append_*` tests compare a routed run with it and read the stored file
+through a separate NFS connection.
+
 ## Rank-12 publication fixtures
 
 The build/smoke instructions and command table above describe `umbra-test-child`.
