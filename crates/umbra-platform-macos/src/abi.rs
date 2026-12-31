@@ -631,7 +631,7 @@ pub fn stat_buffer(regs: &RegisterSet) -> Result<u64> {
 /// | # | input | where it goes | terminates in |
 /// |---|---|---|---|
 /// | 1 | `fd` (x0) | the supervisor's descriptor floor; then `Overlay::routed_binding`; then the directory-kind check | resumed to the kernel below the floor; `Deny(EBADF)` unbound or pathless; `Deny(ENOENT)` if the name stopped resolving; `Deny(ENOTDIR)` on a non-directory |
-/// | 2 | `attrlist` **pointer** (x1) | [`DarwinArm64Abi::directory_request`]'s null/overflow guard; then the supervisor's read of the block | `EFAULT` for null or overflowing; an unmapped-but-plausible address faults the read and ends the run -- the pre-existing tree-wide class of [#126], shared with `fstat`/`open`/`read` and tracked rather than fixed here |
+/// | 2 | `attrlist` **pointer** (x1) | [`DarwinArm64Abi::directory_request`]'s null/overflow guard; then the supervisor's read of the block | `EFAULT` for null or overflowing, and for an address that cannot be read |
 /// | 3 | `attrlist` **contents** (memory) | `dirents::RequestedAttributes::decode` | `ENOTSUP`, swept by `every_attribute_request_refusal_carries_a_bindable_errno`; `reserved` is a measured don't-care and refuses nothing |
 /// | 4 | `buffer` **pointer** (x2) | [`DarwinArm64Abi::io_buffer`]'s null/overflow guard; then the write of the reply | `EFAULT` for null or overflowing; unmapped is [#126] again |
 /// | 5 | **`size` (x3)** | [`directory_bytes`] clamps it; `io_buffer` refuses zero; `Overlay::resolve_directory`'s bound check; `dirents::encode`'s capacity arm | `EINVAL` for zero, from whichever of the two reaches it first; `ERANGE` when no whole record fits; the clamp makes "too large" unrepresentable |

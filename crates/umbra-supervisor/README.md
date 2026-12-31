@@ -48,7 +48,9 @@ whole 16 KiB file page copied, and never behind the start, as native's does. The
 move is a routed effect like any other: it is recorded at the entry and applied
 after the failure is observed. An unmapped destination ends the run as before
 (#126). A vector read also keeps each part it filled whole, and an unmapped part
-answers errno 14 instead. If the task has gone, the call is aborted and the position stays.
+answers errno 14 instead. A range that ends past the last address counts as one that
+cannot be read or filled: the supervisor checks it itself, because the platform client
+ends the run on it. If the task has gone, the call is aborted and the position stays.
 The supervisor cannot tell whether a read's thread was stopped: the platform sends
 the same entry and return events for a read it took from a shared page.
 A successful routed `dup`, `dup2` or `F_DUPFD`, and the drop of a copy that lost its

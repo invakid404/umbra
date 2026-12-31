@@ -546,7 +546,8 @@ The M1 mechanisms named in the tracker spec are all present:
    The library also replaces `pwrite`, `ftruncate`, the vector calls, the sync
    calls, `futimes`, `futimens` and `fsetattrlist`. An `fsetattrlist` that asks for
    anything but one or both times, or has another option or a wrong buffer size, ends
-   the run and names the call, its descriptor and the reason.
+   the run and names the call, its descriptor and the reason. An attribute list or a
+   time buffer that cannot be read answers `EFAULT`.
    Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies a snapshot
    using positional reads and `mprotect`, without modeling later changes or truncation.
    For plain shared reads the provider opens the resolved host file read-only,
