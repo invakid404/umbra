@@ -430,6 +430,15 @@ every case the engine cannot represent:
   a refusal that says so. When a call by descriptor or by path leaves the
   modification time out and has to copy the host's file first, the copy gets the
   host file's modification time.
+- **Access times are not reported (#676).** `BlobStat` has one time, the modification
+  time, so `fstat` shows it as the access time too. A set access time still reaches
+  the store. For the same reason a call that sets only the modification time of a file
+  that only the host has cannot keep the host's access time: the copy has the time of
+  the copying, and `fstat` shows the modification time. The call forms are `utimensat`
+  and `futimens` with `UTIME_OMIT` for the access time, and `setattrlistat` and
+  `fsetattrlist` with the modification time alone. `futimes` always sets both times.
+  `utimes`, and `setattrlist` with a path, are not served: they answer `EPERM` and
+  change nothing.
 - One call can need many storage pieces: a vector read, a whole write, a copy-up and
   the change that follows it. Before each further piece the engine checks whether the
   lease is due for renewal, at the supervisor's own interval (`renewal_interval`: half
