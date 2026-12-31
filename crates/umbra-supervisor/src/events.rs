@@ -1437,9 +1437,10 @@ impl Supervisor {
         };
         let operation = match operation {
             Ok(operation) => operation,
-            Err(e) => match self.times_fault(task, thread, &registers, &e)? {
-                Some(errno) => return self.deny_to_tracee(thread, &mut registers, errno),
-                None => return Err(e),
+            // A second failure while it looks would hide the first one.
+            Err(e) => match self.times_fault(task, thread, &registers, &e) {
+                Ok(Some(errno)) => return self.deny_to_tracee(thread, &mut registers, errno),
+                _ => return Err(e),
             },
         };
         if let Some((owner, raw, physical)) = delegated {
@@ -2792,10 +2793,10 @@ impl Supervisor {
     /// 7. Served. `Ok(None)`, and the read proceeds.
     ///
     /// So the run-ending exits are exactly: no block, a broken register read, a
-    /// provider lying about the width, and a read that fails for another reason than
-    /// the address. **None of them is
-    /// reachable by a tracee's choice of attribute list** -- which is the
-    /// property the defect broke and the sweep test now pins.
+    /// provider lying about the width, and a read that fails for another reason
+    /// than the address. **None of them is reachable by a tracee's choice of
+    /// attribute list** -- which is the property the defect broke and the sweep
+    /// test now pins.
     ///
     /// **That claim is about this check, and it was once written about the
     /// request, which is a different and false thing.** A `getattrlistbulk`
