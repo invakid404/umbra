@@ -1640,9 +1640,11 @@ fn routed_channel_parked_wait() {
     // One notification, then one wake, in that order.
     assert_eq!((r.total("notified"), r.total("woken")), (1, 1));
     assert_eq!(r.total("woken-after-notice"), 1);
-    // The handler's packet names the waiter alone. The next names the other thread
-    // alone, and the waiting request is accepted before any further packet.
-    assert_eq!(r.total("packets"), 13, "routed: resumes {:?}", r.images);
+    // One digit for each resume, in order. 4: the handler starts with one step, so that the
+    // platform sees it begin. 2: it runs to its end. 2: the thread is held at its wait again,
+    // so it is asked which signals are pending on it. All three name the waiter alone. 3: the
+    // other thread runs alone, and the waiting request is accepted before any further packet.
+    assert_eq!(r.total("packets"), 4223, "routed: resumes {:?}", r.images);
     assert_eq!(r.total("stopped"), 0);
     println!("routed: routed_channel_parked_wait checked=1");
 }
@@ -1675,6 +1677,17 @@ fn routed_channel_handler_waits() {
     assert_eq!((r.total("notified"), r.total("woken")), (1, 1));
     assert_eq!(r.total("served-in-window"), 0);
     r.paths(100, 1);
+    // On a running thread the handler holds no window open, so the page serves the read.
+    let r = read_same(&["handler", "running"], "").unwrap();
+    assert!(
+        r.lines[0].contains(" unanswered=0 "),
+        "routed: {:?}",
+        r.lines
+    );
+    assert_eq!(r.total("kept-in-handler"), 0);
+    assert_eq!((r.total("notified"), r.total("woken")), (0, 1));
+    assert_eq!(r.total("served-in-window"), 0);
+    r.paths(101, 0);
     let r = read_same(&["handler", "call"], "owner").unwrap();
     ends(&r, 5);
     assert_eq!(r.total("owner"), 1, "routed: the signal was not sent there");

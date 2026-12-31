@@ -35,6 +35,7 @@ fn session(pid: i32, rsp: Rsp) -> Session {
         reaped: false,
         birth: bsd_info(pid).map(|i| (i.pbi_start_tvsec, i.pbi_start_tvusec)),
         outside: false,
+        news: park::News::default(),
         birth_untrusted: false,
         torn_down: false,
         exit_evidence: None,
@@ -58,11 +59,14 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             rsp,
             twin: PathBuf::new(),
             interposer: None,
+            sigwait: None,
             channel: None,
             spawn: None,
+            replaced: false,
             breaks: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "breaks"),
             pending: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "pending"),
             parked: BTreeMap::new(),
+            frame: None,
             wake_deadline: None,
             waiting: crate::ownership::Owned::new(vec![], later_id.0.native_id, "waiting"),
             entry: crate::ownership::Owned::new(BTreeMap::new(), later_id.0.native_id, "entry"),
@@ -303,6 +307,382 @@ fn breakpoint_answers_outstanding_resume() {
     let (report, bytes) = run_peer(false, None, Some("T05thread:1;"), true);
     assert!(!report.timed_out && !report.unconfirmed, "{report:?}");
     assert_eq!(bytes, b"\x03$k#6b");
+}
+
+/// End a program that is held at a stop of thread 1. The platform has one breakpoint, which is
+/// in the memory. `answer` gives the helper's packets for each request; `!` is the interrupt.
+/// At `k` the program ends. Returns the requests too.
+fn end_held(
+    prepare: impl FnOnce(Session) -> Session,
+    answer: impl FnMut(&str) -> &'static [&'static str] + Send + 'static,
+) -> (TeardownReport, Vec<String>) {
+    end_held_after(|s, _| prepare(s), answer)
+}
+/// The same. `prepare` also gets the helper's side of the connection.
+fn end_held_after(
+    prepare: impl FnOnce(Session, &mut std::net::TcpStream) -> Session,
+    mut answer: impl FnMut(&str) -> &'static [&'static str] + Send + 'static,
+) -> (TeardownReport, Vec<String>) {
+    let mut child = TestChild {
+        child: std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+        reaped: false,
+    };
+    let pid = child.child.id() as i32;
+    let (rsp, mut peer) = Rsp::retirement_test_pair();
+    let mut s = session(pid, rsp);
+    s.stopped = true;
+    s.thread = tid(1, 1);
+    s.registers.extend((0..34).map(|i| (i * 8, 8)));
+    let breakpoint = Breakpoint {
+        original: [0; 4],
+        interposer: false,
+    };
+    s.breaks.insert(trap_address(), breakpoint);
+    let mut s = prepare(s, &mut peer);
+    let worker = std::thread::spawn(move || {
+        let (mut seen, mut body, mut byte) = (Vec::new(), Vec::new(), [0]);
+        while peer.read(&mut byte).is_ok_and(|n| n == 1) {
+            body.push(byte[0]);
+            let whole = body.len() > 3 && body[body.len() - 3] == b'#';
+            if !whole && body != [3] {
+                continue;
+            }
+            let request = if whole {
+                String::from_utf8_lossy(&body[1..body.len() - 3]).into_owned()
+            } else {
+                "!".into()
+            };
+            body.clear();
+            for reply in answer(&request) {
+                packet(&mut peer, reply);
+            }
+            if request == "k" {
+                // SAFETY: the test still owns this live ordinary child.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                // Like debugserver, report the end once it is there. The child stays unreaped.
+                let ended = libc::WEXITED | libc::WNOWAIT;
+                // SAFETY: a zeroed `siginfo_t` is valid, and the call only writes to it.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let waited = unsafe { libc::waitid(libc::P_PID, pid as u32, &mut info, ended) };
+                // The platform looks for the end too. It may have collected the child already.
+                let error = std::io::Error::last_os_error().raw_os_error();
+                assert!(waited == 0 || error == Some(libc::ECHILD), "{error:?}");
+                // It may then be gone before this answer.
+                let _ = peer.write_all(b"$X09#c1");
+            }
+            seen.push(request);
+        }
+        seen
+    });
+    let report = s.ordered_teardown();
+    child.reaped = s.reaped;
+    drop(s);
+    let seen = worker.join().unwrap();
+    eprintln!("scripted end: {report:?}; requests={seen:?}");
+    (report, seen)
+}
+/// Where the memory of this process has a breakpoint instruction.
+fn trap_address() -> u64 {
+    static TRAP: u32 = 0xd420_0000;
+    &TRAP as *const u32 as u64
+}
+fn confirmed_by_k(report: &TeardownReport) -> bool {
+    let confirmed = |s: &TeardownStep| {
+        matches!(
+            s,
+            TeardownStep::Barrier(BarrierReading::Confirmed(BarrierEvidence::ReapedByPlatform))
+        )
+    };
+    report.steps.contains(&TeardownStep::KillSent)
+        && report.steps.iter().any(confirmed)
+        && !report.unconfirmed
+        && !report.timed_out
+}
+
+/// The step before `k`, and what follows when the program does not stop after it.
+#[test]
+fn waiting_signals_are_taken_before_k() {
+    for stops in [true, false] {
+        let (report, seen) = end_held(
+            |s| s,
+            move |request| match request {
+                r if r.starts_with("P20=") => &["OK"],
+                "vCont;c:1" if stops => &["T05thread:1;"],
+                "!" => &["T11thread:1;"],
+                _ => &[],
+            },
+        );
+        assert!(confirmed_by_k(&report), "{report:?}");
+        assert!(seen[0].starts_with("P20=") && seen[1] == "vCont;c:1");
+        let rest: &[_] = if stops { &["k"] } else { &["!", "k"] };
+        assert_eq!(seen[2..], *rest);
+    }
+}
+
+/// What each answer to the requests of the step means. While the program is held, `k` follows
+/// with no interrupt. An answer that says nothing about the resume is not taken for one.
+#[test]
+fn end_answers_keep_k() {
+    type Replies = &'static [&'static str];
+    const STOP: &str = "T05thread:1;";
+    // The case, the answers to the register write, to the resume and to an interrupt, and the
+    // requests that follow the register write.
+    let cases: [(&str, Replies, Replies, Replies, Replies); 13] = [
+        ("the register write is refused", &["E01"], &[], &[], &["k"]),
+        ("another packet for it", &["00"], &[], &[], &["k"]),
+        ("the resume is refused", &["OK"], &["E01"], &[], &["R", "k"]),
+        ("the resume is unknown", &["OK"], &[""], &[], &["R", "k"]),
+        ("no signal in the stop", &["OK"], &["Tzz"], &[], &["R", "k"]),
+        ("no thread", &["OK"], &["T05thread:;"], &[], &["R", "k"]),
+        ("no status in the exit", &["OK"], &["Wzz"], &[], &["R", "k"]),
+        (
+            "another process",
+            &["OK"],
+            &["T05thread:pffffffff.1;"],
+            &[],
+            &["R", "k"],
+        ),
+        (
+            "another thread",
+            &["OK"],
+            &["T05thread:2;"],
+            &[],
+            &["R", "k"],
+        ),
+        ("output first", &["OK"], &["O41", STOP], &[], &["R", "k"]),
+        ("a late OK first", &["OK"], &["OK", STOP], &[], &["R", "k"]),
+        ("a late refusal", &["OK"], &[], &["E01"], &["R", "!", "k"]),
+        ("a late stop", &["OK"], &[], &[STOP], &["R", "!", "k"]),
+    ];
+    let mut wrong = Vec::new();
+    for (case, write, resume, interrupt, wanted) in cases {
+        let (report, seen) = end_held(
+            |s| s,
+            move |request| match request {
+                r if r.starts_with("P20=") => write,
+                "vCont;c:1" => resume,
+                "!" => interrupt,
+                _ => &[],
+            },
+        );
+        let named = |r: &String| match r.as_str() {
+            "vCont;c:1" => "R".to_string(),
+            r => r.to_string(),
+        };
+        let after: Vec<_> = seen.iter().skip(1).map(named).collect();
+        if !confirmed_by_k(&report) || after != wanted {
+            wrong.push(format!("{case}: {after:?} {:?}", report.steps));
+        }
+    }
+    assert!(wrong.is_empty(), "k was lost or came late: {wrong:#?}");
+    let (report, seen) = end_held(
+        |s| s,
+        |request| match request {
+            r if r.starts_with("P20=") => &["OK"],
+            "vCont;c:1" => &["X09"],
+            _ => &[],
+        },
+    );
+    assert!(report.steps.contains(&TeardownStep::KillSkipped));
+    assert_eq!(seen[1..], ["vCont;c:1"]);
+}
+
+/// The step's resume got no answer, and the stop for the interrupt comes later than the time
+/// that a running program has for it. Without the step `k` would have gone out at once.
+#[test]
+fn late_stop_after_the_step_keeps_k() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            rsp::F306_HOOK.with(|slot| slot.borrow_mut().take());
+            crate::clock::NOW_CALLBACK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    let _reset = Reset;
+    rsp::F306_HOOK.with(|slot| {
+        let mut sent = false;
+        slot.replace(Some(Box::new(move |event| {
+            sent |= matches!(event, rsp::F306Event::Write(bytes, 0) if bytes == [3]);
+            // The interrupt is out, and the platform reads for its stop.
+            let reads =
+                matches!(event, rsp::F306Event::Ready { event, .. } if event == libc::POLLIN);
+            if sent && reads {
+                let later = || Instant::now() + Duration::from_millis(300);
+                crate::clock::NOW_CALLBACK.with(|slot| slot.replace(Some(Box::new(later))));
+            }
+            Ok(())
+        })))
+    });
+    let (report, seen) = end_held(
+        |s| s,
+        |request| match request {
+            r if r.starts_with("P20=") => &["OK"],
+            "!" => &["T05thread:1;"],
+            _ => &[],
+        },
+    );
+    assert!(confirmed_by_k(&report), "k was lost: {report:?} {seen:?}");
+    assert_eq!(seen[1..], ["vCont;c:1", "!", "k"]);
+}
+
+/// The program is held, and the answer to the register write is late. No resume was sent, so
+/// `k` goes out without an interrupt. The late answer changes nothing.
+#[test]
+fn late_register_answer_keeps_k() {
+    let (report, seen) = end_held(
+        |s| s,
+        |request| match request {
+            r if r.starts_with("P20=") => &[],
+            // The helper answers in order: the write first.
+            _ => &["OK"],
+        },
+    );
+    assert!(confirmed_by_k(&report), "k was lost: {report:?} {seen:?}");
+    assert_eq!(seen[1..], ["k"]);
+}
+
+/// An older request went out and has no answer of its own when the end begins: the platform gave
+/// up its wait, or a stop came in the answer's place. The answer comes when the helper has seen
+/// the next request. It is not the answer to that one, which the helper refuses. So no thread may
+/// be continued, as its place was not changed, and `k` goes out as if there were no step.
+#[test]
+fn older_request_keeps_the_place() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            rsp::F306_HOOK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    const OLDER: &str = "z0,1000,4";
+    let mut wrong = Vec::new();
+    for stop_first in [false, true] {
+        let (report, seen) = end_held_after(
+            |mut s, peer| {
+                let _reset = Reset;
+                if stop_first {
+                    packet(peer, "T14thread:1;");
+                    assert_eq!(s.rsp.request(OLDER).unwrap(), "T14thread:1;");
+                    return s;
+                }
+                rsp::F306_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(|event| match event {
+                        rsp::F306Event::Ready { event, .. } if event == libc::POLLIN => {
+                            Err(unsupported("ordinary work cancelled"))
+                        }
+                        _ => Ok(()),
+                    })))
+                });
+                assert!(s.rsp.request(OLDER).is_err());
+                s
+            },
+            |request| match request {
+                r if r.starts_with("P20=") => &["OK", "E01"],
+                r if r.starts_with("vCont") => &["T05thread:1;"],
+                _ => &[],
+            },
+        );
+        assert_eq!(seen[0], OLDER);
+        if !confirmed_by_k(&report) || seen[1..] != ["k"] {
+            wrong.push(format!("stop first={stop_first}: {seen:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "a thread was continued: {wrong:#?}");
+}
+
+/// The step's resume and the interrupt after it get no answer. The program may run, and a running
+/// one would not take `k`. So none goes out, and the report says why.
+#[test]
+fn no_stop_after_the_step_sends_no_k() {
+    let (report, seen) = end_held(
+        |s| s,
+        |request| match request {
+            r if r.starts_with("P20=") => &["OK"],
+            _ => &[],
+        },
+    );
+    assert_eq!(seen[1..], ["vCont;c:1", "!"]);
+    assert!(report.timed_out && report.unconfirmed, "{report:?}");
+}
+
+/// The step's limit passes right before one of its requests, of which no byte goes out. The
+/// program is still held, so `k` follows.
+#[test]
+fn limit_before_a_request_keeps_k() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            rsp::F306_HOOK.with(|slot| slot.borrow_mut().take());
+            crate::clock::NOW_CALLBACK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    for (request, before) in [(&b"$P20"[..], 0), (b"$vCont", 1)] {
+        let _reset = Reset;
+        rsp::F306_HOOK.with(|slot| {
+            slot.replace(Some(Box::new(move |event| {
+                if matches!(event, rsp::F306Event::Write(bytes, 0) if bytes.starts_with(request)) {
+                    let later = || Instant::now() + Duration::from_millis(130);
+                    crate::clock::NOW_CALLBACK.with(|slot| slot.replace(Some(Box::new(later))));
+                }
+                Ok(())
+            })))
+        });
+        let (report, seen) = end_held(
+            |s| s,
+            |request| match request {
+                r if r.starts_with("P20=") => &["OK"],
+                _ => &[],
+            },
+        );
+        assert!(confirmed_by_k(&report), "k was lost: {report:?} {seen:?}");
+        assert_eq!(seen[before..], ["k"]);
+    }
+}
+
+/// The breakpoint of the step may be in the memory of the image before, or nowhere. Then no
+/// thread is continued, and `k` goes out as if there were no step.
+#[test]
+fn no_step_without_a_breakpoint_in_the_present_image() {
+    type Prepare = fn(Session) -> Session;
+    let cases: [(&str, Prepare); 3] = [
+        ("an unread stop for exec", |mut s| {
+            s.stopped = false;
+            s.rsp
+                .handoff_to_teardown(Some("T05thread:1;reason:exec;".into()));
+            s
+        }),
+        ("the handling of a stop for exec failed", |mut s| {
+            s.stopped = false;
+            let mut b = MacosTraceBackend::default();
+            b.sessions.push(s);
+            let why = b.stop(0, "T05thread:1;reason:exec;".into(), false);
+            let why = why.unwrap_err().to_string();
+            assert!(why.contains("missing exec ownership"), "{why}");
+            b.sessions.pop().unwrap()
+        }),
+        ("the memory has no breakpoint there", |mut s| {
+            static OTHER: u32 = 0xd503_201f;
+            let breakpoint = s.breaks.remove(&trap_address()).unwrap();
+            let address = &OTHER as *const u32 as u64;
+            s.breaks.insert(address, breakpoint);
+            s
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (case, prepare) in cases {
+        let (report, seen) = end_held(prepare, |request| match request {
+            r if r.starts_with("P20=") => &["OK"],
+            r if r.starts_with("vCont") => &["T05thread:1;"],
+            _ => &[],
+        });
+        assert!(confirmed_by_k(&report), "{case}: {report:?}");
+        if seen != ["k"] {
+            wrong.push(format!("{case}: {seen:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "a thread was continued: {wrong:#?}");
 }
 
 #[test]
@@ -3706,7 +4086,7 @@ pub(super) mod routed {
             },
         );
         let w = park::Wait {
-            child: 1,
+            wanted: 42,
             call: [4096, 7, 42, 0, 0, 0],
             ..Default::default()
         };
@@ -4078,7 +4458,7 @@ pub(super) mod routed {
             },
         );
         let w = park::Wait {
-            child: 1,
+            wanted: 42,
             call: [4096, 7, 42, 0, 0, 0],
             ..Default::default()
         };
@@ -4127,7 +4507,7 @@ pub(super) mod routed {
         if stop.starts_with("T14") {
             packet(p, stop);
         }
-        packet(p, &context(4096));
+        packet(p, &context(b.sessions[0].parked[&tid(7, 1)].call[0]));
         let s = &mut b.sessions[0];
         let reply = s.rsp.poll(Duration::from_secs(1)).unwrap().unwrap();
         assert!(s.wake_deadline.take().is_some());
@@ -4139,13 +4519,50 @@ pub(super) mod routed {
                 && b.sessions[0].pending.is_empty()
         );
     }
+    /// The saved wait of thread 7 stands at code that the platform can read, so it can ask
+    /// the thread a question there. Returns its entry.
+    fn readable_wait(b: &mut MacosTraceBackend) -> u64 {
+        static CODE: [u32; 2] = [0xd400_1001; 2];
+        let pc = CODE.as_ptr() as u64;
+        let s = &mut b.sessions[0];
+        s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+        let saved = s.breaks.remove(&4096).unwrap();
+        s.breaks.insert(pc, saved);
+        s.parked.get_mut(&tid(7, 1)).unwrap().call[0] = pc;
+        pc
+    }
+    /// The held thread 7 is asked which signals are pending on it, before the process runs.
+    /// None is. Checks that question, and that the other requests are `expected`.
+    fn asked_at_park(
+        b: &mut MacosTraceBackend,
+        p: &mut std::net::TcpStream,
+        expected: &str,
+        first: impl FnOnce(&mut MacosTraceBackend),
+    ) {
+        let pc = readable_wait(b);
+        let replies = helper(p, pc, "m7,8", "vCont;c:8", |_, _| unreachable!());
+        first(b);
+        b.stop(0, "T05thread:7;".into(), false).unwrap();
+        let mut seen = replies.join().unwrap();
+        // The question begins with the read of the saved registers and ends before the
+        // thread list for the resume.
+        let end = seen.iter().position(|r| r == "qfThreadInfo").unwrap();
+        let question: Vec<_> = seen.drain(1..end).collect();
+        let at = |r: &str| question.iter().position(|q| q == r).expect(r);
+        let ask = at("P10=3400000000000000;thread:7;");
+        assert!(ask < at("vCont;c:7") && at("vCont;c:7") < at(&format!("Z0,{pc:x},4")));
+        assert_eq!(b.sessions[0].news.old.get(&tid(7, 1)), Some(&0));
+        assert_eq!(seen.join(" "), expected);
+    }
     #[test]
     fn routed_park_owner_before_ready() {
         peer_case(|b, p| {
-            packet(p, &context(4096));
-            actions(p);
-            b.stop(0, "T14thread:7;".into(), false).unwrap();
-            wire(p, "g;thread:7; qfThreadInfo qsThreadInfo vCont;c:8");
+            asked_at_park(
+                b,
+                p,
+                "g;thread:7; qfThreadInfo qsThreadInfo vCont;c:8",
+                |b| b.stop(0, "T14thread:7;".into(), false).unwrap(),
+            );
             wake(b, p, "T11thread:7;");
         });
         eprintln!("\nrouted: routed_park_owner_before_ready verified");
@@ -4162,10 +4579,12 @@ pub(super) mod routed {
             b.quiesce(ProcessHandle(b.sessions[0].id)).unwrap();
             wire(p, "!");
             let (i, r) = b.quiesced_stops.pop_front().unwrap();
-            packet(p, &context(4096));
-            actions(p);
-            b.stop(i, r, true).unwrap();
-            wire(p, "g;thread:7; qfThreadInfo qsThreadInfo vCont;c:8");
+            asked_at_park(
+                b,
+                p,
+                "g;thread:7; qfThreadInfo qsThreadInfo vCont;c:8",
+                |b| b.stop(i, r, true).unwrap(),
+            );
             wake(b, p, "T11thread:7;");
         });
         eprintln!("\nrouted: routed_park_quiesce verified");
@@ -4205,6 +4624,7 @@ pub(super) mod routed {
             Pending {
                 terminal: None,
                 forwarded: None,
+                keep: false,
                 thread,
                 creation: None,
                 entry: 4096,
@@ -4215,28 +4635,1753 @@ pub(super) mod routed {
             },
         );
     }
+    /// The handler of a late call begins inside a wait of its own thread. Before it runs, Umbra
+    /// asks what is installed, and the window of that wait is open again after the answer. With
+    /// another handler, flags or mask the run ends, and also when nothing can be asked.
+    #[test]
+    fn routed_park_late_inside() {
+        const HANDLER: usize = 0x1000;
+        let restart = libc::SA_RESTART;
+        let changed = Err("another handler is installed");
+        let mut wrong = Vec::new();
+        for (name, armed, installed, expected) in [
+            ("same", true, (HANDLER, 0, restart), Ok(())),
+            ("handler", true, (HANDLER + 4, 0, restart), changed),
+            ("flags", true, (HANDLER, 0, 0), changed),
+            ("mask", true, (HANDLER, 1, restart), changed),
+            (
+                "no answer",
+                false,
+                (HANDLER, 0, restart),
+                Err("could not learn which handler"),
+            ),
+        ] {
+            let mut memory = vec![0u32; 4096];
+            let at = memory.as_mut_ptr();
+            let mut found = Ok(());
+            peer_case(|b, p| {
+                let owner = tid(7, 1);
+                let pc = readable_wait(b);
+                let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+                let s = &mut b.sessions[0];
+                s.news.routed = true;
+                s.stopped = true;
+                s.thread = owner;
+                s.parked.clear();
+                // This process has a SIGCHLD handler.
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.scratch.push((at as u64 + 16, 4096, 0));
+                let forwarded = Some((4096, 4100, 4096, 64));
+                let armed_call = s.breaks[&pc].clone();
+                // The gate is on an instruction that is no call.
+                let gate = Breakpoint {
+                    original: [0; 4],
+                    interposer: false,
+                };
+                s.breaks.insert(4100, gate);
+                if !armed {
+                    s.breaks.remove(&pc);
+                }
+                s.pending.insert(
+                    owner,
+                    Pending {
+                        terminal: None,
+                        forwarded,
+                        keep: false,
+                        thread: owner,
+                        creation: None,
+                        entry: 4096,
+                        gate: 4100,
+                        entry_breakpoint: armed_call,
+                        kind: ReturnKind::Wait,
+                        hardware: false,
+                    },
+                );
+                s.begins_late_with(HANDLER as u64, 0, restart);
+                s.stopped = false;
+                let mut end = s.go("vCont;c:7");
+                if let Some(ReturnKind::LostHandler { address, .. }) =
+                    s.pending.get(&owner).map(|w| &w.kind)
+                {
+                    // SAFETY: a zero `sigaction` is valid, and the answer has its place in `memory`.
+                    unsafe {
+                        let mut action: libc::sigaction = std::mem::zeroed();
+                        action.sa_sigaction = installed.0;
+                        action.sa_mask = installed.1;
+                        action.sa_flags = installed.2;
+                        (*address as *mut libc::sigaction).write_volatile(action);
+                    }
+                    end = b.stop(0, "T05thread:7;".into(), false);
+                }
+                let s = &mut b.sessions[0];
+                found = end.map_err(|e| e.to_string());
+                if found.is_ok() {
+                    let window = s.pending.get(&owner).expect("the wait's window");
+                    assert_eq!((window.entry, window.forwarded), (4096, forwarded));
+                }
+                s.rsp.test_close();
+                replies.join().unwrap();
+            });
+            let right = match (&found, expected) {
+                (Ok(()), Ok(())) => true,
+                (Err(e), Err(reason)) => e.contains(reason),
+                _ => false,
+            };
+            if !right {
+                wrong.push(format!("{name}: {found:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_late_inside verified");
+    }
+    /// Which calls another thread's handler can run beside, the reason for each other one, and
+    /// that every thread beside a call runs with it until it comes to a call of its own.
+    #[test]
+    fn routed_park_beside_call() {
+        peer_case(|b, _| {
+            returning(b);
+            let (caller, first, second) = (tid(7, 1), tid(8, 1), tid(9, 1));
+            let s = &mut b.sessions[0];
+            let window = |s: &Session, device| s.pending[&caller].waits_for(device);
+            let starts = Some("that call starts, replaces or waits for a program");
+            assert_eq!(window(s, false), starts);
+            s.pending.get_mut(&caller).unwrap().kind = ReturnKind::Syscall;
+            assert_eq!(window(s, false), None);
+            assert_eq!(window(s, true), Some("that call opens a device"));
+            s.pending.get_mut(&caller).unwrap().forwarded = Some((4096, 4100, 0, 64));
+            let handler = "the thread of that call runs a signal handler during it";
+            assert_eq!(window(s, false), Some(handler));
+            s.pending.get_mut(&caller).unwrap().forwarded = None;
+            s.news.beside(first);
+            s.news.beside(second);
+            assert_eq!(s.beside_call(caller), [first, second]);
+            assert_eq!(s.beside_call(first), []);
+            let pc = *s.breaks.keys().next().unwrap();
+            assert!(s.waits_beside(first, pc) && !s.waits_beside(caller, pc));
+            assert_eq!(s.beside_call(caller), [second]);
+            assert!(s.ends_apart() && !s.ends_apart());
+            // Every call that waits has a reason, whoever took the signal.
+            let why = |s: &Session, whole, took: &[_], signal| {
+                let waits = s.waits_behind(caller, whole, took, signal);
+                waits.into_iter().map(|w| w.2).collect::<Vec<_>>()
+            };
+            let unclear = "it or another held thread took the signal, and Umbra cannot tell which";
+            let unseen = "it took the signal, and no stop showed that";
+            assert_eq!(why(s, None, &[first], true), [unseen]);
+            assert_eq!(why(s, None, &[first, second], true), [unclear; 2]);
+            assert_eq!(why(s, Some(handler), &[first], true), [handler]);
+            assert_eq!(why(s, None, &[], true), [""; 0]);
+            s.lose(second).unwrap();
+            let first_come = "another held thread has taken a signal that comes first";
+            assert_eq!(why(s, None, &[], true), [first_come]);
+            let asleep = "it could not be woken during that call";
+            assert_eq!(why(s, None, &[], false), [asleep]);
+            let more = "it took one more signal, and no stop showed that";
+            assert_eq!(why(s, None, &[second], true)[0], more);
+            // Its call was on its way when it was held. It waits, unless it runs beside the call.
+            s.news.on_its_way(second);
+            let sent = "the signal was sent again, and the thread was held before it took it";
+            assert_eq!(why(s, None, &[], false), [sent]);
+            s.news.beside(second);
+            assert_eq!(why(s, None, &[], false), [""; 0]);
+            assert!(s.ends_apart());
+            // The call begins again only while a thread runs beside it.
+            assert!(s.begins_again(caller, 4096).is_ok());
+            s.news.beside(first);
+            assert!(s.begins_again(caller, 4100).is_ok() && s.begins_again(first, 4096).is_ok());
+            let again = s.begins_again(caller, 4096).unwrap_err().to_string();
+            assert!(
+                again.contains("begins again while another thread"),
+                "{again}"
+            );
+        });
+        eprintln!("\nrouted: routed_park_beside_call verified");
+    }
+    /// Two calls that one thread is owed wait behind another thread's open call. Each has its own
+    /// notice after a second, once.
+    #[test]
+    fn routed_park_notice_each() {
+        let start = Instant::now();
+        let result = std::panic::catch_unwind(|| {
+            peer_case(|b, _| {
+                returning(b);
+                let (caller, owed) = (tid(7, 1), tid(8, 1));
+                let s = &mut b.sessions[0];
+                s.pending.get_mut(&caller).unwrap().kind = ReturnKind::Syscall;
+                let due = |s: &mut Session, after: Duration| {
+                    at_time(start + after);
+                    let waits = s.waits_behind(caller, None, &[], false);
+                    s.due_notices(caller, waits).len()
+                };
+                s.lose(owed).unwrap();
+                assert_eq!(due(s, Duration::ZERO), 0);
+                // It runs on and loses another one. That is a call of its own.
+                s.gives("c").unwrap();
+                s.lose(owed).unwrap();
+                let half = Duration::from_millis(500);
+                let seen = [half, 2 * half, 3 * half, 6 * half].map(|after| due(s, after));
+                assert_eq!(seen, [0, 1, 1, 0]);
+            })
+        });
+        crate::clock::SCRIPT.set(None);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        eprintln!("\nrouted: routed_park_notice_each verified");
+    }
+    /// This system has the stubs on which the check points for `sigwait` go.
+    #[test]
+    fn routed_park_sigwait_stubs() {
+        let found = park::SigwaitStubs::find().found();
+        assert!(found.as_ref().is_ok_and(|n| *n >= 1), "{found:?}");
+        eprintln!("\nrouted: routed_park_sigwait_stubs verified");
+    }
+    /// The set as the check point sees it. What it cannot read is left to the kernel.
+    #[test]
+    fn routed_park_sigwait_sets() {
+        peer_case(|b, _| {
+            let s = &mut b.sessions[0];
+            s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            let set = 1u32 << 29 | 1 << 19;
+            assert_eq!(s.sigwait_set(&set as *const u32 as u64), Some(set));
+            assert_eq!(
+                [0, 1, u64::MAX - 4095].map(|at| s.sigwait_set(at)),
+                [None; 3]
+            );
+        });
+        eprintln!("\nrouted: routed_park_sigwait_sets verified");
+    }
+    /// `sigwait` may take a lost signal only while the program cannot know that it had come: no
+    /// child for which that signal itself can stand is collected.
+    #[test]
+    fn routed_park_sigwait_settles() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Ends(usize),
+            Collected(usize),
+            Lost(u64),
+            /// It is sent again, and the thread runs on with it pending.
+            Sent(u64),
+            Called(u64),
+        }
+        use Step::*;
+        let cases: [(&str, &[Step], bool); 11] = [
+            ("one child", &[Ends(0), Lost(7)], true),
+            ("collected", &[Ends(0), Lost(7), Collected(0)], false),
+            (
+                "collected before the loss",
+                &[Ends(0), Collected(0), Ends(1), Lost(7)],
+                false,
+            ),
+            (
+                "another child is there",
+                &[Ends(0), Lost(7), Collected(0), Ends(1)],
+                false,
+            ),
+            (
+                "another child is gone",
+                &[Ends(0), Lost(7), Ends(1), Collected(1)],
+                true,
+            ),
+            ("two children", &[Ends(0), Ends(1), Lost(7)], true),
+            (
+                "one of two",
+                &[Ends(0), Ends(1), Lost(7), Collected(0)],
+                false,
+            ),
+            (
+                "joined later",
+                &[Ends(0), Lost(7), Sent(7), Ends(1), Lost(7), Collected(1)],
+                false,
+            ),
+            (
+                "another thread",
+                &[Ends(0), Lost(7), Ends(1), Lost(8), Collected(1)],
+                false,
+            ),
+            (
+                "a call before",
+                &[Ends(0), Lost(7), Called(7), Collected(0), Ends(1), Lost(7)],
+                true,
+            ),
+            ("sent by the program", &[Lost(7)], false),
+        ];
+        let mut wrong = Vec::new();
+        for (name, steps, expected) in cases {
+            let mut settles = None;
+            peer_case(|b, _| {
+                let s = &mut b.sessions[0];
+                s.id.0.native_id = u64::from(std::process::id());
+                let mut kids = [0; 2].map(|_| {
+                    let mut kid = std::process::Command::new("/bin/cat");
+                    let pipe = std::process::Stdio::piped;
+                    kid.stdin(pipe()).stdout(pipe()).spawn().unwrap()
+                });
+                kids.iter().for_each(|kid| s.knows_child(kid.id() as i32));
+                for step in steps {
+                    match *step {
+                        Ends(i) => {
+                            drop(kids[i].stdin.take());
+                            let pid = kids[i].id() as i32;
+                            let ended = |l| matches!(l, Lookup::Found { status: SZOMB, .. });
+                            while !ended(lookup(pid)) {
+                                std::thread::yield_now();
+                            }
+                            s.look_at_ends().unwrap();
+                        }
+                        Collected(i) => assert!(kids[i].wait().unwrap().success()),
+                        Lost(t) => s.lose(tid(t, 1)).unwrap(),
+                        Sent(t) => s.sent_and_ran(tid(t, 1)),
+                        Called(t) => s.news.called(tid(t, 1), park::Notice::None),
+                    }
+                }
+                settles = Some(s.can_settle());
+                for mut kid in kids {
+                    drop(kid.stdin.take());
+                    kid.wait().unwrap();
+                }
+            });
+            if settles != Some(expected) {
+                wrong.push(format!("{name}: {settles:?}, not {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_sigwait_settles verified");
+    }
     #[test]
     fn routed_park_handler_stop() {
         peer_case(|b, p| {
             b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
             packet(p, &context(8192));
-            actions(p);
-            let err = b.stop(0, "T05thread:8;".into(), false).unwrap_err();
-            assert!(
-                err.to_string().contains("sibling resume during SIGCHLD"),
-                "{err}"
-            );
+            b.stop(0, "T05thread:8;".into(), false).unwrap();
+            // Only the handler goes on; the sibling stays held.
+            wire(p, "g;thread:8; vCont;c:7");
         });
         eprintln!("\nrouted: routed_park_handler_stop verified");
+    }
+
+    /// Thread 7 is asked a question in its own window when thread 8, at an armed entry, stops
+    /// with SIGCHLD, and the wait is ready by then. That stop is no call of thread 8: only
+    /// the window's owner goes on, and the handler's call is owed.
+    #[test]
+    fn routed_park_notice_beside_question() {
+        peer_case(|b, p| {
+            // This process has a handler, so the call for the signal is owed after that.
+            b.sessions[0].id.0.native_id = (i32::MAX - 2) as u64;
+            let pc = readable_wait(b);
+            let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+            b.stop(0, "T05thread:8;".into(), false).unwrap();
+            let entry = b.sessions[0].pending[&tid(7, 1)].entry_breakpoint.clone();
+            b.sessions[0].breaks.insert(8192, entry);
+            let open = |b: &MacosTraceBackend| {
+                let window = b.sessions[0].pending.get(&tid(7, 1)).map(|w| &w.kind);
+                b.sessions[0].pending.len() == 1
+                    && matches!(window, Some(ReturnKind::WaiterPending { .. }))
+            };
+            assert!(open(b));
+            b.sessions[1].done = true;
+            b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().ready = true;
+            let end = b.stop(0, "T14thread:8;".into(), false);
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            end.unwrap();
+            assert!(open(b) && b.sessions[0].entry.is_empty() && b.events.is_empty());
+            assert!(b.sessions[0].news.notice == park::Notice::Lost);
+            let runs: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+            assert_eq!(runs, ["vCont;c:7", "vCont;c:7"], "{seen:?}");
+        });
+        eprintln!("\nrouted: routed_park_notice_beside_question verified");
+    }
+    /// Another stop came before the answer to this platform's interrupt. The interrupt's own
+    /// stop follows at the next resume, on the held first thread. Any other SIGSTOP there
+    /// still ends the run.
+    #[test]
+    fn routed_park_late_interrupt() {
+        for own in [true, false] {
+            peer_case(|b, p| {
+                let pc = readable_wait(b);
+                let s = &mut b.sessions[0];
+                s.news.old.insert(tid(7, 1), 0);
+                s.news.own = own.then_some((tid(7, 1), false));
+                s.time_known(tid(7, 1));
+                let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+                b.stop(0, "T14thread:8;".into(), true).unwrap();
+                let end = b.stop(0, "T11thread:7;".into(), false);
+                b.sessions[0].rsp.test_close();
+                let seen = replies.join().unwrap();
+                if own {
+                    end.unwrap();
+                    let runs: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+                    assert_eq!(runs, ["vCont;c:8", "vCont;c:8"], "{seen:?}");
+                } else {
+                    let end = end.unwrap_err().to_string();
+                    assert!(end.contains("park: unexpected owner stop 17"), "{end}");
+                }
+            });
+        }
+        eprintln!("\nrouted: routed_park_late_interrupt verified");
+    }
+
+    /// The look before a resume reads registers after the caller marked the
+    /// program as running, and leaves that mark as it was.
+    #[test]
+    fn routed_park_resume_look() {
+        peer_case(|b, p| {
+            for stopped in [false, true] {
+                packet(p, &context(4096));
+                b.sessions[0].stopped = stopped;
+                let limit = crate::clock::now() + STOP_BUDGET;
+                actions(p);
+                let given = b.sessions[0].unseen(Some(tid(8, 1)), limit, "c").unwrap();
+                wire(p, "g;thread:8; qfThreadInfo qsThreadInfo");
+                let given = given.expect("the same resume gives the signal");
+                assert!(given.contains("C14:8"), "{given}");
+                assert_eq!(b.sessions[0].stopped, stopped);
+            }
+        });
+        eprintln!("\nrouted: routed_park_resume_look verified");
+    }
+
+    /// An address inside the signal trampoline, which has no public symbol: this thread's own
+    /// frames while it runs a handler.
+    fn trampoline() -> u64 {
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static FOUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        extern "C" fn on_signal(_: i32) {
+            let mut frames = [std::ptr::null_mut(); 16];
+            // SAFETY: a writable array of its own length.
+            let count = unsafe { libc::backtrace(frames.as_mut_ptr(), 16) };
+            let inside = |f: &&*mut libc::c_void| in_signal_trampoline(**f as u64);
+            if let Some(f) = frames[..count as usize].iter().find(inside) {
+                SEEN.store(*f as u64, Ordering::SeqCst);
+            }
+        }
+        *FOUND.get_or_init(|| {
+            // SAFETY: an ignored-by-default signal, handled for one raise on this thread.
+            unsafe {
+                let before = libc::signal(libc::SIGWINCH, on_signal as *const () as usize);
+                libc::raise(libc::SIGWINCH);
+                libc::signal(libc::SIGWINCH, before);
+            }
+            let seen = SEEN.load(Ordering::SeqCst);
+            assert_ne!(seen, 0);
+            seen
+        })
+    }
+
+    /// Threads 7 and 8 wait, and thread 7 runs its SIGCHLD handler. Thread 8 is in its window
+    /// at `entry`, whose gate follows. Returns the entry.
+    fn second_waiter(
+        b: &mut MacosTraceBackend,
+        kind: impl FnOnce(RegisterSet) -> ReturnKind,
+    ) -> u64 {
+        static CODE: [u32; 2] = [0xd400_1001; 2];
+        let pc = CODE.as_ptr() as u64;
+        let (first, second) = (tid(7, 1), tid(8, 1));
+        let s = &mut b.sessions[0];
+        // This process has a SIGCHLD handler.
+        s.id.0.native_id = (i32::MAX - 2) as u64;
+        let entry_breakpoint = s.breaks.remove(&4096).unwrap();
+        s.breaks.insert(pc + 4, entry_breakpoint.clone());
+        s.parked.get_mut(&first).unwrap().handler_sp = Some(64);
+        s.parked.get_mut(&first).unwrap().call[0] = pc;
+        let wait = park::Wait {
+            wanted: 43,
+            call: [pc, 7, 42, 0, 0, 0],
+            inner: Some(false),
+            ..Default::default()
+        };
+        s.parked.insert(second, wait);
+        s.news.old.extend([(first, 0), (second, 0)]);
+        let original =
+            RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(pc)).unwrap()).unwrap();
+        s.pending.insert(
+            second,
+            Pending {
+                terminal: None,
+                forwarded: None,
+                keep: false,
+                thread: second,
+                creation: None,
+                entry: pc,
+                gate: pc + 4,
+                entry_breakpoint,
+                kind: kind(original),
+                hardware: false,
+            },
+        );
+        pc
+    }
+    /// The platform sends thread 8 its own SIGCHLD while the handler of thread 7 is open. That
+    /// stop is the call itself, so thread 8 goes one step to its handler. `woken`: its wait
+    /// was taken out for the answer first.
+    #[test]
+    fn routed_park_own_notice() {
+        for woken in [false, true] {
+            peer_case(|b, p| {
+                // SAFETY: take two extra send references, one for Task and
+                // one for the targeted delivery's deallocation.
+                let port = unsafe {
+                    let port = mach_task_self();
+                    let right = mach2::port::MACH_PORT_RIGHT_SEND;
+                    assert_eq!(
+                        mach2::mach_port::mach_port_mod_refs(port, port, right, 2),
+                        0
+                    );
+                    port
+                };
+                b.sessions[0].task = Arc::new(Task(port, None, None));
+                let pc = second_waiter(b, |original| ReturnKind::AwaitChildSignal {
+                    original,
+                    port,
+                });
+                let second = tid(8, 1);
+                if woken {
+                    b.sessions[0].parked.remove(&second);
+                }
+                let mut sent = rsp::unhex(&context(pc + 4)).unwrap();
+                sent[..8].fill(0);
+                packet(p, &rsp::hex(&sent));
+                packet(p, &context(pc));
+                packet(p, "OK");
+                packet(p, "OK");
+                b.stop(0, "T14thread:8;".into(), false).unwrap();
+                let s = &b.sessions[0];
+                assert!(
+                    s.pending.is_empty() && s.news.notice != park::Notice::Lost,
+                    "the platform's own SIGCHLD was put off: woken={woken}"
+                );
+                assert!(s.parked[&second].handler_sp.is_some() && s.frame.is_some());
+                let gate = pc + 4;
+                wire(
+                    p,
+                    &format!("g;thread:8; g;thread:8; z0,{gate:x},4 Z0,{pc:x},4 vCont;S14:8"),
+                );
+            });
+        }
+        eprintln!("\nrouted: routed_park_own_notice verified");
+    }
+    /// The same two threads. Thread 8 takes another SIGCHLD at each of the platform's questions
+    /// before that send. The call stays owed, and only the window's owner goes on.
+    #[test]
+    fn routed_park_notice_in_question() {
+        for question in 0..5 {
+            peer_case(|b, p| {
+                b.sessions[0].task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+                let pc = second_waiter(b, |original| match question {
+                    0 => ReturnKind::ChildAction {
+                        original,
+                        address: 64,
+                    },
+                    1 => ReturnKind::WaiterMask {
+                        original,
+                        address: 64,
+                    },
+                    2 => ReturnKind::WaiterPort { original },
+                    3 => ReturnKind::SignalAction {
+                        original,
+                        address: 64,
+                    },
+                    // The send is set up and was not made yet.
+                    _ => ReturnKind::AwaitChildSignal { original, port: 0 },
+                });
+                packet(p, &context(pc));
+                b.stop(0, "T14thread:8;".into(), false).unwrap();
+                wire(p, "g;thread:8; vCont;c:8");
+                let s = &b.sessions[0];
+                assert!(s.news.notice == park::Notice::Lost, "question {question}");
+                assert!(s.pending.len() == 1 && s.parked.len() == 2);
+            });
+        }
+        eprintln!("\nrouted: routed_park_notice_in_question verified");
+    }
+    /// The SIGCHLD handler of thread 7 is open and thread 8 waits outside any handler. Only
+    /// the handler goes on: thread 8's child runs, or has ended with no call owed, or a call is
+    /// owed that thread 8 blocks.
+    #[test]
+    fn routed_park_held_beside_handler() {
+        for (ready, blocked, owed) in [
+            (false, None, false),
+            (true, None, false),
+            (false, Some(true), true),
+            (true, Some(true), true),
+        ] {
+            peer_case(|b, p| {
+                second_waiter(b, |original| ReturnKind::WaiterPort { original });
+                let s = &mut b.sessions[0];
+                s.pending.clear();
+                let wait = s.parked.get_mut(&tid(8, 1)).unwrap();
+                (wait.ready, wait.blocked) = (ready, blocked);
+                if owed {
+                    s.news.notice = park::Notice::Due;
+                }
+                s.stopped = true;
+                actions(p);
+                s.continue_run().unwrap();
+                wire(p, "qfThreadInfo qsThreadInfo vCont;c:7");
+            });
+        }
+        eprintln!("\nrouted: routed_park_held_beside_handler verified");
+    }
+    /// Threads 7 and 9 wait, and the SIGCHLD handler of 7 is open. Thread 8 took SIGUSR1 before.
+    /// Whether that handler is still open follows from the thread's registers and frames now, on
+    /// any stack. Only then does thread 8 run too.
+    #[test]
+    fn routed_park_handler_state() {
+        let inside = trampoline();
+        // Frame records of thread 8. Its normal stack is the middle part. The signal came at
+        // word 88, in a function with its record at 90, and with 8200 in x30.
+        let mut memory = [0u64; 128];
+        let at = |memory: &[u64; 128], word: usize| memory[word..].as_ptr() as u64;
+        let mut record = |word: usize, next: Option<usize>, back: u64| {
+            memory[word] = next.map_or(0, |n| at(&memory, n));
+            memory[word + 1] = back;
+        };
+        record(110, None, 8192); // the thread's first function
+        record(90, Some(110), 8192); // the interrupted function
+        record(86, Some(90), 8200); // one that it calls after the handler
+        record(70, Some(90), 8200); // the trampoline, on the same stack
+        record(68, Some(70), inside); // a handler
+        record(60, Some(70), 8192); // a function called by a handler with no record
+        record(50, Some(68), 8192); // the trampoline again, for a signal in that handler
+        record(48, Some(50), inside); // the second handler
+        record(6, Some(90), 8200); // the trampoline on a stack below the normal one
+        record(4, Some(6), inside);
+        record(122, Some(90), 8200); // and on one above it
+        record(120, Some(122), inside);
+        let place = |word| at(&memory, word);
+        let cases = [
+            ("returned, in a deeper call", 8192, 20, 90, 0, false),
+            ("returned, in a new call there", 8192, 84, 86, 0, false),
+            ("left for good, at the same depth", 8192, 100, 110, 0, false),
+            ("open", 8192, 66, 68, 0, true),
+            ("open, in a leaf function", 8192, 67, 70, inside, true),
+            ("open, at the trampoline", inside, 70, 90, 8200, true),
+            ("open, with no record", 8192, 64, 70, 8192, true),
+            ("open, with no record, in a call", 8192, 58, 60, 0, true),
+            ("a second one open inside it", 8192, 46, 48, 0, true),
+            ("open on a stack below", 8192, 2, 4, 0, true),
+            ("open on a stack above", 8192, 118, 120, 0, true),
+            ("open there, with no record", 8192, 116, 122, 8192, true),
+            ("open, before a call", 4096, 67, 70, inside, true),
+        ];
+        let mut wrong = Vec::new();
+        for (state, pc, sp, fp, lr, runs) in cases {
+            peer_case(|b, p| {
+                let registers = |pc: u64, sp: u64, fp: u64, lr: u64| {
+                    let mut all = rsp::unhex(&context(pc)).unwrap();
+                    for (register, value) in [(29, fp), (30, lr), (31, sp)] {
+                        all[register * 8..][..8].copy_from_slice(&value.to_le_bytes());
+                    }
+                    rsp::hex(&all)
+                };
+                b.sessions[0].task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+                packet(p, &registers(8196, place(88), place(90), 8200));
+                b.stop(0, "T1ethread:8;".into(), false).unwrap();
+                wire(p, "g;thread:8;");
+                let s = &mut b.sessions[0];
+                s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                let wait = park::Wait {
+                    inner: Some(false),
+                    ..Default::default()
+                };
+                s.parked.insert(tid(9, 1), wait);
+                packet(p, "m7,8,9");
+                packet(p, "l");
+                packet(p, &registers(pc, place(sp), place(fp), lr));
+                let list = b.sessions[0].sibling_actions(None);
+                let wanted = if runs { "vCont;c:7;c:8" } else { "vCont;c:7" };
+                eprintln!("routed: handler {state}: {list:?}");
+                if !list
+                    .as_ref()
+                    .is_ok_and(|list| list.as_deref() == Some(wanted))
+                {
+                    wrong.push(format!("{state}: {list:?}"));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_handler_state verified");
+    }
+
+    /// One thread waits, and its SIGCHLD handler is open. Thread 8 comes to a call. The call's
+    /// return window would hold that handler, so the call waits: it is not dispatched, and
+    /// only the handler goes on.
+    #[test]
+    fn routed_park_call_waits() {
+        let mut wrong = Vec::new();
+        for before in BEFORE {
+            peer_case(|b, p| {
+                earlier(b, p, before);
+                b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                packet(p, &context(4096));
+                let end = b.stop(0, "T05thread:8;".into(), false);
+                let s = &b.sessions[0];
+                if end.is_err()
+                    || s.parked.len() != 1
+                    || !s.pending.is_empty()
+                    || !b.events.is_empty()
+                {
+                    wrong.push(format!("{before:?}: {end:?}"));
+                    return;
+                }
+                wire(p, "g;thread:8; vCont;c:7");
+            });
+        }
+        assert!(
+            wrong.is_empty(),
+            "the call was dispatched beside the handler: {wrong:#?}"
+        );
+        eprintln!("\nrouted: routed_park_call_waits verified");
+    }
+    /// A handler of this thread has begun.
+    fn started(s: &mut Session, thread: ThreadId) {
+        let regs = rsp::unhex(&context(8192)).unwrap();
+        let regs = RegisterSet::new(Architecture::Aarch64, regs).unwrap();
+        s.handler_starts(thread, &regs, false).unwrap();
+    }
+    const BEFORE: [&str; 3] = ["", "a signal at the wait", "a signal, then exec"];
+    /// What came before the only wait there is now, of thread 7: an ordinary signal at that
+    /// wait, or at a wait of the program that ran in this process before.
+    fn earlier(b: &mut MacosTraceBackend, p: &mut std::net::TcpStream, before: &str) {
+        if before.is_empty() {
+            return;
+        }
+        let waiter = tid(7, 1);
+        b.sessions[0].id.0.native_id = (i32::MAX - 2) as u64;
+        b.sessions[0].news.begun.insert(waiter);
+        packet(p, &context(4096));
+        b.stop(0, "T1ethread:7;".into(), false).unwrap();
+        wire(p, "g;thread:7; vCont;S1e:7");
+        let s = &mut b.sessions[0];
+        s.frame = None;
+        if before.ends_with("exec") {
+            s.forget();
+        }
+        let wait = park::Wait {
+            wanted: 42,
+            call: [4096, 7, 42, 0, 0, 0],
+            ..Default::default()
+        };
+        s.parked.insert(waiter, wait);
+    }
+    /// One thread waits, and its SIGCHLD handler is open. Thread 8 is inside its own handler. It
+    /// stays held, as on master: it could take something that the SIGCHLD handler needs, and
+    /// then come to a call. `before`: the wait had an ordinary signal, or another program ran.
+    #[test]
+    fn routed_park_handler_alone() {
+        let inside = trampoline();
+        let mut wrong = Vec::new();
+        for before in BEFORE {
+            peer_case(|b, p| {
+                let waiter = tid(7, 1);
+                earlier(b, p, before);
+                let s = &mut b.sessions[0];
+                s.stopped = true;
+                s.parked.get_mut(&waiter).unwrap().handler_sp = Some(64);
+                started(s, tid(8, 1));
+                actions(p);
+                let mut regs = rsp::unhex(&context(8192)).unwrap();
+                regs[30 * 8..][..8].copy_from_slice(&inside.to_le_bytes());
+                packet(p, &rsp::hex(&regs));
+                let list = s.run_packet(None).unwrap().unwrap();
+                eprintln!("routed: one wait, before: {before:?}: {list}");
+                if list != "vCont;c:7" {
+                    wrong.push(format!("{before:?}: {list}"));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "thread 8 runs beside it: {wrong:#?}");
+        eprintln!("\nrouted: routed_park_handler_alone verified");
+    }
+    /// Threads 7 and 9 wait, and the SIGCHLD handler of 7 is open. Thread 8 is in a handler that
+    /// keeps its way back outside the chain of frame records, so the chain ends in it. That does
+    /// not show that the handler is over: the run ends and names the thread and the cause. So it
+    /// does for a chain that is not valid or too long. For thread 7 itself the same frames do
+    /// not show a long jump out of its handler.
+    #[test]
+    fn routed_park_handler_hidden() {
+        // One record of a handler, the record of the interrupted function, and a chain with a
+        // record on each of more than 1024 pages.
+        let mut memory = vec![0u64; 1030 * 2048];
+        for i in 0..1028 {
+            memory[8 + 2048 * i] = memory[8 + 2048 * (i + 1)..].as_ptr() as u64;
+        }
+        let place = |word: usize| memory[word..].as_ptr() as u64;
+        let registers = |pc: u64, sp: u64, fp: u64| {
+            let mut all = rsp::unhex(&context(pc)).unwrap();
+            for (register, value) in [(29, fp), (30, 8192), (31, sp)] {
+                all[register * 8..][..8].copy_from_slice(&value.to_le_bytes());
+            }
+            rsp::hex(&all)
+        };
+        // The same chain, with each record across the end of its page.
+        let mut across = vec![0u64; 1032 * 2048];
+        let end = 2047 - across.as_ptr() as usize % 16384 / 8;
+        for i in 0..1028 {
+            across[end + 2048 * i] = across[end + 2048 * (i + 1)..].as_ptr() as u64;
+        }
+        for (fp, cause) in [
+            (
+                across[end..].as_ptr() as u64,
+                "its frames are on more than 1024 pages",
+            ),
+            (place(0), "its frames end before the place"),
+            (9, "a frame record is not valid"),
+            (place(8), "its frames are on more than 1024 pages"),
+        ] {
+            peer_case(|b, p| {
+                b.sessions[0].task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+                packet(p, &registers(8192, place(2) - 16, place(2)));
+                b.stop(0, "T1ethread:8;".into(), false).unwrap();
+                wire(p, "g;thread:8;");
+                let s = &mut b.sessions[0];
+                s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                let wait = park::Wait {
+                    inner: Some(false),
+                    ..Default::default()
+                };
+                s.parked.insert(tid(9, 1), wait);
+                packet(p, "m7,8,9");
+                packet(p, "l");
+                packet(p, &registers(8192, place(0) - 4096, fp));
+                let end = s.sibling_actions(None);
+                assert!(
+                    end.as_ref().is_err_and(|e| {
+                        let e = e.to_string();
+                        e.contains("cannot tell whether thread 8 is in a signal handler")
+                            && e.contains(cause)
+                    }),
+                    "thread 8 is held with no reason: {end:?}"
+                );
+            });
+        }
+        peer_case(|b, p| {
+            let s = &mut b.sessions[0];
+            s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            started(s, tid(7, 1));
+            s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(place(2));
+            packet(p, &registers(4096, place(0) - 4096, place(0)));
+            let end = b.stop(0, "T05thread:7;".into(), false).unwrap_err();
+            let end = end.to_string();
+            assert!(
+                end.contains("traced call during SIGCHLD handler"),
+                "taken for a long jump: {end}"
+            );
+        });
+        eprintln!("\nrouted: routed_park_handler_hidden verified");
+    }
+    /// One thread waits, and its SIGCHLD handler runs alone. Shortly before the limit nothing
+    /// happens. At the limit the run ends if a held thread stands at a call, or is or may be in
+    /// a handler of its own. A thread that is held elsewhere gives no reason.
+    ///
+    /// The end is false when the handler needs no other thread and is only slow: this test
+    /// cannot tell the two apart, and neither can the platform.
+    #[test]
+    fn routed_park_alone_limit() {
+        let inside = trampoline();
+        for (pc, lr, taken, wanted) in [
+            (4096, 0, false, "held at its traced call 6;"),
+            (8192, inside, true, "held inside its own signal handler;"),
+            (
+                8192,
+                0,
+                true,
+                "held perhaps inside its own signal handler (",
+            ),
+            (8192, 0, false, ""),
+        ] {
+            alone_case(taken, |s, start| {
+                at_time(start + STOP_BUDGET - Duration::from_millis(1));
+                park::SHOWN.set(Some(vec![[7, 0, 8192, 0, 0, 0], [8, 6, pc, 64, 9, lr]]));
+                s.check_alone().unwrap();
+                at_time(start + STOP_BUDGET);
+                let end = s.check_alone();
+                if wanted.is_empty() {
+                    // However often the threads are looked at.
+                    end.unwrap();
+                    at_time(start + 9 * STOP_BUDGET);
+                    park::SHOWN.set(Some(vec![[7, 0, 8192, 0, 0, 0], [8, 6, pc, 64, 9, lr]]));
+                    return s.check_alone().unwrap();
+                }
+                let end = end.unwrap_err().to_string();
+                eprintln!("routed: {end}");
+                for part in ["waiting thread 7", "limit of 5.0 s", "thread 8 is", "#242"] {
+                    assert!(end.contains(part), "{part}: {end}");
+                }
+                assert!(end.contains(wanted), "{wanted}: {end}");
+            });
+        }
+        eprintln!("\nrouted: routed_park_alone_limit verified");
+    }
+    /// The handler ends shortly before the limit, or a second wait is there: no limit is left.
+    /// A later handler has its own.
+    #[test]
+    fn routed_park_alone_in_time() {
+        for ends in [true, false] {
+            alone_case(true, |s, start| {
+                let late = start + STOP_BUDGET - Duration::from_millis(1);
+                at_time(late);
+                s.check_alone().unwrap();
+                let owner = tid(7, 1);
+                s.stopped = true;
+                if ends {
+                    let regs = rsp::unhex(&context(4096)).unwrap();
+                    let regs = RegisterSet::new(Architecture::Aarch64, regs).unwrap();
+                    s.parked.get_mut(&owner).unwrap().handler_sp = None;
+                    s.handler_ended(owner, &regs).unwrap();
+                } else {
+                    s.parked.insert(tid(8, 1), park::Wait::default());
+                    // Thread 8 waits too now, and its frames do not tell where it does.
+                    s.run_packet(None).unwrap_err();
+                }
+                s.stopped = false;
+                at_time(start + 2 * STOP_BUDGET);
+                park::SHOWN.set(Some(vec![[8, 6, 4096, 0, 0, 0]]));
+                s.check_alone().unwrap();
+                assert!(park::SHOWN.take().is_some(), "the threads were looked at");
+                if ends {
+                    s.parked.get_mut(&owner).unwrap().handler_sp = Some(64);
+                    s.run_packet(None).unwrap();
+                    at_time(start + 3 * STOP_BUDGET - Duration::from_millis(1));
+                    park::SHOWN.set(Some(vec![[8, 6, 4096, 0, 0, 0]]));
+                    s.check_alone().unwrap();
+                    at_time(start + 3 * STOP_BUDGET);
+                    s.check_alone().unwrap_err();
+                }
+            });
+        }
+        eprintln!("\nrouted: routed_park_alone_in_time verified");
+    }
+    fn at_time(now: Instant) {
+        crate::clock::SCRIPT.set(Some((now, now)));
+    }
+    /// Thread 7's handler begins to run alone at the given time. `taken`: thread 8 took a
+    /// signal before that.
+    fn alone_case(taken: bool, f: impl FnOnce(&mut Session, Instant)) {
+        let start = Instant::now();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            peer_case(|b, p| {
+                at_time(start);
+                let s = &mut b.sessions[0];
+                if taken {
+                    started(s, tid(8, 1));
+                }
+                s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                let packet_ = s.run_packet(None).unwrap();
+                assert_eq!(packet_.as_deref(), Some("vCont;c:7"));
+                s.stopped = false;
+                for _ in 0..2 {
+                    packet(p, "m7,8");
+                    packet(p, "l");
+                }
+                f(s, start);
+            })
+        }));
+        crate::clock::SCRIPT.set(None);
+        park::SHOWN.set(None);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+    }
+    /// Several threads have waited, and thread 8's frames do not tell whether its handler is
+    /// open: it runs, or its wait was made there. The run ends and names the thread.
+    #[test]
+    fn routed_park_handler_unknown() {
+        for waits in [false, true] {
+            peer_case(|b, p| {
+                second_waiter(b, |original| ReturnKind::WaiterPort { original });
+                let second = tid(8, 1);
+                let s = &mut b.sessions[0];
+                s.pending.clear();
+                s.stopped = true;
+                started(s, second);
+                packet(p, "m7,8,9");
+                packet(p, "l");
+                if waits {
+                    // It began to wait at the same place.
+                    own_memory(s);
+                    let regs = rsp::unhex(&at_place([8192, 0, 9, 0])).unwrap();
+                    let regs = RegisterSet::new(Architecture::Aarch64, regs).unwrap();
+                    s.park_again(second, &regs).unwrap();
+                } else {
+                    let wait = s.parked.remove(&second).unwrap();
+                    s.parked.insert(tid(9, 1), wait);
+                    // A frame record cannot be at this address.
+                    let mut regs = rsp::unhex(&context(8192)).unwrap();
+                    regs[29 * 8] = 9;
+                    packet(p, &rsp::hex(&regs));
+                }
+                let end = s.sibling_actions(None).unwrap_err().to_string();
+                for part in [
+                    "cannot tell whether thread 8 is in a signal handler",
+                    "a frame record is not valid",
+                ] {
+                    assert!(end.contains(part), "{part}: {end}");
+                }
+                assert_eq!(end.contains("when it began to wait"), waits, "{end}");
+            });
+        }
+        eprintln!("\nrouted: routed_park_handler_unknown verified");
+    }
+    /// Registers of a thread: PC, stack position, x29, x30.
+    fn at_place([pc, sp, fp, lr]: [u64; 4]) -> String {
+        let mut all = rsp::unhex(&context(pc)).unwrap();
+        for (register, value) in [(29, fp), (30, lr), (31, sp)] {
+            all[register * 8..][..8].copy_from_slice(&value.to_le_bytes());
+        }
+        rsp::hex(&all)
+    }
+    /// A handler of the thread begins and interrupted the code at `at`. The kernel saved that
+    /// place where x4 leads.
+    fn begins(s: &mut Session, thread: ThreadId, at: [u64; 4]) {
+        let (mut saved, mut context_) = ([0u64; 40], [0u64; 8]);
+        (saved[264 / 8], saved[272 / 8]) = (at[1], at[0]);
+        context_[48 / 8] = saved.as_ptr() as u64;
+        let mut regs = rsp::unhex(&at_place([8192, 1024, at[2], at[3]])).unwrap();
+        regs[4 * 8..][..8].copy_from_slice(&(context_.as_ptr() as u64).to_le_bytes());
+        let regs = RegisterSet::new(Architecture::Aarch64, regs).unwrap();
+        s.handler_starts(thread, &regs, false).unwrap();
+        std::hint::black_box((&saved, &context_));
+    }
+    fn own_memory(s: &mut Session) {
+        s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+    }
+    /// Answer the requests of a stopped process with threads 7 and 8, or 7 alone. Thread 8 is
+    /// where `eighth` says.
+    fn answers(p: &std::net::TcpStream, eighth: &Arc<Mutex<Option<String>>>) {
+        answers_at(p, eighth, None);
+    }
+    /// The same. Thread 7 is where `seventh` says, if that is given.
+    fn answers_at(
+        p: &std::net::TcpStream,
+        eighth: &Arc<Mutex<Option<String>>>,
+        seventh: Option<String>,
+    ) {
+        let (mut p, eighth) = (p.try_clone().unwrap(), eighth.clone());
+        p.set_read_timeout(None).unwrap();
+        std::thread::spawn(move || {
+            let (mut byte, mut body) = ([0], String::new());
+            while p.read(&mut byte).is_ok_and(|n| n == 1) {
+                body.push(byte[0] as char);
+                if !body.split_once('#').is_some_and(|(_, sum)| sum.len() == 2) {
+                    continue;
+                }
+                let request = body.trim_start_matches('$').split('#').next().unwrap();
+                let now = eighth.lock().unwrap().clone();
+                match (request, now) {
+                    ("g;thread:7;", _) if seventh.is_some() => {
+                        packet(&mut p, seventh.as_ref().unwrap());
+                    }
+                    ("g;thread:8;", Some(regs)) => packet(&mut p, &regs),
+                    ("g;thread:8;", None) => packet(&mut p, "E03"),
+                    ("qfThreadInfo", Some(_)) => packet(&mut p, "m7,8"),
+                    ("qfThreadInfo", None) => packet(&mut p, "m7"),
+                    ("qsThreadInfo", _) => packet(&mut p, "l"),
+                    (r, _) if r.starts_with("_M") => {
+                        let memory = Box::leak(vec![0u8; 16384].into_boxed_slice());
+                        packet(&mut p, &format!("{:x}", memory.as_ptr() as u64));
+                    }
+                    (r, _) if r.starts_with("vCont") || r == "c" => {}
+                    _ => packet(&mut p, "OK"),
+                }
+                body.clear();
+            }
+        });
+    }
+    /// Thread 8's wait was interrupted, started again and got its answer. Then thread 7 is the
+    /// only one with an unfinished wait, also while thread 8 makes another call from the same
+    /// function, at the same stack position: the first resume names thread 7 alone, the limit
+    /// starts, and the call of thread 8 waits.
+    #[test]
+    fn routed_park_wait_finished() {
+        // The record of the function that waited.
+        let memory = [0u64, 8192];
+        let fp = memory.as_ptr() as u64;
+        // The wait's stub, and that of the other call.
+        static CODE: [u32; 4] = [0xd400_1001; 4];
+        let [pc, other] = [0, 2].map(|i| CODE[i..].as_ptr() as u64);
+        let wait = [pc, 512, fp, 8192];
+        let next = [other, 512, fp, 8192];
+        let mut wrong = Vec::new();
+        for part in ["the first resume", "the limit", "the call"] {
+            peer_case(|b, p| {
+                let (first, second) = (tid(7, 1), tid(8, 1));
+                let place = Arc::new(Mutex::new(Some(at_place(wait))));
+                answers(p, &place);
+                let s = &mut b.sessions[0];
+                own_memory(s);
+                let breakpoint = s.breaks[&4096].clone();
+                s.breaks.insert(pc, breakpoint.clone());
+                s.breaks.insert(other, breakpoint);
+                s.news.resumed.insert(second);
+                begins(s, second, wait);
+                // It is back at its wait, which starts again and is parked.
+                s.news.old.insert(first, 0);
+                b.stop(0, "T05thread:8;".into(), false).unwrap();
+                // The answer comes, and the thread goes on.
+                let s = &mut b.sessions[0];
+                assert!(s.parked.remove(&second).is_some());
+                // The question about its pending signals is over too.
+                s.pending.clear();
+                s.news.begun.remove(&second);
+                s.news.resumed.remove(&second);
+                let mut call = rsp::unhex(&at_place(next)).unwrap();
+                call[16 * 8] = 6;
+                *place.lock().unwrap() = Some(rsp::hex(&call));
+                // Now the SIGCHLD handler of thread 7 opens.
+                s.parked.get_mut(&first).unwrap().handler_sp = Some(64);
+                if part == "the call" {
+                    let end = b.stop(0, "T05thread:8;".into(), false);
+                    if end.is_err() || !b.sessions[0].pending.is_empty() || !b.events.is_empty() {
+                        wrong.push(format!("{part} is made: {end:?}"));
+                    }
+                    return;
+                }
+                let start = Instant::now();
+                at_time(start);
+                s.stopped = true;
+                let resume = s.run_packet(None);
+                if part == "the first resume" {
+                    if resume.as_ref().ok() != Some(&Some("vCont;c:7".into())) {
+                        wrong.push(format!("{part}: {resume:?}"));
+                    }
+                } else {
+                    s.stopped = false;
+                    at_time(start + STOP_BUDGET);
+                    let inside = [7, 0, 8192, 32, 0, trampoline()];
+                    park::SHOWN.set(Some(vec![inside, [8, 6, other, 512, fp, 8192]]));
+                    let end = s.check_alone();
+                    let named = |e: &UmbraError| {
+                        let e = e.to_string();
+                        e.contains("thread 8 is held at its traced call 6")
+                    };
+                    if !end.as_ref().is_err_and(named) {
+                        wrong.push(format!("{part} did not start: {end:?}"));
+                    }
+                }
+                crate::clock::SCRIPT.set(None);
+                park::SHOWN.set(None);
+            });
+        }
+        assert!(
+            wrong.is_empty(),
+            "a finished wait counts as unfinished: {wrong:#?}"
+        );
+        eprintln!("\nrouted: routed_park_wait_finished verified");
+    }
+    /// Thread 8's wait ended with EINTR, and the thread has ended. No register of it is read,
+    /// and the SIGCHLD handler of thread 7 runs alone.
+    #[test]
+    fn routed_park_waiter_ended() {
+        peer_case(|b, p| {
+            let second = tid(8, 1);
+            answers(p, &Arc::new(Mutex::new(None)));
+            let s = &mut b.sessions[0];
+            s.news.resumed.insert(second);
+            started(s, second);
+            s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+            s.stopped = true;
+            assert_eq!(s.run_packet(None).unwrap().as_deref(), Some("vCont;c:7"));
+        });
+        eprintln!("\nrouted: routed_park_waiter_ended verified");
+    }
+    /// Thread 8 took a signal below 600 calls. Its handler has returned, and so have the calls.
+    /// The frames still show that, beside a second wait and beside one. While the handler is
+    /// open they show that too.
+    #[test]
+    fn routed_park_handler_deep() {
+        let inside = trampoline();
+        // The records of 600 calls, the first function's last. Before them those of the
+        // handler and of the trampoline.
+        let mut memory = vec![0u64; 1300];
+        for i in 0..603 {
+            memory[8 + 2 * i] = memory[10 + 2 * i..].as_ptr() as u64;
+            memory[9 + 2 * i] = 8192;
+        }
+        memory[8 + 2 * 603] = 0;
+        let place = |word: usize| memory[word..].as_ptr() as u64;
+        let deep = [8192, place(40), place(48), 8192];
+        // In the first function again, and in the handler.
+        let short = [8192, place(1204), place(8 + 2 * 600), 8192];
+        let open = [8192, place(4), 0, inside];
+        let mut wrong = Vec::new();
+        for waits in [2, 1] {
+            for (now, runs) in [(short, false), (open, true)] {
+                peer_case(|b, p| {
+                    let s = &mut b.sessions[0];
+                    own_memory(s);
+                    begins(s, tid(8, 1), deep);
+                    s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                    if waits == 2 {
+                        let wait = park::Wait {
+                            inner: Some(false),
+                            ..Default::default()
+                        };
+                        s.parked.insert(tid(9, 1), wait);
+                        s.stopped = true;
+                        packet(p, "m7,8,9");
+                        packet(p, "l");
+                        packet(p, &at_place(now));
+                        let list = s.sibling_actions(None);
+                        let wanted = if runs { "vCont;c:7;c:8" } else { "vCont;c:7" };
+                        if list.as_ref().ok() != Some(&Some(wanted.into())) {
+                            wrong.push(format!("two waits, open={runs}: {list:?}"));
+                        }
+                        return;
+                    }
+                    let start = Instant::now();
+                    at_time(start);
+                    s.run_packet(None).unwrap();
+                    s.stopped = false;
+                    at_time(start + STOP_BUDGET);
+                    let [pc, sp, fp, lr] = now;
+                    let owner = [7, 0, 8192, 32, 0, inside];
+                    park::SHOWN.set(Some(vec![owner, [8, 0, pc, sp, fp, lr]]));
+                    let end = s.check_alone();
+                    crate::clock::SCRIPT.set(None);
+                    if end.is_err() != runs {
+                        wrong.push(format!("one wait, open={runs}: {end:?}"));
+                    }
+                });
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_handler_deep verified");
+    }
+    /// The SIGCHLD handler of thread 7 left its wait by a long jump, and the thread computes.
+    /// Thread 8 is held in its own handler. At the limit the reason "did not return" would be
+    /// false: the platform interrupts the process instead, forgets the wait and lets every
+    /// thread run. If the thread is back at its wait by then, the wait stays. A stop at a call
+    /// can come before the one for the interrupt. A SIGCHLD that is still owed stays owed, and
+    /// a child can end between the look and the stop.
+    #[test]
+    fn routed_park_alone_left() {
+        let inside = trampoline();
+        let memory = [0u64, 8192];
+        let fp = memory.as_ptr() as u64;
+        let wait = [4096, 512, fp, 8192];
+        for case in ["", "back", "a call first", "a notice", "a child ends"] {
+            let (back, call) = (case == "back", case == "a call first");
+            let result = std::panic::catch_unwind(|| {
+                peer_case(|b, p| {
+                    let (owner, start) = (tid(7, 1), Instant::now());
+                    at_time(start);
+                    let s = &mut b.sessions[0];
+                    own_memory(s);
+                    begins(s, owner, wait);
+                    begins(s, tid(8, 1), [8192, 512, fp, 8192]);
+                    s.parked.get_mut(&owner).unwrap().handler_sp = Some(512);
+                    s.run_packet(None).unwrap();
+                    s.stopped = false;
+                    at_time(start + STOP_BUDGET);
+                    let left = [7, 0, 8192, 640, fp, 8192];
+                    let held = [8, 0, 8192, 256, 0, inside];
+                    park::SHOWN.set(Some(vec![left, held]));
+                    s.check_alone().unwrap();
+                    b.serve_notice(0).unwrap();
+                    wire(p, "!");
+                    crate::clock::SCRIPT.set(None);
+                    packet(p, if call { "T05thread:7;" } else { "T11thread:7;" });
+                    if case == "a child ends" {
+                        // As its exit report does it: the wait can be answered from now on.
+                        b.sessions[1].done = true;
+                        b.child_ended(1).unwrap();
+                        assert!(b.sessions[0].parked[&owner].ready);
+                    }
+                    let s = &mut b.sessions[0];
+                    if case == "a notice" {
+                        s.news.notice = park::Notice::Lost;
+                    }
+                    let reply = s.rsp.poll(Duration::from_secs(1)).unwrap().unwrap();
+                    assert!(s.wake_deadline.take().is_some());
+                    let now = match case {
+                        "back" => wait,
+                        "a call first" => [4096, 640, fp, 8192],
+                        _ => [8192, 640, fp, 8192],
+                    };
+                    if call {
+                        // The thread left its wait, and the call is made as any other.
+                        answers_at(p, &Arc::new(Mutex::new(None)), Some(at_place(now)));
+                        b.stop(0, reply, false).unwrap();
+                        let s = &b.sessions[0];
+                        assert!(s.parked.is_empty(), "{case}");
+                        assert_eq!(&s.waiting[..], &[1], "{case}: the new wait is not made");
+                        return;
+                    }
+                    for _ in 0..2 {
+                        packet(p, &at_place(now));
+                    }
+                    actions(p);
+                    b.stop(0, reply, true).unwrap();
+                    let s = &b.sessions[0];
+                    assert_eq!(s.parked.contains_key(&owner), back, "{case}");
+                    let owed = s.news.notice == park::Notice::Lost;
+                    assert_eq!(owed, case == "a notice", "{case}");
+                    let last = if back { "vCont;c:7" } else { "c" };
+                    wire(p, &format!("g;thread:7; g;thread:7; {last}"));
+                })
+            });
+            crate::clock::SCRIPT.set(None);
+            park::SHOWN.set(None);
+            if let Err(e) = result {
+                std::panic::resume_unwind(e)
+            }
+        }
+        eprintln!("\nrouted: routed_park_alone_left verified");
+    }
+    /// At the limit the SIGCHLD handler of thread 7 is open, and thread 8 is held in ordinary
+    /// code, so the program goes on. Then thread 7 jumps out and computes. No stop comes. The
+    /// next look finds that. Between two looks the program is left alone.
+    #[test]
+    fn routed_park_alone_again() {
+        let inside = trampoline();
+        let memory = [0u64, 8192];
+        let fp = memory.as_ptr() as u64;
+        let result = std::panic::catch_unwind(|| {
+            peer_case(|b, p| {
+                let (owner, start) = (tid(7, 1), Instant::now());
+                at_time(start);
+                let s = &mut b.sessions[0];
+                own_memory(s);
+                begins(s, owner, [4096, 512, fp, 8192]);
+                s.parked.get_mut(&owner).unwrap().handler_sp = Some(512);
+                s.run_packet(None).unwrap();
+                s.stopped = false;
+                let open = [7, 0, 8192, 256, 0, inside];
+                let left = [7, 0, 8192, 640, fp, 8192];
+                let held = [8, 0, 8192, 640, fp, 8192];
+                at_time(start + STOP_BUDGET);
+                park::SHOWN.set(Some(vec![open, held]));
+                s.check_alone().unwrap();
+                park::SHOWN.set(Some(vec![left, held]));
+                at_time(start + STOP_BUDGET + Duration::from_millis(500));
+                s.check_alone().unwrap();
+                let early = park::SHOWN.take();
+                assert!(early.is_some(), "a look too early");
+                park::SHOWN.set(early);
+                at_time(start + STOP_BUDGET + Duration::from_secs(1));
+                s.check_alone().unwrap();
+                assert!(park::SHOWN.take().is_none(), "no second look");
+                b.serve_notice(0).unwrap();
+                wire(p, "!");
+                b.sessions[0].wake_deadline = None;
+            })
+        });
+        crate::clock::SCRIPT.set(None);
+        park::SHOWN.set(None);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        eprintln!("\nrouted: routed_park_alone_again verified");
+    }
+    /// The SIGCHLD handler of thread 7 created thread 9, which comes to a call after the first
+    /// look and is held there. The limit runs from then on, and ends the run with a reason.
+    #[test]
+    fn routed_park_alone_later() {
+        let inside = trampoline();
+        alone_case(false, |s, start| {
+            let threads = || {
+                let owner = [7, 0, 8192, 0, 0, inside];
+                vec![owner, [8, 0, 8192, 64, 0, 0], [9, 6, 4096, 64, 0, 0]]
+            };
+            at_time(start + STOP_BUDGET);
+            park::SHOWN.set(Some(threads()[..2].to_vec()));
+            s.check_alone().unwrap();
+            let came = start + STOP_BUDGET + Duration::from_millis(500);
+            at_time(came);
+            s.stopped = true;
+            assert!(s.call_waits(tid(9, 1)).unwrap());
+            assert_eq!(s.run_packet(None).unwrap().as_deref(), Some("vCont;c:7"));
+            s.stopped = false;
+            at_time(came + STOP_BUDGET - Duration::from_millis(1));
+            park::SHOWN.set(Some(threads()));
+            s.check_alone().unwrap();
+            at_time(came + STOP_BUDGET + Duration::from_secs(1));
+            park::SHOWN.set(Some(threads()));
+            let end = s.check_alone();
+            let named = |e: &UmbraError| {
+                let e = e.to_string();
+                e.contains("thread 9 is held at its traced call 6")
+            };
+            assert!(end.as_ref().is_err_and(named), "held for ever: {end:?}");
+        });
+        eprintln!("\nrouted: routed_park_alone_later verified");
+    }
+    /// Thread 7 has left its SIGCHLD handler and computes, and thread 8 is held at a call. As
+    /// soon as the look lets the program go on, thread 7 uses the place of its last frame for
+    /// something else. The look has seen the frames before that, so the run goes on.
+    #[test]
+    fn routed_park_look_held() {
+        let memory: &'static mut [u64; 2] = Box::leak(Box::new([0, 8192]));
+        let record = memory.as_mut_ptr();
+        let fp = record as u64;
+        let result = std::panic::catch_unwind(|| {
+            peer_case(|b, p| {
+                let (owner, start) = (tid(7, 1), Instant::now());
+                at_time(start);
+                let s = &mut b.sessions[0];
+                own_memory(s);
+                begins(s, owner, [4096, 512, fp, 8192]);
+                s.parked.get_mut(&owner).unwrap().handler_sp = Some(512);
+                s.run_packet(None).unwrap();
+                s.stopped = false;
+                at_time(start + STOP_BUDGET);
+                let left = [7, 0, 8192, 640, fp, 8192];
+                park::SHOWN.set(Some(vec![left, [8, 6, 4096, 64, 0, 0]]));
+                // SAFETY: a leaked record that only this test uses.
+                let changes = move || unsafe { record.write_volatile(9) };
+                park::RELEASED.set(Some(Box::new(changes)));
+                let end = s.check_alone();
+                assert!(end.is_ok(), "a good run ends: {end:?}");
+                assert!(park::RELEASED.take().is_none());
+                b.serve_notice(0).unwrap();
+                wire(p, "!");
+                b.sessions[0].wake_deadline = None;
+            })
+        });
+        crate::clock::SCRIPT.set(None);
+        park::SHOWN.set(None);
+        park::RELEASED.set(None);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        eprintln!("\nrouted: routed_park_look_held verified");
+    }
+    /// The frames of thread 7 are on 1000 pages, and each reading of the clock is 1 ms later. A
+    /// look lets the program go on after 0.1 s, and says so where it needs those frames.
+    #[test]
+    fn routed_park_look_short() {
+        let mut memory = vec![0u64; 1002 * 2048];
+        for i in 0..1000 {
+            memory[8 + 2048 * i] = memory[8 + 2048 * (i + 1)..].as_ptr() as u64;
+        }
+        let fp = memory[8..].as_ptr() as u64;
+        let result = std::panic::catch_unwind(|| {
+            peer_case(|b, _| {
+                let (owner, start) = (tid(7, 1), Instant::now());
+                at_time(start);
+                let s = &mut b.sessions[0];
+                own_memory(s);
+                begins(s, owner, [4096, 512, fp, 8192]);
+                s.parked.get_mut(&owner).unwrap().handler_sp = Some(512);
+                s.run_packet(None).unwrap();
+                s.stopped = false;
+                crate::clock::SCRIPT.set(None);
+                let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let reads = read.clone();
+                let later = move || {
+                    let n = reads.fetch_add(1, Ordering::SeqCst);
+                    start + STOP_BUDGET + Duration::from_millis(n)
+                };
+                crate::clock::NOW_CALLBACK.with(|slot| slot.replace(Some(Box::new(later))));
+                let left = [7, 0, 8192, 640, fp, 8192];
+                park::SHOWN.set(Some(vec![left, [8, 6, 4096, 64, 0, 0]]));
+                let end = s.check_alone().unwrap_err().to_string();
+                let took = read.load(Ordering::SeqCst);
+                assert!(took < 120, "the program was held for {took} ms");
+                assert!(end.contains("could not be read within 0.1 s"), "{end}");
+            })
+        });
+        crate::clock::NOW_CALLBACK.with(|slot| slot.borrow_mut().take());
+        crate::clock::SCRIPT.set(None);
+        park::SHOWN.set(None);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        eprintln!("\nrouted: routed_park_look_short verified");
+    }
+    /// Thread 8 is back at its wait after a restarting handler, and has not made the call again.
+    /// A question who may run changes nothing about that, however often it is asked, and
+    /// neither does a second signal there. The record goes when thread 8 makes the call.
+    #[test]
+    fn routed_park_wait_kept() {
+        let memory = [0u64, 8192];
+        let fp = memory.as_ptr() as u64;
+        static CODE: [u32; 2] = [0xd400_1001; 2];
+        let pc = CODE.as_ptr() as u64;
+        let wait = [pc, 512, fp, 8192];
+        let mut wrong = Vec::new();
+        for signal in [false, true] {
+            peer_case(|b, p| {
+                let (first, second, third) = (tid(7, 1), tid(8, 1), tid(9, 1));
+                let place = Arc::new(Mutex::new(Some(at_place(wait))));
+                answers(p, &place);
+                let s = &mut b.sessions[0];
+                own_memory(s);
+                let breakpoint = s.breaks[&4096].clone();
+                s.breaks.insert(pc, breakpoint);
+                s.news.resumed.insert(second);
+                begins(s, second, wait);
+                s.news.old.insert(first, 0);
+                s.parked.get_mut(&first).unwrap().handler_sp = Some(64);
+                s.stopped = true;
+                if signal {
+                    let regs = rsp::unhex(&at_place(wait)).unwrap();
+                    let regs = RegisterSet::new(Architecture::Aarch64, regs).unwrap();
+                    s.handler_starts(second, &regs, true).unwrap();
+                    let inside = at_place([8192, 256, 0, trampoline()]);
+                    *place.lock().unwrap() = Some(inside);
+                    if s.call_waits(third).unwrap() {
+                        wrong.push("in a second handler".to_string());
+                    }
+                    *place.lock().unwrap() = Some(at_place(wait));
+                }
+                for time in 1..=3 {
+                    s.sibling_actions(None).unwrap();
+                    if s.call_waits(third).unwrap() {
+                        wrong.push(format!("signal={signal}, question {time}"));
+                    }
+                }
+                s.parked.get_mut(&first).unwrap().handler_sp = None;
+                b.stop(0, "T05thread:8;".into(), false).unwrap();
+                let s = &mut b.sessions[0];
+                assert!(s.parked.remove(&second).is_some());
+                s.pending.clear();
+                s.news.begun.remove(&second);
+                s.parked.get_mut(&first).unwrap().handler_sp = Some(64);
+                assert!(
+                    s.call_waits(third).unwrap(),
+                    "the old record is still there"
+                );
+            });
+        }
+        assert!(wrong.is_empty(), "an open wait was forgotten: {wrong:#?}");
+        eprintln!("\nrouted: routed_park_wait_kept verified");
+    }
+    /// What the end at the limit says about the SIGCHLD handler of thread 7: it is open, its
+    /// frames do not tell, or it was left for a handler that it had interrupted. A thread that
+    /// is about to trap at its wait or at a call ends nothing.
+    #[test]
+    fn routed_park_alone_reason() {
+        let inside = trampoline();
+        // The records of the first function, and of the trampoline of an outer handler.
+        let mut memory = [0u64, 8192, 0, 8192];
+        let [outer, fp] = [0, 2].map(|i| memory[i..].as_ptr() as u64);
+        memory[0] = fp;
+        std::hint::black_box(&memory);
+        let wait = [4096, 512, outer, 8192];
+        for (owner, wanted) in [
+            ([8192, 256, 0, inside], "did not return within the limit"),
+            (
+                [8192, 640, 9, 8192],
+                "may not have returned (its frames do not tell: a frame record is not valid) within",
+            ),
+            (
+                [8192, 640, outer, 8192],
+                "was left for another handler, and none of them returned within the limit",
+            ),
+            (
+                [8192, 512, 9, 8192],
+                "was left, perhaps for another handler (its frames do not tell: a frame record is \
+                 not valid), and none of them returned within the limit",
+            ),
+            (wait, ""),
+            ([4096, 640, fp, 8192], ""),
+        ] {
+            let result = std::panic::catch_unwind(|| {
+                peer_case(|b, _| {
+                    let (first, start) = (tid(7, 1), Instant::now());
+                    at_time(start);
+                    let s = &mut b.sessions[0];
+                    own_memory(s);
+                    // The outer handler came where the first function made a call.
+                    begins(s, first, [8192, 1024, fp, 8192]);
+                    begins(s, first, wait);
+                    s.parked.get_mut(&first).unwrap().handler_sp = Some(512);
+                    s.run_packet(None).unwrap();
+                    s.stopped = false;
+                    at_time(start + STOP_BUDGET);
+                    let [pc, sp, fp, lr] = owner;
+                    let held = [8, 6, 4096, 64, 0, 0];
+                    park::SHOWN.set(Some(vec![[7, 0, pc, sp, fp, lr], held]));
+                    let end = s.check_alone();
+                    if wanted.is_empty() {
+                        return end.unwrap();
+                    }
+                    let end = end.unwrap_err().to_string();
+                    assert!(end.contains(wanted), "{wanted}: {end}");
+                    assert!(end.contains("thread 8 is held at its traced call 6"), "{end}");
+                })
+            });
+            crate::clock::SCRIPT.set(None);
+            park::SHOWN.set(None);
+            if let Err(e) = result {
+                std::panic::resume_unwind(e)
+            }
+        }
+        eprintln!("\nrouted: routed_park_alone_reason verified");
+    }
+    /// Thread 8's handler ends its wait with EINTR, and its frames do not tell whether it is
+    /// open. The wait counts as finished: thread 7's handler runs alone, and the limit names
+    /// thread 8 and what is not known.
+    #[test]
+    fn routed_park_wait_unknown() {
+        let result = std::panic::catch_unwind(|| {
+            peer_case(|b, p| {
+                let (second, start) = (tid(8, 1), Instant::now());
+                answers(p, &Arc::new(Mutex::new(Some(at_place([8192, 64, 9, 0])))));
+                at_time(start);
+                let s = &mut b.sessions[0];
+                own_memory(s);
+                s.news.resumed.insert(second);
+                started(s, second);
+                s.handler_restarts(second, false);
+                s.parked.get_mut(&tid(7, 1)).unwrap().handler_sp = Some(64);
+                s.stopped = true;
+                assert_eq!(s.run_packet(None).unwrap().as_deref(), Some("vCont;c:7"));
+                s.stopped = false;
+                at_time(start + STOP_BUDGET);
+                let inside = [7, 0, 8192, 32, 0, trampoline()];
+                park::SHOWN.set(Some(vec![inside, [8, 0, 8192, 64, 9, 0]]));
+                let end = s.check_alone().unwrap_err().to_string();
+                let wanted = "thread 8 is held perhaps inside its own signal handler (a frame";
+                assert!(end.contains(wanted), "{end}");
+            })
+        });
+        crate::clock::SCRIPT.set(None);
+        park::SHOWN.set(None);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e)
+        }
+        eprintln!("\nrouted: routed_park_wait_unknown verified");
+    }
+    /// A parked thread takes a signal while another one's return window is open. It goes one
+    /// step, up to its handler, and is held there. The question about the handler's flags comes
+    /// before the window's owner runs, because code that runs with it can replace the handler.
+    #[test]
+    fn routed_park_signal_in_window() {
+        static WAIT: [u32; 2] = [0xd400_1001; 2];
+        let handler = trampoline();
+        peer_case(|b, p| {
+            let (parked, owner) = (tid(7, 1), tid(8, 1));
+            let s = &mut b.sessions[0];
+            s.id.0.native_id = (i32::MAX - 2) as u64;
+            s.news.begun.insert(parked);
+            // The wait has an entry of its own, which stays armed.
+            let wait = WAIT.as_ptr() as u64;
+            let armed = s.breaks[&4096].clone();
+            s.breaks.insert(wait, armed);
+            s.parked.get_mut(&parked).unwrap().call[0] = wait;
+            let entry_breakpoint = s.breaks.remove(&4096).unwrap();
+            s.breaks.insert(4100, entry_breakpoint.clone());
+            s.pending.insert(
+                owner,
+                Pending {
+                    terminal: None,
+                    forwarded: None,
+                    keep: false,
+                    thread: owner,
+                    creation: None,
+                    entry: 4096,
+                    gate: 4100,
+                    entry_breakpoint,
+                    kind: ReturnKind::Syscall,
+                    hardware: false,
+                },
+            );
+            packet(p, &context(wait));
+            b.stop(0, "T1ethread:7;".into(), false).unwrap();
+            wire(p, "g;thread:7; vCont;S1e:7");
+            let s = &b.sessions[0];
+            assert!(!s.stopped && !s.parked.contains_key(&parked) && s.frame.is_some());
+            assert!(b.events.is_empty());
+
+            // The resume came before the helper had the signal: the thread's own stop
+            // follows, still at the wait, and gets the signal then.
+            packet(p, &context(wait));
+            b.stop(0, "T1ethread:7;".into(), false).unwrap();
+            wire(p, "g;thread:7; vCont;S1e:7");
+            assert!(b.sessions[0].frame.is_some() && b.events.is_empty());
+
+            // The kernel saved the interrupted code's mask where x4 leads.
+            own_memory(&mut b.sessions[0]);
+            let saved = [0u64; 8];
+            let mut regs = rsp::unhex(&context(handler)).unwrap();
+            regs[4 * 8..][..8].copy_from_slice(&(saved.as_ptr() as u64).to_le_bytes());
+            let replies = remembers(p, regs, "vCont;c:8");
+            b.stop(0, "T05thread:7;".into(), false).unwrap();
+            let question = |b: &MacosTraceBackend| {
+                let window = b.sessions[0].pending.get(&parked).map(|w| &w.kind);
+                matches!(window, Some(ReturnKind::SignalAction { .. }))
+            };
+            assert!(question(b) && !b.sessions[0].pending.contains_key(&owner));
+            let Some(ReturnKind::SignalAction { address, .. }) =
+                b.sessions[0].pending.get(&parked).map(|w| &w.kind)
+            else {
+                unreachable!()
+            };
+            // SAFETY: a zero `sigaction` is valid.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_flags = libc::SA_RESTART;
+            // SAFETY: the scratch memory of this process that the question names.
+            unsafe { (*address as *mut libc::sigaction).write_volatile(action) };
+            b.stop(0, "T05thread:7;".into(), false).unwrap();
+            let seen = replies.join().unwrap();
+            let runs: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+            assert_eq!(runs, ["vCont;c:7", "vCont;c:8"], "{seen:?}");
+            let s = &b.sessions[0];
+            assert!(s.news.entered.is_empty() && s.pending.contains_key(&owner));
+            assert!(!s.can_wake() && !s.can_ask());
+            // With no call open, a resume of siblings names the thread, because it was asked. It
+            // does not name a thread that is still to be asked.
+            for (asked, resume) in [(true, "vCont;c:7;c:8"), (false, "vCont;c:8")] {
+                if !asked {
+                    let at = park::Interrupted {
+                        thread: parked,
+                        entry: wait,
+                        signal: libc::SIGUSR1,
+                    };
+                    b.sessions[0].news.entered.push(at);
+                }
+                actions(p);
+                let list = b.sessions[0].sibling_actions(None).unwrap();
+                assert_eq!(list.as_deref(), Some(resume));
+            }
+        });
+        eprintln!("\nrouted: routed_park_signal_in_window verified");
+    }
+
+    /// With a wait parked, a list that ends early or misses a thread is refused.
+    #[test]
+    fn routed_park_one_id_list() {
+        for (pages, beside) in [
+            (&["m8", "l"][..], None),
+            (&["m7", "l"], None),
+            (&["l"], None),
+            (&["m8,9", "l"], None),
+            (&["m7", "m8", "l"], Some(true)),
+        ] {
+            peer_case(|b, p| {
+                pages.iter().for_each(|page| packet(p, page));
+                let got = b.sessions[0].routed_siblings(tid(8, 1));
+                match beside {
+                    Some(beside) => assert_eq!(got.unwrap(), beside, "{pages:?}"),
+                    None => {
+                        let err = got.unwrap_err().to_string();
+                        assert!(err.contains("park: waiter missing"), "{pages:?}: {err}");
+                    }
+                }
+            });
+        }
+        eprintln!("\nrouted: routed_park_one_id_list verified");
     }
 
     #[test]
     fn routed_park_nested_wait() {
         for nested in [true, false] {
             peer_case(|b, p| {
+                // The wait's entry and its gate, which the platform reads.
+                static CODE: [u32; 2] = [0xd400_1001; 2];
+                let pc = CODE.as_ptr() as u64;
+                let gate = pc + 4;
                 returning(b);
                 let thread = tid(7, 1);
                 let s = &mut b.sessions[0];
+                let saved = s.breaks.remove(&4100).unwrap();
+                s.breaks.insert(gate, saved);
+                let window = s.pending.get_mut(&thread).unwrap();
+                (window.entry, window.gate) = (pc, gate);
                 // SAFETY: take two extra send references, one for Task and
                 // one for the targeted delivery's deallocation.
                 let port = unsafe {
@@ -4254,26 +6399,38 @@ pub(super) mod routed {
                 };
                 s.task = Arc::new(Task(port, None, None));
                 let original =
-                    RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
+                    RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(pc)).unwrap())
                         .unwrap();
                 s.pending.get_mut(&thread).unwrap().kind =
                     ReturnKind::AwaitChildSignal { original, port };
-                let mut sent = rsp::unhex(&context(4100)).unwrap();
+                let mut sent = rsp::unhex(&context(gate)).unwrap();
                 sent[..8].fill(0);
                 packet(p, &rsp::hex(&sent));
-                packet(p, &context(4096));
+                packet(p, &context(pc));
+                packet(p, "OK");
                 packet(p, "OK");
                 b.stop(0, "T14thread:7;".into(), false).unwrap();
                 assert!(
-                    b.sessions[0].breaks.contains_key(&4096),
+                    b.sessions[0].breaks.contains_key(&pc),
                     "handler can enter wait4 untraced"
                 );
-                wire(p, "g;thread:7; g;thread:7; Z0,1000,4 vCont;C14:7");
-                let mut call = rsp::unhex(&context(4096)).unwrap();
+                // The wait keeps no gate during the handler. It is parked again.
+                wire(
+                    p,
+                    &format!("g;thread:7; g;thread:7; z0,{gate:x},4 Z0,{pc:x},4 vCont;C14:7"),
+                );
+                assert!(b.sessions[0].pending.is_empty() && b.sessions[0].parked.len() == 1);
+                let mut call = rsp::unhex(&context(pc)).unwrap();
                 if nested {
+                    // A leaf function that the handler's trampoline called.
                     call[31 * 8] = 64;
+                    call[30 * 8..][..8].copy_from_slice(&trampoline().to_le_bytes());
                 }
                 packet(p, &rsp::hex(&call));
+                if !nested {
+                    packet(p, &rsp::hex(&call));
+                    packet(p, "OK");
+                }
                 packet(p, "OK");
                 let result = b.stop(0, "T05thread:7;".into(), false);
                 if nested {
@@ -4283,11 +6440,53 @@ pub(super) mod routed {
                         .contains("traced call during SIGCHLD"));
                 } else {
                     result.unwrap();
-                    wire(p, "g;thread:7; z0,1000,4 vCont;c:7");
+                    // The wait is dispatched anew, and the kernel answers it now.
+                    wire(
+                        p,
+                        &format!("g;thread:7; g;thread:7; z0,{pc:x},4 Z0,{gate:x},4 vCont;c:7"),
+                    );
                 }
             });
         }
         eprintln!("\nrouted: routed_park_nested_wait verified");
+    }
+
+    /// Thread 8 stops with an ordinary signal, and the time of the held thread 7 is not known. It
+    /// can wait for its turn with a signal of its own. So thread 8 runs one step alone, to its
+    /// handler, and thread 7 is asked before anything else runs.
+    #[test]
+    fn routed_park_two_signals_unknown_time() {
+        for known in [true, false] {
+            peer_case(|b, p| {
+                if known {
+                    b.sessions[0].time_known(tid(7, 1));
+                }
+                packet(p, &context(8192));
+                b.stop(0, "T1ethread:8;".into(), false).unwrap();
+                let Some(TraceEvent::Signal {
+                    thread,
+                    signal,
+                    token,
+                    ..
+                }) = b.events.pop_front()
+                else {
+                    panic!()
+                };
+                actions(p);
+                b.resume(ResumeCommand {
+                    thread,
+                    signal: Some(signal),
+                    mode: ResumeMode::Signal(token),
+                })
+                .unwrap();
+                let how = if known { "C" } else { "S" };
+                wire(
+                    p,
+                    &format!("g;thread:8; qfThreadInfo qsThreadInfo vCont;{how}1e:8"),
+                );
+            });
+        }
+        eprintln!("\nrouted: routed_park_two_signals_unknown_time verified");
     }
 
     #[test]
@@ -4295,9 +6494,15 @@ pub(super) mod routed {
         // The last sibling can exit after the park. With only the owner
         // left, B's exit report must trigger the action check by itself.
         peer_case(|b, p| {
+            // The wait names another child, which still runs.
+            let (r, _other) = Rsp::retirement_test_pair();
+            let mut c = session(43, r);
+            c.parent = Some(0);
+            c.torn_down = true;
+            b.sessions.push(c);
             let s = &mut b.sessions[0];
             s.stopped = true;
-            s.parked.get_mut(&tid(7, 1)).unwrap().child = 2;
+            s.parked.get_mut(&tid(7, 1)).unwrap().wanted = 43;
             s.id.0.native_id = (i32::MAX - 1) as u64;
             packet(p, "m7");
             packet(p, "l");
@@ -4310,8 +6515,10 @@ pub(super) mod routed {
         });
         peer_case(|b, _| {
             returning(b);
-            let err = b.stop(1, "W25".into(), false).unwrap_err();
-            assert!(err.to_string().contains("overlapping SIGCHLD"), "{err}");
+            b.sessions[0].id.0.native_id = (i32::MAX - 2) as u64;
+            b.stop(1, "W25".into(), false).unwrap();
+            // The end is recorded; the wait's own window is left alone.
+            assert!(b.sessions[1].done && !b.sessions[0].pending.is_empty());
         });
         // B's exit packet can trail A's return trap, with B's signal
         // held on a sibling. Refuse before releasing A's answer.
@@ -4320,28 +6527,27 @@ pub(super) mod routed {
             packet(p, &context(4100));
             packet(p, "OK");
             packet(p, "OK");
-            match b.stop(0, "T05thread:7;".into(), false) {
-                Err(err) => assert!(err.to_string().contains("overlapping SIGCHLD"), "{err}"),
-                Ok(()) => {
-                    wire(p, "g;thread:7; z0,1004,4 Z0,1000,4 c");
-                    b.stop(1, "W25".into(), false).unwrap();
-                    packet(p, &context(8192));
-                    b.stop(0, "T14thread:8;".into(), false).unwrap();
-                    wire(p, "g;thread:8; c");
-                    panic!("released A before B's exit report and absorbed B's signal");
-                }
-            }
+            // A's answer goes out although B's report is still to come. B's
+            // signal then reaches the program by the ordinary path.
+            b.stop(0, "T05thread:7;".into(), false).unwrap();
+            wire(p, "g;thread:7; z0,1004,4 Z0,1000,4 c");
+            b.stop(1, "W25".into(), false).unwrap();
+            packet(p, &context(8192));
+            b.stop(0, "T14thread:8;".into(), false).unwrap();
+            assert!(b.events.iter().any(
+                |e| matches!(e, TraceEvent::Signal { signal, .. } if *signal == libc::SIGCHLD)
+            ));
         });
         // A's handler is in flight. B can stop either thread.
         for (pc, reporter) in [(8192, 7), (4100, 7), (8192, 8)] {
             peer_case(|b, p| {
                 returning(b);
+                b.sessions[0].id.0.native_id = (i32::MAX - 2) as u64;
                 packet(p, &context(pc));
-                let err = b
-                    .stop(0, format!("T14thread:{reporter};"), false)
-                    .unwrap_err();
-                assert!(err.to_string().contains("overlapping SIGCHLD"), "{err}");
+                b.stop(0, format!("T14thread:{reporter};"), false).unwrap();
+                wire(p, &format!("g;thread:{reporter}; vCont;c:7"));
                 assert!(!b.sessions[0].pending.is_empty());
+                assert_eq!(b.sessions[0].news.notice, park::Notice::Lost);
             });
         }
         // A completion before the targeted send reaches its gate must not
@@ -4367,6 +6573,7 @@ pub(super) mod routed {
                     Pending {
                         terminal: None,
                         forwarded: None,
+                        keep: false,
                         thread,
                         creation: None,
                         entry: 4096,
@@ -4389,11 +6596,17 @@ pub(super) mod routed {
             peer_case(|b, p| {
                 let w = b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap();
                 w.handler_sp = Some(64);
+                b.sessions[0].id.0.native_id = (i32::MAX - 2) as u64;
                 packet(p, &context(8192));
-                let err = b
-                    .stop(0, format!("T14thread:{reporter};"), false)
-                    .unwrap_err();
-                assert!(err.to_string().contains("overlapping SIGCHLD"), "{err}");
+                b.stop(0, format!("T14thread:{reporter};"), false).unwrap();
+                if reporter == 7 {
+                    // The handler's own thread took it, so it is not blocked there.
+                    wire(p, "g;thread:7; vCont;S14:7");
+                } else {
+                    // So did a sibling. Its handler begins too, beside the open one.
+                    wire(p, "g;thread:8; vCont;S14:8");
+                }
+                assert_eq!(b.sessions[0].news.notice, park::Notice::None);
             });
         }
         // Other child's signal on the sibling, both before and at its gate.
@@ -4409,6 +6622,7 @@ pub(super) mod routed {
                     Pending {
                         terminal: None,
                         forwarded: None,
+                        keep: false,
                         thread,
                         creation: None,
                         entry: 8192,
@@ -4421,12 +6635,13 @@ pub(super) mod routed {
                 packet(p, &context(pc));
                 b.stop(0, "T14thread:8;".into(), false).unwrap();
                 wire(p, "g;thread:8; vCont;c:8");
-                assert!(b.sessions[0].parked[&tid(7, 1)].notify);
+                assert_eq!(b.sessions[0].news.notice, park::Notice::Lost);
                 assert!(b.sessions[0].pending.contains_key(&thread));
                 assert!(b.events.is_empty());
             });
         }
         peer_case(|b, p| {
+            b.sessions[0].time_known(tid(7, 1));
             packet(p, &context(8192));
             b.stop(0, "T1ethread:8;".into(), false).unwrap();
             let Some(TraceEvent::Signal {
@@ -4451,7 +6666,7 @@ pub(super) mod routed {
             wire(p, "g;thread:8; qfThreadInfo qsThreadInfo vCont;C1e:8");
             wake(b, p, "T11thread:7;");
         });
-        for mode in ["wake", "quiesce", "entry"] {
+        for mode in ["wake", "quiesce"] {
             peer_case(|b, p| {
                 let mut r = "T1ethread:7;".to_string();
                 if mode == "wake" {
@@ -4469,12 +6684,8 @@ pub(super) mod routed {
                     r = b.quiesced_stops.pop_front().unwrap().1;
                 }
                 packet(p, &context(4096));
-                let err = b.stop(0, r, mode != "entry").unwrap_err();
-                assert!(err.to_string().contains(if mode == "entry" {
-                    "signal-at-syscall-entry"
-                } else {
-                    "ambiguous-interrupt-signal"
-                }));
+                let err = b.stop(0, r, true).unwrap_err();
+                assert!(err.to_string().contains("ambiguous-interrupt-signal"));
                 assert!(b.events.is_empty() && !b.sessions[0].signals.pending());
                 eprintln!("routed: {mode} {err} zero delivery");
             });
@@ -4894,6 +7105,7 @@ pub(super) mod routed {
                 Pending {
                     terminal: None,
                     forwarded: None,
+                    keep: false,
                     thread: t,
                     creation: None,
                     entry: 8192,
@@ -5126,16 +7338,905 @@ pub(super) mod routed {
     #[test]
     fn routed_park_second_owner() {
         peer_case(|b, p| {
-            // C10: refuse the second owner on A before B or C can exit.
+            // Both waits name A. The kernel answers each when A ends.
             let regs = RegisterSet::new(Architecture::Aarch64, rsp::unhex(&context(4096)).unwrap())
                 .unwrap();
             actions(p);
             actions(p);
-            let err = b.intercept(0, tid(8, 1), regs).unwrap_err();
-            assert!(err.to_string().contains("second parked owner"), "{err}");
-            assert_eq!(b.sessions[0].parked.len(), 1);
+            b.intercept(0, tid(8, 1), regs).unwrap();
+            assert_eq!(b.sessions[0].parked.len(), 2);
+            assert!(b.sessions[0]
+                .parked
+                .values()
+                .all(|w| w.wanted == 42 && !w.ready));
+            wire(p, "qfThreadInfo qsThreadInfo qfThreadInfo qsThreadInfo");
         });
         eprintln!("\nrouted: routed_park_second_owner verified");
+    }
+
+    /// Answer as the helper does while thread 7 stands at `regs`, with what is written there.
+    /// When it runs, its system call returns zero. Ends with the request `last`, or with the
+    /// connection, and returns the requests.
+    fn remembers(
+        p: &std::net::TcpStream,
+        mut regs: Vec<u8>,
+        last: &'static str,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        const PC: usize = 32 * 8;
+        // The platform and the test write there.
+        let scratch = Box::leak(Box::new([0u64; 2048])).as_mut_ptr() as u64;
+        let mut helper = p.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let (mut byte, mut body, mut seen) = ([0], String::new(), vec![]);
+            while helper.read(&mut byte).is_ok_and(|n| n == 1) {
+                body.push(byte[0] as char);
+                let Some((request, sum)) = body.split_once('#') else {
+                    continue;
+                };
+                if sum.len() < 2 {
+                    continue;
+                }
+                let request = request.trim_start_matches('$').to_owned();
+                body.clear();
+                match &request[..] {
+                    "g;thread:7;" => packet(&mut helper, &rsp::hex(&regs)),
+                    "qfThreadInfo" => packet(&mut helper, "m7,8"),
+                    "qsThreadInfo" => packet(&mut helper, "l"),
+                    "vCont;c:7" => {
+                        let pc = u64::from_le_bytes(regs[PC..][..8].try_into().unwrap());
+                        regs[PC..][..8].copy_from_slice(&(pc + 4).to_le_bytes());
+                        regs[..8].fill(0);
+                    }
+                    r if r.starts_with("vCont") => {}
+                    r if r.starts_with("_M") => packet(&mut helper, &format!("{scratch:x}")),
+                    r => {
+                        if let Some((number, value)) =
+                            r.strip_prefix('P').and_then(|r| r.split_once('='))
+                        {
+                            let value = rsp::unhex(value.split_once(';').unwrap().0).unwrap();
+                            let at = usize::from_str_radix(number, 16).unwrap() * 8;
+                            regs[at..][..value.len()].copy_from_slice(&value);
+                        }
+                        packet(&mut helper, "OK");
+                    }
+                }
+                let end = request == last;
+                seen.push(request);
+                if end {
+                    break;
+                }
+            }
+            seen
+        })
+    }
+    /// Answer the requests of a stopped process as the helper does. `answer` gives the reply
+    /// for each question about a thread, counted from 1. Ends with the connection, and returns
+    /// the requests.
+    fn helper(
+        p: &std::net::TcpStream,
+        pc: u64,
+        threads: &'static str,
+        last: &'static str,
+        mut answer: impl FnMut(u32, &str) -> String + Send + 'static,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        static SCRATCH: [u64; 2048] = [0; 2048];
+        let mut helper = p.try_clone().unwrap();
+        // It ends with the connection. A limit here would leave the platform with no answer,
+        // and for ever under a scripted clock, when this process is held up.
+        let limit = helper.read_timeout().unwrap();
+        helper.set_read_timeout(None).unwrap();
+        std::thread::spawn(move || {
+            let (mut asked, mut byte, mut body, mut seen) = (0, [0], String::new(), vec![]);
+            // Thread 7 ran for a question. Its call has returned zero.
+            let mut returned = false;
+            while helper.read(&mut byte).is_ok_and(|n| n == 1) {
+                body.push(byte[0] as char);
+                let Some((request, sum)) = body.split_once('#') else {
+                    continue;
+                };
+                if sum.len() < 2 {
+                    continue;
+                }
+                let request = request.trim_start_matches('$').to_owned();
+                body.clear();
+                let reply = match &request[..] {
+                    "g;thread:8;" => context(8192),
+                    "g;thread:7;" if returned => {
+                        let mut regs = rsp::unhex(&context(pc + 4)).unwrap();
+                        regs[..8].fill(0);
+                        rsp::hex(&regs)
+                    }
+                    r if r.starts_with("g;") => context(pc),
+                    r if r.starts_with("_M") => format!("{:x}", SCRATCH.as_ptr() as u64),
+                    "qfThreadInfo" => threads.into(),
+                    "qsThreadInfo" => "l".into(),
+                    r if r.starts_with("qThreadStopInfo") => {
+                        asked += 1;
+                        answer(asked, r)
+                    }
+                    r if r.starts_with("vCont") || r == "c" => String::new(),
+                    _ => "OK".into(),
+                };
+                // A resume has no answer until the program stops.
+                if !request.starts_with("vCont") && request != "c" {
+                    packet(&mut helper, &reply);
+                } else {
+                    returned = request == "vCont;c:7";
+                }
+                // The platform moved the thread to its next question, or back to its wait.
+                returned &= !request.starts_with(['G', 'P']);
+                let end = request == last;
+                seen.push(request);
+                if end {
+                    break;
+                }
+            }
+            // Both ends of the clone share it. The connection can be closed by now.
+            let _ = helper.set_read_timeout(limit);
+            seen
+        })
+    }
+    /// Thread 8 stops, and the kernel shows that a parked thread took SIGUSR1. `answer`
+    /// gives the helper's reply for each question about a thread, and can move the clock.
+    /// Returns the end of the run's reason.
+    fn late_name(
+        wake: Option<Duration>,
+        mut answer: impl FnMut(u32, &std::sync::atomic::AtomicU64) -> &'static str + Send + 'static,
+    ) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let mut reason = String::new();
+        peer_case(|b, p| {
+            let start = Instant::now();
+            let clock = Arc::new(AtomicU64::new(0));
+            let shown = clock.clone();
+            crate::clock::NOW_CALLBACK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    start + Duration::from_millis(shown.load(SeqCst))
+                }));
+            });
+            b.sessions[1].wake_deadline = wake.map(|w| start + w);
+            let pc = readable_wait(b);
+            let replies = helper(p, pc, "m7,8", "", move |asked, _| {
+                answer(asked, &clock).into()
+            });
+            // Thread 7 is first asked which signals are pending on it. None is.
+            let asked = b.stop(0, "T05thread:8;".into(), false);
+            let asks = b.sessions[0].pending.get(&tid(7, 1)).map(|w| &w.kind);
+            let asks = matches!(asks, Some(ReturnKind::WaiterPending { .. }));
+            let asked = asked.and_then(|()| b.stop(0, "T05thread:7;".into(), false));
+            park::TAKEN.set(Some(libc::SIGUSR1 as u32));
+            let end = asked.and_then(|()| b.stop(0, "T05thread:8;".into(), false));
+            assert!(asks, "{end:?}");
+            crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+            park::TAKEN.set(None);
+            // The peer reads what was sent up to here, and then the end.
+            b.sessions[0].rsp.test_close();
+            replies.join().unwrap();
+            reason = end.expect_err("the run must end").to_string();
+        });
+        eprintln!("routed: reason {reason}");
+        reason
+    }
+    /// A parked thread takes SIGUSR1 while the process is stopped, and its wait is run for its
+    /// answer at that moment. The signal goes first, and the wait's call is not made.
+    #[test]
+    fn routed_park_signal_before_answer() {
+        peer_case(|b, p| {
+            // The wait's entry and its gate, which the platform reads.
+            static CODE: [u32; 2] = [0xd400_1001; 2];
+            let pc = CODE.as_ptr() as u64;
+            let s = &mut b.sessions[0];
+            s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            let saved = s.breaks.remove(&4096).unwrap();
+            s.breaks.insert(pc, saved);
+            s.news.routed = true;
+            s.news.begun.insert(tid(7, 1));
+            s.stopped = true;
+            s.thread = tid(8, 1);
+            let wait = s.parked.get_mut(&tid(7, 1)).unwrap();
+            wait.ready = true;
+            wait.call[0] = pc;
+            b.sessions[1].done = true;
+            park::TAKEN.set(Some(libc::SIGUSR1 as u32));
+            let replies = helper(p, pc, "m7,8", "", |_, _| "T1ethread:7;".into());
+            let end = b.service_waiters(0);
+            park::TAKEN.set(None);
+            // The peer reads what was sent up to here, and then the end.
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            assert!(end.unwrap(), "{seen:?}");
+            let sent: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+            assert_eq!(sent, ["vCont;S1e:7"], "{seen:?}");
+            assert!(b.sessions[0].pending.is_empty());
+        });
+        eprintln!("\nrouted: routed_park_signal_before_answer verified");
+    }
+    /// The CPU time of waiting thread 7 rose when its child ended, and no stop has shown the
+    /// child's signal. A call is made in its place only if thread 7 must have taken it. If the
+    /// thread blocks SIGCHLD, the rise was a wake. If a SIGUSR1 that it blocks became pending on
+    /// it, that can be the cause too, and the child's signal is still to come: the run ends.
+    #[test]
+    fn routed_park_used_or_woken() {
+        let bit = |signal: i32| 1u32 << (signal - 1);
+        let (usr1, child) = (bit(libc::SIGUSR1), bit(libc::SIGCHLD));
+        let mut wrong = Vec::new();
+        for (mask, pending, expected) in [
+            (0, 0, "call"),
+            (usr1, 0, "call"),
+            (usr1, usr1, "reason"),
+            (child, child, "none"),
+            (child | usr1, child | usr1, "none"),
+        ] {
+            let mut memory = vec![0u32; 4096];
+            let at = memory.as_mut_ptr();
+            let mut seen = String::new();
+            peer_case(|b, p| {
+                let owner = tid(7, 1);
+                let pc = readable_wait(b);
+                let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+                b.sessions[1].done = true;
+                b.sessions[1].news.explained = true;
+                b.sessions[1].news.taker = Some(owner);
+                let s = &mut b.sessions[0];
+                s.news.routed = true;
+                s.news.begun.insert(owner);
+                s.news.notice = park::Notice::Due;
+                s.stopped = true;
+                s.thread = owner;
+                s.parked.get_mut(&owner).unwrap().ready = true;
+                // The thread's answers are written here: its mask, then its pending signals.
+                s.scratch.push((at as u64 + 16, 4096, 0));
+                let regs = s.regs(owner).unwrap();
+                s.query_mask(owner, pc, regs, at as u64).unwrap();
+                let mut end = Ok(());
+                for (word, value) in [(0, mask), (4, pending)] {
+                    // SAFETY: both words are in `memory`, which outlives this process's reads.
+                    unsafe { at.add(word).write_volatile(value) };
+                    end = b.stop(0, "T05thread:7;".into(), false);
+                    let window = b.sessions[0].pending.get(&owner).map(|w| &w.kind);
+                    let port = matches!(window, Some(ReturnKind::WaiterPort { .. }));
+                    if end.is_err() || port || window.is_none() {
+                        break;
+                    }
+                }
+                let s = &b.sessions[0];
+                let window = s.pending.get(&owner).map(|w| &w.kind);
+                seen = match end {
+                    Err(e) if e.to_string().contains("Umbra cannot tell whether it took") => {
+                        "reason".into()
+                    }
+                    Err(e) => e.to_string(),
+                    Ok(()) if matches!(window, Some(ReturnKind::WaiterPort { .. })) => {
+                        "call".into()
+                    }
+                    Ok(()) if s.news.notice == park::Notice::Lost => "lost".into(),
+                    Ok(()) => "none".into(),
+                };
+                b.sessions[0].rsp.test_close();
+                replies.join().unwrap();
+            });
+            if seen != expected {
+                wrong.push(format!("{mask:x} {pending:x}: {seen}, not {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_used_or_woken verified");
+    }
+    /// Two children end, each end explains one rise, and the program can install another handler
+    /// in between. The late call of thread 7 compares with the handler at its own rise, whatever
+    /// a later rise finds.
+    #[test]
+    fn routed_park_handler_at_rise() {
+        const FIRST: u64 = 0x1000;
+        const SECOND: u64 = 0x2000;
+        let mut wrong = Vec::new();
+        for (name, rises, now, right) in [
+            ("same", [(7, FIRST), (7, FIRST)], FIRST, true),
+            (
+                "changed after both",
+                [(7, FIRST), (7, FIRST)],
+                SECOND,
+                false,
+            ),
+            ("own later rise", [(7, FIRST), (7, SECOND)], SECOND, false),
+            (
+                "another's later rise",
+                [(7, FIRST), (8, SECOND)],
+                SECOND,
+                false,
+            ),
+            (
+                "another's earlier rise",
+                [(8, FIRST), (7, SECOND)],
+                SECOND,
+                true,
+            ),
+        ] {
+            let mut memory = vec![0u32; 4096];
+            let at = memory.as_mut_ptr();
+            peer_case(|b, p| {
+                let owner = tid(7, 1);
+                let pc = readable_wait(b);
+                let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+                let (r, _peer) = Rsp::retirement_test_pair();
+                let mut second = session(43, r);
+                second.parent = Some(0);
+                (second.stopped, second.torn_down) = (true, true);
+                b.sessions.push(second);
+                b.sessions[1].done = true;
+                b.sessions[2].done = true;
+                let s = &mut b.sessions[0];
+                // This process has a SIGCHLD handler.
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.news.routed = true;
+                for (thread, handler) in rises {
+                    b.sessions[0].handler_shown(handler);
+                    b.rises_for_end(tid(thread, 1));
+                }
+                let s = &mut b.sessions[0];
+                s.news.begun.insert(owner);
+                s.news.notice = park::Notice::Due;
+                s.stopped = true;
+                s.thread = owner;
+                s.parked.get_mut(&owner).unwrap().ready = true;
+                // The thread's answer is written here: it blocks no signal.
+                s.scratch.push((at as u64 + 16, 4096, 0));
+                s.handler_shown(now);
+                let regs = s.regs(owner).unwrap();
+                s.query_mask(owner, pc, regs, at as u64).unwrap();
+                b.stop(0, "T05thread:7;".into(), false).unwrap();
+                let end = b.sessions[0].late_call_at(owner, now);
+                let end = end.map_err(|e| e.to_string());
+                let reason = |e: &String| e.contains("another handler is installed");
+                if !(right && end.is_ok() || !right && end.as_ref().is_err_and(reason)) {
+                    wrong.push(format!("{name}: {end:?}"));
+                }
+                b.sessions[0].rsp.test_close();
+                replies.join().unwrap();
+            });
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_handler_at_rise verified");
+    }
+    /// Thread 7 comes to an `exec`, and thread 8 is in the handler of a lost signal that began
+    /// late. The `exec` waits while the handler is open, or while the frames do not tell. At
+    /// the limit it cuts off an open one, and the run ends if nothing tells.
+    #[test]
+    fn routed_park_exec_late_handler() {
+        // The record of the thread's first function.
+        let memory = [0u64, 8192];
+        let fp = memory.as_ptr() as u64;
+        let begun = [4096, 512, fp, 8192];
+        let open = [8192, 1024, fp, trampoline()];
+        // On a stack of its own, with a frame record that is not valid.
+        let hidden = [8192, 0x9000, 9, 8192];
+        let mut wrong = Vec::new();
+        for (name, places, expected) in [
+            ("open", [open; 3], ["waits", "waits", "goes on"]),
+            ("over", [begun; 3], ["goes on"; 3]),
+            ("hidden", [hidden; 3], ["waits", "waits", "ends"]),
+            (
+                "hidden, then over",
+                [hidden, hidden, begun],
+                ["waits", "waits", "goes on"],
+            ),
+        ] {
+            peer_case(|b, p| {
+                let (caller, second) = (tid(7, 1), tid(8, 1));
+                let place = Arc::new(Mutex::new(Some(at_place(begun))));
+                answers(p, &place);
+                let s = &mut b.sessions[0];
+                own_memory(s);
+                s.parked.clear();
+                s.stopped = true;
+                s.thread = caller;
+                s.begins_late_on(second);
+                begins(s, second, begun);
+                let mut exec = rsp::unhex(&context(4096)).unwrap();
+                exec[16 * 8] = 59;
+                let exec = RegisterSet::new(Architecture::Aarch64, exec).unwrap();
+                let start = Instant::now();
+                let millis = Duration::from_millis(1);
+                let mut seen = Vec::new();
+                let times = [start, start + STOP_BUDGET - millis, start + STOP_BUDGET];
+                for (at, now) in times.into_iter().zip(places) {
+                    at_time(at);
+                    *place.lock().unwrap() = Some(at_place(now));
+                    seen.push(match s.exec_waits(caller, &exec) {
+                        Ok(true) => "waits".to_string(),
+                        Ok(false) => "goes on".into(),
+                        Err(e) if e.to_string().contains("may still run its handler") => {
+                            "ends".into()
+                        }
+                        Err(e) => e.to_string(),
+                    });
+                }
+                crate::clock::SCRIPT.set(None);
+                if seen != expected {
+                    wrong.push(format!("{name}: {seen:?}, not {expected:?}"));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_exec_late_handler verified");
+    }
+    /// The SIGUSR1 handler of waiting thread 7 is about to begin, and SIGCHLD stops were answered
+    /// with no signal before. Each thread that had one is sent it again before the program goes
+    /// on, and no other thread is.
+    #[test]
+    fn routed_park_lost_before_handler() {
+        let mut wrong = Vec::new();
+        for (losers, expected) in [
+            (vec![7], vec![7]),
+            (vec![8], vec![8]),
+            (vec![8, 7, 8], vec![7, 8]),
+            (vec![], vec![]),
+        ] {
+            let mut memory = vec![0u32; 4096];
+            let at = memory.as_mut_ptr();
+            let mut seen = Vec::new();
+            park::TOLD.with(|told| told.borrow_mut().clear());
+            peer_case(|b, p| {
+                let owner = tid(7, 1);
+                let pc = readable_wait(b);
+                let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+                let s = &mut b.sessions[0];
+                s.news.routed = true;
+                s.stopped = true;
+                s.thread = owner;
+                s.parked.clear();
+                // This process has a SIGCHLD handler.
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.scratch.push((at as u64 + 16, 4096, 0));
+                for &thread in &losers {
+                    s.owe(tid(thread, 1)).unwrap();
+                }
+                let regs = s.regs(owner).unwrap();
+                let begins = park::Interrupted {
+                    thread: owner,
+                    entry: pc,
+                    signal: libc::SIGUSR1,
+                };
+                s.query_restart(begins, regs).unwrap();
+                let Some(ReturnKind::SignalAction { address, .. }) =
+                    s.pending.get(&owner).map(|w| &w.kind)
+                else {
+                    panic!("no question about the handler");
+                };
+                // The kernel's answer: the handler's flags.
+                // SAFETY: a zero `sigaction` is valid.
+                let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+                action.sa_flags = libc::SA_RESTART;
+                // SAFETY: the question's answer has its place in `memory`.
+                unsafe { (*address as *mut libc::sigaction).write_volatile(action) };
+                // Nothing is sent while the question is open.
+                assert!(park::TOLD.with(|told| told.borrow().is_empty()));
+                b.stop(0, "T05thread:7;".into(), false).unwrap();
+                let s = &b.sessions[0];
+                assert!(s.pending.is_empty());
+                assert_eq!(
+                    s.news.notice == park::Notice::Sent,
+                    !losers.is_empty(),
+                    "{losers:?}"
+                );
+                seen = park::TOLD.with(|told| told.borrow().clone());
+                b.sessions[0].rsp.test_close();
+                replies.join().unwrap();
+            });
+            if seen != expected {
+                wrong.push(format!("{losers:?}: {seen:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_lost_before_handler verified");
+    }
+    /// A resume is about to answer a SIGCHLD that no stop reported, and nothing tells which
+    /// thread took it. `answer` is as in `late_name`. Returns the end of the run's reason, or
+    /// the resume that gives the signal.
+    fn child_name(
+        mut answer: impl FnMut(u32, &std::sync::atomic::AtomicU64) -> &'static str + Send + 'static,
+    ) -> std::result::Result<Option<String>, String> {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let mut found = Ok(None);
+        peer_case(|b, p| {
+            let start = Instant::now();
+            let clock = Arc::new(AtomicU64::new(0));
+            let shown = clock.clone();
+            crate::clock::NOW_CALLBACK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    start + Duration::from_millis(shown.load(SeqCst))
+                }));
+            });
+            let pc = readable_wait(b);
+            let replies = helper(p, pc, "m7,8", "", move |asked, _| {
+                answer(asked, &clock).into()
+            });
+            let s = &mut b.sessions[0];
+            // This process has a SIGCHLD handler.
+            s.id.0.native_id = (i32::MAX - 2) as u64;
+            s.stopped = true;
+            park::TAKEN.set(Some(libc::SIGCHLD as u32));
+            let given = s.unseen(None, start + STOP_BUDGET, "c");
+            crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+            park::TAKEN.set(None);
+            s.rsp.test_close();
+            replies.join().unwrap();
+            found = given.map_err(|e| e.to_string());
+        });
+        eprintln!("routed: child signal {found:?}");
+        found
+    }
+    /// The helper names no thread for a SIGCHLD: the run ends and says so.
+    #[test]
+    fn routed_park_child_unnamed() {
+        let end = child_name(|_, clock| {
+            clock.fetch_add(500, std::sync::atomic::Ordering::SeqCst);
+            "T05thread:8;"
+        });
+        let reason = end.expect_err("the run must end");
+        assert!(reason.contains("named no thread for a SIGCHLD that a resume answers"));
+        eprintln!("\nrouted: routed_park_child_unnamed verified");
+    }
+    /// It names the thread, but only after the limit. That answer does not count.
+    #[test]
+    fn routed_park_child_named_too_late() {
+        let end = child_name(|asked, clock| {
+            if asked < 4 {
+                clock.store(1000, std::sync::atomic::Ordering::SeqCst);
+                return "T05thread:8;";
+            }
+            clock.store(5100, std::sync::atomic::Ordering::SeqCst);
+            "T14thread:8;"
+        });
+        let reason = end.expect_err("a late answer does not count");
+        assert!(reason.contains("named no thread for a SIGCHLD that a resume answers"));
+        eprintln!("\nrouted: routed_park_child_named_too_late verified");
+    }
+    /// Thread 8 is given its SIGUSR1, and the kernel shows a SIGCHLD that thread 7 took. The run
+    /// goes on: thread 8 takes one step to its handler, and the lost call stays owed until then.
+    #[test]
+    fn routed_park_two_signals() {
+        peer_case(|b, p| {
+            let pc = readable_wait(b);
+            let replies = helper(p, pc, "m7,8", "", |_, request| {
+                match request.ends_with("7") {
+                    true => "T14thread:7;",
+                    false => "T1ethread:8;",
+                }
+                .into()
+            });
+            let s = &mut b.sessions[0];
+            s.parked.clear();
+            // This process has handlers for both.
+            s.id.0.native_id = (i32::MAX - 2) as u64;
+            (s.stopped, s.thread) = (true, tid(8, 1));
+            (s.news.routed, s.news.caught, s.news.signal) = (true, true, libc::SIGUSR1);
+            let token = s
+                .signals
+                .issue(s.id, s.thread, s.exec_generation, libc::SIGUSR1)
+                .unwrap();
+            park::TAKEN.set(Some(libc::SIGCHLD as u32));
+            let given = b.resume(ResumeCommand {
+                thread: tid(8, 1),
+                signal: Some(libc::SIGUSR1),
+                mode: ResumeMode::Signal(token),
+            });
+            park::TAKEN.set(None);
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            eprintln!("routed: two signals {given:?} {seen:?}");
+            given.unwrap();
+            assert_eq!(seen.last().map(String::as_str), Some("vCont;S1e:8"));
+        });
+        eprintln!("\nrouted: routed_park_two_signals verified");
+    }
+    /// Thread 7 lost a SIGCHLD and is sent it again while thread 8 is stopped. It takes the signal
+    /// a moment later, as the kernel's record then shows. The resume gives it that signal and does
+    /// not answer it with nothing.
+    #[test]
+    fn routed_park_two_signals_sent_again() {
+        peer_case(|b, p| {
+            let pc = readable_wait(b);
+            let replies = helper(p, pc, "m7,8", "", |_, request| {
+                match request.ends_with("7") {
+                    true => "T14thread:7;",
+                    false => "T05thread:8;",
+                }
+                .into()
+            });
+            let s = &mut b.sessions[0];
+            s.parked.clear();
+            s.id.0.native_id = (i32::MAX - 2) as u64;
+            (s.stopped, s.thread) = (true, tid(8, 1));
+            (s.news.routed, s.news.caught, s.news.signal) = (true, true, libc::SIGTRAP);
+            s.lost_before(tid(7, 1));
+            // The first two looks find the thread on its way to the signal.
+            let mut looks = 0;
+            park::TIMES.with(|t| {
+                *t.borrow_mut() = Some(Box::new(move |_| {
+                    looks += 1;
+                    if looks == 3 {
+                        park::TAKEN.set(Some(libc::SIGCHLD as u32));
+                    }
+                    Some((looks, looks > 2))
+                }));
+            });
+            park::TAKEN.set(Some(0));
+            let given = s.go("c");
+            park::TIMES.with(|t| *t.borrow_mut() = None);
+            park::TAKEN.set(None);
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            eprintln!("routed: sent again {given:?} {seen:?}");
+            given.unwrap();
+            assert_eq!(seen.last().map(String::as_str), Some("vCont;S14:7"));
+        });
+        eprintln!("\nrouted: routed_park_two_signals_sent_again verified");
+    }
+    /// The helper names the thread, but only after the limit of the whole search.
+    #[test]
+    fn routed_park_named_too_late() {
+        let reason = late_name(None, |asked, clock| {
+            // The last question begins one second after the search, so its own limit is later.
+            clock.store(
+                if asked < 4 { 1000 } else { 5100 },
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if asked < 4 {
+                return "T05thread:8;";
+            }
+            "T1ethread:7;"
+        });
+        assert!(reason.contains("named no thread for signal 30 within 5."));
+        eprintln!("\nrouted: routed_park_named_too_late verified");
+    }
+    /// Another process's interrupt is due in one second. The search ends then.
+    #[test]
+    fn routed_park_named_wake_due() {
+        let reason = late_name(Some(Duration::from_secs(1)), |_, clock| {
+            clock.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            "T05thread:8;"
+        });
+        assert!(reason.contains("named no thread for signal 30 within 1."));
+        eprintln!("\nrouted: routed_park_named_wake_due verified");
+    }
+
+    /// A wait of thread 7 is held while thread 8 stops, twice or three times. At the second
+    /// stop thread 9 has taken SIGCHLD, and child 1 may have ended. `time` gives thread 7's CPU time
+    /// for each stop and each look in it, both counted from 0, and can move the clock. Returns
+    /// the requests up to the first resume of thread 7, and the run's end.
+    fn held_time(
+        wake: Option<Duration>,
+        ready: bool,
+        mut time: impl FnMut(u32, u32, &std::sync::atomic::AtomicU64) -> Option<(u64, bool)> + 'static,
+    ) -> (Vec<String>, String) {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+        let mut result = (Vec::new(), String::new());
+        peer_case(|b, p| {
+            static CODE: [u32; 2] = [0xd400_1001; 2];
+            let pc = CODE.as_ptr() as u64;
+            let start = Instant::now();
+            let clock = Arc::new(AtomicU64::new(0));
+            let shown = clock.clone();
+            crate::clock::NOW_CALLBACK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    start + Duration::from_millis(shown.load(SeqCst))
+                }));
+            });
+            let (stop, look) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+            let (at, count) = (stop.clone(), look.clone());
+            park::TIMES.with(|t| {
+                *t.borrow_mut() = Some(Box::new(move |_| {
+                    time(at.load(SeqCst), count.fetch_add(1, SeqCst), &clock)
+                }));
+            });
+            let s = &mut b.sessions[0];
+            s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            let saved = s.breaks.remove(&4096).unwrap();
+            s.breaks.insert(pc, saved);
+            s.news.begun.insert(tid(7, 1));
+            // The question at the start of the wait has its answer: nothing is pending.
+            s.news.old.insert(tid(7, 1), 0);
+            s.parked.get_mut(&tid(7, 1)).unwrap().call[0] = pc;
+            b.sessions[1].wake_deadline = wake.map(|w| start + w);
+            b.sessions[1].news.closed = Some(start);
+            let replies = helper(p, pc, "m7,8,9", "", |_, request| {
+                let taker = request == "qThreadStopInfo9";
+                if taker {
+                    "T14thread:9;"
+                } else {
+                    "T05thread:7;"
+                }
+                .into()
+            });
+            let end = b.stop(0, "T05thread:8;".into(), false).and_then(|()| {
+                stop.store(1, SeqCst);
+                look.store(0, SeqCst);
+                park::TAKEN.set(Some(libc::SIGCHLD as u32));
+                b.sessions[1].done = ready;
+                b.sessions[0].parked.get_mut(&tid(7, 1)).unwrap().ready = ready;
+                b.stop(0, "T05thread:8;".into(), false)?;
+                if ready {
+                    return b.service_waiters(0).map(drop);
+                }
+                stop.store(2, SeqCst);
+                look.store(0, SeqCst);
+                park::TAKEN.set(None);
+                b.stop(0, "T05thread:8;".into(), false)
+            });
+            crate::clock::NOW_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+            park::TIMES.with(|t| *t.borrow_mut() = None);
+            park::TAKEN.set(None);
+            b.sessions[0].rsp.test_close();
+            let mut seen = replies.join().unwrap();
+            let run = seen.iter().position(|r| r == "vCont;c:7");
+            seen.truncate(run.map_or(seen.len(), |at| at + 1));
+            result = (seen, end.map_or_else(|e| e.to_string(), |()| "none".into()));
+        });
+        eprintln!("routed: end {}", result.1);
+        result
+    }
+    /// The held thread was asked with `sigpending` (52) before it ran for anything else.
+    fn asked_pending(seen: &[String]) -> bool {
+        seen.iter().any(|r| r == "P10=3400000000000000;thread:7;")
+            && seen.last().is_some_and(|r| r == "vCont;c:7")
+    }
+    /// The time of a held thread rose while another signal was open, and the next look at it
+    /// fails. The rise is still known, so the thread is asked.
+    #[test]
+    fn routed_park_unread_held() {
+        let (seen, end) = held_time(None, false, |stop, look, _| match (stop, look) {
+            (0, _) => Some((10, true)),
+            (1, 1) => None,
+            _ => Some((20, true)),
+        });
+        assert!(asked_pending(&seen), "{end}: {seen:?}");
+        eprintln!("\nrouted: routed_park_unread_held verified");
+    }
+    /// The same for a thread that is about to run for its wait's answer: the question is first.
+    #[test]
+    fn routed_park_unread_leaving() {
+        let (seen, end) = held_time(None, true, |stop, look, _| match (stop, look) {
+            (0, _) => Some((10, true)),
+            (_, 1) => None,
+            _ => Some((20, true)),
+        });
+        assert!(asked_pending(&seen), "{end}: {seen:?}");
+        eprintln!("\nrouted: routed_park_unread_leaving verified");
+    }
+    /// A look at the running process finds a rise, so the thread is to be asked. It then takes
+    /// SIGUSR2, and thread 8 stops first. The rise from SIGUSR2 is not taken for a new one: it
+    /// does not use up the end of child 1, which has a rise of its own to explain.
+    #[test]
+    fn routed_park_signal_after_rise() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        peer_case(|b, p| {
+            let pc = readable_wait(b);
+            let used = Arc::new(AtomicU64::new(10));
+            let shown = used.clone();
+            park::TIMES.with(|t| {
+                *t.borrow_mut() = Some(Box::new(move |_| Some((shown.load(SeqCst), true))));
+            });
+            b.sessions[0].news.old.insert(tid(7, 1), 0);
+            let replies = helper(p, pc, "m7,8", "", |_, _| unreachable!());
+            b.stop(0, "T05thread:8;".into(), false).unwrap();
+            assert!(!b.sessions[0].stopped && b.sessions[0].doubted().is_none());
+            park::TAKEN.set(Some(0));
+            used.store(20, SeqCst);
+            let first = b.check_unseen(0);
+            let asked = b.sessions[0].doubted();
+            b.sessions[1].done = true;
+            park::TAKEN.set(Some(libc::SIGUSR2 as u32));
+            used.store(30, SeqCst);
+            b.sessions[0].stopped = true;
+            let second = b.check_unseen(0);
+            park::TIMES.with(|t| *t.borrow_mut() = None);
+            park::TAKEN.set(None);
+            b.sessions[0].rsp.test_close();
+            replies.join().unwrap();
+            first.and(second).unwrap();
+            assert_eq!(asked, Some(tid(7, 1)));
+            assert_eq!(b.sessions[0].doubted(), asked);
+            assert!(!b.sessions[1].news.explained);
+        });
+        eprintln!("\nrouted: routed_park_signal_after_rise verified");
+    }
+    /// The time of a held thread can no longer be read. The run ends and says so.
+    #[test]
+    fn routed_park_unread_always() {
+        let (_, end) = held_time(None, false, |stop, _, clock| {
+            clock.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            (stop == 0).then_some((10, true))
+        });
+        assert!(
+            end.contains(
+                "parked thread 7 has a CPU time that cannot be read within the limit of 5.0 s"
+            ),
+            "{end}"
+        );
+        eprintln!("\nrouted: routed_park_unread_always verified");
+    }
+    /// A held thread never comes to rest. The one limit of the search ends the run.
+    #[test]
+    fn routed_park_no_rest() {
+        let (_, end) = held_time(None, false, |_, _, clock| {
+            clock.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            Some((10, false))
+        });
+        assert!(
+            end.contains("parked thread 7 does not rest within the limit of 5.0 s"),
+            "{end}"
+        );
+        eprintln!("\nrouted: routed_park_no_rest verified");
+    }
+    /// The same while another process's interrupt is due in one second.
+    #[test]
+    fn routed_park_no_rest_wake_due() {
+        let (_, end) = held_time(Some(Duration::from_secs(1)), false, |_, _, clock| {
+            clock.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+            Some((10, false))
+        });
+        assert!(
+            end.contains("parked thread 7 does not rest within the limit of 1.0 s"),
+            "{end}"
+        );
+        eprintln!("\nrouted: routed_park_no_rest_wake_due verified");
+    }
+
+    /// A reading that comes after the one limit does not count, also when it shows the thread at
+    /// rest. The reason names the last failure before it. The limit is this look's own, or the
+    /// earlier one of another process's interrupt.
+    #[test]
+    fn routed_park_read_too_late() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // The first look fails before the limit, and the second one succeeds after it.
+        for (wake, before, after, first, reason) in [
+            (
+                Some(1),
+                900,
+                1100,
+                Some((10, false)),
+                "does not rest within the limit of 1.0 s",
+            ),
+            (
+                None,
+                4900,
+                5100,
+                Some((10, false)),
+                "does not rest within the limit of 5.0 s",
+            ),
+            (
+                Some(1),
+                900,
+                1100,
+                None,
+                "has a CPU time that cannot be read within the limit of 1.0 s",
+            ),
+        ] {
+            let (_, end) = held_time(
+                wake.map(Duration::from_secs),
+                false,
+                move |_, look, clock| {
+                    clock.store(if look == 0 { before } else { after }, SeqCst);
+                    if look == 0 {
+                        first
+                    } else {
+                        Some((10, true))
+                    }
+                },
+            );
+            assert!(end.contains(&format!("parked thread 7 {reason}")), "{end}");
+        }
+        // The first reading itself passes the limit.
+        for (wake, limit) in [(Some(1), "1.0"), (None, "5.0")] {
+            let (_, end) = held_time(wake.map(Duration::from_secs), false, |_, _, clock| {
+                clock.fetch_add(5100, SeqCst);
+                Some((10, true))
+            });
+            let reason = format!("parked thread 7 was not read within the limit of {limit} s");
+            assert!(end.contains(&reason), "{end}");
+        }
+        eprintln!("\nrouted: routed_park_read_too_late verified");
     }
 
     // ---- The read channel, driven as the interposer library drives it (no network) ----
@@ -5431,6 +8532,7 @@ pub(super) mod routed {
                     Pending {
                         terminal: None,
                         forwarded: None,
+                        keep: false,
                         thread: owner,
                         creation: None,
                         entry: 4096,
@@ -5486,10 +8588,13 @@ pub(super) mod routed {
     fn park_wait_for_test() -> park::Wait {
         park::Wait {
             child: 1,
+            wanted: 42,
             ready: false,
-            handled: false,
-            notify: false,
+            blocked: None,
             handler_sp: None,
+            inner: Some(false),
+            why: "",
+            again: false,
             exec: 0,
             call: [4096, 7, 42, 0, 0, 0],
         }

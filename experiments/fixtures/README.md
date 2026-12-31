@@ -509,11 +509,13 @@ and readback, then exits or triggers a RESETIDS refusal for forced teardown.
 `umbra-session-watch` checks for HUP and CONT with a stopped peer in the
 caller and provider groups.
 
-`umbra-test-child` gains two modes:
+`umbra-test-child` gains three modes:
 
 - `--spin <unused>` loops without a system call after `main`, so a test can
   prove the program is running, not held, by its CPU time advancing. It never
   returns; the test ends it.
+- `--signal-threads <path>` starts a second thread that makes a file call, so a test can
+  hold it there, send signals to the program and then end it (#633).
 - `--fchmodat <root>` runs `fchmodat` on a file and on a symlink to it with no
   flag, `AT_SYMLINK_NOFOLLOW` and `AT_SYMLINK_NOFOLLOW_ANY`. It records one
   `<label> rc=<rc> errno=<errno> mode=<octal>` line per case in

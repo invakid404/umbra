@@ -684,6 +684,19 @@ enum ReturnKind {
     WaitAfterSignal {
         handler_sp: Option<u64>,
     },
+    WaiterMask {
+        original: RegisterSet,
+        address: u64,
+    },
+    WaiterPending {
+        original: RegisterSet,
+        address: u64,
+    },
+    /// The same question, for a thread that can have taken a child's signal unseen.
+    WaiterUsed {
+        original: RegisterSet,
+        address: u64,
+    },
     WaiterPort {
         original: RegisterSet,
     },
@@ -692,6 +705,18 @@ enum ReturnKind {
         port: u32,
     },
     ChildAction {
+        original: RegisterSet,
+        address: u64,
+    },
+    /// Asked by the stopped thread, wherever it is, before the program's code runs after a loss.
+    LostHandler {
+        original: RegisterSet,
+        address: u64,
+        /// The resume that comes after it. `None`: the usual one.
+        then: Option<String>,
+    },
+    /// Asked at the start of the handler of a signal that interrupted a parked wait.
+    SignalAction {
         original: RegisterSet,
         address: u64,
     },
@@ -727,11 +752,15 @@ enum ReturnKind {
         scratch: Vec<u64>,
         restore: Option<[u64; 4]>,
         twin: PathBuf,
+        /// The registers at the call's entry.
+        original: RegisterSet,
     },
 }
 /// SDK `sys/wait.h` spells `WNOHANG` as mask value 1 — the least significant
 /// bit, bit index 0 — not `1 << 1`.
 const WNOHANG: u32 = libc::WNOHANG as u32;
+/// Options that also ask for stopped or continued children.
+const EXTENDED: u32 = (libc::WUNTRACED | libc::WCONTINUED) as u32;
 /// The interrupted call when #507 delivered a SIGCHLD into its window (#508).
 struct Delivered {
     /// The interrupted call is a passthrough `close`, the one kind of call
@@ -841,6 +870,8 @@ struct Pending {
     // Ordinary SIGCHLD only. This guard belongs to the original call and
     // never participates in parked-owner overlap or action selection.
     forwarded: Option<(u64, u64, u64, u64)>, // entry, gate, stopped pc, sp
+    /// The kernel drops this thread's blocked, pending `SIGCHLD` with the answer.
+    keep: bool,
     creation: Option<TraceOwnership>,
     /// The thread that trapped at `entry`, recorded when the window opened.
     ///
@@ -869,6 +900,20 @@ struct Pending {
     gate: u64,
     kind: ReturnKind,
     hardware: bool,
+}
+impl Pending {
+    /// Why no other thread can run its handler beside this call. `None`: it is an ordinary call
+    /// that nothing else belongs to. `device`: a device is being opened, and the program has a
+    /// descriptor of the platform meanwhile.
+    fn waits_for(&self, device: bool) -> Option<&'static str> {
+        if !matches!(self.kind, ReturnKind::Syscall) || self.creation.is_some() || self.hardware {
+            Some("that call starts, replaces or waits for a program")
+        } else if self.forwarded.is_some() {
+            Some(park::IN_HANDLER)
+        } else {
+            device.then_some("that call opens a device")
+        }
+    }
 }
 struct PreparedDirectories {
     message: umbra_core::SpawnDirectories,
@@ -1029,6 +1074,8 @@ struct Session {
     stopped: bool,
     done: bool,
     reaped: bool,
+    /// The `SIGCHLD` notices between this process and its parent or children.
+    news: park::News,
     /// The tracee's start time (`pbi_start_tvsec`, `pbi_start_tvusec`), read
     /// at attach while it is alive. The ordered teardown's SZOMB evidence only
     /// counts when a later lookup returns this same identity (#186).
@@ -1072,6 +1119,10 @@ struct LiveSession {
     // Only software breakpoints installed on this session's RSP connection.
     // Disabled entry sites live in Pending; inherited bytes are not ownership.
     breaks: crate::ownership::Owned<BTreeMap<u64, Breakpoint>>,
+    /// The process stopped for `exec`, and `breaks` still names the old image's breakpoints.
+    replaced: bool,
+    /// The check points on `sigwait`, once the image is installed.
+    sigwait: Option<park::SigwaitStubs>,
     /// Open return windows, keyed by the thread inside each one.
     ///
     /// **At most one is ever open, and the freeze is what makes that true** --
@@ -1079,7 +1130,9 @@ struct LiveSession {
     /// stopped, so no other thread is running to reach `return_stop` and open a
     /// second. It is a structural consequence of which threads run, not of any
     /// check. `return_stop` asserts it (see there); the assertion is a tripwire
-    /// over the freeze, not the thing that establishes it.
+    /// over the freeze, not the thing that establishes it. A thread that runs its
+    /// `SIGCHLD` handler beside an open call (see `continue_thread`) opens none: it
+    /// is held at the armed entry of its next call until the window has closed.
     ///
     /// **A map rather than a slot, for what it makes expressible rather than for
     /// what it answers.** A single slot answers "which thread owns this window"
@@ -1094,6 +1147,8 @@ struct LiveSession {
     waiting: crate::ownership::Owned<Vec<usize>>,
     // Qualified waiters have not entered the kernel. Their entry stays armed.
     parked: BTreeMap<ThreadId, park::Wait>,
+    /// A `SIGCHLD` handler call that has not reached the trampoline.
+    frame: Option<park::Frame>,
     // Only while the wake interrupt awaits a stop, never while waiting for a child.
     wake_deadline: Option<Instant>,
     /// Entry `svc` sites stopped and reported to the caller, keyed by thread.
@@ -1189,8 +1244,11 @@ impl LiveSession {
             rsp,
             twin,
             breaks: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "breaks"),
+            replaced: false,
+            sigwait: None,
             pending: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "pending"),
             parked: BTreeMap::new(),
+            frame: None,
             wake_deadline: None,
             waiting: crate::ownership::Owned::new(vec![], pid as u64, "waiting"),
             returned_syscall: None,
@@ -1529,6 +1587,7 @@ impl Session {
             birth,
             torn_down: false,
             outside: moved_parent.is_some(),
+            news: park::News::default(),
             birth_untrusted: false,
             exit_evidence: None,
             exit_report: None,
@@ -2058,7 +2117,20 @@ impl Session {
                 || self.spawn.is_some()
                 || self.script.is_some())
     }
-    fn go(&mut self, packet: &str) -> Result<()> {
+    fn go(&mut self, given: &str) -> Result<()> {
+        self.back_from_aside();
+        self.watch_sigwait()?;
+        self.send_stopped()?;
+        let first = self.before_resume(given)?;
+        let packet = first.as_deref().unwrap_or(given);
+        let before = self.before_own_code(packet)?;
+        let packet = before.as_deref().unwrap_or(packet);
+        if packet != given || !self.begins_now() {
+            self.begins_later()?;
+        }
+        // The resume itself can have lost a signal, or have opened a window.
+        self.watch_sigwait()?;
+        self.gives(packet)?;
         let (window, handler) = (self.window_open(), self.handler_open());
         let live = self.live.as_mut().unwrap();
         if handler {
@@ -2067,7 +2139,10 @@ impl Session {
         #[cfg(feature = "read-path-witness")]
         self.case_packet(packet);
         let live = self.live.as_mut().unwrap();
-        live.go(packet, window)
+        live.go(packet, window)?;
+        #[cfg(feature = "test-park-order")]
+        park::waits::then(self)?;
+        Ok(())
     }
     /// The channel of a running image whose requests can be answered now.
     fn readable_channel(&self) -> Option<&Channel> {
@@ -2081,8 +2156,28 @@ impl Session {
 
     /// Resume runnable threads when no return window is open.
     fn continue_run(&mut self) -> Result<()> {
+        if self.call_goes_on() {
+            return self.continue_absorbed();
+        }
+        if self
+            .pending
+            .keys()
+            .any(|&t| !self.beside_call(t).is_empty())
+        {
+            return self.continue_absorbed();
+        }
         if self.handler_call.is_some() {
             return self.restore_handler_owner();
+        }
+        if let Some(thread) = self.doubted().filter(|_| self.can_ask()) {
+            if !self.shows_unreported()? {
+                return self.ask_doubt(thread);
+            }
+        }
+        if self.can_ask() && !self.news.entered.is_empty() {
+            let at = self.news.entered.remove(0);
+            let regs = self.regs(at.thread)?;
+            return self.query_restart(at, regs);
         }
         let packet = if self.parked.is_empty() {
             None
@@ -2090,14 +2185,33 @@ impl Session {
             if !self.pending.is_empty() {
                 return Err(unsupported("park: return window busy"));
             }
-            if let Some((&owner, _)) = self.parked.iter().find(|(_, w)| w.notify) {
-                return self.notify_parked(owner);
+            let owed = matches!(self.news.notice, park::Notice::Due | park::Notice::Lost);
+            if owed && self.ready_waiter().is_none() {
+                if park::child_action(self.id.0.native_id as i32)? {
+                    if let Some(owner) = self.open_waiter() {
+                        return self.notify_parked(owner);
+                    }
+                    if self.news.notice == park::Notice::Due && !self.may_take() {
+                        // Every parked thread is known to block it: the kernel holds it.
+                        self.news.notice = park::Notice::None;
+                    }
+                } else {
+                    self.handler_gone()?;
+                }
             }
             if self.ready_waiter().is_some() && self.can_wake() {
                 return Ok(());
             }
-            let Some(actions) = self.sibling_actions(None)? else {
+            if let Some(thread) = self.unasked() {
+                return self.ask_doubt(thread);
+            }
+            if self.ask_at_park()? {
                 return Ok(());
+            }
+            let Some(actions) = self.run_packet(None)? else {
+                // Every thread is parked, and each one that is owed a call blocks it or runs a
+                // handler that does: leave it pending there.
+                return self.send_stopped();
             };
             Some(actions)
         };
@@ -2137,7 +2251,15 @@ impl Session {
     /// supervisor loss triggers owner-loss teardown. Safe sibling progress is
     /// the known residual tracked in #242. A bare `c` is still unsafe: it would
     /// release siblings into the unmediated window described above.
+    ///
+    /// **Siblings can run beside the call.** A thread that is owed a `SIGCHLD`
+    /// handler call is woken alone while the call is in the kernel. When it takes
+    /// the signal, the entry is armed again before it runs its handler, so its own
+    /// calls still stop there. #646 names when it has to wait instead.
     fn continue_thread(&mut self, thread: ThreadId) -> Result<()> {
+        if self.asks_first(thread)? {
+            return Ok(());
+        }
         self.returned_syscall = None;
         self.stopped = false;
         #[cfg(feature = "test-park-order")]
@@ -2147,7 +2269,10 @@ impl Session {
                 self.rsp.id, thread.0.native_id
             );
         }
-        self.go(&format!("vCont;c:{:x}", thread.0.native_id))
+        // Other threads can run their handlers beside this call: the entry is armed for them.
+        let beside = self.beside_call(thread).into_iter();
+        let beside: String = beside.map(|t| format!(";c:{:x}", t.0.native_id)).collect();
+        self.go(&format!("vCont;c:{:x}{beside}", thread.0.native_id))
     }
     /// Resume from a stop this backend absorbed without opening a transaction,
     /// leaving an open return window's freeze intact.
@@ -2165,8 +2290,9 @@ impl Session {
     /// only unparked siblings. Without parked waiters it sends a bare `c`.
     ///
     /// **`values().next()` is well-defined because at most one window is open,
-    /// and it is the freeze that makes that true.** A window freezes every
-    /// sibling, so no other thread is running to reach `return_stop` and open a
+    /// and it is the freeze that makes that true.** A window holds every
+    /// sibling except the threads that `beside_call` admits, and those stop at their
+    /// next traced entry. So no other thread reaches `return_stop` to open a
     /// second. `return_stop` asserts the property as a tripwire over that
     /// reasoning -- it does not create it, and an earlier revision of this
     /// comment credited the assertion with establishing it, which was wrong.
@@ -2179,6 +2305,21 @@ impl Session {
             Some(owner) => self.continue_thread(owner),
             None => self.continue_run(),
         }
+    }
+    /// The first step of a handler has ended. The handler runs now, before a wait that is
+    /// ready gets its answer: the wait's thread can still take a signal that the handler
+    /// sends. A look at the running process serves that wait.
+    fn run_handler(&mut self) -> Result<()> {
+        let first = self.doubted().is_none() && self.unasked().is_none();
+        if self.can_ask() && first && self.news.entered.is_empty() && self.ready_waiter().is_some()
+        {
+            if let Some(packet) = self.run_packet(None)? {
+                self.returned_syscall = None;
+                self.stopped = false;
+                return self.go(&packet);
+            }
+        }
+        self.continue_absorbed()
     }
     fn single_thread(&mut self, number: u64) -> Result<()> {
         let threads = self.rsp.request("qfThreadInfo")?;
@@ -2255,6 +2396,53 @@ impl Session {
     /// `svc` it is sitting on can run, plant the return gate at `pc + 4`, and
     /// resume that thread **alone**.
     fn return_stop(&mut self, thread: ThreadId, kind: ReturnKind) -> Result<()> {
+        let _regs = self.open_window(thread, kind)?;
+        // **The trapping thread and nothing else**, and the `z0`/`Z0` sequence
+        // above is untouched by that -- only which threads run changes. The
+        // release a few lines up un-armed the entry stub process-wide; the bare
+        // `c` that used to stand here is what let a sibling reach it unmediated.
+        // Siblings resume at the first unqualified continue after
+        // `finish_return` has re-armed the entry.
+        #[cfg(feature = "signal-witness")]
+        if !self.initial {
+            let phase = if self
+                .pending
+                .values()
+                .any(|p| matches!(p.kind, ReturnKind::Exec { .. }))
+            {
+                "exec"
+            } else {
+                "return-window"
+            };
+            self.signal_probe(phase)?;
+        }
+        #[cfg(feature = "test-park-order")]
+        if !self.parked.is_empty()
+            && park::case("mt_park_absorbed_signal")
+            && matches!(self.pending[&thread].kind, ReturnKind::Syscall)
+        {
+            // SAFETY: the session owns this stopped test task.
+            let result = unsafe { libc::kill(self.id.0.native_id as i32, libc::SIGCHLD) };
+            eprintln!("fork: forced SIGCHLD inside window result={result}");
+            assert_eq!(result, 0);
+        }
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::selected()
+            && park::test("spawn_entry")
+            && matches!(self.pending[&thread].kind, ReturnKind::PackedSpawn)
+        {
+            // arm_spawn dispatches the stop before the first continue.
+            return Ok(());
+        }
+        #[cfg(feature = "test-park-order")]
+        if park::fixture::pause(self, thread, &_regs)? {
+            return Ok(());
+        }
+        self.continue_thread(thread)
+    }
+    /// Put the thread's return gate in place of the breakpoint at which it stands. The next resume
+    /// runs this thread alone. Returns the thread's registers.
+    fn open_window(&mut self, thread: ThreadId, kind: ReturnKind) -> Result<RegisterSet> {
         // **One intercepted syscall in flight per thread, asserted where it can
         // be violated rather than left implicit.**
         //
@@ -2289,8 +2477,9 @@ impl Session {
         // establish that -- two windows on two *different* threads pass it
         // untouched, and that is exactly the state that would make the pick
         // ambiguous. What establishes it is the **freeze**: the thread resumed at
-        // the end of this function is the only one running, so nothing is left to
-        // reach `return_stop` and open a second window. The owner itself
+        // the end of this function is the only one running, except the threads that
+        // `beside_call` admits, which stop at their next traced entry. So nothing is
+        // left to reach `return_stop` and open a second window. The owner itself
         // can run a SIGCHLD handler. The stop path either refuses that
         // handler's own call before dispatching it, or first takes the
         // owner's window aside into `handler_call`, so this one stays the
@@ -2369,6 +2558,7 @@ impl Session {
             Pending {
                 terminal: None,
                 forwarded: None,
+                keep: false,
                 creation,
                 thread,
                 entry: pc,
@@ -2378,48 +2568,7 @@ impl Session {
                 hardware,
             },
         );
-        // **The trapping thread and nothing else**, and the `z0`/`Z0` sequence
-        // above is untouched by that -- only which threads run changes. The
-        // release a few lines up un-armed the entry stub process-wide; the bare
-        // `c` that used to stand here is what let a sibling reach it unmediated.
-        // Siblings resume at the first unqualified continue after
-        // `finish_return` has re-armed the entry.
-        #[cfg(feature = "signal-witness")]
-        if !self.initial {
-            let phase = if self
-                .pending
-                .values()
-                .any(|p| matches!(p.kind, ReturnKind::Exec { .. }))
-            {
-                "exec"
-            } else {
-                "return-window"
-            };
-            self.signal_probe(phase)?;
-        }
-        #[cfg(feature = "test-park-order")]
-        if !self.parked.is_empty()
-            && park::case("mt_park_absorbed_signal")
-            && matches!(self.pending[&thread].kind, ReturnKind::Syscall)
-        {
-            // SAFETY: the session owns this stopped test task.
-            let result = unsafe { libc::kill(self.id.0.native_id as i32, libc::SIGCHLD) };
-            eprintln!("fork: forced SIGCHLD inside window result={result}");
-            assert_eq!(result, 0);
-        }
-        #[cfg(feature = "test-park-order")]
-        if park::fixture::selected()
-            && park::test("spawn_entry")
-            && matches!(self.pending[&thread].kind, ReturnKind::PackedSpawn)
-        {
-            // arm_spawn dispatches the stop before the first continue.
-            return Ok(());
-        }
-        #[cfg(feature = "test-park-order")]
-        if park::fixture::pause(self, thread, &regs)? {
-            return Ok(());
-        }
-        self.continue_thread(thread)
+        Ok(regs)
     }
     fn install(&mut self) -> Result<()> {
         self.rsp.begin_setup();
@@ -2509,6 +2658,7 @@ impl Session {
                 self.breakpoint(site, false)?;
             }
         }
+        self.sigwait = Some(park::SigwaitStubs::find());
         let main = main_image_base(&self.loaded_images()?)?;
         let scan_deadline = self.rsp.request_deadline()?;
         self.install_image(main, scan_deadline, false)?;
@@ -3982,7 +4132,12 @@ impl MacosTraceBackend {
             return;
         }
         for s in &self.sessions {
-            if s.call_open() {
+            // A thread beside the handler, in a handler of its own, can wait for its request.
+            let beside = s.news.beside
+                && s.pending.is_empty()
+                && s.handler_call.is_none()
+                && s.entry.is_empty();
+            if s.call_open() && !beside {
                 continue;
             }
             let Some(channel) = s.readable_channel() else {
@@ -4937,6 +5092,9 @@ impl MacosTraceBackend {
         }
         self.sessions.push(child);
         let child_index = self.sessions.len() - 1;
+        if self.routed_group {
+            self.know_children(parent);
+        }
         #[cfg(feature = "shutdown-witness")]
         if self.sessions[parent].spawn.is_none() {
             group_receipt(pid, self.sessions[child_index].birth, self.deadline)?;
@@ -5022,17 +5180,16 @@ impl MacosTraceBackend {
                 None => return Ok(()),
             }
         }
-        // The parent's trap can overtake another child's exit report.
-        // Its SIGCHLD may be held on a sibling until after this gate.
-        if matches!(s.pending[&thread].kind, ReturnKind::WaitAfterSignal { .. })
-            && self
-                .sessions
-                .iter()
-                .any(|child| child.parent == Some(index) && !child.done && !child.reaped)
-        {
-            return Err(unsupported(
-                "park: overlapping SIGCHLD cannot be excluded at wait return",
-            ));
+        #[cfg(feature = "test-park-order")]
+        match self.sessions[index].pending[&thread].kind {
+            ReturnKind::Syscall => {
+                park::waits::hold(&mut self.sessions, index, thread, "call_return")?;
+            }
+            ReturnKind::Wait | ReturnKind::WaitAfterSignal { .. } if index == 0 => {
+                park::waits::signal("after", self.sessions[0].id.0.native_id)?;
+                park::waits::hold(&mut self.sessions, index, thread, "wait_return")?;
+            }
+            _ => {}
         }
         let pending = self.sessions[index].pending.remove(&thread).unwrap();
         let creation = pending.creation;
@@ -5045,7 +5202,9 @@ impl MacosTraceBackend {
         if let ReturnKind::Fork { restore } = &pending.kind {
             s.write(pending.gate, &restore[&pending.gate])?;
         }
-        s.install_breakpoint(pending.entry, pending.entry_breakpoint)?;
+        if !s.ends_apart() {
+            s.install_breakpoint(pending.entry, pending.entry_breakpoint)?;
+        }
         if let ReturnKind::Spawn {
             restore: Some(values),
             ..
@@ -5060,6 +5219,13 @@ impl MacosTraceBackend {
             s.set_regs(thread, &returned)?;
         }
         match pending.kind {
+            ReturnKind::LostHandler {
+                original,
+                address,
+                then,
+            } => {
+                return s.finish_lost_handler(thread, &original, address, then.as_deref(), &regs);
+            }
             ReturnKind::ChildAction { original, address } => {
                 return s.finish_child_action(thread, pending.entry, original, address, &regs);
             }
@@ -5120,6 +5286,31 @@ impl MacosTraceBackend {
                     outcome: abi::outcome(&regs)?,
                 });
             }
+            ReturnKind::WaiterMask { original, address } => {
+                let entry = pending.entry;
+                let mask = s.waiter_mask(address, &regs)?;
+                let used = self.used_up(index, thread, mask);
+                let s = &mut self.sessions[index];
+                let regs = s.finish_waiter_mask(thread, entry, original, mask, used)?;
+                let Some(regs) = regs else { return Ok(()) };
+                if s.parked.contains_key(&thread) {
+                    return s.continue_run();
+                }
+                return self.intercept(index, thread, regs);
+            }
+            ReturnKind::WaiterPending { original, address } => {
+                if !s.finish_waiter_pending(thread, &original, address, &regs)? {
+                    return s.continue_run();
+                }
+                return self.intercept(index, thread, original);
+            }
+            ReturnKind::WaiterUsed { original, address } => {
+                return s.finish_waiter_used(thread, pending.entry, original, address, &regs);
+            }
+            ReturnKind::SignalAction { original, address } => {
+                s.finish_signal_action(thread, pending.entry, &original, address, &regs)?;
+                return s.continue_run();
+            }
             ReturnKind::WaiterPort { original } => {
                 return s.signal_waiter(thread, pending.entry, original, &regs);
             }
@@ -5134,6 +5325,11 @@ impl MacosTraceBackend {
                     abi::outcome(&regs)?
                 );
                 let outcome = abi::outcome(&regs)?;
+                s.news.begun.remove(&thread);
+                s.goes_on(thread, &regs)?;
+                if !matches!(s.news.notice, park::Notice::Due | park::Notice::Lost) {
+                    s.news.resumed.remove(&thread);
+                }
                 // Check the kernel answer before recording a reap or resuming the parent.
                 if let Some((pid, addr, ref end)) = pending.terminal {
                     #[cfg(feature = "test-park-order")]
@@ -5196,6 +5392,14 @@ impl MacosTraceBackend {
                                 eprintln!("routed: terminal reap");
                             }
                             child.reaped = true;
+                        }
+                    }
+                    if self.routed_group {
+                        self.refresh_waits(index)?;
+                        // The kernel drops a signal that was sent again, too.
+                        let again = self.sessions[index].sent_again(thread);
+                        if (pending.keep || again) && return_value != 0 {
+                            self.sessions[index].keep_pending(thread)?;
                         }
                     }
                 }
@@ -5397,17 +5601,9 @@ impl MacosTraceBackend {
             }
             Some(abi::Delivery::Wait) => {
                 let wanted = get(&regs, 0)? as i32;
-                let children = self
-                    .sessions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| {
-                        s.parent == Some(index)
-                            && !s.reaped
-                            && (wanted <= 0 || s.id.0.native_id == wanted as u64)
-                    })
-                    .map(|(i, _)| i)
-                    .collect::<Vec<_>>();
+                let asked = self.sessions[index].news.asked.take();
+                let asked = asked.filter(|a| a.thread == thread);
+                let children = self.waitable(index, wanted);
                 let options = get(&regs, 2)?;
                 #[cfg(feature = "test-park-order")]
                 if park::fixture::selected() {
@@ -5511,6 +5707,20 @@ impl MacosTraceBackend {
                 // cannot report a new child's stop or continuation in this window.
                 let mut terminal = None;
                 let mut options = options;
+                // A plain poll for a child that has ended is answered once its report
+                // is in: the kernel would answer for it now.
+                if self.routed_group && !ready && options as u32 == WNOHANG {
+                    let held = (wanted > 0 || wanted == -1) && self.report_due(&children)?;
+                    ready = children.iter().any(|&i| self.sessions[i].done);
+                    if held {
+                        #[cfg(feature = "test-park-order")]
+                        park::waits::polled("held");
+                        let s = &mut self.sessions[index];
+                        s.waiting =
+                            crate::ownership::Owned::new(children, s.id.0.native_id, "waiting");
+                        return Ok(());
+                    }
+                }
                 if terminal_case(self.routed_group, wanted, options, children.len()) {
                     let owner = &self.sessions[index];
                     #[cfg(feature = "test-park-order")]
@@ -5580,10 +5790,14 @@ impl MacosTraceBackend {
                         let deferred = (i == 1).then(|| park::fixture::EXIT.take()).flatten();
                         #[cfg(not(feature = "test-park-order"))]
                         let deferred = None;
+                        #[cfg(feature = "test-park-order")]
+                        rsp::HOLD_EXIT.set(park::waits::hides(i));
                         let report = match deferred {
                             Some(reply) => Some(reply),
                             None => child.rsp.poll_exit()?,
                         };
+                        #[cfg(feature = "test-park-order")]
+                        rsp::HOLD_EXIT.set(false);
                         if let Some(reply) = report {
                             self.stop(i, reply, false)?;
                             ready = true;
@@ -5604,7 +5818,7 @@ impl MacosTraceBackend {
                 #[cfg(all(test, feature = "test-park-order"))]
                 if self.routed_group && s.parked.contains_key(&thread) {
                     assert_eq!(children, vec![1]);
-                    assert_eq!(s.parked[&thread].child, 1);
+                    assert_eq!(s.parked[&thread].wanted, wanted);
                     assert_eq!(ready, s.parked[&thread].ready);
                     eprintln!("routed: wrong dispatch case={:?} owner={} child={wanted} ready={ready} pending={} plan={}",std::thread::current().name(),thread.0.native_id,s.pending.len(),if matches!(plan,WaitPlan::Park){"Park"}else{"Native"});
                     panic!("saved owner re-entered wait dispatch");
@@ -5616,14 +5830,30 @@ impl MacosTraceBackend {
                 }
                 match plan {
                     WaitPlan::Unsupported => {
+                        if self.routed_group {
+                            let why = if options as u32 & EXTENDED != 0 {
+                                "a supervised child's stop or continue is not recorded"
+                            } else if options as u32 & !WNOHANG != 0 {
+                                "the options are not known"
+                            } else {
+                                "a child can change its process group unseen"
+                            };
+                            return Err(unsupported(format!(
+                                "wait process-group/stopped/continued selection: {why} (pid={}, options={})",
+                                if wanted < -1 { "group" } else if wanted > 0 { "child" } else if wanted == 0 { "0" } else { "-1" },
+                                options as u32
+                            )));
+                        }
                         return Err(unsupported(
                             "wait process-group/stopped/continued selection",
-                        ))
+                        ));
                     }
                     // Success zero with the carry flag cleared, past the svc,
                     // leaving status/rusage and every child's reaped state
                     // exactly as the tracee left them.
                     WaitPlan::Poll => {
+                        #[cfg(feature = "test-park-order")]
+                        park::waits::polled("zero");
                         set(&mut regs, 0, 0)?;
                         let flags = get(&regs, CPSR)?;
                         set(&mut regs, CPSR, flags & !(1 << 29))?;
@@ -5652,11 +5882,11 @@ impl MacosTraceBackend {
                             );
                         }
                         if park::admits(self.local_development, number, wanted, get(&regs, 2)?) {
-                            return s.park_wait(thread, &children, &regs);
+                            return s.park_wait(thread, wanted, &children, &regs);
                         }
-                        if park::admits(self.routed_group, number, wanted, get(&regs, 2)?) {
+                        if park::admits_routed(self.routed_group, number, wanted, options) {
                             if s.routed_siblings(thread)? {
-                                return s.park_wait(thread, &children, &regs);
+                                return s.park_wait(thread, wanted, &children, &regs);
                             }
                         } else {
                             s.single_thread(number)?;
@@ -5674,15 +5904,23 @@ impl MacosTraceBackend {
                         }
                     }
                     WaitPlan::Native => {
-                        if self.routed_group && ready {
-                            let completion = children.iter().find(|&&child| {
-                                s.parked
-                                    .values()
-                                    .any(|w| w.child == child && w.ready && !w.handled)
-                            });
-                            if let Some(&child) = completion {
-                                return s.complete_child(thread, child);
-                            }
+                        #[cfg(feature = "test-park-order")]
+                        if ready && index == 0 {
+                            park::waits::before(s)?;
+                        }
+                        if self.routed_group
+                            && ready
+                            && terminal.is_none()
+                            && asked.is_none()
+                            // A wait that starts again still gives an owed call first, and so
+                            // does one beside another waiting thread's SIGCHLD handler.
+                            && (s.ready_waiter().is_some()
+                                || s.handler_thread().is_some()
+                                || s.news.begun.contains(&thread)
+                                || s.news.resumed.contains(&thread))
+                            && s.complete_child(thread)?
+                        {
+                            return Ok(());
                         }
                         // The notice goes while the owner is still stopped, so it
                         // is pending when `return_stop` first resumes the wait.
@@ -5694,7 +5932,22 @@ impl MacosTraceBackend {
                                 0
                             );
                         }
+                        let mut keep = false;
+                        if self.routed_group && ready && terminal.is_none() {
+                            self.see_ends(index)?;
+                            if self.drops_pending(index)? {
+                                let Some(pending) = asked.and_then(|a| a.pending) else {
+                                    return self.sessions[index].query_pending(thread, pc, regs);
+                                };
+                                keep = pending;
+                            }
+                        }
+                        let s = &mut self.sessions[index];
                         s.return_stop(thread, ReturnKind::Wait)?;
+                        s.pending
+                            .get_mut(&thread)
+                            .expect("wait return stop installed")
+                            .keep = keep;
                         if terminal.is_some() {
                             s.pending
                                 .get_mut(&thread)
@@ -5749,6 +6002,7 @@ impl MacosTraceBackend {
             return self.capture_spawn(index, thread, regs, twin, argv, deadline);
         }
         let ordinary = number != 244 && argv.is_none() && self.routed_group;
+        let original = regs.clone();
         let s = &mut self.sessions[index];
         let data = if ordinary {
             let lib = &self
@@ -5815,12 +6069,16 @@ impl MacosTraceBackend {
                 script::check_time(deadline)?;
             }
             s.set_regs(thread, &regs)?;
+            #[cfg(feature = "test-park-order")]
+            park::waits::hold(&mut self.sessions, index, thread, "exec")?;
+            let s = &mut self.sessions[index];
             s.return_stop(
                 thread,
                 ReturnKind::Exec {
                     twin,
                     restore,
                     scratch,
+                    original,
                 },
             )?;
         }
@@ -5848,10 +6106,13 @@ impl MacosTraceBackend {
             let status =
                 rsp::number(reply.get(1..3).ok_or_else(|| error("exit", "bad packet"))?)? as i32;
             let s = &mut self.sessions[index];
+            let owed = s.owed_at("the program ended");
             s.signals.invalidate();
             s.parked.clear();
+            s.news.entered.clear();
             s.wake_deadline = None;
             s.done = true;
+            s.news.closed = Some(crate::clock::now());
             s.device = None;
             s.stopped = false;
             s.exit_report = Some(reply.clone());
@@ -5907,41 +6168,12 @@ impl MacosTraceBackend {
                 s.retirement = Some(crate::retirement::Retirement::new(crate::clock::now()));
             }
             if let Some(parent) = s.parent {
-                let parent = &mut self.sessions[parent];
-                if !parent.done {
-                    let mut selected = false;
-                    for wait in parent.parked.values_mut().filter(|w| w.child == index) {
-                        wait.ready = true;
-                        selected = true;
-                    }
-                    if self.routed_group && parent.in_child_handler() {
-                        return Err(unsupported(
-                            "park: overlapping SIGCHLD: child exited during handler",
-                        ));
-                    }
-                    // With every thread parked there is no resume packet to
-                    // produce a signal stop. Use the recorded exit instead.
-                    if self.routed_group
-                        && !selected
-                        && parent.stopped
-                        && !parent.parked.is_empty()
-                        && parent.can_wake()
-                        && {
-                            #[cfg(feature = "test-park-order")]
-                            if park::case("park-resume") {
-                                eprintln!("routed: resume {} probe", parent.rsp.id);
-                            }
-                            parent.sibling_actions(None)?.is_none()
-                        }
-                        && park::child_action(parent.id.0.native_id as i32)?
-                    {
-                        let owner = *parent.parked.keys().next().unwrap();
-                        parent.notify_parked(owner)?;
-                    }
+                if !self.sessions[parent].done {
+                    self.child_ended(index)?;
                 }
             }
             self.service_retirements();
-            return Ok(());
+            return owed;
         }
         if !reply.starts_with('T') {
             return Err(error("stop", reply));
@@ -5990,8 +6222,22 @@ impl MacosTraceBackend {
                 .ok_or_else(|| error("stop", "no thread"))?,
         )?;
         let s = &mut self.sessions[index];
+        let thread = tid(thread, s.id.0.generation);
+        // The last resume is in effect: this reply answers it.
+        let answered = self.routed_group && s.stopped_by(thread, stopped_signal)?;
         s.stopped = true;
-        s.thread = tid(thread, s.id.0.generation);
+        s.thread = thread;
+        s.replaced |= fields.get("reason") == Some(&"exec");
+        // Before anything looks at the threads. An `exec` has replaced them.
+        let began = match s.replaced {
+            true => None,
+            false => s.sigwait_began(thread, stopped_signal)?,
+        };
+        let back = began.as_ref().is_some_and(|b| b.back);
+        if self.routed_group {
+            self.check_unseen(index)?;
+        }
+        let s = &mut self.sessions[index];
         // The thread this stop is about, bound once. `Session::thread` is still
         // assigned above -- `thread_index` falls back to it for a thread that
         // holds no slot, and the `Exec` event reports it -- but every decision
@@ -6038,6 +6284,9 @@ impl MacosTraceBackend {
             s.entry.clear();
             s.returned_syscall = None;
             s.parked.clear();
+            s.owed_at("an exec came")?;
+            s.forget();
+            s.frame = None;
             s.wake_deadline = None;
             #[cfg(feature = "read-path-witness")]
             s.case_channel_ends(index);
@@ -6075,13 +6324,15 @@ impl MacosTraceBackend {
             // single z0 that retires an entry site would decrement without
             // restoring the instruction and the tracee would re-trap forever.
             // Release every address this session still owns first.
-            for address in s.breaks.keys().copied().collect::<Vec<_>>() {
+            let watched = s.sigwait.take().map_or(vec![], |w| w.armed());
+            for address in s.breaks.keys().copied().chain(watched).collect::<Vec<_>>() {
                 // The new image need not map an address the old one did. A
                 // refused release is not fatal: it means the registration is
                 // already gone, which is the state being asked for.
                 let _ = s.rsp.request(&format!("z0,{address:x},4"))?;
             }
             s.breaks.clear();
+            s.replaced = false;
             // **Before `install`, and that order is forced.** `twin` was set
             // from the pending candidate a few lines above, at the first moment
             // the exec is known to have happened; this is the stop where that
@@ -6098,21 +6349,48 @@ impl MacosTraceBackend {
                 thread: s.thread,
                 exec_generation: s.exec_generation,
             });
+            if self.routed_group {
+                // The new image starts with no handler, so an end before the exec
+                // needs no call. A child that still runs is followed as before.
+                self.told_all(index)?;
+                self.sessions[index].news.caught = false;
+            }
             return Ok(());
         }
         // A stop the handler is told was interrupted keeps nothing, even when the
         // client has already cleared its own interrupt flag.
-        if !interrupted {
+        if !interrupted && !back {
             keep_stop_registers(s, self.routed_group, &reply, thread);
         }
-        let regs = s.regs_at_stop(thread, false)?;
+        let mut regs = s.regs_at_stop(thread, false)?;
         // Set aside: only a plain call entry gets these back (`intercept`).
         let stop_kept = s.live.as_mut().and_then(|l| {
             let writes = l.rsp.non_read_writes;
             l.rsp.stop_registers.take().map(|kept| (kept, writes))
         });
-        let pc = get(&regs, PC)?;
+        let mut pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
+        if self.routed_group {
+            s.leave_wait()?;
+        }
+        if let Some(began) = began {
+            if began.took {
+                self.told_all(index)?;
+                self.sessions[index].sigwait_took();
+            }
+            let s = &mut self.sessions[index];
+            if began.over {
+                return match began.asked {
+                    Some(why) => s.sigwait_stays(thread, why),
+                    None => s.continue_absorbed(),
+                };
+            }
+        }
+        let s = &mut self.sessions[index];
+        #[cfg(feature = "test-park-order")]
+        if index == 0 && signal == libc::SIGTRAP {
+            park::waits::during(s, thread)?;
+        }
         #[cfg(feature = "test-park-order")]
         if signal == libc::SIGTRAP
             && s.pending.get(&thread).is_some_and(|p| {
@@ -6140,18 +6418,124 @@ impl MacosTraceBackend {
         } else {
             signal
         };
-        if signal == libc::SIGCHLD {
-            // The process signal can stop a sibling while the owner runs
-            // the handler, including at the owner's return gate.
-            if self.routed_group && s.in_child_handler() {
-                return Err(unsupported("park: overlapping SIGCHLD during handler"));
+        if s.news.stepped.take() == Some(thread)
+            && signal == libc::SIGTRAP
+            && s.frame.is_none()
+            && !s.breaks.contains_key(&pc)
+        {
+            // Its handler begins with the next resume that runs it.
+            return s.continue_absorbed();
+        }
+        if let Some(frame) = s.frame.take() {
+            if let Some(at) = frame.ends {
+                let own = thread == at.thread;
+                let begun = if own {
+                    regs.clone()
+                } else {
+                    s.regs(at.thread)?
+                };
+                if own && signal == at.signal && get(&begun, PC)? == at.entry {
+                    // The resume came before the helper had the signal. This is its stop.
+                    let packet = s.interrupt_packet(at)?;
+                    let packet =
+                        packet.ok_or_else(|| unsupported("park: signal action changed"))?;
+                    s.returned_syscall = None;
+                    s.stopped = false;
+                    return s.go(&packet);
+                }
+                // The step's own end, or this platform's late interrupt, or a signal that
+                // another thread took meanwhile: an ordinary one of a parked thread, or
+                // `SIGCHLD`, which every thread can have pending. That one has its own path.
+                let parked = park::parked_signal(signal) && s.parked.contains_key(&thread);
+                let other = !own && (parked || signal == libc::SIGCHLD);
+                let step = own && matches!(signal, libc::SIGTRAP | libc::SIGCHLD);
+                if !in_signal_trampoline(get(&begun, PC)?)
+                    || !(step || other || signal == libc::SIGSTOP)
+                {
+                    return Err(unsupported(format!(
+                        "park: another stop before an interrupted wait's answer is known: signal={signal}"
+                    )));
+                }
+                if at.signal == libc::SIGCHLD {
+                    self.handler_begins(index, at.thread, &begun)?;
+                } else {
+                    self.sessions[index].wipes(&begun)?;
+                }
+                let s = &mut self.sessions[index];
+                s.handler_starts(at.thread, &begun, false)?;
+                if own && signal == libc::SIGCHLD {
+                    s.owe(thread)?;
+                }
+                if !other {
+                    return s.handler_entered(at, begun);
+                }
+                s.news.entered.push(at);
+            } else {
+                let own = thread == frame.thread;
+                // Another thread's stop can come first. The call has then begun or is
+                // about to: its signal was given with the resume.
+                let at = if own {
+                    regs.clone()
+                } else {
+                    s.regs(frame.thread)?
+                };
+                if in_signal_trampoline(get(&at, PC)?) {
+                    self.handler_begins(index, frame.thread, &at)?;
+                    self.sessions[index].handler_starts(frame.thread, &at, false)?;
+                } else if own && signal == libc::SIGTRAP {
+                    return Err(unsupported(
+                        "park: SIGCHLD delivery ended outside a handler call",
+                    ));
+                } else {
+                    // Another signal came first. The call is still on its way, and its
+                    // start tells the program of the ends.
+                    self.sessions[index].news.on_its_way(frame.thread);
+                }
+                if own && signal == libc::SIGTRAP {
+                    return self.sessions[index].run_handler();
+                }
             }
+        }
+        if self.routed_group && signal == libc::SIGTRAP && self.sessions[index].at_sigwait(pc) {
+            return self.sessions[index].sigwait_comes(thread, regs);
+        }
+        if self.routed_group && signal == libc::SIGCHLD && self.sessions[index].in_sigwait(&regs)? {
+            // sigwait returns with this signal, whatever answers the stop.
+            let lost = self.sessions[index].sigwait_takes(thread)?;
+            self.told_all(index)?;
+            let news = &mut self.sessions[index].news;
+            match lost {
+                true => news.taken_by_sigwait(thread),
+                false => news.called(thread, park::Notice::None),
+            }
+            news.details_over();
+            self.sessions[index].news.taken = true;
+        }
+        let s = &mut self.sessions[index];
+        if signal == libc::SIGCHLD {
+            // The thread took it while it was asked whether it blocks it, so it does
+            // not. Drop the question: the call comes before the wait, as natively.
+            if let Some(original) = s.drop_question(thread, signal, false)? {
+                pc = get(&original, PC)?;
+                regs = original;
+            }
+            // A stop in the thread's own window comes first, also while another thread's
+            // handler is open: the SIGCHLD that this platform sent is the call itself.
             if s.pending.get(&thread).is_some_and(|p| {
                 matches!(
                     p.kind,
-                    ReturnKind::ChildAction { .. } | ReturnKind::WaiterPort { .. }
+                    ReturnKind::ChildAction { .. }
+                        | ReturnKind::LostHandler { .. }
+                        | ReturnKind::SignalAction { .. }
+                        | ReturnKind::WaiterMask { .. }
+                        | ReturnKind::WaiterPending { .. }
+                        | ReturnKind::WaiterUsed { .. }
+                        | ReturnKind::WaiterPort { .. }
                 ) || (matches!(p.kind, ReturnKind::AwaitChildSignal { .. }) && pc == p.entry)
             }) {
+                if self.routed_group {
+                    s.owe(thread)?;
+                }
                 return s.continue_thread(thread);
             }
             if let Some(Pending {
@@ -6168,13 +6552,12 @@ impl MacosTraceBackend {
                 {
                     return Err(unsupported("park: unexpected SIGCHLD during delivery"));
                 }
-                // SAFETY: release exactly the send right acquired in this
-                // stopped task by the waiter's thread_self_trap.
-                if unsafe { mach2::mach_port::mach_port_deallocate(s.task.0, *port) } != 0 {
-                    return Err(unsupported("park: could not release waiter port"));
-                }
+                s.release_port(*port)?;
                 let wait = original.clone();
                 s.set_regs(thread, &wait)?;
+                if self.routed_group && !s.parked.contains_key(&thread) {
+                    s.park_again(thread, &wait)?;
+                }
                 if s.parked.contains_key(&thread) {
                     // Return to the armed entry after the handler, without
                     // executing wait4 while the sibling is held. ARM64 x31 is SP.
@@ -6186,11 +6569,53 @@ impl MacosTraceBackend {
                         handler_sp: Some(get(&wait, 31)?),
                     };
                 }
-                s.returned_syscall = None;
-                s.stopped = false;
                 #[cfg(feature = "read-path-witness")]
                 s.case_handler_runs(index);
-                return s.go(&format!("vCont;C14:{:x}", thread.0.native_id));
+                let packet = if self.routed_group {
+                    s.child_packet(thread)?
+                } else {
+                    format!("vCont;C14:{:x}", thread.0.native_id)
+                };
+                s.returned_syscall = None;
+                s.stopped = false;
+                return s.go(&packet);
+            }
+            // Another thread's call can take long. The handler runs beside it, as natively.
+            if self.routed_group && s.runs_beside(thread)? {
+                let packet = s.child_packet(thread)?;
+                s.returned_syscall = None;
+                s.stopped = false;
+                return s.go(&packet);
+            }
+            // While a waiting thread runs its handler, each thread that runs takes its own
+            // call now: the kernel gave the signal to one that does not block it. That is
+            // the handler's thread too. A held one, or any during a return window, has to
+            // wait. With an interrupt on its way the helper would give the signal twice.
+            if self.routed_group && s.in_child_handler() {
+                if s.pending.is_empty() && !s.news.woken && !s.held_at_wait(thread) {
+                    let packet = s.child_packet(thread)?;
+                    s.returned_syscall = None;
+                    s.stopped = false;
+                    return s.go(&packet);
+                }
+                s.owe(thread)?;
+                return s.continue_absorbed();
+            }
+            // The kernel chose a thread that can run the handler, so its call comes
+            // now, beside its running siblings. A parked thread may block the signal,
+            // also one whose wait is ready, and could not make the call in its place.
+            // With an interrupt on its way the helper would give the signal twice.
+            if self.routed_group
+                && !s.news.woken
+                && !s.parked.is_empty()
+                && !s.parked.contains_key(&thread)
+                && s.pending.is_empty()
+                && park::child_action(s.id.0.native_id as i32)?
+            {
+                let packet = s.child_packet(thread)?;
+                s.returned_syscall = None;
+                s.stopped = false;
+                return s.go(&packet);
             }
             // Before the selected child exits, a SIGCHLD on any thread
             // belongs to another child. Defer delivery across a disarmed
@@ -6206,9 +6631,43 @@ impl MacosTraceBackend {
                     !s.pending.is_empty()
                 );
                 if park::child_action(s.id.0.native_id as i32)? {
-                    s.parked.values_mut().next().unwrap().notify = true;
+                    s.owe(thread)?;
                 }
                 return s.continue_absorbed();
+            }
+        }
+        // Any other signal also comes before the wait whose thread was asked.
+        let mut asked = false;
+        if park::parked_signal(signal) {
+            let held = s
+                .parked
+                .get(&thread)
+                .is_some_and(|w| w.handler_sp.is_none());
+            // With an interrupt on its way the helper would give the signal twice.
+            let raced = interrupted || self.routed_group && held && s.news.woken;
+            let open = !raced && !s.torn_down && !s.signals.closed() && s.handler_call.is_none();
+            if raced && held && !interrupted {
+                return Err(unsupported(format!(
+                    "ambiguous-interrupt-signal: signal={signal} stop={reply}"
+                )));
+            }
+            if let Some(original) = s.drop_question(thread, signal, false)? {
+                pc = get(&original, PC)?;
+                regs = original;
+                asked = true;
+                if !deliverable_signal(signal) {
+                    let packet = match s.news.interrupted.take() {
+                        Some(at) => s.interrupt_packet(at)?,
+                        None => None,
+                    };
+                    if let Some(packet) = packet {
+                        s.returned_syscall = None;
+                        s.stopped = false;
+                        return s.go(&packet);
+                    }
+                }
+            } else if self.routed_group && held && open && !s.pending.contains_key(&thread) {
+                return s.signal_parked(thread, signal, &regs);
             }
         }
         // While a handler call is set aside, only its own traps run: a
@@ -6279,7 +6738,9 @@ impl MacosTraceBackend {
                 Some("signal-exec-transition")
             } else if !s.pending.is_empty() && !gate_child {
                 Some("signal-during-return-window")
-            } else if (s.breaks.contains_key(&pc) && !forward_child) || !s.entry.is_empty() {
+            } else if (s.breaks.contains_key(&pc) && !forward_child && !asked)
+                || !s.entry.is_empty()
+            {
                 Some("signal-at-syscall-entry")
             } else if (s.spawn.is_some()
                 && !(gate_child && matches!(s.pending[&thread].kind, ReturnKind::PackedSpawn)))
@@ -6317,6 +6778,10 @@ impl MacosTraceBackend {
                     s.delivered = Some(Delivered::read(&regs)?);
                 }
             }
+            if self.routed_group {
+                // Its handler, if there is one, has not begun yet.
+                s.handler_starts(thread, &regs, true)?;
+            }
             let token = s.signals.issue(s.id, thread, s.exec_generation, signal)?;
             self.events.push_back(TraceEvent::Signal {
                 task: s.id,
@@ -6329,6 +6794,9 @@ impl MacosTraceBackend {
         if signal == libc::SIGTRAP {
             if s.handler_call.as_ref().is_some_and(|c| c.stepping) {
                 return s.finish_handler_step(thread, pc);
+            }
+            if s.waits_beside(thread, pc) {
+                return s.continue_absorbed();
             }
             // The delivered handler's own call takes the window aside and is
             // then dispatched below as an ordinary traced entry (#508).
@@ -6414,6 +6882,9 @@ impl MacosTraceBackend {
                 if TRANSIENT_SIGNALS.contains(&signal) {
                     #[cfg(feature = "test-park-order")]
                     eprintln!("fork: gate absorbed {signal} pending={}", s.pending.len());
+                    if self.routed_group && signal == libc::SIGCHLD {
+                        s.owe(thread)?;
+                    }
                     s.continue_absorbed()?;
                     return Ok(());
                 }
@@ -6431,17 +6902,78 @@ impl MacosTraceBackend {
         // again would either insert a duplicate or start a second kernel wait.
         if self.routed_group && s.parked.contains_key(&thread) {
             if let Some(sp) = s.parked[&thread].handler_sp {
-                if signal != libc::SIGTRAP || get(&regs, 31)? != sp {
-                    return Err(unsupported("park: traced call during SIGCHLD handler"));
+                if signal != libc::SIGTRAP {
+                    // Not the handler's return: any other stop of a running thread.
+                    if TRANSIENT_SIGNALS.contains(&signal)
+                        || (interrupted && signal == libc::SIGINT)
+                    {
+                        return s.continue_absorbed();
+                    }
+                    return Err(error(
+                        "tracee stop",
+                        format!("fatal signal/exception: {reply}"),
+                    ));
+                }
+                if get(&regs, 31)? != sp || s.validate_park(thread, &regs).is_err() {
+                    if s.in_handler(thread, &regs)? != park::Seen::Over
+                        || !s.breaks.contains_key(&pc)
+                    {
+                        return Err(unsupported("park: traced call during SIGCHLD handler"));
+                    }
+                    // The handler did not return: a long jump left it, and the wait with it.
+                    s.wait_left(thread);
+                    return self.intercept(index, thread, regs);
                 }
                 s.parked.get_mut(&thread).unwrap().handler_sp = None;
-            } else if signal != libc::SIGCHLD && !(interrupted && signal == libc::SIGSTOP) {
+                let ask = s.handler_ended(thread, &regs)?;
+                if s.parked[&thread].again {
+                    // The children can have changed meanwhile: look at the wait anew.
+                    s.validate_park(thread, &regs)?;
+                    s.parked.remove(&thread);
+                    // Only a call that is known to be lost comes before the answer, or one that
+                    // was sent during the handler. For any other the kernel can still hold the
+                    // signal, and gives it by itself.
+                    if s.news.notice != park::Notice::Lost && !ask {
+                        s.news.asked = Some(park::Asked {
+                            thread,
+                            pending: None,
+                        });
+                    }
+                    return self.intercept(index, thread, regs);
+                }
+            } else if signal != libc::SIGCHLD
+                // The interrupt's stop can come after another one, which had its mark.
+                && !(signal == libc::SIGSTOP && (interrupted || answered))
+            {
                 return Err(unsupported(format!("park: unexpected owner stop {signal}")));
             }
+            let s = &mut self.sessions[index];
             s.validate_park(thread, &regs)?;
+            // Its wait is ready and normally gives the call before the answer. This stop
+            // is answered with no signal, so the call is owed also if the wait ends first.
+            if signal == libc::SIGCHLD {
+                s.owe(thread)?;
+            }
             return s.continue_absorbed();
         }
-        if s.breaks.contains_key(&pc) {
+        // Another thread can stand at an armed entry when it stops with a signal during a return
+        // window. That is no call of its own: the signal is absorbed below.
+        let beside =
+            signal != libc::SIGTRAP && !s.pending.is_empty() && !s.pending.contains_key(&thread);
+        let calls = signal == libc::SIGTRAP && s.breaks.contains_key(&pc);
+        s.begins_again(thread, pc)?;
+        #[cfg(feature = "test-park-order")]
+        if calls && index == 0 {
+            park::waits::at_call(s, &regs)?;
+        }
+        if self.routed_group && calls && s.call_waits(thread)? {
+            // It stays at its armed entry and traps there again.
+            return s.continue_absorbed();
+        }
+        if self.routed_group && calls && s.exec_waits(thread, &regs)? {
+            return s.continue_absorbed();
+        }
+        if s.breaks.contains_key(&pc) && !beside {
             // The wait's own gate was handled above. A handler entering
             // another stub would replace the wait's saved breakpoint and
             // gate, even for an ordinary close. Refuse before dispatch.
@@ -6460,6 +6992,9 @@ impl MacosTraceBackend {
                     s.continue_thread(thread)?;
                     return Ok(());
                 }
+            }
+            if self.routed_group {
+                self.sessions[index].goes_on(thread, &regs)?;
             }
             if let Some(live) = self.sessions[index].live.as_mut() {
                 live.rsp.set_aside = stop_kept;
@@ -6485,6 +7020,9 @@ impl MacosTraceBackend {
             // for an eligible wake, or resumes just the runnable siblings.
             #[cfg(feature = "test-park-order")]
             eprintln!("fork: absorbed {signal} pending={}", s.pending.len());
+            if self.routed_group && signal == libc::SIGCHLD {
+                s.owe(thread)?;
+            }
             s.continue_absorbed()?;
             return Ok(());
         }
@@ -7184,6 +7722,28 @@ enum TeardownReply {
     Exit,
     Other,
 }
+/// The thread that a stop reply names.
+fn stop_thread(packet: &str) -> Option<u64> {
+    let fields = rsp::fields(packet.get(3..)?);
+    let thread = fields.get("thread")?.rsplit('.').next()?;
+    u64::from_str_radix(thread.trim_start_matches('p'), 16).ok()
+}
+
+/// The helper did not do what a resume asked for, or does not know it: nothing ran.
+fn resume_refused(packet: &str) -> bool {
+    packet.is_empty() || packet.starts_with('E')
+}
+
+fn stopped_for_exec(packet: &str) -> bool {
+    packet
+        .get(3..)
+        .is_some_and(|p| rsp::fields(p).get("reason") == Some(&"exec"))
+}
+
+/// The arm64 instruction of a software breakpoint, and the bits of its number.
+const BRK: u32 = 0xd420_0000;
+const BRK_NUMBER: u32 = 0x001f_ffe0;
+
 fn teardown_reply(packet: &str, pid: i32) -> std::result::Result<TeardownReply, &'static str> {
     let bytes = packet.as_bytes();
     if !matches!(bytes.first(), Some(b'T' | b'S' | b'W' | b'X')) {
@@ -7471,6 +8031,98 @@ impl Session {
         barrier_decision(self.exit_report.as_deref(), self.birth, &found)
     }
 
+    /// Take the signals off that wait for the thread at its stop, before `k` (#633).
+    ///
+    /// debugserver starts `k` with a resume and a `SIGSTOP`. A signal that waits for the
+    /// stopped thread comes in between, and the program then stays held. This is normal
+    /// for a parent: its children end first, and their `SIGCHLD` comes to it.
+    ///
+    /// The thread goes to one of this session's own breakpoints and continues alone. It
+    /// reports one waiting signal, or it meets the breakpoint, so it runs no instruction
+    /// of the program. At the breakpoint no signal waits for it any more. A signal that
+    /// comes after that can still hold the program.
+    ///
+    /// The breakpoint must be in the memory of the image that is there now. After an `exec`
+    /// the table can still name those of the image before, where the thread would run on.
+    ///
+    /// Until a resume has taken effect the program stays held and can take the end request. So
+    /// it can after a refused resume, and after a stop of which the rest cannot be read.
+    /// Another packet is no answer to the resume. `Other` means that no answer came until the
+    /// limit: the program may run, and must be interrupted.
+    fn take_waiting_signals(
+        &mut self,
+        thread: u64,
+        deadline: Instant,
+        steps: &mut Vec<TeardownStep>,
+    ) -> std::result::Result<TeardownReply, String> {
+        let pid = self.id.0.native_id as i32;
+        let still = TeardownReply::Stop(0x05);
+        // The breakpoints are still those of the image before. Or an earlier request has no
+        // answer yet: it could be taken for the one to the register write, and the thread would
+        // then go on at its old place.
+        if self.replaced || self.rsp.answer_due() {
+            return Ok(still);
+        }
+        // Before the setup has read the register list, no register can be written.
+        let planted = |address: &u64| {
+            let mut word = [0; 4];
+            let there = self.task.read(*address, &mut word).is_ok();
+            there && u32::from_le_bytes(word) & !BRK_NUMBER == BRK
+        };
+        let stop = self.breaks.keys().copied().find(planted);
+        let (Some(stop), Some((_, size))) = (stop, self.registers.get(PC).copied()) else {
+            return Ok(still);
+        };
+        let place = rsp::hex(&stop.to_le_bytes()[..size]);
+        let mut request = format!("P{PC:x}={place};thread:{thread:x};");
+        // Set while the last request still waits for its answer.
+        let mut sent = false;
+        loop {
+            // A part of a request that went out stops the end request too, and is reported there.
+            if !std::mem::take(&mut sent) && self.rsp.teardown_send(&request, deadline).is_err() {
+                return Ok(still);
+            }
+            let resumed = !request.starts_with('P');
+            let packet = loop {
+                let left = deadline.saturating_duration_since(crate::clock::now());
+                match self.rsp.teardown_read(left.min(Duration::from_millis(5))) {
+                    rsp::TeardownRead::Packet(packet) => break packet,
+                    rsp::TeardownRead::Closed(why) => {
+                        steps.push(TeardownStep::ConnectionClosed(why.clone()));
+                        return Err(format!("RSP closed before k: {why}"));
+                    }
+                    rsp::TeardownRead::Quiet if left.is_zero() && resumed => {
+                        return Ok(TeardownReply::Other)
+                    }
+                    // A late answer to the register write changes nothing.
+                    rsp::TeardownRead::Quiet if left.is_zero() => return Ok(still),
+                    rsp::TeardownRead::Quiet => {}
+                }
+            };
+            if !resumed {
+                if packet != "OK" {
+                    return Ok(still);
+                }
+                request = format!("vCont;c:{thread:x}");
+                continue;
+            }
+            let kind = teardown_reply(&packet, pid);
+            let own = stop_thread(&packet) == Some(thread);
+            if own && kind == Ok(TeardownReply::Stop(0x05)) {
+                return Ok(still);
+            }
+            let refused = resume_refused(&packet);
+            steps.push(TeardownStep::Reply(packet));
+            match kind {
+                // The thread is at the breakpoint now, and one signal is off.
+                Ok(TeardownReply::Stop(_)) if own => {}
+                Ok(TeardownReply::Other) if !refused => sent = true,
+                Ok(TeardownReply::Other) | Err(_) => return Ok(still),
+                Ok(kind) => return Ok(kind),
+            }
+        }
+    }
+
     /// Tear this session down in the #186 order: RSP `k`, the barrier, and only
     /// then kill and reap the tracer, and reap the root tracee once it is
     /// platform's child again. Every wait is bounded. On a timeout, the warning
@@ -7501,7 +8153,7 @@ impl Session {
         steps.extend(teardown_prologue(&mut self.rsp));
         // A running peer must observe an interrupt before k is dispatched.
         // 250ms stop + 1250ms kill/confirmation share the original 1500ms cap.
-        let stop_deadline = deadline.min(started + Duration::from_millis(250));
+        let mut stop_deadline = deadline.min(started + Duration::from_millis(250));
         let mut failure = (!self.rsp.begin_teardown())
             .then(|| "ordinary RSP frame incomplete at teardown handover".to_string());
         let mut closed = false;
@@ -7515,6 +8167,9 @@ impl Session {
             eprintln!("fork: teardown inherited interrupt");
         }
         let mut extra_stop_drained = false;
+        // The thread whose stop is open. Not after an interrupt: its `SIGSTOP` can still wait
+        // for another thread, and `k` then has a better chance without the step below.
+        let mut open = self.stopped.then_some(self.thread.0.native_id);
         if failure.is_none() && !self.done {
             // A buffered stop answers the outstanding resume, regardless of signal.
             // Keep the incremental decoder and the same socket throughout.
@@ -7529,6 +8184,11 @@ impl Session {
                     }
                     rsp::TeardownRead::Packet(packet) => {
                         let kind = teardown_reply(&packet, pid);
+                        if !self.stopped {
+                            open = stop_thread(&packet);
+                            // Its breakpoints are still those of the image before.
+                            self.replaced |= stopped_for_exec(&packet);
+                        }
                         steps.push(TeardownStep::Reply(packet));
                         match kind {
                             Ok(TeardownReply::Exit) => {
@@ -7558,6 +8218,25 @@ impl Session {
                     }
                 }
             }
+            // The step continued a thread, and its answer is still to come.
+            let mut stepped = false;
+            let settled = failure.is_none() && !exit_seen && self.stopped && !pending_attach;
+            if let Some(thread) = open.filter(|_| settled && !inherited_interrupt) {
+                let limit = stop_deadline.min(crate::clock::now() + Duration::from_millis(125));
+                match self.take_waiting_signals(thread, limit, &mut steps) {
+                    Ok(TeardownReply::Exit) => exit_seen = true,
+                    Ok(TeardownReply::Stop(_)) => {}
+                    Ok(TeardownReply::Other) => {
+                        // Only here can the stop come later than the 250 ms: this step made
+                        // the interrupt necessary, and without it `k` had gone out by now.
+                        // The total of 1.5 s stays.
+                        self.stopped = false;
+                        stepped = true;
+                        stop_deadline = deadline.min(started + Duration::from_millis(1000));
+                    }
+                    Err(why) => failure = Some(why),
+                }
+            }
             if failure.is_none() && !exit_seen && !self.stopped {
                 if !inherited_interrupt {
                     match self.rsp.teardown_interrupt(stop_deadline) {
@@ -7582,7 +8261,14 @@ impl Session {
                         }
                         rsp::TeardownRead::Packet(packet) => {
                             let kind = teardown_reply(&packet, pid);
+                            let held = kind.is_err() || resume_refused(&packet);
                             steps.push(TeardownStep::Reply(packet));
+                            if stepped && held {
+                                // As in the step itself: `k` can follow.
+                                self.stopped = true;
+                                stopped = true;
+                                break;
+                            }
                             match kind {
                                 Ok(TeardownReply::Stop(signal)) => {
                                     // T11 settles an inherited interrupt. Teardown's own
@@ -8331,8 +9017,16 @@ impl TraceBackend for MacosTraceBackend {
                         .any(|j| self.sessions[*j].done)
                     {
                         self.sessions[i].waiting.clear();
-                        // Only the single-thread fallback uses `waiting`.
+                        // The single-thread fallback and a held poll use `waiting`.
                         // No sibling could have overwritten this slot.
+                        if self.routed_group {
+                            let held = self.sessions[i].thread;
+                            let regs = self.sessions[i].regs(held)?;
+                            if get(&regs, 2)? as u32 & WNOHANG != 0 {
+                                self.intercept(i, held, regs)?;
+                                continue;
+                            }
+                        }
                         let parked = self.sessions[i].thread;
                         self.sessions[i].return_stop(parked, ReturnKind::Wait)?;
                         #[cfg(feature = "test-park-order")]
@@ -8342,6 +9036,8 @@ impl TraceBackend for MacosTraceBackend {
                     }
                     continue;
                 }
+                #[cfg(feature = "test-park-order")]
+                park::waits::idle(&self.sessions, i)?;
                 if self.sessions[i].stopped {
                     continue;
                 }
@@ -8359,12 +9055,29 @@ impl TraceBackend for MacosTraceBackend {
                     break;
                 }
                 #[cfg(feature = "test-park-order")]
+                if i == 0 {
+                    if park::waits::report_first(&mut self.sessions)? {
+                        continue;
+                    }
+                    park::waits::gone(&self.sessions[i]);
+                    park::waits::running(&self.sessions[i]);
+                }
+                if self.routed_group {
+                    self.sessions[i].check_alone()?;
+                    self.check_unseen(i)?;
+                    self.serve_notice(i)?;
+                }
+                #[cfg(feature = "test-park-order")]
+                park::waits::served(&self.sessions)?;
+                #[cfg(feature = "test-park-order")]
                 rsp::HOLD_EXIT.set(
-                    i == 2
-                        && !self.sessions[1].done
-                        && !park::fixture::POLLED.get()
-                        && park::fixture::selected()
-                        && (park::test("sel_nested") || park::test("sel_queued")),
+                    park::waits::hides(i)
+                        || park::waits::hides_wake(&self.sessions, i)
+                        || i == 2
+                            && !self.sessions[1].done
+                            && !park::fixture::POLLED.get()
+                            && park::fixture::selected()
+                            && (park::test("sel_nested") || park::test("sel_queued")),
                 );
                 let session = &mut self.sessions[i];
                 let until = session
@@ -8396,6 +9109,10 @@ impl TraceBackend for MacosTraceBackend {
                         if i == 0 && reply.starts_with("T14") {
                             eprintln!("routed: ordinary T14 pending={}", session.pending.len());
                         }
+                    }
+                    #[cfg(feature = "test-park-order")]
+                    if i == 0 && park::waits::report_before(&self.sessions, &reply) {
+                        self.read_report()?;
                     }
                     self.stop(i, reply, interrupted)?;
                 }
@@ -8583,6 +9300,7 @@ impl TraceBackend for MacosTraceBackend {
             return self.resume_read(call, command);
         }
         let i = self.thread_index(command.thread)?;
+        self.sessions[i].news.due = self.others_due(i);
         #[cfg(feature = "test-park-order")]
         {
             park::stat_order::resumed(command.thread);
@@ -8671,19 +9389,56 @@ impl TraceBackend for MacosTraceBackend {
             {
                 return Err(unsupported("signal-stop-identity: unsafe delivery state"));
             }
-            let specific = if gate_child {
-                Some(format!("vCont;C14:{:x}", command.thread.0.native_id))
+            #[cfg(feature = "test-park-order")]
+            park::waits::held_stop(&self.sessions, i, token.signal)?;
+            if !child && self.routed_group {
+                // Children can have ended during this stop.
+                self.see_ends(i)?;
+            }
+            let s = &mut self.sessions[i];
+            let interrupted = if child {
+                None
+            } else {
+                s.news.interrupted.take()
+            };
+            let step = match interrupted.filter(|at| at.thread == command.thread) {
+                Some(at) => s.interrupt_packet(at)?,
+                None => None,
+            };
+            let specific = if step.is_some() {
+                step
+            } else if child {
+                Some(s.child_packet(command.thread)?)
             } else if s.parked.is_empty() {
                 None
             } else {
                 Some(
-                    s.sibling_actions(Some((command.thread, token.signal)))?
+                    s.run_packet(Some((command.thread, token.signal)))?
                         .ok_or_else(|| unsupported("park: no signal action"))?,
                 )
             };
             if s.live.is_none() {
                 return Err(unsupported("signal-stop-identity: retired task"));
             }
+            let then = match &specific {
+                Some(packet) => packet.clone(),
+                None => format!(
+                    "vCont;C{:02x}:{:x};c",
+                    token.signal, command.thread.0.native_id
+                ),
+            };
+            s.watch_sigwait()?;
+            s.send_stopped()?;
+            if s.before_resume(&then)?.is_some() {
+                return Err(unsupported("park: two signals at one resume"));
+            }
+            s.watch_sigwait()?;
+            let step = s.steps_first(command.thread, token.signal);
+            let (specific, then) = match step {
+                Some(step) => (Some(step.clone()), step),
+                None => (specific, then),
+            };
+            s.gives(&then)?;
             let window = s.window_open();
             let live = s.live.as_mut().unwrap();
             s.signals.send(
@@ -8733,6 +9488,13 @@ impl TraceBackend for MacosTraceBackend {
                 }
                 #[cfg(feature = "read-path-witness")]
                 self.case_window_opens(i, number);
+                #[cfg(feature = "test-park-order")]
+                if park::waits::selected() {
+                    self.report_at_entry(i)?;
+                    let regs = self.sessions[i].regs(command.thread)?;
+                    park::waits::settle(&self.sessions, i, &regs)?;
+                    park::waits::hold(&mut self.sessions, i, command.thread, "call_entry")?;
+                }
                 let s = &mut self.sessions[i];
                 s.return_stop(command.thread, ReturnKind::Syscall)?;
                 #[cfg(feature = "read-path-witness")]
@@ -8962,6 +9724,7 @@ impl TraceControl for MacosTraceBackend {
                 let interrupt_limit = self.stop_limit(quiesce_limit)?;
                 for s in &mut self.sessions {
                     if !s.done && !s.stopped && s.wake_deadline.is_none() {
+                        s.interrupts();
                         s.rsp.interrupt_until(interrupt_limit)?;
                         #[cfg(feature = "test-park-order")]
                         if !s.parked.is_empty() {
@@ -9012,6 +9775,7 @@ impl TraceControl for MacosTraceBackend {
                         let s = &mut self.sessions[i];
                         s.thread = tid(thread, s.id.0.generation);
                         s.stopped = true;
+                        s.replaced |= stopped_for_exec(&reply);
                         // Do not dispatch here: process-control stops can resume or attach
                         // children. Preserve the reply so no syscall trap is skipped.
                         s.wake_deadline = None;
@@ -9135,6 +9899,7 @@ mod tests {
                 reaped: done,
                 birth: None,
                 outside: false,
+                news: park::News::default(),
                 birth_untrusted: false,
                 torn_down: false,
                 exit_evidence: None,
@@ -9962,6 +10727,7 @@ mod tests {
                 birth: None,
                 torn_down: true,
                 outside: false,
+                news: park::News::default(),
                 birth_untrusted: false,
                 exit_evidence: Some(BarrierEvidence::ReapedByPlatform),
                 exit_report: Some("W00".into()),
@@ -10015,6 +10781,7 @@ mod tests {
                 birth: None,
                 torn_down: false,
                 outside: false,
+                news: park::News::default(),
                 birth_untrusted: false,
                 exit_evidence: Some(BarrierEvidence::ReapedByPlatform),
                 exit_report: Some("W00".into()),
@@ -10040,12 +10807,15 @@ mod tests {
                         later_id.0.native_id,
                         "breaks",
                     ),
+                    replaced: false,
+                    sigwait: None,
                     pending: crate::ownership::Owned::new(
                         BTreeMap::new(),
                         later_id.0.native_id,
                         "pending",
                     ),
                     parked: BTreeMap::new(),
+                    frame: None,
                     wake_deadline: None,
                     waiting: crate::ownership::Owned::new(vec![], later_id.0.native_id, "waiting"),
                     returned_syscall: None,
@@ -10215,19 +10985,72 @@ mod tests {
         );
         let body = body_of("fn stop(&mut self");
         let (notification, rest) = body.split_once("if deliverable_signal(signal)").unwrap();
+        // A stop in the thread's own window comes before a branch that puts the signal off:
+        // it can be the SIGCHLD that this platform sent.
+        let (early, notification) = notification
+            .split_once("if s.pending.get(&thread).is_some_and(")
+            .unwrap();
+        // Before it: a sigwait that is over, and the end of a handler's first step.
+        let (sigwait, step) = early
+            .split_once("if s.news.stepped.take() == Some(thread)")
+            .unwrap();
+        let (_, over) = sigwait.split_once("if began.over {").unwrap();
+        assert!(over.contains("None => s.continue_absorbed(),"));
+        for path in [sigwait, over, step] {
+            assert_eq!(path.matches("continue_absorbed()").count(), 1);
+        }
+        let (window, notification) = notification
+            .split_once("if self.routed_group && s.in_child_handler() {")
+            .unwrap();
+        assert!(window.contains("ReturnKind::AwaitChildSignal"));
+        assert_eq!(window.matches("continue_absorbed()").count(), 0);
+        // A notification is absorbed in two places: for a sibling while the window's
+        // owner runs a handler, and for a parked wait of another child.
+        let chosen = notification.find("if self.routed_group\n").unwrap();
+        let (handler, notification) = notification.split_at(chosen);
         let (gate, rest) = rest
             .split_once("if self.routed_group && s.parked.contains_key(&thread)")
             .unwrap();
         let (owner, other) = rest.split_once("if s.breaks.contains_key(&pc)").unwrap();
-        for path in [notification, gate, owner, other] {
+        for path in [handler, notification, other] {
             assert_eq!(path.matches("continue_absorbed()").count(), 1);
         }
+        // The gate, and before it a call of the thread that runs beside an open one: it waits.
+        let (beside, gate) = gate.split_once("// Non-traps during forwarding").unwrap();
+        assert!(beside.contains("s.waits_beside(thread, pc)"));
+        for path in [beside, gate] {
+            assert_eq!(path.matches("continue_absorbed()").count(), 1);
+        }
+        // A parked thread's return, any other stop while it runs its handler, a sibling's call
+        // that waits for that handler, and an exec that waits for a lost signal's call.
+        let (owner, exec) = owner.split_once("s.exec_waits(thread, &regs)?").unwrap();
+        assert_eq!(owner.matches("continue_absorbed()").count(), 3);
+        assert_eq!(exec.matches("continue_absorbed()").count(), 1);
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            4,
-            "notification, gate, parked owner and other stops must resume through `continue_absorbed`, which \
-             keeps an open window's freeze"
+            11,
+            "a sigwait that is over, a finished step, a handler's sibling, other notifications, a call beside an open one, gate, parked \
+             owner, a waiting call, a waiting exec and other stops must resume through \
+             `continue_absorbed`, which keeps an open window's freeze"
         );
+        // The end of a handler's first step does too, unless no window can be open.
+        assert_eq!(body.matches("run_handler()").count(), 1);
+        let (alone, rest) = body_of("fn run_handler(&mut self")
+            .split_once("self.go(")
+            .unwrap();
+        assert!(alone.contains("if self.can_ask()") && rest.contains("self.continue_absorbed()"));
+        // A call for a thread that the kernel chose begins only with no window open.
+        for (path, guard) in [
+            (handler, "s.pending.is_empty()"),
+            (notification, "&& s.pending.is_empty()"),
+        ] {
+            let (before, _) = path.rsplit_once("s.child_packet(").unwrap();
+            let start = before.rfind("if ").unwrap();
+            assert!(before[start..].contains(guard), "{}", &before[start..]);
+        }
+        for packet in ["s.sibling_actions(", "s.run_packet("] {
+            assert_eq!(body.matches(packet).count(), 0);
+        }
         assert_eq!(
             body.matches("continue_run()").count(),
             0,
@@ -10263,10 +11086,21 @@ mod tests {
     #[test]
     fn the_exec_stop_adopts_its_candidate_without_keying_on_the_stopping_thread() {
         let body = body_of("fn stop(&mut self");
+        // The exec branch ends where the registers of any other stop are kept. A window
+        // that such a stop closes by its thread is that thread's own.
+        let (_, body) = body
+            .split_once("if fields.get(\"reason\") == Some(&\"exec\") {")
+            .unwrap();
+        let (body, _) = body.split_once("if !interrupted && !back {").unwrap();
         assert!(
             body.contains("s.pending.take()"),
             "the exec stop must drain every window and scan the drained values \
              for the `ReturnKind::Exec` candidate"
+        );
+        assert_eq!(
+            body.matches("s.pending").count(),
+            1,
+            "one look at the windows: the drain"
         );
         assert!(
             !body.contains("s.pending.remove("),
@@ -10295,7 +11129,7 @@ mod tests {
         assert!(!policy.0.contains("return "));
         let branch = compact(policy.1);
         eprintln!("routed: checking local Park, routed sibling proof and singleton fallback");
-        assert!(branch.starts_with("(self.local_development,number,wanted,get(&regs,2)?){returns.park_wait(thread,&children,&regs);}ifpark::admits(self.routed_group,number,wanted,get(&regs,2)?){ifs.routed_siblings(thread)?{returns.park_wait(thread,&children,&regs);}}else{s.single_thread(number)?;}s.waiting="));
+        assert!(branch.starts_with("(self.local_development,number,wanted,get(&regs,2)?){returns.park_wait(thread,wanted,&children,&regs);}ifpark::admits_routed(self.routed_group,number,wanted,options){ifs.routed_siblings(thread)?{returns.park_wait(thread,wanted,&children,&regs);}}else{s.single_thread(number)?;}s.waiting="));
         let completion = compact(NATIVE_RS.split_once("mod tests {").unwrap().0);
         assert!(completion.contains("self.sessions[i].waiting.clear();"));
         assert!(completion.contains("letparked=self.sessions[i].thread;self.sessions[i].return_stop(parked,ReturnKind::Wait)?;"));

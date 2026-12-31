@@ -2029,6 +2029,101 @@ fn teardown_confirms_exit_before_killing_tracer() {
     });
 }
 
+/// Signals come to the program while its second thread stands at a stop (#633). A parent
+/// whose children were ended first gets a `SIGCHLD` in this way. debugserver's `k` alone
+/// never ended such a program: the barrier timed out, and after the tracer kill the
+/// program stayed with launchd as a zombie.
+fn teardown_with_waiting_signals(case: &str, signals: &[i32]) {
+    let since = zombies::now();
+    let _serial = fixture_launch_lock();
+    let Some((mut tracer, process, tracee, debugserver)) =
+        teardown_launch_with(case, |host| vec![b"--signal-threads".to_vec(), bytes(host)])
+    else {
+        return;
+    };
+    let bound = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut first = None;
+    loop {
+        assert!(
+            std::time::Instant::now() < bound,
+            "{case}: the worker made no call within 10 s"
+        );
+        let poll = tracer
+            .poll_event(std::time::Duration::from_millis(100))
+            .unwrap();
+        let thread = match poll {
+            umbra_platform::EventPoll::Idle => continue,
+            umbra_platform::EventPoll::Event(TraceEvent::SyscallEntry { thread, .. })
+                if first.is_some_and(|main| main != thread) =>
+            {
+                break;
+            }
+            umbra_platform::EventPoll::Event(
+                TraceEvent::ThreadStarted { thread, .. }
+                | TraceEvent::SyscallEntry { thread, .. }
+                | TraceEvent::SyscallExit { thread, .. }
+                | TraceEvent::Exec { thread, .. },
+            ) => thread,
+            other => panic!("unexpected event before the worker's call: {other:?}"),
+        };
+        first.get_or_insert(thread);
+        tracer
+            .resume(ResumeCommand {
+                thread,
+                mode: ResumeMode::Syscall,
+                signal: None,
+            })
+            .unwrap();
+    }
+    for signal in signals {
+        // SAFETY: plain libSystem call on this test's own stopped program.
+        assert_eq!(unsafe { libc::kill(tracee, *signal) }, 0);
+    }
+    let result = tracer.terminate(process, TerminationPolicy::Immediate);
+    let report = tracer.teardown_reports().last().unwrap().clone();
+    eprintln!("teardown report: {report:?}");
+    assert!(!report.timed_out, "the program did not end: {report:?}");
+    result.expect("the teardown confirms the exit");
+    assert!(report.steps.contains(&TeardownStep::TraceeReaped(true)));
+    // Every reply but the program's end is a stop with a signal. An error is none, and fails here.
+    let mut reported = Vec::new();
+    for step in &report.steps {
+        let TeardownStep::Reply(r) = step else {
+            continue;
+        };
+        if r.starts_with(['X', 'W']) {
+            continue;
+        }
+        let number = r.strip_prefix(['T', 'S']).and_then(|r| r.get(..2));
+        let number = number.and_then(|n| i32::from_str_radix(n, 16).ok());
+        reported.push(number.unwrap_or_else(|| panic!("{r:?} is no stop: {report:?}")));
+    }
+    let mut expected = signals.to_vec();
+    reported.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(
+        reported, expected,
+        "each waiting signal is reported once: {report:?}"
+    );
+    assert!(gone(tracee) && gone(debugserver));
+    assert!(no_children_left());
+    assert_no_launchd_zombie(since, &[(tracee, report.identity)]);
+}
+
+#[test]
+fn teardown_takes_a_waiting_sigchld_first() {
+    in_fresh_session("teardown_takes_a_waiting_sigchld_first", || {
+        teardown_with_waiting_signals("sigchld", &[libc::SIGCHLD]);
+    });
+}
+
+#[test]
+fn teardown_takes_two_waiting_signals_first() {
+    in_fresh_session("teardown_takes_two_waiting_signals_first", || {
+        teardown_with_waiting_signals("two", &[libc::SIGCHLD, libc::SIGUSR1]);
+    });
+}
+
 /// A tracer that is stopped when the teardown begins (#205 OD4 re-pin).
 ///
 /// Before #205 this was the timeout path: the stopped debugserver never answered

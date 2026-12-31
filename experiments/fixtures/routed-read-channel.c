@@ -256,9 +256,10 @@ int main(int c, char **v) {
             lseek(fd, 0, SEEK_CUR) == at);
     } else if (!strcmp(m, "handler")) {
         /* A child handler waits for a read of another process, a fresh image with
-         * its own page. It runs on the held waiter, or, with a fourth argument, in
-         * the window of a close, where a test build sends the signal. */
-        int q[2], st = 0;
+         * its own page. It runs on the held waiter. With "call" it runs in the window
+         * of a close, where a test build sends the signal, and with "running" on the
+         * first thread, which does not wait. */
+        int q[2], st = 0, running = c > 3 && !strcmp(v[3], "running");
         CHECK(!pipe(ask) && !pipe(told) && !pipe(q) && !fcntl(told[0], F_SETFL, O_NONBLOCK));
         struct sigaction a = {.sa_handler = on_child_waits, .sa_flags = SA_RESTART};
         CHECK(!sigaction(SIGCHLD, &a, 0));
@@ -267,7 +268,7 @@ int main(int c, char **v) {
         for (int i = 0; i < 4; i++) snprintf(ends[i], sizeof ends[i], "%d", fds[i]);
         char *args[] = {v[0], "asked", v[2], ends[0], ends[1], ends[2], ends[3], 0};
         CHECK(!posix_spawn(&child, v[0], 0, 0, args, environ));
-        if (c > 3) {
+        if (c > 3 && !running) {
             some(fd, 5, &at);
             int r = dup2(0, 173) != 173 || close(173);
             if (!hits) raise(SIGCHLD);
@@ -279,6 +280,10 @@ int main(int c, char **v) {
         pid_t other = fork();
         if (!other) { char b; close(ask[1]); close(q[1]); _exit(read(q[0], &b, 1) == 1 ? 8 : 95); }
         CHECK(!pthread_create(&held_waiter, 0, waiter, 0));
+        /* The signal goes to a thread that does not block it. */
+        sigset_t end;
+        CHECK(!sigemptyset(&end) && !sigaddset(&end, SIGCHLD));
+        if (!running) CHECK(!pthread_sigmask(SIG_BLOCK, &end, 0));
         some(fd, 100, &at);
         /* No traced call from here, so the signal meets no window but the wait's. */
         CHECK(write(q[1], "e", 1) == 1);

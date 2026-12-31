@@ -142,11 +142,16 @@ pub struct Rsp {
     no_ack: bool,
     pub(crate) packet_size: usize,
     request_active: bool,
+    /// A request went out in full and did not get its own answer. That answer can still come,
+    /// and nothing tells it from the answer to a later request.
+    unanswered: bool,
     interrupt: Option<Interrupt>,
     teardown_packet: Option<String>,
     stop_evidence: bool,
     deadline: Option<Instant>,
     setup_deadline: Option<Instant>,
+    /// The limit of a search that takes several requests.
+    pub(crate) cutoff: Option<Instant>,
     /// Set once the owning session's ordered teardown has killed and reaped
     /// the tracer, so `Drop` does not do it a second time.
     torn_down: bool,
@@ -322,7 +327,8 @@ impl Rsp {
     }
     fn limit(&self, budget: Duration) -> Instant {
         let mut limit = crate::clock::now() + budget;
-        for d in [self.deadline, self.setup_deadline].into_iter().flatten() {
+        let limits = [self.deadline, self.setup_deadline, self.cutoff];
+        for d in limits.into_iter().flatten() {
             limit = limit.min(d);
         }
         limit
@@ -503,11 +509,13 @@ impl Rsp {
             packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: false,
             request_active: false,
+            unanswered: false,
             interrupt: None,
             teardown_packet: None,
             stop_evidence: false,
             deadline,
             setup_deadline: Some(limit),
+            cutoff: None,
             torn_down: false,
             #[cfg(feature = "signal-witness")]
             signal_fault_fired: false,
@@ -552,6 +560,11 @@ impl Rsp {
     }
     pub(crate) fn wakeup(&self) -> std::sync::Weak<Wakeup> {
         std::sync::Arc::downgrade(&self.wakeup)
+    }
+    /// Whether the answer to an earlier request can still come. Nothing to read now does not
+    /// settle that.
+    pub(crate) fn answer_due(&self) -> bool {
+        self.unanswered
     }
     pub(crate) fn begin_teardown(&mut self) -> bool {
         self.teardown = true;
@@ -1064,6 +1077,7 @@ impl Rsp {
         #[cfg(test)]
         f306_event(F306Event::Request(body))?;
         self.send(body)?;
+        let earlier = std::mem::replace(&mut self.unanswered, true);
         let limit = self.limit(Duration::from_secs(5));
         loop {
             #[cfg(test)]
@@ -1088,6 +1102,7 @@ impl Rsp {
             }
             #[cfg(test)]
             client_counts::bump(client_counts::COMPLETED);
+            self.unanswered = earlier || !answers(body, &reply);
             return Ok(reply);
         }
     }
@@ -1098,6 +1113,19 @@ impl Rsp {
         }
         Ok(())
     }
+}
+/// Whether `reply` answers `body`. A stop or an exit answers a resume or an attach, and the
+/// question for the last stop. In the place of any other answer it comes from the program, and
+/// the answer is still to come.
+fn answers(body: &str, reply: &str) -> bool {
+    let stop = match reply.as_bytes() {
+        [b'T', a, b, ..] => a.is_ascii_hexdigit() && b.is_ascii_hexdigit() && reply.contains(':'),
+        [b'S' | b'W' | b'X', a, b] => a.is_ascii_hexdigit() && b.is_ascii_hexdigit(),
+        [b'W' | b'X', _, _, b';', ..] => true,
+        _ => false,
+    };
+    let asks = ["vAttach;", "vCont;", "qThreadStopInfo"];
+    !stop || matches!(body, "c" | "?") || asks.iter().any(|a| body.starts_with(a))
 }
 /// The primitives of the per-session ordered teardown (#186), which
 /// `native.rs` composes: RSP `k`, read the reply, and only after the tracee's
@@ -1112,6 +1140,11 @@ impl Rsp {
     /// after a watchdog expiry, and it is bounded by its own write timeout.
     pub fn send_kill(&mut self, bound: Duration) -> std::io::Result<()> {
         self.teardown_write(b"$k#6b", crate::clock::now() + bound)
+    }
+    /// Send one request of the teardown. The caller reads the answer.
+    pub(crate) fn teardown_send(&mut self, body: &str, deadline: Instant) -> std::io::Result<()> {
+        let checksum = body.bytes().fold(0u8, u8::wrapping_add);
+        self.teardown_write(format!("${body}#{checksum:02x}").as_bytes(), deadline)
     }
     pub(crate) fn teardown_interrupt(&mut self, deadline: Instant) -> std::io::Result<()> {
         self.teardown_write(&[3], deadline)
@@ -1250,6 +1283,11 @@ impl Rsp {
     pub(crate) fn test_clear_interrupt(&mut self) {
         self.interrupt = None;
     }
+    /// Test-only: end the connection, so a peer that still reads sees its end.
+    #[cfg(feature = "test-park-order")]
+    pub(crate) fn test_close(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
     /// A client on a stream the test supplies. With one end of a Unix socket pair
     /// (`TcpStream::from(OwnedFd)`) the test uses no network.
     pub(crate) fn test_on_stream(stream: TcpStream) -> Self {
@@ -1274,11 +1312,13 @@ impl Rsp {
             packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: true,
             request_active: false,
+            unanswered: false,
             interrupt: None,
             teardown_packet: None,
             stop_evidence: false,
             deadline: None,
             setup_deadline: None,
+            cutoff: None,
             torn_down: false,
             #[cfg(feature = "signal-witness")]
             signal_fault_fired: false,
@@ -2101,11 +2141,13 @@ mod poll_bound_tests {
             packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: true,
             request_active: false,
+            unanswered: false,
             interrupt: None,
             teardown_packet: None,
             stop_evidence: false,
             deadline: Some(crate::clock::now() + Duration::from_secs(2)),
             setup_deadline: None,
+            cutoff: None,
             torn_down: true,
             #[cfg(feature = "signal-witness")]
             signal_fault_fired: false,
@@ -2168,11 +2210,13 @@ mod early_packet_test {
             packet_size: Rsp::DEFAULT_PACKET_SIZE,
             no_ack: true,
             request_active: false,
+            unanswered: false,
             interrupt: None,
             teardown_packet: None,
             stop_evidence: false,
             deadline: None,
             setup_deadline: None,
+            cutoff: None,
             torn_down: true,
             #[cfg(feature = "signal-witness")]
             signal_fault_fired: false,

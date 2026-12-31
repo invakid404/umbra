@@ -1363,12 +1363,13 @@ fn launch_seeded(
     }
     #[cfg(feature = "test-routed-park")]
     if let ["routed", case] = leading {
-        for helper in ["routed-park", "routed-entries"] {
-            if program.ends_with(helper) {
-                command
-                    .env("UMBRA_PARK_HELPER", helper)
-                    .env("UMBRA_PARK_TEST", case);
-            }
+        if let Some(helper) = ["routed-park", "routed-waits", "routed-entries"]
+            .iter()
+            .find(|name| program.ends_with(name))
+        {
+            command
+                .env("UMBRA_PARK_HELPER", helper)
+                .env("UMBRA_PARK_TEST", case);
         }
     }
     let output =
@@ -10860,9 +10861,40 @@ fn slate_c10_10_fork_helper_refusal() {
     // arms match bd7970aa byte for byte. The native child wrote, the routed run
     // refused before the child wrote, and the writer reopened. The same
     // limitation applies.
+    // For #603, single_thread and the Fork arm match bd7970aa byte for byte.
+    // Park passes the pid to both park_wait calls and asks admits_routed for a
+    // routed wait. A wait it does not admit still reaches single_thread. The
+    // native child wrote, the routed run refused before the child wrote, and
+    // the writer reopened. The same runtime-witness limitation applies.
+    // An owed SIGCHLD call now comes before a routed wait's answer. That happens before
+    // dispatch of the computed plan and only for routed runs. single_thread and Fork
+    // still match.
+    // A signal stop beside another thread's window, and the platform's own late interrupt,
+    // changed only the stop handling. single_thread and Fork still match.
+    // Finished waits, a handler left by a jump and the checks of the step before k change
+    // only the stop, return and teardown paths. single_thread and the Fork and Park arms
+    // match 34d5cb51 byte for byte.
+    // The answers of the step before k change only the teardown. All three match 7f1f47eb.
+    // The changes for signals that meet are in the resume, stop and return paths. All three
+    // still match 7f1f47eb.
+    // How long the evidence of a child's end stays valid, and the check for an older request
+    // before k, are in the return, stop and teardown paths. All three match a69441be.
+    // So are the changes that give a lost SIGCHLD back to its own thread, with one check
+    // before an exec.
+    // The check points for the tests of what comes after a lost SIGCHLD are in the exec path and
+    // the stop handling. All three still match.
+    // What comes between a lost SIGCHLD and its call, and the handler call beside another
+    // thread's open call, change the resume, stop and return paths and the check before an exec.
+    // All three still match.
+    // The question about a handler before an open call goes on, and the check points on sigwait
+    // while a SIGCHLD call is owed, are in the resume and stop paths. All three still match.
+    // Giving a checked sigwait its own registers back is in the stop handling. All three still
+    // match 34d5cb51.
+    // A sigwait that begins alone is in the resume path and the stop handling. All three still
+    // match 34d5cb51.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("6cf0c4adf6fb6c1864aec765920569a586469cf331e6beb73313f1b854f64b3c"),
+        Some("9d82db7fde89670b9239a4bcb6c1be1c09419b26c2f23bd6bfabc2bf680c09c8"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20668,10 +20700,20 @@ fn park_pair(case: &str, refusal: Option<&str>) {
                 .split_once("wins=1 losses=0 handler=")
                 .is_some_and(|(_, n)| n.parse::<u32>().unwrap_or(0) > 0)));
         }
+    } else if matches!(case, "all_parked" | "overlap" | "reverse") {
+        // The numbers of waits won and lost are compared. The program requires ECHILD
+        // and at least two handler calls; SIGCHLD is not queued, so no count is equal.
+        let (answers, _) = answer.split_once(" handler=").unwrap();
+        assert!(log.contains(answers), "{answers}");
+        assert!(log.contains("routed: finished ECHILD"));
     } else {
         assert!(log.contains(answer));
     }
-    let owners = usize::from(case != "single");
+    let owners = match case {
+        "single" => 0,
+        "competing" | "all_parked" => 2,
+        _ => 1,
+    };
     assert_eq!(log.matches("routed: saved child=1").count(), owners);
     assert_eq!(log.matches("fork: resume waiter tid=").count(), owners);
     assert_eq!(
@@ -20807,6 +20849,490 @@ fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
     );
 }
 
+/// Several waits of one process and the `SIGCHLD` calls around them (#603, #609).
+/// The routed run must print the native run's lines, in their order: each answer with
+/// its status and errno, each handler call with its details. `checked` is the platform
+/// check point that must have acted once.
+#[cfg(feature = "test-routed-park")]
+fn waits_pair(case: &str, checked: Option<&str>) {
+    fn lines(log: &str) -> Vec<&str> {
+        let own = |line| str::strip_prefix(line, "routed: waits ");
+        log.lines().filter_map(own).collect()
+    }
+    let (host, port) = fixture().expect("routed waits need the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-waits", "UMBRA_ROUTED_WAITS");
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(root.join("control"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    let wanted = lines(&control);
+    let last = format!("case={case} left=none");
+    assert_eq!(wanted.last(), Some(&last.as_str()));
+
+    assert_no_nfs_mount(&host, port, &[root], "before");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    assert_workspace_pristine(&run);
+    assert_host_write_root_empty(&run);
+    // The first parked wait made the call this case is about, not libc's choice.
+    let call = if case.ends_with("nocancel") { 400 } else { 7 };
+    if let Some(first) = log.lines().find(|line| line.starts_with("fork: Park tid=")) {
+        assert!(first.contains(&format!(" call={call} ")), "{case}: {first}");
+    }
+    assert_eq!(
+        lines(log),
+        wanted,
+        "{case}: the routed run differs from the native run"
+    );
+    if let Some(point) = checked {
+        let mark = format!("routed: check point {point}");
+        assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    }
+    // Each owed call has its own notice, once. The `sigwait` for another signal met its check point.
+    let notices = |text: &str| log.lines().filter(|l| l.contains(text)).count();
+    match case {
+        "lost_twice_behind" => {
+            assert_eq!(notices("is owed a SIGCHLD handler call, which waits"), 1);
+            assert_eq!(
+                notices("is owed one more SIGCHLD handler call, which waits"),
+                1
+            );
+        }
+        "lost_taken_usr1" => assert_eq!(notices("routed: sigwait began alone tid="), 1),
+        _ => {}
+    }
+    assert_eq!(run.status, Some(0));
+    assert_eq!(run.child_exit(), 0);
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    assert!(journal_records_completion(&run));
+}
+/// A held thread takes the signal between the platform's look and its resume, which answers
+/// it. The signal is lost, and the run must say so instead of waiting for ever.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_usr1() {
+    signal_lost("beside_busy_gap_usr1", GAP);
+}
+/// The same with one wait.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_single_busy_gap_usr1() {
+    signal_lost("single_busy_gap_usr1", GAP);
+}
+/// Another thread takes a signal of its own before the platform looks again. That signal
+/// says nothing about the lost one.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_single_busy_gap_then_usr1() {
+    signal_lost("single_busy_gap_then_usr1", GAP);
+}
+/// The same, and the other thread waits too.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_then_usr1() {
+    signal_lost("beside_busy_gap_then_usr1", GAP);
+}
+/// The first thread loses the signal while another one, which it blocks, is pending on it
+/// since before its wait. That one explains nothing.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_old_usr1() {
+    let reason = "already pending on it are pending: [31]";
+    signal_lost("beside_busy_gap_old_usr1", ["signal 30 gap", reason]);
+}
+/// Every thread blocks the signal, and it comes again while it is still pending. Nothing is
+/// lost, but the platform cannot tell that, so the run ends and says so.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_blocked_old_usr1() {
+    let reason = "already pending on it are pending: [30]";
+    signal_lost("beside_busy_blocked_old_usr1", ["signal 30 beside", reason]);
+}
+/// The next thing the platform does is its own interrupt, for the other wait's answer.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_beside_busy_gap_wake_usr1() {
+    signal_lost("beside_busy_gap_wake_usr1", GAP);
+}
+/// The helper never names the thread that took the signal: the run ends and says so.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_single_busy_never_usr1() {
+    signal_lost(
+        "single_busy_never_usr1",
+        [
+            "signal 30 beside",
+            "park: the helper named no thread for signal 30 within ",
+        ],
+    );
+}
+/// Two children end just before SIGUSR1's handler call, which takes the kernel's details of the
+/// last end. The platform cannot tell which child the next SIGCHLD call is for, so the run ends.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_near_two_return_two_usr1() {
+    let reason = "Umbra cannot tell which end this SIGCHLD call is for: children [";
+    signal_lost("near_two_return_two_usr1", ["signal 30 look", reason]);
+}
+/// The same when both children end while the running program is stopped with SIGUSR1.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_held_two_usr1() {
+    let reason = "Umbra cannot tell which end this SIGCHLD call is for: children [";
+    signal_lost("held_two_usr1", ["signal 30 held", reason]);
+}
+/// The native run of a case prints this line.
+#[cfg(feature = "test-routed-park")]
+fn native_prints(case: &str, line: &str) {
+    let scratch = tempfile::tempdir().unwrap();
+    let prog = fixture_binary(scratch.path(), "routed-waits", "UMBRA_ROUTED_WAITS");
+    let native = Command::new(&prog)
+        .args(["native", case])
+        .arg(scratch.path().join("control"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let control = String::from_utf8_lossy(&native.stderr);
+    eprintln!("\nrouted: native {case}\n{control}");
+    assert!(native.status.success());
+    let line = format!("routed: waits {line}");
+    assert!(control.lines().any(|l| l == line), "{case}: no {line}");
+}
+/// A second ordinary signal's call follows the one that took the details of a child's end.
+/// Natively the child can end before or after that second call, and the SIGCHLD call has its
+/// details only in the second order. The platform cannot tell the two apart, so the run ends.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_held_again_usr1() {
+    native_prints("held_again_usr1", "call1=child1 code=1 status=11");
+    native_prints("held_again_late_usr1", "call1=zero code=0 status=0");
+    let reason = "Umbra cannot tell whether this SIGCHLD call has the details of that end";
+    signal_lost("held_again_usr1", ["signal 30 held", reason]);
+}
+/// Two children end while the platform holds the program at an ordinary signal's stop. Both are
+/// collected, and then the program sends itself SIGCHLD. Natively that call has the details of
+/// the last end, and the platform cannot tell which of the two that was. So the run ends.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_held_sent_two_usr1() {
+    native_prints("held_sent_two_usr1", "calls=1");
+    let reason = "Umbra cannot tell which end this SIGCHLD call is for";
+    signal_lost("held_sent_two_usr1", ["signal 30 held", reason]);
+}
+/// The check point and the reason of a signal that comes between a look and its resume.
+#[cfg(feature = "test-routed-park")]
+const GAP: [&str; 2] = [
+    "signal 30 gap",
+    "park: a parked thread took a signal just as another thread's stop",
+];
+#[cfg(feature = "test-routed-park")]
+fn signal_lost(case: &str, [point, reason]: [&str; 2]) {
+    let log = run_ends(case, &[reason]);
+    let mark = format!("routed: check point {point}");
+    assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    eprintln!("\nrouted: routed_waits_{case} verified");
+}
+/// Two threads wait, and one of them runs an ordinary handler whose frames do not show that it
+/// is open. The other one's SIGCHLD handler needs it. The run ends instead of holding it for ever.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_cross_hidden() {
+    run_ends(
+        "cross_hidden",
+        &["park: cannot tell whether thread", "is in a signal handler"],
+    );
+    eprintln!("\nrouted: routed_waits_cross_hidden verified");
+}
+/// The only waiting thread's SIGCHLD handler needs a thread that is held inside its own handler
+/// (#242). The run ends at the limit and names both.
+#[cfg(feature = "test-routed-park")]
+fn needs_held(case: &str) {
+    run_ends(
+        case,
+        &[
+            "park: the SIGCHLD handler of waiting thread",
+            "did not return within the limit of 5.0 s, while thread",
+            "is held inside its own signal handler",
+            "(#242)",
+        ],
+    );
+    eprintln!("\nrouted: routed_waits_{case} verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_one_needs() {
+    needs_held("one_needs");
+}
+/// The same with both handlers on alternate stacks.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_waits_one_needs_alt() {
+    needs_held("one_needs_alt");
+}
+/// A thread took a SIGCHLD that a resume dropped, and it cannot get the signal again as it did
+/// natively. The run ends and says why.
+#[cfg(feature = "test-routed-park")]
+macro_rules! lost_ends {
+    ($($name:ident: $case:literal, $reason:literal;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            run_ends($case, &["call_entry ended=1", $reason]);
+            eprintln!("\nrouted: {} verified", stringify!($name));
+        }
+    )*};
+}
+#[cfg(feature = "test-routed-park")]
+lost_ends! {
+    routed_waits_lost_ended: "lost_ended", "ended before its lost SIGCHLD could be sent again";
+    routed_waits_lost_exit: "lost_exit", "the program ended before a lost SIGCHLD could be sent again";
+    routed_waits_lost_exec_blocked: "lost_exec_blocked", "an exec came before the handler call for a lost SIGCHLD";
+    routed_waits_lost_exit_blocked: "lost_exit_blocked", "the program ended before the handler call for a lost SIGCHLD";
+    routed_waits_lost_sent_sigwait: "lost_sent_sigwait", "the program ended before the handler call for a lost SIGCHLD";
+    routed_waits_lost_taken_collected: "lost_taken_collected", "that thread blocks the signal";
+    routed_waits_lost_taken_collected_more: "lost_taken_collected_more", "that thread blocks the signal";
+    routed_waits_lost_taken_before: "lost_taken_before", "that thread blocks the signal";
+    routed_waits_lost_taken_own_collected: "lost_taken_own_collected", "sigwait would take the signal that was sent again";
+    routed_waits_lost_removed: "lost_removed", "the program removed its handler before a lost SIGCHLD could be sent again";
+    routed_waits_lost_replaced: "lost_replaced", "another handler is installed than when the SIGCHLD was lost";
+    routed_waits_mixed_changed: "mixed_changed", "another handler is installed than when the SIGCHLD was lost";
+    routed_waits_lost_unknown: "lost_unknown", "could not learn which handler was installed";
+}
+/// The run gives no answer and says why. Returns what it printed.
+#[cfg(feature = "test-routed-park")]
+fn run_ends(case: &str, reasons: &[&str]) -> String {
+    let (host, port) = fixture().expect("routed waits need the NFS fixture");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let prog = fixture_binary(root, "routed-waits", "UMBRA_ROUTED_WAITS");
+    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let log = &run.stderr;
+    for line in log.lines() {
+        eprintln!("routed: {line}");
+    }
+    for reason in reasons {
+        assert!(log.contains(reason), "{reason}");
+    }
+    assert!(!log.contains("routed: waits "), "no answer may follow");
+    assert_ne!(run.status, Some(0));
+    assert_workspace_pristine(&run);
+    assert_host_write_root_empty(&run);
+    assert_no_nfs_mount(&host, port, &[root], "after");
+    run.stderr.clone()
+}
+#[cfg(feature = "test-routed-park")]
+macro_rules! waits_tests {
+    ($($name:ident: $case:literal, $checked:expr;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            waits_pair($case, $checked);
+            eprintln!("\nrouted: {} verified", stringify!($name));
+        }
+    )*};
+}
+#[cfg(feature = "test-routed-park")]
+waits_tests! {
+    routed_waits_two_owners: "two_owners", None;
+    routed_waits_two_owners_reverse: "two_owners_reverse", None;
+    routed_waits_two_owners_nocancel: "two_owners_nocancel", None;
+    routed_waits_three_owners: "three_owners", None;
+    routed_waits_all_owners: "all_owners", None;
+    routed_waits_mixed_first: "mixed_first", None;
+    routed_waits_mixed_last: "mixed_last", None;
+    routed_waits_mixed_three: "mixed_three", None;
+    routed_waits_mixed_late: "mixed_late", None;
+    routed_waits_signalled_children: "signalled_children", None;
+    routed_waits_any: "any", None;
+    routed_waits_nocancel: "nocancel", None;
+    routed_waits_running_child: "running_child", None;
+    routed_waits_late_child: "late_child", Some("wait_return ended=1");
+    routed_waits_near_child: "near_child", None;
+    routed_waits_near_child_first: "near_child_first", Some("call before the report");
+    routed_waits_near_other: "near_other", Some("end decided");
+    routed_waits_near_left: "near_left", Some("end decided");
+    routed_waits_near_all: "near_all", Some("end decided");
+    routed_waits_near_two: "near_two", None;
+    routed_waits_near_two_shown: "near_two_shown", Some("signal 20 look");
+    routed_waits_near_two_step_usr1: "near_two_step_usr1", Some("signal 30 look");
+    routed_waits_near_two_return_usr1: "near_two_return_usr1", Some("signal 30 look");
+    routed_waits_held_usr1: "held_usr1", Some("signal 30 held");
+    routed_waits_held_blocked_usr1: "held_blocked_usr1", Some("signal 30 held");
+    routed_waits_held_sent_usr1: "held_sent_usr1", Some("signal 30 held");
+    routed_waits_held_sent_early_usr1: "held_sent_early_usr1", None;
+    routed_waits_held_exec_usr1: "held_exec_usr1", Some("signal 30 held");
+    routed_waits_self_sent: "self_sent", None;
+    routed_waits_used_blocked: "used_blocked", Some("rise");
+    routed_waits_used_other_usr1: "used_other_usr1", Some("rise");
+    routed_waits_ended_one_child: "ended_one_child", Some("signal 20 look");
+    routed_waits_ended_one_usr1: "ended_one_usr1", Some("signal 30 look");
+    routed_waits_ended_two_usr1: "ended_two_usr1", Some("signal 30 look");
+    routed_waits_near_inner: "near_inner", None;
+    routed_waits_near_exec: "near_exec", Some("call before the report");
+    routed_waits_nested: "nested", None;
+    routed_waits_nested_unblock: "nested_unblock", None;
+    routed_waits_nested_blocked: "nested_blocked", None;
+    routed_waits_nested_sibling: "nested_sibling", None;
+    routed_waits_return_waiting: "return_waiting", Some("wait_return ended=1");
+    routed_waits_return_ready: "return_ready", Some("wait_return ended=2");
+    routed_waits_early_poll: "early_poll", Some("poll held");
+    routed_waits_early_poll_any: "early_poll_any", Some("poll held");
+    routed_waits_details_exit: "details_exit", None;
+    routed_waits_details_signal: "details_signal", None;
+    routed_waits_details_two: "details_two", None;
+    routed_waits_details_pick: "details_pick", None;
+    routed_waits_unblocked: "unblocked", None;
+    routed_waits_unblocked_last: "unblocked_last", None;
+    routed_waits_signal_before_usr1: "signal_before_usr1", Some("signal 30 before");
+    routed_waits_signal_before_alrm: "signal_before_alrm", Some("signal 14 before");
+    routed_waits_signal_after_usr1: "signal_after_usr1", Some("signal 30 after");
+    routed_waits_signal_after_alrm: "signal_after_alrm", Some("signal 14 after");
+    routed_waits_eintr_action_usr1: "eintr_action_usr1", Some("signal 30 action");
+    routed_waits_eintr_mask_usr1: "eintr_mask_usr1", Some("signal 30 mask");
+    routed_waits_eintr_mask_alrm: "eintr_mask_alrm", Some("signal 14 mask");
+    routed_waits_eintr_mask_two_usr1: "eintr_mask_two_usr1", Some("signal 30 mask");
+    routed_waits_eintr_woken_usr1: "eintr_woken_usr1", Some("signal 30 woken");
+    routed_waits_signal_woken_usr1: "signal_woken_usr1", Some("signal 30 woken");
+    routed_waits_signal_action_usr1: "signal_action_usr1", Some("signal 30 action");
+    routed_waits_signal_mask_usr1: "signal_mask_usr1", Some("signal 30 mask");
+    routed_waits_signal_mask_alrm: "signal_mask_alrm", Some("signal 14 mask");
+    routed_waits_signal_port_usr1: "signal_port_usr1", Some("signal 30 port");
+    routed_waits_sibling_call: "sibling_call", None;
+    routed_waits_sent_while_ready: "sent_while_ready", Some("signal taken");
+    routed_waits_last_call: "last_call", Some("signal taken");
+    routed_waits_in_a_row: "waits_in_a_row", None;
+    routed_waits_sigwait: "sigwait_handler", None;
+    routed_waits_sigwait_sibling: "sigwait_sibling", None;
+    routed_waits_sigwait_parked: "sigwait_parked", None;
+    routed_waits_sigwait_unreadable: "sigwait_unreadable", None;
+    routed_waits_sigwait_merged: "sigwait_merged", None;
+    routed_waits_sigwait_merged_unreadable: "sigwait_merged_unreadable", None;
+    routed_waits_sigwait_late: "sigwait_late", Some("call_return ended=1");
+    routed_waits_sigwait_late_changed: "sigwait_late_changed", Some("call_return ended=1");
+    routed_waits_sigwait_other: "sigwait_other", None;
+    routed_waits_idle_restart_alrm: "idle_restart_alrm", Some("signal 14 idle");
+    routed_waits_idle_eintr_alrm: "idle_eintr_alrm", Some("signal 14 idle");
+    routed_waits_idle_other_restart_usr1: "idle_other_restart_usr1", Some("signal 30 idle");
+    routed_waits_idle_other_eintr_usr1: "idle_other_eintr_usr1", Some("signal 30 idle");
+    routed_waits_idle_sent_restart_usr1: "idle_sent_restart_usr1", None;
+    routed_waits_idle_sent_eintr_usr1: "idle_sent_eintr_usr1", None;
+    routed_waits_idle_late_restart_usr1: "idle_late_restart_usr1", Some("signal 30 idle");
+    routed_waits_beside_restart_usr1: "beside_restart_usr1", Some("signal 30 beside");
+    routed_waits_beside_eintr_usr1: "beside_eintr_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_restart_usr1: "beside_busy_restart_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_eintr_usr1: "beside_busy_eintr_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_early_restart_usr1: "beside_busy_early_restart_usr1", Some("early");
+    routed_waits_beside_busy_early_eintr_usr1: "beside_busy_early_eintr_usr1", Some("early");
+    routed_waits_idle_helper_other_usr1: "idle_helper_other_usr1", Some("helper held=2");
+    routed_waits_single_busy_restart_usr1: "single_busy_restart_usr1", Some("signal 30 beside");
+    routed_waits_single_busy_eintr_usr1: "single_busy_eintr_usr1", Some("signal 30 beside");
+    routed_waits_beside_busy_late_restart_usr1: "beside_busy_late_restart_usr1", Some("late");
+    routed_waits_single_busy_late_eintr_usr1: "single_busy_late_eintr_usr1", Some("late");
+    routed_waits_beside_busy_restart_vtalrm: "beside_busy_restart_vtalrm", Some("signal 26 beside");
+    routed_waits_beside_busy_blocked_usr1: "beside_busy_blocked_usr1", Some("blocked pending=");
+    routed_waits_beside_busy_blocked_left_usr1: "beside_busy_blocked_left_usr1", Some("signal 31 left");
+    routed_waits_single_busy_restart_prof: "single_busy_restart_prof", Some("signal 27 beside");
+    routed_waits_cross: "cross", None;
+    routed_waits_cross_ready: "cross_ready", None;
+    routed_waits_cross_call: "cross_call", None;
+    routed_waits_cross_nested: "cross_nested", Some("signal 30 cross");
+    routed_waits_cross_first: "cross_first", Some("signal 30 cross");
+    routed_waits_cross_own_before: "cross_own_before", Some("signal 30 cross");
+    routed_waits_cross_own_before_owed: "cross_own_before_owed", Some("signal 30 cross");
+    routed_waits_cross_own_after: "cross_own_after", Some("signal 30 cross");
+    routed_waits_cross_own_after_owed: "cross_own_after_owed", Some("signal 30 cross");
+    routed_waits_one_wait_sigwait: "one_wait_sigwait", Some("signal 30 leaving");
+    routed_waits_both_own: "both_own", None;
+    routed_waits_both_third: "both_third", None;
+    routed_waits_one_returned: "one_returned", None;
+    routed_waits_one_left: "one_left", None;
+    routed_waits_one_open: "one_open", None;
+    routed_waits_one_flag: "one_flag", None;
+    routed_waits_one_again: "one_again", None;
+    routed_waits_one_again_exec: "one_again_exec", None;
+    routed_waits_child_left: "child_left", None;
+    routed_waits_one_jumps: "one_jumps", None;
+    routed_waits_one_jumps_late: "one_jumps_late", Some("alone look");
+    routed_waits_beside_restart_hup: "beside_restart_hup", Some("signal 1 beside");
+    routed_waits_blocked_two_alrm: "blocked_two_alrm", Some("signal 14 idle");
+    routed_waits_children_queues: "children_queues", None;
+    routed_waits_gone_child: "gone_child", None;
+    routed_waits_gone_alrm: "gone_alrm", Some("signal 14 gone");
+    routed_waits_left_wait: "left_wait", Some("signal 14 before");
+    routed_waits_inner_wait: "inner_wait", Some("signal 30 woken");
+    routed_waits_inner_open: "inner_open", Some("handler open notice=");
+    routed_waits_inner_open_eintr: "inner_open_eintr", Some("handler open notice=");
+    routed_waits_unseen_call: "unseen_call", Some("call_return ended=1");
+    routed_waits_unseen_sigwait: "unseen_sigwait", Some("call_return ended=1");
+    routed_waits_lost_unseen: "lost_unseen", Some("call_entry ended=1");
+    routed_waits_lost_sigwait: "lost_sigwait", Some("call_entry ended=1");
+    routed_waits_lost_beside_wait: "lost_beside_wait", Some("call_entry ended=1");
+    routed_waits_lost_beside_blocked: "lost_beside_blocked", Some("call_entry ended=1");
+    routed_waits_lost_all_parked: "lost_all_parked", Some("call_entry ended=1");
+    routed_waits_kept_second: "kept_second", None;
+    routed_waits_kept_in_handler: "kept_in_handler", Some("call_entry ended=1");
+    routed_waits_lost_exec: "lost_exec", Some("call_entry ended=1");
+    routed_waits_lost_then_replaced: "lost_then_replaced", Some("call_entry ended=1");
+    routed_waits_lost_exec_fails: "lost_exec_fails", Some("call_entry ended=1");
+    routed_waits_exec_loses: "exec_loses", Some("exec ended=1");
+    routed_waits_lost_collects: "lost_collects", Some("call_entry ended=1");
+    routed_waits_lost_again_runs: "lost_again_runs", Some("held for a check alone=false");
+    routed_waits_lost_again_reads: "lost_again_reads", Some("held for a check alone=false");
+    routed_waits_open_call: "open_call", Some("call open");
+    routed_waits_open_call_two: "open_call_two", Some("call open");
+    routed_waits_open_call_calls: "open_call_calls", Some("behind told");
+    routed_waits_open_call_returns: "open_call_returns", Some("call open");
+    routed_waits_open_call_again: "open_call_again", Some("call open");
+    routed_waits_open_call_parked: "open_call_parked", Some("behind told");
+    routed_waits_open_flag_stays: "open_flag_stays", Some("handler beside a call");
+    routed_waits_open_flag_stays_woken: "open_flag_stays_woken", Some("handler beside a call");
+    routed_waits_open_flag_ends: "open_flag_ends", Some("handler beside a call");
+    routed_waits_open_flag_ends_woken: "open_flag_ends_woken", Some("handler beside a call");
+    routed_waits_lost_again_closes: "lost_again_closes", Some("lost again");
+    routed_waits_lost_again_alone: "lost_again_alone", Some("held for a check alone=true");
+    routed_waits_lost_again: "lost_again", Some("lost again");
+    routed_waits_lost_inside_wait: "lost_inside_wait", Some("sent at the wait's entry");
+    routed_waits_lost_inside_wait_ends: "lost_inside_wait_ends", Some("sent at the wait's entry");
+    routed_waits_lost_twice: "lost_twice", None;
+    routed_waits_lost_twice_behind: "lost_twice_behind", Some("behind told");
+    routed_waits_lost_taken_own: "lost_taken_own", Some("call_entry ended=1");
+    routed_waits_lost_taken_blocked: "lost_taken_blocked", Some("call_entry ended=1");
+    routed_waits_lost_taken_inside: "lost_taken_inside", Some("call_entry ended=1");
+    routed_waits_lost_taken_ends: "lost_taken_ends", Some("sigwait waits");
+    routed_waits_lost_taken_later: "lost_taken_later", Some("call_entry ended=1");
+    routed_waits_lost_taken_cancel_sets: "lost_taken_cancel_sets", Some("call_entry ended=1");
+    routed_waits_lost_taken_cancel_child: "lost_taken_cancel_child", Some("call_entry ended=1");
+    routed_waits_lost_taken_cancel_collected: "lost_taken_cancel_collected", Some("call_entry ended=1");
+    routed_waits_lost_taken_cancel_leaves: "lost_taken_cancel_leaves", Some("call_entry ended=1");
+    routed_waits_lost_taken_waits: "lost_taken_waits", Some("sigwait waits");
+    routed_waits_lost_taken_usr1: "lost_taken_usr1", None;
+    routed_waits_lost_taken_set: "lost_taken_set", Some("sigwait set changed");
+    routed_waits_lost_taken_unreadable: "lost_taken_unreadable", Some("sigwait set changed");
+    routed_waits_lost_taken_kept: "lost_taken_kept", Some("sigwait interrupted");
+    routed_waits_lost_taken_early: "lost_taken_early", Some("sigwait interrupted");
+    routed_waits_lost_taken_waits_seen: "lost_taken_waits_seen", Some("sigwait interrupted");
+    routed_waits_lost_taken_asleep: "lost_taken_asleep", None;
+    routed_waits_lost_own_sent: "lost_own_sent", Some("signal 20 own");
+    routed_waits_lost_two: "lost_two", Some("signal 20 own");
+    routed_waits_two_signals_held_usr1: "two_signals_held_usr1", Some("signal 30 held");
+    routed_waits_two_signals_held_child: "two_signals_held_child", Some("signal 20 held");
+    routed_waits_two_signals_usr1: "two_signals_usr1", Some("signal 30 held");
+    routed_notice_merged: "notice_merged", Some("call_return ended=2");
+    routed_notice_call_return: "notice_call_return", Some("call_return ended=1");
+    routed_notice_call_entry: "notice_call_entry", Some("call_entry ended=1");
+    routed_notice_installed_late: "installed_late", None;
+}
+
 /// A SIGCHLD handler that makes its own calls while a passthrough close (or,
 /// for `nest_wait_owner_*`, a wait4) is interrupted (#508). The routed run
 /// must print the native run's answer line exactly, or end with `refusal`
@@ -20885,7 +21411,12 @@ fn handler_pair(case: &str, refusal: Option<&str>) {
             ("call", position)
         };
         let forward = format!("routed: forward kind={kind} position={position}");
-        assert!(log.contains(&forward), "{forward}");
+        // Another child is alive here, so the thread is first asked about its
+        // pending signals.
+        // It takes this one then, and its handler runs before the wait begins.
+        let before = case == "nest_wait_owner_wait_entry";
+        assert_eq!(log.contains(&forward), !before, "{forward}");
+        assert!(!before || log.contains("routed: handler call begins named=Some(1)"));
     }
     if case.ends_with("_gate_sig") {
         assert!(log.contains("routed: check point SIGUSR1 at the handler step"));
@@ -20983,7 +21514,7 @@ handler_tests! {
     routed_park_nest_open_gate: "nest_open_gate", Some("handler call outside the served set");
     routed_park_nest_dup2_entry: "nest_dup2_entry", Some("handler call outside the served set");
     routed_park_nest_wait_owner_entry: "nest_wait_owner_entry", Some("handler call during a protected wait or creation");
-    routed_park_nest_wait_owner_wait_entry: "nest_wait_owner_wait_entry", Some("handler call during a protected wait or creation");
+    routed_park_nest_wait_owner_wait_entry: "nest_wait_owner_wait_entry", None;
     routed_park_nest_spawn_gate: "nest_spawn_gate", Some("handler call outside the served set");
     routed_park_nest_wrong_return_entry: "nest_wrong_return_entry", Some(WRONG_RETURN);
     routed_park_nest_helper_entry: "nest_helper_entry", Some(WRONG_RETURN);
@@ -21662,26 +22193,26 @@ fn routed_park_exec_reply() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_competing() {
-    park_pair("competing", Some("second parked owner"));
+    park_pair("competing", None);
     eprintln!("\nrouted: routed_park_competing verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_all_parked() {
-    park_pair("all_parked", Some("second parked owner"));
+    park_pair("all_parked", None);
     eprintln!("\nrouted: routed_park_all_parked verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_reverse() {
-    park_pair("reverse", Some("overlapping SIGCHLD"));
+    park_pair("reverse", None);
     eprintln!("\nrouted: routed_park_reverse verified");
 }
 
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_overlap() {
-    park_pair("overlap", Some("overlapping SIGCHLD"));
+    park_pair("overlap", None);
     eprintln!("\nrouted: routed_park_overlap verified");
 }
 #[cfg(feature = "test-routed-park")]
@@ -21717,10 +22248,9 @@ fn routed_park_caught_close() {
 #[cfg(feature = "test-routed-park")]
 #[test]
 fn routed_park_worker_close() {
-    park_pair(
-        "worker_close",
-        Some("park: traced call during SIGCHLD handler"),
-    );
+    // The kernel gives the signal to the first thread. Its handler closes a descriptor
+    // while the worker's wait stays parked, as natively.
+    park_pair("worker_close", None);
     eprintln!("\nrouted: routed_park_worker_close verified");
 }
 #[cfg(feature = "test-routed-park")]
