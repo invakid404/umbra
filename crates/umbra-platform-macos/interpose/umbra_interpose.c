@@ -133,31 +133,25 @@
  * tracee before exec, and written into this library beside the arming magic. The kernel never allocates a number at or above its
  * own RLIMIT_NOFILE, so the two ranges cannot collide for the lifetime of the
  * process or any descendant, and the tracee cannot move the boundary because the
- * hard limit was lowered too. An explicit dup2 can alias a routed file
- * below the floor. A pipe read end occupies the slot until close or restore.
+ * hard limit was lowered too. Two calls put a routed file below the floor. For
+ * dup2 a pipe read end occupies the slot until close or restore. For F_DUPFD a
+ * marked socket does, and the copy also survives an exec.
  * Other kernel descriptors pass through unchanged.
  *
  * LIMITS -- read these before assuming an operation is covered
  * ------------------------------------------------------------
- * 1. Public `getcwd` and `flock` join the file calls listed above.
- *    F_GETFD, F_GETLK and F_GETPATH use the routed fcntl path.
- *    On low aliases F_SETFD, FIOCLEX and FIONCLEX also update the table;
- *    all other fcntl calls tail-branch to libc. Calls internal to libc are
- *    outside that shim's reach; no fcntl kernel stub is breakpointed. "Not
- *    interposed" is not the same as "not routed". umbra still breakpoints the
- *    libc syscall stubs it always did, so a **path** operation this file does
- *    not replace -- `openat` is the one that matters -- is routed through the
- *    tracer instead, and works. Measured: `openat(AT_FDCWD, ...)` returns a
+ * 1. The table at the end of this file is the list of replaced names. It also has
+ *    the names that the system library uses for its own calls
+ *    (`__write_nocancel` and the like), so stdio's flush is routed. Of fcntl,
+ *    the commands in `umbra_fcntl` are routed; all others go to libc. No fcntl
+ *    kernel stub is breakpointed. "Not interposed" is not the same as "not
+ *    routed". umbra also breakpoints libc syscall stubs, so a **path** operation
+ *    this file does not replace -- `openat` is the one that matters -- is routed
+ *    through the tracer instead, and works. Measured: `openat(AT_FDCWD, ...)` returns a
  *    virtual descriptor and writes through it.
  *
- *    `fstat` used to be named in the refused list below and is not any more.
- *    It is still not interposed here; it is routed through the tracer, on the
- *    `fstat`(339) and `__fstat`(189) libc stubs. That is the distinction the
- *    paragraph above draws, reaching a descriptor-relative call for the first
- *    time rather than a path one -- so the list lost a member, not its meaning.
- *    Why the removal is described instead of simply made: a doc comment still
- *    naming `fstat` as refused would be a false invariant in the one place a
- *    reader has nothing but the comment to check it against.
+ *    `fstat` is not interposed here either; it is routed through the tracer, on
+ *    the `fstat`(339) and `__fstat`(189) libc stubs.
  *
  *    Routing it needs the descriptor fence *more* than interposing it would,
  *    not less: every `fstat` in the process reaches a breakpoint, including
@@ -167,16 +161,14 @@
  *    untouched. Measured: XPC bundle resolution `fstat`s fd 3 during startup
  *    and `cat` `fstat`s fd 1.
  *
- *    What is genuinely refused is the rest of the **descriptor-relative** set:
- *    unsupported `fcntl` commands, `ftruncate`, `fsync`, `pwrite`,
- *    `readv`, `writev`, the directory-reading calls entry 6 below does
- *    not claim. `openat` with a tracked virtual dirfd is routed through the
- *    tracer's path resolver. A virtual descriptor is not
- *    a kernel object (a low alias instead has a reservation pipe).
- *    On high numbers these reach the kernel, which does not know the
- *    number, and receive EBADF. That is a
- *    refusal, not a wrong answer, and it is why the descriptor fence above is
- *    load-bearing rather than tidy.
+ *    A **descriptor-relative** call that is neither in the table nor
+ *    breakpointed reaches the kernel: the other `fcntl` commands, such as
+ *    `F_SETLK`, and the directory-reading calls entry 6 below does not claim.
+ *    A virtual descriptor is not a kernel object, so on a high number such a
+ *    call receives EBADF; on a low one it reaches the pipe or the socket that
+ *    holds the place. That is a refusal, not a wrong answer, and it is why the
+ *    descriptor fence above is load-bearing rather than tidy. `openat` with a
+ *    tracked virtual dirfd is routed through the tracer's path resolver.
  *
  *    Private read-only file mappings are snapshots. Shared reads need a
  *    verified host view. Writable mappings stop the run.
@@ -283,7 +275,15 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <limits.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
+#include <sys/attr.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <sys/types.h>
 
 /*
@@ -315,6 +315,18 @@
 #define UMBRA_OP_DUP2 14
 #define UMBRA_OP_FCHMOD 15
 #define UMBRA_OP_SETFD 16
+#define UMBRA_OP_PWRITE 17
+#define UMBRA_OP_WRITEV 18
+#define UMBRA_OP_FTRUNCATE 19
+#define UMBRA_OP_GETFL 20
+#define UMBRA_OP_SETFL 21
+#define UMBRA_OP_DUPFD 22
+#define UMBRA_OP_SYNC 23
+#define UMBRA_OP_SETTIMES 24
+#define UMBRA_OP_ALIASES 25
+#define UMBRA_OP_PWRITEV 26
+#define UMBRA_OP_READV 27
+#define UMBRA_OP_PREADV 28
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -379,6 +391,8 @@ extern int dup(int);
 extern int dup2(int, int);
 extern int pipe(int *);
 extern int fcntl(int, int, ...);
+extern ssize_t pwrite(int, const void *, size_t, off_t);
+extern int ftruncate(int, off_t);
 
 /*
  * Hand one operation to umbra.
@@ -422,6 +436,51 @@ static long umbra_finish(long value, int failed) {
     return value;
 }
 
+/* A dup2 onto a kernel number reserves that slot with a read-only pipe
+ * end. The supervisor owns the binding; this fork-inherited set selects
+ * the public wrapper path. Exec with such a binding is refused. */
+enum { ALIAS_NONE, ALIAS_HELD, ALIAS_UNKNOWN, ALIAS_COPY };
+__attribute__((used)) static _Atomic unsigned char umbra_aliases[4096] = {[0 ... 4095] = ALIAS_UNKNOWN};
+
+/* A copy made by F_DUPFD is held by a marked, unconnected socket: a
+ * stray read or write on it fails. The mark stays with the socket over dup,
+ * fork and exec. So a number that was closed behind the library, or by the
+ * kernel, is seen at its next use, also when a host file has taken it. */
+#define UMBRA_MARK_SEC 0x554d4252
+#define UMBRA_MARK_USEC 0x4d31
+static int umbra_stand_in(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct timeval mark = {UMBRA_MARK_SEC, UMBRA_MARK_USEC};
+    struct linger seen = {0, UMBRA_MARK_USEC}; /* what the supervisor can read */
+    if (fd >= 0 && (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &mark, sizeof mark) ||
+                    setsockopt(fd, SOL_SOCKET, SO_LINGER, &seen, sizeof seen))) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+static int umbra_marked(int fd) {
+    struct timeval mark = {0, 0};
+    socklen_t size = sizeof mark;
+    int saved = errno;
+    int found = !getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &mark, &size) &&
+                mark.tv_sec == UMBRA_MARK_SEC && mark.tv_usec == UMBRA_MARK_USEC;
+    errno = saved;
+    return found;
+}
+/* A new image starts without the table. The first question about a low number
+ * asks umbra for the copies that came over the exec or spawn. */
+__attribute__((used, noinline)) static int umbra_low(int fd) {
+    if (umbra_aliases[fd] == ALIAS_UNKNOWN) {
+        int failed = 0;
+        umbra_trap(UMBRA_OP_ALIASES, (long)umbra_aliases, sizeof umbra_aliases, 0, &failed);
+        if (failed) __builtin_trap();
+    }
+    return umbra_aliases[fd] == ALIAS_HELD || (umbra_aliases[fd] == ALIAS_COPY && umbra_marked(fd));
+}
+
 /*
  * Whether this descriptor is one umbra issued. See VIRTUAL DESCRIPTORS.
  *
@@ -440,14 +499,9 @@ static long umbra_finish(long value, int failed) {
  * pins this function's text so a change here fails a test that names the Rust
  * twin. Change one, change both.
  */
-/* A dup2 onto a kernel number reserves that slot with a read-only pipe
- * end. The supervisor owns the binding; this fork-inherited set selects
- * the public wrapper path. Exec with such a binding is refused. */
-__attribute__((used)) static _Atomic unsigned char umbra_aliases[4096];
-
 static int umbra_owns(int fd) {
     return umbra_active() && fd >= 0 &&
-           ((uint64_t)fd >= umbra_control.floor || umbra_aliases[fd]);
+           ((uint64_t)fd >= umbra_control.floor || umbra_low(fd));
 }
 
 /*
@@ -651,6 +705,65 @@ static ssize_t umbra_write(int fd, const void *buffer, size_t count) {
     return (ssize_t)umbra_finish(value, failed);
 }
 
+/* The C library's own calls. Its streams reach the kernel by these names. */
+extern ssize_t __write_nocancel(int, const void *, size_t);
+extern ssize_t __writev_nocancel(int, const struct iovec *, int);
+extern ssize_t __pwrite_nocancel(int, const void *, size_t, off_t);
+extern ssize_t __read_nocancel(int, void *, size_t);
+extern ssize_t __pread_nocancel(int, void *, size_t, off_t);
+extern int __close_nocancel(int);
+extern int __fsync_nocancel(int);
+static ssize_t umbra_write_nc(int fd, const void *buffer, size_t count) {
+    return umbra_owns(fd) ? umbra_write(fd, buffer, count) : __write_nocancel(fd, buffer, count);
+}
+
+static ssize_t umbra_pwrite(int fd, const void *buffer, size_t count, off_t offset) {
+    if (!umbra_owns(fd)) return pwrite(fd, buffer, count, offset);
+    int failed = 0;
+    long value = umbra_trap4(UMBRA_OP_PWRITE, fd, (long)buffer, (long)count, offset, &failed);
+    return (ssize_t)umbra_finish(value, failed);
+}
+
+static int umbra_ftruncate(int fd, off_t length) {
+    if (!umbra_owns(fd)) return ftruncate(fd, length);
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_FTRUNCATE, fd, length, 0, &failed);
+    return (int)umbra_finish(value, failed);
+}
+
+static ssize_t umbra_writev(int fd, const struct iovec *vector, int count) {
+    if (!umbra_owns(fd)) return writev(fd, vector, count);
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_WRITEV, fd, (long)vector, count, &failed);
+    return (ssize_t)umbra_finish(value, failed);
+}
+
+extern ssize_t __pwritev_nocancel(int, const struct iovec *, int, off_t);
+static ssize_t umbra_pwritev(int fd, const struct iovec *vector, int count, off_t offset) {
+    if (!umbra_owns(fd)) return pwritev(fd, vector, count, offset);
+    int failed = 0;
+    long value = umbra_trap4(UMBRA_OP_PWRITEV, fd, (long)vector, count, offset, &failed);
+    return (ssize_t)umbra_finish(value, failed);
+}
+static ssize_t umbra_pwritev_nc(int fd, const struct iovec *vector, int count, off_t offset) {
+    return umbra_owns(fd) ? umbra_pwritev(fd, vector, count, offset) : __pwritev_nocancel(fd, vector, count, offset);
+}
+
+static ssize_t umbra_writev_nc(int fd, const struct iovec *vector, int count) {
+    return umbra_owns(fd) ? umbra_writev(fd, vector, count) : __writev_nocancel(fd, vector, count);
+}
+static ssize_t umbra_pwrite_nc(int fd, const void *buffer, size_t count, off_t offset) {
+    return umbra_owns(fd) ? umbra_pwrite(fd, buffer, count, offset) : __pwrite_nocancel(fd, buffer, count, offset);
+}
+static ssize_t umbra_read(int fd, void *buffer, size_t count);
+static ssize_t umbra_read_nc(int fd, void *buffer, size_t count) {
+    return umbra_owns(fd) ? umbra_read(fd, buffer, count) : __read_nocancel(fd, buffer, count);
+}
+
+static ssize_t umbra_pread_nc(int fd, void *buffer, size_t count, off_t offset) {
+    return umbra_owns(fd) ? umbra_pread(fd, buffer, count, offset) : __pread_nocancel(fd, buffer, count, offset);
+}
+
 static int umbra_release(int fd) {
     int failed = 0;
     long value = umbra_trap(UMBRA_OP_CLOSE, (long)fd, 0, 0, &failed);
@@ -666,6 +779,11 @@ static int umbra_close(int fd) {
     return (uint64_t)fd < umbra_control.floor ? close(fd) : 0;
 }
 
+/* High numbers keep their stop on the stub. */
+static int umbra_close_nc(int fd) {
+    return umbra_owns(fd) && (uint64_t)fd < umbra_control.floor ? umbra_close(fd) : __close_nocancel(fd);
+}
+
 /* Fixed-signature slow path. No variadic operand is consumed for F_GETFD. */
 __attribute__((used, noinline)) static int umbra_getfd(int fd) {
     int failed = 0;
@@ -675,15 +793,16 @@ __attribute__((used, noinline)) static int umbra_getfd(int fd) {
 
 static int umbra_dup2(int fd, int target) {
     if (!umbra_owns(fd)) {
+        int routed = umbra_owns(target); /* asked before the host file takes the number */
         int result = dup2(fd, target);
-        if (result >= 0 && umbra_owns(target) && umbra_release(target)) return -1;
+        if (result >= 0 && routed && umbra_release(target)) return -1;
         return result;
     }
     if (target < 0 || (uint64_t)target >= 2 * umbra_control.floor) {
         errno = EBADF;
         return -1;
     }
-    int reserve = (uint64_t)target < umbra_control.floor && !umbra_aliases[target];
+    int reserve = (uint64_t)target < umbra_control.floor && !umbra_low(target);
     if (reserve) {
         /* Validate before displacing anything. Never leave the original
          * kernel file available for a libc-internal write to the alias. */
@@ -708,8 +827,102 @@ static int umbra_dup2(int fd, int target) {
     }
     if (reserve) {
         if (failed) close(target);
-        else umbra_aliases[target] = 1;
+        else umbra_aliases[target] = ALIAS_HELD;
     }
+    return (int)umbra_finish(value, failed);
+}
+
+static int umbra_copy(void *to, const void *from, size_t length);
+/* The kernel picks the number: the lowest free one at or above `least`, over
+ * its own descriptors and the stand-ins of routed copies. Each copy gets a new
+ * stand-in: another one could be closed while it is copied. The new one uses
+ * the lowest free number until it is moved. */
+static int umbra_dupfd(int fd, int least, int cloexec) {
+    int failed = 0;
+    if (umbra_getfd(fd) < 0) return -1;
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit)) return -1;
+    if (least < 0 || (uint64_t)least >= umbra_control.floor || (uint64_t)least >= limit.rlim_cur) {
+        errno = EINVAL;
+        return -1;
+    }
+    int held = umbra_stand_in();
+    if (held < 0) return -1;
+    if (held < least) {
+        int found = fcntl(held, F_DUPFD, least), saved = errno;
+        close(held);
+        if (found < 0) {
+            errno = saved;
+            return -1;
+        }
+        held = found;
+    }
+    if (cloexec && fcntl(held, F_SETFD, FD_CLOEXEC) < 0) {
+        int saved = errno;
+        close(held);
+        errno = saved;
+        return -1;
+    }
+    long value = umbra_trap(UMBRA_OP_DUPFD, fd, held, cloexec, &failed);
+    if (failed) close(held);
+    else umbra_aliases[held] = ALIAS_COPY;
+    return (int)umbra_finish(value, failed);
+}
+
+static int umbra_sync(int fd, int data_only) {
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_SYNC, fd, data_only, 0, &failed);
+    return (int)umbra_finish(value, failed);
+}
+extern int fsync(int);
+extern int fdatasync(int);
+static int umbra_fsync(int fd) { return umbra_owns(fd) ? umbra_sync(fd, 0) : fsync(fd); }
+static int umbra_fsync_nc(int fd) { return umbra_owns(fd) ? umbra_sync(fd, 0) : __fsync_nocancel(fd); }
+static int umbra_fdatasync(int fd) { return umbra_owns(fd) ? umbra_sync(fd, 1) : fdatasync(fd); }
+
+extern int fsetattrlist(int, void *, void *, size_t, uint32_t);
+static int umbra_fsetattrlist(int fd, void *list, void *buffer, size_t size, uint32_t options) {
+    if (!umbra_owns(fd)) return fsetattrlist(fd, list, buffer, size, options);
+    uint64_t call[4] = {(uint64_t)list, (uint64_t)buffer, size, options};
+    int failed = 0;
+    long value = umbra_trap(UMBRA_OP_SETTIMES, fd, (long)call, 0, &failed);
+    return (int)umbra_finish(value, failed);
+}
+extern int clock_gettime(clockid_t, struct timespec *);
+extern int futimens(int, const struct timespec *);
+static int umbra_futimens(int fd, const struct timespec *times) {
+    if (!umbra_owns(fd)) return futimens(fd, times);
+    struct timespec now, given[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}}, out[2];
+    if (times && umbra_copy(given, times, sizeof given)) return -1;
+    struct attrlist list = {ATTR_BIT_MAP_COUNT, 0, 0, 0, 0, 0, 0};
+    size_t n = 0;
+    clock_gettime(CLOCK_REALTIME, &now);
+    for (int i = 1; i >= 0; i--) {
+        if (given[i].tv_nsec == UTIME_OMIT) continue;
+        list.commonattr |= i ? ATTR_CMN_MODTIME : ATTR_CMN_ACCTIME;
+        out[n++] = given[i].tv_nsec == UTIME_NOW ? now : given[i];
+    }
+    if (!n) return umbra_getfd(fd) < 0 ? -1 : 0;
+    return umbra_fsetattrlist(fd, &list, out, n * sizeof *out, 0);
+}
+extern int futimes(int, const struct timeval *);
+static int umbra_futimes(int fd, const struct timeval *times) {
+    if (!umbra_owns(fd)) return futimes(fd, times);
+    struct timeval given[2];
+    if (!times) return umbra_futimens(fd, 0);
+    if (umbra_copy(given, times, sizeof given)) return -1;
+    struct timespec out[2];
+    for (int i = 0; i < 2; i++) out[i] = (struct timespec){given[i].tv_sec, given[i].tv_usec * 1000L};
+    return umbra_futimens(fd, out);
+}
+
+__attribute__((used, noinline)) static int umbra_fcntl_more(int fd, int command, long arg) {
+    int failed = 0;
+    if (command == F_FULLFSYNC || command == F_BARRIERFSYNC) return umbra_sync(fd, 0);
+    if (command == F_DUPFD || command == F_DUPFD_CLOEXEC)
+        return umbra_dupfd(fd, (int)arg, command == F_DUPFD_CLOEXEC);
+    long value = command == F_GETFL   ? umbra_trap(UMBRA_OP_GETFL, fd, 0, 0, &failed)
+                                      : umbra_trap(UMBRA_OP_SETFL, fd, (int)arg, 0, &failed);
     return (int)umbra_finish(value, failed);
 }
 
@@ -750,18 +963,32 @@ __attribute__((used, noinline)) static int umbra_getpath(int fd, char *path) {
 
 __attribute__((used, noinline)) static int umbra_setfd(int fd, int flags) {
     int failed = 0;
-    int mark = (flags & ~FD_CLOEXEC) ? -1 : flags;
+    int mark = flags & (FD_CLOEXEC | FD_CLOFORK); /* the kernel ignores every other bit */
+    if ((uint64_t)fd >= umbra_control.floor)
+        return (int)umbra_finish(umbra_trap(UMBRA_OP_SETFD, fd, mark, 0, &failed), failed);
+    /* Umbra refuses close-on-fork on a dup2 copy and names it: its pipe has no
+     * mark, so a fork child could not tell that the number is closed. */
     /* Publish a mark last; withdraw it first. */
-    if (mark == FD_CLOEXEC && fcntl(fd, F_SETFD, flags) < 0) mark = -1;
+    if (mark && fcntl(fd, F_SETFD, mark) < 0) mark = -1;
     long result = umbra_trap(UMBRA_OP_SETFD, fd, mark, 0, &failed);
-    if (!failed && !mark && fcntl(fd, F_SETFD, flags) < 0)
+    if (!failed && !mark && fcntl(fd, F_SETFD, 0) < 0)
         result = umbra_trap(UMBRA_OP_SETFD, fd, -1, 0, &failed);
     return (int)umbra_finish(result, failed);
 }
 
+/* FIOCLEX and FIONCLEX change close-on-exec only; close-on-fork stays as it
+ * is, on the reserved number and in umbra's record. */
+#define UMBRA_KEEP_CLOFORK 4
 __attribute__((used, noinline)) static int umbra_clo_ioctl(int fd, unsigned long op) {
-    if (!umbra_owns(fd) || (uint64_t)fd >= umbra_control.floor) return ioctl(fd, op);
-    return umbra_setfd(fd, op == FIOCLEX ? FD_CLOEXEC : 0);
+    if (!umbra_owns(fd)) return ioctl(fd, op);
+    int failed = 0, low = (uint64_t)fd < umbra_control.floor;
+    int mark = UMBRA_KEEP_CLOFORK | (op == FIOCLEX ? FD_CLOEXEC : 0);
+    /* Publish a mark last; withdraw it first. */
+    if (low && op == FIOCLEX && ioctl(fd, op) < 0) mark = -1;
+    long result = umbra_trap(UMBRA_OP_SETFD, fd, mark, 0, &failed);
+    if (!failed && low && op == FIONCLEX && ioctl(fd, op) < 0)
+        result = umbra_trap(UMBRA_OP_SETFD, fd, -1, 0, &failed);
+    return (int)umbra_finish(result, failed);
 }
 _Static_assert(FIOCLEX == 0x20006601 && FIONCLEX == 0x20006602, "ioctl");
 __attribute__((naked)) static int umbra_ioctl(int fd __attribute__((unused)), unsigned long op __attribute__((unused)), ...) {
@@ -787,53 +1014,120 @@ _Static_assert(offsetof(struct umbra_control, floor) == 8,
  * vector registers. Only caller-scratch x9-x11 and condition flags change.
  * The same-image libc import has the binding policy documented above.
  * This reaches public dyld-bound fcntl calls, not libc-internal calls. */
-__attribute__((naked)) static int umbra_fcntl(int fd __attribute__((unused)), int command __attribute__((unused)), ...) {
-    __asm__ __volatile__(
-        "cmp w1, #1\n\t" /* F_GETFD */
-        "b.eq 2f\n\t"
-        "cmp w1, #2\n\t"
-        "b.eq 2f\n\t"
-        "cmp w1, #7\n\t" /* F_GETLK */
-        "b.eq 2f\n\t"
-        "cmp w1, #50\n\t" /* F_GETPATH */
-        "b.ne 1f\n\t"
-        "2: tbnz w0, #31, 1f\n\t"
-        "adrp x9, _umbra_control@PAGE\n\t"
-        "add x9, x9, _umbra_control@PAGEOFF\n\t"
-        "ldr x10, [x9]\n\t"
-        "movz x11, #0x4d31\n\t"
-        "movk x11, #0x4152, lsl #16\n\t"
-        "movk x11, #0x4252, lsl #32\n\t"
-        "movk x11, #0x554d, lsl #48\n\t"
-        "cmp x10, x11\n\t"
-        "b.ne 1f\n\t"
-        "ldr x10, [x9, #8]\n\t"
-        "uxtw x11, w0\n\t"
-        "cmp x11, x10\n\t"
-        "b.lo 6f\n\t"
-        "cmp w1, #2\n\t"
-        "b.eq 1f\n\t"
-        "b 5f\n\t"
-        "6: adrp x9, _umbra_aliases@PAGE\n\t"
-        "add x9, x9, _umbra_aliases@PAGEOFF\n\t"
-        "add x9, x9, x11\n\t"
-        "ldarb w10, [x9]\n\t"
-        "cbz w10, 1f\n\t"
-        "cmp w1, #2\n\t"
-        "b.ne 5f\n\t"
-        "ldr w1, [sp]\n\t"
-        "b _umbra_setfd\n\t"
-        "5: cmp w1, #1\n\t"
-        "b.ne 3f\n\t"
-        "b _umbra_getfd\n\t"
-        "3: cmp w1, #50\n\t"
-        "ldr x1, [sp]\n\t"
-        "b.ne 4f\n\t"
-        "b _umbra_getpath\n\t"
-        "4: "
-        "b _umbra_getlk\n\t"
-        "1: b _fcntl\n\t");
+/* The commands that are looked at: 0 F_DUPFD, 1 F_GETFD, 2 F_SETFD, 3 F_GETFL,
+ * 4 F_SETFL, 7 F_GETLK, 50 F_GETPATH, 51 F_FULLFSYNC, 67 F_DUPFD_CLOEXEC,
+ * 85 F_BARRIERFSYNC. */
+#define UMBRA_FCNTL(NAME, REAL) \
+__attribute__((naked)) static int NAME(int fd __attribute__((unused)), int command __attribute__((unused)), ...) { \
+    __asm__ __volatile__( \
+        "cmp w1, #0\n\t" \
+        "b.eq 2f\n\t" \
+        "cmp w1, #3\n\t" \
+        "b.eq 2f\n\t" \
+        "cmp w1, #4\n\t" \
+        "b.eq 2f\n\t" \
+        "cmp w1, #67\n\t" \
+        "b.eq 2f\n\t" \
+        "cmp w1, #51\n\t" \
+        "b.eq 2f\n\t" \
+        "cmp w1, #85\n\t" \
+        "b.eq 2f\n\t" \
+        "cmp w1, #1\n\t" \
+        "b.eq 2f\n\t" \
+        "cmp w1, #2\n\t" \
+        "b.eq 2f\n\t" \
+        "cmp w1, #7\n\t" \
+        "b.eq 2f\n\t" \
+        "cmp w1, #50\n\t" \
+        "b.ne 1f\n\t" \
+        "2: tbnz w0, #31, 1f\n\t" \
+        "adrp x9, _umbra_control@PAGE\n\t" \
+        "add x9, x9, _umbra_control@PAGEOFF\n\t" \
+        "ldr x10, [x9]\n\t" \
+        "movz x11, #0x4d31\n\t" \
+        "movk x11, #0x4152, lsl #16\n\t" \
+        "movk x11, #0x4252, lsl #32\n\t" \
+        "movk x11, #0x554d, lsl #48\n\t" \
+        "cmp x10, x11\n\t" \
+        "b.ne 1f\n\t" \
+        "ldr x10, [x9, #8]\n\t" \
+        "uxtw x11, w0\n\t" \
+        "cmp x11, x10\n\t" \
+        "b.lo 6f\n\t" \
+        "cmp w1, #2\n\t" \
+        "b.ne 5f\n\t" \
+        "ldr w1, [sp]\n\t" \
+        "b _umbra_setfd\n\t" \
+        "6: adrp x9, _umbra_aliases@PAGE\n\t" \
+        "add x9, x9, _umbra_aliases@PAGEOFF\n\t" \
+        "add x9, x9, x11\n\t" \
+        "ldarb w10, [x9]\n\t" \
+        "cbz w10, 1f\n\t" \
+        "cmp w10, #1\n\t" \
+        "b.eq 8f\n\t" \
+        "stp x29, x30, [sp, #-32]!\n\t" \
+        "stp x0, x1, [sp, #16]\n\t" \
+        "mov x29, sp\n\t" \
+        "bl _umbra_low\n\t" \
+        "mov w10, w0\n\t" \
+        "ldp x0, x1, [sp, #16]\n\t" \
+        "ldp x29, x30, [sp], #32\n\t" \
+        "cbz w10, 1f\n\t" \
+        "8:\n\t" \
+        "cmp w1, #2\n\t" \
+        "b.ne 5f\n\t" \
+        "ldr w1, [sp]\n\t" \
+        "b _umbra_setfd\n\t" \
+        "5: cmp w1, #0\n\t" \
+        "b.eq 7f\n\t" \
+        "cmp w1, #3\n\t" \
+        "b.eq 7f\n\t" \
+        "cmp w1, #4\n\t" \
+        "b.eq 7f\n\t" \
+        "cmp w1, #67\n\t" \
+        "b.eq 7f\n\t" \
+        "cmp w1, #51\n\t" \
+        "b.eq 7f\n\t" \
+        "cmp w1, #85\n\t" \
+        "b.eq 7f\n\t" \
+        "cmp w1, #1\n\t" \
+        "b.ne 3f\n\t" \
+        "b _umbra_getfd\n\t" \
+        "3: cmp w1, #50\n\t" \
+        "ldr x1, [sp]\n\t" \
+        "b.ne 4f\n\t" \
+        "b _umbra_getpath\n\t" \
+        "4: " \
+        "b _umbra_getlk\n\t" \
+        "7: mov x2, #0\n\t" \
+        "cmp w1, #0\n\t" \
+        "b.eq 9f\n\t" \
+        "cmp w1, #4\n\t" \
+        "b.eq 9f\n\t" \
+        "cmp w1, #67\n\t" \
+        "b.ne 10f\n\t" \
+        "9: ldr x2, [sp]\n\t" \
+        "10:\n\t" \
+        "b _umbra_fcntl_more\n\t" \
+        "1: b " REAL "\n\t"); \
 }
+UMBRA_FCNTL(umbra_fcntl, "_fcntl")
+
+/* The C library asks for a stream's flags by this name. */
+extern int umbra_real_fcntl_nc(int, int, ...) __asm__("_fcntl$NOCANCEL");
+UMBRA_FCNTL(umbra_fcntl_nc, "\"_fcntl$NOCANCEL\"")
+
+extern ssize_t __readv_nocancel(int, const struct iovec *, int);
+extern ssize_t __preadv_nocancel(int, const struct iovec *, int, off_t);
+static ssize_t umbra_scatter(int fd, const struct iovec *vector, int count, int positioned, off_t offset) {
+    int failed = 0;
+    long value = umbra_trap4(positioned ? UMBRA_OP_PREADV : UMBRA_OP_READV, fd, (long)vector, count, offset, &failed);
+    return (ssize_t)umbra_finish(value, failed);
+}
+static ssize_t umbra_readv(int fd, const struct iovec *v, int n) { return umbra_owns(fd) ? umbra_scatter(fd, v, n, 0, 0) : readv(fd, v, n); }
+static ssize_t umbra_preadv(int fd, const struct iovec *v, int n, off_t at) { return umbra_owns(fd) ? umbra_scatter(fd, v, n, 1, at) : preadv(fd, v, n, at); }
+static ssize_t umbra_readv_nc(int fd, const struct iovec *v, int n) { return umbra_owns(fd) ? umbra_scatter(fd, v, n, 0, 0) : __readv_nocancel(fd, v, n); }
+static ssize_t umbra_preadv_nc(int fd, const struct iovec *v, int n, off_t at) { return umbra_owns(fd) ? umbra_scatter(fd, v, n, 1, at) : __preadv_nocancel(fd, v, n, at); }
 
 extern int fchmod(int, mode_t);
 static int umbra_fchmod(int fd, mode_t mode) {
@@ -909,6 +1203,28 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_dup2, (const void *)dup2},
         {(const void *)umbra_read, (const void *)read},
         {(const void *)umbra_write, (const void *)write},
+        {(const void *)umbra_pwrite, (const void *)pwrite},
+        {(const void *)umbra_writev, (const void *)writev},
+        {(const void *)umbra_pwritev, (const void *)pwritev},
+        {(const void *)umbra_readv, (const void *)readv},
+        {(const void *)umbra_preadv, (const void *)preadv},
+        {(const void *)umbra_readv_nc, (const void *)__readv_nocancel},
+        {(const void *)umbra_preadv_nc, (const void *)__preadv_nocancel},
+        {(const void *)umbra_pwritev_nc, (const void *)__pwritev_nocancel},
+        {(const void *)umbra_ftruncate, (const void *)ftruncate},
+        {(const void *)umbra_fsync, (const void *)fsync},
+        {(const void *)umbra_write_nc, (const void *)__write_nocancel},
+        {(const void *)umbra_writev_nc, (const void *)__writev_nocancel},
+        {(const void *)umbra_pwrite_nc, (const void *)__pwrite_nocancel},
+        {(const void *)umbra_read_nc, (const void *)__read_nocancel},
+        {(const void *)umbra_pread_nc, (const void *)__pread_nocancel},
+        {(const void *)umbra_fcntl_nc, (const void *)umbra_real_fcntl_nc},
+        {(const void *)umbra_close_nc, (const void *)__close_nocancel},
+        {(const void *)umbra_fsync_nc, (const void *)__fsync_nocancel},
+        {(const void *)umbra_fdatasync, (const void *)fdatasync},
+        {(const void *)umbra_futimes, (const void *)futimes},
+        {(const void *)umbra_futimens, (const void *)futimens},
+        {(const void *)umbra_fsetattrlist, (const void *)fsetattrlist},
         {(const void *)umbra_getcwd, (const void *)getcwd},
         {(const void *)umbra_flock, (const void *)flock},
         {(const void *)umbra_fchmod, (const void *)fchmod},

@@ -1,4 +1,8 @@
 //! Path-free descriptor identity query for local directory records.
+/// Offsets of `soi_linger` and `soi_rcv.sbi_timeo` in `struct socket_fdinfo`.
+const LINGER_AT: usize = 190;
+const TIMEOUT_AT: usize = 230;
+
 #[cfg(target_os = "macos")]
 pub fn query(
     task: umbra_core::TaskId,
@@ -45,6 +49,17 @@ pub fn query(
                 file_type: kind,
             },
         ));
+    }
+    // PROC_PIDFDSOCKETINFO is 3. The stand-in's mark is its unused linger time.
+    #[repr(C, align(8))]
+    struct SocketInfo([u8; 792]);
+    let mut socket = SocketInfo([0; 792]);
+    // SAFETY: the buffer has the size of struct socket_fdinfo.
+    let count =
+        unsafe { libc::proc_pidfdinfo(pid, fd.0, 3, (&mut socket as *mut SocketInfo).cast(), 792) };
+    let short = |at: usize| u16::from_ne_bytes([socket.0[at], socket.0[at + 1]]);
+    if count == 792 && short(LINGER_AT) == 0x4d31 && short(TIMEOUT_AT) == 0xe809 {
+        return Ok(umbra_core::DescriptorInspection::Reserved);
     }
     // Distinguish a closed number from a non-vnode descriptor, without paths.
     let needed =

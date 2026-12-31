@@ -7182,7 +7182,8 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
     ];
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
-        symbols.len() + internal.len() + 1
+        symbols.len() + internal.len() + 2,
+        "the fcntl row for internal calls names two symbols of the interposer"
     );
     assert!(replaced.contains("(const void *)umbra_fcntl_nc, (const void *)umbra_real_fcntl_nc}"));
     for name in internal {

@@ -1,0 +1,630 @@
+/// A platform, ABI and namespace for one routed descriptor call. Memory is
+/// what `memory` holds; every other address is unmapped.
+#[derive(Clone)]
+struct Ground(Arc<std::sync::Mutex<GroundState>>);
+struct GroundState {
+    memory: std::collections::BTreeMap<u64, u8>,
+    /// Low numbers the kernel has, and the ones that carry the library's mark.
+    kernel: Vec<i32>,
+    marked: Vec<i32>,
+    /// What a read finds, where an append ends, the short-write bound, and how
+    /// much of a partly readable write lands.
+    content: Vec<u8>,
+    end: Option<u64>,
+    bound: u64,
+    lands: u64,
+    request: RoutedRequest,
+    resolved: Vec<(FsOp, RoutedRequest)>,
+    answers: Vec<OperationOutcome>,
+    listings: Vec<(i32, i32)>,
+}
+const GROUND_PAGE: u64 = 0x4000;
+impl Ground {
+    fn get(&self) -> std::sync::MutexGuard<'_, GroundState> {
+        self.0.lock().unwrap()
+    }
+    fn map(&self, address: u64, bytes: &[u8]) {
+        let mut state = self.get();
+        for (at, byte) in (address..).zip(bytes) {
+            state.memory.insert(at, *byte);
+        }
+    }
+    fn parts(&self, address: u64, parts: &[(u64, u64)]) {
+        let list: Vec<u8> = parts
+            .iter()
+            .flat_map(|(at, size)| [at.to_le_bytes(), size.to_le_bytes()].concat())
+            .collect();
+        self.map(address, &list);
+    }
+    fn bytes(&self, address: u64, count: u64) -> Vec<u8> {
+        let state = self.get();
+        (address..address + count)
+            .map(|at| state.memory[&at])
+            .collect()
+    }
+    fn answer(&self) -> OperationOutcome {
+        self.get().answers.last().expect("an answer").clone()
+    }
+    fn number(&self) -> u64 {
+        match self.answer() {
+            OperationOutcome::Success { return_value } => return_value,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+fn unmapped() -> UmbraError {
+    error(ErrorKind::Io, "test.memory", "unmapped page")
+}
+impl TraceBackend for Ground {
+    fn launch(&mut self, _: LaunchSpec) -> Result<ProcessHandle> {
+        unreachable!()
+    }
+    fn next_event(&mut self) -> Result<TraceEvent> {
+        unreachable!()
+    }
+    fn poll_event(&mut self, _: std::time::Duration) -> Result<umbra_platform::EventPoll> {
+        unreachable!()
+    }
+    fn read_memory(&mut self, _: TaskId, address: u64, out: &mut [u8]) -> Result<()> {
+        let state = self.get();
+        for (at, byte) in (address..).zip(out) {
+            *byte = *state.memory.get(&at).ok_or_else(unmapped)?;
+        }
+        Ok(())
+    }
+    fn write_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
+        unreachable!()
+    }
+    fn copyout_memory(&mut self, _: TaskId, _: u64, _: &[u8]) -> Result<()> {
+        unreachable!()
+    }
+    /// As the macOS backend: one unmapped page refuses the whole copy.
+    fn copyout_read(&mut self, _: TaskId, address: u64, bytes: &[u8]) -> Result<ReadCopy> {
+        let mut state = self.get();
+        let end = address + bytes.len() as u64;
+        if (address..end).any(|at| !state.memory.contains_key(&at)) {
+            return Ok(ReadCopy::Unmapped);
+        }
+        state
+            .memory
+            .extend((address..end).zip(bytes.iter().copied()));
+        Ok(ReadCopy::Complete)
+    }
+    fn registers(&mut self, _: ThreadId) -> Result<RegisterSet> {
+        Ok(close_registers())
+    }
+    fn set_registers(&mut self, _: ThreadId, _: &RegisterSet) -> Result<()> {
+        Ok(())
+    }
+    fn resume(&mut self, _: ResumeCommand) -> Result<()> {
+        Ok(())
+    }
+}
+impl TraceControl for Ground {
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities::default()
+    }
+    fn kernel_descriptors(&mut self, _: TaskId) -> Result<Vec<i32>> {
+        Ok(self.get().kernel.clone())
+    }
+    fn inspect_descriptor(&mut self, _: ThreadId, fd: TracedFd) -> Result<DescriptorInspection> {
+        let state = self.get();
+        Ok(if state.marked.contains(&fd.0) {
+            DescriptorInspection::Reserved
+        } else if state.kernel.contains(&fd.0) {
+            DescriptorInspection::NonDirectory
+        } else {
+            DescriptorInspection::Closed
+        })
+    }
+    fn quiesce(&mut self, _: ProcessHandle) -> Result<QuiescedTree> {
+        unreachable!()
+    }
+    fn terminate(&mut self, _: ProcessHandle, _: TerminationPolicy) -> Result<()> {
+        Ok(())
+    }
+}
+impl SyscallAbi for Ground {
+    fn decode_entry(
+        &self,
+        registers: &RegisterSet,
+        _: &mut dyn TraceMemory,
+    ) -> Result<Option<FsOp>> {
+        use umbra_platform::*;
+        let word = |slot| darwin_word(registers, slot).unwrap();
+        let fd = TracedFd(word(1) as i32);
+        Ok(Some(match word(0) {
+            3 => FsOp::Write {
+                fd,
+                length: word(3),
+                offset: None,
+            },
+            INTERPOSE_PWRITE => FsOp::Write {
+                fd,
+                length: word(3),
+                offset: Some(word(4)),
+            },
+            INTERPOSE_WRITEV => FsOp::Write {
+                fd,
+                length: 0,
+                offset: None,
+            },
+            INTERPOSE_READV => FsOp::Read {
+                fd,
+                length: 0,
+                offset: None,
+            },
+            other => panic!("op {other}"),
+        }))
+    }
+    fn apply_rewrite(&self, _: &mut RegisterSet, _: &PreparedRewrite) -> Result<()> {
+        unreachable!()
+    }
+    fn emulate_result(&self, _: &mut RegisterSet, result: &EmulatedResult) -> Result<()> {
+        self.get().answers.push(result.outcome.clone());
+        Ok(())
+    }
+}
+impl NamespaceResolver for Ground {
+    fn resolve(&mut self, _: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction> {
+        let mut state = self.get();
+        let request = std::mem::take(&mut state.request);
+        let (count, memory_writes) = match operation {
+            FsOp::Read { length, .. } => {
+                let bytes: Vec<u8> = state
+                    .content
+                    .iter()
+                    .take(*length as usize)
+                    .copied()
+                    .collect();
+                (bytes.len() as u64, vec![MemoryWrite { address: 0, bytes }])
+            }
+            _ if matches!(request.write_extent, WriteExtent::Faulted { .. }) => {
+                (state.lands, vec![])
+            }
+            _ => match &request.write_bytes {
+                Some(Ok(bytes)) => (bytes.len() as u64, vec![]),
+                other => panic!("{other:?}"),
+            },
+        };
+        state.resolved.push((operation.clone(), request));
+        Ok(ResolvedAction::Emulate(EmulatedResult {
+            outcome: OperationOutcome::Success {
+                return_value: count,
+            },
+            memory_writes,
+        }))
+    }
+}
+impl NamespaceSession for Ground {
+    fn set_routed_request(&mut self, request: RoutedRequest) -> Result<()> {
+        self.get().request = request;
+        Ok(())
+    }
+    fn routed_end(&self) -> Option<u64> {
+        self.get().end
+    }
+    fn routed_bound(&self) -> Result<u64> {
+        Ok(self.get().bound)
+    }
+    fn duplicate_listing(
+        &mut self,
+        _: &ProcessContext,
+        source: TracedFd,
+        target: TracedFd,
+    ) -> Result<()> {
+        self.get().listings.push((source.0, target.0));
+        Ok(())
+    }
+    fn renew_writer(&mut self) -> Result<WriterLease> {
+        unreachable!("the clock is stopped")
+    }
+    fn prepare(&mut self, id: OperationId, action: &ResolvedAction) -> Result<PreparedAction> {
+        Ok(PreparedAction {
+            operation_id: id,
+            action: action.clone(),
+            local_open: None,
+        })
+    }
+    fn observe_result(&mut self, _: OperationId, _: &OperationOutcome) -> Result<()> {
+        Ok(())
+    }
+    fn commit(&mut self, operation_id: OperationId) -> Result<CommitReceipt> {
+        Ok(CommitReceipt {
+            operation_id,
+            sequence: umbra_core::Sequence(1),
+        })
+    }
+    fn abort(&mut self, _: OperationId, _: &AbortReason) -> Result<()> {
+        Ok(())
+    }
+    fn checkpoint(&mut self, _: &CheckpointRequest) -> Result<Checkpoint> {
+        unreachable!()
+    }
+}
+/// Task 1 with a file open at 4096. The clock stands until the third value goes.
+fn ground() -> (Supervisor, Ground, StoppedClock) {
+    let clock = StoppedClock::at(Instant::now());
+    let mut s = supervisor();
+    let mut budget = routed_budget(4096);
+    budget.routed_chdir = true;
+    s.budget = Some(budget);
+    let ground = Ground(Arc::new(std::sync::Mutex::new(GroundState {
+        memory: std::collections::BTreeMap::new(),
+        kernel: vec![0, 1, 2],
+        marked: vec![],
+        content: vec![],
+        end: None,
+        bound: MAX_IO_BYTES as u64,
+        lands: 0,
+        request: RoutedRequest::default(),
+        resolved: vec![],
+        answers: vec![],
+        listings: vec![],
+    })));
+    s.platform.control = Box::new(ground.clone());
+    s.platform.abi = Box::new(ground.clone());
+    s.namespace = crate::namespace_owner::NamespaceOwner::Unmanaged(Box::new(ground.clone()));
+    open_routed(&mut s, task(1), TracedFd(4096), routed_file(false));
+    (s, ground, clock)
+}
+/// One call through the library, from its entry to its return.
+fn library_call(s: &mut Supervisor, ground: &Ground, words: &[u64]) -> Result<()> {
+    let mut bytes = vec![0; 272];
+    bytes[128..136].copy_from_slice(&umbra_platform::INTERPOSE_TRAP.to_le_bytes());
+    for (slot, word) in words.iter().enumerate() {
+        bytes[slot * 8..slot * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    s.handle_event(entry_with(
+        1,
+        RegisterSet::new(Architecture::Aarch64, bytes).unwrap(),
+    ))?;
+    if s.operations.is_empty() {
+        return Ok(());
+    }
+    s.handle_event(TraceEvent::SyscallExit {
+        task: task(1),
+        thread: ThreadId(task(1).0),
+        outcome: ground.answer(),
+    })
+}
+/// `fcntl(F_DUPFD)` as the library ends it, with `number` already reserved.
+fn copy_to(s: &mut Supervisor, ground: &Ground, source: u64, number: u64) {
+    ground.get().kernel.push(number as i32);
+    ground.get().marked.push(number as i32);
+    let words = [umbra_platform::INTERPOSE_DUPFD, source, number, 0];
+    library_call(s, ground, &words).unwrap();
+    assert_eq!(ground.number(), number);
+}
+fn close_routed(s: &mut Supervisor, fd: i32) {
+    routed_outcome(
+        s,
+        task(1),
+        RoutedEffect::Closed(TracedFd(fd)),
+        OperationOutcome::Success { return_value: 0 },
+    );
+}
+fn bound(s: &Supervisor, owner: TaskId) -> Vec<i32> {
+    let context = &s.process(owner).unwrap().context;
+    context.fds.keys().map(|fd| fd.0).collect()
+}
+
+#[test]
+fn routed_status_bits_are_shared_by_copies() {
+    let (mut s, ground, _clock) = ground();
+    copy_to(&mut s, &ground, 4096, 7);
+    child_of(&mut s, task(1), task(2), ChildKind::Fork);
+    let appends = |s: &Supervisor, owner, fd| {
+        s.process(owner).unwrap().context.fds[&TracedFd(fd)]
+            .flags
+            .append
+    };
+    for (through, flags) in [(4096, 8 | 4), (7, 0)] {
+        let set = [umbra_platform::INTERPOSE_SETFL, through, flags];
+        library_call(&mut s, &ground, &set).unwrap();
+        for fd in [4096, 7] {
+            library_call(&mut s, &ground, &[umbra_platform::INTERPOSE_GETFL, fd]).unwrap();
+            assert_eq!(ground.number(), 1 | flags, "O_WRONLY and the bits, on {fd}");
+            for owner in [task(1), task(2)] {
+                assert_eq!(appends(&s, owner, fd as i32), flags & 8 != 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn routed_position_follows_an_append() {
+    let (mut s, ground, _clock) = ground();
+    copy_to(&mut s, &ground, 4096, 7);
+    ground.map(1 << 20, b"line\n");
+    ground.get().end = Some(25);
+    library_call(&mut s, &ground, &[3, 4096, 1 << 20, 5]).unwrap();
+    assert_eq!(ground.number(), 5);
+    assert_eq!([view(&s, task(1), 4096), view(&s, task(1), 7)], [25, 25]);
+}
+
+#[test]
+fn routed_copy_number_replaces_a_binding_closed_behind_umbra() {
+    let (mut s, ground, _clock) = ground();
+    open_routed(&mut s, task(1), TracedFd(4097), routed_file(false));
+    let [first, second, copy] = [4096, 4097, 7].map(|fd| (task(1), TracedFd(fd)));
+    copy_to(&mut s, &ground, 4096, 7);
+    assert!(s.ofds.same(first, copy));
+    copy_to(&mut s, &ground, 4097, 7);
+    assert!(s.ofds.same(second, copy) && !s.ofds.same(first, copy));
+    assert_eq!(s.ofds.references(first), Some(1));
+}
+
+#[test]
+fn routed_traced_call_drops_a_copy_without_its_mark() {
+    let (mut s, ground, _clock) = ground();
+    copy_to(&mut s, &ground, 4096, 7);
+    let mut bytes = vec![0; 272];
+    bytes[..8].copy_from_slice(&7u64.to_le_bytes());
+    let registers = RegisterSet::new(Architecture::Aarch64, bytes).unwrap();
+    let thread = ThreadId(task(1).0);
+    s.drop_closed_copies(task(1), thread, &registers).unwrap();
+    assert_eq!(bound(&s, task(1)), [7, 4096], "a marked number stays");
+    // A host file has taken the number.
+    ground.get().marked.clear();
+    s.drop_closed_copies(task(1), thread, &registers).unwrap();
+    assert_eq!(bound(&s, task(1)), [4096]);
+    assert_eq!(s.ofds.references((task(1), TracedFd(4096))), Some(1));
+    assert!(s.carried.is_empty());
+}
+
+#[test]
+fn routed_call_on_a_copy_closed_by_another_thread_answers_ebadf() {
+    let (mut s, ground, _clock) = ground();
+    copy_to(&mut s, &ground, 4096, 7);
+    close_routed(&mut s, 7);
+    let call = |fd| [umbra_platform::INTERPOSE_PWRITE, fd, 1 << 20, 1, 0];
+    library_call(&mut s, &ground, &call(7)).unwrap();
+    assert_eq!(ground.answer(), OperationOutcome::Failure(Errno(9)));
+    // A number that never held a copy cannot come from the library.
+    assert_eq!(
+        library_call(&mut s, &ground, &call(8)).unwrap_err().kind,
+        ErrorKind::UnsupportedCapability
+    );
+}
+
+#[test]
+fn routed_vector_read_moves_the_position_once() {
+    let (mut s, ground, _clock) = ground();
+    ground.get().content = b"abcdefghij".to_vec();
+    ground.map(1 << 20, &[0; 64]);
+    ground.map(2 << 20, &[0; 64]);
+    ground.parts(4096, &[(1 << 20, 3), (9 << 20, 0), (2 << 20, 5)]);
+    let call = [umbra_platform::INTERPOSE_READV, 4096, 4096, 3];
+    library_call(&mut s, &ground, &call).unwrap();
+    assert_eq!(ground.number(), 8);
+    assert_eq!(ground.bytes(1 << 20, 4), b"abc\0");
+    assert_eq!(ground.bytes(2 << 20, 6), b"defgh\0");
+    assert_eq!(view(&s, task(1), 4096), 8);
+    assert_eq!(ground.get().resolved.len(), 1);
+}
+
+#[test]
+fn routed_vector_read_fault_keeps_filled_parts() {
+    let (mut s, ground, _clock) = ground();
+    ground.get().content = b"abcdefghij".to_vec();
+    ground.map(1 << 20, &[0; 64]);
+    ground.parts(4096, &[(1 << 20, 3), (9 << 20, 5)]);
+    let call = [umbra_platform::INTERPOSE_READV, 4096, 4096, 2];
+    library_call(&mut s, &ground, &call).unwrap();
+    assert_eq!(ground.answer(), OperationOutcome::Failure(Errno(14)));
+    assert_eq!(ground.bytes(1 << 20, 4), b"abc\0");
+    assert_eq!(view(&s, task(1), 4096), 3);
+}
+
+#[test]
+fn routed_vector_read_unmapped_part_fills_the_pages_before_it() {
+    let (mut s, ground, _clock) = ground();
+    ground.get().content = vec![b'x'; 3 * GROUND_PAGE as usize];
+    ground.map(1 << 20, &vec![0; 2 * GROUND_PAGE as usize]);
+    ground.parts(4096, &[(1 << 20, 3 * GROUND_PAGE)]);
+    let call = [umbra_platform::INTERPOSE_READV, 4096, 4096, 1];
+    library_call(&mut s, &ground, &call).unwrap();
+    assert_eq!(ground.answer(), OperationOutcome::Failure(Errno(14)));
+    let filled = ground.bytes(1 << 20, 2 * GROUND_PAGE);
+    assert!(filled.iter().all(|byte| *byte == b'x'));
+    assert_eq!(view(&s, task(1), 4096), 2 * GROUND_PAGE);
+}
+
+/// A plain write answers short, so what lies past one transfer is not read.
+#[test]
+fn routed_plain_cap_ignores_a_bad_tail() {
+    let (mut s, ground, _clock) = ground();
+    ground.get().bound = 4;
+    ground.map(1 << 20, b"four");
+    library_call(&mut s, &ground, &[3, 4096, 1 << 20, 100]).unwrap();
+    assert_eq!(ground.number(), 4);
+    assert_eq!(view(&s, task(1), 4096), 4);
+    let (_, request) = ground.get().resolved.pop().unwrap();
+    assert_eq!(request.write_bytes, Some(Ok(b"four".to_vec())));
+}
+
+/// The bytes before the unreadable one, how many of them are in whole parts,
+/// and EFAULT for the program while the position keeps what landed.
+#[test]
+fn routed_vector_write_fault_counts_the_whole_parts() {
+    let (mut s, ground, _clock) = ground();
+    ground.get().lands = 3;
+    ground.map(1 << 20, b"abc");
+    let last = (3 << 20) - 2;
+    ground.map(last, b"de");
+    ground.parts(4096, &[(1 << 20, 3), (last, 9)]);
+    let call = [umbra_platform::INTERPOSE_WRITEV, 4096, 4096, 2];
+    library_call(&mut s, &ground, &call).unwrap();
+    assert_eq!(ground.answer(), OperationOutcome::Failure(Errno(14)));
+    assert_eq!(view(&s, task(1), 4096), 3);
+    let (_, request) = ground.get().resolved.pop().unwrap();
+    assert_eq!(request.write_bytes, Some(Ok(b"abcde".to_vec())));
+    assert_eq!(
+        request.write_extent,
+        WriteExtent::Faulted {
+            parts: 3,
+            vector: true
+        }
+    );
+}
+
+#[test]
+fn routed_write_count_above_the_largest_int_is_refused_as_einval() {
+    let (mut s, ground, _clock) = ground();
+    for words in [
+        [3, 4096, 1 << 20, 1 << 31, 0],
+        [
+            umbra_platform::INTERPOSE_PWRITE,
+            4096,
+            1 << 20,
+            u64::MAX,
+            0,
+        ],
+    ] {
+        library_call(&mut s, &ground, &words).unwrap();
+        assert_eq!(ground.answer(), OperationOutcome::Failure(Errno(22)));
+    }
+    assert!(ground.get().resolved.is_empty());
+}
+
+#[test]
+fn routed_write_buffer_that_cannot_be_reserved_is_named() {
+    let refused = call_buffer("write", 1 << 63).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::UnsupportedCapability);
+    let text = refused.to_string();
+    assert!(
+        text.contains("routed write of 9223372036854775808 bytes") && text.contains("reserve"),
+        "{text}"
+    );
+}
+
+fn exec(s: &mut Supervisor) -> Result<()> {
+    s.handle_event(TraceEvent::Exec {
+        task: task(1),
+        thread: ThreadId(task(1).0),
+        exec_generation: 1,
+    })
+}
+
+#[test]
+fn routed_carried_copy_passes_exec() {
+    let (mut s, ground, _clock) = ground();
+    copy_to(&mut s, &ground, 4096, 7);
+    copy_to(&mut s, &ground, 4096, 8);
+    // The kernel closed 8 in the new image.
+    ground.get().kernel.retain(|fd| *fd != 8);
+    exec(&mut s).unwrap();
+    assert_eq!(bound(&s, task(1)), [7, 4096]);
+    assert_eq!(s.ofds.references((task(1), TracedFd(7))), Some(2));
+    assert_eq!(s.carried.len(), 1);
+}
+
+/// dup2 puts an ordinary copy on the number, and exec refuses that one.
+#[test]
+fn routed_carried_copy_mark_ends_at_dup2() {
+    let (mut s, ground, _clock) = ground();
+    copy_to(&mut s, &ground, 4096, 7);
+    let dup2 = [umbra_platform::INTERPOSE_DUP2, 4096, 7];
+    library_call(&mut s, &ground, &dup2).unwrap();
+    assert!(s.carried.is_empty());
+    let refused = exec(&mut s).unwrap_err().to_string();
+    assert!(refused.contains("below the descriptor fence"), "{refused}");
+}
+
+#[test]
+fn routed_carried_copy_mark_ends_at_close() {
+    let (mut s, ground, _clock) = ground();
+    copy_to(&mut s, &ground, 4096, 7);
+    close_routed(&mut s, 7);
+    assert!(s.carried.is_empty());
+    assert_eq!(bound(&s, task(1)), [4096]);
+}
+
+#[test]
+fn routed_carried_copy_marks_end_with_the_process() {
+    let (mut s, ground, _clock) = ground();
+    copy_to(&mut s, &ground, 4096, 7);
+    child_of(&mut s, task(1), task(2), ChildKind::Fork);
+    let owners = |s: &Supervisor| s.carried.iter().map(|(owner, _)| *owner).collect::<Vec<_>>();
+    assert_eq!(owners(&s), [task(1), task(2)]);
+    s.handle_event(TraceEvent::Exit {
+        task: task(2),
+        status: ExitStatus::Code(0),
+    })
+    .unwrap();
+    assert_eq!(owners(&s), [task(1)]);
+    assert_eq!(s.ofds.references((task(1), TracedFd(7))), Some(2));
+}
+
+fn set_flags(s: &mut Supervisor, ground: &Ground, fd: u64, mark: u64) -> Result<()> {
+    library_call(s, ground, &[umbra_platform::INTERPOSE_SETFD, fd, mark])
+}
+
+#[test]
+fn routed_close_on_fork_leaves_the_child() {
+    let (mut s, ground, _clock) = ground();
+    copy_to(&mut s, &ground, 4096, 7);
+    copy_to(&mut s, &ground, 4096, 8);
+    set_flags(&mut s, &ground, 4096, 2).unwrap();
+    set_flags(&mut s, &ground, 7, 2).unwrap();
+    child_of(&mut s, task(1), task(2), ChildKind::Fork);
+    assert_eq!(bound(&s, task(2)), [8]);
+    assert_eq!(bound(&s, task(1)), [7, 8, 4096]);
+}
+
+/// Bit 2 of the mark is what FIOCLEX and FIONCLEX send.
+#[test]
+fn routed_close_on_fork_stays_over_a_close_on_exec_change() {
+    let (mut s, ground, _clock) = ground();
+    copy_to(&mut s, &ground, 4096, 7);
+    for fd in [4096, 7] {
+        for (mark, flags) in [(2, 2), (4 | 1, 3), (4, 2)] {
+            set_flags(&mut s, &ground, fd, mark).unwrap();
+            library_call(&mut s, &ground, &[5, fd]).unwrap();
+            assert_eq!(ground.number(), flags, "mark {mark} on {fd}");
+        }
+        set_flags(&mut s, &ground, fd, 0).unwrap();
+        assert!(!s.unforked.contains(&(task(1), TracedFd(fd as i32))));
+    }
+}
+
+#[test]
+fn routed_close_on_fork_of_a_dup2_copy_is_refused_by_name() {
+    for (mark, words) in [
+        (2, "F_SETFD 2 (FD_CLOFORK) on descriptor 9, a dup2 copy"),
+        (3, "F_SETFD 3 (FD_CLOFORK) on descriptor 9, a dup2 copy"),
+        (u64::MAX, "flag of descriptor 9 could not be set"),
+    ] {
+        let (mut s, ground, _clock) = ground();
+        let dup2 = [umbra_platform::INTERPOSE_DUP2, 4096, 9];
+        library_call(&mut s, &ground, &dup2).unwrap();
+        let refused = set_flags(&mut s, &ground, 9, mark).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::UnsupportedCapability);
+        let text = refused.to_string();
+        assert!(text.contains("unsupported low alias flags"), "{text}");
+        assert!(text.contains(words), "{text}");
+    }
+}
+
+/// Copies of one folder read one position, also under a number that a spawn
+/// action gave it.
+#[test]
+fn routed_moved_folder_copies_share_a_listing() {
+    let (mut s, ground, _clock) = ground();
+    let mut folder = bound_fd(b"/list");
+    folder.directory = true;
+    open_routed(&mut s, task(1), TracedFd(4097), folder);
+    copy_to(&mut s, &ground, 4097, 7);
+    let (request, authorization) = directory_request(&s, 1, vec![SpawnAction::Dup2(7, 20)]);
+    s.dispatch(request).unwrap();
+    ground.get().kernel.push(20);
+    ground.get().listings.clear();
+    s.dispatch(TraceEvent::SpawnChild {
+        authorization,
+        child: ProcessHandle(task(3)),
+    })
+    .unwrap();
+    assert_eq!(bound(&s, task(3)), [7, 20, 4096, 4097]);
+    assert_eq!(ground.get().listings, [(7, 20), (7, 4097)]);
+}

@@ -47,6 +47,33 @@ pub const INTERPOSE_DUP: u64 = 13;
 pub const INTERPOSE_DUP2: u64 = 14;
 /// Change a routed low alias close-on-exec flag.
 pub const INTERPOSE_SETFD: u64 = 16;
+/// `pwrite`: x1 descriptor, x2 buffer, x3 count, x4 offset.
+pub const INTERPOSE_PWRITE: u64 = 17;
+/// `writev`: x1 descriptor, x2 part list, x3 part count.
+pub const INTERPOSE_WRITEV: u64 = 18;
+/// `ftruncate`: x1 descriptor, x2 length.
+pub const INTERPOSE_FTRUNCATE: u64 = 19;
+/// `fcntl(F_GETFL)`: x1 descriptor.
+pub const INTERPOSE_GETFL: u64 = 20;
+/// `fcntl(F_SETFL)`: x1 descriptor, x2 flags.
+pub const INTERPOSE_SETFL: u64 = 21;
+/// `fcntl(F_DUPFD)` and `F_DUPFD_CLOEXEC`: x1 descriptor, x2 the low number that
+/// the library has reserved for the copy, x3 whether it closes on exec.
+pub const INTERPOSE_DUPFD: u64 = 22;
+/// `fsync`, `fdatasync` and `fcntl(F_FULLFSYNC)`: x1 descriptor, x2 whether only
+/// the data is asked for.
+pub const INTERPOSE_SYNC: u64 = 23;
+/// `futimes`, `futimens` and `fsetattrlist` with times: x1 descriptor, x2 the other
+/// four arguments of `fsetattrlist`, as 64-bit words.
+pub const INTERPOSE_SETTIMES: u64 = 24;
+/// Fill the table of low numbers that a new image starts with: x1 buffer, x2 size.
+pub const INTERPOSE_ALIASES: u64 = 25;
+/// `pwritev`: as [`INTERPOSE_WRITEV`], with the offset in x4.
+pub const INTERPOSE_PWRITEV: u64 = 26;
+/// `readv`: x1 descriptor, x2 part list, x3 part count.
+pub const INTERPOSE_READV: u64 = 27;
+/// `preadv`: as [`INTERPOSE_READV`], with the offset in x4.
+pub const INTERPOSE_PREADV: u64 = 28;
 pub mod shutdown;
 
 pub use umbra_core::{

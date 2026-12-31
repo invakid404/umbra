@@ -12,6 +12,13 @@ use tempfile::TempDir;
 use umbra_storage_local::LocalStorage;
 use uuid::Uuid;
 mod custody;
+mod routed_calls;
+
+thread_local! {
+    /// What `clock_now` answers on this thread; `None` is the real clock.
+    pub(super) static CLOCK: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
 
 #[derive(Default)]
 struct Log {

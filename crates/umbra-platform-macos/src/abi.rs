@@ -109,8 +109,57 @@ fn decode_interpose(regs: &RegisterSet, memory: &mut dyn TraceMemory) -> Result<
         },
         INTERPOSE_WRITE => FsOp::Write {
             fd: TracedFd(get(regs, 1)? as i32),
-            length: transfer_length(get(regs, 3)?),
+            length: get(regs, 3)?,
             offset: None,
+        },
+        umbra_platform::INTERPOSE_PWRITE => FsOp::Write {
+            fd: TracedFd(get(regs, 1)? as i32),
+            length: get(regs, 3)?,
+            offset: Some(get(regs, 4)?),
+        },
+        umbra_platform::INTERPOSE_WRITEV => FsOp::Write {
+            fd: TracedFd(get(regs, 1)? as i32),
+            length: 0,
+            offset: None,
+        },
+        umbra_platform::INTERPOSE_READV | umbra_platform::INTERPOSE_PREADV => FsOp::Read {
+            fd: TracedFd(get(regs, 1)? as i32),
+            length: 0,
+            offset: (operation == umbra_platform::INTERPOSE_PREADV)
+                .then(|| get(regs, 4))
+                .transpose()?,
+        },
+        umbra_platform::INTERPOSE_PWRITEV => FsOp::Write {
+            fd: TracedFd(get(regs, 1)? as i32),
+            length: 0,
+            offset: Some(get(regs, 4)?),
+        },
+        umbra_platform::INTERPOSE_SYNC => FsOp::Sync {
+            fd: TracedFd(get(regs, 1)? as i32),
+            data_only: get(regs, 2)? != 0,
+        },
+        umbra_platform::INTERPOSE_SETTIMES => {
+            let mut call = [0u8; 32];
+            memory.read(get(regs, 2)?, &mut call)?;
+            let mut shaped = regs.clone();
+            for (slot, word) in call.chunks(8).enumerate() {
+                set(
+                    &mut shaped,
+                    slot + 2,
+                    u64::from_le_bytes(word.try_into().unwrap()),
+                )?;
+            }
+            let (accessed_nanos, modified_nanos, _) =
+                setattrlist_times_inner(&shaped, memory, true)?;
+            FsOp::SetDescriptorTimes {
+                fd: TracedFd(get(regs, 1)? as i32),
+                accessed_nanos,
+                modified_nanos,
+            }
+        }
+        umbra_platform::INTERPOSE_FTRUNCATE => FsOp::Ftruncate {
+            fd: TracedFd(get(regs, 1)? as i32),
+            length: get(regs, 2)?,
         },
         INTERPOSE_FCHMOD => FsOp::Fchmod {
             fd: TracedFd(get(regs, 1)? as i32),
@@ -722,18 +771,19 @@ fn setattrlist_times(
         // cannot have passed because the attrlist stopped being parsed. It also
         // keeps every helper and constant below live, so enabling the probe
         // changes no warning this crate emits.
-        setattrlist_times_inner(regs, memory)?;
+        setattrlist_times_inner(regs, memory, false)?;
         Err(unsupported("mutation probe: setattrlistat is refused"))
     }
     #[cfg(not(feature = "mutation-probe-setattrlistat"))]
     {
-        setattrlist_times_inner(regs, memory)
+        setattrlist_times_inner(regs, memory, false)
     }
 }
 
 fn setattrlist_times_inner(
     regs: &RegisterSet,
     memory: &mut dyn TraceMemory,
+    descriptor: bool,
 ) -> Result<(Option<i128>, Option<i128>, bool)> {
     let options = get(regs, 5)? as u32;
     if options & !(FSOPT_NOFOLLOW | FSOPT_UTIMES_NULL) != 0 {
@@ -800,13 +850,17 @@ fn setattrlist_times_inner(
         // `tv_nsec` outside one second is not a time this decode can normalise
         // without inventing a second's worth of meaning. Darwin answers
         // `EINVAL`; refusing is umbra's equivalent and keeps the refusal
-        // visible.
-        if !(0..1_000_000_000).contains(&nanos) {
+        // visible. A call on a descriptor stores the sum, as Darwin does.
+        if !descriptor && !(0..1_000_000_000).contains(&nanos) {
             return Err(unsupported(format!("setattrlistat tv_nsec {nanos}")));
         }
-        Ok(Some(
-            i128::from(seconds) * 1_000_000_000 + i128::from(nanos),
-        ))
+        let total = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+        // It also keeps the sum inside a signed 64-bit count of nanoseconds.
+        Ok(Some(if descriptor {
+            total.clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+        } else {
+            total
+        }))
     };
     // Ascending bit order, which is the order the buffer is packed in.
     let modified = take(ATTR_CMN_MODTIME)?;
@@ -1554,6 +1608,18 @@ mod tests {
             ("UMBRA_OP_DUP", umbra_platform::INTERPOSE_DUP),
             ("UMBRA_OP_DUP2", umbra_platform::INTERPOSE_DUP2),
             ("UMBRA_OP_SETFD", umbra_platform::INTERPOSE_SETFD),
+            ("UMBRA_OP_PWRITE", umbra_platform::INTERPOSE_PWRITE),
+            ("UMBRA_OP_WRITEV", umbra_platform::INTERPOSE_WRITEV),
+            ("UMBRA_OP_FTRUNCATE", umbra_platform::INTERPOSE_FTRUNCATE),
+            ("UMBRA_OP_GETFL", umbra_platform::INTERPOSE_GETFL),
+            ("UMBRA_OP_SETFL", umbra_platform::INTERPOSE_SETFL),
+            ("UMBRA_OP_DUPFD", umbra_platform::INTERPOSE_DUPFD),
+            ("UMBRA_OP_SYNC", umbra_platform::INTERPOSE_SYNC),
+            ("UMBRA_OP_SETTIMES", umbra_platform::INTERPOSE_SETTIMES),
+            ("UMBRA_OP_ALIASES", umbra_platform::INTERPOSE_ALIASES),
+            ("UMBRA_OP_PWRITEV", umbra_platform::INTERPOSE_PWRITEV),
+            ("UMBRA_OP_READV", umbra_platform::INTERPOSE_READV),
+            ("UMBRA_OP_PREADV", umbra_platform::INTERPOSE_PREADV),
         ] {
             assert_eq!(
                 ours,
@@ -1608,6 +1674,149 @@ mod tests {
                 .errno,
             Some(Errno(14))
         );
+    }
+
+    /// Every op code that carries a storage call, with its operands apart.
+    #[test]
+    fn routed_descriptor_op_codes_decode() {
+        use umbra_platform::*;
+        let fd = TracedFd(4096);
+        let mut memory = strings();
+        let mut decode = |op, a: u64, b: u64, c: u64| {
+            DarwinArm64Abi
+                .decode_entry(&entry(INTERPOSE_TRAP, [op, 4096, a, b, c]), &mut memory)
+                .unwrap()
+                .unwrap()
+        };
+        let write = |length, offset| FsOp::Write { fd, length, offset };
+        let read = |offset| FsOp::Read {
+            fd,
+            length: 0,
+            offset,
+        };
+        // The parts of a vector call are read by the supervisor, so the decoded
+        // length is 0. x2 is the part list and x3 the number of parts.
+        for (found, expected) in [
+            (decode(INTERPOSE_WRITE, 1024, 5, 9), write(5, None)),
+            (decode(INTERPOSE_PWRITE, 1024, 5, 9), write(5, Some(9))),
+            (decode(INTERPOSE_WRITEV, 1024, 5, 9), write(0, None)),
+            (decode(INTERPOSE_PWRITEV, 1024, 5, 9), write(0, Some(9))),
+            (decode(INTERPOSE_READV, 1024, 5, 9), read(None)),
+            (decode(INTERPOSE_PREADV, 1024, 5, 9), read(Some(9))),
+            (
+                decode(INTERPOSE_FTRUNCATE, 7, 0, 0),
+                FsOp::Ftruncate { fd, length: 7 },
+            ),
+            (
+                decode(INTERPOSE_SYNC, 0, 0, 0),
+                FsOp::Sync {
+                    fd,
+                    data_only: false,
+                },
+            ),
+            (
+                decode(INTERPOSE_SYNC, 1, 0, 0),
+                FsOp::Sync {
+                    fd,
+                    data_only: true,
+                },
+            ),
+        ] {
+            assert_eq!(found, expected);
+        }
+    }
+
+    /// The decoder hands the count over unchanged. The supervisor answers EINVAL
+    /// above the largest `int`, so a count cut to that size here would write.
+    #[test]
+    fn routed_write_count_above_int_max_is_einval() {
+        let mut memory = strings();
+        for op in [INTERPOSE_WRITE, umbra_platform::INTERPOSE_PWRITE] {
+            for count in [i32::MAX as u64, i32::MAX as u64 + 1, u64::MAX] {
+                let call = entry(INTERPOSE_TRAP, [op, 4096, 1024, count, 0]);
+                match DarwinArm64Abi.decode_entry(&call, &mut memory).unwrap() {
+                    Some(FsOp::Write { length, .. }) => assert_eq!(length, count),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
+    /// A times call on a descriptor: the library passes the four arguments of
+    /// `fsetattrlist` in memory at x2.
+    fn descriptor_times(times: &[(i64, i64)]) -> Result<Option<FsOp>> {
+        const CALL: usize = 208;
+        let (shaped, mut memory) = setattrlistat_entry(
+            ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME,
+            times,
+            0,
+            ATTR_BIT_MAP_COUNT,
+            0,
+            None,
+        );
+        for slot in 0..4 {
+            let word = get(&shaped, slot + 2).unwrap().to_le_bytes();
+            memory.data[CALL + slot * 8..][..8].copy_from_slice(&word);
+        }
+        let call = [
+            umbra_platform::INTERPOSE_SETTIMES,
+            4096,
+            4096 + CALL as u64,
+            0,
+            0,
+        ];
+        DarwinArm64Abi.decode_entry(&entry(INTERPOSE_TRAP, call), &mut memory)
+    }
+
+    fn times(modified: i128, accessed: i128) -> FsOp {
+        FsOp::SetDescriptorTimes {
+            fd: TracedFd(4096),
+            accessed_nanos: Some(accessed),
+            modified_nanos: Some(modified),
+        }
+    }
+
+    #[test]
+    fn routed_times_with_odd_nanoseconds_are_summed() {
+        assert_eq!(
+            descriptor_times(&[(5, 1_000_000_001), (5, -1)]).unwrap(),
+            Some(times(6_000_000_001, 4_999_999_999))
+        );
+    }
+
+    #[test]
+    fn routed_far_times_are_clamped() {
+        assert_eq!(
+            descriptor_times(&[(i64::MAX, 0), (i64::MIN, 0)]).unwrap(),
+            Some(times(i64::MAX.into(), i64::MIN.into()))
+        );
+    }
+
+    /// The operation names no path, so no path of the caller can be rewritten.
+    #[test]
+    fn routed_descriptor_times_are_not_a_path_operation() {
+        assert_eq!(
+            descriptor_times(&[(1, 2), (3, 4)]).unwrap(),
+            Some(times(1_000_000_002, 3_000_000_004))
+        );
+        assert!(path_operands(INTERPOSE_TRAP).map_or(true, |paths| paths.is_empty()));
+    }
+
+    /// The call by path keeps its answer: only a descriptor's times are summed.
+    #[test]
+    fn path_times_keep_the_nanosecond_check() {
+        for nanos in [-1, 1_000_000_000] {
+            let (regs, mut memory) = setattrlistat_entry(
+                ATTR_CMN_MODTIME,
+                &[(5, nanos)],
+                0,
+                ATTR_BIT_MAP_COUNT,
+                0,
+                None,
+            );
+            let refused = DarwinArm64Abi.decode_entry(&regs, &mut memory).unwrap_err();
+            assert!(refused.to_string().contains(&format!("tv_nsec {nanos}")));
+        }
     }
 
     #[test]
@@ -2867,7 +3076,7 @@ mod tests {
             .0;
         let normalised = body.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(
-            normalised, "return umbra_active() && fd >= 0 && ((uint64_t)fd >= umbra_control.floor || umbra_aliases[fd]);",
+            normalised, "return umbra_active() && fd >= 0 && ((uint64_t)fd >= umbra_control.floor || umbra_low(fd));",
             "`umbra_owns` changed. Its twin is `umbra_owns_descriptor` in \
              umbra-supervisor/src/events.rs, which gates the `FsOp::Fstat | \
              ReadDir | Fchdir | Close` descriptor fence and must express the \

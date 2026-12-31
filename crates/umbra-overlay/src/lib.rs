@@ -333,6 +333,14 @@ pub trait NamespaceSession: NamespaceResolver {
             "provider does not support userspace-routed operations",
         ))
     }
+    /// The position after an append write, when the pending call is one.
+    fn routed_end(&self) -> Option<u64> {
+        None
+    }
+    /// The most bytes of one short write.
+    fn routed_bound(&self) -> Result<u64> {
+        Ok(umbra_core::MAX_IO_BYTES as u64)
+    }
     /// Inject native stat layout and the current syscall's output-buffer binding.
     fn set_stat_encoder(&mut self, _encoder: Box<dyn StatEncoder>) -> Result<()> {
         Err(umbra_core::UmbraError::new(
@@ -597,6 +605,7 @@ pub fn dispatch(operation: &FsOp) -> Dispatch {
         | FsOp::Seek { .. } | FsOp::GetCwd
         | FsOp::Close { .. }
         | FsOp::Dup { .. }
+        | FsOp::SetDescriptorTimes { .. }
         | FsOp::Sync { .. } => Dispatch::ProcessState,
     }
 }

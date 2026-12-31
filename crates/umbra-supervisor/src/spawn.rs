@@ -33,6 +33,7 @@ impl PendingSpawns {
         token: SpawnToken,
         plan: SpawnPlan,
         context: &ProcessContext,
+        carried: &Carried,
     ) -> Result<SpawnAuthorization> {
         if token.parent != context.task
             || token.exec_generation != context.exec_generation
@@ -44,7 +45,7 @@ impl PendingSpawns {
         {
             return Err(invalid());
         }
-        validate(&plan, context)?;
+        validate(&plan, context, carried)?;
         self.epoch = self.epoch.checked_add(1).ok_or_else(invalid)?;
         let authorization = SpawnAuthorization {
             token,
@@ -160,13 +161,84 @@ impl PendingSpawns {
     }
 }
 
-pub(crate) fn validate(plan: &SpawnPlan, context: &ProcessContext) -> Result<()> {
-    validate_references(plan, |number| {
-        number >= 0 && context.fds.contains_key(&umbra_core::TracedFd(number))
-    })
+/// Copies made by `F_DUPFD`, which a new image takes over.
+pub(crate) type Carried = std::collections::BTreeSet<(TaskId, umbra_core::TracedFd)>;
+
+pub(crate) fn validate(
+    plan: &SpawnPlan,
+    context: &ProcessContext,
+    carried: &Carried,
+) -> Result<()> {
+    validate_references(
+        plan,
+        |number| number >= 0 && context.fds.contains_key(&umbra_core::TracedFd(number)),
+        |number| carried.contains(&(context.task, umbra_core::TracedFd(number))),
+    )
 }
 
-fn validate_references(plan: &SpawnPlan, mut virtual_fd: impl FnMut(i32) -> bool) -> Result<()> {
+/// The routed numbers a spawned child has, each with the parent's number it
+/// comes from.
+pub(crate) struct ChildTable {
+    pub(crate) routed: std::collections::BTreeMap<umbra_core::TracedFd, umbra_core::TracedFd>,
+}
+
+/// The kernel's order: close-on-fork, the actions, then close-on-exec, or
+/// everything that no action named with close-by-default.
+pub(crate) fn child_table(
+    plan: &SpawnPlan,
+    context: &ProcessContext,
+    unforked: &Carried,
+) -> ChildTable {
+    let mut table: std::collections::BTreeMap<_, _> = context
+        .fds
+        .iter()
+        .filter(|(fd, _)| !unforked.contains(&(context.task, **fd)))
+        .map(|(fd, state)| (*fd, (*fd, state.flags.close_on_exec, false)))
+        .collect();
+    for action in &plan.actions {
+        match *action {
+            SpawnAction::Close(number) => {
+                table.remove(&umbra_core::TracedFd(number));
+            }
+            SpawnAction::Dup2(source, target) => {
+                let (source, target) = (umbra_core::TracedFd(source), umbra_core::TracedFd(target));
+                match table.get(&source).copied() {
+                    // A number copied onto itself keeps its close-on-exec flag.
+                    Some((origin, exec, _)) => {
+                        table.insert(target, (origin, exec && source == target, true));
+                    }
+                    None => {
+                        table.remove(&target);
+                    }
+                }
+            }
+            SpawnAction::Inherit(number) => {
+                if let Some(entry) = table.get_mut(&umbra_core::TracedFd(number)) {
+                    (entry.1, entry.2) = (false, true);
+                }
+            }
+            _ => {}
+        }
+    }
+    let routed = table
+        .into_iter()
+        .filter(|(_, (_, exec, named))| {
+            if plan.close_on_exec_default {
+                *named
+            } else {
+                !exec
+            }
+        })
+        .map(|(fd, (origin, ..))| (fd, origin))
+        .collect();
+    ChildTable { routed }
+}
+
+fn validate_references(
+    plan: &SpawnPlan,
+    mut virtual_fd: impl FnMut(i32) -> bool,
+    carried: impl Fn(i32) -> bool,
+) -> Result<()> {
     if plan.actions.len() > 64 {
         return Err(UmbraError::new(
             ErrorKind::InvalidState,
@@ -186,8 +258,12 @@ fn validate_references(plan: &SpawnPlan, mut virtual_fd: impl FnMut(i32) -> bool
             ));
         }
         let collides = match *action {
-            SpawnAction::Close(fd) | SpawnAction::Inherit(fd) => virtual_fd(fd),
-            SpawnAction::Dup2(source, destination) => virtual_fd(source) || virtual_fd(destination),
+            SpawnAction::Inherit(fd) => virtual_fd(fd) && !carried(fd),
+            SpawnAction::Close(fd) => virtual_fd(fd) && !carried(fd),
+            SpawnAction::Dup2(source, destination) => {
+                (virtual_fd(source) && !carried(source))
+                    || (virtual_fd(destination) && !carried(destination))
+            }
             SpawnAction::Chdir(ref path) => {
                 if path.len() >= 1024 || path.contains(&0) {
                     return Err(invalid());
@@ -228,7 +304,7 @@ mod tests {
                 actions,
                 close_on_exec_default: false,
             };
-            assert!(validate_references(&plan, |fd| fd == 4096)
+            assert!(validate_references(&plan, |fd| fd == 4096, |_| false)
                 .unwrap_err()
                 .to_string()
                 .contains(diagnostic));
@@ -269,8 +345,12 @@ mod tests {
             close_on_exec_default: false,
         };
         let mut pending = PendingSpawns::default();
-        let authorization = pending.prepare(token, plan.clone(), &context).unwrap();
-        assert!(pending.prepare(token, plan.clone(), &context).is_err());
+        let authorization = pending
+            .prepare(token, plan.clone(), &context, &Carried::new())
+            .unwrap();
+        assert!(pending
+            .prepare(token, plan.clone(), &context, &Carried::new())
+            .is_err());
         for field in 0..6 {
             let mut wrong = authorization;
             match field {
@@ -287,15 +367,21 @@ mod tests {
         }
         assert_eq!(pending.consume(authorization).unwrap(), plan);
         assert!(pending.consume(authorization).is_err());
-        assert!(pending.prepare(token, plan.clone(), &context).is_err());
+        assert!(pending
+            .prepare(token, plan.clone(), &context, &Carried::new())
+            .is_err());
         token.sequence += 1;
-        let next = pending.prepare(token, plan.clone(), &context).unwrap();
+        let next = pending
+            .prepare(token, plan.clone(), &context, &Carried::new())
+            .unwrap();
         assert_ne!(next.table_generation, authorization.table_generation);
         assert!(pending.plan(authorization).is_err());
         assert_eq!(pending.consume(next).unwrap(), plan);
         token.sequence += 1;
         token.exec_generation += 1;
-        assert!(pending.prepare(token, plan, &context).is_err());
+        assert!(pending
+            .prepare(token, plan, &context, &Carried::new())
+            .is_err());
     }
 
     #[test]
@@ -333,11 +419,15 @@ mod tests {
                 actions: vec![SpawnAction::Close(parent as i32)],
                 close_on_exec_default: parent % 2 == 0,
             };
-            let auth = pending.prepare(token, plan.clone(), &context).unwrap();
+            let auth = pending
+                .prepare(token, plan.clone(), &context, &Carried::new())
+                .unwrap();
             let mut competing = token;
             competing.thread.0.native_id += 1000;
             competing.sequence += 1;
-            assert!(pending.prepare(competing, plan.clone(), &context).is_err());
+            assert!(pending
+                .prepare(competing, plan.clone(), &context, &Carried::new())
+                .is_err());
             assert_eq!(pending.plan(auth).unwrap(), &plan);
             authorizations.push((auth, plan));
         }
@@ -366,7 +456,7 @@ mod tests {
                 actions,
                 close_on_exec_default: false,
             };
-            assert!(validate_references(&plan, |fd| fd == 4096)
+            assert!(validate_references(&plan, |fd| fd == 4096, |_| false)
                 .unwrap_err()
                 .to_string()
                 .contains("spawn virtual descriptor action"));
@@ -380,7 +470,89 @@ mod tests {
             ],
             close_on_exec_default: true,
         };
-        validate_references(&plan, |fd| fd == 4096).unwrap();
+        validate_references(&plan, |fd| fd == 4096, |_| false).unwrap();
+    }
+
+    fn table(
+        fds: &[(i32, bool)],
+        unforked: &[i32],
+        actions: Vec<SpawnAction>,
+        close_on_exec_default: bool,
+    ) -> Vec<(i32, i32)> {
+        let mut context = ProcessContext {
+            task: TaskId(umbra_core::TaskIdentity {
+                native_id: 1,
+                generation: 1,
+            }),
+            parent: None,
+            architecture: umbra_core::Architecture::Aarch64,
+            abi: "test".into(),
+            exec_generation: 0,
+            cwd: umbra_core::BytePath::new(b"/".to_vec()).unwrap(),
+            root: umbra_core::BytePath::new(b"/".to_vec()).unwrap(),
+            fds: BTreeMap::new(),
+        };
+        for (fd, close_on_exec) in fds {
+            let state = umbra_core::FdState {
+                filesystem: None,
+                object: umbra_core::ObjectId(uuid::Uuid::new_v4()),
+                logical_path: None,
+                directory: false,
+                flags: umbra_core::OpenFlags {
+                    close_on_exec: *close_on_exec,
+                    ..Default::default()
+                },
+                offset: 0,
+            };
+            context.fds.insert(umbra_core::TracedFd(*fd), state);
+        }
+        let unforked = unforked
+            .iter()
+            .map(|fd| (context.task, umbra_core::TracedFd(*fd)))
+            .collect();
+        let plan = SpawnPlan {
+            digest: [0; 32],
+            actions,
+            close_on_exec_default,
+        };
+        child_table(&plan, &context, &unforked)
+            .routed
+            .iter()
+            .map(|(fd, origin)| (fd.0, origin.0))
+            .collect()
+    }
+
+    /// Close-on-fork, then the actions, then close-on-exec.
+    #[test]
+    fn child_table_follows_the_kernel_s_order() {
+        use SpawnAction::{Close, Dup2};
+        let fds = [(6, false), (7, true), (8, false), (9, false)];
+        let actions = vec![Dup2(7, 1), Close(6), Dup2(8, 9)];
+        // 7 is closed by the exec after its copy to 1. 8 did not reach the child,
+        // so the copy of it closes 9.
+        assert_eq!(table(&fds, &[8], actions, false), [(1, 7)]);
+        assert_eq!(
+            table(&fds, &[], vec![Dup2(8, 9), Dup2(9, 20)], false),
+            [(6, 6), (8, 8), (9, 8), (20, 8)]
+        );
+    }
+
+    #[test]
+    fn child_table_keeps_close_on_exec_of_a_self_copy() {
+        use SpawnAction::{Dup2, Inherit};
+        assert_eq!(table(&[(7, true)], &[], vec![Dup2(7, 7)], false), []);
+        assert_eq!(table(&[(7, true)], &[], vec![Inherit(7)], false), [(7, 7)]);
+        assert_eq!(table(&[(7, false)], &[], vec![Dup2(7, 7)], false), [(7, 7)]);
+    }
+
+    #[test]
+    fn child_table_close_by_default_keeps_named_numbers() {
+        use SpawnAction::{Dup2, Inherit};
+        let fds = [(7, true), (8, false), (9, false)];
+        assert_eq!(
+            table(&fds, &[], vec![Inherit(7), Dup2(8, 20)], true),
+            [(7, 7), (20, 8)]
+        );
     }
 }
 

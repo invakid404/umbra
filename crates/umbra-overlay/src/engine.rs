@@ -12,6 +12,14 @@ fn error(kind: ErrorKind, message: &str) -> UmbraError {
 fn unsupported(message: &str) -> UmbraError {
     error(ErrorKind::UnsupportedCapability, message)
 }
+/// The clock lease renewals go by. A unit test can set it.
+fn clock_now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(at) = tests::CLOCK.get() {
+        return at;
+    }
+    std::time::Instant::now()
+}
 /// Mode for a shadow directory with no base directory whose bits it can take.
 /// Four paths reach it: a control-anchored ancestor, one whose logical path is
 /// whiteouted at any level, one the base does not hold or holds as something
@@ -459,7 +467,9 @@ struct Plan {
     /// byte count is what the emulated result already promised the tracee. A
     /// second field on `Overlay` would be a channel `prepare` could read out of
     /// step with the plan it is validating against.
-    routed_write: Option<(u64, Vec<u8>)>,
+    routed_write: Option<(u64, std::sync::Arc<Vec<u8>>)>,
+    /// The write lands nothing, but the file grows to its offset first.
+    routed_grows: bool,
     /// The descriptor whose cached directory pages an observed-successful
     /// `FsOp::Close` must drop, as a `(task, exec_generation, fd)` prefix of
     /// [`DirectoryKey`].
@@ -754,6 +764,8 @@ pub struct Overlay {
     storage: Box<dyn Storage>,
     journal: Box<dyn Journal>,
     config: Option<SessionConfig>,
+    /// When the lease was last renewed, or bound if it never was.
+    renewed_at: Option<std::time::Instant>,
     base: Option<Box<dyn Base>>,
     planned: Option<Plan>,
     pending: Option<Pending>,
@@ -803,6 +815,9 @@ pub struct Overlay {
     /// Cleared at the head of every `resolve` beside the three above, so it can
     /// never describe an earlier operation.
     routed_cwd: Option<BytePath>,
+    /// The file's end after the append write being resolved. Cleared like the
+    /// ones above.
+    routed_end: Option<u64>,
     /// Set by `whiteouted()` whenever a marker hid a component during the current
     /// `resolve`. Reset at the top of every `resolve`, read only inside that same
     /// call, through `hidden_or`. It is the difference between "the namespace
@@ -1118,12 +1133,14 @@ impl Overlay {
             routed_descriptor: None,
             routed_stat: None,
             routed_cwd: None,
+            routed_end: None,
             name_generation: 0,
             prefix_misses: Default::default(),
             prefix_scope: None,
             checking_prefixes: false,
             planned_prefix_open: false,
             last_base_read: None,
+            renewed_at: None,
             planned_base_read: None,
             walks: BTreeMap::new(),
             routed_chdir: false,
@@ -2387,6 +2404,9 @@ impl Overlay {
         let mut buffer = vec![0; max];
         let mut offset = 0;
         while offset < stat.len {
+            if offset > 0 {
+                self.renew_between_pieces()?;
+            }
             let count = (stat.len - offset).min(max as u64) as usize;
             let read = if let Some(input) = staged.as_mut() {
                 input
@@ -2451,6 +2471,27 @@ impl Overlay {
     /// and no tracee operation names it.
     fn routed(&self) -> Result<bool> {
         Ok(self.config()?.binding.root.physical_path.is_none())
+    }
+
+    /// Renew the writer lease between two storage pieces of one routed call.
+    ///
+    /// The supervisor renews between its own steps, at half the lease, and it
+    /// admits a provider timeout only below that half. One call can need many
+    /// pieces, and together they can outlast the lease, so the same half is
+    /// checked here before each further piece. A renewal that fails ends the
+    /// call, and with it the run.
+    fn renew_between_pieces(&mut self) -> Result<()> {
+        if !self.routed()? {
+            return Ok(());
+        }
+        let half = std::time::Duration::from_millis(self.config()?.lease.renew_after_millis / 2);
+        let due = self
+            .renewed_at
+            .is_none_or(|at| clock_now().saturating_duration_since(at) >= half);
+        if due {
+            self.renew_writer()?;
+        }
+        Ok(())
     }
 
     /// The largest single transfer this run's storage will accept.
@@ -2629,6 +2670,7 @@ impl Overlay {
             mutation: false,
             directory_next: None,
             routed_write: None,
+            routed_grows: false,
             directory_closed: None,
         });
         Ok(action)
@@ -2732,16 +2774,36 @@ impl Overlay {
         // bound, so an over-large request is short rather than refused -- see
         // `transfer_bound`.
         let remaining = stat.len.saturating_sub(offset);
-        let wanted = length.min(remaining).min(self.transfer_bound()?);
-        let mut bytes = vec![0u8; wanted as usize];
-        let read = if wanted == 0 {
-            0
-        } else if shadow {
-            let request = self.context()?;
-            self.storage.read_at(&request, &path, offset, &mut bytes)?
-        } else {
-            self.base().read_at(&path, offset, &mut bytes)?
-        };
+        let step = self.transfer_bound()?;
+        // A vector read has one answer, so it takes as many transfers as it needs.
+        let whole = routed
+            .as_ref()
+            .is_some_and(|r| r.write_extent == umbra_core::WriteExtent::Whole);
+        let wanted = length
+            .min(remaining)
+            .min(if whole { u64::MAX } else { step });
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(wanted as usize).map_err(|_| {
+            unsupported(&format!("routed read of {wanted} bytes: Umbra holds one call in memory to give it one answer, and could not reserve that much"))
+        })?;
+        bytes.resize(wanted as usize, 0u8);
+        let mut read = 0;
+        for piece in bytes.chunks_mut(step as usize) {
+            if read > 0 {
+                self.renew_between_pieces()?;
+            }
+            let at = offset + read as u64;
+            let got = if shadow {
+                let request = self.context()?;
+                self.storage.read_at(&request, &path, at, piece)?
+            } else {
+                self.base().read_at(&path, at, piece)?
+            };
+            read += got;
+            if got < piece.len() {
+                break;
+            }
+        }
         #[cfg(feature = "descriptor-work")]
         crate::descriptor_mark(&format!(
             "fetched {read} {}",
@@ -2810,6 +2872,7 @@ impl Overlay {
             mutation: false,
             directory_next: None,
             routed_write: None,
+            routed_grows: false,
             directory_closed: None,
         });
         Ok(action)
@@ -2835,12 +2898,23 @@ impl Overlay {
             Ok(binding) => binding,
             Err(denied) => return Ok(denied),
         };
-        if state.directory || !(state.flags.write || state.flags.append) {
+        if state.directory || !state.flags.write {
             return Ok(ResolvedAction::Deny(Errno(9)));
+        }
+        if offset.is_some_and(|offset| (offset as i64) < 0) {
+            return Ok(ResolvedAction::Deny(Errno(22)));
         }
         // Same rule as the read side: a source buffer the caller could not read is
         // the tracee's own bad pointer, and `EFAULT` is the answer rather than a
         // dead run.
+        let extent = routed
+            .as_ref()
+            .map(|routed| routed.write_extent)
+            .unwrap_or_default();
+        let fault = match extent {
+            umbra_core::WriteExtent::Faulted { parts, .. } => Some(parts),
+            _ => None,
+        };
         let mut bytes = match routed.and_then(|routed| routed.write_bytes) {
             Some(Err(errno)) => return Ok(ResolvedAction::Deny(errno)),
             Some(Ok(bytes)) => bytes,
@@ -2864,16 +2938,41 @@ impl Overlay {
         // POSIX-legal and is what the caller is already required to handle; the
         // alternative, measured, was the backend refusing a 2 MiB request and the
         // run ending on it. See `transfer_bound`.
-        let bound = self.transfer_bound()?;
-        if bytes.len() as u64 > bound {
-            bytes.truncate(bound as usize);
+        if extent == umbra_core::WriteExtent::Short {
+            bytes.truncate(self.transfer_bound()? as usize);
         }
         let (stat, shadow) = self.lookup(&path)?;
         self.check_mapped(&stat)?;
         if stat.kind != ObjectKind::File {
             return Err(error(ErrorKind::InvalidPath, "write target is not a file"));
         }
-        let offset = offset.unwrap_or(state.offset);
+        let appends = offset.is_none() && state.flags.append && (length != 0 || fault.is_some());
+        let positional = offset.is_some();
+        let offset = offset.unwrap_or(if appends { stat.len } else { state.offset });
+        // Nothing lands before an unreadable byte when the write starts at or past
+        // the end, no whole part is done and it stays inside one 16 KiB block.
+        if let Some(part) = fault {
+            let readable = bytes.len() as u64;
+            if readable != 0
+                && (part != 0 || offset < stat.len || offset % 0x4000 + readable >= 0x4000)
+            {
+                return Err(unsupported(&format!(
+                    "routed {} at offset {offset} of a file of {} bytes: its buffer cannot be read after {readable} bytes, and which of them the file keeps depends on the kernel's own copy steps",
+                    match (positional, matches!(extent, umbra_core::WriteExtent::Faulted { vector: true, .. })) {
+                        (true, true) => "pwritev",
+                        (true, false) => "pwrite",
+                        (false, true) if appends => "append writev",
+                        (false, true) => "writev",
+                        (false, false) => "append write",
+                    },
+                    stat.len,
+                )));
+            }
+            bytes.clear();
+        }
+        let grows = fault.is_some() && positional && bytes.is_empty() && offset > stat.len;
+        let mutation = !bytes.is_empty() || grows || fault.is_none();
+        self.routed_end = appends.then(|| offset.saturating_add(bytes.len() as u64));
         if offset.checked_add(bytes.len() as u64).is_none() {
             return Err(error(
                 ErrorKind::InvalidInput,
@@ -2901,9 +3000,10 @@ impl Overlay {
             operation: operation.clone(),
             path,
             destination: None,
-            mutation: true,
+            mutation,
             directory_next: None,
-            routed_write: Some((offset, bytes)),
+            routed_write: Some((offset, std::sync::Arc::new(bytes))),
+            routed_grows: grows,
             directory_closed: None,
         });
         Ok(action)
@@ -2980,6 +3080,7 @@ impl Overlay {
             mutation: false,
             directory_next: None,
             routed_write: None,
+            routed_grows: false,
             directory_closed,
         });
         Ok(action)
@@ -3045,6 +3146,7 @@ impl Overlay {
             mutation: false,
             directory_next: None,
             routed_write: None,
+            routed_grows: false,
             directory_closed: None,
         });
         Ok(action)
@@ -3115,6 +3217,7 @@ impl Overlay {
             mutation: false,
             directory_next: None,
             routed_write: None,
+            routed_grows: false,
             directory_closed: None,
         });
         Ok(action)
@@ -3194,6 +3297,7 @@ impl Overlay {
                 mutation: false,
                 directory_next: None,
                 routed_write: None,
+                routed_grows: false,
                 directory_closed: None,
             });
             Ok(action)
@@ -3757,6 +3861,7 @@ impl NamespaceResolver for Overlay {
         self.routed_descriptor = None;
         self.routed_stat = None;
         self.routed_cwd = None;
+        self.routed_end = None;
         self.checking_prefixes = routed.is_some()
             && self.routed_chdir
             && matches!(operation, FsOp::Open { .. } | FsOp::ReadDir { .. })
@@ -3800,6 +3905,109 @@ impl Overlay {
             FsOp::Write { fd, length, offset } => {
                 return self.resolve_routed_write(context, operation, *fd, *length, *offset, routed)
             }
+            FsOp::Sync { fd, .. } => {
+                if !context.fds.contains_key(fd) {
+                    return Ok(ResolvedAction::Deny(Errno(9)));
+                }
+                let action = ResolvedAction::Emulate(EmulatedResult {
+                    outcome: OperationOutcome::Success { return_value: 0 },
+                    memory_writes: vec![],
+                });
+                self.planned = Some(Plan {
+                    bindings: None,
+                    local_open: None,
+                    action: action.clone(),
+                    operation: operation.clone(),
+                    path: StoragePath::new(StorageAnchor::Root, Vec::new())?,
+                    destination: None,
+                    mutation: false,
+                    directory_next: None,
+                    routed_write: None,
+                    routed_grows: false,
+                    directory_closed: None,
+                });
+                return Ok(action);
+            }
+            FsOp::SetDescriptorTimes { fd, .. } => {
+                let (_, path) = match self.routed_binding(context, *fd, false)? {
+                    Ok(binding) => binding,
+                    Err(denied) => return Ok(denied),
+                };
+                let (stat, shadow) = self.lookup(&path)?;
+                if stat.uid != rustix::process::geteuid().as_raw() {
+                    return Ok(ResolvedAction::Deny(Errno(1)));
+                }
+                if !shadow && stat.kind != ObjectKind::File {
+                    return Err(unsupported("setting times on a directory that only the host has requires recursive copy-up"));
+                }
+                self.check_mapped(&stat)?;
+                if !self
+                    .storage
+                    .capabilities()
+                    .features
+                    .contains(capabilities::STORAGE_TIMESTAMP_FIDELITY_V1)
+                {
+                    return Err(unsupported(
+                        "setting times on a descriptor: this store cannot set file times",
+                    ));
+                }
+                let action = ResolvedAction::Emulate(EmulatedResult {
+                    outcome: OperationOutcome::Success { return_value: 0 },
+                    memory_writes: vec![],
+                });
+                self.planned = Some(Plan {
+                    bindings: (!self.protected_maps.is_empty()).then_some(CopyBindings {
+                        source: Some((stat, shadow)),
+                        destination: None,
+                    }),
+                    local_open: None,
+                    action: action.clone(),
+                    operation: operation.clone(),
+                    path,
+                    destination: None,
+                    mutation: true,
+                    directory_next: None,
+                    routed_write: None,
+                    routed_grows: false,
+                    directory_closed: None,
+                });
+                return Ok(action);
+            }
+            FsOp::Ftruncate { fd, length } => {
+                if (*length as i64) < 0 {
+                    return Ok(ResolvedAction::Deny(Errno(22)));
+                }
+                let (state, path) = match self.routed_binding(context, *fd, false)? {
+                    Ok(binding) => binding,
+                    Err(denied) => return Ok(denied),
+                };
+                if !state.flags.write {
+                    return Ok(ResolvedAction::Deny(Errno(22)));
+                }
+                let (stat, shadow) = self.lookup(&path)?;
+                self.check_mapped(&stat)?;
+                let action = ResolvedAction::Emulate(EmulatedResult {
+                    outcome: OperationOutcome::Success { return_value: 0 },
+                    memory_writes: vec![],
+                });
+                self.planned = Some(Plan {
+                    bindings: (!self.protected_maps.is_empty()).then_some(CopyBindings {
+                        source: Some((stat, shadow)),
+                        destination: None,
+                    }),
+                    local_open: None,
+                    action: action.clone(),
+                    operation: operation.clone(),
+                    path,
+                    destination: None,
+                    mutation: true,
+                    directory_next: None,
+                    routed_write: None,
+                    routed_grows: false,
+                    directory_closed: None,
+                });
+                return Ok(action);
+            }
             FsOp::Fchmod { fd, mode } => {
                 let (_, path) = match self.routed_binding(context, *fd, false)? {
                     Ok(binding) => binding,
@@ -3838,6 +4046,7 @@ impl Overlay {
                     mutation: true,
                     directory_next: None,
                     routed_write: None,
+                    routed_grows: false,
                     directory_closed: None,
                 });
                 return Ok(action);
@@ -3868,6 +4077,7 @@ impl Overlay {
                     mutation: false,
                     directory_next: None,
                     routed_write: None,
+                    routed_grows: false,
                     directory_closed: None,
                 });
                 return Ok(action);
@@ -3908,10 +4118,14 @@ impl Overlay {
         // it: a whiteouted ancestor makes `resolve_path_follow` itself fail with
         // NotFound before the final-component lookup runs. Depends only on
         // `operation`, so this is a pure move.
-        let mutation = matches!(
-            super::dispatch(operation),
-            super::Dispatch::Materialise | super::Dispatch::Whiteout
-        );
+        let reads_only = self.routed()?
+            && matches!(operation, FsOp::Open { flags, .. }
+                if flags.append && !flags.write && !flags.create && !flags.truncate);
+        let mutation = !reads_only
+            && matches!(
+                super::dispatch(operation),
+                super::Dispatch::Materialise | super::Dispatch::Whiteout
+            );
         let resolved = match self.resolved_local_path.take() {
             Some(path) => Ok(path),
             None => self.resolve_path_follow(context, dir, name, create_parents, follow_final),
@@ -3996,21 +4210,6 @@ impl Overlay {
                 // reachable for the first time, so the modes this does not claim
                 // are listed in `umbra-storage-nfs-userspace/README.md` rather
                 // than left to be discovered.
-                if self.routed()? && flags.append {
-                    // `O_APPEND` requires every write to land at the object's
-                    // end *atomically with respect to other writers*. umbra
-                    // could stat the object and write at its length, which is
-                    // right for one writer and silently wrong for two -- and
-                    // "silently wrong under concurrency" is the class of
-                    // answer this engine refuses. Supporting it needs an
-                    // append-at-end storage operation, which the `Storage`
-                    // surface does not have.
-                    return Err(unsupported(
-                        "routed open with O_APPEND: no atomic append-at-end storage \
-                             operation exists, and stat-then-write is wrong for a second \
-                             writer",
-                    ));
-                }
             }
             FsOp::Symlink { target, .. } => {
                 if target.as_bytes().is_empty() || target.as_bytes().len() > MAX_IO_BYTES {
@@ -4448,6 +4647,7 @@ impl Overlay {
             mutation,
             directory_next: None,
             routed_write: None,
+            routed_grows: false,
             directory_closed: None,
         });
         Ok(action)
@@ -4700,7 +4900,6 @@ impl NamespaceSession for Overlay {
             || stat.kind != ObjectKind::File
             || !state.flags.read
             || state.flags.write
-            || state.flags.append
             || length == 0
             || offset >= stat.len
             || length > stat.len - offset
@@ -4861,16 +5060,17 @@ impl NamespaceSession for Overlay {
         // `EFAULT` or an `EMFILE` reaches `resolve` -- so only a *bound* input has
         // to be well formed.
         if let Some(Ok(buffer)) = request.read_buffer {
+            // The parts of a vector read are checked where they are filled.
+            let one = request.write_extent != umbra_core::WriteExtent::Whole;
             if buffer.length == 0
-                || buffer.length as usize > MAX_IO_BYTES
-                || buffer.address == 0
+                || (one && (buffer.length as usize > MAX_IO_BYTES || buffer.address == 0))
                 || buffer.address.checked_add(buffer.length as u64).is_none()
             {
                 return Err(error(ErrorKind::InvalidInput, "invalid routed read buffer"));
             }
         }
         if let Some(Ok(bytes)) = request.write_bytes.as_ref() {
-            if bytes.len() > MAX_IO_BYTES {
+            if bytes.len() > i32::MAX as usize {
                 return Err(error(
                     ErrorKind::InvalidInput,
                     "routed write exceeds bounds",
@@ -4971,6 +5171,12 @@ impl NamespaceSession for Overlay {
     fn routed_stat(&self) -> Result<Option<BlobStat>> {
         self.config()?;
         Ok(self.routed_stat.clone())
+    }
+    fn routed_end(&self) -> Option<u64> {
+        self.routed_end
+    }
+    fn routed_bound(&self) -> Result<u64> {
+        self.transfer_bound()
     }
     fn routed_cwd(&self) -> Result<Option<BytePath>> {
         self.config()?;
@@ -5176,6 +5382,7 @@ impl NamespaceSession for Overlay {
         self.custody_durable = self.custody.is_some();
         self.clear_prefixes();
         self.config = Some(config);
+        self.renewed_at = Some(clock_now());
         self.base = Some(base);
         self.poisoned = poisoned;
         Ok(())
@@ -5495,7 +5702,28 @@ impl NamespaceSession for Overlay {
                 // may answer short, and `resolve` already promised the tracee the
                 // whole count. A backend that makes no progress is an error rather
                 // than an infinite retry.
-                FsOp::Write { .. } => {
+                FsOp::Sync { .. } => {
+                    let context = self.context()?;
+                    let receipt = self.storage.flush(&FlushRequest {
+                        context,
+                        scope: FlushScope::EntireRun,
+                    })?;
+                    if receipt.run_id != self.config()?.context.run_id
+                        || Some(receipt.writer_epoch) != self.config()?.context.writer_epoch
+                    {
+                        return Err(error(
+                            ErrorKind::ProtocolMismatch,
+                            "invalid storage durability receipt",
+                        ));
+                    }
+                    if receipt.durability != Durability::Remote {
+                        return Err(unsupported(&format!(
+                            "fsync on a routed descriptor: the store reports {:?} and not stable storage",
+                            receipt.durability
+                        )));
+                    }
+                }
+                FsOp::Write { .. } if plan.mutation => {
                     let (offset, bytes) = plan.routed_write.clone().ok_or_else(|| {
                         error(
                             ErrorKind::InvalidState,
@@ -5518,14 +5746,34 @@ impl NamespaceSession for Overlay {
                     let _ = (offset, bytes);
                     #[cfg(not(feature = "mutation-probe-write"))]
                     {
-                        let mut written = 0usize;
-                        while written < bytes.len() {
+                        if plan.routed_grows {
                             let context = self.context()?;
+                            match self.storage.execute(&StorageRequest {
+                                context,
+                                operation: StorageOperation::Truncate {
+                                    path: plan.path.clone(),
+                                    len: offset,
+                                },
+                            })? {
+                                StorageResponse::Truncated(_) => {}
+                                _ => {
+                                    return Err(error(ErrorKind::ProtocolMismatch, "growth reply"))
+                                }
+                            }
+                        }
+                        let mut written = 0usize;
+                        let bound = self.transfer_bound()? as usize;
+                        while written < bytes.len() {
+                            if written > 0 || plan.routed_grows {
+                                self.renew_between_pieces()?;
+                            }
+                            let context = self.context()?;
+                            let until = bytes.len().min(written + bound);
                             let count = self.storage.write_at(
                                 &context,
                                 &plan.path,
                                 offset + written as u64,
-                                &bytes[written..],
+                                &bytes[written..until],
                             )?;
                             if count == 0 {
                                 return Err(error(ErrorKind::Io, "routed write made no progress"));
@@ -5539,6 +5787,20 @@ impl NamespaceSession for Overlay {
                 // otherwise the immutable base would be mutated in place.
                 FsOp::Fchownat { .. } => {
                     self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
+                }
+                FsOp::Ftruncate { length, .. } => {
+                    self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
+                    let context = self.context()?;
+                    match self.storage.execute(&StorageRequest {
+                        context,
+                        operation: StorageOperation::Truncate {
+                            path: plan.path.clone(),
+                            len: *length,
+                        },
+                    })? {
+                        StorageResponse::Truncated(_) => {}
+                        _ => return Err(error(ErrorKind::ProtocolMismatch, "ftruncate reply")),
+                    }
                 }
                 FsOp::Fchmod { mode, .. } => {
                     self.copy_up(&plan.path, plan.bindings.as_ref(), staged.take())?;
@@ -5585,6 +5847,11 @@ impl NamespaceSession for Overlay {
                 // classification `replay_must_poison` restates for
                 // `JournalIntent::SetTimes`.
                 FsOp::SetTimes {
+                    accessed_nanos,
+                    modified_nanos,
+                    ..
+                }
+                | FsOp::SetDescriptorTimes {
                     accessed_nanos,
                     modified_nanos,
                     ..
@@ -6310,6 +6577,7 @@ impl NamespaceSession for Overlay {
         Ok(checkpoint)
     }
     fn renew_writer(&mut self) -> Result<WriterLease> {
+        let started = clock_now();
         // Renewal is allowed during a transaction, but never after poisoning.
         if self.poisoned {
             return Err(error(
@@ -6327,6 +6595,7 @@ impl NamespaceSession for Overlay {
                 return Err(error(ErrorKind::LeaseLost, "invalid lease renewal"));
             }
             self.config.as_mut().expect("bound").lease = renewed.clone();
+            self.renewed_at = Some(started);
             Ok(renewed)
         })();
         if result.is_err() {
@@ -6671,6 +6940,7 @@ impl Overlay {
                 },
             )),
             routed_write: None,
+            routed_grows: false,
             directory_closed: None,
         });
         Ok(action)
@@ -6709,6 +6979,10 @@ impl Overlay {
                     length: 0,
                 },
             },
+            FsOp::Ftruncate { length, .. } => JournalIntent::Truncate {
+                object,
+                length: *length,
+            },
             FsOp::Fchmod { mode, .. } => JournalIntent::Chmod {
                 object,
                 mode: *mode,
@@ -6723,6 +6997,10 @@ impl Overlay {
             // count. Journalling the request would describe a write that never
             // happened, and recovery reads this record as the effect to replay --
             // so it is the bound count or nothing.
+            FsOp::Write { .. } if plan.routed_grows => JournalIntent::Truncate {
+                object,
+                length: plan.routed_write.as_ref().map_or(0, |(offset, _)| *offset),
+            },
             FsOp::Write { length, .. } => JournalIntent::Write {
                 object,
                 offset: plan.routed_write.as_ref().map(|(offset, _)| *offset),
@@ -6771,6 +7049,11 @@ impl Overlay {
             // this is the base identity and the shadow object the times land on
             // may have a different one. `path` is what stays resolvable.
             FsOp::SetTimes {
+                accessed_nanos,
+                modified_nanos,
+                ..
+            }
+            | FsOp::SetDescriptorTimes {
                 accessed_nanos,
                 modified_nanos,
                 ..

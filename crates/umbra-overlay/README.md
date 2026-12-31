@@ -404,16 +404,26 @@ Refusals rather than wrong answers, in every case the engine cannot represent:
 - A descriptor absent from `ProcessContext::fds`, or one opened for the other
   direction, answers `Deny(EBADF)` -- a denial the caller returns to the tracee,
   not an error that stops the run.
-- A routed `Open` with `O_APPEND` is refused: honouring it needs an atomic
-  append-at-end storage operation, and stat-then-write is right for one writer
-  and silently wrong for two. Unlike the `EBADF` denial above, this refusal is
-  an `UnsupportedCapability` **error** rather than a `Deny`, so it propagates
-  instead of reaching the caller -- the run stops and the tracee receives no
-  errno at all. A bare append to an absent path is a different answer: it never
-  reaches this refusal, because name resolution denies it `ENOENT` first and the
-  run survives -- `O_APPEND` reaches the refusal only when the target exists, or
-  when `O_CREAT` carries it there. Measured in `userspace_run.rs`'s six `_161`
-  cases; see #161.
+- A write on a descriptor with the append flag lands at the size read in the same
+  call (#161). No second writer can come between: the run owns its store, and the
+  supervisor admits no other routed call until this one has its exit. The position
+  becomes the end of the write. `spec/routed-append` models this for two and three
+  processes.
+- A write whose buffer cannot be read to its end answers `EFAULT` where natively no
+  byte lands. A `pwrite` that starts past the end then still grows the file to its
+  offset, and that growth has its own `Truncate` record. Where natively some bytes
+  land, their number depends on the kernel's copy steps, and the call stops the run
+  with a refusal that names the call, its offset, the file's size and the readable
+  bytes. A plain `write` keeps answering `EFAULT`.
+- `Sync` answers success only for a `Remote` receipt of this run and epoch. Any
+  other receipt, or a failed flush, stops the run. It never answers `EBADF` for a
+  live descriptor.
+- `SetDescriptorTimes` changes the descriptor's own file and names no path. Like a
+  write, it finds the file by the name it was opened with. A store that cannot set
+  times refuses it by name.
+- One call can need many storage pieces: a vector read, a whole write, a copy-up.
+  When half of the lease's renewal time has passed, the lease is renewed before the
+  next piece. If that fails, no further piece is sent and the run ends.
 - A routed `Open` of a *writable* directory is refused: the descriptor could not
   keep the contract it would be handing out. A **read-only** directory open is
   served -- `getattrlistbulk` and `getdirentries64` use the merged view, with

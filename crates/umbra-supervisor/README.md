@@ -504,27 +504,37 @@ through to every view of the description, while the filesystem binding is carrie
 fork: `CLONE_FILES` would share the descriptor *table*, which this does not
 model, and no backend emits it today.
 
-What this is not: the whole of a POSIX open file description. It shares the
-regular-file position. A routed directory's enumeration cursor is still kept
-per process by the overlay (#194); `O_CLOFORK` is not decoded, so a
-close-on-fork routed descriptor is still inherited (#195); `fcntl` duplication still fails with `EBADF`.
+The description also holds the status flags that `F_GETFL` shows. `F_SETFL` changes
+them for every descriptor that shares it, in every process (#161). `F_SETFD` with
+`FD_CLOFORK` keeps a descriptor out of a fork child and out of a spawned one.
+
+What this is not: the whole of a POSIX open file description. A routed directory's
+enumeration cursor is still kept per process by the overlay (#194), and `O_CLOFORK`
+in an open is not decoded, so such a descriptor is still inherited (#195).
 
 Public `dup` and `dup2` share the source description. Replacement releases the
 target's old reference. In one process, duplicates also share the directory
-listing position through EOF, including across exec when both survive. The new descriptor clears close-on-exec; duplicating
-onto itself leaves its flags intact. For a routed source and a target below
-4096, the interposer reserves the kernel slot with a pipe read end. The
-supervisor tracks the alias in the process descriptor table. Public close
-releases the binding and reservation and clears the routing bit. Either traced
-internal close stub stops the run on this alias before partial release. Public `F_SETFD`, `FIOCLEX` and `FIONCLEX` keep the close-on-exec bit in
-the table and on the reservation. Other flag bits stop the run. Exec and plain
-or packed spawn require every low alias to be a file marked close-on-exec.
-Before resuming the new image, the supervisor checks its kernel descriptors.
-A failed listing or an open alias number stops the run. The check covers
-tracked numbers only. An untracked `F_DUPFD` copy can still carry a pipe
-into the new image (#487). After admission the sweep releases the bindings. A failed
-exec leaves the old image and its marks in place. The public write and restore sequence is tested;
-libc-internal writes and concurrent replacement are outside that result.
+listing position through EOF, including across exec when both survive. The new
+descriptor clears close-on-exec; duplicating onto itself leaves its flags
+intact. For a routed source and a target below 4096, the interposer reserves the
+kernel slot with a pipe read end. The supervisor tracks the alias in the process
+descriptor table. Public close releases the binding and reservation and clears
+the routing bit. The library's own `__close_nocancel` releases it the same way.
+A program that calls a close stub without the interposer stops the run before
+partial release. Public `F_SETFD`, `FIOCLEX` and `FIONCLEX` keep the
+close-on-exec bit in the table and on the reservation. Close-on-fork on such an
+alias stops the run, and the refusal names the number and the flag. Exec and
+plain or packed spawn require every low alias that `dup2` made to be a file
+marked close-on-exec. Before resuming the new image, the supervisor checks its
+kernel descriptors. A failed listing or an open alias number stops the run. A
+copy that `F_DUPFD` made is not in this check: a marked socket holds its number,
+and the new image takes the copy over, with its number, position and flags
+(#487). A spawned child gets the copies its actions leave, in the kernel's
+order: close-on-fork, the actions, close-on-exec. A copy whose number is not in
+the new image is dropped, and so is one that a traced call finds without its
+mark. After admission the sweep releases the bindings. A failed exec leaves the
+old image and its marks in place. The public write and restore sequence is
+tested; concurrent replacement is outside that result.
 
 For ordinary routed exec the platform restores a missing loader setting
 before the image changes. The supervisor still checks the run's view and

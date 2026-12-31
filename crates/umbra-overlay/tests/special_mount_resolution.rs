@@ -495,7 +495,7 @@ fn routed_device_freezes_relative_link_target_before_handoff() {
         .set_routed_request(RoutedRequest {
             descriptor: Some(Ok(TracedFd(10000))),
             read_buffer: None,
-            write_bytes: None,
+            ..RoutedRequest::default()
         })
         .unwrap();
     let action = f.resolve(&open(b"dev/input", read_flags())).unwrap();
@@ -515,7 +515,7 @@ fn local_only_gate_preserves_routed_behavior() {
         .set_routed_request(RoutedRequest {
             descriptor: Some(Ok(TracedFd(10000))),
             read_buffer: None,
-            write_bytes: None,
+            ..RoutedRequest::default()
         })
         .unwrap();
     let action = f.resolve(&open(b"/dev/null", read_flags())).unwrap();
