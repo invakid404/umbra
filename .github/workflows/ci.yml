@@ -2193,7 +2193,7 @@ jobs:
           test "$(printf '%s\n' "$cases" | wc -l | tr -d ' ')" -eq 167
           for case in $cases; do
             grep -Fq "test routed_append_${case//-/_} ... " "$proof"
-            test "$(grep -Fxc "routed: $case verified" "$proof")" -eq 1
+            test "$(grep -Fxc "routed: append $case verified" "$proof")" -eq 1
           done
           test "$(grep -Ec '^routed: .* stored before close$' "$proof")" -eq 4
           for name in a_routed_bare_append_to_a_non_empty_file_extends_it_161 \

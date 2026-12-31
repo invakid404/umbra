@@ -68,28 +68,42 @@ fn fnv(start: u64, bytes: &[u8]) -> u64 {
     })
 }
 
-/// Whether the store holds exactly these bytes under this name.
+/// Whether the store holds exactly these bytes under this name. For a small file:
+/// every byte is compared.
 pub(super) fn stored_is(
     host: &str,
     port: u16,
     components: &[Vec<u8>],
     bytes: &[u8],
 ) -> Result<(), String> {
-    let (got, want) = (
-        stored_sum(host, port, components)?,
-        (bytes.len() as u64, fnv(FNV_START, bytes)),
-    );
-    if got == Some(want) {
+    let mut got = Vec::new();
+    let found = read_stored(host, port, components, |part| got.extend_from_slice(part))?;
+    if found.is_some() && got == bytes {
         return Ok(());
     }
     Err(format!(
-        "the store before the file is closed: length and sum {got:?}, expected {want:?}"
+        "the store before the file is closed: {:?}, expected {:?}",
+        found.map(|_| String::from_utf8_lossy(&got)),
+        String::from_utf8_lossy(bytes)
     ))
 }
 
-/// Length and FNV-1a sum of a stored file, over one connection. `None` is a name
-/// the store does not hold; an error is a fixture that did not answer.
+/// Length and FNV-1a sum of a stored file. `None` is a name the store does not hold.
 fn stored_sum(host: &str, port: u16, components: &[Vec<u8>]) -> Result<Option<(u64, u64)>, String> {
+    let mut sum = FNV_START;
+    let size = read_stored(host, port, components, |part| sum = fnv(sum, part))?;
+    Ok(size.map(|size| (size, sum)))
+}
+
+/// Gives every byte of a stored file to `part`, over one connection, and answers
+/// its length. `None` is a name the store does not hold; an error is a fixture
+/// that did not answer.
+fn read_stored(
+    host: &str,
+    port: u16,
+    components: &[Vec<u8>],
+    mut part: impl FnMut(&[u8]),
+) -> Result<Option<u64>, String> {
     let failed = |what: &str, error: &dyn std::fmt::Debug| format!("fixture: {what}: {error:?}");
     let mut config = RawTransportConfig::loopback(port);
     config.host = host.to_owned();
@@ -114,9 +128,9 @@ fn stored_sum(host: &str, port: u16, components: &[Vec<u8>]) -> Result<Option<(u
         handle = next;
         size = found.size.unwrap_or(0);
     }
-    let (mut at, mut sum) = (0, FNV_START);
+    let mut at = 0;
     while at < size {
-        let part = transport
+        let bytes = transport
             .read(
                 &handle,
                 umbra_storage_nfs_userspace::handle::Stateid::ANONYMOUS,
@@ -127,13 +141,13 @@ fn stored_sum(host: &str, port: u16, components: &[Vec<u8>]) -> Result<Option<(u
             )
             .map_err(|error| failed("READ", &error))?
             .data;
-        if part.is_empty() {
+        if bytes.is_empty() {
             return Err(format!("the store ended at {at} of {size}"));
         }
-        sum = fnv(sum, &part);
-        at += part.len() as u64;
+        part(&bytes);
+        at += bytes.len() as u64;
     }
-    Ok(Some((size, sum)))
+    Ok(Some(size))
 }
 
 /// The length and sum in the program's own last line, where it has one.
@@ -333,7 +347,8 @@ fn check_records(lines: &[&str]) -> Result<(), String> {
 }
 
 /// Modification and access time as the fixture's own file system has them.
-/// `None` is a name the store does not hold.
+/// `None` is a name the store does not hold; an error is a fixture that did not
+/// answer, or a `docker` that did not start.
 fn stored_times(run: &Run, name: &str) -> Result<Option<String>, String> {
     let container = input("UMBRA_NFS_FIXTURE_CONTAINER").expect("the fixture's container");
     let path = stored_path(run, name)
@@ -347,7 +362,7 @@ fn stored_times(run: &Run, name: &str) -> Result<Option<String>, String> {
         .args(["stat", "-c", "m=%.9Y a=%.9X"])
         .arg(format!("/{path}"))
         .output()
-        .expect("docker");
+        .map_err(|error| format!("precondition: docker did not start: {error}"))?;
     let said = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
         let times = String::from_utf8(output.stdout).unwrap();
@@ -355,7 +370,9 @@ fn stored_times(run: &Run, name: &str) -> Result<Option<String>, String> {
     } else if output.status.code() == Some(1) && said.contains("No such file") {
         Ok(None)
     } else {
-        Err(format!("fixture: docker exec stat: {said}"))
+        Err(format!(
+            "precondition: the fixture's container did not answer: {said}"
+        ))
     }
 }
 
@@ -469,11 +486,12 @@ pub(super) fn check(case: &str) {
         }
     }
     if kept {
-        let got = stored_times(&run, &name);
-        if got.as_ref().ok().and_then(|times| times.as_deref())
-            != Some("m=1100000000.000000007 a=1000000000.000000005")
-        {
-            wrong.push(format!("stored times {got:?}"));
+        let times = "m=1100000000.000000007 a=1000000000.000000005";
+        match stored_times(&run, &name) {
+            Ok(Some(got)) if got == times => {}
+            Ok(Some(got)) => wrong.push(format!("stored times {got}, expected {times}")),
+            Ok(None) => wrong.push(format!("the store has no {name}")),
+            Err(unread) => wrong.push(unread),
         }
     }
     if std::fs::read(run.workspace.join(HOST_FILE)).unwrap() != b"base\n"
@@ -485,5 +503,7 @@ pub(super) fn check(case: &str) {
         println!("stdout:\n{stdout}\nstderr:\n{}", run.stderr);
         panic!("{case}: {}", wrong.join("; "));
     }
-    println!("\nrouted: {case} verified");
+    // With `append`: other tests of this program print `routed: dup verified`, and
+    // CI counts each case's line exactly once.
+    println!("\nrouted: append {case} verified");
 }
