@@ -40,7 +40,8 @@ can natively: the thread can have run on, or its next call can have returned,
 before its handler begins. The call then comes exactly once, on the thread that
 lost the signal, or the run ends with the reason, except in the order of
 `late-call-rests` below. Nobody else gets the signal, except a `sigwait` that takes it
-while no program can tell this from a child that has just ended. `late-call-is-not-native` shows that the repair needs this allowance.
+while no program can tell this from a child that has just ended.
+`late-call-is-not-native` shows that the repair needs this allowance.
 
 A late call is still an owed one. In the comparison its thread cannot end before it,
 also not by a cancel request, and nothing rests while it is still to come. So a call
@@ -54,6 +55,7 @@ is one exception, `RunsOn`: the loss is found in the resume itself (`Session::un
 and an interrupt or another delivery that is on its way lets the thread run on. With
 `RunsOn` the model lets it run on for any time, also past stops at which the code
 would send. `runs-on-*` are the programs of `settle-*` with this exception.
+`settle-forgets-ended`, `settle-forgets-asleep` and `stub-needless` show their fault only with it.
 
 **A call that never comes: `late-call-rests`.** With `RunsOn` the thread learns that the
 child is collected, blocks `SIGCHLD`, and then sleeps in a `sigwait` for another signal.
