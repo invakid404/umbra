@@ -620,6 +620,23 @@ mapped(int flags,
         say("map-first", m[0], 0, -1);
 }
 
+static void
+map_then_append(void) { // hostfile only: the mapping comes first, then the read-only append open
+    int fd = must_open(O_RDONLY);
+    errno = 0;
+    char *m = mmap(0, 5, PROT_READ, MAP_SHARED, fd, 0), b[8] = {0};
+    say("map", m == MAP_FAILED ? -1 : 0, errno, -1);
+    if (m == MAP_FAILED)
+        return;
+    errno = 0;
+    int again = open(path, O_RDONLY | O_APPEND);
+    say("append-open", again < 0 ? -1 : 0, errno, lseek(again, 0, SEEK_CUR));
+    STEP("read", again, read(again, b, 5));
+    say("same", memcmp(b, "base\n", 5) || memcmp(m, b, 5), 0, -1);
+    errno = 0;
+    STEP("write", again, write(again, "x", 1));
+}
+
 static void numbers(int low) { // the actual copy numbers
     seed("base\n");
     int fd = must_open(O_WRONLY | O_APPEND);
@@ -1951,6 +1968,10 @@ int main(int argc, char **argv) {
     else if (IS("map-plain") || IS("map-setfl") || IS("map-append")) {
         snprintf(path, sizeof path, "%s/hostfile.txt", argv[2]);
         mapped(IS("map-append") ? O_RDONLY | O_APPEND : O_RDONLY, IS("map-setfl"));
+        return 0;
+    } else if (IS("map-then-append")) {
+        snprintf(path, sizeof path, "%s/hostfile.txt", argv[2]);
+        map_then_append();
         return 0;
     } else if (IS("absent")) {
         errno = 0;

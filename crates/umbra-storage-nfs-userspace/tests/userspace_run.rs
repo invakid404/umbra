@@ -5281,13 +5281,16 @@ fn assert_append_landed(
             &shadow_leaf(run, format!(".{case}live").as_bytes())
         )
         .as_deref(),
-        Some(case.as_bytes())
+        Some(case.as_bytes()),
+        "{case}: the live file:\n{}",
+        run.stderr
     );
     assert!(journal_records_completion(run), "{case}:\n{}", run.stderr);
     assert_eq!(
         std::fs::read(run.workspace.join("seed.txt")).expect("the seeded base file"),
         b"seed\n",
-        "the append changed the host's file"
+        "{case}: the append changed the host's file:\n{}",
+        run.stderr
     );
     assert_host_write_root_empty(run);
     assert_workspace_pristine(run);
@@ -6413,11 +6416,7 @@ fn a_routed_fsync_answers_when_the_bytes_are_stored() {
     );
     let run =
         routed_append::launch_stored(scratch.path(), &host, port, &program, "fsync", &|run| {
-            assert_eq!(
-                read_through_client(&host, port, &shadow_seed(run)).as_deref(),
-                Some(&b"Seed\n"[..]),
-                "the store before the file is closed"
-            );
+            routed_append::stored_is(&host, port, &shadow_seed(run), b"Seed\n")
         });
 
     assert_descriptor_call_was_served(&run, &host, port, "fsync", b"Seed\n");
@@ -6510,11 +6509,7 @@ fn a_rust_file_sync_all_answers_when_the_bytes_are_stored() {
     );
     let run =
         routed_append::launch_stored(scratch.path(), &host, port, &program, "sync_all", &|run| {
-            assert_eq!(
-                read_through_client(&host, port, &shadow_seed(run)).as_deref(),
-                Some(&b"Seed\n"[..]),
-                "the store before the file is closed"
-            );
+            routed_append::stored_is(&host, port, &shadow_seed(run), b"Seed\n")
         });
 
     assert_descriptor_call_was_served(&run, &host, port, "sync_all", b"Seed\n");
@@ -20901,6 +20896,7 @@ handler_tests! {
     routed_park_nest_dup2_entry: "nest_dup2_entry", Some("handler call outside the served set");
     routed_park_nest_wait_owner_entry: "nest_wait_owner_entry", Some("handler call during a protected wait or creation");
     routed_park_nest_wait_owner_wait_entry: "nest_wait_owner_wait_entry", None;
+    routed_park_nest_wait_owner_write_entry: "nest_wait_owner_write_entry", None;
     routed_park_nest_spawn_gate: "nest_spawn_gate", Some("handler call outside the served set");
     routed_park_nest_wrong_return_entry: "nest_wrong_return_entry", Some(WRONG_RETURN);
     routed_park_nest_helper_entry: "nest_helper_entry", Some(WRONG_RETURN);
@@ -22183,6 +22179,7 @@ routed_append_cases! {
     routed_append_map_append "map-append",
     routed_append_map_plain "map-plain",
     routed_append_map_setfl "map-setfl",
+    routed_append_map_then_append "map-then-append",
     routed_append_open_only "open-only",
     routed_append_other "other",
     routed_append_other_trunc "other-trunc",

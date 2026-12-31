@@ -1745,15 +1745,19 @@ mod tests {
     /// A times call on a descriptor: the library passes the four arguments of
     /// `fsetattrlist` in memory at x2.
     fn descriptor_times(times: &[(i64, i64)]) -> Result<Option<FsOp>> {
+        descriptor_attributes(ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME, times, 0, 0, None)
+    }
+
+    fn descriptor_attributes(
+        common: u32,
+        times: &[(i64, i64)],
+        options: u64,
+        volattr: u32,
+        size: Option<u64>,
+    ) -> Result<Option<FsOp>> {
         const CALL: usize = 208;
-        let (shaped, mut memory) = setattrlistat_entry(
-            ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME,
-            times,
-            0,
-            ATTR_BIT_MAP_COUNT,
-            0,
-            None,
-        );
+        let (shaped, mut memory) =
+            setattrlistat_entry(common, times, options, ATTR_BIT_MAP_COUNT, volattr, size);
         for slot in 0..4 {
             let word = get(&shaped, slot + 2).unwrap().to_le_bytes();
             memory.data[CALL + slot * 8..][..8].copy_from_slice(&word);
@@ -1766,6 +1770,63 @@ mod tests {
             0,
         ];
         DarwinArm64Abi.decode_entry(&entry(INTERPOSE_TRAP, call), &mut memory)
+    }
+
+    /// The refusal names the call the program made, its descriptor, what Umbra
+    /// cannot apply, and why. The same request by path keeps its own words.
+    #[test]
+    fn routed_descriptor_attributes_other_than_times_are_refused_by_name() {
+        const CREATION: u32 = 0x200;
+        let one = [(5, 0)];
+        let two = [(5, 0), (6, 0)];
+        let kept = "a routed file's store keeps only its modification time (0x400) and access time (0x1000)";
+        for (refused, words) in [
+            (
+                descriptor_attributes(CREATION, &one, 0, 0, None),
+                "attributes common=0x200 vol=0x0 dir=0x0 file=0x0 fork=0x0",
+            ),
+            (
+                descriptor_attributes(CREATION | ATTR_CMN_MODTIME, &two, 0, 0, None),
+                "attributes common=0x200 vol=0x0 dir=0x0 file=0x0 fork=0x0",
+            ),
+            (
+                descriptor_attributes(ATTR_CMN_MODTIME, &one, 0, 0x8000_0000, None),
+                "attributes common=0x0 vol=0x80000000 dir=0x0 file=0x0 fork=0x0",
+            ),
+            (
+                descriptor_attributes(0, &[], 0, 0, None),
+                "no attribute is named",
+            ),
+        ] {
+            let text = refused.unwrap_err().to_string();
+            assert!(text.contains("fsetattrlist on descriptor 4096"), "{text}");
+            assert!(text.contains(words) && text.contains(kept), "{text}");
+            assert!(!text.contains("setattrlistat"), "{text}");
+        }
+        for (refused, words) in [
+            (
+                descriptor_attributes(ATTR_CMN_MODTIME, &one, 0x4, 0, None),
+                "options 0x4 are not served, only 0x1 and 0x400",
+            ),
+            (
+                descriptor_attributes(ATTR_CMN_MODTIME, &one, 0, 0, Some(24)),
+                "a buffer of 24 bytes for 1 time(s) of 16 bytes",
+            ),
+        ] {
+            let text = refused.unwrap_err().to_string();
+            assert!(text.contains("fsetattrlist on descriptor 4096"), "{text}");
+            assert!(text.contains(words), "{text}");
+        }
+        let (regs, mut memory) =
+            setattrlistat_entry(CREATION, &one, 0, ATTR_BIT_MAP_COUNT, 0, None);
+        let text = DarwinArm64Abi
+            .decode_entry(&regs, &mut memory)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("setattrlistat attrlist shape bitmapcount=5 common=0x200"),
+            "{text}"
+        );
     }
 
     fn times(modified: i128, accessed: i128) -> FsOp {

@@ -73,13 +73,31 @@ static int sockets(void) {
     return count;
 }
 
-int main(void) {
+/* The first use of a number in a new image: a host number is settled without a
+ * question to umbra, so a signal handler can make that first use. Only a marked
+ * number, a copy that came over the exec, needs the answer. */
+static int numbers(void) {
+    int host[2], bad = pipe(host);
+    traps = 0;
+    int owned = umbra_low(host[1]);
+    printf("routed: host number: owned=%d questions=%d state=%d\n", owned, traps,
+           umbra_aliases[host[1]]);
+    bad |= owned || traps || umbra_aliases[host[1]] != ALIAS_NONE;
+    int marked = umbra_stand_in();
+    traps = 0;
+    umbra_low(marked);
+    printf("routed: marked number: questions=%d\n", traps);
+    return bad || marked < 0 || traps != 1;
+}
+
+int main(int argc, char **argv) {
     static const char *steps[] = {"socket", "timeout mark",  "linger mark",
                                   "move",   "close-on-exec", "hand-over"};
     struct sigaction action = {.sa_sigaction = answer, .sa_flags = SA_SIGINFO};
     sigaction(SIGSYS, &action, NULL);
     umbra_control.floor = 4096;
     umbra_control.magic = UMBRA_ARM_MAGIC;
+    if (argc > 1 && !strcmp(argv[1], "numbers")) return numbers();
     int before = sockets(), bad = 0;
     for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
         failing = steps[i];

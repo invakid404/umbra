@@ -61,24 +61,60 @@ fn stored_path(run: &Run, name: &str) -> Vec<Vec<u8>> {
     path
 }
 
-/// Length and FNV-1a sum of a stored file, over one connection.
-fn stored_sum(host: &str, port: u16, components: &[Vec<u8>]) -> Option<(u64, u64)> {
+const FNV_START: u64 = 1_469_598_103_934_665_603;
+fn fnv(start: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(start, |sum, byte| {
+        (sum ^ u64::from(*byte)).wrapping_mul(1_099_511_628_211)
+    })
+}
+
+/// Whether the store holds exactly these bytes under this name.
+pub(super) fn stored_is(
+    host: &str,
+    port: u16,
+    components: &[Vec<u8>],
+    bytes: &[u8],
+) -> Result<(), String> {
+    let (got, want) = (
+        stored_sum(host, port, components)?,
+        (bytes.len() as u64, fnv(FNV_START, bytes)),
+    );
+    if got == Some(want) {
+        return Ok(());
+    }
+    Err(format!(
+        "the store before the file is closed: length and sum {got:?}, expected {want:?}"
+    ))
+}
+
+/// Length and FNV-1a sum of a stored file, over one connection. `None` is a name
+/// the store does not hold; an error is a fixture that did not answer.
+fn stored_sum(host: &str, port: u16, components: &[Vec<u8>]) -> Result<Option<(u64, u64)>, String> {
+    let failed = |what: &str, error: &dyn std::fmt::Debug| format!("fixture: {what}: {error:?}");
     let mut config = RawTransportConfig::loopback(port);
     config.host = host.to_owned();
-    config.limits.default_deadline = Deadline { millis: 10_000 };
     let deadline = config.limits.default_deadline;
-    let mut transport = LibnfsRawTransport::connect(config).expect("connect to the fixture");
-    let mut handle = transport.root_filehandle(deadline).expect("root");
+    let mut transport =
+        LibnfsRawTransport::connect(config).map_err(|error| failed("connect", &error))?;
+    let mut handle = transport
+        .root_filehandle(deadline)
+        .map_err(|error| failed("root", &error))?;
     let mut size = 0;
     for component in components {
         let name = ComponentName::new(component.clone()).expect("component");
-        let (next, found) = transport
-            .lookup(&handle, &name, AttrMask::STAT, deadline)
-            .ok()?;
+        let (next, found) = match transport.lookup(&handle, &name, AttrMask::STAT, deadline) {
+            Ok(found) => found,
+            Err(umbra_storage_nfs_userspace::error::FacadeError::Protocol(error))
+                if error.status == umbra_storage_nfs_userspace::error::Nfs4Status::NOENT =>
+            {
+                return Ok(None)
+            }
+            Err(error) => return Err(failed("LOOKUP", &error)),
+        };
         handle = next;
         size = found.size.unwrap_or(0);
     }
-    let (mut at, mut sum) = (0, 1_469_598_103_934_665_603_u64);
+    let (mut at, mut sum) = (0, FNV_START);
     while at < size {
         let part = transport
             .read(
@@ -89,15 +125,15 @@ fn stored_sum(host: &str, port: u16, components: &[Vec<u8>]) -> Option<(u64, u64
                 (size - at).min(1 << 19) as u32,
                 deadline,
             )
-            .expect("READ with the anonymous stateid")
+            .map_err(|error| failed("READ", &error))?
             .data;
-        assert!(!part.is_empty(), "the store ended at {at} of {size}");
-        for byte in &part {
-            sum = (sum ^ u64::from(*byte)).wrapping_mul(1_099_511_628_211);
+        if part.is_empty() {
+            return Err(format!("the store ended at {at} of {size}"));
         }
+        sum = fnv(sum, &part);
         at += part.len() as u64;
     }
-    Some((size, sum))
+    Ok(Some((size, sum)))
 }
 
 /// The length and sum in the program's own last line, where it has one.
@@ -113,9 +149,15 @@ fn final_sum(lines: &[&str]) -> Option<(u64, u64)> {
     ))
 }
 
+/// Reads the store while the program waits, and says what is wrong with it. It
+/// does not panic: the program is still running, and its own lines say more.
+type Look<'a> = &'a dyn Fn(&Run) -> Result<(), String>;
+
 struct Ended {
     run: Run,
     stdout: String,
+    /// What the look at the store found, where there was to be one.
+    looked: Result<(), String>,
 }
 
 /// A program, its case, the file the harness seeds, and the file the case uses.
@@ -136,7 +178,7 @@ pub(super) fn launch_stored(
     port: u16,
     program: &Path,
     name: &str,
-    look: &dyn Fn(&Run),
+    look: Look,
 ) -> Run {
     let case = Case {
         program,
@@ -145,18 +187,20 @@ pub(super) fn launch_stored(
         destination: "out.txt",
         by_file: true,
     };
-    launch_case(scratch, host, port, &case, Some(look)).run
+    let Ended {
+        run,
+        stdout,
+        looked,
+    } = launch_case(scratch, host, port, &case, Some(look));
+    if let Err(wrong) = looked {
+        panic!("{name}: {wrong}\n{stdout}\nstderr:\n{}", run.stderr);
+    }
+    run
 }
 
 /// One supervised case. With `pause`, the program stops after its first fsync
 /// until `pause` has looked at the store.
-fn launch_case(
-    scratch: &Path,
-    host: &str,
-    port: u16,
-    case: &Case,
-    pause: Option<&dyn Fn(&Run)>,
-) -> Ended {
+fn launch_case(scratch: &Path, host: &str, port: u16, case: &Case, pause: Option<Look>) -> Ended {
     let workspace = scratch.join("workspace");
     let state = scratch.join("state");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -238,13 +282,13 @@ fn launch_case(
         workspace,
         registry,
     };
-    let mut paused = false;
+    let mut looked = Ok(());
     if let Some(look) = pause {
+        looked = Err("the program ended before its pause".to_owned());
         let (mut peer, _) = listener.accept().unwrap();
         let mut kind = [0];
         if peer.read(&mut kind).is_ok_and(|n| n == 1) && kind == *b"s" {
-            paused = true;
-            look(&run);
+            looked = look(&run);
             let _ = peer.write_all(b"g");
         }
     }
@@ -252,13 +296,16 @@ fn launch_case(
     run.stderr = stderr.join().unwrap();
     let stdout = stdout.join().unwrap();
     assert!(
-        !run.run_id.0.is_nil() && (paused || !waiting),
-        "{}: prepared={} paused={paused}\n{stdout}\nstderr:\n{}",
-        case.name,
         !run.run_id.0.is_nil(),
+        "{}: no run was prepared\n{stdout}\nstderr:\n{}",
+        case.name,
         run.stderr
     );
-    Ended { run, stdout }
+    Ended {
+        run,
+        stdout,
+        looked,
+    }
 }
 
 /// The eight free writers: every record has its own place, and each writer's
@@ -286,7 +333,8 @@ fn check_records(lines: &[&str]) -> Result<(), String> {
 }
 
 /// Modification and access time as the fixture's own file system has them.
-fn stored_times(run: &Run, name: &str) -> String {
+/// `None` is a name the store does not hold.
+fn stored_times(run: &Run, name: &str) -> Result<Option<String>, String> {
     let container = input("UMBRA_NFS_FIXTURE_CONTAINER").expect("the fixture's container");
     let path = stored_path(run, name)
         .iter()
@@ -300,12 +348,15 @@ fn stored_times(run: &Run, name: &str) -> String {
         .arg(format!("/{path}"))
         .output()
         .expect("docker");
-    assert!(
-        output.status.success(),
-        "routed: host condition not met: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    let said = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        let times = String::from_utf8(output.stdout).unwrap();
+        Ok(Some(times.trim().to_owned()))
+    } else if output.status.code() == Some(1) && said.contains("No such file") {
+        Ok(None)
+    } else {
+        Err(format!("fixture: docker exec stat: {said}"))
+    }
 }
 
 pub(super) fn check(case: &str) {
@@ -330,12 +381,15 @@ pub(super) fn check(case: &str) {
     let scratch = tempfile::tempdir().unwrap();
     // After fsync answers, and before any later call, the store has every byte.
     let look = |run: &Run| {
-        assert_eq!(
-            stored_sum(&host, port, &stored_path(run, &name)),
-            last,
-            "{case}: the store before the descriptor is used again"
-        );
-        println!("routed: {case} stored before close");
+        let got = stored_sum(&host, port, &stored_path(run, &name))?;
+        if got != last {
+            return Err(format!(
+                "the store before the descriptor is used again: {got:?}, expected {last:?}"
+            ));
+        }
+        // On its own line: the test runner's line has no end yet.
+        println!("\nrouted: {case} stored before close");
+        Ok(())
     };
     let pause = matches!(case, "sync" | "rdonly-sync" | "synced" | "plain-synced");
     let binary = fixture_binary(
@@ -343,7 +397,11 @@ pub(super) fn check(case: &str) {
         "umbra-routed-append",
         "UMBRA_ROUTED_APPEND_PATH",
     );
-    let Ended { run, stdout } = launch_case(
+    let Ended {
+        run,
+        stdout,
+        looked,
+    } = launch_case(
         scratch.path(),
         &host,
         port,
@@ -354,7 +412,7 @@ pub(super) fn check(case: &str) {
             destination: &format!("{case}.txt"),
             by_file: false,
         },
-        pause.then_some(&look as &dyn Fn(&Run)),
+        pause.then_some(&look as Look),
     );
 
     let all: Vec<&str> = stdout
@@ -379,6 +437,7 @@ pub(super) fn check(case: &str) {
             break;
         }
     }
+    wrong.extend(looked.err());
     let done = journal_records_completion(&run);
     let (code, finished) = match want.end {
         Ok(code) => (code, true),
@@ -405,14 +464,16 @@ pub(super) fn check(case: &str) {
         }
     } else if last.is_some() {
         let got = stored_sum(&host, port, &stored_path(&run, &name));
-        if got != last {
+        if got != Ok(last) {
             wrong.push(format!("stored {name}: {got:?}, expected {last:?}"));
         }
     }
     if kept {
         let got = stored_times(&run, &name);
-        if got != "m=1100000000.000000007 a=1000000000.000000005" {
-            wrong.push(format!("stored times {got}"));
+        if got.as_ref().ok().and_then(|times| times.as_deref())
+            != Some("m=1100000000.000000007 a=1000000000.000000005")
+        {
+            wrong.push(format!("stored times {got:?}"));
         }
     }
     if std::fs::read(run.workspace.join(HOST_FILE)).unwrap() != b"base\n"
@@ -424,5 +485,5 @@ pub(super) fn check(case: &str) {
         println!("stdout:\n{stdout}\nstderr:\n{}", run.stderr);
         panic!("{case}: {}", wrong.join("; "));
     }
-    println!("routed: {case} verified");
+    println!("\nrouted: {case} verified");
 }

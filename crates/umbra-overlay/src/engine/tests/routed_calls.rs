@@ -474,14 +474,17 @@ fn routed_sync_refuses_another_epoch() {
 /// A stopped clock for the test's thread; only the store's pieces move it.
 struct Clock;
 impl Clock {
-    /// A lease of 100 ms, just renewed, and pieces of 30 ms: the half is reached
+    /// A lease of 200 ms, just renewed, and pieces of 60 ms: the half is reached
     /// after two of them, and again after two more.
     fn start(f: &mut Fixture, steps: &Arc<Mutex<Steps>>) -> Self {
+        Self::with(f, steps, 200, 60)
+    }
+    fn with(f: &mut Fixture, steps: &Arc<Mutex<Steps>>, lease: u64, piece: u64) -> Self {
         let now = Instant::now();
         CLOCK.set(Some(now));
         f.overlay.renewed_at = Some(now);
-        f.overlay.config.as_mut().unwrap().lease.renew_after_millis = 100;
-        steps.lock().unwrap().cost = Duration::from_millis(30);
+        f.overlay.config.as_mut().unwrap().lease.renew_after_millis = lease;
+        steps.lock().unwrap().cost = Duration::from_millis(piece);
         Self
     }
 }
@@ -521,6 +524,22 @@ fn routed_lease_is_renewed_between_the_pieces_of_a_write() {
             "renew",
             "write 16+2"
         ]
+    );
+    assert_eq!(stored(&f), bytes);
+}
+
+/// The supervisor never renews within 100 ms of the last renewal, also when half
+/// the lease is shorter. A lease of 150 ms with pieces of 40 ms shows it: the half
+/// is over after two pieces, the 100 ms after three.
+#[test]
+fn routed_lease_renewal_between_pieces_keeps_the_supervisor_s_interval() {
+    let (mut f, steps) = steered(b"", true, true);
+    let _clock = Clock::with(&mut f, &steps, 150, 40);
+    let bytes = b"abcdefghijklmnop";
+    call(&mut f, &write(None, 16), bytes, WriteExtent::Whole).unwrap();
+    assert_eq!(
+        names(&steps),
+        ["write 0+4", "write 4+4", "write 8+4", "renew", "write 12+4"]
     );
     assert_eq!(stored(&f), bytes);
 }

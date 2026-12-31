@@ -1037,6 +1037,55 @@ fn positioned_fixture() -> Fixture {
     f
 }
 
+/// `O_RDONLY|O_APPEND` writes nothing, so a shared mapping of the host's file does
+/// not stand in its way. An open that can write still ends the run.
+#[test]
+fn routed_append_open_without_write_access_leaves_a_shared_mapping() {
+    let mut f = positioned_fixture();
+    let state = &f.process.fds[&TracedFd(4096)];
+    f.overlay.register_host_mapping(state, true, 0, 1).unwrap();
+    let open = |flags| FsOp::Open {
+        dir: DirRef::Cwd,
+        path: bytes(b"seed"),
+        flags,
+        mode: 0,
+    };
+    let read = OpenFlags {
+        read: true,
+        append: true,
+        ..Default::default()
+    };
+    let write = OpenFlags {
+        write: true,
+        ..read.clone()
+    };
+    let request = |f: &mut Fixture| {
+        f.overlay
+            .set_routed_request(RoutedRequest {
+                descriptor: Some(Ok(TracedFd(4097))),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    request(&mut f);
+    let refused = f.overlay.resolve(&f.process, &open(write)).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::UnsupportedCapability);
+    assert_eq!(refused.context, "shadow of shared mapped file");
+
+    request(&mut f);
+    let action = f.overlay.resolve(&f.process, &open(read)).unwrap();
+    let ResolvedAction::Emulate(answer) = &action else {
+        panic!("{action:?}")
+    };
+    assert_eq!(
+        answer.outcome,
+        OperationOutcome::Success { return_value: 4097 }
+    );
+    let id = OperationId(Uuid::new_v4());
+    f.overlay.prepare(id, &action).unwrap();
+    assert_eq!(fs::read_dir(&f.shadow_root).unwrap().count(), 0);
+}
+
 // Replace the selected name only after resolution has accepted an unrelated file.
 fn mapped_prepare_swap(op: FsOp, replaced: &str) {
     let mut f = positioned_fixture();

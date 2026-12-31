@@ -129,7 +129,7 @@ through a separate NFS connection, the host file and the special-bit refusal.
 `umbra-routed-append.c` takes a case name and a folder and prints one line per
 call: its answer, the errno and the position after it. Overlapping processes wait
 for each other over pipes. `umbra-routed-append.expected` holds the native lines of
-all 166 cases and names each one that a routed run answers in its own way. The
+all 167 cases and names each one that a routed run answers in its own way. The
 `routed_append_*` tests compare a routed run with it and read the stored file
 through a separate NFS connection.
 

@@ -245,6 +245,9 @@ static void h_handler(int sig, siginfo_t *info, void *ctx) {
         if (write(h_pipe[1], "!", 1) != 1) h_status = 41;
     } else if (h_is("close") || h_is("socket") || h_is("wait_owner")) {
         if (close(h_victim[1])) h_status = 42;
+    } else if (h_is("wait_owner_write")) {
+        // The program's first calls on these numbers, all on host files.
+        if (write(h_pipe[1], "!", 1) != 1 || fcntl(h_pipe[1], F_GETFL) < 0) h_status = 50;
     } else if (h_is("wait_owner_wait")) {
         h_polled = waitpid(h_live, NULL, WNOHANG);
     } else if (h_is("wait")) {
@@ -322,7 +325,7 @@ static void handler_case(const char *mode, const char *name, const char *file) {
     h_action = action;
     h_native = !strcmp(mode, "native");
     int gate = !strncmp(position, "gate", 4), err = strstr(position, "_err") != NULL;
-    int free_ = !strcmp(position, "free"), wait_owner = h_is("wait_owner") || h_is("wait_owner_wait");
+    int free_ = !strcmp(position, "free"), wait_owner = !strncmp(h_action, "wait_owner", 10);
     snprintf(h_before, sizeof h_before, "routed: handler case=%s before\n", name);
     snprintf(h_after, sizeof h_after, "routed: handler case=%s after\n", name);
     snprintf(h_repeat, sizeof h_repeat, "routed: handler case=%s repeat\n", name);
@@ -425,7 +428,7 @@ static void handler_case(const char *mode, const char *name, const char *file) {
         CHECK(fcntl(h_target, F_GETFD) == -1 && errno == EBADF);
     }
     char b[4] = {0};
-    if (h_is("write")) CHECK(read(h_pipe[0], b, 2) == 1 && b[0] == '!');
+    if (h_is("write") || h_is("wait_owner_write")) CHECK(read(h_pipe[0], b, 2) == 1 && b[0] == '!');
     if (h_is("close") || h_is("socket") || h_is("wait_owner")) CHECK(close(h_victim[1]) == -1 && errno == EBADF);
     if (h_is("socket")) CHECK(!close(sv[0]) && !close(sv[1]));
     if (h_is("io")) {

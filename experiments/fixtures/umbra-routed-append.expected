@@ -1226,6 +1226,15 @@ routed: map-setfl map ret=0 errno=0 off=-1
 routed: map-setfl map-first ret=98 errno=0 off=-1
 exit 0
 
+[map-then-append] native
+routed: map-then-append open ret=0 errno=0 off=0
+routed: map-then-append map ret=0 errno=0 off=-1
+routed: map-then-append append-open ret=0 errno=0 off=0
+routed: map-then-append read ret=5 errno=0 off=5
+routed: map-then-append same ret=0 errno=0 off=-1
+routed: map-then-append write ret=-1 errno=9 off=5
+exit 0
+
 [open-only] native
 routed: open-only open ret=0 errno=0 off=0
 routed: open-only final len=5 fnv=a925df49804a41ac bytes=base|
