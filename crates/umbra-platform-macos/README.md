@@ -1536,13 +1536,14 @@ rest. That is no signal to the program, and a waiting thread keeps its wait.
 else on the thread that got the signal. After a lost `SIGCHLD` that thread can have run on, or
 its next call can have returned, before the handler begins. The call then comes exactly once,
 on the thread that lost the signal, or the run ends with the reason. Nobody else gets the
-signal, except a `sigwait` that takes it where the program cannot tell this from a child that
-has just ended (see below).
+signal, except a `sigwait` that takes it when the backend's child and parent checks allow it
+(#663, #664, #665; see below).
 
-In one order neither happens (#658; from the source and the model, no run has shown it). The
-resume that lost the signal lets the thread run on, the thread learns that the child is
-collected, blocks `SIGCHLD`, and then sleeps, for example in a `sigwait` for another signal. The
-signal that is sent again stays pending. The handler call does not come while the program
+If the thread keeps `SIGCHLD` blocked indefinitely, the call can stay pending even while the
+thread runs. In this example neither happens (#667; from the source and the model, no run has
+shown it). The resume that lost the signal lets the thread run on, the thread learns that the
+child is collected, blocks `SIGCHLD`, and then sleeps without an end. Any such sleep has this
+effect, not only a `sigwait` for another signal. The signal that is sent again stays pending. The handler call does not come while the program
 sleeps, and no message says so. If the program ends, the run ends with the reason.
 
 The backend keeps a known loss until its handler call begins, a `sigwait` takes the signal, or
@@ -1551,7 +1552,9 @@ that ran on in between are paid with two calls, and each gets the details of the
 belongs to it. If the first signal was already sent again at the second loss, one call covers both,
 as for a thread that takes its signal late. An `exec` waits at its entry until the owed call
 has begun and its handler, if it runs on another thread, is over. The limit is five seconds:
-if only the handler is still open then, the `exec` goes on and cuts it off, as natively.
+if only the handler is still open then, the `exec` goes on and cuts it off, as natively. If the
+thread's frames do not tell whether that handler is over, the `exec` waits too, and at the limit
+the run ends with that reason (`routed_park_exec_late_handler`).
 In these cases the run ends with the reason:
 
 - A child whose end the lost signal can stand for is already collected, and a `sigwait` could
@@ -1562,6 +1565,8 @@ In these cases the run ends with the reason:
 - The thread has ended before the signal could be sent again, or the program has ended.
 - An `exec` has waited for five seconds and the call has still not begun, for instance
   because the thread blocks the signal.
+- An `exec` has waited for five seconds beside a late handler on another thread, and that
+  thread's frames do not tell whether the handler is over.
 - The program has removed the handler or installed another one, or the backend could not
   learn which one was installed (see below).
 - The thread has run on since the loss, and nothing tells which end the call is for: several
@@ -1668,7 +1673,10 @@ the program's code runs, where that is possible. If it is found only at a later 
 program has run since and can have installed another one. So the backend also asks what is
 installed for `SIGCHLD` (address, flags and mask) after a wait is parked and before the
 process runs on, and again when it finds the loss. If the two are the same, it makes the
-call. If they differ, or one is missing, the run ends with the reason. For a handler with
+call. If they differ, or one is missing, the run ends with the reason. The first
+answer is kept for each child's end that a waiting thread took. So a later end, after the
+program has installed another handler, does not replace the answer of an earlier one
+(`routed_park_handler_at_rise`). For a handler with
 `SA_RESETHAND` only the address is compared at the start of the call, because the kernel has
 just removed it. Except for `SA_RESETHAND`, if the program has run since the loss, the flags and mask are asked for once
 more at the start of the handler. That question works also when the handler begins at the entry

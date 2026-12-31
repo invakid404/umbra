@@ -219,8 +219,9 @@ CanSettle ==
   ELSE \E c \in Kids: k.kid[c] = "ended"
 \* Session::send_stopped: a lost signal is sent again before the process goes on
 \* from a stop, if no window is open. A thread takes a signal that it can take
-\* before its next call. RunsOn: Session::unseen finds the loss in the resume
-\* itself, and the thread runs its own code until the next stop.
+\* before its next call. RunsOn permits the thread to run before a resend, even
+\* across stops. See Session::unseen and the own-stop exception in
+\* Session::send_stopped.
 Sent(t) == u.owed[t] > 0 /\ u.window = 0 => "C" \in k.th[t].pend
 GoesOn(t) == Runs(t) /\ Takes(k, t) = {} /\ (RunsOn \/ Sent(t))
 HasRun(v, t) == [v EXCEPT !.ran[t] = v.owed[t] > 0]

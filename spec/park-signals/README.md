@@ -38,30 +38,35 @@ time limits respectively; neither is a pass.
 model.** After Umbra has lost a `SIGCHLD`, the handler call can come later than it
 can natively: the thread can have run on, or its next call can have returned,
 before its handler begins. The call then comes exactly once, on the thread that
-lost the signal, or the run ends with the reason, except in the order of
+lost the signal, or the run ends with the reason, except in cases such as
 `late-call-rests` below. Nobody else gets the signal, except a `sigwait` that takes it
-while no program can tell this from a child that has just ended.
+when the model still allows settlement (#663, #664, #665).
 `late-call-is-not-native` shows that the repair needs this allowance.
 
 A late call is still an owed one. In the comparison its thread cannot end before it,
 also not by a cancel request, and nothing rests while it is still to come. So a call
 that never comes is a fault, unless the run ends with Umbra's reason. In
-`settle-forgets-ended`, `-cancelled` and `-asleep` Umbra forgets the call at one of
-these three places, and each has to violate a property.
+`settle-forgets-ended`, `-cancelled` and `-asleep` the first two faults clear the
+debt on exit; the third sends to a sleeping thread without refusing and leaves the debt
+outstanding. Each has to violate a property.
 
 **When the signal is sent again.** Normally the code sends it before the thread runs any
-of its own code, and a signal that a thread can take comes before its next call. There
-is one exception, `RunsOn`: the loss is found in the resume itself (`Session::unseen`),
-and an interrupt or another delivery that is on its way lets the thread run on. With
-`RunsOn` the model lets it run on for any time, also past stops at which the code
-would send. `runs-on-*` are the programs of `settle-*` with this exception.
+of its own code, and a signal that a thread can take comes before its next call.
+`RunsOn` allows a resume before the resend. A loss can be found during the resume
+(`Session::unseen`), or the losing thread's own signal stop can prevent a resend there
+(`Session::send_stopped`). A handler query may still intervene. With `RunsOn` the model
+lets the thread run on for any time, also past stops at which the code would send.
+`runs-on-*` are the nine passing `settle-*` programs other than `settle-rests`, with it.
 `settle-forgets-ended`, `settle-forgets-asleep` and `stub-needless` show their fault only with it.
 
 **A call that never comes: `late-call-rests`.** With `RunsOn` the thread learns that the
 child is collected, blocks `SIGCHLD`, and then sleeps in a `sigwait` for another signal.
 The signal that is sent again stays pending, so the handler call does not come while
-the program sleeps. If the program ends, the run ends with the reason. This violates
-`NoEndlessWait` and is a stated limit of the product (#658). No run has shown it.
+the program sleeps, and Umbra gives no warning then. If the program ends, the run ends
+with the reason. This violates `NoEndlessWait` and is a stated limit of the product
+(#667, related to #658). It is wider than this one program: any endless sleep with
+`SIGCHLD` blocked has the same effect, not only a `sigwait` for another signal. No run
+has shown it.
 Without the exception the same program passes (`settle-rests`).
 
 ## Native rules and their grounds
@@ -119,13 +124,17 @@ ones in a run.
   nothing to do with the signal can settle it (#664).
 - Which thread's signal a `sigwait` took. Here Umbra knows it. The code takes the first thread
   to which it sent one (#665).
-- When the code notices that an owed thread has ended. Here the run ends at once. In the code
-  that is so before the signal is sent again; after that it ends with the reason when the
-  program ends.
+- When the code notices that an owed thread has ended. Here the run refuses at the
+  owed thread's end. There is no separate process exit action. The code checks overdue
+  calls at program exit; a fresh resend with no intervening stop and no run-on need not
+  give a warning. In the code the end of the thread is noticed before the signal is sent
+  again; after that the run ends with the reason when the program ends.
 - A stop is one step, because the whole process is held during it. The debug
   helper's packets and time limits are not modelled. A hold that the source ends
   after a time limit simply lasts here.
-- Losses are chosen freely, not from the orders that cause them.
+- Losses are chosen freely, not from the orders that cause them. On the
+  traced side we give an open pending signal priority even over a mask change or a memory
+  write on a running thread. We do not check that order.
 - Setting a window aside to ask for the handler is one condition on the late
   call (`AsideOwn`, `AsideOther`), not a sequence of calls.
 - `SA_SIGINFO` details, `WNOHANG`, a wait for one child, ignored signals and calls
