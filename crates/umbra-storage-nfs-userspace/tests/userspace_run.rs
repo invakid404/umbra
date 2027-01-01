@@ -7160,6 +7160,7 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         "lseek",
         "pread",
         "mmap",
+        "msync",
         "dup",
         "dup2",
         "read",
