@@ -56,6 +56,230 @@ fn download_origin_policy(twin: &Path, creating: bool) -> Result<()> {
     Ok(())
 }
 
+/// The program a launch was asked for: the caller's spelling and the one open file
+/// that was hashed, copied and named to the loader.
+#[derive(Debug)]
+pub(crate) struct Origin {
+    pub given: Vec<u8>,
+    pub file: fs::File,
+    pub dev: u64,
+    pub ino: u64,
+}
+impl Origin {
+    fn open(source: &Path, given: &[u8]) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let fail = |e: std::io::Error| {
+            error(
+                "own path",
+                format!(
+                    "{}: cannot open the program to keep its place: {e}",
+                    given.escape_ascii()
+                ),
+            )
+        };
+        let file = fs::File::open(source).map_err(fail)?;
+        let meta = file.metadata().map_err(fail)?;
+        Ok(Self {
+            given: given.to_vec(),
+            file,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    /// Why the program cannot be told its own path.
+    pub fn untold(&self, why: &str) -> umbra_core::UmbraError {
+        let given = self.given.escape_ascii();
+        error(
+            "own path",
+            format!("{given}: {why}, so the program would be told its copy's path"),
+        )
+    }
+    /// The program is gone and its process went on to something else.
+    pub fn moved(&self) -> umbra_core::UmbraError {
+        moved(Path::new(std::ffi::OsStr::from_bytes(&self.given)))
+    }
+    /// The two startup entries that tell the loader which file it starts: the index of the
+    /// path, and the index and new text of the file's volume and number.
+    pub fn startup_entries<'a>(
+        &self,
+        exec: &[u8],
+        entries: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<(usize, (usize, Vec<u8>))> {
+        let (mut path, mut file) = (None, None);
+        for (i, entry) in entries.enumerate() {
+            if entry.strip_prefix(b"executable_path=") == Some(exec) {
+                path = Some(i);
+            } else if let Some(old) = entry.strip_prefix(b"executable_file=") {
+                let volume = std::str::from_utf8(old)
+                    .ok()
+                    .and_then(|o| o.strip_prefix("0x")?.split_once(','))
+                    .and_then(|(v, _)| u64::from_str_radix(v, 16).ok())
+                    .ok_or_else(|| {
+                        self.untold("the startup entry executable_file has another form")
+                    })?;
+                let volume = volume >> 32 << 32 | self.dev;
+                let text = format!("executable_file=0x{volume:x},0x{:x}\0", self.ino);
+                file = Some((i, text.into_bytes()));
+            }
+        }
+        let path =
+            path.ok_or_else(|| self.untold("the startup entry executable_path is missing"))?;
+        let file =
+            file.ok_or_else(|| self.untold("the startup entry executable_file is missing"))?;
+        Ok((path, file))
+    }
+    /// The held file's present name. A removed file keeps its last one.
+    pub fn name(&self) -> std::io::Result<Vec<u8>> {
+        use std::os::fd::AsRawFd;
+        let mut b = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: the descriptor is open, and F_GETPATH writes at most PATH_MAX bytes.
+        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETPATH, b.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(b.split(|c| *c == 0).next().unwrap_or_default().to_vec())
+    }
+    /// The name the kernel gives for a program that runs from this file, or `None` if it
+    /// gives none: the file was removed and no other file has taken its name. Each step is
+    /// true of the moment of the one before, whatever happens between them. A file that
+    /// still has a link had one when its name was read. The name of a file without a link
+    /// does not change any more.
+    pub fn now(&self) -> std::io::Result<Option<Vec<u8>>> {
+        use std::os::unix::fs::MetadataExt;
+        let name = self.name()?;
+        if self.file.metadata()?.nlink() > 0 {
+            return Ok(Some(name));
+        }
+        let last = self.name()?;
+        match fs::symlink_metadata(std::ffi::OsStr::from_bytes(&last)) {
+            Ok(_) => Ok(Some(last)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+/// A prepared twin and the program it stands for.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Launch {
+    pub path: PathBuf,
+    pub origin: Option<std::sync::Arc<Origin>>,
+    /// The sandbox helper set the first argument to the exec string.
+    pub handoff: bool,
+}
+impl std::ops::Deref for Launch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+pub(crate) fn moved(program: &Path) -> umbra_core::UmbraError {
+    error("own path", format!("{}: the program's file is gone, and its process ended or started another program while it was asked about, so the path it had is not known", program.display()))
+}
+impl Launch {
+    pub fn same_launch(&self, other: &Self) -> bool {
+        match (&self.origin, &other.origin) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+    /// The sandbox helper started something else.
+    pub fn mismatch(&self, started: &[u8]) -> umbra_core::UmbraError {
+        let given = self
+            .origin
+            .as_ref()
+            .map_or(&b"the program"[..], |o| &o.given);
+        error(
+            "own path",
+            format!(
+                "{}: the sandbox helper started {} instead of this program",
+                given.escape_ascii(),
+                started.escape_ascii()
+            ),
+        )
+    }
+    /// The twin's path, with room for the caller's spelling.
+    pub fn exec_string(&self) -> Vec<u8> {
+        let path = self.path.as_os_str().as_bytes();
+        let want = self.origin.as_ref().map_or(0, |o| o.given.len());
+        let Some(slash) = path.iter().rposition(|b| *b == b'/') else {
+            return path.to_vec();
+        };
+        let mut out = path[..slash].to_vec();
+        out.resize(slash + want.saturating_sub(path.len()), b'/');
+        out.extend(&path[slash..]);
+        out
+    }
+}
+fn hash_open(
+    file: &fs::File,
+    deadline: Instant,
+    ledger: Option<&umbra_platform::shutdown::Ledger>,
+) -> Result<String> {
+    use std::io::{Seek, SeekFrom};
+    (&*file)
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| error("sha256", e))?;
+    let input = file.try_clone().map_err(|e| error("sha256", e))?;
+    let out = command_with_ledger(
+        Command::new("/usr/bin/shasum")
+            .args(["-a", "256", "-"])
+            .stdin(input),
+        deadline,
+        ledger,
+    )?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace()
+        .next()
+        .filter(|d| d.len() == 64)
+        .map(str::to_owned)
+        .ok_or_else(|| error("sha256", "no digest"))
+}
+fn copy_open(file: &fs::File, to: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let name = CString::new(to.as_os_str().as_bytes())?;
+    if unsafe { libc::fclonefileat(file.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } == 0 {
+        return Ok(());
+    }
+    let out = fs::File::create_new(to)?;
+    if unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) } < 0
+        || unsafe {
+            libc::fcopyfile(
+                file.as_raw_fd(),
+                out.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_ACL
+                    | libc::COPYFILE_STAT
+                    | libc::COPYFILE_XATTR
+                    | libc::COPYFILE_DATA,
+            )
+        } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+/// A twin's record. A program can have any file name, so records are never
+/// beside programs.
+fn record_of(twin: &Path) -> Option<PathBuf> {
+    let (folder, name) = (twin.parent()?, twin.file_name()?);
+    let mut records = folder.file_name()?.to_os_string();
+    records.push(".records");
+    let mut name = name.to_os_string();
+    name.push(".sha256");
+    Some(folder.with_file_name(records).join(name))
+}
+/// Put a file in place only if the name is free.
+fn publish_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (a, b) = (
+        CString::new(from.as_os_str().as_bytes())?,
+        CString::new(to.as_os_str().as_bytes())?,
+    );
+    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn policy_digest(metadata: &str) -> Option<&str> {
     metadata.strip_prefix(TWIN_POLICY)?.strip_prefix(' ')
 }
@@ -250,23 +474,23 @@ pub fn resign(
     deadline: Instant,
     ledger: Option<&umbra_platform::shutdown::Ledger>,
 ) -> Result<PathBuf> {
-    launch_path(source, options, deadline, ledger, false)
+    launch_path(source, options, deadline, ledger, false).map(|l| l.path)
 }
 
 pub(crate) fn launch_path(
-    source: &Path,
+    given: &Path,
     options: &Options,
     deadline: Instant,
     ledger: Option<&umbra_platform::shutdown::Ledger>,
     local_caller: bool,
-) -> Result<PathBuf> {
-    let source = match fs::canonicalize(source) {
+) -> Result<Launch> {
+    let source = match fs::canonicalize(given) {
         Ok(source) => source,
         // Local callers let the kernel return ENOENT. Routed launches
         // answer unchanged misses in script lookup, before preparation.
         // Never retry the original name or translate a later cache error.
         Err(e) if local_caller && e.raw_os_error() == Some(libc::ENOENT) => {
-            return Ok(PathBuf::new());
+            return Ok(Launch::default());
         }
         Err(e) => return Err(error("twin source", e)),
     };
@@ -285,17 +509,23 @@ pub(crate) fn launch_path(
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
         .map_err(|e| error("twin cache", e))?;
     let root = fs::canonicalize(&root).map_err(|e| error("twin cache", e))?;
-    let digest = hash(&source, deadline, ledger)?;
+    let origin = Origin::open(&source, given.as_os_str().as_bytes())?;
+    let digest = hash_open(&origin.file, deadline, ledger)?;
+    let origin = std::sync::Arc::new(origin);
+    let done = |path: PathBuf| -> Result<Launch> {
+        Ok(Launch {
+            path,
+            origin: Some(origin.clone()),
+            handoff: false,
+        })
+    };
     // Executables may exec/spawn their already resigned self; avoid chains of twins.
     if source.starts_with(&root) {
-        let meta = source.with_file_name(format!(
-            "{}.sha256",
-            source.file_name().unwrap().to_string_lossy()
-        ));
+        let meta = record_of(&source).unwrap_or_default();
         if fs::read_to_string(meta).is_ok_and(|s| policy_digest(s.trim()) == Some(digest.as_str()))
             && cached(verify(&source, deadline, ledger))?.is_some()
         {
-            return Ok(source);
+            return done(source);
         }
     }
     let folder = root.join(format!("{TWIN_POLICY}-{digest}"));
@@ -310,15 +540,29 @@ pub(crate) fn launch_path(
         .file_name()
         .ok_or_else(|| error("twin", "missing basename"))?;
     let twin = folder.join(name);
-    let mut meta_name = name.to_os_string();
-    meta_name.push(".sha256");
-    let meta = folder.join(meta_name);
-    if let Ok(saved) = fs::read_to_string(&meta) {
-        if cached(hash(&twin, deadline, ledger))?
+    // A record and a file that agree are used. Besides the main folder, a folder
+    // named by its own signed bytes may hold the twin (see below).
+    let usable = |folder: &Path| -> Result<bool> {
+        let twin = folder.join(name);
+        let Some(Ok(saved)) = record_of(&twin).map(fs::read_to_string) else {
+            return Ok(false);
+        };
+        Ok(cached(hash(&twin, deadline, ledger))?
             .is_some_and(|h| policy_digest(saved.trim()) == Some(h.as_str()))
-            && cached(verify(&twin, deadline, ledger))?.is_some()
+            && cached(verify(&twin, deadline, ledger))?.is_some())
+    };
+    if usable(&folder)? {
+        return done(twin);
+    }
+    let prefix = format!("{TWIN_POLICY}-{digest}-");
+    if let Ok(all) = fs::read_dir(&root) {
+        for other in all
+            .flatten()
+            .filter(|e| e.file_name().as_bytes().starts_with(prefix.as_bytes()))
         {
-            return Ok(twin);
+            if usable(&other.path())? {
+                return done(other.path().join(name));
+            }
         }
     }
     let staging = folder.join(format!(
@@ -332,7 +576,7 @@ pub(crate) fn launch_path(
     fs::create_dir(&staging).map_err(|e| error("twin stage", e))?;
     let result = (|| {
         let candidate = staging.join(name);
-        fs::copy(&source, &candidate).map_err(|e| error("twin copy", e))?;
+        copy_open(&origin.file, &candidate).map_err(|e| error("twin copy", e))?;
         // Removal checks write permission even when quarantine is absent.
         // Only the fresh staged copy needs to be writable through signing.
         let permissions = fs::metadata(&candidate)
@@ -365,17 +609,46 @@ pub(crate) fn launch_path(
         }
         verify(&candidate, deadline, ledger)?;
         let signed_hash = hash(&candidate, deadline, ledger)?;
-        fs::write(
-            staging.join("metadata"),
-            format!("{TWIN_POLICY} {signed_hash}"),
-        )
-        .map_err(|e| error("twin metadata", e))?;
-        fs::rename(candidate, &twin).map_err(|e| error("twin publish", e))?;
-        fs::rename(staging.join("metadata"), meta).map_err(|e| error("twin metadata", e))?;
-        Ok(twin)
+        // A published twin may be in use: it is never replaced. Signing gives the same
+        // bytes again, so a twin whose record is missing is checked and adopted. Other
+        // bytes under this name stay, and this twin goes to a folder of its own.
+        for place in [folder.clone(), root.join(format!("{prefix}{signed_hash}"))] {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&place)
+                .map_err(|e| error("twin cache", e))?;
+            let there = place.join(name);
+            match publish_new(&candidate, &there) {
+                Ok(()) => (),
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                    if cached(hash(&there, deadline, ledger))?.as_deref()
+                        != Some(signed_hash.as_str())
+                        || cached(verify(&there, deadline, ledger))?.is_none()
+                    {
+                        continue;
+                    }
+                }
+                Err(e) => return Err(error("twin publish", e)),
+            }
+            let record = record_of(&there).ok_or_else(|| error("twin", "no record name"))?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(record.parent().unwrap())
+                .map_err(|e| error("twin cache", e))?;
+            fs::write(
+                staging.join("metadata"),
+                format!("{TWIN_POLICY} {signed_hash}"),
+            )
+            .map_err(|e| error("twin metadata", e))?;
+            fs::rename(staging.join("metadata"), &record).map_err(|e| error("twin metadata", e))?;
+            return Ok(there);
+        }
+        Err(error("twin publish", format!("{}: both cache folders for its copy hold other bytes under this name, and a running program may use them, so Umbra does not replace them", given.display())))
     })();
     let _ = fs::remove_dir_all(staging);
-    result
+    done(result?)
 }
 
 #[cfg(test)]
@@ -577,9 +850,8 @@ mod policy_tests {
     #[test]
     fn twin_cache_error_is_fatal() {
         let root = tempfile::tempdir().unwrap();
-        // The second rename has no source when the staged program itself
-        // consumed the metadata name. This is a cache miss at publication.
-        let source = root.path().join("metadata");
+        // A file stands where the program's folder belongs.
+        let source = root.path().join("program");
         fs::copy("/usr/bin/true", &source).unwrap();
         fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
         let options = Options {
@@ -587,10 +859,212 @@ mod policy_tests {
             ..Options::default()
         };
         let deadline = Instant::now() + Duration::from_secs(10);
+        let digest = hash(&source, deadline, None).unwrap();
+        fs::create_dir(root.path().join("cache")).unwrap();
+        fs::write(root.path().join(format!("cache/trace-v2-{digest}")), "").unwrap();
         let result = launch_path(&source, &options, deadline, None, true);
         println!("twin: cache publication {result:?}");
         let error = result.unwrap_err().to_string();
-        assert!(error.contains("twin metadata") && error.contains("os error 2"));
+        assert!(
+            error.contains("twin cache") && error.contains("os error 17"),
+            "{error}"
+        );
+    }
+
+    /// A program copy, its cache options and a deadline.
+    fn program(root: &Path, name: &str) -> (PathBuf, Options, Instant) {
+        let source = root.canonicalize().unwrap().join(name);
+        fs::copy("/usr/bin/true", &source).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        let options = Options {
+            twin_cache: Some(root.join("cache")),
+            ..Options::default()
+        };
+        (source, options, Instant::now() + Duration::from_secs(20))
+    }
+    fn number(file: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(file).unwrap().ino()
+    }
+
+    #[test]
+    fn publish_takes_only_a_free_name() {
+        let root = tempfile::tempdir().unwrap();
+        let (new, old) = (root.path().join("new"), root.path().join("old"));
+        fs::write(&new, "new").unwrap();
+        fs::write(&old, "old").unwrap();
+        let taken = publish_new(&new, &old).unwrap_err();
+        assert_eq!(taken.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        publish_new(&new, &root.path().join("free")).unwrap();
+        assert_eq!(fs::read(root.path().join("free")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn an_unrecorded_twin_is_adopted() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, options, deadline) = program(root.path(), "program");
+        let twin = resign(&source, &options, deadline, None).unwrap();
+        let before = number(&twin);
+        fs::remove_file(record_of(&twin).unwrap()).unwrap();
+        assert_eq!(resign(&source, &options, deadline, None).unwrap(), twin);
+        assert_eq!(number(&twin), before);
+        assert!(record_of(&twin).unwrap().is_file());
+    }
+
+    #[test]
+    fn other_bytes_go_to_the_second_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, options, deadline) = program(root.path(), "program");
+        let twin = resign(&source, &options, deadline, None).unwrap();
+        fs::remove_file(record_of(&twin).unwrap()).unwrap();
+        fs::write(&twin, "other bytes").unwrap();
+        let before = number(&twin);
+        let second = resign(&source, &options, deadline, None).unwrap();
+        assert_ne!(second, twin);
+        verify(&second, deadline, None).unwrap();
+        // The next launch finds the second folder without signing again.
+        let made = number(&second);
+        assert_eq!(resign(&source, &options, deadline, None).unwrap(), second);
+        assert_eq!(number(&second), made);
+        assert_eq!(number(&twin), before);
+        assert_eq!(fs::read(&twin).unwrap(), b"other bytes");
+    }
+
+    #[test]
+    fn a_bad_second_folder_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, options, deadline) = program(root.path(), "program");
+        let twin = resign(&source, &options, deadline, None).unwrap();
+        fs::remove_file(record_of(&twin).unwrap()).unwrap();
+        fs::write(&twin, "other bytes").unwrap();
+        let second = resign(&source, &options, deadline, None).unwrap();
+        fs::remove_file(record_of(&second).unwrap()).unwrap();
+        fs::write(&second, "more bytes").unwrap();
+        let refusal = resign(&source, &options, deadline, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains(&format!("{}: both cache folders", source.display())),
+            "{refusal}"
+        );
+        assert_eq!(fs::read(&twin).unwrap(), b"other bytes");
+        assert_eq!(fs::read(&second).unwrap(), b"more bytes");
+    }
+
+    #[test]
+    fn a_record_has_no_program_name() {
+        let twin = Path::new("/c/trace-v2-0/app.sha256");
+        assert_eq!(
+            record_of(twin).unwrap(),
+            Path::new("/c/trace-v2-0.records/app.sha256.sha256")
+        );
+        assert_ne!(
+            record_of(Path::new("/c/trace-v2-0/app")).unwrap().parent(),
+            twin.parent()
+        );
+    }
+
+    #[test]
+    fn exec_string_has_room() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, options, deadline) = program(root.path(), "program");
+        let launch = launch_path(&source, &options, deadline, None, true).unwrap();
+        let path = launch.path.as_os_str().as_bytes();
+        assert_eq!(launch.exec_string(), path);
+        // A spelling longer than the twin's path gets slashes, and names the same file.
+        let mut dots = source.parent().unwrap().as_os_str().as_bytes().to_vec();
+        dots.extend(b"/.".repeat(path.len()));
+        dots.extend(b"/program");
+        let long = PathBuf::from(std::ffi::OsStr::from_bytes(&dots));
+        let launch = launch_path(&long, &options, deadline, None, true).unwrap();
+        let string = launch.exec_string();
+        assert_eq!(string.len(), dots.len());
+        let named = Path::new(std::ffi::OsStr::from_bytes(&string));
+        assert_eq!(number(named), number(&launch.path));
+    }
+
+    fn origin(root: &Path) -> (PathBuf, Origin) {
+        let source = root.canonicalize().unwrap().join("program");
+        fs::write(&source, "program").unwrap();
+        let origin = Origin::open(&source, source.as_os_str().as_bytes()).unwrap();
+        (source, origin)
+    }
+
+    #[test]
+    fn startup_entries_are_found_or_named() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, origin) = origin(root.path());
+        let ask = |all: &[&[u8]]| origin.startup_entries(b"/twin", all.iter().copied());
+        let (path, (file, text)) = ask(&[
+            b"stack_guard=1",
+            b"executable_path=/twin",
+            b"executable_file=0xa00000001,0x22",
+        ])
+        .unwrap();
+        assert_eq!((path, file), (1, 2));
+        let want = format!(
+            "executable_file=0x{:x},0x{:x}\0",
+            0xa_0000_0000 | origin.dev,
+            origin.ino
+        );
+        assert_eq!(text, want.as_bytes());
+        for (entries, why) in [
+            (
+                &[&b"executable_file=0x1,0x2"[..]][..],
+                "executable_path is missing",
+            ),
+            (&[b"executable_path=/twin"], "executable_file is missing"),
+            (
+                &[b"executable_path=/twin", b"executable_file=7"],
+                "executable_file has another form",
+            ),
+        ] {
+            let refusal = ask(entries).unwrap_err().to_string();
+            assert!(
+                refusal.contains(why) && refusal.contains(source.to_str().unwrap()),
+                "{refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrong_helper_names_the_original() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, origin) = origin(root.path());
+        let launch = Launch {
+            path: "/twin".into(),
+            origin: Some(origin.into()),
+            handoff: true,
+        };
+        let refusal = launch.mismatch(b"/other").to_string();
+        assert!(
+            refusal.contains(&format!(
+                "{}: the sandbox helper started /other",
+                source.display()
+            )),
+            "{refusal}"
+        );
+    }
+
+    /// The held file's answer beside the kernel's rule for a running program.
+    #[test]
+    fn a_held_file_has_its_present_name() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, origin) = origin(root.path());
+        let name = |p: &Path| Some(p.as_os_str().as_bytes().to_vec());
+        assert_eq!(origin.now().unwrap(), name(&source));
+        let moved = source.with_file_name("moved");
+        fs::rename(&source, &moved).unwrap();
+        assert_eq!(origin.now().unwrap(), name(&moved));
+        // Another file under the old name is not this program.
+        fs::write(&source, "another").unwrap();
+        assert_eq!(origin.now().unwrap(), name(&moved));
+        fs::remove_file(&moved).unwrap();
+        assert_eq!(origin.now().unwrap(), None);
+        // The kernel gives the last name again once any file has it.
+        fs::write(&moved, "another").unwrap();
+        assert_eq!(origin.now().unwrap(), name(&moved));
     }
 
     #[test]

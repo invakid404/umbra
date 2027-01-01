@@ -3651,7 +3651,7 @@ impl Overlay {
                 if self.whiteouted(&path)? {
                     if let Some(view) = &mut script {
                         if **view != ScriptView::ShadowNonScript {
-                            **view = ScriptView::Modified;
+                            **view = ScriptView::Removed;
                         }
                     }
                     return Ok(Missing);

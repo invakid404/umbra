@@ -674,6 +674,33 @@ fn entry_delivery(
         Ok(abi::delivery(number))
     }
 }
+/// Where the kernel puts a program's path for one of the process questions.
+#[derive(Clone)]
+struct OwnBuffer {
+    kind: u64,
+    address: u64,
+    /// What the caller had there. A call that fails leaves it alone.
+    before: Vec<u8>,
+    /// The twin that the process ran when it was asked about.
+    twin: PathBuf,
+    /// Length of the path that the kernel gave.
+    named: usize,
+}
+impl OwnBuffer {
+    const PATH: u64 = 11;
+    fn is_kind(kind: u64) -> bool {
+        // A process's path, and the file of one of its regions in three forms.
+        matches!(kind, 8 | Self::PATH | 22 | 31)
+    }
+    fn text(&self) -> u64 {
+        self.address
+            + match self.kind {
+                Self::PATH => 0,
+                31 => 16,
+                _ => 248,
+            }
+    }
+}
 #[derive(Clone)]
 enum ReturnKind {
     /// A filesystem syscall whose result the caller observes as a SyscallExit.
@@ -726,9 +753,16 @@ enum ReturnKind {
     Spawn {
         pid_pointer: u64,
         restore: Option<[u64; 4]>,
-        twin: PathBuf,
+        twin: cache::Launch,
     },
     PackedSpawn,
+    /// A question about a process that runs from a twin.
+    Identity {
+        pid: i32,
+        buffer: OwnBuffer,
+    },
+    /// Step over a call that needs nothing at its return.
+    Plain,
     /// An `execve` in flight, carrying the resigned image it was rewritten to
     /// name -- as a *candidate*, not as a commitment.
     ///
@@ -751,7 +785,7 @@ enum ReturnKind {
     Exec {
         scratch: Vec<u64>,
         restore: Option<[u64; 4]>,
-        twin: PathBuf,
+        twin: cache::Launch,
         /// The registers at the call's entry.
         original: RegisterSet,
     },
@@ -947,7 +981,7 @@ struct SpawnInFlight {
     returned: Option<RegisterSet>,
     caller_pid: u64,
     region: Option<u64>,
-    twin: PathBuf,
+    twin: cache::Launch,
     child: Option<usize>,
     #[cfg(feature = "mutation-probe-spawn-lifecycle")]
     cancel_before_attach: bool,
@@ -1115,7 +1149,7 @@ struct LiveSession {
     spawn: Option<SpawnInFlight>,
     task: Arc<Task>,
     rsp: Rsp,
-    twin: PathBuf,
+    twin: cache::Launch,
     // Only software breakpoints installed on this session's RSP connection.
     // Disabled entry sites live in Pending; inherited bytes are not ownership.
     breaks: crate::ownership::Owned<BTreeMap<u64, Breakpoint>>,
@@ -1123,6 +1157,12 @@ struct LiveSession {
     replaced: bool,
     /// The check points on `sigwait`, once the image is installed.
     sigwait: Option<park::SigwaitStubs>,
+    /// A fork copied the address space: the loader ran and the path is already put back.
+    forked: bool,
+    /// The loader's own `stat` calls.
+    loader: Vec<u64>,
+    /// The loader is still at work. At this entry point the rest is installed.
+    starting: Option<(u64, PathBuf, u32)>,
     /// The thread that maps a lent file, or is in its `msync`. Until it reports, no other
     /// thread of its process runs the program's code. One step is allowed beside it: the one
     /// that takes a waiting thread to the start of its signal handler.
@@ -1238,7 +1278,7 @@ impl LiveSession {
         pid: i32,
         task: Arc<Task>,
         rsp: Rsp,
-        twin: PathBuf,
+        twin: cache::Launch,
         registers: Vec<(usize, usize)>,
         interposer: Option<(PathBuf, PathBuf, u32)>,
     ) -> Self {
@@ -1252,6 +1292,9 @@ impl LiveSession {
             breaks: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "breaks"),
             replaced: false,
             sigwait: None,
+            forked: false,
+            loader: vec![],
+            starting: None,
             loan: None,
             prepared: None,
             pending: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "pending"),
@@ -1307,7 +1350,7 @@ impl Session {
     fn attach(
         pid: i32,
         generation: u64,
-        twin: PathBuf,
+        twin: cache::Launch,
         parent: Option<usize>,
         options: &Options,
         deadline: Option<Instant>,
@@ -2616,6 +2659,9 @@ impl Session {
         result
     }
     fn install_inner(&mut self) -> Result<()> {
+        if !self.forked {
+            self.restore_own_path()?;
+        }
         self.wait_for_dyld()?;
         // Before any breakpoint is planted, and that order is forced.
         //
@@ -2646,7 +2692,7 @@ impl Session {
                 // tracee starts with the interposer already mapped *and* already
                 // armed, sitting at the instruction after the `fork` -- long
                 // past `main`, which it will never reach again. Running
-                // `wait_for_image` here therefore resumed it with no breakpoint
+                // it to its entry point here therefore resumed it with no breakpoint
                 // planted on anything: it executed unmediated until its first
                 // routed call became an `svc` the kernel does not know, took
                 // `SIGSYS`, and ended the run. Both halves were wrong, and the
@@ -2672,7 +2718,18 @@ impl Session {
                     // A fresh image: `execve`/`posix_spawn` reset the address
                     // space, so dyld maps and this run arms, exactly as for the
                     // target itself.
-                    None => Some((self.wait_for_image(&dylib)?, floor, false)),
+                    None => {
+                        // The run may have changed a library the loader needs, and only
+                        // the event loop can ask. The rest waits for the entry point.
+                        let main = main_image_base(&self.loaded_images()?)?;
+                        let entry = self.main_entry_point(main)?;
+                        self.watch_loader()?;
+                        self.temporary_breakpoint(entry)?;
+                        self.starting = Some((entry, dylib, floor));
+                        #[cfg(feature = "signal-witness")]
+                        self.signal_probe("internal")?;
+                        return Ok(());
+                    }
                 }
             }
             // Either this run routes nothing, or this is the sandbox installer,
@@ -2681,6 +2738,85 @@ impl Session {
             // stays inert and there is nothing here to intercept.
             _ => None,
         };
+        // The sandbox helper keeps its own path and loads nothing of the run's.
+        if self.twin.origin.is_some() {
+            self.watch_loader()?;
+        }
+        self.install_rest(interposer)
+    }
+    /// Whether this stop is the program's entry point. A signal that would have to be
+    /// delivered before it ends the run by name.
+    fn start_ends(&self, pc: u64, signal: i32, reply: &str) -> Result<bool> {
+        let Some((entry, ..)) = self.starting else {
+            return Ok(false);
+        };
+        if deliverable_signal(signal) {
+            return Err(unsupported(format!(
+                "signal-during-internal-operation: signal={signal} stop={reply}"
+            )));
+        }
+        Ok(signal == libc::SIGTRAP && entry == pc)
+    }
+    /// Finish at the program's entry point: find the interposer's load address, now that
+    /// dyld has mapped it, and install the rest.
+    ///
+    /// **Why this waits for the entry point rather than watching dyld.**
+    /// At the target's exec stop dyld has registered only the main image and
+    /// itself -- measured: `[<target>, /usr/lib/dyld]` -- so the interposer has
+    /// no address yet. Two ways of waiting for one were tried and are recorded
+    /// here so neither is tried again:
+    ///
+    /// * Re-querying `jGetLoadedDynamicLibrariesInfos` after each stop at
+    ///   `_lldb_image_notifier` returns the same two images however many
+    ///   notifications are consumed -- the list answers from
+    ///   `dyld_all_image_infos`, which the notifier precedes.
+    /// * Reading the batch out of the notifier's own arguments reports the main
+    ///   image and nothing else, because on this dyld the initial image set --
+    ///   libSystem and every inserted dylib -- is not announced through a second
+    ///   notification at all.
+    ///
+    /// What *is* guaranteed is the ordering dyld promises: every image is mapped
+    /// and every initializer has run before the main image's entry point. So the
+    /// tracee runs to that entry, where the image list is complete, and nothing
+    /// of the program itself has executed yet -- `LC_MAIN`'s `entryoff` is the
+    /// address of `main`, and the breakpoint is retired before it runs. It gets there
+    /// through the event loop, because the run may have to be asked about a library on
+    /// the way.
+    ///
+    /// The cost is that library initializers run before umbra's file call sites are
+    /// planted, so a file operation issued by one is neither routed nor
+    /// intercepted. Two calls are the exception, see `watch_loader`. Enforcement is
+    /// in force throughout, because the sandbox was installed before the exec.
+    fn finish_start(&mut self) -> Result<()> {
+        let Some((entry, dylib, floor)) = self.starting.take() else {
+            return Err(error("interposer", "the program is not starting"));
+        };
+        self.remove_breakpoint(entry)?;
+        let images = self.loaded_images()?;
+        let base = image_base(&images, &dylib).ok_or_else(|| {
+            // What dyld actually mapped is the diagnosis. The two ways this fails
+            // -- dyld refused the insert, or the path umbra published and the path
+            // dyld loaded are not the same file -- are indistinguishable from the
+            // absence alone, and both leave a tracee that dies at its first
+            // routed call with SIGSYS and no explanation.
+            let loaded = images
+                .iter()
+                .filter_map(|image| image["pathname"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            error(
+                "interposer",
+                format!(
+                    "{} was never mapped into the tracee, so its routing traps cannot be \
+                     intercepted; loaded images: [{loaded}]",
+                    dylib.display()
+                ),
+            )
+        })?;
+        self.install_rest(Some((base, floor, false)))?;
+        self.continue_absorbed()
+    }
+    fn install_rest(&mut self, interposer: Option<(u64, u32, bool)>) -> Result<()> {
         // Shared cache addresses are system-wide on this native host. Verify every
         // remote instruction against local code before planting any breakpoint.
         //
@@ -2725,70 +2861,6 @@ impl Session {
         Ok(())
     }
 
-    /// Run the tracee forward until dyld reports the named image as mapped.
-    ///
-    /// Bounded by notifications rather than by time: dyld emits one per load
-    /// batch, and a target that has not mapped the interposer after this many has
-    /// not been given it. Failing here fails the launch, which is the right
-    /// outcome -- an interposed target whose trap sites are not breakpointed
-    /// turns every routed `open` into an `svc` the kernel answers with SIGSYS, so
-    /// the tracee would die with no diagnosis at all.
-    /// Find the interposer's load address, once dyld has actually mapped it.
-    ///
-    /// **Why this runs the tracee to its entry point rather than watching dyld.**
-    /// At the target's exec stop dyld has registered only the main image and
-    /// itself -- measured: `[<target>, /usr/lib/dyld]` -- so the interposer has
-    /// no address yet. Two ways of waiting for one were tried and are recorded
-    /// here so neither is tried again:
-    ///
-    /// * Re-querying `jGetLoadedDynamicLibrariesInfos` after each stop at
-    ///   `_lldb_image_notifier` returns the same two images however many
-    ///   notifications are consumed -- the list answers from
-    ///   `dyld_all_image_infos`, which the notifier precedes.
-    /// * Reading the batch out of the notifier's own arguments reports the main
-    ///   image and nothing else, because on this dyld the initial image set --
-    ///   libSystem and every inserted dylib -- is not announced through a second
-    ///   notification at all.
-    ///
-    /// What *is* guaranteed is the ordering dyld promises: every image is mapped
-    /// and every initializer has run before the main image's entry point. So the
-    /// tracee is run to that entry, where the image list is complete, and nothing
-    /// of the program itself has executed yet -- `LC_MAIN`'s `entryoff` is the
-    /// address of `main`, and the breakpoint is retired before it runs.
-    ///
-    /// The cost is that library initializers run before umbra's syscall sites are
-    /// planted, so a file operation issued by one is neither routed nor
-    /// intercepted. That window is dyld's own image loading either way: the
-    /// tracer has never intercepted it (`wait_for_dyld` exists precisely because
-    /// breakpoints cannot be planted before it), and enforcement is already in
-    /// force throughout, because the sandbox was installed before the exec.
-    fn wait_for_image(&mut self, path: &Path) -> Result<u64> {
-        let main = main_image_base(&self.loaded_images()?)?;
-        let entry = self.main_entry_point(main)?;
-        self.run_to(entry)?;
-        let images = self.loaded_images()?;
-        image_base(&images, path).ok_or_else(|| {
-            // What dyld actually mapped is the diagnosis. The two ways this fails
-            // -- dyld refused the insert, or the path umbra published and the path
-            // dyld loaded are not the same file -- are indistinguishable from the
-            // absence alone, and both leave a tracee that dies at its first
-            // routed call with SIGSYS and no explanation.
-            let loaded = images
-                .iter()
-                .filter_map(|image| image["pathname"].as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            error(
-                "interposer",
-                format!(
-                    "{} was never mapped into the tracee, so its routing traps cannot be \
-                     intercepted; loaded images: [{loaded}]",
-                    path.display()
-                ),
-            )
-        })
-    }
-
     /// The address of the main image's `main`, from its `LC_MAIN` load command.
     ///
     /// `entryoff` is an offset from the start of the Mach header, which for every
@@ -2824,61 +2896,168 @@ impl Session {
         ))
     }
 
-    /// Continue until the tracee stops at exactly this address, then retire the
-    /// breakpoint that stopped it.
-    ///
-    /// Plants no breakpoint but its own, so a caller must not have planted syscall
-    /// sites yet: a stub trap during the run would leave the PC on a `brk` this
-    /// loop does not know how to step over, and it would re-trap forever.
-    fn run_to(&mut self, address: u64) -> Result<()> {
-        self.temporary_breakpoint(address)?;
-        #[cfg(feature = "signal-witness")]
-        self.signal_probe("internal")?;
-        loop {
-            self.returned_syscall = None;
-            self.stopped = false;
-            let reply = self.rsp.request("c");
-            let consumed_stop = self.rsp.take_stop_evidence();
-            let stop = match reply {
-                Ok(stop) => stop,
-                Err(error) => {
-                    self.stopped = consumed_stop;
-                    return Err(error);
+    /// Put the program's own file in the place of the twin in an answer the kernel gave,
+    /// or answer with an error number.
+    fn own_answer(
+        &mut self,
+        thread: ThreadId,
+        mut regs: RegisterSet,
+        buffer: OwnBuffer,
+        file: Option<(u64, u64)>,
+        answer: std::result::Result<&[u8], i32>,
+    ) -> Result<()> {
+        let mut bytes = buffer.before.clone();
+        match answer {
+            Err(code) => {
+                umbra_platform::SyscallAbi::emulate_result(
+                    &abi::DarwinArm64Abi,
+                    &mut regs,
+                    &EmulatedResult {
+                        outcome: OperationOutcome::Failure(Errno(code)),
+                        memory_writes: vec![],
+                    },
+                )?;
+                self.set_regs(thread, &regs)?;
+                if bytes.is_empty() {
+                    bytes.push(0);
                 }
-            };
-            if !stop.starts_with('T') {
-                self.stopped = stop_reply_signal("run_to", &stop).is_ok();
-                return Err(error("run_to", stop));
+                self.write(buffer.address, &bytes)?;
             }
-            let signal = stop_reply_signal("run_to", &stop)? as i32;
-            self.stopped = true;
-            let fields = rsp::fields(&stop[3..]);
-            self.thread = tid(
-                rsp::number(
-                    fields
-                        .get("thread")
-                        .ok_or_else(|| error("run_to", "no thread"))?,
-                )?,
-                self.id.0.generation,
-            );
-            // The tracee is stopped at its first instruction with one thread, so
-            // the slot just assigned is the only thread there is to read.
-            let regs = self.regs(self.thread)?;
-            if deliverable_signal(signal) {
-                return Err(unsupported(format!(
-                    "signal-during-internal-operation: signal={signal} stop={stop}"
-                )));
-            }
-            if get(&regs, PC)? == address {
-                self.remove_breakpoint(address)?;
-                return Ok(());
-            }
-            if ![libc::SIGSTOP, libc::SIGTRAP, libc::SIGCONT].contains(&signal) {
-                return Err(error("run_to", stop));
+            Ok(path) => {
+                // The caller's bytes after the text stay, and nothing of the twin's
+                // longer path is left in a record.
+                if buffer.kind != OwnBuffer::PATH {
+                    bytes = vec![0; buffer.named + 1];
+                }
+                bytes.resize(bytes.len().max(path.len() + 1), 0);
+                bytes[..path.len()].copy_from_slice(path);
+                bytes[path.len()] = 0;
+                self.write(buffer.text(), &bytes)?;
+                if let (8 | 22, Some((volume, number))) = (buffer.kind, file) {
+                    self.write(buffer.address + 96, &(volume as u32).to_le_bytes())?;
+                    self.write(buffer.address + 104, &number.to_le_bytes())?;
+                }
             }
         }
+        self.continue_run()
     }
-
+    /// The path at an address in the program, up to `PATH_MAX`. `None`: not readable.
+    fn path_at(&self, address: u64) -> Option<Vec<u8>> {
+        let mut text = vec![];
+        while text.len() < libc::PATH_MAX as usize {
+            let mut b = [0; 1];
+            self.task.read(address + text.len() as u64, &mut b).ok()?;
+            if b[0] == 0 {
+                break;
+            }
+            text.push(b[0]);
+        }
+        Some(text)
+    }
+    /// The full name of a library that the loader is about to look at, if the run has to
+    /// be asked about it. `None` for the program itself, which the launch has asked about,
+    /// and for the system's own libraries.
+    fn library_name(&self, address: u64) -> Result<Option<BytePath>> {
+        let Some(text) = self.path_at(address).filter(|t| !t.is_empty()) else {
+            return Ok(None);
+        };
+        if let Some(origin) = &self.twin.origin {
+            if origin.given == text || origin.name().is_ok_and(|n| n == text) {
+                return Ok(None);
+            }
+        }
+        let text = if text[0] == b'/' {
+            text
+        } else {
+            // The loader opens a relative name from the folder the kernel has for the
+            // process, whatever the run calls that folder.
+            let mut full = working_folder(self.id.0.native_id as i32)?;
+            full.push(b'/');
+            full.extend(text);
+            full
+        };
+        if system_library(&text) {
+            return Ok(None);
+        }
+        // The data volume shows the same files under its own name, which the run's view
+        // does not know.
+        let text = match text.strip_prefix(b"/System/Volumes/Data/") {
+            Some(rest) => [b"/", rest].concat(),
+            None => text,
+        };
+        Ok(Some(BytePath::new(text)?))
+    }
+    /// Stop at the loader's own `stat`, and at questions about a process. The loader has
+    /// private copies of its file calls, which the sites found through libsystem do not
+    /// cover. It looks at every library here before it opens one. An initializer can ask
+    /// for the program's path before `main`.
+    fn watch_loader(&mut self) -> Result<()> {
+        for (name, number, delivery) in abi::TRACED_STUBS {
+            if *delivery == abi::Delivery::Identity {
+                for site in traced_stub_sites(name, *number)? {
+                    self.breakpoint(site, false)?;
+                }
+            }
+        }
+        // A loader without such a call is not stopped, and the launch goes on: a run that
+        // changes no library needs no answer here.
+        for site in loader_stat_sites() {
+            self.breakpoint(*site, false)?;
+            self.loader.push(*site);
+        }
+        Ok(())
+    }
+    /// Before the loader's first instruction every startup string names the twin.
+    /// Put the program's own back, or end the run.
+    fn restore_own_path(&mut self) -> Result<()> {
+        let launch = self.twin.clone();
+        // The sandbox helper is Umbra's own program and keeps its path.
+        let Some(origin) = launch.origin.clone() else {
+            return Ok(());
+        };
+        let address = rsp::number(&self.rsp.request("qShlibInfoAddr")?)?;
+        let mut info = [0; 16];
+        self.task.read(address, &mut info)?;
+        if u32at(&info, 4)? != 0 {
+            return Err(origin.untold("the loader has already started"));
+        }
+        let word = |s: &Self, a: u64| -> Result<u64> {
+            let mut b = [0; 8];
+            s.task.read(a, &mut b)?;
+            Ok(u64::from_le_bytes(b))
+        };
+        let exec = launch.exec_string();
+        let sp = get(&self.regs(self.thread)?, 31)?;
+        let argc = word(self, sp + 8)?;
+        let first = word(self, sp + 16)?;
+        // The list of strings after the arguments and the environment is the kernel's.
+        let mut at = sp + 16 + 8 * (argc + 1);
+        while word(self, at)? != 0 {
+            at += 8;
+        }
+        at += 8;
+        let mut entries = vec![];
+        while word(self, at)? != 0 {
+            let value = word(self, at)?;
+            entries.push((at, value, self.path_at(value).unwrap_or_default()));
+            at += 8;
+        }
+        let (path, (file, text)) =
+            origin.startup_entries(&exec, entries.iter().map(|e| &e.2[..]))?;
+        let mut own = origin.given.clone();
+        own.resize(exec.len(), 0);
+        self.write(entries[path].1 + b"executable_path=".len() as u64, &own)?;
+        // The file entry can grow, so it gets a block of its own.
+        let block = self.allocate(&text)?;
+        self.write(entries[file].0, &block.to_le_bytes())?;
+        if launch.handoff {
+            if argc == 0 || self.path_at(first).as_deref() != Some(&exec[..]) {
+                return Err(origin.untold("the sandbox helper's first argument is missing"));
+            }
+            self.write(first, &own)?;
+        }
+        Ok(())
+    }
     fn wait_for_dyld(&mut self) -> Result<()> {
         let address = rsp::number(&self.rsp.request("qShlibInfoAddr")?)?;
         let mut info = [0; 16];
@@ -3333,6 +3512,94 @@ fn traced_stub_sites(name: &str, number: u64) -> Result<Vec<u64>> {
     }
 }
 
+/// The folder the kernel has for a process.
+fn working_folder(pid: i32) -> Result<Vec<u8>> {
+    // SAFETY: a plain C record.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    let out = std::ptr::addr_of_mut!(info).cast();
+    // SAFETY: `info` is writable for exactly `size` bytes.
+    if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, out, size) } != size {
+        return Err(error("library", std::io::Error::last_os_error()));
+    }
+    let path = info.pvi_cdir.vip_path.as_flattened();
+    Ok(path
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect())
+}
+/// Whether a full name leads to a library of the system, which no run changes. Links and
+/// `..` are followed first. Most system libraries have no file, so a name without `..`
+/// that leads nowhere is judged as it stands.
+fn system_library(name: &[u8]) -> bool {
+    let system = |p: &[u8]| {
+        p.starts_with(b"/usr/lib/")
+            || p.starts_with(b"/System/") && !p.starts_with(b"/System/Volumes/Data/")
+    };
+    match std::fs::canonicalize(OsStr::from_bytes(name)) {
+        Ok(real) => system(real.as_os_str().as_bytes()),
+        Err(_) => system(name) && !name.split(|b| *b == b'/').any(|part| part == b".."),
+    }
+}
+/// The loader's own `stat` calls in this host's loader, found by the call number that
+/// stands directly before the trap. The loader is in the shared cache, at one address for
+/// every process.
+fn loader_stat_sites() -> &'static [u64] {
+    extern "C" {
+        fn task_info(task: u32, flavor: u32, out: *mut u64, count: *mut u32) -> i32;
+    }
+    const TASK_DYLD_INFO: u32 = 17;
+    static SITES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    SITES.get_or_init(|| {
+        let (mut info, mut count) = ([0u64; 3], 5u32);
+        // SAFETY: the record is five 32-bit words, and `info` has room for six.
+        if unsafe {
+            task_info(
+                mach_task_self(),
+                TASK_DYLD_INFO,
+                info.as_mut_ptr(),
+                &mut count,
+            )
+        } != 0
+        {
+            return vec![];
+        }
+        // SAFETY: the loader keeps `dyld_all_image_infos` mapped; its own address is at 32.
+        let base = unsafe { *((info[0] + 32) as *const u64) };
+        // SAFETY: the loader's header and load commands are mapped and never change.
+        let bytes =
+            |at: u64, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        let word = |at: u64| u32::from_le_bytes(bytes(at, 4).try_into().unwrap());
+        let long = |at: u64| u64::from_le_bytes(bytes(at, 8).try_into().unwrap());
+        let mut at = base + 32;
+        for _ in 0..word(base + 16) {
+            let (command, size) = (word(at), word(at + 4));
+            if command == 0x19 && bytes(at + 8, 7) == b"__TEXT\0" {
+                let vmaddr = long(at + 24);
+                for section in (0..u64::from(word(at + 64))).map(|i| at + 72 + i * 80) {
+                    if bytes(section, 7) == b"__text\0" {
+                        let text = base + long(section + 32) - vmaddr;
+                        return stat_calls(bytes(text, long(section + 40) as usize))
+                            .map(|offset| text + offset)
+                            .collect();
+                    }
+                }
+            }
+            at += u64::from(size);
+        }
+        vec![]
+    })
+}
+/// Offsets of each `svc` that directly follows `mov x16, #338`.
+fn stat_calls(text: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    const CALL: [u8; 8] = [0x50, 0x2a, 0x80, 0xd2, 0x01, 0x10, 0x00, 0xd4];
+    (0..text.len().saturating_sub(7))
+        .step_by(4)
+        .filter(move |i| text[*i..*i + 8] == CALL)
+        .map(|i| i as u64 + 4)
+}
+
 /// Scan one symbol for its `svc` and verify the syscall number it issues.
 fn traced_stub_site(name: &str, number: u64) -> Result<u64> {
     let name_c = cstr(name.as_bytes())?;
@@ -3558,6 +3825,8 @@ pub struct MacosTraceBackend {
     /// Set by `launch_traced` before the spawn and handed to every `Session` in
     /// the tree, so a descendant execing the same image breakpoints the same trap
     /// sites. See `Session::interposer`.
+    /// The launch the sandbox helper is about to exec.
+    handoff: Option<cache::Launch>,
     interposer: Option<(PathBuf, PathBuf, u32)>,
     /// Test-only (#205): a session whose stops are not polled until the
     /// instant, so a fork it opened stays in its window across a teardown.
@@ -3647,6 +3916,7 @@ impl MacosTraceBackend {
             owner: None,
             generation: 0,
             interposer: None,
+            handoff: None,
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             fork_window_hold: None,
             _affine: PhantomData,
@@ -3665,7 +3935,7 @@ impl MacosTraceBackend {
         index: usize,
         thread: ThreadId,
         regs: RegisterSet,
-        twin: PathBuf,
+        twin: cache::Launch,
         argv: Option<script::Vectors>,
         deadline: Instant,
     ) -> Result<()> {
@@ -3847,7 +4117,7 @@ impl MacosTraceBackend {
             argv.apply(&mut regs, 3)?;
         }
         pending.install_environment(&mut backing, address, &mut regs)?;
-        let mut path = pending.twin.as_os_str().as_bytes().to_vec();
+        let mut path = pending.twin.exec_string();
         path.push(0);
         #[cfg(feature = "mutation-probe-spawn-lifecycle")]
         if std::env::var("UMBRA_FIX_243_REGION_FAULT").as_deref() == Ok("write") {
@@ -4472,11 +4742,12 @@ impl MacosTraceBackend {
             .map(|owner| owner.tasks.clone())
             .unwrap_or_else(|| Arc::new(Mutex::new(WatchedTasks::default())));
         self.watchdog = Some(Watchdog::new(deadline, None, tasks)?);
-        let twin = cache::resign(
+        let twin = cache::launch_path(
             Path::new(OsStr::from_bytes(spec.executable.as_bytes())),
             &self.options,
             operation_deadline(deadline, Duration::from_secs(10)),
             Some(&self.ledger),
+            false,
         )?;
         // Enforcement is installed before the target's first instruction and the
         // interposer is loaded into that same image, so both are arranged here,
@@ -4502,7 +4773,7 @@ impl MacosTraceBackend {
             // and every call it would have routed reaches the host instead. That
             // is why `install` *fails the launch* when it cannot find and arm the
             // library, rather than continuing with an inert one.
-            let image = std::fs::canonicalize(&twin)
+            let image = std::fs::canonicalize(&twin.path)
                 .map_err(|e| error("launch", format!("resolving the target twin: {e}")))?;
             // One variable, and only dyld's. The interposer used to take its
             // image and its descriptor floor from two more, which made "the
@@ -4552,18 +4823,29 @@ impl MacosTraceBackend {
                 // unenforced path, so image identity and `_NSGetExecutablePath`
                 // agree across both. The bootstrap sets the target's argv[0] to
                 // the path it was handed, so argv[0] is the twin path here.
+                // The helper execs this string next: that exec is this launch.
+                self.handoff = Some(cache::Launch {
+                    handoff: true,
+                    ..twin.clone()
+                });
                 let mut bytes = vec![
                     b"sandbox-exec".to_vec(),
                     b"-p".to_vec(),
                     profile.source().to_vec(),
-                    twin.as_os_str().as_bytes().to_vec(),
+                    twin.exec_string(),
                 ];
                 bytes.extend(spec.argv.iter().skip(1).cloned());
                 let args = bytes.iter().map(|a| cstr(a)).collect::<Result<Vec<_>>>()?;
-                (bootstrap, args)
+                (
+                    cache::Launch {
+                        path: bootstrap,
+                        ..Default::default()
+                    },
+                    args,
+                )
             }
         };
-        let path = cstr(image.as_os_str().as_bytes())?;
+        let path = cstr(&image.exec_string())?;
         let mut argv = args
             .iter()
             .map(|v| v.as_ptr() as *mut libc::c_char)
@@ -4960,7 +5242,7 @@ impl MacosTraceBackend {
         &mut self,
         parent: usize,
         pid: i32,
-        twin: PathBuf,
+        twin: cache::Launch,
         kind: ChildKind,
         restore: Option<BTreeMap<u64, [u8; 4]>>,
         ownership: TraceOwnership,
@@ -5094,6 +5376,7 @@ impl MacosTraceBackend {
                 child.write(address, &bytes)?;
             }
         }
+        child.forked = kind == ChildKind::Fork;
         child.install()?;
         #[cfg(feature = "shutdown-witness")]
         if kind == ChildKind::Spawn && std::env::var_os("UMBRA_SESSION_WATCH").is_some() {
@@ -5450,6 +5733,10 @@ impl MacosTraceBackend {
                 }
                 self.sessions[index].continue_run()?;
             }
+            ReturnKind::Plain => self.sessions[index].continue_run()?,
+            ReturnKind::Identity { pid, buffer } => {
+                self.own_question(index, thread, regs, pid, buffer)?
+            }
             ReturnKind::Fork { restore } => {
                 if let OperationOutcome::Success { return_value } = abi::outcome(&regs)? {
                     let ownership =
@@ -5551,6 +5838,15 @@ impl MacosTraceBackend {
         // trap. Check fchmod against the current session's sites before
         // publishing a namespace event. Exec clears them; fork installs its
         // own sites. Installation must finish arming before dispatch resumes.
+        if self.sessions[index].loader.contains(&pc) {
+            let s = &mut self.sessions[index];
+            return match s.library_name(get(&regs, 0)?)? {
+                Some(name) if self.launch_view => {
+                    self.ask_own(index, thread, &regs, name, script::Ask::Library)
+                }
+                _ => s.return_stop(thread, ReturnKind::Plain),
+            };
+        }
         let session = &self.sessions[index];
         let delivery = entry_delivery(&regs, session.interposer.is_some(), &session.breaks)?;
         #[cfg(feature = "test-park-order")]
@@ -5998,13 +6294,50 @@ impl MacosTraceBackend {
                     }
                 }
             }
+            Some(abi::Delivery::Identity) => {
+                let (call, kind) = (get(&regs, 0)?, get(&regs, 2)?);
+                let (pid, address) = (get(&regs, 1)? as i32, get(&regs, 4)?);
+                let asked = (call == 2 && OwnBuffer::is_kind(kind))
+                    .then(|| self.holder(pid))
+                    .flatten()
+                    .filter(|i| self.sessions[*i].twin.origin.is_some())
+                    .map(|i| self.sessions[i].twin.path.clone());
+                let s = &mut self.sessions[index];
+                let kind = match asked {
+                    None => ReturnKind::Plain,
+                    Some(twin) => {
+                        let mut before = vec![0; libc::PATH_MAX as usize];
+                        if kind != OwnBuffer::PATH || s.task.read(address, &mut before).is_err() {
+                            before.clear();
+                        }
+                        let buffer = OwnBuffer {
+                            kind,
+                            address,
+                            before,
+                            twin,
+                            named: 0,
+                        };
+                        ReturnKind::Identity { pid, buffer }
+                    }
+                };
+                s.return_stop(thread, kind)?;
+            }
             Some(abi::Delivery::Exec) => {
                 let slot = abi::path_slot(number)?;
                 let old = abi::read_path(&mut &*self.sessions[index].task, get(&regs, slot)?)?;
                 if !old.is_absolute() {
-                    return Err(unsupported("relative exec/spawn path"));
+                    return Err(unsupported(format!(
+                        "relative exec/spawn path {}",
+                        old.as_bytes().escape_ascii()
+                    )));
                 }
                 let deadline = operation_deadline(self.deadline, Duration::from_secs(10));
+                if let Some(launch) = self.handoff.take() {
+                    if old.as_bytes() != launch.exec_string() {
+                        return Err(launch.mismatch(old.as_bytes()));
+                    }
+                    return self.start_twin(index, thread, regs, launch, None, deadline);
+                }
                 if self.lookup_script(index, thread, &regs, &old, deadline)? {
                     return Ok(());
                 }
@@ -6028,12 +6361,109 @@ impl MacosTraceBackend {
         }
         Ok(())
     }
+    /// The process that has this number now.
+    fn holder(&self, pid: i32) -> Option<usize> {
+        self.sessions
+            .iter()
+            .position(|s| s.id.0.native_id as i32 == pid && !s.done && s.live.is_some())
+    }
+    /// The kernel has answered a question about a process that ran from a twin. Its
+    /// refusals stand: process, rights, buffer and region are its to check. Since the
+    /// kernel looked, the process may have ended or started another program, so the
+    /// answer is for what has the number now.
+    fn own_question(
+        &mut self,
+        index: usize,
+        thread: ThreadId,
+        regs: RegisterSet,
+        pid: i32,
+        mut buffer: OwnBuffer,
+    ) -> Result<()> {
+        let holder = self.holder(pid);
+        let launch = holder.map(|i| self.sessions[i].twin.clone());
+        let s = &mut self.sessions[index];
+        if !matches!(abi::outcome(&regs)?, OperationOutcome::Success { .. }) {
+            return s.continue_run();
+        }
+        let named = s.path_at(buffer.text()).unwrap_or_default();
+        buffer.named = named.len();
+        let twins = buffer.twin.parent().and_then(Path::parent);
+        if !twins.is_some_and(|root| Path::new(OsStr::from_bytes(&named)).starts_with(root)) {
+            // Not a twin: a library, or a process that Umbra does not follow.
+            return s.continue_run();
+        }
+        let Some(launch) = launch else {
+            return s.own_answer(thread, regs, buffer, None, Err(libc::ESRCH));
+        };
+        let Some(origin) = launch.origin.clone() else {
+            return Err(cache::moved(&buffer.twin));
+        };
+        let file = Some((origin.dev, origin.ino));
+        let unnamed = |e: std::io::Error| {
+            let given = origin.given.escape_ascii();
+            error(
+                "own path",
+                format!("{given}: cannot look up the running program's file: {e}"),
+            )
+        };
+        if buffer.kind != OwnBuffer::PATH {
+            if launch.path.as_os_str().as_bytes() == named {
+                // A region keeps the name of its file, also after a removal.
+                let name = origin.name().map_err(unnamed)?;
+                return s.own_answer(thread, regs, buffer, file, Ok(&name));
+            }
+            if launch.path != buffer.twin {
+                return Err(origin.moved());
+            }
+            // The program itself mapped a file of the cache.
+            return s.continue_run();
+        }
+        match origin.now().map_err(unnamed)? {
+            None => self.own_gone(index, thread, regs, pid, buffer, &launch),
+            Some(name) if self.launch_view => {
+                let ask = script::Ask::Own {
+                    pid,
+                    buffer,
+                    launch,
+                };
+                self.ask_own(index, thread, &regs, BytePath::new(name)?, ask)
+            }
+            Some(name) => s.own_answer(thread, regs, buffer, file, Ok(&name)),
+        }
+    }
+    /// The program's file is gone. If the process has meanwhile ended or started another
+    /// program, the file may have gone after that, and the answer is not known.
+    fn own_gone(
+        &mut self,
+        index: usize,
+        thread: ThreadId,
+        regs: RegisterSet,
+        pid: i32,
+        buffer: OwnBuffer,
+        launch: &cache::Launch,
+    ) -> Result<()> {
+        let still = self.holder(pid).is_some_and(|i| {
+            let s = &self.sessions[i];
+            s.twin.same_launch(launch)
+                && !s
+                    .pending
+                    .values()
+                    .any(|p| matches!(p.kind, ReturnKind::Exec { .. }))
+        });
+        if !still {
+            return Err(launch
+                .origin
+                .as_ref()
+                .map_or_else(|| cache::moved(&buffer.twin), |origin| origin.moved()));
+        }
+        self.sessions[index].own_answer(thread, regs, buffer, None, Err(libc::ENOENT))
+    }
     fn start_twin(
         &mut self,
         index: usize,
         thread: ThreadId,
         mut regs: RegisterSet,
-        twin: PathBuf,
+        twin: cache::Launch,
         argv: Option<script::Vectors>,
         deadline: Instant,
     ) -> Result<()> {
@@ -6069,7 +6499,7 @@ impl MacosTraceBackend {
         } else {
             None
         };
-        let mut bytes = twin.as_os_str().as_bytes().to_vec();
+        let mut bytes = twin.exec_string();
         bytes.push(0);
         set(&mut regs, slot, s.allocate(&bytes)?)?;
         if number == 244 {
@@ -6384,6 +6814,7 @@ impl MacosTraceBackend {
             let image = s.twin.clone();
             s.retarget_interposer(&image)?;
             // Resolve the new image.
+            s.forked = false;
             s.install()?;
             self.events.push_back(TraceEvent::Exec {
                 task: s.id,
@@ -6411,6 +6842,10 @@ impl MacosTraceBackend {
         });
         let mut pc = get(&regs, PC)?;
         let signal = rsp::number(&reply[1..3])? as i32;
+        if self.sessions[index].start_ends(pc, signal, &reply)? {
+            return self.sessions[index].finish_start();
+        }
+        let s = &mut self.sessions[index];
         if self.routed_group {
             s.leave_wait()?;
         }
@@ -9980,6 +10415,43 @@ fn termination_result(sessions: Vec<String>, unenrolled: Vec<String>) -> Result<
 
 #[cfg(test)]
 mod tests {
+    /// One call in a made-up loader, and none in code without it. A loader without the
+    /// call only loses an early answer, so finding none is no error.
+    #[test]
+    fn the_loader_stat_is_found() {
+        let words = |all: &[u32]| all.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let (number, other, trap, nop) = (0xd280_2a50, 0xd280_2a70, 0xd400_1001, 0xd503_201f);
+        let text = words(&[nop, number, trap, other, trap, number, nop, trap]);
+        assert_eq!(stat_calls(&text).collect::<Vec<_>>(), [8]);
+        assert_eq!(stat_calls(&words(&[nop, other, trap])).count(), 0);
+        assert_eq!(stat_calls(&[]).count(), 0);
+        // This host's loader has it.
+        assert!(!loader_stat_sites().is_empty());
+    }
+
+    #[test]
+    fn a_system_library_is_found_through_links() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let file = root.join("libown.dylib");
+        std::fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink("/usr/lib/dyld", root.join("libsystem.dylib")).unwrap();
+        let own = file.to_str().unwrap();
+        let link = root.join("libsystem.dylib");
+        for (name, system) in [
+            ("/usr/lib/libSystem.B.dylib", true),
+            ("/System/Library/Frameworks/X.framework/X", true),
+            (link.to_str().unwrap(), true),
+            (own, false),
+            (&format!("/usr/lib/../..{own}"), false),
+            (&format!("/System/Volumes/Data{own}"), false),
+            ("/usr/lib/../../nowhere/libnone.dylib", false),
+            ("/nowhere/libnone.dylib", false),
+        ] {
+            assert_eq!(system_library(name.as_bytes()), system, "{name}");
+        }
+    }
+
     #[test]
     fn drop_after_ordered_teardown_with_live_task() {
         use super::*;
@@ -10016,7 +10488,7 @@ mod tests {
                     pid as i32,
                     Arc::new(Task(0, None, None)),
                     Rsp::retirement_test(),
-                    PathBuf::new(),
+                    cache::Launch::default(),
                     vec![],
                     None,
                 ))),
@@ -10193,7 +10665,7 @@ mod tests {
             returned: None,
             caller_pid,
             region: None,
-            twin: PathBuf::new(),
+            twin: cache::Launch::default(),
             child: None,
             #[cfg(feature = "mutation-probe-spawn-lifecycle")]
             cancel_before_attach: false,
@@ -10258,7 +10730,7 @@ mod tests {
                 pid,
                 task.clone(),
                 Rsp::retirement_test(),
-                PathBuf::new(),
+                cache::Launch::default(),
                 vec![],
                 None,
             )
@@ -10899,7 +11371,10 @@ mod tests {
                     _witness: crate::ownership::Witness::new(later_id.0.native_id, "body"),
                     task,
                     rsp: Rsp::retirement_test(),
-                    twin: PathBuf::new(),
+                    forked: false,
+                    loader: vec![],
+                    starting: None,
+                    twin: cache::Launch::default(),
                     interposer: None,
                     channel: None,
                     script: None,

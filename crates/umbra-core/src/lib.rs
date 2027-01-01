@@ -1335,8 +1335,10 @@ pub struct SignalToken {
 pub enum ScriptView {
     /// Unchanged host path, including an unchanged miss.
     Base,
-    /// Changed link, whiteout or script.
+    /// Changed link or script.
     Modified,
+    /// The run removed the host file.
+    Removed,
     /// A run file or link known not to lead to a script.
     ShadowNonScript,
     /// The walk could not establish a file or a modification.

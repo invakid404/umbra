@@ -283,6 +283,8 @@
 #include <sys/attr.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -1287,6 +1289,20 @@ static char *umbra_getcwd(char *buf, size_t size) {
     return out;
 }
 
+/* Natively the program is image 0. This library is listed before it, so give index 0
+ * back to the program and move the images before it up by one. */
+static uint32_t umbra_image(uint32_t index) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mach_header *h = _dyld_get_image_header(i);
+        if (h && h->filetype == MH_EXECUTE) return index == 0 ? i : index <= i ? index - 1 : index;
+    }
+    return index;
+}
+static const char *umbra_image_name(uint32_t index) { return _dyld_get_image_name(umbra_image(index)); }
+static const struct mach_header *umbra_image_header(uint32_t index) { return _dyld_get_image_header(umbra_image(index)); }
+static intptr_t umbra_image_slide(uint32_t index) { return _dyld_get_image_vmaddr_slide(umbra_image(index)); }
+
 struct umbra_interpose_entry {
     const void *replacement;
     const void *original;
@@ -1331,4 +1347,7 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_close, (const void *)close},
         {(const void *)umbra_ioctl, (const void *)ioctl},
         {(const void *)umbra_fcntl, (const void *)fcntl},
+        {(const void *)umbra_image_name, (const void *)_dyld_get_image_name},
+        {(const void *)umbra_image_header, (const void *)_dyld_get_image_header},
+        {(const void *)umbra_image_slide, (const void *)_dyld_get_image_vmaddr_slide},
 };

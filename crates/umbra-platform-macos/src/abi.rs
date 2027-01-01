@@ -307,6 +307,8 @@ pub enum Delivery {
     /// `execve` and `posix_spawn`. The backend rewrites the image path to a
     /// resigned twin before letting the call through.
     Exec,
+    /// A question about a process, answered by the kernel and corrected for a twin.
+    Identity,
 }
 
 /// **Every libc stub umbra breakpoints, and the syscall its `svc` issues.**
@@ -410,6 +412,7 @@ pub const TRACED_STUBS: &[(&str, u64, Delivery)] = &[
     ("fchdir", 13, Delivery::Namespace),
     ("__close_nocancel", 399, Delivery::Namespace),
     ("close", 6, Delivery::Namespace),
+    ("__proc_info", 336, Delivery::Identity),
 ];
 
 /// Raw-stub names a [`TRACED_STUBS`] row may also be found under (#205).
@@ -1378,7 +1381,7 @@ impl SyscallAbi for DarwinArm64Abi {
                 fd: TracedFd(get(regs, 0)? as i32),
             },
             // Positively classified process-control calls handled by the backend.
-            1 | 2 | 7 | 20 | 59 | 244 | 400 => return Ok(None),
+            1 | 2 | 7 | 20 | 59 | 244 | 336 | 400 => return Ok(None),
             _ => return Err(unsupported(format!("unclassified Darwin syscall {number}"))),
         };
         Ok(Some(op))
@@ -3300,7 +3303,7 @@ mod tests {
             let backend_handles = matches!(classified, Ok(None));
             let expected = if backend_handles {
                 // The backend handles it, so `Namespace` would be wrong. Which
-                // of Fork/Wait/Exec is right is what the spot-check below pins.
+                // of the others is right is what the spot-check below pins.
                 assert_ne!(
                     *delivery,
                     Delivery::Namespace,
@@ -3321,7 +3324,7 @@ mod tests {
         }
     }
 
-    /// A spot-check of the five process-control numbers and the filesystem ones
+    /// A spot-check of the six process-control numbers and the filesystem ones
     /// this slice cares about, against values measured on this host.
     ///
     /// Independent of the biconditional above rather than redundant with it:
@@ -3340,6 +3343,7 @@ mod tests {
             (400, Delivery::Wait),
             (59, Delivery::Exec),
             (244, Delivery::Exec),
+            (336, Delivery::Identity),
         ] {
             assert_eq!(delivery(number), Some(expected), "syscall {number}");
         }

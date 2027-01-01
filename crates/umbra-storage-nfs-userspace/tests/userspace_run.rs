@@ -7183,6 +7183,12 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         "futimens",
         "fsetattrlist",
     ];
+    // The loader's list of images. These three only change which image is number 0.
+    let images = [
+        ("image_name", "_dyld_get_image_name"),
+        ("image_header", "_dyld_get_image_header"),
+        ("image_slide", "_dyld_get_image_vmaddr_slide"),
+    ];
     // The names the system library uses for its own calls.
     let internal = [
         "read", "pread", "readv", "preadv", "write", "pwrite", "writev", "pwritev", "close",
@@ -7190,9 +7196,17 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
     ];
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
-        symbols.len() + internal.len() + 2,
+        symbols.len() + internal.len() + images.len() + 2,
         "the fcntl row for internal calls names two symbols of the interposer"
     );
+    for (name, original) in images {
+        assert!(
+            replaced.contains(&format!(
+                "(const void *)umbra_{name}, (const void *){original}}}"
+            )),
+            "missing interposition for {original}"
+        );
+    }
     assert!(replaced.contains("(const void *)umbra_fcntl_nc, (const void *)umbra_real_fcntl_nc}"));
     for name in internal {
         assert!(
@@ -10294,9 +10308,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #613, the loan of a file to map is in the resume path, map_host and attach_child, and
     // the text of a fatal stop names the memory fault of a routed run. All three match e94879ce
     // byte for byte.
+    // For #687, the start of an image, its own path and the questions about a process are in the
+    // install, stop and return paths, and the exec arm passes the launch record. All three match
+    // 33bd597e byte for byte.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("1deac6cebb69542bc56f549bd4a1904d39e4ded09946cfd1565ca3e821b87285"),
+        Some("171d9c1daedfdcf1dbd2ece2da64331cc7c14f5d15cd56ebcfa94b8ccd05f9ba"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

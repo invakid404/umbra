@@ -482,10 +482,11 @@ fn wnohang_wait() {
 }
 /// argv[0] must arrive as the absolute vendor path even though the tracer
 /// launches a signed twin. The launcher is handed a deliberately different
-/// argv[0], so the child's check — argv[0] equal to the vendor path and
-/// different from the image actually running — can only hold if `launch_traced`
-/// substituted it. The child prints `CAPTURED argv0-check` once that check
-/// passes; the shadow content asserted here is written only after it.
+/// argv[0], so the child's check — argv[0] equal to the vendor path — can only
+/// hold if `launch_traced` substituted it. That a twin runs is checked from
+/// outside the run, in `own_path_running_image_from_outside`. The child prints
+/// `CAPTURED argv0-check` once its check passes; the shadow content asserted here
+/// is written only after it.
 #[test]
 fn argv0_check() {
     fixture_argv("argv0-check", b"argv0\n", false, |vendor, host| {

@@ -648,32 +648,17 @@ static int wnohang_wait(const char *path)
 }
 
 /* Launch-time argv[0] rewrite. The tracer executes a signed twin of this
- * binary, so the running image is never the vendor path the caller named. The
- * contract is that argv[0] still reads as that vendor path: the caller's
- * argv[0] is replaced, while argv[1..] and the launched image are not. Capture
- * only when argv[0] is byte-identical to the expected vendor path and differs
- * from the image actually running, so neither a passed-through caller argv[0]
- * nor a rewrite to the twin can be mistaken for the contract. Comparison is
- * exact bytes; realpath is used only to widen the negative twin check. */
+ * binary and replaces the caller's argv[0], while argv[1..] stays. The contract
+ * is that argv[0] reads as the vendor path. Capture only when it is
+ * byte-identical to that path. The program is told the vendor path as its own
+ * too, so the proof that a twin runs comes from outside the run: see
+ * own_path_running_image_from_outside. */
 static int argv0_check(const char *argv0, const char *expected, const char *path)
 {
-    char running[PATH_MAX];
-    uint32_t size = sizeof(running);
-    if (_NSGetExecutablePath(running, &size) != 0)
-        return error_line("executable path too long", ENAMETOOLONG);
-    char resolved[PATH_MAX];
-    if (self_path(resolved) != 0)
-        return 1;
     if (strcmp(argv0, expected) != 0) {
         fprintf(stderr, "umbra-test-child: argv0-check: argv[0] is \"%s\", "
                 "expected vendor path \"%s\": errno=%d (%s)\n",
                 argv0, expected, EINVAL, strerror(EINVAL));
-        return 1;
-    }
-    if (strcmp(argv0, running) == 0 || strcmp(argv0, resolved) == 0) {
-        fprintf(stderr, "umbra-test-child: argv0-check: argv[0] \"%s\" is the "
-                "running image, not a distinct vendor path: errno=%d (%s)\n",
-                argv0, EINVAL, strerror(EINVAL));
         return 1;
     }
     int result = write_case(path, "argv0\n", 6);

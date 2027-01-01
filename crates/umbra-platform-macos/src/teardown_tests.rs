@@ -19,6 +19,66 @@ impl Drop for TestChild {
     }
 }
 
+impl Session {
+    /// Continue until the tracee stops at exactly this address, then retire the
+    /// breakpoint that stopped it.
+    ///
+    /// Plants no breakpoint but its own, so a caller must not have planted syscall
+    /// sites yet: a stub trap during the run would leave the PC on a `brk` this
+    /// loop does not know how to step over, and it would re-trap forever.
+    ///
+    /// Startup goes through the event loop. These fixtures still drive the resume and
+    /// its stop parsing through this function.
+    fn run_to(&mut self, address: u64) -> Result<()> {
+        self.temporary_breakpoint(address)?;
+        #[cfg(feature = "signal-witness")]
+        self.signal_probe("internal")?;
+        loop {
+            self.returned_syscall = None;
+            self.stopped = false;
+            let reply = self.rsp.request("c");
+            let consumed_stop = self.rsp.take_stop_evidence();
+            let stop = match reply {
+                Ok(stop) => stop,
+                Err(error) => {
+                    self.stopped = consumed_stop;
+                    return Err(error);
+                }
+            };
+            if !stop.starts_with('T') {
+                self.stopped = stop_reply_signal("run_to", &stop).is_ok();
+                return Err(error("run_to", stop));
+            }
+            let signal = stop_reply_signal("run_to", &stop)? as i32;
+            self.stopped = true;
+            let fields = rsp::fields(&stop[3..]);
+            self.thread = tid(
+                rsp::number(
+                    fields
+                        .get("thread")
+                        .ok_or_else(|| error("run_to", "no thread"))?,
+                )?,
+                self.id.0.generation,
+            );
+            // The tracee is stopped at its first instruction with one thread, so
+            // the slot just assigned is the only thread there is to read.
+            let regs = self.regs(self.thread)?;
+            if deliverable_signal(signal) {
+                return Err(unsupported(format!(
+                    "signal-during-internal-operation: signal={signal} stop={stop}"
+                )));
+            }
+            if get(&regs, PC)? == address {
+                self.remove_breakpoint(address)?;
+                return Ok(());
+            }
+            if ![libc::SIGSTOP, libc::SIGTRAP, libc::SIGCONT].contains(&signal) {
+                return Err(error("run_to", stop));
+            }
+        }
+    }
+}
+
 fn session(pid: i32, rsp: Rsp) -> Session {
     let later_id = TaskId(TaskIdentity {
         native_id: pid as u64,
@@ -57,7 +117,10 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             _witness: crate::ownership::Witness::new(later_id.0.native_id, "body"),
             task,
             rsp,
-            twin: PathBuf::new(),
+            forked: false,
+            loader: vec![],
+            starting: None,
+            twin: crate::cache::Launch::default(),
             interposer: None,
             sigwait: None,
             loan: None,

@@ -10903,6 +10903,17 @@ fn readlink_answers_do_not_enter_journal() {
     assert_eq!(f.log.lock().unwrap().records.len(), before);
 }
 
+/// A base program that the run removed is missing for the run. It is not a changed one.
+#[test]
+fn a_removed_base_program_is_removed() {
+    let mut f = Fixture::new(&[(b"gone", b"original"), (b"kept", b"original")]);
+    f.run(&unlink(b"gone"));
+    let mut view = |name: &[u8]| f.overlay.base_script(&f.process, &bytes(name)).unwrap();
+    assert_eq!(view(b"/gone"), ScriptView::Removed);
+    assert_eq!(view(b"/kept"), ScriptView::Base);
+    assert_eq!(view(b"/never"), ScriptView::Base);
+}
+
 #[test]
 fn twinsign_base_script() {
     let mut f = Fixture::new(&[(b"base", b"original"), (b"edited", b"original")]);
@@ -10919,7 +10930,7 @@ fn twinsign_base_script() {
     f.run(&symlink(b"dangling", b"absent"));
     assert_eq!(base(&mut f, b"/dangling"), ScriptView::ShadowNonScript);
     f.run(&unlink(b"base"));
-    assert_eq!(base(&mut f, b"/base"), ScriptView::Modified);
+    assert_eq!(base(&mut f, b"/base"), ScriptView::Removed);
     assert_eq!(base(&mut f, b"/nested"), ScriptView::ShadowNonScript);
     f.run(&symlink(b"loop", b"loop"));
     assert_eq!(base(&mut f, b"/loop"), ScriptView::ShadowNonScript);
