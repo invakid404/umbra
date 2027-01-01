@@ -1783,8 +1783,10 @@ While a thread maps a routed file or is in its `msync`, no other thread of that 
 runs the program's code. An owed handler call comes after the report, also for a thread
 without a parked wait, and no notice is written for that time. A parked wait's ordinary
 signal is given at once, in one step up to the start of its handler. The handler, and the
-question whether it has `SA_RESTART`, wait for the last report. An ordinary signal for
-another thread ends the run, as in every return window.
+question whether it has `SA_RESTART`, wait for the last report. On another thread an ordinary
+signal that would be delivered is kept and sent to that thread again after the last report. If
+that thread has ended by then, the signal ends with it. If it is still there but cannot be
+read, the run ends by name. A pending call still has its usual refusal.
 
 Each recorded loss that waits behind another thread's call gets its own notice on the run's
 error output after one second of such waiting. A parked thread that is known to block the

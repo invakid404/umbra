@@ -570,7 +570,8 @@ static ssize_t umbra_pread(int fd, void *buffer, size_t count, off_t offset) {
  * A routed file is mapped by the program's own `mmap`, so the kernel gives every
  * answer: Umbra lends a local file as a file port, this function makes a descriptor
  * of it, maps it, closes it and reports. From the loan to the report only this thread
- * runs, and it takes no signal, so nobody sees the number or the address early.
+ * runs the program's code, and it takes no signal, so nobody sees the number or the
+ * address early.
  */
 extern int fileport_makefd(mach_port_t);
 extern int guarded_close_np(int, const uint64_t *);
@@ -581,7 +582,7 @@ extern int pthread_sigmask(int, const unsigned *, unsigned *);
 static _Atomic int umbra_mapped_shared;
 
 /* The descriptor of a lent file, or -1. With no number free below the soft limit, the
- * limit is raised for this one call: no other thread runs meanwhile. */
+ * limit is raised for this one call: no other thread runs the program's code meanwhile. */
 static int umbra_lent_fd(mach_port_t port) {
     int fd = fileport_makefd(port);
     struct rlimit limit;

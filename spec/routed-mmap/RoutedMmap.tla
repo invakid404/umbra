@@ -26,7 +26,7 @@ CONSTANTS Procs, Prog,
                 \* "no": nobody looks
   Rechecks,     \* the report of a private loan of the host file asks whether the run has
                 \* changed the file since; if so, the mapping is made again
-  Window,       \* from loan to report, and through msync, the caller runs alone
+  Window,       \* from loan to report, and through msync, only the caller runs program code
   Second,       \* the caller has a second thread that interferes once
   RightsHold,   \* mprotect follows the descriptor's rights
   KeepsView,    \* a change refused after the move leaves the view in place

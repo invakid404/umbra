@@ -3113,7 +3113,7 @@ impl Supervisor {
                 if !again {
                     self.platform.control.map_host(task, MapRequest::End)?;
                 }
-                // Until the next loan only this thread runs on.
+                // Until the next loan only this thread runs the program's code.
                 self.descriptor_success(thread, &mut registers, u64::from(again))
             }
             umbra_platform::INTERPOSE_END_MAP => {
