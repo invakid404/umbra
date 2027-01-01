@@ -5989,7 +5989,9 @@ fn routed_host_map_copy_swap() {
     });
     assert!(run.stderr.contains("routed: copy_swap loaded A"));
     assert_eq!(run.status, Some(1));
-    assert!(run.stderr.contains("shadow of shared mapped file"));
+    assert!(run
+        .stderr
+        .contains("its name shows another file since the call was looked up"));
     assert!(!run.stderr.contains("mutation returned"));
     assert!(!journal_records(&run)
         .1
@@ -6046,7 +6048,7 @@ fn check_host_map(case: &str) {
     }
     let barrier = matches!(case, "writer" | "before");
     let refusal = match case {
-        "before" => Some("shared mapping binding changed"),
+        "before" => Some("its name shows another file than the one the program opened"),
         "alias" => Some("the run's copy would change one name only (#685)"),
         _ => None,
     };
@@ -10289,10 +10291,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // A sigwait that begins alone is in the resume path and the stop handling. All three still
     // match 34d5cb51.
     // For #613, the loan of a file to map is in the resume path, map_host and attach_child, and
-    // the text of a fatal stop names a memory fault. All three match e94879ce byte for byte.
+    // the text of a fatal stop names the memory fault of a routed run. All three match e94879ce
+    // byte for byte.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("553a27f83616a700667a667126053d9a94be5424a73ddb22d372f6110c934893"),
+        Some("b9bbef54c9a3927af1f9854c6881a13ddaa53d92a2c5a8046c6b696717becccb"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

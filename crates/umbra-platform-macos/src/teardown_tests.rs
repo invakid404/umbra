@@ -8931,6 +8931,23 @@ pub(super) mod routed {
     }
 }
 
+/// Only the memory fault of a routed run has its own text (#684).
+#[test]
+fn mapped_fault_text() {
+    for (routed, signal, reply) in [
+        (false, 0x91, "T91x"),
+        (true, 6, "T06x"),
+        (false, 11, "T0bx"),
+    ] {
+        let text = fatal_stop(routed, signal, reply);
+        assert_eq!(text, format!("fatal signal/exception: {reply}"));
+    }
+    for signal in [0x91, libc::SIGBUS, libc::SIGSEGV] {
+        let text = fatal_stop(true, signal, "reply");
+        assert!(text.contains("#684") && text.ends_with(": reply"), "{text}");
+    }
+}
+
 /// While a program maps a lent file, or is in its `msync`, no path can let another of its
 /// threads run: not a sibling, not one that is owed a signal, not all of them.
 #[test]

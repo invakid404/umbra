@@ -1270,9 +1270,13 @@ impl LiveSession {
     /// channel's gate is set first, and requests the ended window held are seen.
     fn go(&mut self, packet: &str, window: bool) -> Result<()> {
         if let Some(owner) = self.loan {
-            let alone = format!("vCont;c:{:x}", owner.0.native_id);
-            let step = packet.starts_with("vCont;S") && packet.matches(';').count() == 1;
-            if packet != alone && !step {
+            // The owner alone: it runs on, or takes one step with a signal.
+            let id = format!(":{:x}", owner.0.native_id);
+            let step = packet
+                .strip_prefix("vCont;S")
+                .and_then(|p| p.strip_suffix(&id));
+            let step = step.is_some_and(|p| p.bytes().all(|b| b.is_ascii_hexdigit()));
+            if packet != format!("vCont;c{id}") && !step {
                 return Err(unsupported(format!(
                     "mmap: another thread would run beside the one that maps a routed file: {packet}"
                 )));
@@ -6936,7 +6940,7 @@ impl MacosTraceBackend {
                     {
                         return s.continue_absorbed();
                     }
-                    return Err(error("tracee stop", fatal_stop(signal, &reply)));
+                    return Err(error("tracee stop", fatal_stop(true, signal, &reply)));
                 }
                 if get(&regs, 31)? != sp || s.validate_park(thread, &regs).is_err() {
                     if s.in_handler(thread, &regs)? != park::Seen::Over
@@ -7050,18 +7054,21 @@ impl MacosTraceBackend {
             s.continue_absorbed()?;
             return Ok(());
         }
-        Err(error("tracee stop", fatal_stop(signal, &reply)))
+        let text = fatal_stop(self.routed_group, signal, &reply);
+        Err(error("tracee stop", text))
     }
 }
-/// Why a stop ends the run. The reason comes before the registers of the reply.
-fn fatal_stop(signal: i32, reply: &str) -> String {
+/// Why a stop ends the run. For a memory fault of a routed run, the reason comes before the
+/// registers of the reply.
+fn fatal_stop(routed: bool, signal: i32, reply: &str) -> String {
     // debugserver's 0x91 is EXC_BAD_ACCESS, before it is a signal.
-    let fault = if matches!(signal, 0x91 | libc::SIGBUS | libc::SIGSEGV) {
-        ", a memory fault, which Umbra does not hand to the program (#684)"
-    } else {
-        ""
-    };
-    format!("fatal signal/exception: T{signal:02x}{fault}: {reply}")
+    if routed && matches!(signal, 0x91 | libc::SIGBUS | libc::SIGSEGV) {
+        return format!(
+            "fatal signal/exception: T{signal:02x}, a memory fault, which Umbra does not hand to \
+             the program (#684): {reply}"
+        );
+    }
+    format!("fatal signal/exception: {reply}")
 }
 /// The interposer's control-block segment and section, named exactly as Mach-O
 /// stores them.
@@ -9191,7 +9198,9 @@ impl TraceBackend for MacosTraceBackend {
                 mapping::follow(&session.task, &self.moved)?;
                 Ok(vec![])
             }
-            MapRequest::Check { file, form } => mapping::check(&file, form).map(|e| vec![e]),
+            MapRequest::Check { file, form } => {
+                mapping::check(&session.task, &file, form).map(|e| vec![e])
+            }
             MapRequest::Place { file, form } => mapping::place(&session.task, &file, form),
             MapRequest::Move { host, view } => {
                 let live = self.sessions.iter().filter(|s| !s.done);
