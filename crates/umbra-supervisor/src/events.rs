@@ -960,12 +960,20 @@ impl Supervisor {
             .processes
             .get(&task)
             .ok_or_else(|| ofd_error("script parent is not registered"))?;
+        // A mounted run keeps its end at a special entry of the host.
+        let answers = self
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.local_descriptors || b.routed_chdir);
         let base = self
             .namespace
             .base_script(&process.context, &path)
-            .map_err(|mut e| {
+            .or_else(|mut e| {
+                if let Some(view) = crate::base::special_view(&path, &e).filter(|_| answers) {
+                    return Ok(view);
+                }
                 e.context = format!("script lookup {path:?}: {}", e.context);
-                e
+                Err(e)
             })?;
         self.resume_checked(ResumeCommand {
             thread,

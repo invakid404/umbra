@@ -489,7 +489,8 @@ impl MacosTraceBackend {
                 // A folder of the run. No library is read from it, and the files in it are
                 // asked about by their own names.
                 (Ask::Library { open: true }, ScriptView::Unverified)
-                    if !Path::new(OsStr::from_bytes(path.as_bytes())).is_file() =>
+                    if !Path::new(OsStr::from_bytes(path.as_bytes())).is_file()
+                        && !special_file(path.as_bytes()) =>
                 {
                     s.return_stop(thread, ReturnKind::Plain)
                 }
@@ -502,7 +503,7 @@ impl MacosTraceBackend {
                 }
                 // Another file under the name does not change a running program's name.
                 (Ask::Own { buffer, .. }, _) => s.own_answer(thread, regs, buffer, None, Ok(path.as_bytes())),
-                // The loader says itself that a folder is no library, and goes on.
+                // The loader says itself that a folder or a device is no library, and goes on.
                 (Ask::Library { .. }, ScriptView::Base | ScriptView::NotAFile) => s.return_stop(thread, ReturnKind::Plain),
                 (Ask::Library { .. }, ScriptView::Removed) => {
                     let mut regs = regs;

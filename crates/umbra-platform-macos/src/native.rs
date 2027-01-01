@@ -2977,7 +2977,12 @@ impl Session {
     /// be asked about it. `None` for the program itself, which the launch has asked about,
     /// and for the system's own libraries. `folder` is the open folder that a relative name
     /// begins at, if it is not the working folder.
-    fn library_name(&self, address: u64, folder: Option<i32>) -> Result<Option<BytePath>> {
+    fn library_name(
+        &self,
+        address: u64,
+        folder: Option<i32>,
+        routed: bool,
+    ) -> Result<Option<BytePath>> {
         let Some(text) = self.path_at(address).filter(|t| !t.is_empty()) else {
             return Ok(None);
         };
@@ -2990,7 +2995,12 @@ impl Session {
             text
         } else {
             // The loader opens a relative name from the folder the kernel has for the
-            // process, whatever the run calls that folder.
+            // process, whatever the run calls that folder. In a routed run that is `/`:
+            // the loader would miss the file, and then take one with the same last name
+            // beside the program. A name without a folder is searched for in any case.
+            if routed && folder.is_none() && text.contains(&b'/') {
+                return Err(unsupported(format!("relative library path {}: Umbra cannot yet tell which folder of the run it starts from", text.escape_ascii())));
+            }
             let pid = self.id.0.native_id as i32;
             let mut full = match folder {
                 None => working_folder(pid)?,
@@ -3006,9 +3016,6 @@ impl Session {
         // The root folder is the same in every run.
         if text == b"/" || system_library(&text) || device(&text) {
             return Ok(None);
-        }
-        if special_file(&text) {
-            return Err(unsupported(format!("cannot load library {}: the host has a device, a pipe or a socket there, and Umbra cannot tell whether the run still has it", text.escape_ascii())));
         }
         // The data volume shows the same files under its own name, which the run's view
         // does not know.
@@ -3622,8 +3629,7 @@ fn device(name: &[u8]) -> bool {
         && std::fs::canonicalize(name).is_ok_and(|real| real == name)
         && std::fs::symlink_metadata(name).is_ok_and(|m| m.file_type().is_char_device())
 }
-/// Whether the host has a device, a pipe or a socket here, also through a link. The run's
-/// view has no answer about one.
+/// Whether the host has a device, a pipe or a socket here, also through a link.
 fn special_file(name: &[u8]) -> bool {
     std::fs::metadata(OsStr::from_bytes(name)).is_ok_and(|m| {
         let kind = m.file_type();
@@ -5991,7 +5997,7 @@ impl MacosTraceBackend {
                 0 => None,
                 _ => Some(get(&regs, 0)? as i32).filter(|fd| *fd != libc::AT_FDCWD),
             };
-            return match s.library_name(get(&regs, slot)?, folder)? {
+            return match s.library_name(get(&regs, slot)?, folder, self.routed_group)? {
                 Some(name) if self.launch_view => self.ask_own(
                     index,
                     thread,
@@ -10726,7 +10732,7 @@ mod tests {
         ] {
             assert!(!device(name.as_bytes()), "{name}");
         }
-        // A link to one leads to a refusal.
+        // A link to one is asked about.
         assert!(special_file(null.to_str().unwrap().as_bytes()));
         assert!(!special_file(own.as_bytes()));
     }

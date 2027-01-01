@@ -34,8 +34,8 @@ use std::path::{Path, PathBuf};
 
 use umbra_core::{
     BlobStat, BytePath, DirectoryEntry, DirectoryPage, ErrorKind, ImmutableBaseContract,
-    ListCursor, ObjectId, ObjectKind, PhysicalPath, Result, StorageAnchor, StoragePath, UmbraError,
-    MAX_DIRECTORY_ENTRIES, MAX_IO_BYTES,
+    ListCursor, ObjectId, ObjectKind, PhysicalPath, Result, ScriptView, StorageAnchor, StoragePath,
+    UmbraError, MAX_DIRECTORY_ENTRIES, MAX_IO_BYTES,
 };
 use umbra_overlay::{Base, StartEntry};
 use uuid::Uuid;
@@ -284,6 +284,52 @@ impl HostReadOnlyBase {
     }
 }
 
+/// The refusal for a device, a pipe or a socket of the host.
+fn special_entry(host: &Path, entry: fs::FileType) -> Option<UmbraError> {
+    if entry.is_file() || entry.is_dir() || entry.is_symlink() {
+        return None;
+    }
+    let kind = if entry.is_char_device() {
+        "character device"
+    } else if entry.is_block_device() {
+        "block device"
+    } else if entry.is_socket() {
+        "socket"
+    } else if entry.is_fifo() {
+        "FIFO"
+    } else {
+        "unknown"
+    };
+    Some(error(
+        ErrorKind::UnsupportedCapability,
+        "base.stat",
+        format!(
+            "{}: special host entry ({kind}) is unsupported",
+            host.display()
+        ),
+    ))
+}
+
+/// The run's view of a name whose lookup ended at a special entry of the host, which is how
+/// `ended` came about. The lookup met no change of the run to that entry itself. If the name
+/// leads the host to the same entry, the run's answer is the host's. Nothing is opened.
+pub(crate) fn special_view(name: &BytePath, ended: &UmbraError) -> Option<ScriptView> {
+    if ended.kind != ErrorKind::UnsupportedCapability || ended.operation != "base.stat" {
+        return None;
+    }
+    // A name below a device ends at the device.
+    let host = Path::new(std::ffi::OsStr::from_bytes(name.as_bytes()))
+        .ancestors()
+        .find_map(|p| fs::canonicalize(p).ok())?;
+    let entry = fs::symlink_metadata(&host).ok()?.file_type();
+    Some(match special_entry(&host, entry) {
+        Some(same) if same == *ended => ScriptView::NotAFile,
+        // Another entry, or the same one by another spelling.
+        Some(_) => ScriptView::Unverified,
+        None => ScriptView::ShadowNonScript,
+    })
+}
+
 fn blob_stat(metadata: &fs::Metadata) -> Result<BlobStat> {
     let file_type = metadata.file_type();
     let kind = if file_type.is_dir() {
@@ -398,27 +444,8 @@ impl Base for HostReadOnlyBase {
     fn stat(&mut self, path: &StoragePath) -> Result<BlobStat> {
         let host = self.host_path(path)?;
         let metadata = fs::symlink_metadata(&host).map_err(|e| not_found("base.stat", &host, e))?;
-        let entry = metadata.file_type();
-        if !entry.is_file() && !entry.is_dir() && !entry.is_symlink() {
-            let kind = if entry.is_char_device() {
-                "character device"
-            } else if entry.is_block_device() {
-                "block device"
-            } else if entry.is_socket() {
-                "socket"
-            } else if entry.is_fifo() {
-                "FIFO"
-            } else {
-                "unknown"
-            };
-            return Err(error(
-                ErrorKind::UnsupportedCapability,
-                "base.stat",
-                format!(
-                    "{}: special host entry ({kind}) is unsupported",
-                    host.display()
-                ),
-            ));
+        if let Some(refusal) = special_entry(&host, metadata.file_type()) {
+            return Err(refusal);
         }
         blob_stat(&metadata)
     }
@@ -588,6 +615,45 @@ mod tests {
                 .to_vec(),
         )
         .unwrap()
+    }
+
+    /// The lookup of a name can end at a device, a pipe or a socket of the host. The answer
+    /// for it opens nothing: an open of the pipe would wait.
+    #[test]
+    fn a_special_entry_is_unchanged_if_the_host_leads_there_too() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().canonicalize().unwrap();
+        let mut base = HostReadOnlyBase::new(WorkspaceInventory::capture(&folder).unwrap());
+        let (pipe, socket) = (folder.join("pipe"), folder.join("socket"));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for (link, target) in [
+            ("to-pipe", pipe.as_path()),
+            ("to-null", "/dev/null".as_ref()),
+        ] {
+            std::os::unix::fs::symlink(target, folder.join(link)).unwrap();
+        }
+        fs::write(folder.join("file"), b"regular").unwrap();
+        let null = Path::new("/dev/null");
+        for (name, end, view) in [
+            ("to-null", null, ScriptView::NotAFile),
+            ("to-pipe", &pipe, ScriptView::NotAFile),
+            ("pipe", &pipe, ScriptView::NotAFile),
+            ("socket", &socket, ScriptView::NotAFile),
+            ("pipe/below", &pipe, ScriptView::NotAFile),
+            // The run leads the name somewhere else than the host does.
+            ("to-pipe", null, ScriptView::Unverified),
+            ("file", null, ScriptView::ShadowNonScript),
+            ("only-in-the-run", &pipe, ScriptView::ShadowNonScript),
+        ] {
+            let ended = base.stat(&storage_path(end)).unwrap_err();
+            let asked = BytePath::new(folder.join(name).as_os_str().as_bytes().to_vec()).unwrap();
+            assert_eq!(special_view(&asked, &ended), Some(view), "{name}");
+        }
+        let asked = BytePath::new(b"/dev/null".to_vec()).unwrap();
+        let other = base.stat(&storage_path(&folder.join("none"))).unwrap_err();
+        assert_eq!(special_view(&asked, &other), None);
     }
 
     #[test]
