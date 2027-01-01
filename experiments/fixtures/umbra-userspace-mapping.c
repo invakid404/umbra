@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <libproc.h>
 #include <locale.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -148,6 +149,63 @@ static void *waits(void *v) {
     waiter.got = waitpid(waiter.child, &waiter.status, 0);
     return 0;
 }
+
+/* The Mach port names of this process. Returns their count. */
+static unsigned ports(mach_port_name_t *names, unsigned room) {
+    mach_port_name_array_t all;
+    mach_port_type_array_t types;
+    mach_msg_type_number_t n, m;
+    must("port names", !mach_port_names(mach_task_self(), &all, &n, &types, &m) && n <= room);
+    memcpy(names, all, n * sizeof *names);
+    vm_deallocate(mach_task_self(), (vm_address_t)all, n * sizeof *all);
+    vm_deallocate(mach_task_self(), (vm_address_t)types, m * sizeof *types);
+    return n;
+}
+/* A name is a slot and a generation (the low 8 bits), which is 3 in a fresh slot and
+ * another one each time the slot is used again. Going up from slot 0x7a, is there one
+ * used again before the first free one? A right that is put there by name meets it. */
+static int taken(void) {
+    static mach_port_name_t names[65536];
+    unsigned n = ports(names, 65536);
+    for (unsigned slot = 0x7a;; slot++) {
+        unsigned i = 0;
+        while (i < n && names[i] >> 8 != slot) i++;
+        if (i == n) return 0;
+        if ((names[i] & 0xff) != 3) return 1;
+    }
+}
+/* Every kind of mapping once, and no right is left behind. */
+static void each_kind(const char *who, char byte) {
+    static mach_port_name_t names[65536];
+    int ro = opened(seed, O_RDONLY), rw = opened(seed, O_RDWR);
+    unsigned before = ports(names, 65536);
+    want(who, mapped(0, SIZE, 1, MAP_PRIVATE, ro, 0), 0);
+    want("private byte", map[PAGE], 'b');
+    want("munmap", munmap(map, SIZE), 0);
+    want(who, mapped(0, SIZE, 1, MAP_SHARED, ro, 0), 0);
+    want("shared byte", map[SIZE - 1], 'd');
+    want("munmap", munmap(map, SIZE), 0);
+    want(who, mapped(0, SIZE, 3, MAP_SHARED, rw, 0), 0);
+    map[0] = byte;
+    want("msync", code(msync(map, SIZE, MS_SYNC)), 0);
+    want("munmap", munmap(map, SIZE), 0);
+    want("the stored byte", at(ro, 0), byte);
+    want("port names after", ports(names, 65536), before);
+    close(ro);
+    close(rw);
+}
+static struct { pthread_mutex_t lock; pthread_cond_t wake; int on, stop; } crowd =
+    {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0};
+static void *stands(void *v) {
+    (void)v;
+    pthread_mutex_lock(&crowd.lock);
+    crowd.on++;
+    pthread_cond_broadcast(&crowd.wake);
+    while (!crowd.stop) pthread_cond_wait(&crowd.wake, &crowd.lock);
+    pthread_mutex_unlock(&crowd.lock);
+    return 0;
+}
+static void *maps_too(void *v) { each_kind("mmap in the last thread", *(char *)v); return 0; }
 
 #define IS(x) (!strcmp(name, x))
 static int run(void) {
@@ -570,6 +628,50 @@ static int run(void) {
         watch.stop = 1;
         must("join", !pthread_join(t, 0));
         want("numbers the second thread saw", watch.seen, 0);
+        return 0;
+    }
+    if (IS("port_names")) {
+        static mach_port_t some[1000];
+        for (int i = 0; i < 2000; i++) {
+            mach_port_t *port = &some[i % 1000], self_ = mach_task_self();
+            if (i >= 1000)
+                must("release", !mach_port_mod_refs(self_, *port, MACH_PORT_RIGHT_RECEIVE, -1));
+            must("port", !mach_port_allocate(self_, MACH_PORT_RIGHT_RECEIVE, port));
+        }
+        must("slot in use", taken());
+        SAY("port_names has the slot in use\n");
+        each_kind("mmap", 'P');
+        return 0;
+    }
+    if (IS("many_threads")) {
+        static pthread_t threads[1000];
+        pthread_t last;
+        int n = 0;
+        /* Threads come and go first, as in any program with a pool of them. */
+        for (; n < 300; n++) must("thread", !pthread_create(&threads[n], 0, stands, 0));
+        pthread_mutex_lock(&crowd.lock);
+        while (crowd.on < n) pthread_cond_wait(&crowd.wake, &crowd.lock);
+        crowd.stop = 1;
+        pthread_cond_broadcast(&crowd.wake);
+        pthread_mutex_unlock(&crowd.lock);
+        while (n) must("join", !pthread_join(threads[--n], 0));
+        crowd.on = crowd.stop = 0;
+        while (n < 1000 && !taken()) {
+            must("thread", !pthread_create(&threads[n++], 0, stands, 0));
+            pthread_mutex_lock(&crowd.lock);
+            while (crowd.on < n) pthread_cond_wait(&crowd.wake, &crowd.lock);
+            pthread_mutex_unlock(&crowd.lock);
+        }
+        must("slot in use", taken());
+        SAY("many_threads has the slot in use\n");
+        each_kind("mmap", 'M');
+        must("thread", !pthread_create(&last, 0, maps_too, "L"));
+        must("join", !pthread_join(last, 0));
+        pthread_mutex_lock(&crowd.lock);
+        crowd.stop = 1;
+        pthread_cond_broadcast(&crowd.wake);
+        pthread_mutex_unlock(&crowd.lock);
+        while (n) must("join", !pthread_join(threads[--n], 0));
         return 0;
     }
     if (IS("no_room")) {
