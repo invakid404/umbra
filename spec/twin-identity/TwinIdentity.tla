@@ -13,6 +13,7 @@ CONSTANTS
   Handoff,         \* the sandbox helper's exec is matched with the launch it serves
   HelperChecked,   \* the helper must exec exactly the prepared program
   Room,            \* the exec string is made long enough for the original path
+  WholeEntry,      \* a startup entry is read with its name, not only up to a path's length
   OneFile,         \* the file opened at the start is the one hashed, copied and named
   KernelFrom,      \* "kernel", "string" or "held": who answers for the running file
   Lookup,          \* the held file's name is read, then "file": is the file gone;
@@ -34,7 +35,7 @@ CONSTANTS
   Beside,          \* "nothing", or "links" to the files beside the first original
   SaysMissing,     \* a startup entry that is missing ends the run by name
   AsksLoader,      \* "never", "later" or "always": is the run asked about a library
-  Resolves,        \* links and ".." are followed before a system library is skipped
+  Resolves,        \* a library is only skipped if its own name and what it leads to are the system's
   Damaged,         \* the folders of p/app that start with other bytes in them
   Outside,         \* what something outside the run may do once to p/app
   InRun,           \* what the run may do once to its view of p/app
@@ -243,8 +244,14 @@ HeldName(x) ==
   ELSE IF place = "renamed" THEN Path("p", "new") ELSE App("p")
 
 (* The loader turns the file number into a path once, when it starts.          *)
+(* The entry with the exec string is the string and a name before it. Read short, *)
+(* a long one does not match, and the launch is refused as if it were missing.    *)
+EntryFits(o) == WholeEntry \/ ~Long(o)
+Unmatched(s) ==
+  /\ slot[s].pc = "stopped" /\ ~EntryFits(Believed(s)) /\ Stop(s, "entry")
+  /\ UNCHANGED <<cache, first, world, asked, happened, wrong, replaced, mixed>>
 Restore(s) ==
-  /\ slot[s].pc = "stopped"
+  /\ slot[s].pc = "stopped" /\ EntryFits(Believed(s))
   /\ LET o == Believed(s)
          fits == Room \/ ~Long(o)
          own == IF Restores = "none" \/ ~BeforeLoader \/ ~fits THEN slot[s].own ELSE o
@@ -468,6 +475,7 @@ Next ==
        \/ Exec(s)
        \/ Astray(s)
        \/ Restore(s)
+       \/ Unmatched(s)
        \/ Missing(s)
        \/ Main(s)
        \/ AskOwn(s)
@@ -493,7 +501,7 @@ Next ==
   \/ ChangeLibrary
 
 (* A launch that began goes on by itself, and so does a question.              *)
-Steps(s) == Look(s) \/ PublishTwin(s) \/ Record(s) \/ Exec(s) \/ Restore(s)
+Steps(s) == Look(s) \/ PublishTwin(s) \/ Record(s) \/ Exec(s) \/ Restore(s) \/ Unmatched(s)
 QuestionSteps == KernelAnswers \/ LookUp \/ SecondCheck \/ RunAnswers \/ TimeUp \/ RunOver \/ LibraryAnswered \/ LoaderOpens
 Spec == Init /\ [][Next]_vars /\ (\A s \in Slots : WF_vars(Steps(s))) /\ WF_vars(QuestionSteps)
 

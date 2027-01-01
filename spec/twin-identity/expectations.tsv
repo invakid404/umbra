@@ -26,6 +26,7 @@ original-per-twin	12	Invariant PathsAsNative is violated.
 no-handoff	12	Invariant PathsAsNative is violated.
 helper-unchecked	12	Invariant OneIdentity is violated.
 no-room	12	Invariant PathsAsNative is violated.
+entry-read-short	12	Invariant RefusedForCause is violated.
 two-looks-at-the-name	12	Invariant OneIdentity is violated.
 kernel-answers	12	Invariant PathsAsNative is violated.
 kernel-from-string	12	Invariant PathsAsNative is violated.

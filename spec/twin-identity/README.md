@@ -78,6 +78,7 @@ Each other configuration removes one safeguard:
 | `no-handoff` | The helper's exec is matched with its launch | wrong path |
 | `helper-unchecked` | The helper must exec exactly the prepared program | bytes and name differ |
 | `no-room` | The exec string has room for the original | wrong path |
+| `entry-read-short` | A startup entry is read whole, with its name | needless end |
 | `kernel-answers` | Umbra answers for the running file | wrong path |
 | `kernel-from-string` | The answer follows a rename | wrong path |
 | `held-name-unchecked` | After its name is read, the held file is checked for removal | wrong path |
@@ -95,7 +96,7 @@ Each other configuration removes one safeguard:
 | `file-held-after-end` | The held file is closed when its process ends | file still held |
 | `library-not-asked` | The run is asked about a library before it loads | wrong library |
 | `library-asked-only-later` | It is also asked before `main` | wrong library |
-| `library-skipped-by-prefix` | Links and `..` are followed before a system library is skipped | wrong library |
+| `library-skipped-by-prefix` | A library is skipped only if its own name and what it leads to are the system's | wrong library |
 | `records-beside-programs` | Records are kept where no program can have their name | replacement |
 | `publishes-over` | Publishing only takes a free name | replacement |
 | `other-bytes-over` | Other bytes under the name are kept | replacement |
@@ -109,4 +110,8 @@ Each other configuration removes one safeguard:
 - Calls by several threads at once. Each has its own stopped call and its own answer.
 - One outside change or one change by the run to the original, not both together.
 - An initializer that reads another file the run changed before the program starts.
+- An initializer that never finishes. In a routed run the limit on a program's setup ends the run by name.
+- A question that begins between an exec in the kernel and its stop. Umbra then answers for the new program (`runs`).
+- A library name that leads to no file. The loader refuses it by itself.
+- The steps by which the loader follows a link. The model has one look at a library. Umbra stops at each `stat` and `open` of the loader.
 - A launch and a question go on by themselves; no other fairness is assumed.
