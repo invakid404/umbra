@@ -896,10 +896,12 @@ jobs:
             twin_in_use_other_bytes twin_both_folders_occupied_is_named \
             own_path_longest_path own_path_library_search_goes_on own_path_library_links \
             own_path_initializer_waits own_path_library_below_working_folder own_path_library_from_open_folder \
-            own_path_library_link_to_device own_path_library_replaced_by_folder_is_named; do
+            own_path_library_link_to_device own_path_library_replaced_by_folder_is_named own_path_library_plain_name \
+            own_path_library_added_pipe_is_named own_path_library_replaced_device_is_named \
+            own_path_library_from_working_folder; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 49 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 53 passed; 0 failed; 0 ignored' "$log"
           # Orders that only a build for this test can force. It has a target folder of its own: the normal
           # platform stays as built, and target/debug/build keeps one interposer.
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
@@ -1800,11 +1802,12 @@ jobs:
             own_path_routed_bad_question_fails_as_native own_path_routed_long_spawn_argument \
             own_path_routed_image_zero own_path_routed_longest_path own_path_routed_library_search_goes_on \
             own_path_routed_library_links own_path_routed_initializer_waits \
-            own_path_routed_endless_initializer_is_named own_path_routed_library_below_working_folder \
-            own_path_routed_library_from_open_folder own_path_routed_library_link_to_device; do
+            own_path_routed_endless_initializer_is_named own_path_routed_library_below_working_folder_is_named \
+            own_path_routed_library_from_open_folder own_path_routed_library_link_to_device \
+            own_path_routed_library_plain_name own_path_routed_library_added_pipe_is_named; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 44 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 46 passed; 0 failed; 0 ignored' "$log"
           # Orders that only a build for this test can force. It has a target folder of its own: the normal
           # platform stays as built, and target/debug/build keeps one interposer.
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
