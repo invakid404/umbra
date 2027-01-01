@@ -1194,6 +1194,39 @@ fn mapped_report() {
     assert!(!f.overlay.mapping_reported(&f.process, fd, true).unwrap());
 }
 
+/// The name of a file went, or shows another file, after the program opened it. A private
+/// loan and the report of one name the operation, and why Umbra cannot find the file.
+#[test]
+fn mapped_lost_name() {
+    let fd = TracedFd(4096);
+    let mut wrong = Vec::new();
+    for (replaced, happened) in [(false, "removed while open"), (true, "replaced while open")] {
+        let mut f = positioned_fixture();
+        f.lend(fd);
+        f.overlay.mapping_reported(&f.process, fd, false).unwrap();
+        let lent = f.overlay.lend_mapping(&f.process, fd, false).unwrap();
+        assert!(matches!(lent, Ok(Lent::File(_))));
+        let host = f.base_root.join("seed");
+        fs::rename(&host, f.base_root.join("moved")).unwrap();
+        if replaced {
+            fs::write(&host, b"another file").unwrap();
+        }
+        let report = f.overlay.mapping_reported(&f.process, fd, true);
+        let report = report.expect_err("the report").context;
+        let Ok(Ok(Lent::Refused { reason, .. })) = f.overlay.lend_mapping(&f.process, fd, false)
+        else {
+            panic!("a loan without the file")
+        };
+        for text in [report, reason.context] {
+            let parts = ["mmap of a routed file", happened, "only by its name"];
+            if !parts.iter().all(|part| text.contains(part)) {
+                wrong.push(text);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn mapped_prepare_open_source() {
     mapped_prepare_swap(

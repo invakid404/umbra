@@ -872,6 +872,14 @@ static int run(void) {
         want("the change", at(fd, 0), '1');
         return 0;
     }
+    if (IS("failed_writable")) {
+        /* Calls that are not valid for any file, on a descriptor that can write. */
+        fd = opened(seed, O_RDWR);
+        want("length 0", mapped(0, 0, 3, MAP_SHARED, fd, 0), 22);
+        want("offset 1", mapped(0, PAGE, 3, MAP_SHARED, fd, 1), 22);
+        want("address 1", mapped((void *)1, PAGE, 3, MAP_SHARED | MAP_FIXED, fd, 0), 22);
+        return 0;
+    }
     if (IS("hard_limit_invalid")) {
         fd = opened(seed, O_RDONLY);
         two = opened(seed, O_RDWR);

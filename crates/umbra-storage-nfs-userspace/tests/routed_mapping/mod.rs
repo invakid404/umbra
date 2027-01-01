@@ -43,37 +43,54 @@ pub(super) fn waits(case: &str, routed: bool) -> bool {
 
 /// Run `command` with a socket as its standard input and output. When the program
 /// says so, `act` runs, and then the program is told to go on. A byte or the end of the
-/// run decides: a program that should wait and never says so is a failure.
+/// run decides: a program that should wait and never says so is a failure. What the run
+/// printed is read meanwhile, and is part of every failure here.
 pub(super) fn acknowledged(
     mut command: Command,
     waits: bool,
     act: impl FnOnce(),
 ) -> std::process::Output {
     let (mut here, there) = UnixStream::pair().unwrap();
-    let child = command
+    let mut child = command
         .stdin(OwnedFd::from(there.try_clone().unwrap()))
         .stdout(OwnedFd::from(there))
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     drop(command);
+    let mut printed = child.stderr.take().unwrap();
+    let printed = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        printed.read_to_end(&mut text).map(|_| text)
+    });
     // A run that ends first closes the socket: its own text then says why.
     let said = match here.read_exact(&mut [0]) {
         Ok(()) => {
-            act();
-            Some(here.write_all(b"x"))
+            let acted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(act));
+            Ok(Some(acted.map(|()| here.write_all(b"x"))))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
-        Err(e) => panic!("routed: the program's word: {e}"),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e),
     };
     drop(here);
-    let output = child.wait_with_output().unwrap();
-    let text = String::from_utf8_lossy(&output.stderr);
+    let status = child.wait().unwrap();
+    let stderr = printed.join().unwrap().unwrap();
+    let text = String::from_utf8_lossy(&stderr);
+    let said = said.unwrap_or_else(|e| panic!("routed: the program's word: {e}: {text}"));
     assert_eq!(said.is_some(), waits, "routed: an act outside: {text}");
-    if let Some(told) = said {
-        told.unwrap_or_else(|e| panic!("routed: the program did not go on: {e}: {text}"));
+    match said {
+        Some(Err(failure)) => {
+            eprintln!("routed: the act outside failed: {text}");
+            std::panic::resume_unwind(failure);
+        }
+        Some(Ok(Err(e))) => panic!("routed: the program did not go on: {e}: {text}"),
+        Some(Ok(Ok(()))) | None => {}
     }
-    output
+    std::process::Output {
+        status,
+        stdout: Vec::new(),
+        stderr,
+    }
 }
 
 /// Umbra's own soft limit in the cases that see more files than it may have open.
@@ -273,6 +290,12 @@ fn check(case: &str) {
         };
         assert!(run.stderr.contains(order), "the order {case} is about");
         assert!(journal_records_completion(&run));
+        if case == "failed_writable" {
+            let named = journal_has_lifecycle(&run, |l| {
+                matches!(l, JournalLifecycle::MappedStoresOpen { .. })
+            });
+            assert!(!named, "the log names a file that no program mapped");
+        }
         match left {
             Some(left) => {
                 let mut expected = expected;
@@ -300,6 +323,7 @@ cases! {
     routed_mapping_extra_bits_private "extra_bits_private"
     routed_mapping_extra_bits_refused "extra_bits_refused"
     routed_mapping_failed_map "failed_map"
+    routed_mapping_failed_writable "failed_writable"
     routed_mapping_fixed_private "fixed_private"
     routed_mapping_fixed_shared "fixed_shared"
     routed_mapping_flag_bits "flag_bits"
