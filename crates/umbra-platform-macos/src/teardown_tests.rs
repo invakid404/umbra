@@ -7710,6 +7710,7 @@ pub(super) mod routed {
         threads: &'static str,
         at: &Stands,
     ) -> std::thread::JoinHandle<Vec<String>> {
+        let scratch = Box::leak(Box::new([0u64; 2048])).as_ptr() as u64;
         let at = at.clone();
         let mut helper = p.try_clone().unwrap();
         helper.set_read_timeout(None).unwrap();
@@ -7741,6 +7742,7 @@ pub(super) mod routed {
                     }
                     "qfThreadInfo" => threads.into(),
                     "qsThreadInfo" => "l".into(),
+                    r if r.starts_with("_M") => format!("{scratch:x}"),
                     _ => "OK".into(),
                 };
                 packet(&mut helper, &reply);
@@ -7824,11 +7826,12 @@ pub(super) mod routed {
     #[test]
     fn routed_park_loan_kept() {
         let mut wrong = Vec::new();
+        // With a parked wait its thread is asked about the handler next, alone as ever.
         for (parked, late, all) in [
             (false, false, "c"),
             (false, true, "c"),
-            (true, false, "vCont;c:8;c:9;c:a"),
-            (true, true, "vCont;c:8;c:9;c:a"),
+            (true, false, "vCont;c:7"),
+            (true, true, "vCont;c:7"),
         ] {
             let found = kept(parked, late, &["T1ethread:9;"]);
             let steps = if late { 2 } else { 1 };

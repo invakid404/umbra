@@ -194,12 +194,17 @@ impl Mapped {
     }
     /// `fsync`, up to its answer.
     fn sync(&mut self, fd: i32) -> Result<Option<Errno>> {
+        self.sync_between(fd, |_| ())
+    }
+    /// The same, with a change of the store after the look and before the flush.
+    fn sync_between(&mut self, fd: i32, then: impl FnOnce(&Path)) -> Result<Option<Errno>> {
         let (fd, data_only) = (TracedFd(fd), false);
         let op = FsOp::Sync { fd, data_only };
         let action = self.f.overlay.resolve(&self.f.process, &op)?;
         if let ResolvedAction::Deny(errno) = action {
             return Ok(Some(errno));
         }
+        then(&self.f.shadow_root);
         let id = OperationId(Uuid::new_v4());
         self.f.overlay.prepare(id, &action)?;
         let done = OperationOutcome::Success { return_value: 0 };
@@ -393,7 +398,10 @@ fn mapped_sync_needs_no_name() {
         std::os::unix::fs::symlink("file", &file).unwrap();
         run.events();
         super::DESCRIPTOR_WALKS.with(|n| n.set(0));
-        let found = run.sync(4096).map_err(|e| e.to_string());
+        // The local store cannot flush a folder with a link in it.
+        let back = |store: &Path| fs::rename(store.join("moved"), store.join("file")).unwrap();
+        let found = run.sync_between(4096, back);
+        let found = found.map_err(|e| e.to_string());
         let walks = super::DESCRIPTOR_WALKS.with(|n| n.get());
         let events = run.events();
         if found != Ok(None) || events != ["flush"] || walks != 0 {
