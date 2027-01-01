@@ -454,12 +454,11 @@ The M1 mechanisms named in the tracker spec are all present:
    including when lookup finds no program under a searchable directory
    created in the run. If NFS denies lookup, the run ends.
 
-   If a program exists only in the run, Umbra
-   follows links to check for `#!`. A script stops the run by name in both
-   modes. For a non-script, the local caller gets `ENOENT` and can continue.
-   In routed mode the run ends with `twin source: No such file or directory`.
-   These missing-host answers also apply to a run-only directory and a
-   path that uses a run-only file as a directory.
+   If a path exists only in the run, Umbra
+   follows links to check for `#!`. A script stops the run by name. So does
+   any other run-only path: `only the run has this path, and Umbra can start
+   only a program the host has`. This also applies to a run-only directory and a
+   path that uses a run-only file as a directory. Both modes do the same.
    Other lookup errors and failures building a twin still
    end the run. The first program and bootstrap require a host image.
    Entitlements match `experiments/gate-1/ent.plist`; a copy is shipped as
@@ -609,7 +608,7 @@ The M1 mechanisms named in the tracker spec are all present:
 10. **Inherited arming across `fork`**: a forked child of a routed tracee starts
     with the interposer already mapped *and* already armed, because `fork` copies
     `__DATA,__umbra_arm` with the rest of the address space. So `install` finds
-    the load address in the child's own image list instead of running it to
+    the load address in the child's own image list instead of letting it run to
     `main` — a forked child is past `main` and never reaches it again — and
     skips `arm_interposer`, whose zero-block precondition stays strict rather
     than being relaxed for this path. The copied block still names the parent's
@@ -938,9 +937,11 @@ names the issue.
 
 **Library initializers run before the syscall sites are planted, on a routed
 launch, and the interposer is inert until they have.** Finding the interposer's
-load address requires letting dyld map it, which means running the tracee to its
-`LC_MAIN` entry point — see `Session::wait_for_image` for the two ways of
-watching dyld that were tried and do not work. So the window exists, and what
+load address requires letting dyld map it, which means letting the tracee run to its
+`LC_MAIN` entry point — see `Session::finish_start` for the two ways of
+watching dyld that were tried and do not work. Two kinds of call are stopped
+before that: questions about a process, and the loader's own look at a library
+(`Session::watch_loader`). So the window exists, and what
 makes it survivable is the arming order: `Session::arm_interposer` writes the
 library's `__DATA,__umbra_arm` control block *after* `install_image` has
 breakpointed its traps, and before that write every interposed call passes
@@ -950,8 +951,8 @@ straight through to libc.
 are the same was wrong.** A rewrite-backed run plants its breakpoints at the
 dyld image-notifier stop, which *precedes* every initializer — so an
 initializer's `open` is intercepted and rewritten into the store. A routed run
-cannot: `wait_for_image` has to run the tracee to `LC_MAIN` first, so
-initializers execute with no breakpoints planted and the interposer inert.
+cannot: the tracee has to reach `LC_MAIN` first, so initializers execute with no
+breakpoints on file calls and the interposer inert.
 
 What happens in that window, measured with the same program on both backends —
 a constructor doing `open(<workspace>/from-ctor.txt, O_CREAT|O_WRONLY)`:
@@ -2373,6 +2374,14 @@ and unrelated twin metadata to survive, and the old-cache case requires a
 newly signed twin. Each test uses a fresh cache. Run these cases with
 `cargo test -p umbra-platform-macos --test sandbox_launch program_returns_stopped_handle -- --nocapture --test-threads=1`.
 
+The CI steps `Local own path answers` and `Qualify routed own path answers` run
+`--test own_path` and `--test own_path_routed`. They build their installs with
+`experiments/fixtures/umbra-own-path.sh`, run the same program without Umbra and
+with it, and compare the lines it prints. A case that changes the program's file
+waits for the program's own line first. The routed suite needs
+`UMBRA_NFS_RAW_FIXTURE`. `UMBRA_OWN_PATH_BIN` selects another folder of Umbra
+binaries.
+
 The native CI step `Local twin launch answers` runs `--test twin_launch`
 with `UMBRA_INTEGRATION_REQUIRED=1` and `UMBRA_TWIN_FIXTURE` pointing to the
 compiled `umbra-twin.c`. Without the required gate the tests return early.
@@ -2434,8 +2443,7 @@ compare direct calls with supervised launches. Both self-hosted jobs install
 `twinsign` (built from `experiments/fixtures/twinsign.c`) and executable
 `twinsign.sh` next to the provider binaries and set `UMBRA_INTEGRATION_REQUIRED=1`.
 The local cases check child exit 37, native errors and named refusals.
-A run-only binary or link to a binary must return `ENOENT` and let the
-local caller continue. A run-only link to a script must stop the run by name.
+A run-only binary, or a link to a binary or a script, must stop the run by name.
 The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. The four script
 cases check native output and exit status: direct and linked exec exit 37;
 spawn with or without file actions waits for 37 and exits zero.
@@ -2443,7 +2451,7 @@ The routed missing program cases check direct errors, PATH continuation
 and process exit counts. Under a directory created in the run, they
 distinguish a missing name from a lookup refused by the NFS fixture.
 The run-only binary or directory must end the run
-with the missing `twin source` error. Both suites check that an unchanged
+by name. Both suites check that an unchanged
 host binary runs and a replacement is refused. With the same script,
 the unchanged `true` interpreter exits zero; replacing it or creating it
 only in the run must produce a named refusal before any interpreter twin.

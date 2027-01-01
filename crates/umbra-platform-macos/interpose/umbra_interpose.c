@@ -72,7 +72,7 @@
  * host, covered by the Seatbelt profile umbra installed before the target's
  * first instruction and by nothing else. That window is strictly larger than a
  * rewrite-backed run's, because such a run plants its breakpoints before any
- * initializer runs and a routed one cannot; see `Session::wait_for_image`.
+ * initializer runs and a routed one cannot; see `Session::finish_start`.
  *
  * "or disarmed" is not a hedge. A tracee can find this section through
  * `getsectiondata` and zero it, which ends the window early. Measured, the

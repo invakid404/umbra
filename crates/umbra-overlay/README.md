@@ -1407,7 +1407,8 @@ routed runs. For a shadow file or a file reached through a shadow link,
 the provider checks the first two bytes for `#!`. A shadow link that
 reaches no file, including a link to a whiteout, gets the non-script
 answer. So do a directory absent on the host and a shadow file used as
-a directory. A whiteout on the original path still counts as a change.
+a directory. A whiteout on the original path is answered as removed, not as
+changed.
 A path absent from both views is unchanged, so the platform can
 preserve a missing-path answer. The lookup binds no descriptor.
 
