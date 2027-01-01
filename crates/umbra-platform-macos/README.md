@@ -91,7 +91,8 @@ through `vCont C`, whose availability is checked before attach. A caught one tha
 interrupts a parked wait goes as `vCont S`, one step on its thread. So does one for another
 thread of a routed process while a `SIGCHLD` call is owed and the program has not run since
 the loss, or while a held waiting thread
-still has to be asked for its signals. The stop cause
+still has to be asked for its signals. One that comes while another thread maps a lent file has
+no token: the platform keeps it and gives it as `vCont S` after the last report. The stop cause
 is classified before entry-PC dispatch. A `SignalToken` binds the task, thread,
 exec generation, signal and stop sequence; the supervisor returns it in
 `ResumeMode::Signal`. `signals::Delivery` consumes authority before transport
