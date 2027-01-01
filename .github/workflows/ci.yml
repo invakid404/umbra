@@ -895,27 +895,35 @@ jobs:
             twin_in_use_keeps_its_file twin_in_use_record_name_first twin_in_use_record_name_second \
             twin_in_use_other_bytes twin_both_folders_occupied_is_named \
             own_path_longest_path own_path_library_search_goes_on own_path_library_links \
-            own_path_initializer_waits; do
+            own_path_initializer_waits own_path_library_below_working_folder own_path_library_from_open_folder \
+            own_path_library_link_to_device own_path_library_replaced_by_folder_is_named; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 45 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 49 passed; 0 failed; 0 ignored' "$log"
+          # Orders that only a build for this test can force. It has a target folder of its own: the normal
+          # platform stays as built, and target/debug/build keeps one interposer.
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          own="$GITHUB_WORKSPACE/target/own-path-order"
+          rm -rf "$own"
+          mkdir -p "$own/debug"
+          cp target/debug/umbra target/debug/umbra-journal-file target/debug/umbra-storage-local "$own/debug/"
           # Rules that need no run of a program.
           log="$RUNNER_TEMP/own_path_units.log"
-          cargo test -p umbra-platform-macos --features test-park-order,read-path-witness --lib -- --exact --test-threads=1 \
+          cargo test --target-dir "$own" -p umbra-platform-macos --features test-park-order,read-path-witness --lib -- --exact --test-threads=1 \
             native::teardown_tests::routed::a_late_answer_is_named \
             native::teardown_tests::routed::a_missing_answer_is_named \
             native::tests::the_loader_stat_is_found \
             native::tests::only_a_name_of_the_system_is_skipped \
+            native::tests::an_open_folder_has_its_own_name \
             cache::policy_tests::a_program_is_a_regular_file 2>&1 | tee "$log"
-          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored' "$log"
-          # Orders that only a build for this test can force. The normal platform is built again after it.
+          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored' "$log"
           log="$RUNNER_TEMP/own_path_order.log"
-          cargo test -p umbra-platform-macos --features read-path-witness --test own_path_order -- --show-output --test-threads=1 own_path_order_local_ 2>&1 | tee "$log"
-          for name in renamed_between late_answer other_loader asked_first; do
+          cargo test --target-dir "$own" -p umbra-platform-macos --features read-path-witness --test own_path_order -- --show-output --test-threads=1 own_path_order_local_ 2>&1 | tee "$log"
+          for name in renamed_between late_answer other_loader unknown_loader asked_first; do
             grep -Fx "test own_path_order_local_$name ... ok" "$log"
           done
-          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored' "$log"
-          cargo build -p umbra-platform-macos
+          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored' "$log"
+          rm -rf "$own"
       - name: Qualify local directory descriptors
         run: cargo test -p umbra-cli --test local_descriptors -- --nocapture --test-threads=1
       - name: Local preference sync
@@ -1043,7 +1051,8 @@ jobs:
           cargo test -p umbra-platform-macos --lib rsp::tests::r3_cancel_partial_write -- --exact --nocapture
           log="$RUNNER_TEMP/fixtures.log"
           (set -o pipefail; cargo test -p umbra-platform-macos --test sandbox_launch --test provider_ipc --test fixtures --test idle_poll -- --nocapture --test-threads=1 2>&1 | tee "$log")
-          ran "$log" teardown_takes_a_waiting_sigchld_first teardown_takes_two_waiting_signals_first
+          ran "$log" teardown_takes_a_waiting_sigchld_first teardown_takes_two_waiting_signals_first \
+            a_mounted_launch_is_told_its_copy a_mounted_run_refuses_as_before a_mounted_run_refuses_a_direct_question
           cargo test -p umbra-platform --lib provider::tests::launch_deadline_context_restores_after_error -- --exact --nocapture
           cargo test -p umbra-platform-macos --lib rsp::tests::scan_selects_request_deadline_beyond_admission_window -- --exact --nocapture
           cargo test -p umbra-platform-macos --lib rsp::tests::scan_checks_live_phase_cutoff_and_cancellation -- --exact --nocapture
@@ -1791,18 +1800,25 @@ jobs:
             own_path_routed_bad_question_fails_as_native own_path_routed_long_spawn_argument \
             own_path_routed_image_zero own_path_routed_longest_path own_path_routed_library_search_goes_on \
             own_path_routed_library_links own_path_routed_initializer_waits \
-            own_path_routed_endless_initializer_is_named; do
+            own_path_routed_endless_initializer_is_named own_path_routed_library_below_working_folder \
+            own_path_routed_library_from_open_folder own_path_routed_library_link_to_device; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 41 passed; 0 failed; 0 ignored' "$log"
-          # Orders that only a build for this test can force. The normal platform is built again after it.
+          grep -F 'test result: ok. 44 passed; 0 failed; 0 ignored' "$log"
+          # Orders that only a build for this test can force. It has a target folder of its own: the normal
+          # platform stays as built, and target/debug/build keeps one interposer.
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          own="$GITHUB_WORKSPACE/target/own-path-order"
+          rm -rf "$own"
+          mkdir -p "$own/debug"
+          cp target/debug/umbra target/debug/umbra-journal-file target/debug/umbra-storage-nfs-userspace "$own/debug/"
           log="$RUNNER_TEMP/own_path_order_routed.log"
-          cargo test -p umbra-platform-macos --features read-path-witness --test own_path_order -- --show-output --test-threads=1 own_path_order_routed_ 2>&1 | tee "$log"
-          for name in renamed_between late_answer other_loader asked_first; do
+          cargo test --target-dir "$own" -p umbra-platform-macos --features read-path-witness --test own_path_order -- --show-output --test-threads=1 own_path_order_routed_ 2>&1 | tee "$log"
+          for name in renamed_between late_answer other_loader unknown_loader asked_first; do
             grep -Fx "test own_path_order_routed_$name ... ok" "$log"
           done
-          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored' "$log"
-          cargo build -p umbra-platform-macos
+          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored' "$log"
+          rm -rf "$own"
       - name: Check routed first writable open
         run: |
           set -eo pipefail
