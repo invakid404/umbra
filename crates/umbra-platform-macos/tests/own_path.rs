@@ -619,6 +619,22 @@ fn own_path_library_below_working_folder() {
     ));
 }
 
+/// A name without a folder, and no such file in the working folder: the loader takes the
+/// library beside the program.
+#[test]
+fn own_path_library_plain_name() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "lib-same-leaf");
+    out.exits(0);
+    out.has("library answers sib library of the host from ");
+    // With such a file there, the loader takes that one.
+    let out = own::in_run(ROUTED, "lib-same-leafbelow");
+    out.exits(0);
+    out.has("library answers sub library of the host from ");
+}
+
 /// The loader names a library from a folder that it has open. The run is asked about the
 /// file in that folder, and not about the one in the working folder.
 #[test]
@@ -643,21 +659,46 @@ fn own_path_library_from_open_folder() {
     ));
 }
 
-/// The host's link leads to a device. The name is the run's to change, and the run's view
-/// cannot say whether it did, so the load ends by name in both cases.
+/// The host's link leads to a device, which is no library. The run changed nothing, so the
+/// loader says so itself and the program goes on.
 #[test]
 fn own_path_library_link_to_device() {
     if own::skipped() {
         return;
     }
-    for case in ["lib-same-device", "lib-changed-device"] {
-        let out = own::in_run(ROUTED, case);
-        out.lacks("libdevice.dylib)=");
-        out.refused(&format!(
-            "cannot load library {}: the host has a device, a pipe or a socket there",
-            own::installed("link/libdevice.dylib")
-        ));
+    let out = own::in_run(ROUTED, "lib-same-device");
+    out.exits(0);
+    out.has("libdevice.dylib)=NULL");
+}
+
+/// The run made a name that leads to a pipe.
+#[test]
+fn own_path_library_added_pipe_is_named() {
+    if own::skipped() {
+        return;
     }
+    let out = own::in_run(ROUTED, "lib-added-pipe");
+    out.has("symlink(libadded.dylib)=0");
+    out.lacks("dlopen(");
+    out.refused(&format!(
+        "cannot load library {}: the run changed it",
+        own::workspace_path("libadded.dylib")
+    ));
+}
+
+/// The run put a library in the place of the host's link to a device.
+#[test]
+fn own_path_library_replaced_device_is_named() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "lib-changed-device");
+    out.has("same=1");
+    out.lacks("libdevice.dylib)=");
+    out.refused(&format!(
+        "cannot load library {}: the run changed it",
+        own::installed("link/libdevice.dylib")
+    ));
 }
 
 /// The run has a folder where the host has the library. The message says why the host's
@@ -674,4 +715,15 @@ fn own_path_library_replaced_by_folder_is_named() {
         "cannot load library {}: Umbra cannot tell whether the run still has the host's file, so it does not use that one",
         own::workspace_path("libsib.dylib")
     ));
+}
+
+/// The same call with the working folder in the place of an open one.
+#[test]
+fn own_path_library_from_working_folder() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "loader-cwd");
+    out.has("unchanged library opens=1");
+    out.lacks("the other library opens");
 }

@@ -468,7 +468,14 @@ int main(int argc, char **argv) {
         snprintf(p, sizeof p, "%s/../share/data.txt", dir);
         show(p);
         list();
-    } else if (!strncmp(c, "lib-", 4) && (strstr(c, "-system") || strstr(c, "-alias") || strstr(c, "-folder") || strstr(c, "-device"))) {  // a link to a library of the system, to one of the workspace, to its folder, or to a device
+    } else if (!strncmp(c, "lib-", 4) && (strstr(c, "-system") || strstr(c, "-alias") || strstr(c, "-folder") || strstr(c, "-device") || !strcmp(c, "lib-added-pipe"))) {  // a link to a library of the system, to one of the workspace, to its folder, or to a device; or to a pipe
+        if (!strcmp(c, "lib-added-pipe")) {  // a name of the run that leads to a pipe of the host
+            snprintf(p, sizeof p, "%s/libadded.dylib", home);
+            DO(int, l, symlink(TOP "/link/libpipe.dylib", p)); SAY("symlink(libadded.dylib)=%d errno=%d", l, l_e); must(!l);
+            library(p);
+            SAY("done");
+            return 0;
+        }
         strcpy(home, TOP "/link");
         const char *name = strstr(c, "-alias") ? "libalias.dylib" : strstr(c, "-folder") ? "folder" : strstr(c, "-device") ? "libdevice.dylib" : "libsystem.dylib";
         snprintf(p, sizeof p, "%s/%s", home, name);
@@ -492,6 +499,10 @@ int main(int argc, char **argv) {
         const char *before = !strcmp(form, "dots") ? "/usr/lib/../.." : !strcmp(form, "data") ? "/System/Volumes/Data" : "";
         snprintf(p, sizeof p, "%s%s/%s", before, !strcmp(form, "loader") ? "@loader_path" : !strcmp(form, "rpath") ? "@rpath" : !strcmp(form, "full") || *before ? dir : "@executable_path", file);
         if (!strcmp(form, "cwd")) { DO(int, k, chdir(dir)); SAY("chdir=%d errno=%d", k, k_e); strcpy(p, file); }
+        if (!strcmp(form, "leaf") || !strcmp(form, "leafbelow")) {  // a name without a folder; only "sub" has such a file
+            snprintf(p, sizeof p, "%s/%s", dir, form[4] ? "sub" : "resources");
+            DO(int, k, chdir(p)); SAY("chdir=%d errno=%d", k, k_e); strcpy(p, file);
+        }
         if (!strcmp(form, "below")) {  // the folder above has another library with this name
             snprintf(p, sizeof p, "%s/sub", dir);
             DO(int, k, chdir(p)); SAY("chdir=%d errno=%d", k, k_e); strcpy(p, "./libsib.dylib");
@@ -508,7 +519,8 @@ int main(int argc, char **argv) {
         SAY("folders open=%d", below > 2 && above > 2);
         if (below <= 2 || above <= 2) return 95;
         if (!strcmp(c, "loader-nofolder")) { close(99); above = 99; }
-        long same = at_loader(place, 463, below, (long)"libsib.dylib", O_RDONLY);
+        if (!strcmp(c, "loader-cwd")) below = AT_FDCWD;
+        long same = at_loader(place, 463, below, (long)"./libsib.dylib", O_RDONLY);
         SAY("unchanged library opens=%d", same > 2);
         long other = at_loader(place, 463, above, (long)"libsib.dylib", O_RDONLY);
         SAY("the other library opens=%d", other > 2);

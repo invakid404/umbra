@@ -529,15 +529,33 @@ fn own_path_routed_endless_initializer_is_named() {
     }
 }
 
-/// A known limit, as it is now. The kernel's working folder of a routed run is `/`, and the
-/// loader looks there for a name that begins at the working folder. It finds nothing, and
-/// then takes a library with the same last name beside the program, as it does natively.
+/// The kernel's working folder of a routed run is `/`, so the loader would look for a name
+/// that begins at the working folder in the wrong place, and then take a library with the
+/// same last name beside the program. The run ends by name before that.
 #[test]
-fn own_path_routed_library_below_working_folder() {
+fn own_path_routed_library_below_working_folder_is_named() {
     if own::skipped() {
         return;
     }
     let out = own::in_run(ROUTED, "lib-same-below");
+    out.lacks("libsib.dylib)=");
+    out.refused(REFUSED);
+    // The same call with the working folder in the place of an open one.
+    let out = own::in_run(ROUTED, "loader-cwd");
+    out.has("folders open=1");
+    out.lacks("library opens");
+    out.refused(REFUSED);
+}
+const REFUSED: &str = "relative library path ./libsib.dylib: Umbra cannot yet tell which folder of the run it starts from";
+
+/// A name without a folder, and no such file in the working folder: the loader takes the
+/// library beside the program.
+#[test]
+fn own_path_routed_library_plain_name() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "lib-same-leaf");
     out.exits(0);
     out.has("library answers sib library of the host from ");
 }
@@ -566,18 +584,29 @@ fn own_path_routed_library_from_open_folder() {
     ));
 }
 
-/// The host's link leads to a device. The name is the run's to change, and the run's view
-/// cannot say whether it did, so the load ends by name.
-/// A routed run cannot put another file in its place (#696).
+/// The host's link leads to a device, which is no library. The run changed nothing, so the
+/// loader says so itself and the program goes on.
 #[test]
 fn own_path_routed_library_link_to_device() {
     if own::skipped() {
         return;
     }
     let out = own::in_run(ROUTED, "lib-same-device");
-    out.lacks("libdevice.dylib)=");
+    out.exits(0);
+    out.has("libdevice.dylib)=NULL");
+}
+
+/// The run made a name that leads to a pipe.
+#[test]
+fn own_path_routed_library_added_pipe_is_named() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "lib-added-pipe");
+    out.has("symlink(libadded.dylib)=0");
+    out.lacks("dlopen(");
     out.refused(&format!(
-        "cannot load library {}: the host has a device, a pipe or a socket there",
-        own::installed("link/libdevice.dylib")
+        "cannot load library {}: the run changed it",
+        own::workspace_path("libadded.dylib")
     ));
 }
