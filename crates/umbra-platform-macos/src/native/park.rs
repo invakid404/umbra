@@ -2977,6 +2977,14 @@ impl Session {
         {
             if sent.is_none() {
                 if matches!(self.send_now(thread, signal)?, Sent::Gone) {
+                    // Also so if the thread is there and could not be read.
+                    let (pid, id) = (self.id.0.native_id, thread.0.native_id);
+                    if !gone(pid as i32, thread)? {
+                        return Err(unsupported(format!(
+                            "park: thread {id:x} could not be read, so signal {signal} that was \
+                             kept for it could not be sent again: pid={pid}"
+                        )));
+                    }
                     self.news.put_off.remove(0);
                     continue;
                 }
