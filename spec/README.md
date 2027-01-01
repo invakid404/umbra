@@ -34,8 +34,9 @@ the diagnostic instrument; it is not a reproduction of the historical stall.
 
 Current models: [routed requests and completion](routed-request/README.md),
 [parked waits and signal calls](park-signals/README.md),
-[routed appends](routed-append/README.md), and
-[mappings of routed files](routed-mmap/README.md).
+[routed appends](routed-append/README.md),
+[mappings of routed files](routed-mmap/README.md), and
+[a program's own location](twin-identity/README.md).
 
 Before TLC starts, the checker rejects configuration files without manifest rows, rows without configuration files, and duplicate rows.
 

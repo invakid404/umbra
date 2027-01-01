@@ -1,0 +1,112 @@
+# A program's own location
+
+Umbra runs a program from a signed copy, its twin. This model checks what the
+program is told about its own location, and what it finds beside that location,
+when several launches use one twin cache. `check.sh` runs it; each row of
+`expectations.tsv` names a configuration and its expected result. `sites.json`
+maps every action to the functions it stands for.
+
+## Layers
+
+- Native: `p/app` has a sibling, `q/app` has the same bytes and its own sibling,
+  and `l/app` is a symlink to `p/app`.
+- Umbra: slots 1 and 2 are the first programs of two runs that share the cache.
+  Slot 3 is a sibling they start. A first program goes through the sandbox helper,
+  whose own exec names the twin. A launch opens the program, looks in the cache,
+  publishes a twin and its record if there is none, and stops before the loader
+  runs.
+
+Each native rule was measured with a check program on macOS 27.2, without Umbra:
+
+| Rule | Measured |
+| --- | --- |
+| `NativeOwn` | `_NSGetExecutablePath`, `KERN_PROCARGS2` and the main bundle keep the spelling given to exec, links included |
+| `NativeLoaded` | Image 0, `dladdr`, `@executable_path` and `@loader_path` use the resolved file |
+| `Now` | `proc_pidpath` names the resolved file. It follows a rename and keeps the old path when another file takes the name. After a removal it answers ENOENT, until another file has the last name |
+| `NativeSibling` | A symlinked program finds the files beside the real one. Programs with equal bytes in two folders each find their own |
+| `NativeLibrary` | The loader reads the library as it is when it looks: changed bytes are seen, a removed one is missing |
+| `HeldName` | `F_GETPATH` on an open file follows a rename, and still gives the old name after removal |
+| `Move` | The kernel ends a program whose file is renamed, removed or replaced between its exec and its loader's start |
+| `Long` | An exec path of up to 1023 bytes starts, and its spelling is kept |
+
+A question about the running file takes several steps: it is asked, the kernel
+checks it, Umbra reads the held file's name and then whether that file is gone,
+and it may ask the run. The file, the run's view and the process can all change
+in between. An answer is right if it was true at some moment of the call. Umbra
+answers for the process that has the number when the kernel's call returns, since
+that is the one the kernel looked at last. "No such file" is only said of a
+process that still runs the program it was asked about. Otherwise the run ends by
+name.
+
+## Properties
+
+- `PathsAsNative`: every path answer is the native one.
+- `SiblingAsNative`: the sibling found is the one beside the original.
+- `LibraryAsNative`: no program gets a library that its run does not see.
+- `NoChain`: no twin is made from a twin.
+- `InUseKept`: a twin that a program runs from is never replaced.
+- `OneIdentity`: a program is named after the file whose bytes it runs.
+- `ReleasedAtEnd`: the held file goes with its process.
+- `RefusedForCause`: a run ends by name only after its cause occurred. The cause
+  is recorded when it happens, not read from the configuration.
+- `Settled`: every launch comes to run, or its run has ended.
+- `QuestionsEnd`: every question is answered, or its run has ended, even if the
+  run's reply never comes.
+
+## Configurations
+
+`original-path` is the design. The other `original-path-*` rows start from other
+programs or from damaged cache folders, or add changes during a question,
+process ends with reused numbers, changed libraries, a run that never replies, or
+a program that is named like another program's record.
+`as-built-*` keep the behavior before the change: the sibling is missing, the
+paths name the twin, a changed library is the host's, and a second run replaces a
+twin in use. No chain of twins was possible before: `as-built-no-chain` shows it,
+and `as-built-no-self-check` shows which check prevents it.
+
+`links-beside-twin` puts links to the original's files beside the twin. It finds
+the sibling of a single program, but `-paths` shows the wrong path answers and
+`-same-bytes` shows the other program's sibling.
+
+Each other configuration removes one safeguard:
+
+| Configuration | Removed | Shown |
+| --- | --- | --- |
+| `string-only` | The loader's file entry is put back | wrong path |
+| `after-loader` | Strings are put back before the loader reads them | wrong path |
+| `original-per-twin` | The original belongs to the launch, not the twin | wrong path |
+| `no-handoff` | The helper's exec is matched with its launch | wrong path |
+| `helper-unchecked` | The helper must exec exactly the prepared program | bytes and name differ |
+| `no-room` | The exec string has room for the original | wrong path |
+| `kernel-answers` | Umbra answers for the running file | wrong path |
+| `kernel-from-string` | The answer follows a rename | wrong path |
+| `held-name-unchecked` | After its name is read, the held file is checked for removal | wrong path |
+| `name-checked-not-file` | The check looks at the file, not at whether the name exists | wrong path |
+| `run-not-asked` | The run is asked whether it still sees the file | wrong path |
+| `run-asked-first` | The kernel refuses a bad question before the run is asked | needless end |
+| `answer-for-the-process-at-entry` | The answer is for the process that has the number at the return | wrong path |
+| `gone-after-a-move` | "No such file" needs a process that still runs the program | wrong path |
+| `answers-from-main` | Questions before `main` are answered too | wrong path |
+| `reply-without-deadline` | The wait for the run's reply has an end | wait without end |
+| `forked-child-forgets` | A forked child keeps the record | wrong path |
+| `record-before-exec` | A failed exec leaves the record alone | wrong path |
+| `missing-entry-silent` | A missing startup entry ends the run | wrong path |
+| `two-looks-at-the-name` | One open file is hashed, copied and named | bytes and name differ |
+| `file-held-after-end` | The held file is closed when its process ends | file still held |
+| `library-not-asked` | The run is asked about a library before it loads | wrong library |
+| `library-asked-only-later` | It is also asked before `main` | wrong library |
+| `library-skipped-by-prefix` | Links and `..` are followed before a system library is skipped | wrong library |
+| `records-beside-programs` | Records are kept where no program can have their name | replacement |
+| `publishes-over` | Publishing only takes a free name | replacement |
+| `other-bytes-over` | Other bytes under the name are kept | replacement |
+| `other-bytes-refused` | A second folder is used for them | needless end |
+| `loser-waits` | No launch waits for another launch's record | wait without end |
+
+## Not modelled
+
+- Resource folders use the same lookup as the sibling.
+- The order of loaded images and the path of a mapped region are single answers.
+- Calls by several threads at once. Each has its own stopped call and its own answer.
+- One outside change or one change by the run to the original, not both together.
+- An initializer that reads another file the run changed before the program starts.
+- A launch and a question go on by themselves; no other fairness is assumed.
