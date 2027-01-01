@@ -7967,6 +7967,55 @@ pub(super) mod routed {
         assert_eq!(found, ["vCont;S1e:9", "vCont;S1f:a", "c"]);
         eprintln!("\nrouted: routed_park_loan_kept_order verified");
     }
+    /// The send of a kept signal finds no such thread. If the process does not list it any more,
+    /// it has ended, and its signal with it. If it is still listed, it only could not be read.
+    #[test]
+    fn routed_park_loan_kept_gone() {
+        const PROC_PIDLISTTHREADIDS: i32 = 28;
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut ids = [0u64; 8];
+        let size = std::mem::size_of_val(&ids) as i32;
+        // SAFETY: a writable array and its own size.
+        let n = unsafe {
+            libc::proc_pidinfo(pid, PROC_PIDLISTTHREADIDS, 0, ids.as_mut_ptr().cast(), size)
+        };
+        let mut found = Vec::new();
+        for id in [ids[0], u64::MAX >> 1] {
+            peer_case(|b, p| {
+                let pc = readable_wait(b);
+                let at = Stands::default();
+                at.lock().unwrap().insert(id, standing(pc + 4, 0x9000));
+                let s = &mut b.sessions[0];
+                s.parked.clear();
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.loan = Some(tid(8, 1));
+                let replies = stands(p, "m8", &at);
+                b.stop(0, format!("T1ethread:{id:x};"), false).unwrap();
+                let s = &mut b.sessions[0];
+                // The thread list is read from this process, and the other facts from the child.
+                own_memory(s);
+                s.news.routed = false;
+                s.id.0.native_id = pid as u64;
+                s.loan = None;
+                s.stopped = true;
+                let end = s.continue_run().map_err(|e| e.to_string());
+                s.rsp.test_close();
+                let last = replies.join().unwrap().pop().unwrap();
+                found.push(end.err().unwrap_or(last));
+            });
+        }
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(n >= 8 && ids[0] != 0);
+        let (read, ended) = (&found[0], &found[1]);
+        assert!(read.contains("could not be read"), "{found:?}");
+        assert_eq!(ended, "c");
+        eprintln!("\nrouted: routed_park_loan_kept_gone verified");
+    }
     /// The CPU time of waiting thread 7 rose when its child ended, and no stop has shown the
     /// child's signal. A call is made in its place only if thread 7 must have taken it. If the
     /// thread blocks SIGCHLD, the rise was a wake. If a SIGUSR1 that it blocks became pending on
