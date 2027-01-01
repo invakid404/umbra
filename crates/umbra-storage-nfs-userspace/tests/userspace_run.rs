@@ -1368,7 +1368,7 @@ fn launch_seeded(
                 routed_mapping::outside(leading[0], Path::new(leading[1]));
                 routed_mapping::synced(leading[0], host, port, &state, &workspace);
             };
-            if leading[0].starts_with("many_") {
+            if matches!(leading[0], "many_moves" | "many_reads" | "many_stores") {
                 use std::os::unix::process::CommandExt;
                 let limit = libc::rlimit {
                     rlim_cur: routed_mapping::FEW_FILES,

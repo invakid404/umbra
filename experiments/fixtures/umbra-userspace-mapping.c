@@ -822,7 +822,7 @@ static int run(void) {
     }
     /* More files than umbra may have open, one at a time, while one mapping lives on.
      * Private reads of new files, shared stores to new files, first changes of host files. */
-    if (!strncmp(name, "many_", 5)) {
+    if (IS("many_moves") || IS("many_reads") || IS("many_stores")) {
         char path[1100];
         fd = opened(seed, O_RDWR);
         want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
@@ -887,6 +887,13 @@ static int run(void) {
                     want("address 1", mapped((void *)1, PAGE, prot, f | MAP_FIXED, fd, 0), 22);
                 }
         want("shared store right", mapped(0, PAGE, 6, MAP_SHARED, fd, 0), 13);
+        /* A flag that is not valid, or the missing store right, with a flag for code. */
+        static const int high[] = {0x20000, 0x80000};
+        for (unsigned i = 0; i < 2; i++) {
+            want("private, flag 4", mapped(0, PAGE, 5, MAP_PRIVATE | 4 | high[i], fd, 0), 22);
+            want("shared, flag 4", mapped(0, PAGE, 6, MAP_SHARED | 4 | high[i], fd, 0), 22);
+        }
+        want("the store right first", mapped(0, PAGE, 6, MAP_SHARED | 0x20000, fd, 0), 13);
         return 0;
     }
     if (IS("port_names")) {

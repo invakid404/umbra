@@ -267,6 +267,8 @@ fn check(case: &str) {
             "parked_wait" => "child ended inside a loan",
             "second_thread" => "held inside a loan",
             "private_outside" => "changed inside a loan",
+            "many_threads" => "many_threads has the slot in use",
+            "port_names" => "port_names has the slot in use",
             _ => "",
         };
         assert!(run.stderr.contains(order), "the order {case} is about");
