@@ -3075,7 +3075,7 @@ impl Supervisor {
     /// One step of a program's `mmap` or `msync` of a routed file.
     ///
     /// The kernel answers the call itself, on a local file that Umbra lends. From the loan
-    /// to the report the platform runs only this thread of the program.
+    /// to the report only this thread runs the program's code, and the others' signals wait.
     fn map_routed(
         &mut self,
         thread: ThreadId,

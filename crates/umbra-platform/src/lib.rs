@@ -104,7 +104,8 @@ pub enum MapRequest {
         /// The file.
         file: MappedFile,
     },
-    /// Which of these files does the range show? Only the thread runs until `End`.
+    /// Which of these files does the range show? Until `End` no other thread runs the
+    /// program's code in its process.
     /// Answers three words for each range found: the file's position in the list, and
     /// the first and last-plus-one byte of the file.
     Shown {

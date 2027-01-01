@@ -1222,16 +1222,16 @@ name from the run without copying the file or changing the host.
 Each case prints `routed: host_map_<case> verified` only after its checks.
 
 `routed_mapping_*` compiles `umbra-userspace-mapping.c` unless
-`UMBRA_MAPPING_PATH` names it. Each of its 68 cases must first pass natively.
-Then 62 must complete under Umbra. If such a run stored the case's result file, its stored size and
+`UMBRA_MAPPING_PATH` names it. Each of its 70 cases must first pass natively.
+Then 64 must complete under Umbra. If such a run stored the case's result file, its stored size and
 the first 128 bytes of each page must match the native file. If it stored none, the native bytes must
 be the untouched ones. In `outside_after` the one byte that was
 changed outside after the run's first change must be the run's own instead. Six cases expect a named stop: three at a memory fault (#684),
 `several_names` (#685), `no_room`, and `script_marker`, which starts a file the run changed. For three
 sync cases the store is read while the program waits after the sync. `no_room` gives
 the run a volume of 8 MiB, and `many_moves`, `many_reads` and `many_stores` map 280 files under a soft limit of 256. In
-`private_outside`, `parked_wait` and `second_thread` the program's first process holds the one that maps
-between the loan and its `mmap`, and the case fails if that did not happen. `many_threads` and
+`private_outside`, `parked_wait`, `second_thread`, `signal_in_loan` and `signal_ends_in_loan` the program's
+first process holds the one that maps between the loan and its `mmap`, and the case fails if that did not happen. `many_threads` and
 `port_names` fail if the program does not say that the port slot was in use. What a run prints is
 read while the test waits for it, and is part of each failure.
 

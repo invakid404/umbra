@@ -553,16 +553,22 @@ The M1 mechanisms named in the tracker spec are all present:
    reports. The port gets the first free slot of the program's port table from slot 0x7a
    on; a slot in use, under any generation, is passed over. Between the loan and the
    last report only that thread runs the program's code and it takes no signal, so no
-   other thread sees the number. One step is allowed beside it: a thread in a parked
-   wait that took a signal is taken to the start of its handler, and the handler goes on
-   after the report. If no number is free the library raises
+   other thread sees the number. Signals of the others wait for the report. A thread in a
+   parked wait that took an ordinary signal gets one step beside the loan, to the start of
+   its handler, and the handler goes on after the report. On any other thread a caught
+   `SIGCHLD` is owed, and `SIGPIPE`, `SIGTERM`, `SIGUSR1`, `SIGUSR2` and `SIGALRM` are kept.
+   After the last report each kept signal is sent to its thread again, in the order of the
+   stops. That thread runs alone to the start of its handler, or the signal ends the
+   process, before any thread runs on. If no number is free the library raises
    its soft limit for that one call. At the hard limit the provider maps the file and
    places the range with `mach_vm_remap`; an executable form is refused there, naming its
    protection, its flags and the descriptor limit, except one that the kernel answers with
    `EINVAL` or `EACCES` whatever code the program may run. Umbra learns that from the same
    form with read for execute and without the flags 0x20000 and 0x80000. This was compared
    with the kernel for every set of three other flags, each with none, one and both of these
-   two. A form that the kernel answers with `EPERM` is refused by name too. The report can ask for the mapping once more: if the run changed
+   two, and for program files without a signature. Other forms are refused by name, whatever the
+   kernel's answer: `EPERM` there, and with a signed program file also `EACCES`, `ENOMEM`,
+   `EINVAL` or a mapping. The report can ask for the mapping once more: if the run changed
    the file after the host file was lent for a private mapping, the library drops that
    mapping and maps the run's copy before the call returns.
    If the local volume has no room for the copy of a changed file, or for a new entry, a
@@ -1310,6 +1316,8 @@ taken `SIGCHLD`, no such interrupt is sent, because that stop serves as well.
 A thread that stops with a signal inside another thread's window can stand at an
 armed entry. That is not a call of its own: only the window's thread goes on, and a
 handler's call stays owed, unless it is a `SIGCHLD` handler that can run beside the call.
+While another thread maps a lent file it stays owed too, also with no return pending, until
+after the last report and after the ordinary signals that were kept until then.
 
 Before a named child finishes, a `SIGCHLD` on a parked thread or at a return gate
 can report another child. For a caught action the backend finishes any open

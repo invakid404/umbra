@@ -212,7 +212,8 @@
         "continue_absorbed"
       ],
       "crates/umbra-platform-macos/src/native/park.rs": [
-        "owe"
+        "owe",
+        "keep_signal"
       ]
     },
     "GivesKept": {
@@ -220,7 +221,9 @@
         "continue_run"
       ],
       "crates/umbra-platform-macos/src/native/park.rs": [
-        "send_stopped"
+        "give_kept",
+        "kept_given",
+        "send_now"
       ]
     }
   }

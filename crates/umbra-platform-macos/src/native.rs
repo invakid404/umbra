@@ -2188,6 +2188,11 @@ impl Session {
             self.stopped = false;
             return self.go(&format!("vCont;c:{:x}", thread.0.native_id));
         }
+        if let Some(packet) = self.give_kept()? {
+            self.returned_syscall = None;
+            self.stopped = false;
+            return self.go(&packet);
+        }
         if self.call_goes_on() {
             return self.continue_absorbed();
         }
@@ -6532,6 +6537,9 @@ impl MacosTraceBackend {
                 }
             }
         }
+        if self.sessions[index].kept_given(thread, signal, &regs)? {
+            return self.sessions[index].continue_absorbed();
+        }
         if self.routed_group && signal == libc::SIGTRAP && self.sessions[index].at_sigwait(pc) {
             return self.sessions[index].sigwait_comes(thread, regs);
         }
@@ -6616,9 +6624,10 @@ impl MacosTraceBackend {
                 s.stopped = false;
                 return s.go(&packet);
             }
-            // While a file is lent no handler may begin. The call is made after the report.
+            // While a file is lent no handler may begin. The call is made after the report, and
+            // after the signals that were kept until then.
             if self.routed_group
-                && s.loan.is_some()
+                && (s.loan.is_some() || s.gives_kept())
                 && !s.torn_down
                 && !s.parked.contains_key(&thread)
             {
@@ -6712,6 +6721,9 @@ impl MacosTraceBackend {
                     }
                 }
             } else if self.routed_group && held && open && !s.pending.contains_key(&thread) {
+                if s.gives_kept() {
+                    return s.keep_signal(thread, signal, &regs);
+                }
                 return s.signal_parked(thread, signal, &regs);
             }
         }
@@ -6781,7 +6793,7 @@ impl MacosTraceBackend {
                 .any(|p| matches!(p.kind, ReturnKind::Exec { .. }))
             {
                 Some("signal-exec-transition")
-            } else if s.loan.is_some() || !s.pending.is_empty() && !gate_child {
+            } else if s.loan == Some(thread) || !s.pending.is_empty() && !gate_child {
                 Some("signal-during-return-window")
             } else if (s.breaks.contains_key(&pc) && !forward_child && !asked)
                 || !s.entry.is_empty()
@@ -6801,6 +6813,10 @@ impl MacosTraceBackend {
                 return Err(unsupported(format!(
                     "{reason}: signal={signal} stop={reply}"
                 )));
+            }
+            if s.loan.is_some() || s.gives_kept() {
+                // While a file is lent no handler may begin, as for a SIGCHLD above.
+                return s.keep_signal(thread, signal, &regs);
             }
             if let Some(guard) = guard {
                 let p = &s.pending[&thread];
@@ -11084,7 +11100,9 @@ mod tests {
             .unwrap();
         let (_, over) = sigwait.split_once("if began.over {").unwrap();
         assert!(over.contains("None => s.continue_absorbed(),"));
-        for path in [sigwait, over, step] {
+        // The step that gives a kept signal ends as a handler's first step does.
+        let (step, kept) = step.split_once(".kept_given(").unwrap();
+        for path in [sigwait, over, step, kept] {
             assert_eq!(path.matches("continue_absorbed()").count(), 1);
         }
         let (window, notification) = notification
@@ -11094,7 +11112,7 @@ mod tests {
         // A notification is absorbed in three places: for a thread without a parked wait
         // while a file is lent, for a sibling while the window's owner runs a handler, and
         // for a parked wait of another child.
-        let (window, lent) = window.split_once("&& s.loan.is_some()").unwrap();
+        let (window, lent) = window.split_once("&& (s.loan.is_some()").unwrap();
         assert_eq!(window.matches("continue_absorbed()").count(), 0);
         assert_eq!(lent.matches("continue_absorbed()").count(), 1);
         assert!(lent.contains("s.owe(thread)?;"));
@@ -11120,8 +11138,8 @@ mod tests {
         assert_eq!(exec.matches("continue_absorbed()").count(), 1);
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            12,
-            "a sigwait that is over, a finished step, a lent file, a handler's sibling, other notifications, a call beside an open one, gate, parked \
+            13,
+            "a sigwait that is over, a finished step, a kept signal's step, a lent file, a handler's sibling, other notifications, a call beside an open one, gate, parked \
              owner, a waiting call, a waiting exec and other stops must resume through \
              `continue_absorbed`, which keeps an open window's freeze"
         );
