@@ -2180,6 +2180,8 @@ jobs:
             grep -Fq "test $name ... " "$proof"
             test "$(grep -Fxc "routed: $case verified" "$proof")" -eq 1
           done
+          grep -Fq "test slate_c13_04_shared_mapping ... " "$proof"
+          test "$(grep -Fxc "C13-04 qualified; C13-06 paired control=false" "$proof")" -eq 1
           for case in git absolute relative created parent_exec chain_link missing file no_search \
               dup_before dup_after close_before close_after valid_orders_dup_first valid_orders_close_first \
               parent_renamed chain_bad_fd chain_reset relative_stat relative_reopen warm_base \
@@ -2252,13 +2254,14 @@ jobs:
           done
           # Mappings of routed files (#613). The last three end at the child's fault (#684).
           for case in both_types directory directory_changed exec extra_bits_private \
-              extra_bits_refused fixed_private fixed_shared flag_bits fork_then_write fsync_other \
-              full_private_read full_shared_read hard_limit length locale many_threads move_holders msync_flags \
+              extra_bits_refused failed_map fixed_private fixed_shared flag_bits fork_then_write fsync_other \
+              full_private_read full_shared_read hard_limit hard_limit_invalid length locale \
+              many_moves many_reads many_stores many_threads move_holders msync_flags \
               msync_page msync_reader no_room outside_after outside_before outside_unchanged \
               parked_wait port_names \
-              private_final private_fork private_hint private_none_raised private_read \
+              private_final private_fork private_hint private_none_raised private_outside private_read \
               private_rights_ro private_rights_rw raise_denied raise_exit ranges read_changed \
-              read_new read_then_write same_page_store_first same_page_write_first script_marker \
+              read_new read_then_write refused_invalid same_page_store_first same_page_write_first script_marker \
               second_thread several_names shared_hint shared_rights_ro shared_rights_rw shared_two store_exit \
               truncating_open unaligned_private unaligned_shared unmap_then_write write_only \
               zero_private zero_shared; do
@@ -2287,8 +2290,8 @@ jobs:
             grep -Fxq "routed: $case verified" "$proof"
           done
           for case in routed_getlk_reports_unlocked routed_getpath_returns_logical_name \
-              routed_private_readonly_mapping routed_shared_mapping_ends_run \
-              routed_writable_mapping_ends_run routed_dup_shares_position \
+              routed_private_readonly_mapping routed_shared_mapping \
+              routed_writable_mapping routed_dup_shares_position \
               routed_dup2_replaces_descriptor routed_dup2_redirects_stdout; do
             grep -Fq "test $case ... " "$proof"
           done

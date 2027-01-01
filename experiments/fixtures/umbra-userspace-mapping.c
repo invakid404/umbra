@@ -3,9 +3,10 @@
  *
  * Every expected value is native behaviour, and the test runs each case without
  * umbra first. The seed is three pages of 'a', 'b' and 'c' and 100 bytes of 'd'.
- * Orders between processes are forced by a byte on a pipe, and between threads by
- * a shared variable.
+ * Orders between processes are forced by a byte on a pipe or by a hold, and between
+ * threads by an atomic variable or a lock.
  */
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -13,10 +14,13 @@
 #include <mach/mach.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/proc.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -69,16 +73,23 @@ static void put(int fd, const char *two, off_t offset) { want("pwrite", pwrite(f
 static int code(int r) { return r ? errno : 0; }
 
 /* A second thread that looks for a descriptor nobody opened, all the time. */
-static struct { int first; volatile int on, stop; volatile long rounds, seen; } watch;
+static struct { int first; atomic_int on, stop, over; atomic_long rounds, seen; uint64_t id, maps; } *watch;
 static void *watches(void *unused) {
     (void)unused;
-    while (!watch.stop) {
-        for (int n = watch.first; n < watch.first + 8; n++)
-            if (fcntl(n, F_GETFD) != -1) watch.seen++;
-        watch.rounds++;
-        watch.on = 1;
+    pthread_threadid_np(0, &watch->id);
+    while (!watch->stop) {
+        for (int n = watch->first; n < watch->first + 8; n++)
+            if (fcntl(n, F_GETFD) != -1) watch->seen++;
+        watch->rounds++;
+        watch->on = 1;
     }
     return 0;
+}
+/* Memory that a fork shares. */
+static void *common(void) {
+    void *p = mmap(0, PAGE, 3, MAP_ANON | MAP_SHARED, -1, 0);
+    must("shared memory", p != MAP_FAILED);
+    return p;
 }
 
 static int up[2], down[2];
@@ -94,6 +105,102 @@ static int ended(pid_t p) {
     int st = 0;
     must("waitpid", waitpid(p, &st, 0) == p);
     return st;
+}
+
+/* Only under umbra: this process stops its child exactly between the loan of a file and
+ * the child's mapping. The lent file is a Mach port in the child, in slot 0x7a while that
+ * is free. The port is there before the child runs on, so a hold that is taken then and
+ * still sees the port has the child before its `mmap`. */
+#define LENT 0x7a03
+static int routed(void) { return getenv("UMBRA_MAPPING_ROUTED") != 0; }
+static task_t held;
+struct right {
+    mach_msg_header_t head;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t right;
+    mach_msg_trailer_t trailer;
+};
+/* Fork the program that maps, in which this answers 0. It sends its own task right here:
+ * a program may not ask for it by process number. */
+static pid_t mapper(void) {
+    const mach_port_t me = mach_task_self();
+    mach_port_t port, old;
+    struct right m = {0};
+    int sent[2];
+    must("pipe", !pipe(sent));
+    must("port", !mach_port_allocate(me, MACH_PORT_RIGHT_RECEIVE, &port));
+    must("send right", !mach_port_insert_right(me, port, port, MACH_MSG_TYPE_MAKE_SEND));
+    must("bootstrap port", !task_get_special_port(me, TASK_BOOTSTRAP_PORT, &old));
+    must("bootstrap port", !task_set_special_port(me, TASK_BOOTSTRAP_PORT, port));
+    pid_t p = forked();
+    if (!p) {
+        must("the way back", !task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &port));
+        m.head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
+        m.head.msgh_size = offsetof(struct right, trailer);
+        m.head.msgh_remote_port = port;
+        m.body.msgh_descriptor_count = 1;
+        m.right.name = mach_task_self();
+        m.right.disposition = MACH_MSG_TYPE_COPY_SEND;
+        m.right.type = MACH_MSG_PORT_DESCRIPTOR;
+        must("send", !mach_msg(&m.head, MACH_SEND_MSG, m.head.msgh_size, 0, 0, 0, 0));
+        tell(sent[1]);
+        return 0;
+    }
+    must("bootstrap port again", !task_set_special_port(me, TASK_BOOTSTRAP_PORT, old));
+    close(sent[1]);
+    hear(sent[0]);
+    must("receive", !mach_msg(&m.head, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof m, port, 0, 0));
+    held = m.right.name;
+    return p;
+}
+static void release(void) { must("release", !task_resume(held)); }
+static int holds_of(void) {
+    struct task_basic_info_64 info;
+    mach_msg_type_number_t n = TASK_BASIC_INFO_64_COUNT;
+    must("the program that maps lives", !task_info(held, TASK_BASIC_INFO_64, (task_info_t)&info, &n));
+    return info.suspend_count;
+}
+static void hold_in_loan(void) {
+    for (;;) {
+        mach_port_type_t type;
+        while (mach_port_type(held, LENT, &type)) holds_of();
+        must("hold", !task_suspend(held));
+        /* More holds than this one are umbra's stop, in which it answers the loan. */
+        while (holds_of() > 1) {}
+        if (!mach_port_type(held, LENT, &type)) return;
+        release();
+    }
+}
+/* A thread of the held process, by its number. */
+static thread_act_t thread_of(task_t task, uint64_t id) {
+    thread_act_array_t all;
+    mach_msg_type_number_t count, n;
+    must("threads", !task_threads(task, &all, &count));
+    for (unsigned i = 0; i < count; i++) {
+        thread_identifier_info_data_t info;
+        n = THREAD_IDENTIFIER_INFO_COUNT;
+        if (!thread_info(all[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&info, &n) && info.thread_id == id)
+            return all[i];
+    }
+    must("thread by number", 0);
+    return 0;
+}
+static struct thread_basic_info basics(thread_act_t t) {
+    struct thread_basic_info info;
+    mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    must("thread state", !thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&info, &n));
+    return info;
+}
+/* Does the thread stand in `wait4`: asleep in the kernel, or stopped at its entry? */
+static int stands_in_wait(thread_act_t t) {
+    arm_thread_state64_t regs;
+    mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+    struct thread_basic_info info = basics(t);
+    Dl_info where;
+    must("registers", !thread_get_state(t, ARM_THREAD_STATE64, (thread_state_t)&regs, &n));
+    return (info.run_state == TH_STATE_WAITING || info.suspend_count > 0) &&
+           dladdr((void *)arm_thread_state64_get_pc(regs), &where) && where.dli_sname &&
+           strstr(where.dli_sname, "wait4");
 }
 
 static int signal_of(int status) { return WIFSIGNALED(status) ? WTERMSIG(status) : 0; }
@@ -140,13 +247,14 @@ static int holds(const struct stat *s, unsigned long long where) {
     }
 }
 
-static volatile int handled;
+static atomic_int handled;
 static void count(int s) { (void)s; handled++; }
-static struct { pid_t child, got; int status; volatile int on; } waiter;
+static struct waiter { pid_t child, got; int status; uint64_t id; atomic_int on, over; } *waiter;
 static void *waits(void *v) {
     (void)v;
-    waiter.on = 1;
-    waiter.got = waitpid(waiter.child, &waiter.status, 0);
+    pthread_threadid_np(0, &waiter->id);
+    waiter->on = 1;
+    waiter->got = waitpid(waiter->child, &waiter->status, 0);
     return 0;
 }
 
@@ -366,11 +474,17 @@ static int run(void) {
         return 0;
     }
     if (IS("read_changed") || IS("read_new")) {
-        two = opened(seed, O_RDWR);
+        /* `read_new` maps a file that this program made. */
+        const char *file = IS("read_new") ? other : seed;
+        two = opened(file, IS("read_new") ? O_RDWR | O_CREAT | O_EXCL : O_RDWR);
+        if (IS("read_new")) {
+            put(two, "bb", PAGE);
+            put(two, "dd", SIZE - 2);
+        }
         put(two, "12", 0);
         if (IS("read_changed")) put(two, "34", PAGE);
         put(two, "56", 2 * PAGE);
-        fd = opened(seed, O_RDONLY);
+        fd = opened(file, O_RDONLY);
         want("mmap", mapped(0, SIZE, 1, MAP_SHARED, fd, 0), 0);
         want("page 0", map[0], '1');
         want("page 1", map[PAGE], IS("read_changed") ? '3' : 'b');
@@ -591,43 +705,188 @@ static int run(void) {
         pthread_t t;
         must("handler", !sigaction(SIGCHLD, &a, 0));
         fd = opened(seed, O_RDWR);
-        if (!(waiter.child = forked())) { hear(down[0]); _exit(7); }
+        /* The child ends while this process has a loan open and the wait is parked. */
+        int ends[2];
+        waiter = common();
+        must("pipe", !pipe(ends));
+        if (routed() && (p = mapper())) {
+            hold_in_loan();
+            while (waiter->on < 2) {
+                release();
+                hold_in_loan();
+            }
+            want("the wait is parked", stands_in_wait(thread_of(held, waiter->id)), 1);
+            tell(ends[1]);
+            struct proc_bsdinfo info;
+            while (proc_pidinfo(waiter->child, PROC_PIDTBSDINFO, 1, &info, sizeof info) > 0 &&
+                   info.pbi_status != SZOMB) {}
+            SAY("parked_wait child ended inside a loan\n");
+            waiter->over = 1;
+            release();
+            want("the program that maps", exit_of(ended(p)), 0);
+            return 0;
+        }
+        handled = 0;
+        if (!(p = forked())) { hear(ends[0]); _exit(7); }
+        waiter->child = p;
         must("thread", !pthread_create(&t, 0, waits, 0));
-        while (!waiter.on) {}
-        for (int i = 0; i < 60; i++) {
+        while (!waiter->on) {}
+        while (!stands_in_wait(thread_of(mach_task_self(), waiter->id))) {}
+        waiter->on = 2;
+        for (int i = 0; i < 60 || (routed() && !waiter->over); i++) {
             want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
             map[0] = 'A' + i % 26;
             want("munmap", munmap(map, SIZE), 0);
-            if (i == 30) tell(down[1]);
+            if (i == 30 && !routed()) tell(ends[1]);
         }
+        put(fd, "ZZ", 0);
         must("join", !pthread_join(t, 0));
-        want("the wait's child", waiter.got, waiter.child);
-        want("its status", WEXITSTATUS(waiter.status), 7);
+        want("the wait's child", waiter->got, waiter->child);
+        want("its status", WEXITSTATUS(waiter->status), 7);
         want("handler calls", handled, 1);
         return 0;
     }
     if (IS("second_thread")) {
         pthread_t t;
         fd = opened(seed, O_RDWR);
-        /* The lowest free number: a file that is lent to map gets it for a moment. */
         int spare[2];
+        watch = common();
+        /* The first process keeps the mapping thread inside a loan and lets the program run:
+         * the other thread, which never waits for anything, must be held by umbra then. */
+        if (routed() && (p = mapper())) {
+            do hold_in_loan();
+            while (!watch->on && (release(), 1));
+            thread_act_t maps = thread_of(held, watch->maps), looks = thread_of(held, watch->id);
+            must("keep the mapping thread", !thread_suspend(maps));
+            long before = watch->rounds;
+            release();
+            while (!basics(looks).suspend_count) want("rounds inside a loan", watch->rounds, before);
+            want("rounds inside a loan", watch->rounds, before);
+            SAY("second_thread held inside a loan\n");
+            watch->over = 1;
+            must("let it map", !thread_resume(maps));
+            want("the program that maps", exit_of(ended(p)), 0);
+            return 0;
+        }
+        /* The lowest free number: a file that is lent to map gets it for a moment. */
         must("pipe", !pipe(spare));
-        watch.first = spare[0];
+        watch->first = spare[0];
         close(spare[0]);
         close(spare[1]);
+        pthread_threadid_np(0, &watch->maps);
         must("thread", !pthread_create(&t, 0, watches, 0));
-        while (!watch.on) {}
-        for (int i = 0; i < 60; i++) {
+        while (!watch->on) {}
+        for (int i = 0; i < 60 || (routed() && !watch->over); i++) {
             want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
             map[0] = 'A' + i % 26;
             want("msync", code(msync(map, PAGE, MS_SYNC)), 0);
             want("munmap", munmap(map, SIZE), 0);
-            long before = watch.rounds;
-            while (watch.rounds < before + 2) {}
+            long before = watch->rounds;
+            while (watch->rounds < before + 2) {}
         }
-        watch.stop = 1;
+        put(fd, "ZZ", 0);
+        watch->stop = 1;
         must("join", !pthread_join(t, 0));
-        want("numbers the second thread saw", watch.seen, 0);
+        want("numbers the second thread saw", watch->seen, 0);
+        return 0;
+    }
+    if (IS("private_outside")) {
+        /* Between the loan and the mapping, this run changes the file first and another
+         * program changes the host file then. The mapping must be the run's file. */
+        atomic_int *over = common();
+        fd = opened(seed, O_RDONLY);
+        if (!routed()) {
+            put(opened(seed, O_RDWR), "12", 0);
+            want("mmap", mapped(0, SIZE, 1, MAP_PRIVATE, fd, 0), 0);
+        } else {
+            if ((p = mapper())) {
+                hold_in_loan();
+                put(opened(seed, O_RDWR), "12", 0);
+                tell(1);
+                hear(0);
+                SAY("private_outside changed inside a loan\n");
+                *over = 1;
+                release();
+                want("the program that maps", exit_of(ended(p)), 0);
+                return 0;
+            }
+            for (;;) {
+                want("mmap", mapped(0, SIZE, 1, MAP_PRIVATE, fd, 0), 0);
+                if (*over) break;
+                want("munmap", munmap(map, SIZE), 0);
+            }
+        }
+        want("page 1, which the run never changed", map[PAGE], 'b');
+        want("page 0", map[0], '1');
+        return 0;
+    }
+    /* More files than umbra may have open, one at a time, while one mapping lives on.
+     * Private reads of new files, shared stores to new files, first changes of host files. */
+    if (!strncmp(name, "many_", 5)) {
+        char path[1100];
+        fd = opened(seed, O_RDWR);
+        want("mmap", mapped(0, SIZE, 3, MAP_SHARED, fd, 0), 0);
+        m = map;
+        m[0] = 'K';
+        for (int i = 0; i < 280; i++) {
+            char byte = 'A' + i % 26;
+            snprintf(path, sizeof path, "%s.%d", seed, i);
+            two = opened(path, IS("many_moves") ? O_RDONLY : O_RDWR | O_CREAT);
+            if (!IS("many_moves")) want("write", write(two, &byte, 1), 1);
+            int errors = mapped(0, 1, IS("many_stores") ? 3 : 1, IS("many_reads") ? MAP_PRIVATE : MAP_SHARED, two, 0);
+            want("mmap of the next file", errors, 0);
+            want("its byte", map[0], IS("many_moves") ? 'h' : byte);
+            if (IS("many_stores")) map[0] = 's';
+            if (IS("many_moves")) {
+                int w = opened(path, O_RDWR);
+                want("first change", pwrite(w, &byte, 1, 0), 1);
+                want("the change in the mapping", map[0], byte);
+                close(w);
+            }
+            want("munmap", munmap(map, 1), 0);
+            close(two);
+        }
+        want("the mapping that lives on", m[0] * 256 + m[PAGE], 'K' * 256 + 'b');
+        return 0;
+    }
+    if (IS("refused_invalid")) {
+        /* A file with two names. Calls that are not valid get the kernel's answer. */
+        fd = opened(seed, O_RDWR);
+        for (int prot = 0; prot < 8; prot++) {
+            want("length 0", mapped(0, 0, prot, MAP_SHARED, fd, 0), 22);
+            want("offset 1", mapped(0, PAGE, prot, MAP_SHARED, fd, 1), 22);
+            want("address 1", mapped((void *)1, PAGE, prot, MAP_SHARED | MAP_FIXED, fd, 0), 22);
+            want("length 0, more flags", mapped(0, 0, prot, MAP_SHARED | 0x20000, fd, 0), 22);
+        }
+        for (int prot = 0; prot < 4; prot++)
+            want("address 0", mapped(0, PAGE, prot, MAP_SHARED | MAP_FIXED, fd, 0), 12);
+        return 0;
+    }
+    if (IS("failed_map")) {
+        /* A call that failed mapped nothing, so a change of this file with two names is an
+         * ordinary one. */
+        fd = opened(seed, O_RDONLY);
+        want("length 0", mapped(0, 0, 1, MAP_SHARED, fd, 0), 22);
+        want("write without the right", mapped(0, PAGE, 3, MAP_SHARED, fd, 0), 13);
+        put(opened(seed, O_RDWR), "12", 0);
+        want("the change", at(fd, 0), '1');
+        return 0;
+    }
+    if (IS("hard_limit_invalid")) {
+        fd = opened(seed, O_RDONLY);
+        two = opened(seed, O_RDWR);
+        put(two, "12", 0);
+        fill(32, 32);
+        static const int more[] = {0, 0x2000, 0x4000, 0x20000, 0x40000, 0x80000};
+        for (int type = MAP_SHARED; type <= MAP_PRIVATE; type++)
+            for (int prot = 4; prot < 6; prot++)
+                for (unsigned i = 0; i < sizeof more / sizeof *more; i++) {
+                    int f = type | more[i];
+                    want("length 0", mapped(0, 0, prot, f, fd, 0), 22);
+                    want("offset 1", mapped(0, PAGE, prot, f, fd, 1), 22);
+                    want("address 1", mapped((void *)1, PAGE, prot, f | MAP_FIXED, fd, 0), 22);
+                }
+        want("shared store right", mapped(0, PAGE, 6, MAP_SHARED, fd, 0), 13);
         return 0;
     }
     if (IS("port_names")) {

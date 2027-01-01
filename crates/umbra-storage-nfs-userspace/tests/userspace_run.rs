@@ -1368,7 +1368,20 @@ fn launch_seeded(
                 routed_mapping::outside(leading[0], Path::new(leading[1]));
                 routed_mapping::synced(leading[0], host, port, &state, &workspace);
             };
-            routed_mapping::acknowledged(command, act)
+            if leading[0].starts_with("many_") {
+                use std::os::unix::process::CommandExt;
+                let limit = libc::rlimit {
+                    rlim_cur: routed_mapping::FEW_FILES,
+                    rlim_max: libc::RLIM_INFINITY,
+                };
+                let lower = move || match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                };
+                // SAFETY: one system call between fork and exec.
+                unsafe { command.pre_exec(lower) };
+            }
+            routed_mapping::acknowledged(command, routed_mapping::waits(leading[0], true), act)
         } else if leading.ends_with(&["handoff"]) {
             routed_startup::observe_handoff(command, &workspace)
         } else {
@@ -6217,12 +6230,12 @@ fn routed_host_map_past() {
 }
 
 #[test]
-fn routed_shared_mapping_ends_run() {
+fn routed_shared_mapping() {
     check_position("mapshared");
 }
 
 #[test]
-fn routed_writable_mapping_ends_run() {
+fn routed_writable_mapping() {
     check_position("mapwrite");
 }
 
@@ -14646,6 +14659,10 @@ fn c13_case(case: usize) {
             std::time::Duration::from_secs(30),
             Some(&watch),
         );
+        eprintln!(
+            "C13-{case:02} {mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(!timeout, "C13 deadline exceeded");
         let mut objects = std::collections::BTreeMap::new();
         let names = ["seed.txt", "c13-report.json", "c13-sentinel.txt"];
@@ -14730,7 +14747,11 @@ fn c13_case(case: usize) {
                 std::time::Duration::from_secs(30),
                 None,
             );
-            assert!(!timed && reopen.status.success(), "writer authority reopen");
+            let text = String::from_utf8_lossy(&reopen.stderr);
+            assert!(
+                !timed && reopen.status.success(),
+                "writer authority reopen: {text}"
+            );
             assert_no_nfs_mount(&host, port, &[&root], "C13 after");
         }
         for (name, bytes) in &objects {

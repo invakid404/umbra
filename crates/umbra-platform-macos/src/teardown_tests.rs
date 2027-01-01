@@ -8936,20 +8936,6 @@ pub(super) mod routed {
 #[test]
 fn mapped_window_owner_only() {
     let (rsp, mut peer) = Rsp::retirement_test_pair();
-    let limit = std::time::Duration::from_secs(5);
-    peer.set_read_timeout(Some(limit)).unwrap();
-    // The next packet. One that a refused resume had sent would come first.
-    let mut sent = move || {
-        let mut bytes = vec![];
-        while !bytes.contains(&b'#') {
-            let mut byte = [0];
-            peer.read_exact(&mut byte).unwrap();
-            bytes.push(byte[0]);
-        }
-        let mut checksum = [0; 2];
-        peer.read_exact(&mut checksum).unwrap();
-        String::from_utf8(bytes).unwrap()
-    };
     let mut session = session(i32::MAX, rsp);
     let (owner, sibling) = (tid(0xa1, 1), tid(0xb2, 1));
     session.thread = owner;
@@ -8961,17 +8947,32 @@ fn mapped_window_owner_only() {
         "vCont;c:a1;c:b2",
         "vCont;C14:b2;c:a1",
         "vCont;S14:b2;c:a1",
+        // One step of one thread, but of another one.
+        "vCont;S14:b2",
+        "vCont;s:b2",
+        "vCont;S14:a11",
     ] {
-        let refusal = session.go(packet).unwrap_err();
+        let Err(refusal) = session.go(packet) else {
+            panic!("{packet} was sent")
+        };
         assert!(refusal.context.contains("another thread would run"));
     }
     assert!(session.window_open() && !session.can_ask());
     session.stopped = true;
     session.returned_syscall = Some(sibling);
     session.continue_run().unwrap();
-    assert_eq!(sent(), "$vCont;c:a1#");
+    session.go("vCont;S14:a1").unwrap();
     session.loan = None;
     session.go("vCont;c").unwrap();
-    assert_eq!(sent(), "$vCont;c#");
     session.done = true;
+    // Everything that was sent, up to the end of the connection.
+    drop(session);
+    let mut sent = String::new();
+    peer.read_to_string(&mut sent).unwrap();
+    let packets: Vec<_> = sent
+        .split('$')
+        .skip(1)
+        .map(|p| p.split('#').next().unwrap())
+        .collect();
+    assert_eq!(packets, ["vCont;c:a1", "vCont;S14:a1", "vCont;c"]);
 }

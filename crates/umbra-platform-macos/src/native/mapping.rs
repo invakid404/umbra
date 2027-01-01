@@ -455,7 +455,7 @@ fn no_room(view: &Path, need: u64, failure: std::io::Error) -> UmbraError {
 
 /// The slow part of a move, while every program runs: a copy of the file, and the file's
 /// pages in memory, so that the comparison under the hold is short.
-fn prepare(host: &File, view: &Path) -> Result<File> {
+fn prepare(host: &File, view: &Path, step: &mut dyn FnMut(&str) -> Result<()>) -> Result<File> {
     unsafe extern "C" {
         fn fclonefileat(fd: i32, dir: i32, name: *const libc::c_char, flags: u32) -> i32;
     }
@@ -498,6 +498,7 @@ fn prepare(host: &File, view: &Path) -> Result<File> {
         // A file that grows meanwhile must not extend the work.
         fits(at)?;
     }
+    step("before the last check")?;
     if first > 0 && !in_memory(host, first as usize)? && size(host)? == first {
         return Err(unsupported(format!(
             "first change of a mapped routed file of {first} bytes: its pages do not stay in \
@@ -579,7 +580,7 @@ fn move_with(
     let host = open(file)?;
     let (_own, object) = object(&host)?;
     let path = Path::new(OsStr::from_bytes(path.as_bytes()));
-    let view = prepare(&host, path)?;
+    let view = prepare(&host, path, step)?;
     step("before the hold")?;
     let mut held = Held(Vec::new());
     for task in tasks {
@@ -747,6 +748,7 @@ mod tests {
                 m.right = mach_msg_port_descriptor_t::new(right, MACH_MSG_TYPE_COPY_SEND);
                 (MACH_SEND_MSG, size, 0, 0)
             }
+            // The sender said that the message is there, so nothing waits.
             None => (
                 MACH_RCV_MSG | MACH_RCV_TIMEOUT,
                 0,
@@ -754,9 +756,9 @@ mod tests {
                 to,
             ),
         };
-        // SAFETY: a live message of the sizes given. The receiver waits at most 10 s.
+        // SAFETY: a live message of the sizes given.
         mach(
-            unsafe { mach_msg(&mut m.head, option, send, receive, from, 10_000, 0) },
+            unsafe { mach_msg(&mut m.head, option, send, receive, from, 0, 0) },
             "message with a right",
         )?;
         Ok(m.right.name)
@@ -808,6 +810,8 @@ mod tests {
                     {
                         libc::_exit(1);
                     }
+                    let sent = 0u8;
+                    libc::write(answer[1], (&raw const sent).cast(), 1);
                     let (len, flags) = (PAGE as usize, libc::MAP_SHARED);
                     let nowhere = std::ptr::null_mut();
                     let at = libc::mmap(nowhere, len, libc::PROT_READ, flags, host.as_raw_fd(), 0);
@@ -830,6 +834,8 @@ mod tests {
             // SAFETY: the two ends this process keeps, each owned once.
             let (ask, answer) =
                 unsafe { (File::from_raw_fd(ask[1]), File::from_raw_fd(answer[0])) };
+            // A byte, or the end of the pipe if the child could not send its right.
+            std::io::Read::read_exact(&mut &answer, &mut [0]).expect("the child's right");
             let task = Arc::new(Task(message(port, None).unwrap(), None, None));
             let program = Self {
                 pid,
@@ -855,6 +861,17 @@ mod tests {
                 assert_eq!(libc::waitpid(self.pid, &mut status, 0), self.pid);
             }
         }
+    }
+
+    /// Every answer the kernel gives for a program that has ended. The last one comes for a
+    /// moment while its port goes: the reply is lost with the port.
+    #[test]
+    fn mapped_ended_program_answers() {
+        assert_eq!(park::hold_answer(0, 2).unwrap(), Some(2));
+        for code in [0x1000_0003, 4, 37, -308] {
+            assert_eq!(park::hold_answer(code, 0).unwrap(), None, "{code}");
+        }
+        assert!(park::hold_answer(5, 0).is_err());
     }
 
     /// A program can end while the move holds it. Its mappings end with it, and the others
@@ -897,10 +914,39 @@ mod tests {
         assert!(failed.is_empty(), "{failed:#?}");
     }
 
+    /// A file that grew while it was copied is checked at its new size before any program is
+    /// held: its pages, and the most that is moved. The refusal names that bound.
+    #[test]
+    fn mapped_growth_before_the_hold() {
+        let pages = "its pages do not stay in memory";
+        for (bytes, now, reason) in [
+            (&b""[..], 64 << 20, pages),
+            (b"host", 64 << 20, pages),
+            (b"host", MOVE_BYTES + 1, "at most 4294967296 bytes"),
+        ] {
+            let files = files(bytes);
+            let view = mapped(&files.view, true).path;
+            let mut steps = Vec::new();
+            let result = move_with(&[], &mapped(&files.host, false), &view, &mut |step| {
+                if step == "before the last check" {
+                    let host = File::options().write(true).open(&files.host).unwrap();
+                    host.set_len(now).unwrap();
+                }
+                steps.push(step.to_owned());
+                Ok(())
+            });
+            assert_eq!(steps, ["before the last check"], "{now}: nobody is held");
+            let refusal = result.err().expect("a refusal").context;
+            assert!(refusal.contains(reason), "{refusal}");
+            assert!(refusal.contains("4294967296 bytes"), "{refusal}");
+        }
+    }
+
     /// A step that comes too late ends the move at that step, and the host file stays.
     #[test]
     fn mapped_move_late() {
         let steps = [
+            "before the last check",
             "before the hold",
             "under the hold",
             "after the copy",
@@ -933,7 +979,7 @@ mod tests {
             let read_only = std::fs::Permissions::from_mode(0o444);
             std::fs::set_permissions(&files.host, read_only).unwrap();
             let host = File::open(&files.host).unwrap();
-            let view = prepare(&host, &files.view).unwrap();
+            let view = prepare(&host, &files.view, &mut |_| Ok(())).unwrap();
             let writable = std::fs::Permissions::from_mode(0o644);
             std::fs::set_permissions(&files.host, writable).unwrap();
             std::fs::write(&files.host, now).unwrap();

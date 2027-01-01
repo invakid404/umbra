@@ -1,8 +1,9 @@
 //! Mappings of routed files (#613).
 //!
 //! Every case first runs without umbra, in a folder of its own, and must pass
-//! there. The run under umbra must then pass too, leave the host file alone, and
-//! leave in the store the bytes the native run left in its file.
+//! there. The run under umbra must leave the host file alone. Then it must pass too, and
+//! leave in the store the bytes the native run left in its file: for each page the first
+//! 128 bytes are compared, and the size. Or it must stop with the reason listed in `check`.
 use super::*;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -18,8 +19,7 @@ fn seed_bytes() -> Vec<u8> {
 }
 
 /// The first bytes of each page of a stored file, and its size.
-fn stored(host: &str, port: u16, run: &Run) -> Option<(u64, Vec<Vec<u8>>)> {
-    let path = shadow_seed(run);
+fn stored(host: &str, port: u16, path: Vec<Vec<u8>>) -> Option<(u64, Vec<Vec<u8>>)> {
     let size = stored_size_through_client(host, port, &path)?;
     let pages = (0..size).step_by(PAGE);
     let read = |at: u64| {
@@ -34,12 +34,25 @@ fn pages(bytes: &[u8]) -> (u64, Vec<Vec<u8>>) {
     (bytes.len() as u64, bytes.chunks(PAGE).map(first).collect())
 }
 
+/// Does the program of this case wait for an act outside?
+pub(super) fn waits(case: &str, routed: bool) -> bool {
+    case.starts_with("outside_")
+        || routed
+            && matches!(
+                case,
+                "msync_reader" | "msync_page" | "fsync_other" | "private_outside"
+            )
+}
+
 /// Run `command` with a socket as its standard input and output. When the program
-/// says so, `act` runs, and then the program is told to go on.
-pub(super) fn acknowledged(mut command: Command, act: impl FnOnce()) -> std::process::Output {
+/// says so, `act` runs, and then the program is told to go on. A byte or the end of the
+/// run decides: a program that should wait and never says so is a failure.
+pub(super) fn acknowledged(
+    mut command: Command,
+    waits: bool,
+    act: impl FnOnce(),
+) -> std::process::Output {
     let (mut here, there) = UnixStream::pair().unwrap();
-    here.set_read_timeout(Some(std::time::Duration::from_secs(60)))
-        .unwrap();
     let child = command
         .stdin(OwnedFd::from(there.try_clone().unwrap()))
         .stdout(OwnedFd::from(there))
@@ -47,19 +60,32 @@ pub(super) fn acknowledged(mut command: Command, act: impl FnOnce()) -> std::pro
         .spawn()
         .unwrap();
     drop(command);
-    let mut said = [0];
     // A run that ends first closes the socket: its own text then says why.
-    if matches!(here.read(&mut said), Ok(1)) {
+    let said = (&here).bytes().next().map(|byte| {
+        byte.expect("the program's word");
         act();
-        let _ = here.write_all(b"x");
-    }
+        here.write_all(b"x")
+    });
     drop(here);
-    child.wait_with_output().unwrap()
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(said.is_some(), waits, "routed: an act outside: {text}");
+    if let Some(told) = said {
+        told.unwrap_or_else(|e| panic!("routed: the program did not go on: {e}: {text}"));
+    }
+    output
+}
+
+/// Umbra's own soft limit in the cases that see more files than it may have open.
+pub(super) const FEW_FILES: u64 = 256;
+
+fn outside_changes(case: &str) -> bool {
+    case.starts_with("outside_") || case == "private_outside"
 }
 
 /// What happens outside while the program waits.
 pub(super) fn outside(case: &str, path: &Path) {
-    if case.starts_with("outside_") {
+    if outside_changes(case) {
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.write_all_at(b"O", PAGE as u64).unwrap();
     }
@@ -88,7 +114,7 @@ pub(super) fn synced(case: &str, host: &str, port: u16, state: &Path, workspace:
         workspace: workspace.to_owned(),
         registry: PathBuf::new(),
     };
-    let (_, pages) = stored(host, port, &run).expect("the stored file");
+    let (_, pages) = stored(host, port, shadow_seed(&run)).expect("the stored file");
     assert_eq!(
         pages[page][0], byte,
         "{case}: the store at the sync's answer"
@@ -129,6 +155,12 @@ impl Drop for SmallDisk {
     }
 }
 
+/// Host files besides the seed.
+fn more_files(case: &str) -> impl Iterator<Item = String> {
+    let count = if case == "many_moves" { 280 } else { 0 };
+    (0..count).map(|i| format!("seed.txt.{i}"))
+}
+
 fn check(case: &str) {
     if declared_probe().is_some() {
         eprintln!("SKIP: UMBRA_MUTATION_PROBE names a mutated binary");
@@ -145,8 +177,11 @@ fn check(case: &str) {
         std::fs::create_dir(&folder).unwrap();
         let folder = folder.canonicalize().unwrap();
         std::fs::write(folder.join("seed.txt"), seed_bytes()).unwrap();
-        if case == "several_names" {
+        if matches!(case, "several_names" | "refused_invalid" | "failed_map") {
             std::fs::hard_link(folder.join("seed.txt"), folder.join("out.txt")).unwrap();
+        }
+        for name in more_files(case) {
+            std::fs::write(folder.join(name), b"h").unwrap();
         }
         folder
     };
@@ -155,10 +190,13 @@ fn check(case: &str) {
     let path = native.join("seed.txt");
     let mut command = Command::new(&binary);
     command.arg(case).arg(&path).arg(native.join("out.txt"));
-    let output = acknowledged(command, || outside(case, &path));
+    let output = acknowledged(command, waits(case, false), || outside(case, &path));
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "routed: native {case}: {text}");
-    let expected = std::fs::read(&path).unwrap();
+    // `read_new` makes its own file.
+    let new = case == "read_new";
+    let result = if new { native.join("out.txt") } else { path };
+    let expected = std::fs::read(&result).unwrap();
 
     let _disk = (case == "no_room").then(|| SmallDisk::at(root));
     let workspace = make("workspace");
@@ -175,20 +213,29 @@ fn check(case: &str) {
     assert_host_write_root_empty(&run);
 
     let mut untouched = seed_bytes();
-    if case.starts_with("outside_") {
+    if outside_changes(case) {
         untouched[PAGE] = b'O';
     }
     assert!(
         std::fs::read(&path).unwrap() == untouched,
         "the host file changed"
     );
+    for name in more_files(case) {
+        let bytes = std::fs::read(workspace.join(&name)).unwrap();
+        assert_eq!(bytes, b"h", "the host file {name}");
+    }
     if case == "no_room" {
         assert!(
             !run.stderr.contains(" 0 free"),
             "the unfinished copy is gone"
         );
     }
-    let left = stored(&host, port, &run);
+    let path = if new {
+        shadow_path(&run)
+    } else {
+        shadow_seed(&run)
+    };
+    let left = stored(&host, port, path);
     let stop = match case {
         "several_names" => Some("the run's copy would change one name only (#685)"),
         "no_room" => Some("no room for Umbra's local copy: 33554432 bytes needed"),
@@ -215,11 +262,25 @@ fn check(case: &str) {
             run.stderr.contains(" finished"),
             "the program ran to its end"
         );
+        // The contested order happened, and not only the calls around it.
+        let order = match case {
+            "parked_wait" => "child ended inside a loan",
+            "second_thread" => "held inside a loan",
+            "private_outside" => "changed inside a loan",
+            _ => "",
+        };
+        assert!(run.stderr.contains(order), "the order {case} is about");
         assert!(journal_records_completion(&run));
         match left {
-            // The run changed the file after an outside change it could not see.
-            Some(left) if case == "outside_after" => assert_eq!(left.1[1][0], b'b'),
-            Some(left) => assert_eq!(left, pages(&expected), "the stored bytes"),
+            Some(left) => {
+                let mut expected = expected;
+                if case == "outside_after" {
+                    // The outside change came after the run's first change, so the run
+                    // never had it.
+                    expected[PAGE] = b'b';
+                }
+                assert_eq!(left, pages(&expected), "the stored bytes");
+            }
             None => assert!(expected == untouched, "the change is not in the store"),
         }
     }
@@ -236,6 +297,7 @@ cases! {
     routed_mapping_exec "exec"
     routed_mapping_extra_bits_private "extra_bits_private"
     routed_mapping_extra_bits_refused "extra_bits_refused"
+    routed_mapping_failed_map "failed_map"
     routed_mapping_fixed_private "fixed_private"
     routed_mapping_fixed_shared "fixed_shared"
     routed_mapping_flag_bits "flag_bits"
@@ -244,10 +306,14 @@ cases! {
     routed_mapping_full_private_read "full_private_read"
     routed_mapping_full_shared_read "full_shared_read"
     routed_mapping_hard_limit "hard_limit"
+    routed_mapping_hard_limit_invalid "hard_limit_invalid"
     routed_mapping_length "length"
     routed_mapping_locale "locale"
     routed_mapping_lower_private "lower_private"
     routed_mapping_lower_shared "lower_shared"
+    routed_mapping_many_moves "many_moves"
+    routed_mapping_many_reads "many_reads"
+    routed_mapping_many_stores "many_stores"
     routed_mapping_many_threads "many_threads"
     routed_mapping_move_holders "move_holders"
     routed_mapping_msync_flags "msync_flags"
@@ -264,6 +330,7 @@ cases! {
     routed_mapping_private_fork "private_fork"
     routed_mapping_private_hint "private_hint"
     routed_mapping_private_none_raised "private_none_raised"
+    routed_mapping_private_outside "private_outside"
     routed_mapping_private_read "private_read"
     routed_mapping_private_rights_ro "private_rights_ro"
     routed_mapping_private_rights_rw "private_rights_rw"
@@ -273,6 +340,7 @@ cases! {
     routed_mapping_read_changed "read_changed"
     routed_mapping_read_new "read_new"
     routed_mapping_read_then_write "read_then_write"
+    routed_mapping_refused_invalid "refused_invalid"
     routed_mapping_same_page_store_first "same_page_store_first"
     routed_mapping_same_page_write_first "same_page_write_first"
     routed_mapping_script_marker "script_marker"
