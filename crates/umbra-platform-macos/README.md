@@ -91,7 +91,8 @@ through `vCont C`, whose availability is checked before attach. A caught one tha
 interrupts a parked wait goes as `vCont S`, one step on its thread. So does one for another
 thread of a routed process while a `SIGCHLD` call is owed and the program has not run since
 the loss, or while a held waiting thread
-still has to be asked for its signals. The stop cause
+still has to be asked for its signals. One that comes while another thread maps a lent file has
+no token: the platform keeps it and gives it as `vCont S` after the last report. The stop cause
 is classified before entry-PC dispatch. A `SignalToken` binds the task, thread,
 exec generation, signal and stop sequence; the supervisor returns it in
 `ResumeMode::Signal`. `signals::Delivery` consumes authority before transport
@@ -548,14 +549,36 @@ The M1 mechanisms named in the tracker spec are all present:
    anything but one or both times, or has another option or a wrong buffer size, ends
    the run and names the call, its descriptor and the reason. An attribute list or a
    time buffer that cannot be read answers `EFAULT`.
-   Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies a snapshot
-   using positional reads and `mprotect`, without modeling later changes or truncation.
-   For plain shared reads the provider opens the resolved host file read-only,
-   verifies the open handle's device, inode and size, and checks the requested
-   range and runtime page alignment. It maps the file locally, shares that view
-   into the stopped task with `mach_vm_remap` and releases the local view and
-   file. The child receives an address without a native file descriptor.
-   Writable views, extra shared flags and shared views of store files stop the run.
+   Public `mmap` of a routed file makes the kernel's own `mmap`: Umbra lends a local
+   file as a file port, the library makes a descriptor of it, maps it, closes it and
+   reports. The port gets the first free slot of the program's port table from slot 0x7a
+   on; a slot in use, under any generation, is passed over. Between the loan and the
+   last report only that thread runs the program's code and it takes no signal, so no
+   other thread sees the number. Signals of the others wait for the report. A thread in a
+   parked wait that took an ordinary signal gets one step beside the loan, to the start of
+   its handler, and the handler goes on after the report. On any other thread a caught
+   `SIGCHLD` is owed, and `SIGPIPE`, `SIGTERM`, `SIGUSR1`, `SIGUSR2` and `SIGALRM` are kept.
+   After the last report each kept signal is sent to its thread again, in the order of the
+   stops. That thread runs alone to the start of its handler, or the signal ends the
+   process, before any thread runs on. If no number is free the library raises
+   its soft limit for that one call. At the hard limit the provider maps the file and
+   places the range with `mach_vm_remap`; an executable form is refused there, naming its
+   protection, its flags and the descriptor limit, except one that the kernel answers with
+   `EINVAL` or `EACCES` whatever code the program may run. Umbra learns that from the same
+   form with read for execute and without the flags 0x20000 and 0x80000. This was compared
+   with the kernel for every set of three other flags, each with none, one and both of these
+   two, and for program files without a signature. Other forms are refused by name, whatever the
+   kernel's answer: `EPERM` there, and with a signed program file also `EACCES`, `ENOMEM`,
+   `EINVAL` or a mapping. The report can ask for the mapping once more: if the run changed
+   the file after the host file was lent for a private mapping, the library drops that
+   mapping and maps the run's copy before the call returns.
+   If the local volume has no room for the copy of a changed file, or for a new entry, a
+   plain private read gets anonymous memory filled by positional reads, and any other valid
+   form ends the run. With no room for the empty file of the kernel's check either, only a
+   zero length and an unaligned offset or fixed address still get their `EINVAL`.
+   After a shared mapping of a routed file in the process, or in one that it was forked
+   from, public `msync` holds the process's other threads, makes the kernel's call and, if that
+   worked, has Umbra send what the range stored.
    Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The library
    replaces the names that the system library uses for its own reads, writes,
    closes, syncs and `fcntl` (`__write_nocancel` and the like), so a stdio flush is
@@ -878,10 +901,31 @@ system-wide certificate change counter `com.apple.AppleDatabaseChanged` in
 every mode. This shared memory object lives outside the run store. Changes
 are visible to other users of that object and can outlast the run.
 
-**Writable shared file mappings are unreachable in principle.** A store to a
-resident page is not a call of any kind, so neither a breakpoint nor an
-interposed function observes it. This needs a pager, and is tracked separately
-in `docs/design/syscall-matrix.md`.
+**Stores to a shared file mapping are not observed as they happen.** A store to a
+resident page is not a call of any kind. Umbra compares the mapped local copy with a
+second one, of the bytes the store has, at `msync`, at a sync of the file and at the end of the run, so until then
+another run or a reader of the store sees older bytes. Programs of the same run do not:
+they map and read one copy.
+
+**The first change of a host file that is mapped shared moves those mappings.** `native/mapping.rs`
+copies the file while the other programs run, holds every task, corrects the copy to the file's
+bytes at that moment, takes all access from every shared range of the host file, and
+only then replaces the ranges one by one. A program that ends meanwhile, also while it is
+held, is left out. Any other failure or refusal ends the run; a failed kernel call is named
+with its reason. After the block a program can meet a fault, but never two different files. A private mapping keeps its
+own moment and is not moved. After the copy the size is checked again, and whether
+the pages are in memory, so a file over 4 GiB, or whose pages do not stay in memory, is refused before any
+task is held, also if it grew meanwhile. The size that passed is kept. What the file grows by
+after that is checked in the same way right before the hold and again under it, before any of it
+is read there. Of a moved file Umbra keeps the local copy's name, one small
+mapping of the host file and the kernel's number for it, no descriptor. Once the copy is made the move has five seconds. The limit is checked
+between its steps, so one long step can hold the programs for longer before the run ends.
+A child that attaches after a move is moved before it runs.
+
+**A memory fault ends the run.** A load past the last page of a mapped file, or without
+rights, raises `SIGBUS` or `SIGSEGV` natively. Umbra does not hand a memory fault to
+the program (#684), so a handler does not run. In a routed run the stop text
+names the issue.
 
 **Library initializers run before the syscall sites are planted, on a routed
 launch, and the interposer is inert until they have.** Finding the interposer's
@@ -984,8 +1028,8 @@ repeated checks for absent store names and clear whiteout markers without
 skipping device selection or the directory binding check.
 Every sequential read still reaches the supervisor and binds its own buffer,
 through a slot or a trap. Only the overlay
-can reuse the previous negative store lookup; the process never receives a
-host descriptor for a base file.
+can reuse the previous negative store lookup; a read never gives the process a
+host descriptor for a base file. Only `mmap` does, for the length of that one call.
 
 The last five rows are descriptor-relative and use the descriptor fence.
 `readdir` refills through `__getdirentries64`. The other four form a set for
@@ -1273,6 +1317,8 @@ taken `SIGCHLD`, no such interrupt is sent, because that stop serves as well.
 A thread that stops with a signal inside another thread's window can stand at an
 armed entry. That is not a call of its own: only the window's thread goes on, and a
 handler's call stays owed, unless it is a `SIGCHLD` handler that can run beside the call.
+While another thread maps a lent file it stays owed too, also with no return pending, until
+after the last report and after the ordinary signals that were kept until then.
 
 Before a named child finishes, a `SIGCHLD` on a parked thread or at a return gate
 can report another child. For a caught action the backend finishes any open
@@ -1447,8 +1493,9 @@ the run with its number:
   that has begun runs before a ready wait is answered, because the wait's thread can still
   take a signal that the handler sends.
 - **During another thread's stop**, the kernel's process record shows the signal. The
-  backend reads it before each resume and gives the parked thread its step first. The
-  helper names the thread, but a little later than it can answer the signal. Until
+  backend reads it before each resume and gives the parked thread its step first. While
+  another thread maps a routed file or is in its `msync`, that step, which ends at the
+  start of the handler, is the only thing that runs beside it. The helper names the thread, but a little later than it can answer the signal. Until
   then the thread is the one whose CPU time rose since the last resume, because a held
   thread uses none. Right after a wait has parked, no such time is known. The process
   stays stopped, and the helper sends nothing by itself then. So the backend asks it
@@ -1731,6 +1778,15 @@ returns (#646):
   `sigwait` is owed nothing);
 - the signal was sent again, and the thread was held before it took it;
 - another held thread has taken a signal in this way, which comes first.
+
+While a thread maps a routed file or is in its `msync`, no other thread of that process
+runs the program's code. An owed handler call comes after the report, also for a thread
+without a parked wait, and no notice is written for that time. A parked wait's ordinary
+signal is given at once, in one step up to the start of its handler. The handler, and the
+question whether it has `SA_RESTART`, wait for the last report. On another thread an ordinary
+signal that would be delivered is kept and sent to that thread again after the last report. If
+that thread has ended by then, the signal ends with it. If it is still there but cannot be
+read, the run ends by name. A pending call still has its usual refusal.
 
 Each recorded loss that waits behind another thread's call gets its own notice on the run's
 error output after one second of such waiting. A parked thread that is known to block the

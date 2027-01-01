@@ -159,6 +159,11 @@ mints distinct storage operation identities from one logical transaction, becaus
 a backend may bind an operation ID to the single idempotency key it was first
 used with.
 
+`JournalLifecycle::MappedStoresOpen` names a file that programs can store to through a
+mapping, before the first of them can. With no file it settles all files named before.
+`RecoveryState::mapped_stores` has those that no record settled. It too has no
+`#[serde(default)]`. A log written before this record decodes as it did.
+
 `AbortReason::KernelRefused(Errno)` is the one abort reason that reports an
 observed syscall outcome rather than a failed interception: the rewritten call
 reached the kernel and the kernel refused it, and the tracee is owed the errno in

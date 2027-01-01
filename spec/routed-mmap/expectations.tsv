@@ -1,0 +1,102 @@
+view-shared	0	Model checking completed. No error has been found.
+view-raised	0	Model checking completed. No error has been found.
+view-reader-syncs	0	Model checking completed. No error has been found.
+view-same-page	0	Model checking completed. No error has been found.
+view-again	0	Model checking completed. No error has been found.
+view-fork-moves	0	Model checking completed. No error has been found.
+view-fork-stores	0	Model checking completed. No error has been found.
+view-fork-private	0	Model checking completed. No error has been found.
+view-read-then-write	0	Model checking completed. No error has been found.
+view-unmap-then-write	0	Model checking completed. No error has been found.
+view-changed	0	Model checking completed. No error has been found.
+view-odd	0	Model checking completed. No error has been found.
+view-store-only	0	Model checking completed. No error has been found.
+view-three-read	0	Model checking completed. No error has been found.
+view-two-holders	0	Model checking completed. No error has been found.
+view-denied	0	Model checking completed. No error has been found.
+view-denied-changed	0	Model checking completed. No error has been found.
+view-one-loan	0	Model checking completed. No error has been found.
+view-sync-once	0	Model checking completed. No error has been found.
+view-one-page	0	Model checking completed. No error has been found.
+view-sync-other	0	Model checking completed. No error has been found.
+view-both-read	0	Model checking completed. No error has been found.
+view-then-private	0	Model checking completed. No error has been found.
+view-private-stores	0	Model checking completed. No error has been found.
+view-private-writes	0	Model checking completed. No error has been found.
+view-private-only	0	Model checking completed. No error has been found.
+stops-shared	0	Model checking completed. No error has been found.
+stops-raised	0	Model checking completed. No error has been found.
+stops-read-then-write	0	Model checking completed. No error has been found.
+outside-read-then-write	0	Model checking completed. No error has been found.
+outside-both-read	0	Model checking completed. No error has been found.
+outside-fork-moves	0	Model checking completed. No error has been found.
+outside-private-only	0	Model checking completed. No error has been found.
+outside-private-writes	0	Model checking completed. No error has been found.
+outside-stops	0	Model checking completed. No error has been found.
+stops-three-read	0	Model checking completed. No error has been found.
+stops-two-holders	0	Model checking completed. No error has been found.
+stops-sync-once	0	Model checking completed. No error has been found.
+stops-one-page	0	Model checking completed. No error has been found.
+stops-same-page	0	Model checking completed. No error has been found.
+outside-two-holders	0	Model checking completed. No error has been found.
+managed-raised	0	Model checking completed. No error has been found.
+managed-store-only	0	Model checking completed. No error has been found.
+managed-one-page	0	Model checking completed. No error has been found.
+refused-change	0	Model checking completed. No error has been found.
+releases-before-ending	0	Model checking completed. No error has been found.
+sends-all	0	Model checking completed. No error has been found.
+as-built-writable	12	Invariant NeverWritable is violated.
+as-built-shared-writable	12	Invariant NeverSharedWritable is violated.
+as-built-changed	12	Invariant NeverChanged is violated.
+as-built-raised	12	Invariant NeverChanged is violated.
+as-built-odd	12	Invariant NeverOdd is violated.
+as-built-shadow	12	Invariant NeverShadow is violated.
+as-built-after-unmap	12	Invariant NeverShadow is violated.
+as-built-snapshot	12	Invariant PrivateIsNative is violated.
+shared-from-copy	12	Invariant SharedShowsFile is violated.
+private-by-calls	12	Invariant PrivateIsNative is violated.
+no-reads-view	12	Invariant ReadIsNative is violated.
+no-writes-view	12	Invariant SharedShowsFile is violated.
+due-by-protection	12	Invariant StoreIsWhole is violated.
+duty-ends-at-unmap	12	Invariant StoreIsWhole is violated.
+no-send-at-sync	12	Invariant SyncIsStable is violated.
+no-send-at-end	12	Invariant StoreIsWhole is violated.
+no-flush	12	Invariant SyncIsStable is violated.
+notes-second-look	12	Invariant SyncIsStable is violated.
+notes-whole-page	12	Invariant SyncIsStable is violated.
+no-record	12	Invariant NoSilentLoss is violated.
+settles-first	12	Invariant NoSilentLoss is violated.
+no-moves	12	Invariant SharedShowsFile is violated.
+moves-after-write	12	Invariant SharedShowsFile is violated.
+no-hold	12	Invariant NoStrayMapping is violated.
+hold-during-copy	12	Invariant HoldIsShort is violated.
+no-block	12	Invariant NoMixedRun is violated.
+no-block-fails	12	Invariant NoMixedRun is violated.
+no-child-check	12	Invariant SharedShowsFile is violated.
+no-last-look	12	Invariant SharedShowsFile is violated.
+clone-alone	12	Invariant CopyIsOneMoment is violated.
+private-is-shared	12	Invariant PrivateStays is violated.
+lost-store	12	Invariant StoreIsWhole is violated.
+managed-misses-send	12	Invariant StoreIsWhole is violated.
+refused-drops-view	12	Invariant ReadIsNative is violated.
+no-window-loan	12	Invariant LoanIsNative is violated.
+no-window-sync	12	Invariant SyncIsStable is violated.
+raise-ignores-rights	12	Invariant DeniedStays is violated.
+lends-before-list	12	Invariant NoSilentLoss is violated.
+notes-other-page	12	Invariant SyncIsStable is violated.
+view-fails-and-goes-on	12	Invariant SharedShowsFile is violated.
+stops-fork-moves	0	Model checking completed. No error has been found.
+no-seal	12	Invariant NoMixedRun is violated.
+no-seal-loads	12	Invariant LateLoadsAgree is violated.
+no-seal-fails	12	Invariant NoMixedRun is violated.
+too-long	0	Model checking completed. No error has been found.
+too-long-fork	0	Model checking completed. No error has been found.
+with-no-record	0	Model checking completed. No error has been found.
+with-no-block	0	Model checking completed. No error has been found.
+with-no-block-fails	0	Model checking completed. No error has been found.
+with-clone-alone	0	Model checking completed. No error has been found.
+with-managed-misses-send	0	Model checking completed. No error has been found.
+with-lends-before-list	0	Model checking completed. No error has been found.
+with-view-fails-and-goes-on	0	Model checking completed. No error has been found.
+with-no-seal-loads	0	Model checking completed. No error has been found.
+private-unchecked	12	Invariant PrivateIsNative is violated.

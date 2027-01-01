@@ -39,3 +39,40 @@ before-copy	12	Invariant AsNative is violated.
 before-restore	12	Invariant AsNative is violated.
 late-call-is-not-native	12	Invariant AsNative is violated.
 late-call-rests	12	Invariant NoEndlessWait is violated.
+loan-waits	0	Model checking completed. No error has been found.
+loan-waits-restart	0	Model checking completed. No error has been found.
+loan-beside	0	Model checking completed. No error has been found.
+loan-children	0	Model checking completed. No error has been found.
+loan-three	0	Model checking completed. No error has been found.
+loan-lets-beside	12	Invariant LoanIsAlone is violated.
+loan-takes-signals	12	Invariant LoanIsAlone is violated.
+loan-signal	0	Model checking completed. No error has been found.
+loan-signal-restart	0	Model checking completed. No error has been found.
+loan-suspend	0	Model checking completed. No error has been found.
+loan-signal-order	12	Invariant NeverStands is violated.
+loan-signal-order-again	12	Invariant NeverStandsAgain is violated.
+loan-signal-refused	12	Invariant OnlyNamed is violated.
+loan-signal-lost	12	Invariant AsNative is violated.
+loan-signal-runs	12	Invariant LoanIsAlone is violated.
+loan-signal-asks	12	Invariant LoanIsAlone is violated.
+loan-signal-stays	12	Invariant NoEndlessWait is violated.
+loan-opens-between	12	Invariant LoanIsAlone is violated.
+loan-kept	0	Model checking completed. No error has been found.
+loan-kept-runs	0	Model checking completed. No error has been found.
+loan-kept-three	0	Model checking completed. No error has been found.
+loan-kept-order	12	Invariant NeverKeepsAgain is violated.
+loan-kept-given	13	Action property NeverGivesKept is violated.
+loan-suspend-order	12	Invariant NeverOwesAgain is violated.
+loan-kept-lost	12	Invariant AsNative is violated.
+loan-kept-stays	12	Invariant NoEndlessWait is violated.
+loan-kept-beside	12	Invariant LoanIsAlone is violated.
+loan-suspend-lost	12	Invariant NoEndlessWait is violated.
+loan-suspend-stays	12	Invariant NoEndlessWait is violated.
+loan-suspend-beside	12	Invariant LoanIsAlone is violated.
+loan-signal-other-thread	12	Invariant LoanIsAlone is violated.
+loan-signal-other-signal	12	Invariant AsNative is violated.
+loan-signal-twice	12	Invariant LoanIsAlone is violated.
+loan-kept-twice	12	Invariant AsNative is violated.
+loan-suspend-twice	12	Invariant AsNative is violated.
+loan-kept-run-first	12	Invariant AsNative is violated.
+loan-kept-wake-first	12	Invariant AsNative is violated.

@@ -58,6 +58,8 @@ fn slot_with_pair<P>(generation: u64, done: bool, (rsp, peer): (Rsp, P)) -> (Ses
                 twin: PathBuf::new(),
                 interposer: None,
                 sigwait: None,
+                loan: None,
+                prepared: None,
                 channel: None,
                 spawn: None,
                 replaced: false,

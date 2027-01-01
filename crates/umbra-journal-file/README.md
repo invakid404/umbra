@@ -22,7 +22,8 @@ Boundaries the implementation keeps:
   an intact tail, no unresolved managed custody, and no `RecoveryRequired` verdict from a prior session -- the
   `RecoveryRequired` condition is not implied by an empty pending set, because the session that declares itself
   unrecoverable also writes the terminal record that empties `pending` of the
-  operation it is about. Readable frames are never treated as evidence of a
+  operation it is about. It is also not clean while a file named by
+  `MappedStoresOpen` is not settled by a later record. Readable frames are never treated as evidence of a
   previous flush receipt. A zero-length log left by interrupted creation is
   treated as absent; writer open reinstalls its header. A nonempty invalid header
   remains corruption.

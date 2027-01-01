@@ -70,8 +70,8 @@ int main(int argc, char **argv) {
         assert(pid >= 0);
         if (pid) {
             int status;
-            assert(waitpid(pid, &status, 0) == pid);
-            return 2;
+            assert(waitpid(pid, &status, 0) == pid && status == 0 && *view == 'A');
+            return 0;
         }
         dprintf(2, "routed: child opening\n");
     }
@@ -82,17 +82,27 @@ int main(int argc, char **argv) {
         dprintf(2, "routed: unlinkat succeeded then ENOENT\n");
         return 0;
     }
-    if (CASE("copy_swap")) open(argv[3], O_WRONLY);
-    else if (CASE("alias")) open(other, O_WRONLY);
-    else if (CASE("truncate")) open(path, O_WRONLY | O_TRUNC);
-    else if (CASE("child") || CASE("write") || CASE("unmap")) open(path, O_WRONLY);
-    else if (CASE("metadata")) utimensat(AT_FDCWD, path, (struct timespec[2]){{1,0},{2,0}}, 0);
-    else if (CASE("rename")) renameat(AT_FDCWD, path, AT_FDCWD, other);
-    else if (CASE("destination")) renameat(AT_FDCWD, other, AT_FDCWD, path);
+    int answer;
+    if (CASE("copy_swap")) answer = open(argv[3], O_WRONLY);
+    else if (CASE("alias")) answer = open(other, O_WRONLY);
+    else if (CASE("truncate")) answer = open(path, O_WRONLY | O_TRUNC);
+    else if (CASE("child") || CASE("write") || CASE("unmap")) answer = open(path, O_WRONLY);
+    else if (CASE("metadata")) answer = utimensat(AT_FDCWD, path, (struct timespec[2]){{1,0},{2,0}}, 0);
+    else if (CASE("rename")) answer = renameat(AT_FDCWD, path, AT_FDCWD, other);
+    else if (CASE("destination")) answer = renameat(AT_FDCWD, other, AT_FDCWD, path);
     else {
         assert(!munmap((void *)view, len));
         return 0;
     }
-    dprintf(2, "routed: mutation returned errno=%d\n", errno);
-    return 3;
+    dprintf(2, "routed: mutation returned %d errno=%d\n", answer, answer < 0 ? errno : 0);
+    assert(answer >= 0);
+    /* The mapping still shows the file. A load after truncation would end the program. */
+    if (!CASE("truncate") && !CASE("unmap")) assert(*view == 'A');
+    int name_now = open(path, O_RDONLY);
+    char first = 0;
+    if (CASE("rename")) assert(name_now == -1 && errno == ENOENT);
+    else if (CASE("truncate")) assert(read(name_now, &first, 1) == 0);
+    else assert(read(name_now, &first, 1) == 1 && first == (CASE("destination") ? 'X' : 'A'));
+    dprintf(2, "routed: %s verified\n", name);
+    return 0;
 }

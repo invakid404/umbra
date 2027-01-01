@@ -82,7 +82,7 @@ mod admission;
 pub use admission::*;
 
 mod platform;
-pub use platform::{PlatformCapabilities, QuiescedTree, TerminationPolicy};
+pub use platform::{MappedFile, PlatformCapabilities, QuiescedTree, TerminationPolicy};
 mod spawn;
 pub use spawn::{
     SpawnAction, SpawnAuthorization, SpawnDirectories, SpawnPath, SpawnPlan, SpawnToken,

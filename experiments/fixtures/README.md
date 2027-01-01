@@ -112,10 +112,18 @@ controls. In `before` and `writer` the child sends `A` after opening or
 mapping the file. The harness replaces the name, writes the original object
 and sends `B` before the child continues. In `copy_swap` the supervisor
 pauses after the first chunk so the harness can replace the source with a
-hard link to the mapped file. Conflicting copies must stop in the supervisor;
-reaching `mutation returned` fails the test. `unlinkat` must succeed without
+hard link to the mapped file, which must stop the run.
+`alias`, the first change of a file with two names, must stop it too (#685). After a
+write-open or a change of times the mapping must still show the file's bytes. After
+truncation a new open must be empty. A routed run refuses the two renames with errno 45. `unlinkat` must succeed without
 copying. `no_mapping` skips `mmap` and requires an ordinary write-open to
 copy the file without entering the staging barrier.
+
+`umbra-userspace-mapping.c` takes a case, a file and a second name. It checks one rule
+of `mmap`, `msync`, `mprotect` or `fork` per case and exits 1 with the value it got.
+Pipes, atomic variables in shared memory, or a hold of one process by its parent order
+its processes. Atomic variables or a lock order its threads. A failed precondition exits 81. Where the harness has to act,
+the program writes one byte to its output and waits for one on its input.
 
 ## Routed descriptor permissions
 
@@ -291,8 +299,9 @@ controls check actual entries and EOF through duplicates and replacement,
 opens of `/dev` and `/dev/fd`, and seek and pread after creating a child.
 A low alias permits kernel slot reuse after public close; traced internal close
 must stop before reuse. Plain `MAP_PRIVATE` with `PROT_READ` checks snapshot
-bytes and cursor. Shared and writable cases require a
-named run end before the after-call sentinel.
+bytes and cursor. The shared read
+and the private writable case must show the file's bytes; a store through the private one
+must not reach the file. Both runs complete.
 
 `umbra-low-alias.c` compares the routed close-on-exec bit with the reservation,
 then checks exec, plain spawn and packed spawn. The new image must see the low

@@ -121,6 +121,7 @@ use std::ffi::OsString;
 #[path = "deadline_capture/mod.rs"]
 mod deadline_capture;
 mod routed_append;
+mod routed_mapping;
 mod routed_startup;
 #[path = "signals284/mod.rs"]
 mod signals284;
@@ -1362,6 +1363,25 @@ fn launch_seeded(
     let output =
         if matches!(leading, ["writer" | "before", _]) && program.ends_with("umbra-host-map") {
             mapping_barrier(command, Path::new(leading[1]))
+        } else if program.ends_with("umbra-userspace-mapping") {
+            let act = || {
+                routed_mapping::outside(leading[0], Path::new(leading[1]));
+                routed_mapping::synced(leading[0], host, port, &state, &workspace);
+            };
+            if matches!(leading[0], "many_moves" | "many_reads" | "many_stores") {
+                use std::os::unix::process::CommandExt;
+                let limit = libc::rlimit {
+                    rlim_cur: routed_mapping::FEW_FILES,
+                    rlim_max: libc::RLIM_INFINITY,
+                };
+                let lower = move || match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                };
+                // SAFETY: one system call between fork and exec.
+                unsafe { command.pre_exec(lower) };
+            }
+            routed_mapping::acknowledged(command, routed_mapping::waits(leading[0], true), act)
         } else if leading.ends_with(&["handoff"]) {
             routed_startup::observe_handoff(command, &workspace)
         } else {
@@ -2816,9 +2836,8 @@ fn a_grandchild_of_a_routed_tracee_routes_and_so_does_every_generation_above_it(
 /// the parent's context into the child rather than opening a transaction of its
 /// own. So no per-process transaction exists that could commit independently of
 /// the parent's, and the run's terminal evidence speaks for every process in it.
-/// The parent stops the run after reaping the child -- a shared writable mapping
-/// of a routed file, which is refused because the kernel would write to it
-/// without a call that umbra sees -- and the journal is then read for its
+/// The parent stops the run after reaping the child -- an exclusive lock on a
+/// directory, which umbra refuses -- and the journal is then read for its
 /// `RunCompleted` record, which a failed run must not have.
 ///
 /// The child's object is read back through the client as well, and its presence
@@ -2844,7 +2863,7 @@ fn a_forked_child_s_writes_are_scoped_to_the_parent_s_run_and_its_terminal_evide
     // wrong.**
     //
     // This first one is the weakest and proves the least: the fixture returns 71
-    // if the mapping unexpectedly *succeeds*, and a nonzero tracee exit
+    // if the lock unexpectedly *succeeds*, and a nonzero tracee exit
     // is also reported as a failed run, so it holds either way. What tells those
     // apart is the **journal** assertion at the end -- a run that merely ended
     // with a nonzero child still reaches `finish_run` and still records
@@ -2858,12 +2877,11 @@ fn a_forked_child_s_writes_are_scoped_to_the_parent_s_run_and_its_terminal_evide
     assert_ne!(
         run.status,
         Some(0),
-        "the refused mapping did not stop the run:\n{}",
+        "the refused lock did not stop the run:\n{}",
         run.stderr
     );
     assert!(
-        run.stderr
-            .contains("shared writable mapping of routed file"),
+        run.stderr.contains("exclusive directory lock"),
         "{}",
         run.stderr
     );
@@ -5650,27 +5668,7 @@ fn check_position(case: &str) {
         )
     };
     assert_eq!(sentinel("live").as_deref(), Some(case.as_bytes()));
-    if matches!(case, "mapshared" | "mapwrite") {
-        let refusal = if case == "mapshared" {
-            "shared mapping of routed file"
-        } else {
-            "writable mapping of routed file"
-        };
-        assert_eq!(run.status, Some(1));
-        assert!(run.stderr.contains(&format!("routed: {case} before mmap")));
-        assert!(run.stderr.contains(refusal));
-        assert!(!run.stderr.contains(&format!("routed: {case} returned")));
-        assert!(!journal_records_completion(&run));
-        assert!(f302_shadow_is_absent(
-            &host,
-            port,
-            &shadow_leaf(&run, format!(".{case}after").as_bytes())
-        ));
-        assert_eq!(
-            read_through_client(&host, port, &shadow_seed(&run)).as_deref(),
-            Some(&seed[..])
-        );
-    } else if case == "whiteout" {
+    if case == "whiteout" {
         assert_eq!(run.status, Some(1));
         assert!(run.stderr.contains("routed: whiteout before END"));
         assert!(run.stderr.contains("removed while open"));
@@ -5991,7 +5989,9 @@ fn routed_host_map_copy_swap() {
     });
     assert!(run.stderr.contains("routed: copy_swap loaded A"));
     assert_eq!(run.status, Some(1));
-    assert!(run.stderr.contains("shadow of shared mapped file"));
+    assert!(run
+        .stderr
+        .contains("its name shows another file since the call was looked up"));
     assert!(!run.stderr.contains("mutation returned"));
     assert!(!journal_records(&run)
         .1
@@ -6048,26 +6048,28 @@ fn check_host_map(case: &str) {
     }
     let barrier = matches!(case, "writer" | "before");
     let refusal = match case {
-        "read" | "writer" | "offset" | "partial" | "reuse" | "closed" | "unlinkat" => None,
-        "before" => Some("shared mapping binding changed"),
-        "writable" => Some("UnsupportedCapability during mmap: shared mapping of routed file"),
-        "flags" | "past" => Some("unsupported shared mapping request"),
-        _ => Some("shadow of shared mapped file"),
+        "before" => Some("its name shows another file than the one the program opened"),
+        "alias" => Some("the run's copy would change one name only (#685)"),
+        _ => None,
     };
-    if refusal.is_none() || matches!(case, "before" | "writable" | "flags" | "past") {
-        let native = root.join("native");
-        std::fs::write(&native, &data).unwrap();
-        let mut cmd = Command::new(&binary);
-        cmd.arg(case).arg(&native).arg(&other);
-        let output = if barrier {
-            mapping_barrier(cmd, &native)
-        } else {
-            cmd.output().unwrap()
-        };
-        let log = String::from_utf8_lossy(&output.stderr);
-        eprintln!("routed: native {case}: {log}");
-        assert!(output.status.success());
+    let native = root.join("native");
+    let native_other = root.join("native-other");
+    std::fs::write(&native, &data).unwrap();
+    if case == "alias" {
+        std::fs::hard_link(&native, &native_other).unwrap();
+    } else {
+        std::fs::write(&native_other, b"X").unwrap();
     }
+    let mut cmd = Command::new(&binary);
+    cmd.arg(case).arg(&native).arg(&native_other);
+    let output = if barrier {
+        mapping_barrier(cmd, &native)
+    } else {
+        cmd.output().unwrap()
+    };
+    let log = String::from_utf8_lossy(&output.stderr);
+    eprintln!("routed: native {case}: {log}");
+    assert!(output.status.success());
     let run = launch_seeded(
         root,
         &host,
@@ -6084,17 +6086,20 @@ fn check_host_map(case: &str) {
         assert_eq!(run.status, Some(1));
         assert!(run.stderr.contains(reason));
         assert!(!run.stderr.contains("mutation returned"));
-        if reason == "shadow of shared mapped file" {
-            assert!(run.stderr.contains(&format!("routed: {case} loaded A")));
-            if case == "child" {
-                assert!(run.stderr.contains("routed: child opening"));
-            }
+        if case == "alias" {
+            assert!(run.stderr.contains("routed: alias loaded A"));
             assert!(!journal_records(&run)
                 .1
                 .iter()
                 .any(|r| matches!(r.payload, JournalPayload::Prepare { .. })));
         }
         check_map_resume(&run);
+    } else if matches!(case, "rename" | "destination") {
+        // A routed rename is refused whether or not the file is mapped (#158, #475). When
+        // one is served, this must become the native answer: the mapping keeps its file.
+        assert_eq!(run.status, Some(1));
+        assert!(run.stderr.contains(&format!("routed: {case} loaded A")));
+        assert!(run.stderr.contains("mutation returned -1 errno=45"));
     } else {
         assert_eq!(run.status, Some(0));
         assert_eq!(run.child_exit(), 0);
@@ -6110,14 +6115,21 @@ fn check_host_map(case: &str) {
             .contains("routed: unlinkat succeeded then ENOENT"));
         check_map_resume(&run);
     }
-    if case != "writable" {
-        let mut seed = shadow_seed(&run);
-        if case == "before" {
-            seed.remove(seed.len() - 2);
-        }
-        assert!(f302_shadow_is_absent(&host, port, &seed));
+    let mut seed = shadow_seed(&run);
+    if case == "before" {
+        seed.remove(seed.len() - 2);
     }
-    assert!(f302_shadow_is_absent(&host, port, &shadow_path(&run)));
+    let copy = Some(data[..4096].to_vec());
+    let (stored, stored_other) = match case {
+        "write" | "metadata" | "unmap" | "child" | "writable" => (copy, None),
+        "truncate" => (Some(Vec::new()), None),
+        _ => (None, None),
+    };
+    assert_eq!(read_through_client(&host, port, &seed), stored);
+    assert_eq!(
+        read_through_client(&host, port, &shadow_path(&run)),
+        stored_other
+    );
     assert_eq!(
         std::fs::read(path).unwrap(),
         if barrier { b"X".to_vec() } else { data.clone() }
@@ -6220,12 +6232,12 @@ fn routed_host_map_past() {
 }
 
 #[test]
-fn routed_shared_mapping_ends_run() {
+fn routed_shared_mapping() {
     check_position("mapshared");
 }
 
 #[test]
-fn routed_writable_mapping_ends_run() {
+fn routed_writable_mapping() {
     check_position("mapwrite");
 }
 
@@ -7148,6 +7160,7 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         "lseek",
         "pread",
         "mmap",
+        "msync",
         "dup",
         "dup2",
         "read",
@@ -10278,9 +10291,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // match 34d5cb51.
     // A sigwait that begins alone is in the resume path and the stop handling. All three still
     // match 34d5cb51.
+    // For #613, the loan of a file to map is in the resume path, map_host and attach_child, and
+    // the text of a fatal stop names the memory fault of a routed run. All three match e94879ce
+    // byte for byte.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("9d82db7fde89670b9239a4bcb6c1be1c09419b26c2f23bd6bfabc2bf680c09c8"),
+        Some("1deac6cebb69542bc56f549bd4a1904d39e4ded09946cfd1565ca3e821b87285"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -14495,7 +14511,7 @@ fn c13_report(bytes: &[u8], case: usize, mode: &str, nonce: &str, evidence: &Pat
         "missing keys must not become default null fields"
     );
     let native = mode == "native";
-    let positive = native || case <= 2 || case == 5;
+    let positive = native || case != 3;
     let fd = value["probe_fd"].clone();
     if case != 5 {
         assert!(fd.as_i64().unwrap() >= 0);
@@ -14647,6 +14663,10 @@ fn c13_case(case: usize) {
             std::time::Duration::from_secs(30),
             Some(&watch),
         );
+        eprintln!(
+            "C13-{case:02} {mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(!timeout, "C13 deadline exceeded");
         let mut objects = std::collections::BTreeMap::new();
         let names = ["seed.txt", "c13-report.json", "c13-sentinel.txt"];
@@ -14695,38 +14715,26 @@ fn c13_case(case: usize) {
                     format!("{bytes:?}"),
                 )
                 .unwrap();
-                if case == 4 && name != "seed.txt" {
-                    assert!(bytes.is_none(), "mapping refusal must precede {name}");
-                    continue;
-                }
                 objects.insert(name, bytes.expect("required shadow object"));
             }
             let stored = c13_shadow_names(&host, port, &run);
-            if case == 4 {
-                assert!(run
-                    .stderr
-                    .contains("shared writable mapping of routed file"));
-                assert!(!journal_records_completion(&run));
-                assert_eq!(stored, vec![b"seed.txt".to_vec()]);
-            } else {
-                assert_eq!(
-                    stored,
-                    vec![
-                        b"c13-report.json".to_vec(),
-                        b"c13-sentinel.txt".to_vec(),
-                        b"seed.txt".to_vec()
-                    ]
-                );
-                if case <= 2 {
-                    let report: serde_json::Value =
-                        serde_json::from_slice(&objects["c13-report.json"]).unwrap();
-                    eprintln!("routed: C13-{case} report={report}");
-                    assert!(report["error"].is_null(), "lock errno {}", report["error"]);
-                }
-                assert_eq!(run.child_exit(), if case <= 2 || case == 5 { 0 } else { 9 });
-                assert!(journal_records_completion(&run));
+            assert_eq!(
+                stored,
+                vec![
+                    b"c13-report.json".to_vec(),
+                    b"c13-sentinel.txt".to_vec(),
+                    b"seed.txt".to_vec()
+                ]
+            );
+            if case <= 2 {
+                let report: serde_json::Value =
+                    serde_json::from_slice(&objects["c13-report.json"]).unwrap();
+                eprintln!("routed: C13-{case} report={report}");
+                assert!(report["error"].is_null(), "lock errno {}", report["error"]);
             }
-            assert_eq!(run.status, Some(if case <= 2 || case == 5 { 0 } else { 1 }));
+            assert_eq!(run.child_exit(), if case == 3 { 9 } else { 0 });
+            assert!(journal_records_completion(&run));
+            assert_eq!(run.status, Some(if case == 3 { 1 } else { 0 }));
             assert_workspace_pristine(&run);
             assert_host_write_root_empty(&run);
             assert_eq!(std::fs::read(root.join("seed.txt")).unwrap(), seed);
@@ -14743,16 +14751,15 @@ fn c13_case(case: usize) {
                 std::time::Duration::from_secs(30),
                 None,
             );
-            assert!(!timed && reopen.status.success(), "writer authority reopen");
+            let text = String::from_utf8_lossy(&reopen.stderr);
+            assert!(
+                !timed && reopen.status.success(),
+                "writer authority reopen: {text}"
+            );
             assert_no_nfs_mount(&host, port, &[&root], "C13 after");
         }
         for (name, bytes) in &objects {
             std::fs::write(evidence.join(format!("{mode}-{name}")), bytes).unwrap();
-        }
-        if case == 4 && mode == "routed" {
-            assert_eq!(objects["seed.txt"], seed);
-            slate_finish_cleanup();
-            continue;
         }
         c13_report(&objects["c13-report.json"], case, mode, &nonce, &side);
         assert_eq!(
@@ -14760,7 +14767,7 @@ fn c13_case(case: usize) {
             format!("C13-SENTINEL C13-{case:02} {mode} {nonce}\n").as_bytes()
         );
         let mut expected = seed.clone();
-        if mode == "native" && case == 4 {
+        if case == 4 {
             expected[..4].copy_from_slice(b"C13!");
         }
         assert_eq!(objects["seed.txt"], expected);
@@ -14791,7 +14798,7 @@ fn slate_c13_03_record_lock() {
     c13_case(3);
 }
 #[test]
-/// Pin the routed shared-file-mapping refusal against a native control.
+/// Compare a store through a shared file mapping with native success.
 fn slate_c13_04_shared_mapping() {
     c13_case(4);
 }

@@ -50,6 +50,50 @@ that never comes is a fault, unless the run ends with Umbra's reason. In
 debt on exit; the third sends to a sleeping thread without refusing and leaves the debt
 outstanding. Each has to violate a property.
 
+**A thread that maps a lent file.** Umbra lends the file at one stop, the thread makes
+the kernel's own `mmap`, and a second stop reports it (`loan`). The report of a private
+mapping can ask for a second loan (`again`). From the first loan to the last report no other
+thread runs any of the program's code, not even one that is owed a handler call: its signal
+is sent after the report. The mapping thread blocks every signal from before the first stop
+until after the last one. An `msync` uses the same rules, with one loan.
+
+A held thread that sleeps in the kernel can still take a signal. What happens then depends on
+where it sleeps:
+
+- **In a parked wait** it took an ordinary signal. It gets one step beside the loan, up to the
+  start of its handler, and stands there. The step is prepared first (`Prepares`), for the next
+  resume only, with its thread and its signal. `Steps` is that resume, and nothing else may pass.
+  The handler's first instruction, and the question whether the handler was installed with
+  `SA_RESTART`, wait for the last report (`HandlerGoesOn`).
+- **Anywhere else** the stop is answered with no signal (`Keeps`). A `SIGCHLD` is owed, as after any
+  other loss. An ordinary signal is kept. After the last report, also after a second loan, the
+  kept signal is sent to the same thread again (`GivesKept`). It comes before any thread runs
+  on and before a parked wait is woken.
+
+| Configuration | Result |
+| --- | --- |
+| `loan-waits*`, `loan-beside`, `loan-children`, `loan-three` | hold: two waits, a blocked signal, two children, three threads |
+| `loan-signal`, `loan-signal-restart` | hold: an ordinary signal taken in a parked wait, without and with `SA_RESTART` |
+| `loan-kept`, `loan-kept-runs`, `loan-kept-three` | hold: an ordinary signal kept for a thread in `sigsuspend`, for one that runs, and beside a parked wait |
+| `loan-suspend` | holds: a child's signal owed to a thread in `sigsuspend` |
+| `loan-signal-order`, `loan-signal-order-again` | a thread does stand at its handler during a loan, and during a second one: `NeverStands` and `NeverStandsAgain` are false |
+| `loan-kept-order`, `loan-suspend-order`, `loan-kept-given` | a signal is kept, or a call owed, during a second loan, and a kept signal is sent again: `NeverKeepsAgain`, `NeverOwesAgain` and `NeverGivesKept` are false |
+| `loan-lets-beside`, `loan-kept-beside`, `loan-suspend-beside` | an owed or kept signal is sent at once: `LoanIsAlone` is violated |
+| `loan-takes-signals`, `loan-opens-between` | the mapping thread takes a signal, or the others run between the report and the second loan: `LoanIsAlone` is violated |
+| `loan-kept-lost`, `loan-suspend-lost` | the signal is not kept or owed: `AsNative` and `NoEndlessWait` are violated |
+| `loan-kept-stays`, `loan-suspend-stays` | it is never sent again: `NoEndlessWait` is violated |
+| `loan-kept-run-first`, `loan-kept-wake-first` | a thread runs or a parked wait wakes before the kept signal is sent again: `AsNative` is violated |
+| `loan-kept-twice`, `loan-suspend-twice` | its record stays when its handler begins, so it is sent again and the handler gets a second call: `AsNative` is violated |
+| `loan-signal-other-thread`, `loan-signal-other-signal`, `loan-signal-twice` | the resume beside the loan runs another thread, gives another signal, or uses the prepared step again: `LoanIsAlone`, `AsNative` and `LoanIsAlone` are violated |
+| `loan-signal-runs`, `loan-signal-asks` | the step runs on into the handler, or the question comes at once: `LoanIsAlone` is violated |
+| `loan-signal-refused` | the step is refused: the run ends without one of the named reasons |
+| `loan-signal-lost`, `loan-signal-stays` | the step gives no signal, or the handler never goes on: `AsNative` and `NoEndlessWait` are violated |
+
+The two `-twice` cases are about a signal that was kept or owed in a loan and carried over the
+second one. Only for them `marks` remembers that; in every other configuration it stays empty. In
+`loan-suspend-order`, `-stays` and `-beside` a `SIGCHLD` is lost in a loan only (`LosesOutside` is
+off). Otherwise a loss before the loan would give the same result.
+
 **When the signal is sent again.** Normally the code sends it before the thread runs any
 of its own code, and a signal that a thread can take comes before its next call.
 `RunsOn` allows a resume before the resend. A loss can be found during the resume
@@ -129,6 +173,14 @@ ones in a run.
   calls at program exit; a fresh resend with no intervening stop and no run-on need not
   give a warning. In the code the end of the thread is noticed before the signal is sent
   again; after that the run ends with the reason when the program ends.
+- During a loan: a signal whose default action ends the process. In a parked wait its step is
+  the prepared one and has no handler to begin. Elsewhere it is kept and ends the process after the
+  report. Either way no state of the program follows that a property could look at. Also a `SIGCHLD`
+  without a handler, and two different kept signals: here only one signal is ordinary.
+- A parked wait's `SIGCHLD` stays pending here until after the report. In the code it is owed and
+  sent again.
+- In the code the thread of a kept signal runs alone until it has taken the signal. Here the others
+  can run beside it, which allows more orders.
 - A stop is one step, because the whole process is held during it. The debug
   helper's packets and time limits are not modelled. A hold that the source ends
   after a time limit simply lasts here.

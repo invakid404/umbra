@@ -25,7 +25,13 @@
     "park-signals.SigwaitEnters",
     "park-signals.SigwaitStub",
     "park-signals.SigwaitRefused",
-    "park-signals.SigwaitAlone"
+    "park-signals.SigwaitAlone",
+    "park-signals.MapsAgain",
+    "park-signals.Steps",
+    "park-signals.HandlerGoesOn",
+    "park-signals.Prepares",
+    "park-signals.Keeps",
+    "park-signals.GivesKept"
   ],
   "actions": [
     "park-signals.UserCall",
@@ -46,7 +52,13 @@
     "park-signals.SigwaitEnters",
     "park-signals.SigwaitStub",
     "park-signals.SigwaitRefused",
-    "park-signals.SigwaitAlone"
+    "park-signals.SigwaitAlone",
+    "park-signals.MapsAgain",
+    "park-signals.Steps",
+    "park-signals.HandlerGoesOn",
+    "park-signals.Prepares",
+    "park-signals.Keeps",
+    "park-signals.GivesKept"
   ],
   "sites": [],
   "functions": {
@@ -103,6 +115,9 @@
       ]
     },
     "WakeWaiter": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "continue_run"
+      ],
       "crates/umbra-platform-macos/src/native/park.rs": [
         "wake_waiter",
         "complete_child"
@@ -113,7 +128,8 @@
         "child_packet",
         "signal_parked",
         "before_own_code",
-        "called"
+        "called",
+        "kept_given"
       ]
     },
     "Lose": {
@@ -165,6 +181,53 @@
         "sigwait_began",
         "sigwait_took",
         "sigwait_stays"
+      ]
+    },
+    "MapsAgain": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "continue_run",
+        "map_host"
+      ]
+    },
+    "Steps": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "go"
+      ]
+    },
+    "HandlerGoesOn": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "continue_run"
+      ],
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "handler_entered",
+        "query_restart"
+      ]
+    },
+    "Prepares": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "signal_held",
+        "signal_parked",
+        "interrupt_packet"
+      ]
+    },
+    "Keeps": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "stop",
+        "continue_absorbed"
+      ],
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "owe",
+        "keep_signal"
+      ]
+    },
+    "GivesKept": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "continue_run"
+      ],
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "give_kept",
+        "kept_given",
+        "send_now"
       ]
     }
   }

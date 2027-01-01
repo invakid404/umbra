@@ -1123,6 +1123,12 @@ struct LiveSession {
     replaced: bool,
     /// The check points on `sigwait`, once the image is installed.
     sigwait: Option<park::SigwaitStubs>,
+    /// The thread that maps a lent file, or is in its `msync`. Until it reports, no other
+    /// thread of its process runs the program's code. One step is allowed beside it: the one
+    /// that takes a waiting thread to the start of its signal handler.
+    loan: Option<ThreadId>,
+    /// The one step that gives a waiting thread its signal, for the next resume only.
+    prepared: Option<String>,
     /// Open return windows, keyed by the thread inside each one.
     ///
     /// **At most one is ever open, and the freeze is what makes that true** --
@@ -1246,6 +1252,8 @@ impl LiveSession {
             breaks: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "breaks"),
             replaced: false,
             sigwait: None,
+            loan: None,
+            prepared: None,
             pending: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "pending"),
             parked: BTreeMap::new(),
             frame: None,
@@ -1265,6 +1273,19 @@ impl LiveSession {
     /// The one place a packet that lets the process run is sent: the read
     /// channel's gate is set first, and requests the ended window held are seen.
     fn go(&mut self, packet: &str, window: bool) -> Result<()> {
+        let prepared = self.prepared.take();
+        if let Some(owner) = self.loan {
+            // The owner runs alone. The one exception runs none of the program's code: a waiting
+            // thread took a signal, and the step that was prepared for it ends at the start of
+            // its handler, or with the process.
+            if packet != format!("vCont;c:{:x}", owner.0.native_id)
+                && prepared.as_deref() != Some(packet)
+            {
+                return Err(unsupported(format!(
+                    "mmap: another thread would run beside the one that maps a routed file: {packet}"
+                )));
+            }
+        }
         if let Some(channel) = &self.channel {
             channel.gate(!window);
         }
@@ -2097,7 +2118,10 @@ impl Session {
 
     /// A return window or a child handler of this process is open.
     fn window_open(&self) -> bool {
-        !self.pending.is_empty() || self.handler_call.is_some() || self.in_child_handler()
+        !self.pending.is_empty()
+            || self.loan.is_some()
+            || self.handler_call.is_some()
+            || self.in_child_handler()
     }
     /// A child handler of this process runs, or is about to, in a window it holds
     /// open. It is the program's own code, so it can wait for another process.
@@ -2156,6 +2180,19 @@ impl Session {
 
     /// Resume runnable threads when no return window is open.
     fn continue_run(&mut self) -> Result<()> {
+        // While a file is lent, no other thread may see its descriptor, or change the
+        // address before the caller knows it. A waiting thread can stand at the start of its
+        // signal handler. It goes on after the report.
+        if let Some(thread) = self.loan {
+            self.returned_syscall = None;
+            self.stopped = false;
+            return self.go(&format!("vCont;c:{:x}", thread.0.native_id));
+        }
+        if let Some(packet) = self.give_kept()? {
+            self.returned_syscall = None;
+            self.stopped = false;
+            return self.go(&packet);
+        }
         if self.call_goes_on() {
             return self.continue_absorbed();
         }
@@ -3501,6 +3538,8 @@ pub struct MacosTraceBackend {
     launch_view: bool,
     options: Options,
     sessions: Vec<Session>,
+    /// Files whose mappings show the run's view since their first change.
+    moved: Vec<mapping::Moved>,
     failed_retirements: Vec<Session>,
     /// Every ordered teardown this backend ran, in order. It is the teardown's
     /// diagnostic record: read-only, and never consulted by the backend itself.
@@ -3597,6 +3636,7 @@ impl MacosTraceBackend {
             launch_view: false,
             options,
             sessions: vec![],
+            moved: vec![],
             failed_retirements: vec![],
             teardown_reports: vec![],
             events: VecDeque::new(),
@@ -4986,6 +5026,7 @@ impl MacosTraceBackend {
             return self.probe_teardown_trigger("acquired");
         }
         let mut child = child_result?;
+        mapping::follow(&child.task, &self.moved)?;
         // Any setup error from here drops the stopped session. Decide what
         // Drop may trust before even resolving the child's image.
         let group = leader
@@ -6496,6 +6537,9 @@ impl MacosTraceBackend {
                 }
             }
         }
+        if self.sessions[index].kept_given(thread, signal, &regs)? {
+            return self.sessions[index].continue_absorbed();
+        }
         if self.routed_group && signal == libc::SIGTRAP && self.sessions[index].at_sigwait(pc) {
             return self.sessions[index].sigwait_comes(thread, regs);
         }
@@ -6579,6 +6623,16 @@ impl MacosTraceBackend {
                 s.returned_syscall = None;
                 s.stopped = false;
                 return s.go(&packet);
+            }
+            // While a file is lent no handler may begin. The call is made after the report, and
+            // after the signals that were kept until then.
+            if self.routed_group
+                && (s.loan.is_some() || s.gives_kept())
+                && !s.torn_down
+                && !s.parked.contains_key(&thread)
+            {
+                s.owe(thread)?;
+                return s.continue_absorbed();
             }
             // Another thread's call can take long. The handler runs beside it, as natively.
             if self.routed_group && s.runs_beside(thread)? {
@@ -6667,6 +6721,9 @@ impl MacosTraceBackend {
                     }
                 }
             } else if self.routed_group && held && open && !s.pending.contains_key(&thread) {
+                if s.gives_kept() {
+                    return s.keep_signal(thread, signal, &regs);
+                }
                 return s.signal_parked(thread, signal, &regs);
             }
         }
@@ -6736,7 +6793,7 @@ impl MacosTraceBackend {
                 .any(|p| matches!(p.kind, ReturnKind::Exec { .. }))
             {
                 Some("signal-exec-transition")
-            } else if !s.pending.is_empty() && !gate_child {
+            } else if s.loan == Some(thread) || !s.pending.is_empty() && !gate_child {
                 Some("signal-during-return-window")
             } else if (s.breaks.contains_key(&pc) && !forward_child && !asked)
                 || !s.entry.is_empty()
@@ -6756,6 +6813,10 @@ impl MacosTraceBackend {
                 return Err(unsupported(format!(
                     "{reason}: signal={signal} stop={reply}"
                 )));
+            }
+            if s.loan.is_some() || s.gives_kept() {
+                // While a file is lent no handler may begin, as for a SIGCHLD above.
+                return s.keep_signal(thread, signal, &regs);
             }
             if let Some(guard) = guard {
                 let p = &s.pending[&thread];
@@ -6909,10 +6970,7 @@ impl MacosTraceBackend {
                     {
                         return s.continue_absorbed();
                     }
-                    return Err(error(
-                        "tracee stop",
-                        format!("fatal signal/exception: {reply}"),
-                    ));
+                    return Err(error("tracee stop", fatal_stop(true, signal, &reply)));
                 }
                 if get(&regs, 31)? != sp || s.validate_park(thread, &regs).is_err() {
                     if s.in_handler(thread, &regs)? != park::Seen::Over
@@ -7026,11 +7084,21 @@ impl MacosTraceBackend {
             s.continue_absorbed()?;
             return Ok(());
         }
-        Err(error(
-            "tracee stop",
-            format!("fatal signal/exception: {reply}"),
-        ))
+        let text = fatal_stop(self.routed_group, signal, &reply);
+        Err(error("tracee stop", text))
     }
+}
+/// Why a stop ends the run. For a memory fault of a routed run, the reason comes before the
+/// registers of the reply.
+fn fatal_stop(routed: bool, signal: i32, reply: &str) -> String {
+    // debugserver's 0x91 is EXC_BAD_ACCESS, before it is a signal.
+    if routed && matches!(signal, 0x91 | libc::SIGBUS | libc::SIGSEGV) {
+        return format!(
+            "fatal signal/exception: T{signal:02x}, a memory fault, which Umbra does not hand to \
+             the program (#684): {reply}"
+        );
+    }
+    format!("fatal signal/exception: {reply}")
 }
 /// The interposer's control-block segment and section, named exactly as Mach-O
 /// stores them.
@@ -9132,12 +9200,46 @@ impl TraceBackend for MacosTraceBackend {
             }
         }
     }
-    fn map_host(&mut self, task: TaskId, mapping: umbra_platform::HostMapping) -> Result<u64> {
-        let session = &self.sessions[self.task_index(task)?];
+    fn map_host(&mut self, task: TaskId, request: umbra_platform::MapRequest) -> Result<Vec<u64>> {
+        use umbra_platform::MapRequest;
+        let index = self.task_index(task)?;
+        let session = &mut self.sessions[index];
         if !session.stopped || session.done {
             return Err(error("mmap", "target is not stopped"));
         }
-        mapping::place(&session.task, mapping)
+        match request {
+            MapRequest::Lend { thread, file } => {
+                let name = mapping::lend(&session.task, &file)?;
+                session.loan = Some(thread);
+                Ok(vec![name])
+            }
+            MapRequest::Shown {
+                thread,
+                files,
+                address,
+                length,
+            } => {
+                let shown = mapping::shown(&session.task, &files, address, length)?;
+                session.loan = Some(thread);
+                Ok(shown)
+            }
+            MapRequest::End => {
+                session.loan = None;
+                mapping::follow(&session.task, &self.moved)?;
+                Ok(vec![])
+            }
+            MapRequest::Check { file, form } => {
+                mapping::check(&session.task, file.as_ref(), form).map(|e| vec![e])
+            }
+            MapRequest::Place { file, form } => mapping::place(&session.task, &file, form),
+            MapRequest::Move { host, view } => {
+                let live = self.sessions.iter().filter(|s| !s.done);
+                let tasks: Vec<_> = live.map(|s| s.task.clone()).collect();
+                let moved = mapping::move_to(&tasks, &host, &view)?;
+                self.moved.push(moved);
+                Ok(vec![])
+            }
+        }
     }
     fn read_memory(&mut self, task: TaskId, address: u64, out: &mut [u8]) -> Result<()> {
         let i = self.task_index(task)?;
@@ -10809,6 +10911,8 @@ mod tests {
                     ),
                     replaced: false,
                     sigwait: None,
+                    loan: None,
+                    prepared: None,
                     pending: crate::ownership::Owned::new(
                         BTreeMap::new(),
                         later_id.0.native_id,
@@ -10996,16 +11100,22 @@ mod tests {
             .unwrap();
         let (_, over) = sigwait.split_once("if began.over {").unwrap();
         assert!(over.contains("None => s.continue_absorbed(),"));
-        for path in [sigwait, over, step] {
+        // The step that gives a kept signal ends as a handler's first step does.
+        let (step, kept) = step.split_once(".kept_given(").unwrap();
+        for path in [sigwait, over, step, kept] {
             assert_eq!(path.matches("continue_absorbed()").count(), 1);
         }
         let (window, notification) = notification
             .split_once("if self.routed_group && s.in_child_handler() {")
             .unwrap();
         assert!(window.contains("ReturnKind::AwaitChildSignal"));
+        // A notification is absorbed in three places: for a thread without a parked wait
+        // while a file is lent, for a sibling while the window's owner runs a handler, and
+        // for a parked wait of another child.
+        let (window, lent) = window.split_once("&& (s.loan.is_some()").unwrap();
         assert_eq!(window.matches("continue_absorbed()").count(), 0);
-        // A notification is absorbed in two places: for a sibling while the window's
-        // owner runs a handler, and for a parked wait of another child.
+        assert_eq!(lent.matches("continue_absorbed()").count(), 1);
+        assert!(lent.contains("s.owe(thread)?;"));
         let chosen = notification.find("if self.routed_group\n").unwrap();
         let (handler, notification) = notification.split_at(chosen);
         let (gate, rest) = rest
@@ -11028,8 +11138,8 @@ mod tests {
         assert_eq!(exec.matches("continue_absorbed()").count(), 1);
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            11,
-            "a sigwait that is over, a finished step, a handler's sibling, other notifications, a call beside an open one, gate, parked \
+            13,
+            "a sigwait that is over, a finished step, a kept signal's step, a lent file, a handler's sibling, other notifications, a call beside an open one, gate, parked \
              owner, a waiting call, a waiting exec and other stops must resume through \
              `continue_absorbed`, which keeps an open window's freeze"
         );

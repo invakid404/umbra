@@ -13,6 +13,7 @@ use umbra_storage_local::LocalStorage;
 use uuid::Uuid;
 mod custody;
 mod routed_calls;
+mod views;
 
 thread_local! {
     /// What `clock_now` answers on this thread; `None` is the real clock.
@@ -129,6 +130,7 @@ fn recovery(run_id: RunId) -> RecoveryState {
         tail: JournalTailRecovery::Intact,
         // Nothing declared this run unrecoverable; see the field.
         recovery_required: false,
+        mapped_stores: vec![],
         clean: true,
     }
 }
@@ -998,6 +1000,17 @@ impl Fixture {
         }
         self.complete(prepared);
     }
+    /// A program maps this unchanged file, shared.
+    fn lend(&mut self, fd: TracedFd) -> FdState {
+        let views = self.shadow_root.with_file_name("views");
+        self.overlay.set_mapped_views(views);
+        let lent = self.overlay.lend_mapping(&self.process, fd, true);
+        let Ok(Ok(Lent::File(file))) = lent else {
+            panic!("{lent:?}")
+        };
+        assert!(file.object.is_some() && !file.write);
+        self.process.fds[&fd].clone()
+    }
     fn read(&mut self, name: &[u8]) -> Result<Vec<u8>> {
         let mut buffer = vec![0; 128];
         let count = self.overlay.read_at(&root(name)?, 0, &mut buffer)?;
@@ -1042,8 +1055,7 @@ fn positioned_fixture() -> Fixture {
 #[test]
 fn routed_append_open_without_write_access_leaves_a_shared_mapping() {
     let mut f = positioned_fixture();
-    let state = &f.process.fds[&TracedFd(4096)];
-    f.overlay.register_host_mapping(state, true, 0, 1).unwrap();
+    f.lend(TracedFd(4096));
     let open = |flags| FsOp::Open {
         dir: DirRef::Cwd,
         path: bytes(b"seed"),
@@ -1089,8 +1101,7 @@ fn routed_append_open_without_write_access_leaves_a_shared_mapping() {
 // Replace the selected name only after resolution has accepted an unrelated file.
 fn mapped_prepare_swap(op: FsOp, replaced: &str) {
     let mut f = positioned_fixture();
-    let state = &f.process.fds[&TracedFd(4096)];
-    f.overlay.register_host_mapping(state, true, 0, 1).unwrap();
+    let state = f.lend(TracedFd(4096));
     for name in ["src", "dst"] {
         fs::write(f.base_root.join(name), b"unmapped").unwrap();
     }
@@ -1121,7 +1132,7 @@ fn mapped_prepare_swap(op: FsOp, replaced: &str) {
         .prepare(OperationId(Uuid::new_v4()), &action)
         .unwrap_err();
     assert_eq!(refusal.kind, ErrorKind::UnsupportedCapability);
-    assert!(refusal.context.contains("shadow of shared mapped file"));
+    assert!(refusal.context.contains("programs map that one"));
     assert!(f.overlay.pending.is_none() && !f.overlay.poisoned);
     assert!(f.log.lock().unwrap().records.is_empty());
     assert_eq!(fs::read_dir(&f.shadow_root).unwrap().count(), 0);
@@ -1140,6 +1151,80 @@ fn mapped_prepare_swap(op: FsOp, replaced: &str) {
             .object_id,
         state.object
     );
+}
+
+/// The report of a mapped host file. A failed call leaves nothing mapped. A private mapping
+/// must be made again exactly if the run changed the file since the loan.
+#[test]
+fn mapped_report() {
+    let fd = TracedFd(4096);
+    let mut f = positioned_fixture();
+    let object = f.process.fds[&fd].object;
+    f.lend(fd);
+    assert!(f.overlay.maps_host(&object), "during the loan");
+    assert!(!f.overlay.mapping_reported(&f.process, fd, false).unwrap());
+    assert!(!f.overlay.maps_host(&object), "after a call that failed");
+
+    let private = |f: &mut Fixture| {
+        let lent = f.overlay.lend_mapping(&f.process, fd, false);
+        let Ok(Ok(Lent::File(file))) = lent else {
+            panic!("{lent:?}")
+        };
+        file.object.is_some()
+    };
+    assert!(private(&mut f) && !f.overlay.maps_host(&object));
+    assert!(!f.overlay.mapping_reported(&f.process, fd, true).unwrap());
+
+    f.lend(fd);
+    assert!(!f.overlay.mapping_reported(&f.process, fd, true).unwrap());
+    assert!(f.overlay.maps_host(&object), "a shared mapping that worked");
+
+    // Lent before the run's first change, and reported after it.
+    assert!(private(&mut f));
+    let (path, stat) = (
+        root(b"seed").unwrap(),
+        f.overlay.lookup(&root(b"seed").unwrap()),
+    );
+    f.overlay.check_mapped(&path, &stat.unwrap().0).unwrap_err();
+    let (_, view) = f.overlay.mapping_to_move().unwrap().unwrap();
+    fs::write(native(&view), b"run").unwrap();
+    f.overlay.mapping_moved().unwrap();
+    assert!(f.overlay.mapping_reported(&f.process, fd, true).unwrap());
+    assert!(!private(&mut f), "the second loan is the view");
+    assert!(!f.overlay.mapping_reported(&f.process, fd, true).unwrap());
+}
+
+/// The name of a file went, or shows another file, after the program opened it. A private
+/// loan and the report of one name the operation, and why Umbra cannot find the file.
+#[test]
+fn mapped_lost_name() {
+    let fd = TracedFd(4096);
+    let mut wrong = Vec::new();
+    for (replaced, happened) in [(false, "removed while open"), (true, "replaced while open")] {
+        let mut f = positioned_fixture();
+        f.lend(fd);
+        f.overlay.mapping_reported(&f.process, fd, false).unwrap();
+        let lent = f.overlay.lend_mapping(&f.process, fd, false).unwrap();
+        assert!(matches!(lent, Ok(Lent::File(_))));
+        let host = f.base_root.join("seed");
+        fs::rename(&host, f.base_root.join("moved")).unwrap();
+        if replaced {
+            fs::write(&host, b"another file").unwrap();
+        }
+        let report = f.overlay.mapping_reported(&f.process, fd, true);
+        let report = report.expect_err("the report").context;
+        let Ok(Ok(Lent::Refused { reason, .. })) = f.overlay.lend_mapping(&f.process, fd, false)
+        else {
+            panic!("a loan without the file")
+        };
+        for text in [report, reason.context] {
+            let parts = ["mmap of a routed file", happened, "only by its name"];
+            if !parts.iter().all(|part| text.contains(part)) {
+                wrong.push(text);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -9812,10 +9897,7 @@ fn routed_fchmod_authority() {
 
     let mut mapped = positioned_fixture();
     let fd = TracedFd(4096);
-    mapped
-        .overlay
-        .register_host_mapping(&mapped.process.fds[&fd], true, 0, 1)
-        .unwrap();
+    mapped.lend(fd);
     for mode in [0o755, 0o100755] {
         let err = mapped
             .overlay

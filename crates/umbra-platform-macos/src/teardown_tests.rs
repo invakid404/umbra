@@ -60,6 +60,8 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             twin: PathBuf::new(),
             interposer: None,
             sigwait: None,
+            loan: None,
+            prepared: None,
             channel: None,
             spawn: None,
             replaced: false,
@@ -7551,6 +7553,466 @@ pub(super) mod routed {
         });
         eprintln!("\nrouted: routed_park_signal_before_answer verified");
     }
+    /// Thread 8 maps a lent file, and parked thread 7 takes SIGUSR1. That shows at the next
+    /// resume, or as a stop of its own. Thread 7 gets its one step to the start of its handler.
+    /// Until the last report only thread 8 runs, also through a second loan. Then comes the
+    /// question about the handler, which begins once, and the wait ends with EINTR.
+    #[test]
+    fn routed_park_signal_during_loan() {
+        for own_stop in [false, true] {
+            peer_case(|b, p| {
+                let (parked, owner) = (tid(7, 1), tid(8, 1));
+                let pc = readable_wait(b);
+                let s = &mut b.sessions[0];
+                s.news.routed = true;
+                s.news.begun.insert(parked);
+                s.thread = owner;
+                s.loan = Some(owner);
+                b.sessions[1].done = true;
+                let step = "vCont;S1e:7";
+                if own_stop {
+                    packet(p, &context(pc));
+                    b.stop(0, "T1ethread:7;".into(), false).unwrap();
+                    wire(p, "g;thread:7; vCont;S1e:7");
+                } else {
+                    b.sessions[0].stopped = true;
+                    park::TAKEN.set(Some(libc::SIGUSR1 as u32));
+                    let replies = helper(p, pc, "m7,8", step, |_, _| "T1ethread:7;".into());
+                    let end = b.sessions[0].continue_run();
+                    park::TAKEN.set(None);
+                    end.unwrap();
+                    let seen = replies.join().unwrap();
+                    let runs: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+                    assert_eq!(runs, [step], "{seen:?}");
+                }
+                assert_eq!(b.sessions[0].loan, Some(owner));
+
+                // The step ends at the start of the handler. The kernel saved the wait's state.
+                let mut saved = [0u64; 64];
+                saved[272 / 8] = pc;
+                let mut outer = [0u64; 8];
+                outer[48 / 8] = saved.as_mut_ptr() as u64;
+                let mut regs = rsp::unhex(&context(trampoline())).unwrap();
+                regs[4 * 8..][..8].copy_from_slice(&(outer.as_ptr() as u64).to_le_bytes());
+                let replies = remembers(p, regs, "c");
+                b.stop(0, "T05thread:7;".into(), false).unwrap();
+                let waits = |b: &MacosTraceBackend| {
+                    let s = &b.sessions[0];
+                    s.pending.is_empty() && s.news.entered.len() == 1 && s.loan == Some(owner)
+                };
+                assert!(waits(b), "the question is put off");
+                // The report asks for a second loan, and the loan stays open between the two.
+                for _ in 0..2 {
+                    b.sessions[0].stopped = true;
+                    b.sessions[0].continue_run().unwrap();
+                    assert!(waits(b));
+                }
+                b.sessions[0].stopped = true;
+                let task = b.sessions[0].id;
+                b.map_host(task, umbra_platform::MapRequest::End).unwrap();
+                b.sessions[0].continue_run().unwrap();
+                let Some(ReturnKind::SignalAction { address, .. }) =
+                    b.sessions[0].pending.get(&parked).map(|w| &w.kind)
+                else {
+                    panic!("no question after the last report");
+                };
+                // The kernel's answer: a handler without SA_RESTART.
+                // SAFETY: a zero `sigaction` is valid, and the question names scratch memory.
+                unsafe { (*address as *mut libc::sigaction).write_volatile(std::mem::zeroed()) };
+                b.stop(0, "T05thread:7;".into(), false).unwrap();
+                let seen = replies.join().unwrap();
+                let run = |r: &&String| r.starts_with("vCont") || *r == "c";
+                let runs: Vec<_> = seen.iter().filter(run).collect();
+                // Three times the thread that maps alone, the question, then everyone.
+                let expected = ["vCont;c:8", "vCont;c:8", "vCont;c:8", "vCont;c:7", "c"];
+                assert_eq!(runs, expected, "{seen:?}");
+                assert!(b.sessions[0].news.entered.is_empty());
+                // The wait's answer, in the state to which the handler returns.
+                let at = saved.as_ptr() as u64;
+                let word = |v: u64| rsp::hex(&v.to_le_bytes());
+                for (at, value) in [(at + 16, libc::EINTR as u64), (at + 272, pc + 4)] {
+                    let write = format!("M{at:x},8:{}", word(value));
+                    assert!(seen.contains(&write), "{write}: {seen:?}");
+                }
+            });
+        }
+        eprintln!("\nrouted: routed_park_signal_during_loan verified");
+    }
+    /// The same with a signal that ends the process: its step has no handler to begin.
+    #[test]
+    fn routed_park_loan_signal_ends() {
+        peer_case(|b, p| {
+            let (parked, owner) = (tid(7, 1), tid(8, 1));
+            let pc = readable_wait(b);
+            let s = &mut b.sessions[0];
+            // This process has no handler for SIGUSR1.
+            s.id.0.native_id = u64::from(std::process::id());
+            s.news.routed = true;
+            s.loan = Some(owner);
+            packet(p, &context(pc));
+            b.stop(0, "T1ethread:7;".into(), false).unwrap();
+            wire(p, "g;thread:7; vCont;S1e:7");
+            let s = &b.sessions[0];
+            assert!(s.frame.is_none() && !s.parked.contains_key(&parked));
+        });
+        eprintln!("\nrouted: routed_park_loan_signal_ends verified");
+    }
+    /// Thread 8 maps a lent file, and thread 9, which has no parked wait, stops with a signal.
+    /// The call for a child's end is owed until after the report, with and without a parked
+    /// wait. An ordinary signal is kept. With a pending call it ends the run as on any other
+    /// return window.
+    #[test]
+    fn routed_park_loan_other_thread() {
+        let mut wrong = Vec::new();
+        for (parked, stop, expected) in [
+            (true, "T14thread:9;", "owed"),
+            (false, "T14thread:9;", "owed"),
+            (true, "T1ethread:9;", "[\"vCont;c:8\"]"),
+            (false, "T1ethread:9;", "[\"vCont;c:8\"]"),
+        ] {
+            peer_case(|b, p| {
+                let pc = readable_wait(b);
+                let s = &mut b.sessions[0];
+                // This process has a handler for both signals.
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.news.routed = true;
+                s.loan = Some(tid(8, 1));
+                if !parked {
+                    s.parked.clear();
+                }
+                let replies = helper(p, pc + 8, "m7,8,9", "", |_, _| unreachable!());
+                let end = b.stop(0, stop.into(), false);
+                b.sessions[0].rsp.test_close();
+                let seen = replies.join().unwrap();
+                let runs: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+                let s = &b.sessions[0];
+                let found = match end {
+                    Err(e) => e.to_string(),
+                    Ok(()) if !b.events.is_empty() => "goes to the supervisor".into(),
+                    Ok(()) if s.news.notice == park::Notice::Lost && runs == ["vCont;c:8"] => {
+                        "owed".into()
+                    }
+                    Ok(()) => format!("{runs:?}"),
+                };
+                if !found.contains(expected) {
+                    wrong.push(format!("parked {parked}, {stop} {found}, not {expected}"));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // The owed call comes after the report, once: nothing is owed after the handler's entry,
+        // and a further resume without a new end of a child sends nothing.
+        for parked in [true, false] {
+            peer_case(|b, p| {
+                const SP: u64 = 0x9000;
+                let (owner, thread) = (tid(8, 1), tid(9, 1));
+                let pc = readable_wait(b);
+                let mut saved = [0u64; 64];
+                (saved[272 / 8], saved[264 / 8]) = (pc + 4, SP);
+                let mut outer = [0u64; 8];
+                outer[48 / 8] = saved.as_mut_ptr() as u64;
+                let at = Stands::default();
+                let all = [7, 8, 9].map(|t| (t, standing(if t == 7 { pc } else { pc + 4 }, SP)));
+                at.lock().unwrap().extend(all);
+                let s = &mut b.sessions[0];
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.news.routed = true;
+                s.loan = Some(owner);
+                if !parked {
+                    s.parked.clear();
+                }
+                park::TOLD.with(|told| told.borrow_mut().clear());
+                let sent = || park::TOLD.with(|told| told.borrow().clone());
+                let replies = stands(p, if parked { "m7,8,9" } else { "m8,9" }, &at);
+                b.stop(0, "T14thread:9;".into(), false).unwrap();
+                // The report asks for a second loan.
+                b.sessions[0].stopped = true;
+                b.sessions[0].continue_run().unwrap();
+                assert!(sent().is_empty(), "nothing is sent during a loan");
+                assert_eq!(b.sessions[0].news.owed[&thread].len(), 1);
+                let task = b.sessions[0].id;
+                b.sessions[0].stopped = true;
+                b.map_host(task, umbra_platform::MapRequest::End).unwrap();
+                b.sessions[0].continue_run().unwrap();
+                // The program is asked what is pending and which handler it has. Nothing is, and
+                // the handler is the one from before the loan. Each answer returns at its gate.
+                while let Some((&asked, question)) = b.sessions[0].pending.iter().next() {
+                    let id = asked.0.native_id;
+                    let gate = question.gate;
+                    let mut all = at.lock().unwrap();
+                    let regs = all.get_mut(&id).unwrap();
+                    (regs[PC], regs[0]) = (gate, 0);
+                    drop(all);
+                    b.stop(0, format!("T05thread:{id};"), false).unwrap();
+                }
+                assert_eq!(sent(), [9], "parked {parked}");
+                // Its own stop, then the step to the start of the handler. Without a parked wait
+                // the supervisor gives the signal back.
+                b.stop(0, "T14thread:9;".into(), false).unwrap();
+                if let Some(TraceEvent::Signal {
+                    thread,
+                    signal,
+                    token,
+                    ..
+                }) = b.events.pop_front()
+                {
+                    assert!(!parked);
+                    b.resume(ResumeCommand {
+                        thread,
+                        signal: Some(signal),
+                        mode: ResumeMode::Signal(token),
+                    })
+                    .unwrap();
+                }
+                let begun = in_handler(libc::SIGCHLD, SP - 0x800, &outer);
+                at.lock().unwrap().insert(9, begun);
+                b.stop(0, "T05thread:9;".into(), false).unwrap();
+                let clear = |b: &MacosTraceBackend| {
+                    let news = &b.sessions[0].news;
+                    news.owed.is_empty() && news.notice != park::Notice::Lost
+                };
+                assert!(
+                    clear(b),
+                    "parked {parked}: still owed at the handler's entry"
+                );
+                b.sessions[0].stopped = true;
+                b.sessions[0].continue_absorbed().unwrap();
+                b.sessions[0].rsp.test_close();
+                let seen = replies.join().unwrap();
+                assert!(clear(b) && b.events.is_empty());
+                assert_eq!(sent(), [9], "parked {parked}: {seen:?}");
+                let steps = seen.iter().filter(|r| *r == "vCont;S14:9").count();
+                assert_eq!(steps, 1, "parked {parked}: {seen:?}");
+            });
+        }
+        eprintln!("\nrouted: routed_park_loan_other_thread verified");
+    }
+    /// The registers of each thread, as the platform and the test last set them.
+    type Stands = Arc<std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 34]>>>;
+    /// A thread at `pc`, with the registers of a `wait4` for child 42.
+    fn standing(pc: u64, sp: u64) -> [u64; 34] {
+        let mut regs = [0; 34];
+        (regs[0], regs[16], regs[31], regs[PC]) = (42, 7, sp, pc);
+        regs
+    }
+    /// The start of a handler for `signal`, whose saved state is at `outer`.
+    fn in_handler(signal: i32, sp: u64, outer: &[u64; 8]) -> [u64; 34] {
+        let mut regs = standing(trampoline(), sp);
+        // No details are in the saved state, so the same place serves for them.
+        (regs[2], regs[3], regs[4]) = (signal as u64, outer.as_ptr() as u64, outer.as_ptr() as u64);
+        regs
+    }
+    /// The helper's side of a program whose threads stand where `at` says. A resume has no answer.
+    /// Returns the resumes.
+    fn stands(
+        p: &std::net::TcpStream,
+        threads: &'static str,
+        at: &Stands,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        let scratch = Box::leak(Box::new([0u64; 2048])).as_ptr() as u64;
+        let at = at.clone();
+        let mut helper = p.try_clone().unwrap();
+        helper.set_read_timeout(None).unwrap();
+        std::thread::spawn(move || {
+            let (mut byte, mut body, mut seen) = ([0], String::new(), vec![]);
+            while helper.read(&mut byte).is_ok_and(|n| n == 1) {
+                body.push(byte[0] as char);
+                let Some((request, sum)) = body.split_once('#') else {
+                    continue;
+                };
+                if sum.len() < 2 {
+                    continue;
+                }
+                let request = request.trim_start_matches(['$', '+']).to_owned();
+                body.clear();
+                let reply = match &request[..] {
+                    r if r.starts_with("vCont") || r == "c" => {
+                        seen.push(request);
+                        continue;
+                    }
+                    r if r.starts_with("g;thread:") => {
+                        let id = r[9..].trim_end_matches(';');
+                        let id = u64::from_str_radix(id, 16).unwrap();
+                        let regs = at.lock().unwrap()[&id];
+                        rsp::hex(
+                            &regs
+                                .iter()
+                                .flat_map(|x| x.to_le_bytes())
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                    "qfThreadInfo" => threads.into(),
+                    "qsThreadInfo" => "l".into(),
+                    r if r.starts_with("_M") => format!("{scratch:x}"),
+                    r => {
+                        if let Some((number, rest)) =
+                            r.strip_prefix('P').and_then(|r| r.split_once('='))
+                        {
+                            let (value, thread) = rest.split_once(";thread:").unwrap();
+                            let value = rsp::unhex(value).unwrap().try_into().unwrap();
+                            let hex = |n: &str| u64::from_str_radix(n, 16).unwrap();
+                            let id = hex(thread.trim_end_matches(';'));
+                            at.lock().unwrap().get_mut(&id).unwrap()[hex(number) as usize] =
+                                u64::from_le_bytes(value);
+                        }
+                        "OK".into()
+                    }
+                };
+                packet(&mut helper, &reply);
+            }
+            seen
+        })
+    }
+    /// Thread 8 maps a lent file. Threads 9 and 10 have no parked wait and take ordinary signals:
+    /// each of `stops`. Until the last report only thread 8 runs, also through a second loan.
+    /// Then the signals come in this order, each alone for one step, to the start of its handler.
+    /// With `late` the step finds the signal still pending, and the thread's own stop is first.
+    /// Returns the resumes after the last report, or the reason of the run's end.
+    fn kept(parked: bool, late: bool, stops: &[&'static str]) -> Vec<String> {
+        let mut found = vec![];
+        peer_case(|b, p| {
+            const SP: u64 = 0x9000;
+            let pc = readable_wait(b);
+            let owner = tid(8, 1);
+            // The state that the kernel saved for a handler: where the thread was.
+            let mut saved = [0u64; 64];
+            (saved[272 / 8], saved[264 / 8]) = (pc + 4, SP);
+            let mut outer = [0u64; 8];
+            outer[48 / 8] = saved.as_mut_ptr() as u64;
+            let at = Stands::default();
+            let all = [7, 8, 9, 10].map(|t| (t, standing(if t == 7 { pc } else { pc + 4 }, SP)));
+            at.lock().unwrap().extend(all);
+            let s = &mut b.sessions[0];
+            s.id.0.native_id = (i32::MAX - 2) as u64;
+            s.news.routed = true;
+            s.loan = Some(owner);
+            if !parked {
+                s.parked.clear();
+            }
+            let replies = stands(p, if parked { "m7,8,9,a" } else { "m8,9,a" }, &at);
+            let mut end = Ok(());
+            for stop in stops {
+                end = end.and_then(|_| b.stop(0, (*stop).into(), false));
+            }
+            // The report asks for a second loan.
+            if end.is_ok() {
+                b.sessions[0].stopped = true;
+                end = b.sessions[0].continue_run();
+            }
+            let mut steps = 0;
+            if end.is_ok() {
+                b.sessions[0].stopped = true;
+                let task = b.sessions[0].id;
+                b.map_host(task, umbra_platform::MapRequest::End).unwrap();
+                end = b.sessions[0].continue_run();
+                steps = stops.len();
+            }
+            for stop in stops.iter().take(steps) {
+                if end.is_err() {
+                    break;
+                }
+                let id = if stop.contains(":9;") { 9 } else { 10 };
+                if late {
+                    end = b.stop(0, (*stop).into(), false);
+                }
+                let signal = if stop.starts_with("T1e") { 30 } else { 31 };
+                let begun = in_handler(signal, SP - 0x800, &outer);
+                at.lock().unwrap().insert(id, begun);
+                let step = format!("T05thread:{id:x};");
+                end = end.and_then(|_| b.stop(0, step, false));
+            }
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            assert!(b.events.is_empty(), "no signal goes to the supervisor");
+            found = match end {
+                Err(e) => vec![e.to_string()],
+                Ok(()) => {
+                    let (loan, rest) = seen.split_at(stops.len() + 1);
+                    assert!(loan.iter().all(|r| r == "vCont;c:8"), "{seen:?}");
+                    rest.to_vec()
+                }
+            };
+        });
+        found
+    }
+    /// An ordinary signal of a thread without a parked wait waits for the last report.
+    #[test]
+    fn routed_park_loan_kept() {
+        let mut wrong = Vec::new();
+        // With a parked wait its thread is asked about the handler next, alone as ever.
+        for (parked, late, all) in [
+            (false, false, "c"),
+            (false, true, "c"),
+            (true, false, "vCont;c:7"),
+            (true, true, "vCont;c:7"),
+        ] {
+            let found = kept(parked, late, &["T1ethread:9;"]);
+            let steps = if late { 2 } else { 1 };
+            let mut expected = vec!["vCont;S1e:9".to_owned(); steps];
+            expected.push(all.into());
+            if found != expected {
+                wrong.push(format!("parked {parked}, late {late}: {found:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_loan_kept verified");
+    }
+    /// Two threads took one each. Both handlers begin before the program goes on.
+    #[test]
+    fn routed_park_loan_kept_order() {
+        let found = kept(false, false, &["T1ethread:9;", "T1fthread:a;"]);
+        assert_eq!(found, ["vCont;S1e:9", "vCont;S1f:a", "c"]);
+        eprintln!("\nrouted: routed_park_loan_kept_order verified");
+    }
+    /// The send of a kept signal finds no such thread. If the process does not list it any more,
+    /// it has ended, and its signal with it. If it is still listed, it only could not be read.
+    #[test]
+    fn routed_park_loan_kept_gone() {
+        const PROC_PIDLISTTHREADIDS: i32 = 28;
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut ids = [0u64; 8];
+        let size = std::mem::size_of_val(&ids) as i32;
+        // SAFETY: a writable array and its own size.
+        let n = unsafe {
+            libc::proc_pidinfo(pid, PROC_PIDLISTTHREADIDS, 0, ids.as_mut_ptr().cast(), size)
+        };
+        let mut found = Vec::new();
+        for id in [ids[0], u64::MAX >> 1] {
+            peer_case(|b, p| {
+                let pc = readable_wait(b);
+                let at = Stands::default();
+                at.lock().unwrap().insert(id, standing(pc + 4, 0x9000));
+                let s = &mut b.sessions[0];
+                s.parked.clear();
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.loan = Some(tid(8, 1));
+                let replies = stands(p, "m8", &at);
+                b.stop(0, format!("T1ethread:{id:x};"), false).unwrap();
+                let s = &mut b.sessions[0];
+                // The thread list is read from this process, and the other facts from the child.
+                own_memory(s);
+                s.news.routed = false;
+                s.id.0.native_id = pid as u64;
+                s.loan = None;
+                s.stopped = true;
+                let end = s.continue_run().map_err(|e| e.to_string());
+                s.rsp.test_close();
+                let last = replies.join().unwrap().pop().unwrap();
+                found.push(end.err().unwrap_or(last));
+            });
+        }
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(n >= 8 && ids[0] != 0);
+        let (read, ended) = (&found[0], &found[1]);
+        assert!(read.contains("could not be read"), "{found:?}");
+        assert_eq!(ended, "c");
+        eprintln!("\nrouted: routed_park_loan_kept_gone verified");
+    }
     /// The CPU time of waiting thread 7 rose when its child ended, and no stop has shown the
     /// child's signal. A call is made in its place only if thread 7 must have taken it. If the
     /// thread blocks SIGCHLD, the rise was a wake. If a SIGUSR1 that it blocks became pending on
@@ -8928,4 +9390,81 @@ pub(super) mod routed {
         }
         eprintln!("\nrouted: read_channel_stale_image verified");
     }
+}
+
+/// Only the memory fault of a routed run has its own text (#684).
+#[test]
+fn mapped_fault_text() {
+    for (routed, signal, reply) in [
+        (false, 0x91, "T91x"),
+        (true, 6, "T06x"),
+        (false, 11, "T0bx"),
+    ] {
+        let text = fatal_stop(routed, signal, reply);
+        assert_eq!(text, format!("fatal signal/exception: {reply}"));
+    }
+    for signal in [0x91, libc::SIGBUS, libc::SIGSEGV] {
+        let text = fatal_stop(true, signal, "reply");
+        assert!(text.contains("#684") && text.ends_with(": reply"), "{text}");
+    }
+}
+
+/// While a program maps a lent file, or is in its `msync`, no path can let another of its
+/// threads run: not a sibling, not one that is owed a signal, not all of them.
+#[test]
+fn mapped_window_owner_only() {
+    let (rsp, mut peer) = Rsp::retirement_test_pair();
+    let mut session = session(i32::MAX, rsp);
+    let (owner, sibling) = (tid(0xa1, 1), tid(0xb2, 1));
+    session.thread = owner;
+    session.loan = Some(owner);
+    for packet in [
+        "c",
+        "vCont;c",
+        "vCont;c:b2",
+        "vCont;c:a1;c:b2",
+        "vCont;C14:b2;c:a1",
+        "vCont;S14:b2;c:a1",
+        // One step with a signal, which no waiting thread took.
+        "vCont;S14:b2",
+        "vCont;S14:a1",
+        "vCont;s:b2",
+    ] {
+        let Err(refusal) = session.go(packet) else {
+            panic!("{packet} was sent")
+        };
+        assert!(refusal.context.contains("another thread would run"));
+    }
+    assert!(session.window_open() && !session.can_ask());
+    session.stopped = true;
+    session.returned_syscall = Some(sibling);
+    session.continue_run().unwrap();
+    // A waiting sibling took a signal: its step to the start of its handler, and no other.
+    let step = "vCont;S1e:b2";
+    for packet in [
+        "vCont;c:b2",
+        "vCont;C1e:b2",
+        "vCont;S1e:b2;c",
+        "vCont;S1e:b21",
+        "vCont;S14:b2",
+    ] {
+        session.prepared = Some(step.into());
+        assert!(session.go(packet).is_err(), "{packet}");
+    }
+    session.prepared = Some(step.into());
+    session.go(step).unwrap();
+    assert!(session.go(step).is_err(), "the step is made once");
+    session.loan = None;
+    session.go("vCont;c").unwrap();
+    session.done = true;
+    // Everything that was sent, up to the end of the connection.
+    drop(session);
+    let mut sent = String::new();
+    peer.read_to_string(&mut sent).unwrap();
+    let packets: Vec<_> = sent
+        .split('$')
+        .skip(1)
+        .map(|p| p.split('#').next().unwrap())
+        .collect();
+    assert_eq!(packets, ["vCont;c:a1", "vCont;S1e:b2", "vCont;c"]);
 }

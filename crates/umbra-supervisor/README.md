@@ -141,7 +141,10 @@ session accepts.
 `ResumeOutcome::recovery_required` is the verdict, read from the bound session
 through `NamespaceSession::requires_recovery` rather than re-derived. `Ok` means
 the reopen worked, **not** that the run is usable; a caller that ignores that
-field has ignored the point of the reopen.
+field has ignored the point of the reopen. `ResumeOutcome::mapped_stores` names the files
+that programs could store to through a mapping when the run was cut off, and the local
+copy kept of each in `<state_root>/<run-id>/mapped`. Such a run always needs recovery.
+A run that completes removes that folder.
 
 The writer epoch is not managed here. Every backend already advances it across a
 reopen: `umbra-storage-{local,nfs,tar}` read the run's persisted epoch in
@@ -324,11 +327,21 @@ or the floored interval leaves no timeout headroom before expiry.
 <!-- memoria:section id="event-loop" files="src/events.rs src/lib.rs src/native_admission.rs src/ofd.rs" -->
 ## Event loop
 
-For a routed `mmap` trap the supervisor checks the descriptor and the full
-flag and protection masks. A plain shared read requires the overlay to
-register the binding before the platform can place a shared view in the
-stopped task. A missing descriptor returns `EBADF`; a refused mapping stops
-the run. Closing or reusing the number does not release the object guard.
+A routed `mmap` stops twice. At the first stop the supervisor asks the overlay which
+local file to lend and the platform to lend it. At the second the program has made the
+kernel's call and says whether it worked. If the overlay then wants a private mapping made
+again, both stops come once more, and the program's other threads wait until the last one. With no descriptor number free, Umbra places the mapping at a stop in between.
+A zero length, or an offset or a fixed address that is not aligned, gets `EINVAL` before any
+loan. A missing descriptor returns `EBADF`. If Umbra has no file to lend (a limit of Umbra,
+no room, or a name that went or shows another file), the platform first asks the kernel
+about the same form on an empty file, if there is room for one. A call that is not valid
+gets that errno. Any other failure ends the run at once. With no room for the local copy a
+plain private read is copied; any other valid call ends the run. `msync` also has two stops: which parts of which views the range shows is noted
+before the kernel's call, and they are sent to the store after it, if it worked.
+Closing or reusing the number has no effect on a mapping.
+
+The first change of a host file that programs map shared makes `resolve` name a view. The supervisor
+has the platform move the mappings and resolves the call again, once per mapped file.
 
 For `ScriptLookup`, the supervisor records the stopped thread, asks the
 namespace to classify the requested path in the run and replies
@@ -633,7 +646,7 @@ the two disagree. `validate` requires `experimental-userspace-interpose-v1` from
 the platform for such a run and `experimental-open-rewrite-v1` from storage for
 every other.
 
-Three things change for a routed run and nothing else does:
+Four things change for a routed run and nothing else does:
 
 1. **The launch** sets `LaunchPolicy::interpose` and `descriptor_limit`, so the
    platform loads umbra's interposer into the target image and fences the
@@ -649,6 +662,7 @@ Three things change for a routed run and nothing else does:
    store-root grant a kernel-path run receives, and anything appearing under it
    is an operation that escaped routing -- which the fixture suite asserts
    against.
+4. **Local copies of mapped files** live in `<state_root>/<run-id>/mapped`.
 
 **A routed run is single-host, and the refusal that keeps that honest is not
 optional.** A writer `journal.open` against an existing-but-empty directory
@@ -704,11 +718,11 @@ spawn's starting directory, `start_entry` identifies special entries as
 non-directories without opening them. `can_search` asks the kernel to
 traverse the selected directory with the caller's permissions.
 
-After the first routed shared host mapping, `stage_copy` checks the open
+While a host file that was mapped shared, or is lent for that, has not been moved, `stage_copy` checks the open
 file's type, device, inode and size against the resolved source. It reads
 that handle into an anonymous temporary file so the overlay can recheck
-the names before changing the store. A run without a shared host mapping
-keeps using `read_at` for each chunk.
+the names before changing the store. A file that programs map is copied from its view.
+Otherwise copies use `read_at` for each chunk.
 
 On macOS, for a component over 255 bytes, `start_name_too_long` uses
 `rustix::fs::open` with `libc::O_SEARCH` to open the selected directory

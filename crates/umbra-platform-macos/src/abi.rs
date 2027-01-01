@@ -1652,7 +1652,7 @@ mod tests {
             ("UMBRA_OP_SEEK", umbra_platform::INTERPOSE_SEEK),
             ("UMBRA_OP_PREAD", umbra_platform::INTERPOSE_PREAD),
             ("UMBRA_OP_GETPATH", umbra_platform::INTERPOSE_GETPATH),
-            ("UMBRA_OP_REFUSE_MAP", umbra_platform::INTERPOSE_REFUSE_MAP),
+            ("UMBRA_OP_PLACE_MAP", umbra_platform::INTERPOSE_PLACE_MAP),
             ("UMBRA_OP_DUP", umbra_platform::INTERPOSE_DUP),
             ("UMBRA_OP_DUP2", umbra_platform::INTERPOSE_DUP2),
             ("UMBRA_OP_SETFD", umbra_platform::INTERPOSE_SETFD),
@@ -1668,6 +1668,9 @@ mod tests {
             ("UMBRA_OP_PWRITEV", umbra_platform::INTERPOSE_PWRITEV),
             ("UMBRA_OP_READV", umbra_platform::INTERPOSE_READV),
             ("UMBRA_OP_PREADV", umbra_platform::INTERPOSE_PREADV),
+            ("UMBRA_OP_LEND_MAP", umbra_platform::INTERPOSE_LEND_MAP),
+            ("UMBRA_OP_END_MAP", umbra_platform::INTERPOSE_END_MAP),
+            ("UMBRA_OP_SYNC_MAP", umbra_platform::INTERPOSE_SYNC_MAP),
         ] {
             assert_eq!(
                 ours,

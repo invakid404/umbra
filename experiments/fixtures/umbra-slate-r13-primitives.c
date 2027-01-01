@@ -89,9 +89,7 @@ int c13_main(int argc, const char **argv) {
     if (map==MAP_FAILED) { result=-1; error=errno; answer="MAP_FAILED"; }
     else {
       answer="mapped";
-      if (native || which==5) {
-        memcpy(map,"C13!",4); memory=memcmp(map,"C13!",4)?"false":"true";
-      }
+      memcpy(map,"C13!",4); memory=memcmp(map,"C13!",4)?"false":"true";
       unmapped=munmap(map,page);
     }
   }
@@ -107,10 +105,10 @@ int c13_main(int argc, const char **argv) {
     snprintf(fdtext,sizeof fdtext,"%d",fd);
   }
   if (result) snprintf(errtext,sizeof errtext,"%d",error);
-  int expected_exit=native||which<=2||which==5?0:9;
-  int good=native||which<=2||which==5 ? result==0 : result==-1 && error==EBADF;
+  int expected_exit=native||which!=3?0:9;
+  int good=native||which!=3 ? result==0 : result==-1 && error==EBADF;
   if (((native && which<=3)||which<=2) && unlocked!=0) good=0;
-  if ((native && which==4)||which==5) if (unmapped!=0 || strcmp(memory,"true")) good=0;
+  if (which>=4) if (unmapped!=0 || strcmp(memory,"true")) good=0;
   char sentinel[160], report[2048];
   snprintf(sentinel,sizeof sentinel,"C13-SENTINEL %s %s %s\n",id,mode,nonce);
   if (emit(root,"c13-sentinel.txt",sentinel)) return 70;

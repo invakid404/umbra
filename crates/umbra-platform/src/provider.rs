@@ -174,8 +174,8 @@ pub enum Request {
     /// Stage starting directories for local development without interposition
     /// or routed NFS runs. The caller stays stopped.
     PrepareSpawnDirectories(umbra_core::SpawnDirectories),
-    /// Share a checked read-only host view.
-    MapHost(TaskId, super::HostMapping),
+    /// One step of a routed file's `mmap`, `msync` or move.
+    MapHost(TaskId, super::MapRequest),
     /// A routed sequential read's bytes, respecting memory protection.
     CopyoutRead {
         /// Task.
@@ -231,8 +231,8 @@ pub enum Response {
     DescriptorInspection(umbra_core::DescriptorInspection),
     /// Kernel descriptor numbers.
     KernelDescriptors(Vec<i32>),
-    /// Address of the new view in the stopped task.
-    HostAddr(u64),
+    /// The words that answer a `MapHost`: a right's name, an errno, an address or ranges.
+    HostMap(Vec<u64>),
     /// Where a routed read's copy ended.
     ReadCopy(super::ReadCopy),
 }
@@ -563,9 +563,9 @@ impl TraceBackend for Control {
         }
         result
     }
-    fn map_host(&mut self, task: TaskId, mapping: super::HostMapping) -> Result<u64> {
-        match call(&self.client, &Request::MapHost(task, mapping))? {
-            Response::HostAddr(addr) => Ok(addr),
+    fn map_host(&mut self, task: TaskId, request: super::MapRequest) -> Result<Vec<u64>> {
+        match call(&self.client, &Request::MapHost(task, request))? {
+            Response::HostMap(answer) => Ok(answer),
             _ => Err(protocol_error("map host response")),
         }
     }
@@ -965,7 +965,7 @@ fn control_request(control: &mut dyn TraceControl, request: Request) -> Result<R
         Request::PollEvent { max_wait_us } => control
             .poll_event(validate_poll_wait(max_wait_us)?)
             .map(Response::EventPoll),
-        Request::MapHost(task, mapping) => control.map_host(task, mapping).map(Response::HostAddr),
+        Request::MapHost(task, request) => control.map_host(task, request).map(Response::HostMap),
         Request::ReadMemory { task, address, len } => {
             bounds(address, len as usize)?;
             let mut bytes = vec![0; len as usize];

@@ -24,7 +24,8 @@ parsed arguments, because argv and environment carry paths and secrets.
 can be reconciled. It does not relaunch the program — that would need checkpoint-based
 recovery, which is unimplemented. A run that requires recovery prints a status line
 on stderr and exits nonzero, so a script cannot read success from a run it cannot
-use; a healthy run exits 0. Run enumeration is out of scope: the run ID is an
+use; a healthy run exits 0. For each file whose mapped stores may be missing from the
+run it also names the local copy that has them; it restores nothing. Run enumeration is out of scope: the run ID is an
 argument.
 
 ```text
@@ -73,9 +74,11 @@ kernel-visible path cannot be handed a rewrite target at all, and a backend that
 has one needs no interposer.
 
 `--state-dir` names the host directory where a **routed** run — one over storage
-declaring `experimental-userspace-routing-v1` — keeps the two things it cannot
-keep in its store: umbra's own journal, and the single directory the enforcement
-profile grants the tracee. Neither holds the run's data. It defaults to
+declaring `experimental-userspace-routing-v1` — keeps what it cannot
+keep in its store: umbra's own journal, the single directory the enforcement
+profile grants the tracee, and local copies of the routed files that programs map.
+Those copies are removed when the run completes. After an interrupted run a copy can
+have mapped stores that the run's store lacks. The directory defaults to
 `$HOME/Library/Caches/umbra/runs`, beside the tracer's twin cache, and
 **`umbra resume` must be given the same value**: a reopen that cannot find the
 run's journal evidence refuses rather than reporting that the run needs no

@@ -259,6 +259,24 @@ pub enum JournalLifecycle {
         /// Through.
         through: Sequence,
     },
+    /// Programs can store to this file through a memory mapping, and the store learns of
+    /// it only at a sync or at the run's end. `None` settles every file named before:
+    /// their stores were sent and flushed.
+    MappedStoresOpen {
+        /// The file.
+        file: Option<MappedStores>,
+    },
+}
+
+/// A file with stores that the run's storage may not have.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappedStores {
+    /// The stored object.
+    pub object: ObjectId,
+    /// Its name in the run when it was mapped.
+    pub name: BytePath,
+    /// The local file that programs map, with every store.
+    pub view: BytePath,
 }
 
 /// Transaction stage. Prepare must be durable before irreversible effects when
@@ -443,6 +461,10 @@ pub struct RecoveryState {
     /// stated stance for a peer built against an older crate: handshake, then
     /// fail to decode. The absence of the attribute is load-bearing.
     pub recovery_required: bool,
+    /// Files mapped for writing whose stores no record settled. The run's storage may
+    /// have older bytes than their views, and which are wanted is not Umbra's to decide.
+    /// Without `#[serde(default)]` for the reason given above.
+    pub mapped_stores: Vec<MappedStores>,
     /// False until unfinished effects and an unclean prior session are reconciled.
     pub clean: bool,
 }
@@ -702,7 +724,8 @@ mod tests {
     /// Every `JournalLifecycle` variant, byte-pinned, for the same reason.
     ///
     /// `RunCompleted` is the run's terminal "completed cleanly, through here"
-    /// evidence and the only one the engine writes today; the other four are
+    /// evidence, and `MappedStoresOpen` names the files whose stores the run's
+    /// storage may not have; the engine writes both. The other four are
     /// readable frames the replay path must keep decoding, and two of them carry
     /// a `CheckpointId` whose format is what a checkpoint-bearing recovery would
     /// be read through.
@@ -710,7 +733,12 @@ mod tests {
     fn every_journal_lifecycle_encodes_to_the_bytes_the_log_already_holds() {
         let checkpoint = CheckpointId(Uuid::from_u128(0x99));
         let through = Sequence(7);
-        let cases: [(JournalLifecycle, &[u8]); 5] = [
+        let file = MappedStores {
+            object: ObjectId(Uuid::from_u128(0x42)),
+            name: BytePath::new(b"/a".to_vec()).unwrap(),
+            view: BytePath::new(b"/v".to_vec()).unwrap(),
+        };
+        let cases: [(JournalLifecycle, &[u8]); 7] = [
             (JournalLifecycle::Started, br#""Started""#),
             (JournalLifecycle::RecoveryRequired, br#""RecoveryRequired""#),
             (
@@ -724,6 +752,14 @@ mod tests {
             (
                 JournalLifecycle::CleanHandoff { checkpoint, through },
                 br#"{"CleanHandoff":{"checkpoint":"00000000-0000-0000-0000-000000000099","through":7}}"#,
+            ),
+            (
+                JournalLifecycle::MappedStoresOpen { file: Some(file) },
+                br#"{"MappedStoresOpen":{"file":{"object":"00000000-0000-0000-0000-000000000042","name":[47,97],"view":[47,118]}}}"#,
+            ),
+            (
+                JournalLifecycle::MappedStoresOpen { file: None },
+                br#"{"MappedStoresOpen":{"file":null}}"#,
             ),
         ];
         for (lifecycle, golden) in cases {
@@ -770,6 +806,7 @@ mod tests {
             pending: vec![],
             tail: JournalTailRecovery::Intact,
             recovery_required: false,
+            mapped_stores: vec![],
             clean: true,
         };
         let encoded = encode(&full).unwrap();
@@ -792,6 +829,28 @@ mod tests {
         );
     }
 
+    /// A provider that cannot see the mapped stores must not report that there are none.
+    #[test]
+    fn mapped_stores_field_missing_refuses_to_decode() {
+        let full = RecoveryState {
+            custody: None,
+            run_id: RunId(Uuid::from_u128(0x5150)),
+            checkpoint: None,
+            last_valid_sequence: Sequence(4),
+            durable: None,
+            pending: vec![],
+            tail: JournalTailRecovery::Intact,
+            recovery_required: false,
+            mapped_stores: vec![],
+            clean: true,
+        };
+        let mut older = serde_json::to_value(&full).unwrap();
+        let removed = older.as_object_mut().unwrap().remove("mapped_stores");
+        assert!(removed.is_some(), "the field is on the wire");
+        let refused = decode::<RecoveryState>(&serde_json::to_vec(&older).unwrap()).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::ProtocolMismatch);
+    }
+
     #[test]
     fn r2_missing_custody_field_refuses_to_decode() {
         let run_id = RunId(Uuid::from_u128(0x5150));
@@ -804,6 +863,7 @@ mod tests {
             pending: vec![],
             tail: JournalTailRecovery::Intact,
             recovery_required: false,
+            mapped_stores: vec![],
             clean: true,
         };
         let encoded = encode(&full).unwrap();

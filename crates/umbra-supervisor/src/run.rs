@@ -232,6 +232,9 @@ pub struct ResumeOutcome {
     pub recovery_required: bool,
     /// Unfinished operations the reopen inventory still carried.
     pub unfinished: usize,
+    /// Files that programs could store to through a mapping when the run was cut off. The
+    /// run's storage may have older bytes than the local copies named here.
+    pub mapped_stores: Vec<umbra_core::MappedStores>,
     /// How far the reopened log reached.
     pub last_valid_sequence: Sequence,
     /// The writer epoch this reopen acquired. Strictly above every epoch the run
@@ -560,7 +563,7 @@ fn declares_routing(descriptor: &ProviderDescriptor) -> bool {
 /// store through the userspace client -- so neither is a weakening of where the
 /// run's contents live.
 ///
-/// The two live in sibling directories under `<state_root>/<run-id>/`, and the
+/// These live in sibling directories under `<state_root>/<run-id>/`, and the
 /// separation is load-bearing rather than tidy: `host/` is the only path the
 /// tracee may write on ordinary volumes, and the journal must not be inside anything the tracee can
 /// write. A single directory serving both would put umbra's own log inside the
@@ -584,6 +587,9 @@ struct HostState {
     /// means is "this run did not use its ordinary-volume write allowance" -- not "no
     /// operation reached the host".
     host: PathBuf,
+    /// `<state_root>/<run-id>/mapped` -- local copies of routed files that programs map.
+    /// Created at the first such mapping and removed when the run completes.
+    mapped: PathBuf,
 }
 
 /// Where one routed run's host state lives. Pure: creates nothing.
@@ -605,6 +611,7 @@ fn host_state(state_root: &Path, run_id: RunId, operation: &str) -> Result<HostS
     Ok(HostState {
         journal: run.join("journal"),
         host: run.join("host"),
+        mapped: run.join("mapped"),
     })
 }
 
@@ -1401,6 +1408,9 @@ mod unix {
             // No program has launched, so the tree is trivially gone.
             return Err(fail(namespace, run_id, e, true));
         }
+        if let Some(state) = &host_state {
+            namespace.set_mapped_views(state.mapped.clone());
+        }
 
         let prepared = (|| -> Result<LaunchSpec> {
             if interpose {
@@ -2012,6 +2022,7 @@ mod unix {
         }
 
         let unfinished = recovery.pending.len();
+        let mapped_stores = recovery.mapped_stores.clone();
         let last_valid_sequence = recovery.last_valid_sequence;
 
         let mut namespace = standard_namespace(storage, journal);
@@ -2058,6 +2069,7 @@ mod unix {
             run_id,
             recovery_required,
             unfinished,
+            mapped_stores,
             last_valid_sequence,
             writer_epoch,
         })

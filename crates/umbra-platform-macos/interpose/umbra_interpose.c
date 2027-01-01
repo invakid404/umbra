@@ -5,7 +5,7 @@
  * ------------
  * A dylib umbra loads into the tracee before its first instruction, via
  * DYLD_INSERT_LIBRARIES on the supervised launch. It replaces libc's `open`,
- * `read`, `write`, `close`, `lseek`, `pread`, `dup`, `dup2`, `mmap`, public
+ * `read`, `write`, `close`, `lseek`, `pread`, `dup`, `dup2`, `mmap`, `msync`, public
  * `fcntl` queries, `fchmod`, `getcwd` and shared
  * `flock` with functions that hand routed operations to umbra. It
  * exists so a run can be backed by storage with no kernel-visible path at all --
@@ -170,8 +170,8 @@
  *    descriptor fence above is load-bearing rather than tidy. `openat` with a
  *    tracked virtual dirfd is routed through the tracer's path resolver.
  *
- *    Private read-only file mappings are snapshots. Shared reads need a
- *    verified host view. Writable mappings stop the run.
+ *    Mappings of routed files are the kernel's own: `umbra_mmap` maps a local
+ *    file that the supervisor lends for the call.
  * 2. A program that reaches the syscall layer directly -- its own `svc`, or a
  *    libc entry point that is not interposed -- is not routed by this file at
  *    all. Nothing here can prevent that, and nothing here claims to: what stops
@@ -185,8 +185,9 @@
  *    is read as membership. Each is breakpointed at its libc stub, so a program that
  *    issues the `svc` itself bypasses every one of them exactly as it bypasses
  *    `open`, and Seatbelt is what refuses it.
- * 3. Writable shared file mappings are unreachable in principle. A store to a
- *    resident page is not a call of any kind.
+ * 3. A store to a resident page of a shared mapping is not a call of any kind, so
+ *    nothing here sees it. The supervisor finds the changed bytes at `msync`, at
+ *    a sync of the file and at the end of the run.
  * 4. Unlinking or renaming a file that is open is not representable: umbra maps
  *    a descriptor to a logical *path*, so an unlinked open object has no name
  *    left to route to.
@@ -311,7 +312,7 @@
 #define UMBRA_OP_SEEK 9
 #define UMBRA_OP_PREAD 10
 #define UMBRA_OP_GETPATH 11
-#define UMBRA_OP_REFUSE_MAP 12
+#define UMBRA_OP_PLACE_MAP 12
 #define UMBRA_OP_DUP 13
 #define UMBRA_OP_DUP2 14
 #define UMBRA_OP_FCHMOD 15
@@ -328,6 +329,9 @@
 #define UMBRA_OP_PWRITEV 26
 #define UMBRA_OP_READV 27
 #define UMBRA_OP_PREADV 28
+#define UMBRA_OP_LEND_MAP 29
+#define UMBRA_OP_END_MAP 30
+#define UMBRA_OP_SYNC_MAP 31
 
 /*
  * What umbra writes to arm this library. See ARMING.
@@ -562,26 +566,43 @@ static ssize_t umbra_pread(int fd, void *buffer, size_t count, off_t offset) {
     return umbra_finish(value, failed);
 }
 
-/* Never let a shared or writable request silently receive
- * anonymous memory in place of a mapping backed by the routed object. */
-static void *umbra_mmap(void *address, size_t length, int prot, int flags,
-                        int fd, off_t offset) {
-    if (!umbra_owns(fd) || (flags & MAP_ANON))
-        return mmap(address, length, prot, flags, fd, offset);
-    if ((flags & MAP_SHARED) || (prot & PROT_WRITE)) {
-        /* Pack both complete masks so extra bits cannot qualify as plain. */
-        uint64_t mode = ((uint64_t)(unsigned)flags << 32) | (unsigned)prot;
-        int failed = 0;
-        long result = umbra_trap4(UMBRA_OP_REFUSE_MAP, fd, mode, offset, length, &failed);
-        if (!failed) return (void *)result;
-        errno = (int)result;
-        return MAP_FAILED;
+/*
+ * A routed file is mapped by the program's own `mmap`, so the kernel gives every
+ * answer: Umbra lends a local file as a file port, this function makes a descriptor
+ * of it, maps it, closes it and reports. From the loan to the report only this thread
+ * runs the program's code, and it takes no signal, so nobody sees the number or the
+ * address early.
+ */
+extern int fileport_makefd(mach_port_t);
+extern int guarded_close_np(int, const uint64_t *);
+extern int change_fdguard_np(int, const uint64_t *, unsigned, const uint64_t *, unsigned, int *);
+extern int pthread_sigmask(int, const unsigned *, unsigned *);
+
+/* This process, or one it was forked from, made a shared mapping of a routed file. */
+static _Atomic int umbra_mapped_shared;
+
+/* The descriptor of a lent file, or -1. With no number free below the soft limit, the
+ * limit is raised for this one call: no other thread runs the program's code meanwhile. */
+static int umbra_lent_fd(mach_port_t port) {
+    int fd = fileport_makefd(port);
+    struct rlimit limit;
+    if (fd >= 0 || errno != EMFILE || getrlimit(RLIMIT_NOFILE, &limit) ||
+        limit.rlim_cur >= limit.rlim_max)
+        return fd;
+    const struct rlimit most = {limit.rlim_max, limit.rlim_max};
+    if (!setrlimit(RLIMIT_NOFILE, &most)) {
+        fd = fileport_makefd(port);
+        int saved = errno;
+        /* The program must not go on with another limit than its own. */
+        if (setrlimit(RLIMIT_NOFILE, &limit)) __builtin_trap();
+        errno = saved;
     }
-    if (prot != PROT_READ || flags != MAP_PRIVATE || !length || offset < 0 ||
-        (uint64_t)offset % vm_page_size || length > (uint64_t)(INT64_MAX - offset)) {
-        errno = EINVAL;
-        return MAP_FAILED;
-    }
+    return fd;
+}
+
+/* A plain private read of a changed file that has no room for a local copy: its bytes
+ * go into anonymous memory. Umbra has checked the arguments. */
+static void *umbra_map_copy(void *address, size_t length, int fd, off_t offset) {
     char *bytes = mmap(address, length, PROT_READ | PROT_WRITE,
                        MAP_ANON | MAP_PRIVATE, -1, 0);
     if (bytes == MAP_FAILED) return MAP_FAILED;
@@ -601,6 +622,73 @@ fail: {
     }
 }
 
+static void *umbra_mmap(void *address, size_t length, int prot, int flags,
+                        int fd, off_t offset) {
+    if (!umbra_owns(fd) || (flags & MAP_ANON))
+        return mmap(address, length, prot, flags, fd, offset);
+    const uint64_t form[5] = {(uint64_t)address, length, (uint64_t)(unsigned)prot,
+                              (uint64_t)(unsigned)flags, (uint64_t)offset};
+    const uint64_t guard = UMBRA_TRAP_NUMBER;
+    const unsigned all = ~0u;
+    unsigned before;
+    int failed = 0, told = 0, saved = 0;
+    long again = 0;
+    void *result;
+    pthread_sigmask(1 /* SIG_BLOCK */, &all, &before);
+map:
+    result = MAP_FAILED;
+    long port = umbra_trap(UMBRA_OP_LEND_MAP, fd, (long)form, again, &failed);
+    if (failed || !port) {
+        pthread_sigmask(3 /* SIG_SETMASK */, &before, 0);
+        if (!failed) return umbra_map_copy(address, length, fd, offset);
+        errno = (int)port;
+        return MAP_FAILED;
+    }
+    int lent = umbra_lent_fd((mach_port_t)port);
+    saved = errno;
+    mach_port_deallocate(mach_task_self(), (mach_port_t)port);
+    if (lent >= 0) {
+        result = mmap(address, length, prot, flags, lent, offset);
+        saved = errno;
+        /* An interposed `close` of another library must not see this number. */
+        if (change_fdguard_np(lent, 0, 0, &guard, 3, 0) || guarded_close_np(lent, &guard))
+            __builtin_trap();
+    } else if (saved == EMFILE) {
+        long placed = umbra_trap(UMBRA_OP_PLACE_MAP, fd, (long)form, 0, &failed);
+        if (failed) saved = (int)placed;
+        else result = (void *)placed;
+    }
+    if (result != MAP_FAILED && (flags & MAP_SHARED)) umbra_mapped_shared = 1;
+    again = umbra_trap(UMBRA_OP_END_MAP, fd, result != MAP_FAILED, 1, &told);
+    if (again == 1 && !told) {
+        /* The run changed the file since the loan, so a private mapping can have bytes
+         * that the run never had. Nobody has seen it. The next loan is the run's file. */
+        munmap(result, length);
+        goto map;
+    }
+    pthread_sigmask(3 /* SIG_SETMASK */, &before, 0);
+    if (result == MAP_FAILED) errno = saved;
+    return result;
+}
+
+/* The kernel answers first. Then Umbra sends what the range stored to the run's file,
+ * before the program goes on: a sync that worked is a sync of the routed file. */
+static int umbra_msync(void *address, size_t length, int flags) {
+    if (!umbra_active() || !umbra_mapped_shared) return msync(address, length, flags);
+    const unsigned all = ~0u;
+    unsigned before;
+    int failed = 0;
+    long floor = (long)umbra_control.floor;
+    pthread_sigmask(1 /* SIG_BLOCK */, &all, &before);
+    umbra_trap(UMBRA_OP_SYNC_MAP, floor, (long)address, (long)length, &failed);
+    int result = msync(address, length, flags), saved = errno;
+    long sent = umbra_trap(UMBRA_OP_END_MAP, floor, !result, 0, &failed);
+    pthread_sigmask(3 /* SIG_SETMASK */, &before, 0);
+    if (!result) return (int)umbra_finish(sent, failed);
+    errno = saved;
+    return result;
+}
+
 static int umbra_dup(int fd) {
     if (!umbra_owns(fd)) return dup(fd);
     int failed = 0;
@@ -615,7 +703,6 @@ static int umbra_dup(int fd) {
  */
 extern int getpid(void);
 extern int pthread_threadid_np(void *, uint64_t *);
-extern int pthread_sigmask(int, const unsigned *, unsigned *);
 extern int __ulock_wait(uint32_t, void *, uint64_t, uint32_t);
 extern int __ulock_wake(uint32_t, void *, uint64_t);
 typedef _Atomic uint32_t umbra_word;
@@ -1211,6 +1298,7 @@ __attribute__((used)) static struct umbra_interpose_entry umbra_interposed[]
         {(const void *)umbra_lseek, (const void *)lseek},
         {(const void *)umbra_pread, (const void *)pread},
         {(const void *)umbra_mmap, (const void *)mmap},
+        {(const void *)umbra_msync, (const void *)msync},
         {(const void *)umbra_dup, (const void *)dup},
         {(const void *)umbra_dup2, (const void *)dup2},
         {(const void *)umbra_read, (const void *)read},
