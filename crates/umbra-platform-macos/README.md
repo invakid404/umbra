@@ -2374,6 +2374,10 @@ and unrelated twin metadata to survive, and the old-cache case requires a
 newly signed twin. Each test uses a fresh cache. Run these cases with
 `cargo test -p umbra-platform-macos --test sandbox_launch program_returns_stopped_handle -- --nocapture --test-threads=1`.
 
+`native::mapping::tests::mapped_move_program_ends` changes the bootstrap port of
+its process for a moment, so it runs in a process of its own. A signing command
+that another test starts in that moment would wait without end.
+
 The CI steps `Local own path answers` and `Qualify routed own path answers` run
 `--test own_path` and `--test own_path_routed`. They build their installs with
 `experiments/fixtures/umbra-own-path.sh`, run the same program without Umbra and

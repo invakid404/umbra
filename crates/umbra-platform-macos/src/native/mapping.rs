@@ -972,8 +972,28 @@ mod tests {
 
     /// A program can end while the move holds it. Its mappings end with it, and the others
     /// are moved.
+    ///
+    /// The test runs in a process of its own. `Program::start` changes the bootstrap port of
+    /// its process for a moment. A command that another test starts then would get that port,
+    /// and wait for the system's services without end.
     #[test]
     fn mapped_move_program_ends() {
+        const ALONE: &str = "UMBRA_TEST_MAPPED_MOVE_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "native::mapping::tests::mapped_move_program_ends";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && text.contains("test result: ok. 1 passed"),
+                "{text}{errors}"
+            );
+            return;
+        }
         let steps = [
             "before the hold",
             "under the hold",
