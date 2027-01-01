@@ -1159,7 +1159,7 @@ struct LiveSession {
     sigwait: Option<park::SigwaitStubs>,
     /// A fork copied the address space: the loader ran and the path is already put back.
     forked: bool,
-    /// The loader's own `stat` calls.
+    /// The stops at the loader's own calls that look at a library, see `loader_stat_sites`.
     loader: Vec<u64>,
     /// The loader is still at work. At this entry point the rest is installed.
     starting: Option<(u64, PathBuf, u32)>,
@@ -2975,8 +2975,9 @@ impl Session {
     }
     /// The full name of a library that the loader is about to look at, if the run has to
     /// be asked about it. `None` for the program itself, which the launch has asked about,
-    /// and for the system's own libraries.
-    fn library_name(&self, address: u64) -> Result<Option<BytePath>> {
+    /// and for the system's own libraries. `folder` is the open folder that a relative name
+    /// begins at, if it is not the working folder.
+    fn library_name(&self, address: u64, folder: Option<i32>) -> Result<Option<BytePath>> {
         let Some(text) = self.path_at(address).filter(|t| !t.is_empty()) else {
             return Ok(None);
         };
@@ -2990,14 +2991,24 @@ impl Session {
         } else {
             // The loader opens a relative name from the folder the kernel has for the
             // process, whatever the run calls that folder.
-            let mut full = working_folder(self.id.0.native_id as i32)?;
+            let pid = self.id.0.native_id as i32;
+            let mut full = match folder {
+                None => working_folder(pid)?,
+                Some(fd) => open_folder(pid, fd).map_err(|e| {
+                    let (program, text) = (self.twin.program(), text.escape_ascii());
+                    error("library", format!("{program}: the loader names the library {text} from an open folder, and Umbra cannot tell which: {e}"))
+                })?,
+            };
             full.push(b'/');
             full.extend(text);
             full
         };
         // The root folder is the same in every run.
-        if text == b"/" || system_library(&text) || special_file(&text) {
+        if text == b"/" || system_library(&text) || device(&text) {
             return Ok(None);
+        }
+        if special_file(&text) {
+            return Err(unsupported(format!("cannot load library {}: the host has a device, a pipe or a socket there, and Umbra cannot tell whether the run still has it", text.escape_ascii())));
         }
         // The data volume shows the same files under its own name, which the run's view
         // does not know.
@@ -3021,7 +3032,11 @@ impl Session {
                 }
             }
         }
-        for site in loader_stat_sites()? {
+        let sites = loader_stat_sites();
+        if sites.is_empty() {
+            return Err(error("library", format!("{}: the host's loader has no call that Umbra knows, so a library that the run changed would not be seen", self.twin.program())));
+        }
+        for site in sites {
             self.breakpoint(*site, false)?;
             self.loader.push(*site);
         }
@@ -3551,6 +3566,37 @@ fn working_folder(pid: i32) -> Result<Vec<u8>> {
         .map(|c| *c as u8)
         .collect())
 }
+/// The folder that a process has open under this number.
+fn open_folder(pid: i32, fd: i32) -> std::io::Result<Vec<u8>> {
+    /// `vnode_fdinfowithpath` of <sys/proc_info.h>.
+    #[repr(C)]
+    struct Open {
+        /// `proc_fileinfo`: flags, status, offset, type and guard flags.
+        file: [u64; 3],
+        vnode: libc::vnode_info_path,
+    }
+    const PROC_PIDFDVNODEPATHINFO: i32 = 2;
+    // SAFETY: a plain C record.
+    let mut info: Open = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    let out = std::ptr::addr_of_mut!(info).cast();
+    // SAFETY: `info` is writable for exactly `size` bytes.
+    if unsafe { libc::proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, out, size) } != size {
+        return Err(std::io::Error::last_os_error());
+    }
+    let path: Vec<u8> = info
+        .vnode
+        .vip_path
+        .as_flattened()
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    if path.is_empty() {
+        return Err(std::io::Error::other("the system gives no name for it"));
+    }
+    Ok(path)
+}
 /// Whether a full name is one of the system's, which no run changes. The name itself must
 /// be in a folder of the system: a link elsewhere is the run's to change, whatever it
 /// leads to on the host. Links and `..` are followed too, because such a name can lead out
@@ -3566,8 +3612,18 @@ fn system_library(name: &[u8]) -> bool {
             Err(_) => !name.split(|b| *b == b'/').any(|part| part == b".."),
         }
 }
-/// Whether the host has a device, a pipe or a socket here. The loader can take no library
-/// from it, and the run's view has no answer about it.
+/// Whether this is one of the host's devices under its own name, which the loader opens for
+/// itself. No run changes a name in `/dev`. A link elsewhere is the run's to change, also
+/// if it leads to a device on the host.
+fn device(name: &[u8]) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let name = Path::new(OsStr::from_bytes(name));
+    name.starts_with("/dev")
+        && std::fs::canonicalize(name).is_ok_and(|real| real == name)
+        && std::fs::symlink_metadata(name).is_ok_and(|m| m.file_type().is_char_device())
+}
+/// Whether the host has a device, a pipe or a socket here, also through a link. The run's
+/// view has no answer about one.
 fn special_file(name: &[u8]) -> bool {
     std::fs::metadata(OsStr::from_bytes(name)).is_ok_and(|m| {
         let kind = m.file_type();
@@ -3575,9 +3631,9 @@ fn special_file(name: &[u8]) -> bool {
     })
 }
 /// The calls of this host's loader that look at a library, see `stat_calls`. The loader is
-/// in the shared cache, at one address for every process. Without its code there is no
+/// in the shared cache, at one address for every process. If none is found there is no
 /// place to ask the run about a library, and a launch ends by name.
-fn loader_stat_sites() -> Result<&'static [u64]> {
+fn loader_stat_sites() -> &'static [u64] {
     extern "C" {
         fn task_info(task: u32, flavor: u32, out: *mut u64, count: *mut u32) -> i32;
     }
@@ -3623,13 +3679,11 @@ fn loader_stat_sites() -> Result<&'static [u64]> {
         }
         vec![]
     });
-    if sites.is_empty() {
-        return Err(error(
-            "library",
-            "the host's loader has no call that Umbra knows, so a library that the run changed would not be seen",
-        ));
+    #[cfg(feature = "read-path-witness")]
+    if cache::order::take("unknown-loader") {
+        return &[];
     }
-    Ok(sites)
+    sites
 }
 /// The register with the name of a file, for a call that the loader can look at a library
 /// with: `stat`, `open` and their kin.
@@ -3640,9 +3694,11 @@ fn loader_name(number: u64) -> Option<usize> {
         _ => None,
     }
 }
-/// Offsets of each `svc` that directly follows `mov x16, #338` or `mov x16, #5`, the
-/// loader's looks at a library. In a loader without both forms, every `svc` that can take a file's name: the
-/// number is set up to eight instructions before, or it is not seen there.
+/// Where this loader looks at a library. The usual forms are an `svc` directly after
+/// `mov x16, #338` (`stat`) or `mov x16, #5` (`open`). A loader that has both is taken to
+/// use only them: another call in it is not looked for. In a loader without one of them,
+/// every `svc` whose number is in `loader_name`, or is not seen, is a place to stop. The
+/// number is looked for in the eight instructions before.
 fn stat_calls(text: &[u8]) -> Vec<u64> {
     const STAT: u32 = 0xd280_2a50;
     const OPEN: u32 = 0xd280_00b0;
@@ -4906,8 +4962,10 @@ impl MacosTraceBackend {
                 )?;
                 // The target runs as its resigned twin, exactly as on the
                 // unenforced path, so image identity and `_NSGetExecutablePath`
-                // agree across both. The bootstrap sets the target's argv[0] to
-                // the path it was handed, so argv[0] is the twin path here.
+                // agree across both. The bootstrap passes the path it was handed as
+                // the target's argv[0], which is the twin's. A routed or local run
+                // puts the caller's spelling back at the target's first stop
+                // (`restore_own_path`); a mounted run keeps the twin's.
                 // The helper execs this string next: that exec is this launch.
                 self.handoff = twin.origin.is_some().then(|| cache::Launch {
                     handoff: true,
@@ -5928,7 +5986,12 @@ impl MacosTraceBackend {
             let Some(slot) = loader_name(number) else {
                 return s.return_stop(thread, ReturnKind::Plain);
             };
-            return match s.library_name(get(&regs, slot)?)? {
+            // A call that takes an open folder has it in front of the name.
+            let folder = match slot {
+                0 => None,
+                _ => Some(get(&regs, 0)? as i32).filter(|fd| *fd != libc::AT_FDCWD),
+            };
+            return match s.library_name(get(&regs, slot)?, folder)? {
                 Some(name) if self.launch_view => self.ask_own(
                     index,
                     thread,
@@ -5942,7 +6005,10 @@ impl MacosTraceBackend {
             };
         }
         let session = &self.sessions[index];
-        let delivery = entry_delivery(&regs, session.interposer.is_some(), &session.breaks)?;
+        // A mounted run has no answer of its own about a process, so the question stays a
+        // call that it does not know.
+        let delivery = entry_delivery(&regs, session.interposer.is_some(), &session.breaks)?
+            .filter(|d| *d != abi::Delivery::Identity || self.tells_own_path());
         #[cfg(feature = "test-park-order")]
         if park::fixture::selected() && number == 0x554d4252 {
             assert!(session.interposer.is_some());
@@ -6421,6 +6487,9 @@ impl MacosTraceBackend {
             Some(abi::Delivery::Exec) => {
                 let slot = abi::path_slot(number)?;
                 let old = abi::read_path(&mut &*self.sessions[index].task, get(&regs, slot)?)?;
+                if !old.is_absolute() && !self.tells_own_path() {
+                    return Err(unsupported("relative exec/spawn path"));
+                }
                 if !old.is_absolute() {
                     return Err(unsupported(format!(
                         "relative exec/spawn path {}: Umbra cannot yet tell which folder of the run it starts from",
@@ -6512,14 +6581,16 @@ impl MacosTraceBackend {
         let holder = self.holder(pid);
         #[cfg(feature = "read-path-witness")]
         if let Some(i) = holder.filter(|i| *i != index && cache::order::is("asked-first")) {
-            // The kernel has the new program once the old one's task is gone.
-            let limit = Instant::now() + Duration::from_secs(10);
-            while self.sessions[i].task.identifies(pid) && Instant::now() < limit {
-                std::thread::yield_now();
+            // The new program stops at its first instruction, and the old one's task is gone
+            // by then. That stop has arrived and is not read yet.
+            self.sessions[i].rsp.wait_readable()?;
+            if self.sessions[i].task.identifies(pid) {
+                return Err(error(
+                    "own path order",
+                    "asked-first: another stop came before the new program's",
+                ));
             }
-            if !self.sessions[i].task.identifies(pid) {
-                cache::order::take("asked-first");
-            }
+            cache::order::take("asked-first");
         }
         let launch = holder.map(|i| self.runs(i).clone());
         let s = &mut self.sessions[index];
@@ -10599,11 +10670,24 @@ mod tests {
         assert!(stat_calls(&[]).is_empty());
         // This host's loader has both.
         for call in [number, open] {
-            assert!(loader_stat_sites().unwrap().iter().any(|site| {
+            assert!(loader_stat_sites().iter().any(|site| {
                 // SAFETY: each site is in the loader's mapped code, after another instruction.
                 unsafe { *((site - 4) as *const u32) == call }
             }));
         }
+    }
+
+    #[test]
+    fn an_open_folder_has_its_own_name() {
+        use std::os::fd::AsRawFd;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let folder = std::fs::File::open(&root).unwrap();
+        let (pid, fd) = (std::process::id() as i32, folder.as_raw_fd());
+        assert_eq!(open_folder(pid, fd).unwrap(), root.as_os_str().as_bytes());
+        // No process can have this number open.
+        let none = open_folder(pid, i32::MAX).unwrap_err();
+        assert_eq!(none.raw_os_error(), Some(libc::EBADF));
     }
 
     #[test]
@@ -10629,10 +10713,22 @@ mod tests {
         ] {
             assert_eq!(system_library(name.as_bytes()), system, "{name}");
         }
-        assert!(special_file(b"/dev/null"));
-        for name in [own, root.to_str().unwrap(), "/nowhere/libnone.dylib"] {
-            assert!(!special_file(name.as_bytes()), "{name}");
+        // A device is skipped under its own name only.
+        let null = root.join("libdevice.dylib");
+        std::os::unix::fs::symlink("/dev/null", &null).unwrap();
+        assert!(device(b"/dev/null"));
+        for name in [
+            own,
+            null.to_str().unwrap(),
+            "/dev/../dev/null",
+            "/dev",
+            "/nowhere/libnone.dylib",
+        ] {
+            assert!(!device(name.as_bytes()), "{name}");
         }
+        // A link to one leads to a refusal.
+        assert!(special_file(null.to_str().unwrap().as_bytes()));
+        assert!(!special_file(own.as_bytes()));
     }
 
     #[test]

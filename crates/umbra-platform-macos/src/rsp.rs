@@ -847,7 +847,7 @@ impl Rsp {
         self.interrupt = Some(Interrupt::Waking);
         Ok(())
     }
-    #[cfg(feature = "test-park-order")]
+    #[cfg(any(feature = "test-park-order", feature = "read-path-witness"))]
     pub fn wait_readable(&mut self) -> Result<()> {
         if self.buffer.is_empty()
             && !self.ready(libc::POLLIN, self.limit(Duration::from_secs(2)), false)?

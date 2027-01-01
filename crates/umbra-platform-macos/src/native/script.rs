@@ -407,8 +407,10 @@ impl MacosTraceBackend {
         Ok(true)
     }
 
-    /// The run has a limited time for its answer about a file, also if none comes: a
-    /// reply after it is refused, and so is the wait for the next event.
+    /// The time for an answer about a file. It is checked when the supervisor calls again:
+    /// a late reply is refused, and so is a wait for the next event without a reply. While
+    /// the supervisor looks the file up it makes no such call, so this alone does not end
+    /// a lookup that never returns.
     pub(super) fn answer_in_time(lookup: &Lookup) -> Result<()> {
         if lookup.own.is_some() && Instant::now() >= lookup.deadline {
             return Err(refuse(
@@ -491,7 +493,8 @@ impl MacosTraceBackend {
                 {
                     s.return_stop(thread, ReturnKind::Plain)
                 }
-                (_, ScriptView::Unverified) => Err(unsupported(format!("cannot verify {name} in the run"))),
+                (Ask::Library { .. }, ScriptView::Unverified) => Err(unsupported(format!("cannot load library {name}: Umbra cannot tell whether the run still has the host's file, so it does not use that one"))),
+                (Ask::Own { .. }, ScriptView::Unverified) => Err(unsupported(format!("cannot tell a program its own path {name}: Umbra cannot tell whether the run still has this file"))),
                 // The file is gone for the run. That was true of the process only if it
                 // still runs the program.
                 (Ask::Own { pid, buffer, launch }, ScriptView::Removed) => {
@@ -516,6 +519,12 @@ impl MacosTraceBackend {
             "program"
         };
         let refusal = |reason: &str| refuse(&path, kind, reason);
+        // A mounted run keeps its earlier words.
+        let modified = if self.tells_own_path() {
+            MODIFIED
+        } else {
+            "modified in run"
+        };
         if thread != owner {
             return Err(refusal("wrong lookup thread"));
         }
@@ -524,7 +533,7 @@ impl MacosTraceBackend {
                 ScriptView::Base => None,
                 ScriptView::Unverified | ScriptView::NotAFile => Some("cannot verify launch path"),
                 ScriptView::Modified | ScriptView::Removed | ScriptView::ShadowNonScript => {
-                    Some(MODIFIED)
+                    Some(modified)
                 }
             };
             if let Some(reason) = reason {
@@ -536,16 +545,18 @@ impl MacosTraceBackend {
         } else {
             match view {
                 ScriptView::Base => (),
+                // Without an answer of its own, a mounted run goes on to the preparation,
+                // which does not find the file.
                 ScriptView::ShadowNonScript
-                    if matches!(file, File::Missing) && self.tells_own_path() =>
-                {
+                    if matches!(file, File::Missing) && !self.tells_own_path() => {}
+                ScriptView::ShadowNonScript if matches!(file, File::Missing) => {
                     return Err(refusal("only the run has this path, and Umbra can start only a program the host has"));
                 }
                 ScriptView::Unverified | ScriptView::NotAFile => {
                     return Err(refusal("cannot verify launch path"))
                 }
                 ScriptView::Modified | ScriptView::Removed | ScriptView::ShadowNonScript => {
-                    return Err(refusal(MODIFIED))
+                    return Err(refusal(modified))
                 }
             }
         }

@@ -226,6 +226,14 @@ impl Launch {
             _ => false,
         }
     }
+    /// The name that a refusal gives for the program.
+    pub fn program(&self) -> String {
+        let given = match &self.origin {
+            Some(origin) => &origin.given[..],
+            None => self.path.as_os_str().as_bytes(),
+        };
+        given.escape_ascii().to_string()
+    }
     /// The sandbox helper started something else.
     pub fn mismatch(&self, started: &[u8]) -> umbra_core::UmbraError {
         let given = self
