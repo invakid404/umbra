@@ -331,14 +331,14 @@ A routed `mmap` stops twice. At the first stop the supervisor asks the overlay w
 local file to lend and the platform to lend it. At the second the program has made the
 kernel's call and says whether it worked. If the overlay then wants a private mapping made
 again, both stops come once more, and the program's other threads wait until the last one. With no descriptor number free, Umbra places the mapping at a stop in between.
-A missing descriptor returns `EBADF`; for anything else the
-overlay refuses, the platform first asks the kernel about the same form on an empty file. An
-invalid call gets that errno. With no room for the local copy a plain private read is copied;
+A missing descriptor returns `EBADF`. If Umbra has no file to lend (a
+limit of Umbra, no room, or a name that went), the platform first asks the kernel about the
+same form on an empty file. Any other failure ends the run at once. An invalid call gets that errno. With no room for the local copy a plain private read is copied;
 any other valid call ends the run. `msync` also has two stops: which parts of which views the range shows is noted
 before the kernel's call, and they are sent to the store after it, if it worked.
 Closing or reusing the number has no effect on a mapping.
 
-A change of a host file that programs map makes `resolve` name a view. The supervisor
+The first change of a host file that programs map shared makes `resolve` name a view. The supervisor
 has the platform move the mappings and resolves the call again, once per mapped file.
 
 For `ScriptLookup`, the supervisor records the stopped thread, asks the
@@ -716,7 +716,7 @@ spawn's starting directory, `start_entry` identifies special entries as
 non-directories without opening them. `can_search` asks the kernel to
 traverse the selected directory with the caller's permissions.
 
-While a host file that was mapped shared has not been moved, `stage_copy` checks the open
+While a host file that was mapped shared, or is lent for that, has not been moved, `stage_copy` checks the open
 file's type, device, inode and size against the resolved source. It reads
 that handle into an anonymous temporary file so the overlay can recheck
 the names before changing the store. A file that programs map is copied from its view.

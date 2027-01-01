@@ -87,15 +87,17 @@ Local selected-mount operations return `LocalHost` before these handlers;
 For a routed `mmap` the supervisor asks `lend_mapping` which local file the program
 maps. A descriptor that cannot write, on a file the run has not changed and has no view
 of, gets the host file itself. Every other one gets the file's *view*: one local file
-per routed file, in the run's state directory, made from its current bytes. Umbra keeps the names of views and opens one only for a use, so
-the number of its open files does not grow with the files a run maps. From then
+per routed file, in the run's state directory, made from its current bytes. A directory
+has no bytes, so an empty local folder is lent, for the kernel's errno. Umbra keeps the
+names of views and opens one only for a use, so the number of its open files does not grow with the files a run maps. From then
 on reads and sizes come from the view. A write, a new length or a truncating open goes
 to the store first and then to the view. If the view cannot follow, the run ends.
 
 The program's report, `mapping_reported`, decides what the loan of a host file meant. A
-call that failed mapped nothing. A shared one that worked marks the file as mapped. For a
-private one the file is looked up again: if the run changed it after the loan, the bytes
-can be from outside, and the answer is to map again, now from the view. If its name went
+call that failed mapped nothing. A shared one that worked marks the file as mapped, unless it
+moved to its view meanwhile: the mapping then follows. For a private one the file is looked
+up again: if the run changed it or made a view of it after the loan, the bytes can be from
+outside, and the answer is to map again, now from the view. If its name went
 meanwhile, or shows another file, the run ends.
 
 A shared mapping through a descriptor that can write makes the file *due*, also if the
@@ -110,17 +112,19 @@ also if a sync of another range worked meanwhile. A storage error on a write end
 run with unsettled files: `RecoveryState::mapped_stores` names each one and its view,
 which is kept. Nothing is restored, because only the user can tell which bytes are wanted.
 
-The first change of a host file that is mapped shared cannot be prepared at once.
+The first change of a host file that is mapped shared, or lent for that, cannot be prepared at once.
 `mapping_to_move` then names the file and a new view, the platform moves all shared
 mappings to it, `mapping_moved` adopts it, and the supervisor resolves the call again. The copy
 into the store is read from the view, so an outside change after the move cannot
 appear in it. Removing the name with `unlinkat` only records a whiteout. While a host file that the run has not changed has been
-mapped shared, copies of other host files are staged from one checked handle,
+mapped shared, or is lent for that, copies of other host files are staged from one checked handle,
 and the source is checked again before intent is recorded.
 
-Two cases are refused by name, after the kernel's own answer for a call that is not valid. A file with several names cannot be mapped shared for
-writing, nor changed once it was mapped shared, even after the unmap: the run's copy would change one name
-only (#685). A view that does not fit the local volume is refused with the bytes needed
+These cases are refused by name. For an `mmap` the kernel first answers a call that is not
+valid; a refused change does not ask it. A file with several names cannot be mapped shared
+through a descriptor that can write, nor changed once it was mapped shared, even after the
+unmap: the run's copy would change one name only (#685). An `mmap` is also refused if the
+file's name went, and a shared one if the name shows another file. A view that does not fit the local volume is refused with the bytes needed
 and free, except for a plain private read, which gets an anonymous copy instead.
 
 Existing-target exclusive creates, mkdirs and symlink creates answer `EEXIST`

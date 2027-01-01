@@ -159,8 +159,8 @@ current end. A sync call needs a run with `Durability::Remote`; any other receip
 stops the run. Public `fchmod` sets ordinary permission bits in the run's store
 when the run's user owns the file. Copies of a descriptor share the position changed by seek;
 positional reads leave it alone. A routed regular file can be mapped, private or shared, for reading and
-writing: the program makes the kernel's own `mmap` on a local copy, or on the host file while
-the run has not changed it. Stores through a shared mapping reach the run's file at `msync`, a sync of
+writing: the program makes the kernel's own `mmap` on a local copy, or on the host file while the run
+has not changed it and the descriptor cannot write. Stores through a shared mapping reach the run's file at `msync`, a sync of
 the file or the end of the run. The first change of a file that programs map shared
 moves those mappings to the run's own copy; a file over 4 GiB is refused there. A file with several
 names can be neither changed while it is mapped shared nor mapped shared for writing (#685). A load past the last page of a mapped file ends the run (#684). `F_GETPATH` returns the logical

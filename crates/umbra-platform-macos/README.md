@@ -557,12 +557,14 @@ The M1 mechanisms named in the tracker spec are all present:
    its soft limit for that one call. At the hard limit the provider maps the file and
    places the range with `mach_vm_remap`; an executable form is refused there, naming its
    protection, its flags and the descriptor limit, except one that the kernel answers with
-   `EINVAL` or `EACCES`. The report can ask for the mapping once more: if the run changed
+   `EINVAL` or `EACCES`. With flag 0x20000 or 0x80000 only a zero length, or an unaligned
+   offset or fixed address, gets its `EINVAL` there; the rest is refused. The report can ask for the mapping once more: if the run changed
    the file after the host file was lent for a private mapping, the library drops that
    mapping and maps the run's copy before the call returns.
    If the local volume has no room for the copy of a changed file, a plain private read
    gets anonymous memory filled by positional reads, and any other valid form ends the run.
-   Public `msync` holds the process's other threads, makes the kernel's call and, if that
+   After a shared mapping of a routed file in the process, or in one that it was forked
+   from, public `msync` holds the process's other threads, makes the kernel's call and, if that
    worked, has Umbra send what the range stored.
    Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The library
    replaces the names that the system library uses for its own reads, writes,
@@ -898,16 +900,18 @@ bytes at that moment, takes all access from every shared range of the host file,
 only then replaces the ranges one by one. A program that ends meanwhile, also while it is
 held, is left out. Any other failure or refusal ends the run; a failed kernel call is named
 with its reason. After the block a program can meet a fault, but never two different files. A private mapping keeps its
-own moment and is not moved. The size and the pages are checked once more after the
-copy, so a file over 4 GiB, or whose pages do not stay in memory, is refused before any
+own moment and is not moved. After the copy the size is checked again, and whether
+the pages are in memory, so a file over 4 GiB, or whose pages do not stay in memory, is refused before any
 task is held, also if it grew meanwhile. One that grows past 4 GiB after that check is
-refused under the hold. Of a moved file only its name and one small mapping are kept, no descriptor. Once the copy is made the move has five seconds. The limit is checked
+refused under the hold. Of a moved file Umbra keeps the local copy's name, one small
+mapping of the host file and the kernel's number for it, no descriptor. Once the copy is made the move has five seconds. The limit is checked
 between its steps, so one long step can hold the programs for longer before the run ends.
 A child that attaches after a move is moved before it runs.
 
 **A memory fault ends the run.** A load past the last page of a mapped file, or without
 rights, raises `SIGBUS` or `SIGSEGV` natively. Umbra does not hand a memory fault to
-the program (#684), so a handler does not run and the stop text names the issue.
+the program (#684), so a handler does not run. In a routed run the stop text
+names the issue.
 
 **Library initializers run before the syscall sites are planted, on a routed
 launch, and the interposer is inert until they have.** Finding the interposer's
@@ -1473,8 +1477,9 @@ the run with its number:
   that has begun runs before a ready wait is answered, because the wait's thread can still
   take a signal that the handler sends.
 - **During another thread's stop**, the kernel's process record shows the signal. The
-  backend reads it before each resume and gives the parked thread its step first. The
-  helper names the thread, but a little later than it can answer the signal. Until
+  backend reads it before each resume and gives the parked thread its step first. While
+  another thread maps a routed file or is in its `msync`, that step, which ends at the
+  start of the handler, is the only thing that runs beside it. The helper names the thread, but a little later than it can answer the signal. Until
   then the thread is the one whose CPU time rose since the last resume, because a held
   thread uses none. Right after a wait has parked, no such time is known. The process
   stays stopped, and the helper sends nothing by itself then. So the backend asks it
