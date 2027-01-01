@@ -323,9 +323,9 @@ that a new image asks for. A vector call names its part list, and the
 supervisor reads the list and the parts. Opcodes 29 through 31 lend a file to map,
 report the end of a mapping or a sync, and begin a sync of a mapped range.
 `TraceBackend::map_host` takes the stopped task and a `MapRequest`. `Lend` gives the
-task a port for a local file, and from then on only the calling thread of that process may run until
+task a port for a local file, and from then on only the calling thread of that process may run the program's code until
 `End`. `Shown` does the same for a sync and answers which parts of the named files the
-range shows. `Check` takes the kernel's answer for a form on an empty file, a fixed address in that task included. `Place`
+range shows. `Check` takes the kernel's answer for a form on an empty file, a fixed address in that task included; without a file it gives only what is not valid for any file. `Place`
 maps for a program that has no descriptor number free. `Move` puts a local copy into
 every shared mapping of an unchanged host file, in all live tasks, or fails; private
 mappings stay. A child that has not run yet, or a program inside a loan, follows later. The default refuses.

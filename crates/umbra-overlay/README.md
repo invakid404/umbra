@@ -98,7 +98,7 @@ call that failed mapped nothing. A shared one that worked marks the file as mapp
 moved to its view meanwhile: the mapping then follows. For a private one the file is looked
 up again: if the run changed it or made a view of it after the loan, the bytes can be from
 outside, and the answer is to map again, now from the view. If its name went
-meanwhile, or shows another file, the run ends.
+meanwhile, or shows another file, the run ends with that reason.
 
 A shared mapping through a descriptor that can write makes the file *due*, also if the
 mapping itself is only for reading at first. Before the file is lent, a
@@ -124,8 +124,16 @@ These cases are refused by name. For an `mmap` the kernel first answers a call t
 valid; a refused change does not ask it. A file with several names cannot be mapped shared
 through a descriptor that can write, nor changed once it was mapped shared, even after the
 unmap: the run's copy would change one name only (#685). An `mmap` is also refused if the
-file's name went, and a shared one if the name shows another file. A view that does not fit the local volume is refused with the bytes needed
-and free, except for a plain private read, which gets an anonymous copy instead.
+file's name went or shows another file, because Umbra finds the file to map only by its
+name. Shared access that can write is refused if the record before the loan cannot be
+kept, for example because the log is full. A view that does not fit the local volume is refused with the bytes needed
+and free, except for a plain private read, which gets an anonymous copy instead. That needs
+no room there, not even for a new entry.
+
+The supervisor answers a zero length, or an unaligned offset or fixed address, before it asks
+for a file. Another call that fails on a descriptor that can write can leave the view and its
+record, as if a program had mapped the file. The run settles them at its end. If it is cut
+off before that, reopening it is refused.
 
 Existing-target exclusive creates, mkdirs and symlink creates answer `EEXIST`
 through `ResolvedAction::Deny`, including when the target is the namespace root.

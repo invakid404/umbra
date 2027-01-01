@@ -552,17 +552,23 @@ The M1 mechanisms named in the tracker spec are all present:
    file as a file port, the library makes a descriptor of it, maps it, closes it and
    reports. The port gets the first free slot of the program's port table from slot 0x7a
    on; a slot in use, under any generation, is passed over. Between the loan and the
-   report only that thread of the process runs and it takes no
-   signal, so no other thread sees the number. If no number is free the library raises
+   last report only that thread runs the program's code and it takes no signal, so no
+   other thread sees the number. One step is allowed beside it: a thread in a parked
+   wait that took a signal is taken to the start of its handler, and the handler goes on
+   after the report. If no number is free the library raises
    its soft limit for that one call. At the hard limit the provider maps the file and
    places the range with `mach_vm_remap`; an executable form is refused there, naming its
    protection, its flags and the descriptor limit, except one that the kernel answers with
-   `EINVAL` or `EACCES`. With flag 0x20000 or 0x80000 only a zero length, or an unaligned
-   offset or fixed address, gets its `EINVAL` there; the rest is refused. The report can ask for the mapping once more: if the run changed
+   `EINVAL` or `EACCES` whatever code the program may run. Umbra learns that from the same
+   form with read for execute and without the flags 0x20000 and 0x80000. This was compared
+   with the kernel for every set of three other flags, each with none, one and both of these
+   two. A form that the kernel answers with `EPERM` is refused by name too. The report can ask for the mapping once more: if the run changed
    the file after the host file was lent for a private mapping, the library drops that
    mapping and maps the run's copy before the call returns.
-   If the local volume has no room for the copy of a changed file, a plain private read
-   gets anonymous memory filled by positional reads, and any other valid form ends the run.
+   If the local volume has no room for the copy of a changed file, or for a new entry, a
+   plain private read gets anonymous memory filled by positional reads, and any other valid
+   form ends the run. With no room for the empty file of the kernel's check either, only a
+   zero length and an unaligned offset or fixed address still get their `EINVAL`.
    After a shared mapping of a routed file in the process, or in one that it was forked
    from, public `msync` holds the process's other threads, makes the kernel's call and, if that
    worked, has Umbra send what the range stored.
@@ -1764,7 +1770,11 @@ returns (#646):
 - another held thread has taken a signal in this way, which comes first.
 
 While a thread maps a routed file or is in its `msync`, no other thread of that process
-runs. An owed handler call comes after the report, and no notice is written for that time.
+runs the program's code. An owed handler call comes after the report, also for a thread
+without a parked wait, and no notice is written for that time. A parked wait's ordinary
+signal is given at once, in one step up to the start of its handler. The handler, and the
+question whether it has `SA_RESTART`, wait for the last report. An ordinary signal for
+another thread ends the run, as in every return window.
 
 Each recorded loss that waits behind another thread's call gets its own notice on the run's
 error output after one second of such waiting. A parked thread that is known to block the

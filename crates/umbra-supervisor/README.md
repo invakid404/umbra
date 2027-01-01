@@ -331,10 +331,12 @@ A routed `mmap` stops twice. At the first stop the supervisor asks the overlay w
 local file to lend and the platform to lend it. At the second the program has made the
 kernel's call and says whether it worked. If the overlay then wants a private mapping made
 again, both stops come once more, and the program's other threads wait until the last one. With no descriptor number free, Umbra places the mapping at a stop in between.
-A missing descriptor returns `EBADF`. If Umbra has no file to lend (a
-limit of Umbra, no room, or a name that went), the platform first asks the kernel about the
-same form on an empty file. Any other failure ends the run at once. An invalid call gets that errno. With no room for the local copy a plain private read is copied;
-any other valid call ends the run. `msync` also has two stops: which parts of which views the range shows is noted
+A zero length, or an offset or a fixed address that is not aligned, gets `EINVAL` before any
+loan. A missing descriptor returns `EBADF`. If Umbra has no file to lend (a limit of Umbra,
+no room, or a name that went or shows another file), the platform first asks the kernel
+about the same form on an empty file, if there is room for one. A call that is not valid
+gets that errno. Any other failure ends the run at once. With no room for the local copy a
+plain private read is copied; any other valid call ends the run. `msync` also has two stops: which parts of which views the range shows is noted
 before the kernel's call, and they are sent to the store after it, if it worked.
 Closing or reusing the number has no effect on a mapping.
 
