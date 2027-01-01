@@ -272,10 +272,14 @@ fn code_errno(errno: i32, flags: i32) -> Option<i32> {
 }
 
 /// The errno `mmap` gives the program for these arguments, or 0. Nothing stays mapped.
-pub(super) fn check(task: &Task, file: &MappedFile, form: [u64; 5]) -> Result<u64> {
+/// Without a file, only what is not valid for any file.
+pub(super) fn check(task: &Task, file: Option<&MappedFile>, form: [u64; 5]) -> Result<u64> {
     if invalid(form) {
         return Ok(libc::EINVAL as u64);
     }
+    let Some(file) = file else {
+        return Ok(0);
+    };
     let [to, length, rights, flags, offset] = form;
     let (rights, flags) = (rights as i32, flags as i32);
     let file = open(file)?;
@@ -1151,7 +1155,11 @@ mod tests {
             ([0, PAGE, 1, shared | fixed, 0], 12),
             ([there.0 as u64, PAGE, 1, shared | fixed, 0], 0),
         ] {
-            assert_eq!(check(&task, &file, form).unwrap(), errno, "{form:?}");
+            assert_eq!(check(&task, Some(&file), form).unwrap(), errno, "{form:?}");
+        }
+        for (length, offset, errno) in [(0, 0, 22), (PAGE, 1, 22), (PAGE, 0, 0)] {
+            let form = [0, length, 1, 2, offset];
+            assert_eq!(check(&task, None, form).unwrap(), errno, "{form:?}");
         }
         assert_eq!(byte(&there), Some(b'p'));
     }

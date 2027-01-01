@@ -121,8 +121,8 @@ pub enum MapRequest {
     End,
     /// Would the kernel take these arguments? Answers an errno or 0.
     Check {
-        /// The file.
-        file: MappedFile,
+        /// The file. `None`: only what is not valid for any file.
+        file: Option<MappedFile>,
         /// As in `Place`.
         form: [u64; 5],
     },

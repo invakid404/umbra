@@ -104,8 +104,9 @@ pub enum Lent {
     File(umbra_core::MappedFile),
     /// Umbra has no file for a valid call. The kernel still answers an invalid one.
     Refused {
-        /// An empty file to ask the kernel about the arguments.
-        empty: umbra_core::MappedFile,
+        /// An empty file to ask the kernel about the arguments. `None`: there is no room for
+        /// one either.
+        empty: Option<umbra_core::MappedFile>,
         /// Why there is none.
         reason: umbra_core::UmbraError,
         /// Only room for a local copy is missing.

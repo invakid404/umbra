@@ -174,7 +174,7 @@ pub enum Request {
     /// Stage starting directories for local development without interposition
     /// or routed NFS runs. The caller stays stopped.
     PrepareSpawnDirectories(umbra_core::SpawnDirectories),
-    /// Share a checked read-only host view.
+    /// One step of a routed file's `mmap`, `msync` or move.
     MapHost(TaskId, super::MapRequest),
     /// A routed sequential read's bytes, respecting memory protection.
     CopyoutRead {
@@ -231,7 +231,7 @@ pub enum Response {
     DescriptorInspection(umbra_core::DescriptorInspection),
     /// Kernel descriptor numbers.
     KernelDescriptors(Vec<i32>),
-    /// Address of the new view in the stopped task.
+    /// The words that answer a `MapHost`: a right's name, an errno, an address or ranges.
     HostMap(Vec<u64>),
     /// Where a routed read's copy ended.
     ReadCopy(super::ReadCopy),

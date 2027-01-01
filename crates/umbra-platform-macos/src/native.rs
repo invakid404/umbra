@@ -9211,7 +9211,7 @@ impl TraceBackend for MacosTraceBackend {
                 Ok(vec![])
             }
             MapRequest::Check { file, form } => {
-                mapping::check(&session.task, &file, form).map(|e| vec![e])
+                mapping::check(&session.task, file.as_ref(), form).map(|e| vec![e])
             }
             MapRequest::Place { file, form } => mapping::place(&session.task, &file, form),
             MapRequest::Move { host, view } => {

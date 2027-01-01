@@ -61,6 +61,13 @@ enum NoCopy {
     Room(UmbraError),
     Failed(UmbraError),
 }
+impl NoCopy {
+    fn reason(self) -> UmbraError {
+        match self {
+            Self::Room(reason) | Self::Failed(reason) => reason,
+        }
+    }
+}
 impl From<UmbraError> for NoCopy {
     fn from(e: UmbraError) -> Self {
         Self::Failed(e)
@@ -101,8 +108,8 @@ impl View {
 }
 
 impl Views {
-    /// The run's folder with an empty file and an empty folder, for calls that need no bytes.
-    fn folder(&mut self) -> Result<PathBuf> {
+    /// The run's folder.
+    fn folder(&mut self) -> std::result::Result<PathBuf, NoCopy> {
         let folder = self
             .folder
             .clone()
@@ -110,14 +117,30 @@ impl Views {
         if !self.created {
             let mut build = std::fs::DirBuilder::new();
             build.recursive(true).mode(0o700);
-            made("folder", || build.create(folder.join("directory"))).map_err(failed)?;
-            made("file", || File::create(folder.join("empty"))).map_err(failed)?;
+            made("folder", || build.create(&folder)).map_err(|e| no_entry(&folder, e))?;
             self.created = true;
         }
         Ok(folder)
     }
 
-    fn name(&mut self) -> Result<PathBuf> {
+    /// An empty file, for the kernel's check of a call that gets no bytes.
+    fn empty(&mut self) -> std::result::Result<PathBuf, NoCopy> {
+        let name = self.folder()?.join("empty");
+        made("file", || File::create(&name)).map_err(|e| no_entry(&name, e))?;
+        Ok(name)
+    }
+
+    /// An empty folder, which the kernel answers for like any other.
+    fn directory(&mut self) -> std::result::Result<PathBuf, NoCopy> {
+        let name = self.folder()?.join("directory");
+        let made = made("folder", || {
+            std::fs::DirBuilder::new().recursive(true).create(&name)
+        });
+        made.map_err(|e| no_entry(&name, e))?;
+        Ok(name)
+    }
+
+    fn name(&mut self) -> std::result::Result<PathBuf, NoCopy> {
         let folder = self.folder()?;
         self.next += 1;
         Ok(folder.join(format!("view-{}", self.next)))
@@ -265,7 +288,7 @@ impl Overlay {
         self.views.wanted = Some(Wanted {
             path: path.clone(),
             object: stat.object_id,
-            name: self.views.name()?,
+            name: self.views.name().map_err(NoCopy::reason)?,
         });
         Err(unsupported("shadow of shared mapped file"))
     }
@@ -315,17 +338,20 @@ impl Overlay {
         let Some(state) = context.fds.get(&fd).cloned() else {
             return Ok(Err(Errno(9)));
         };
-        if state.directory {
+        let found = if state.directory {
             // It has no bytes. The kernel answers for any folder alike.
-            let path = local_name(&self.views.folder()?.join("directory"))?;
-            return Ok(Ok(Lent::File(MappedFile {
-                path,
-                object: None,
-                read: true,
-                write: false,
-            })));
-        }
-        let (reason, room) = match self.lend_file(context, fd, shared) {
+            self.views.directory().and_then(|name| {
+                Ok(Ok(MappedFile {
+                    path: local_name(&name)?,
+                    object: None,
+                    read: true,
+                    write: false,
+                }))
+            })
+        } else {
+            self.lend_file(context, fd, shared)
+        };
+        let (reason, room) = match found {
             Ok(lent) => return Ok(lent.map(Lent::File)),
             Err(NoCopy::Room(reason)) => (reason, true),
             // A limit of Umbra, or a name that went. Other failures are not the call's.
@@ -334,11 +360,16 @@ impl Overlay {
                 _ => return Err(reason),
             },
         };
-        let empty = MappedFile {
-            path: local_name(&self.views.folder()?.join("empty"))?,
-            object: None,
-            read: state.flags.read,
-            write: state.flags.write,
+        // The volume without room for the copy can have none for an empty file either.
+        let empty = match self.views.empty() {
+            Ok(name) => Some(MappedFile {
+                path: local_name(&name)?,
+                object: None,
+                read: state.flags.read,
+                write: state.flags.write,
+            }),
+            Err(NoCopy::Room(_)) => None,
+            Err(NoCopy::Failed(e)) => return Err(e),
         };
         Ok(Ok(Lent::Refused {
             empty,
@@ -694,6 +725,25 @@ fn create(name: &Path) -> std::io::Result<File> {
     options.open(name)
 }
 
+/// The bytes left on the volume where `name` would be.
+fn free(name: &Path) -> u64 {
+    let mut folders = name.ancestors().skip(1);
+    let found = folders.find_map(|folder| rustix::fs::statvfs(folder).ok());
+    found.map_or(0, |s| s.f_bavail * s.f_frsize)
+}
+
+/// A folder or an empty file of the run's own could not be made.
+fn no_entry(name: &Path, e: std::io::Error) -> NoCopy {
+    if e.raw_os_error() != Some(28) {
+        return NoCopy::Failed(failed(e));
+    }
+    NoCopy::Room(unsupported(&format!(
+        "mapping of a changed routed file: no room for Umbra's local copy, not even for a new \
+         entry: {} free",
+        free(name)
+    )))
+}
+
 /// Writing the copy `name` failed. A full volume is a limit of this machine, and is named
 /// with its numbers, taken without the unfinished copy.
 fn no_copy(name: &Path, need: u64, e: std::io::Error) -> NoCopy {
@@ -706,10 +756,7 @@ fn no_copy(name: &Path, need: u64, e: std::io::Error) -> NoCopy {
         .open(name)
         .and_then(|copy| copy.set_len(0));
     let _ = std::fs::remove_file(name);
-    let free = name
-        .parent()
-        .and_then(|folder| rustix::fs::statvfs(folder).ok());
-    let free = free.map_or(0, |s| s.f_bavail * s.f_frsize);
+    let free = free(name);
     NoCopy::Room(unsupported(&format!(
         "mapping of a changed routed file: no room for Umbra's local copy: {need} bytes needed, \
          {free} free"
