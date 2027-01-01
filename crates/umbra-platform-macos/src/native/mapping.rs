@@ -64,6 +64,30 @@ impl Drop for Own {
     }
 }
 
+/// The failure of a kernel call: its name, what it was for and the kernel's own reason.
+fn kernel(code: i32, call: &str, purpose: &str) -> Result<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    // SAFETY: the library answers a terminated text that is never freed.
+    let reason = unsafe {
+        std::ffi::CStr::from_ptr(mach2::mach_error::mach_error_string(code)).to_string_lossy()
+    };
+    Err(error(
+        "mmap",
+        format!("{call}, to {purpose}: {reason} (Mach status {code})"),
+    ))
+}
+
+/// The answer of a call on a program that is held for a move. A program can end although it
+/// is held. Its mappings ended with it, so what the call was for no longer matters.
+fn unless_ended(task: u32, done: Result<()>) -> Result<()> {
+    match done {
+        Err(_) if park::holds(task)?.is_none() => Ok(()),
+        done => done,
+    }
+}
+
 fn open(file: &MappedFile) -> Result<File> {
     if !file.path.as_bytes().starts_with(b"/") {
         return Err(unsupported("mmap: the file has no absolute name"));
@@ -105,7 +129,7 @@ fn range(task: u32, at: u64) -> Result<Option<Range>> {
     if code == mach2::kern_return::KERN_INVALID_ADDRESS {
         return Ok(None);
     }
-    mach(code, "mmap: list ranges")?;
+    kernel(code, "mach_vm_region_recurse", "list a program's ranges")?;
     Ok(Some(Range {
         at,
         size,
@@ -155,22 +179,27 @@ pub(super) fn lend(task: &Task, file: &MappedFile) -> Result<u64> {
     let mut port = 0;
     // SAFETY: a live descriptor and a writable place for the port's name.
     if unsafe { fileport_makeport(file.as_raw_fd(), &mut port) } != 0 {
-        return Err(error("mmap lend", std::io::Error::last_os_error()));
+        let reason = std::io::Error::last_os_error();
+        return Err(error("mmap", format!("fileport_makeport: {reason}")));
     }
+    // A name is a slot of the program's table, and a generation in the low 8 bits. The
+    // search goes up slot by slot and ends at the first free one, or where the kernel
+    // allows no more slots.
+    use mach2::kern_return::{KERN_FAILURE, KERN_NAME_EXISTS};
     let mut name = 0x7a03;
     // SAFETY: this process owns the right it copies, and drops its own copy once.
     let code = unsafe {
         let copy = mach2::message::MACH_MSG_TYPE_COPY_SEND;
         let mut code = mach2::mach_port::mach_port_insert_right(task.0, name, port, copy);
-        // The program uses that name already.
-        while code == mach2::kern_return::KERN_NAME_EXISTS {
+        // The slot is in use, under this generation or under another one.
+        while matches!(code, KERN_NAME_EXISTS | KERN_FAILURE) {
             name += 0x100;
             code = mach2::mach_port::mach_port_insert_right(task.0, name, port, copy);
         }
         mach2::mach_port::mach_port_deallocate(mach_task_self(), port);
         code
     };
-    mach(code, "mmap lend")?;
+    kernel(code, "mach_port_insert_right", "lend the file")?;
     Ok(u64::from(name))
 }
 
@@ -281,7 +310,7 @@ pub(super) fn place(task: &Task, file: &MappedFile, form: [u64; 5]) -> Result<Ve
         0 => Ok(vec![0, to]),
         KERN_INVALID_ADDRESS | KERN_NO_SPACE => Ok(vec![libc::ENOMEM as u64]),
         KERN_PROTECTION_FAILURE => Ok(vec![libc::EACCES as u64]),
-        code => Err(error("mmap place", format!("Mach status {code}"))),
+        code => kernel(code, "mach_vm_remap", "place the mapping").map(|()| vec![]),
     }
 }
 
@@ -318,7 +347,7 @@ impl Held {
             // The process ended. Its mappings ended with it.
             return Ok(());
         }
-        mach(code, "mmap: hold a program")?;
+        kernel(code, "task_suspend2", "hold a program for a move")?;
         self.0.push(token);
         Ok(())
     }
@@ -356,7 +385,12 @@ fn replace(
     let protect = |task, r: &Range, most: bool, rights| {
         // SAFETY: scalars only, on a task the caller holds.
         let code = unsafe { mach_vm_protect(task, r.at, r.size, boolean_t::from(most), rights) };
-        mach(code, "mmap: change the rights of a moved range")
+        let changed = kernel(
+            code,
+            "mach_vm_protect",
+            "change the rights of a moved range",
+        );
+        unless_ended(task, changed)
     };
     step("before the block")?;
     for (task, r) in list {
@@ -367,7 +401,8 @@ fn replace(
         let mut to = r.at;
         let flags = VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE;
         let code = share(*task, &mut to, r.size, flags, own, VM_INHERIT_SHARE);
-        mach(code, "mmap: replace a range by the view")?;
+        let replaced = kernel(code, "mach_vm_remap", "replace a range by the view");
+        unless_ended(*task, replaced)?;
         protect(*task, r, true, r.most)?;
         protect(*task, r, false, r.rights)?;
         step(&format!("after {} of {} ranges", k + 1, list.len()))?;
@@ -556,8 +591,10 @@ fn move_with(
     let mut list = Vec::new();
     for task in tasks {
         if park::holds(task.0)?.is_some() {
-            let found = ranges(task.0, object, 0, u64::MAX)?;
-            list.extend(found.into_iter().map(|r| (task.0, r)));
+            let found = ranges(task.0, object, 0, u64::MAX).map(|found| {
+                list.extend(found.into_iter().map(|r| (task.0, r)));
+            });
+            unless_ended(task.0, found)?;
         }
     }
     replace(&list, &view, step)?;
@@ -684,6 +721,180 @@ mod tests {
             stop += 1;
         }
         eprintln!("routed: mapped_block_then_replace verified");
+    }
+
+    /// One port right in a message, as `mach/message.h` lays it out.
+    #[repr(C)]
+    struct RightMessage {
+        head: mach2::message::mach_msg_header_t,
+        rights: u32,
+        right: mach2::message::mach_msg_port_descriptor_t,
+        trailer: [u32; 16],
+    }
+    /// Send `right` to `to`, or receive one from there. A child's own task right comes this
+    /// way: an ordinary program may not ask for it by process number.
+    fn message(to: u32, right: Option<u32>) -> Result<u32> {
+        use mach2::message::*;
+        // SAFETY: plain data; zero is valid for every field.
+        let mut m: RightMessage = unsafe { std::mem::zeroed() };
+        let size = std::mem::offset_of!(RightMessage, trailer) as u32;
+        let (option, send, receive, from) = match right {
+            Some(right) => {
+                m.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_COPY_SEND;
+                m.head.msgh_size = size;
+                m.head.msgh_remote_port = to;
+                m.rights = 1;
+                m.right = mach_msg_port_descriptor_t::new(right, MACH_MSG_TYPE_COPY_SEND);
+                (MACH_SEND_MSG, size, 0, 0)
+            }
+            None => (
+                MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                0,
+                size_of_val(&m) as u32,
+                to,
+            ),
+        };
+        // SAFETY: a live message of the sizes given. The receiver waits at most 10 s.
+        mach(
+            unsafe { mach_msg(&mut m.head, option, send, receive, from, 10_000, 0) },
+            "message with a right",
+        )?;
+        Ok(m.right.name)
+    }
+
+    /// A program that maps the file and answers each byte with the first byte it sees.
+    struct Program {
+        pid: i32,
+        task: Arc<Task>,
+        ask: File,
+        answer: File,
+    }
+    impl Program {
+        fn start(host: &File) -> Self {
+            use mach2::task::{task_get_special_port, task_set_special_port};
+            use std::os::fd::FromRawFd;
+            let (mut ask, mut answer) = ([0; 2], [0; 2]);
+            let (mut port, mut old) = (0, 0);
+            // A child inherits this port, and no other: only the fork sees the change.
+            let only = mach2::task_special_ports::TASK_BOOTSTRAP_PORT;
+            // SAFETY: this process's own right, with a send right for the child.
+            unsafe {
+                let me = mach_task_self();
+                let (receive, make) = (
+                    mach2::port::MACH_PORT_RIGHT_RECEIVE,
+                    mach2::message::MACH_MSG_TYPE_MAKE_SEND,
+                );
+                assert_eq!(
+                    mach2::mach_port::mach_port_allocate(me, receive, &mut port),
+                    0
+                );
+                assert_eq!(
+                    mach2::mach_port::mach_port_insert_right(me, port, port, make),
+                    0
+                );
+            }
+            // SAFETY: two writable pairs. The child makes system calls only.
+            let pid = unsafe {
+                assert_eq!(libc::pipe(ask.as_mut_ptr()), 0);
+                assert_eq!(libc::pipe(answer.as_mut_ptr()), 0);
+                let me = mach_task_self();
+                assert_eq!(task_get_special_port(me, only, &mut old), 0);
+                assert_eq!(task_set_special_port(me, only, port), 0);
+                let pid = libc::fork();
+                if pid == 0 {
+                    let (me, mut to) = (mach_task_self(), 0);
+                    if task_get_special_port(me, only, &mut to) != 0
+                        || message(to, Some(me)).is_err()
+                    {
+                        libc::_exit(1);
+                    }
+                    let (len, flags) = (PAGE as usize, libc::MAP_SHARED);
+                    let nowhere = std::ptr::null_mut();
+                    let at = libc::mmap(nowhere, len, libc::PROT_READ, flags, host.as_raw_fd(), 0);
+                    libc::close(ask[1]);
+                    let mut byte = 0u8;
+                    while at != libc::MAP_FAILED
+                        && libc::read(ask[0], (&raw mut byte).cast(), 1) == 1
+                    {
+                        byte = at.cast::<u8>().read_volatile();
+                        libc::write(answer[1], (&raw const byte).cast(), 1);
+                    }
+                    libc::_exit(0);
+                }
+                assert_eq!(task_set_special_port(me, only, old), 0);
+                libc::close(ask[0]);
+                libc::close(answer[1]);
+                pid
+            };
+            assert!(pid > 0);
+            // SAFETY: the two ends this process keeps, each owned once.
+            let (ask, answer) =
+                unsafe { (File::from_raw_fd(ask[1]), File::from_raw_fd(answer[0])) };
+            let task = Arc::new(Task(message(port, None).unwrap(), None, None));
+            let program = Self {
+                pid,
+                task,
+                ask,
+                answer,
+            };
+            assert_eq!(program.sees(), b'h', "it has mapped the file");
+            program
+        }
+        fn sees(&self) -> u8 {
+            use std::io::{Read, Write};
+            let mut byte = [0];
+            (&self.ask).write_all(b"?").unwrap();
+            (&self.answer).read_exact(&mut byte).unwrap();
+            byte[0]
+        }
+        fn end(&self) {
+            let mut status = 0;
+            // SAFETY: this test's own child, collected once.
+            unsafe {
+                libc::kill(self.pid, libc::SIGKILL);
+                assert_eq!(libc::waitpid(self.pid, &mut status, 0), self.pid);
+            }
+        }
+    }
+
+    /// A program can end while the move holds it. Its mappings end with it, and the others
+    /// are moved.
+    #[test]
+    fn mapped_move_program_ends() {
+        let steps = [
+            "before the hold",
+            "under the hold",
+            "after the copy",
+            "before the block",
+            "after the block",
+            "after 1 of 2 ranges",
+        ];
+        let mut failed = Vec::new();
+        for at in steps {
+            let files = files(&vec![b'h'; PAGE as usize]);
+            let host = File::open(&files.host).unwrap();
+            let (stays, ends) = (Program::start(&host), Program::start(&host));
+            let tasks = [stays.task.clone(), ends.task.clone()];
+            let view = mapped(&files.view, true).path;
+            let mut ended = false;
+            let moved = move_with(&tasks, &mapped(&files.host, false), &view, &mut |step| {
+                if step == at {
+                    ends.end();
+                    ended = true;
+                }
+                Ok(())
+            });
+            assert!(ended, "{at}: no such step");
+            match moved {
+                Ok(moved) => {
+                    moved.view.write_all_at(b"v", 0).unwrap();
+                    assert_eq!(stays.sees(), b'v', "{at}: the other program");
+                }
+                Err(e) => failed.push(format!("{at}: {e}")),
+            }
+            stays.end();
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// A step that comes too late ends the move at that step, and the host file stays.

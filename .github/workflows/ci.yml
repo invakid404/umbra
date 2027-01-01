@@ -381,7 +381,7 @@ jobs:
           check_all umbra-overlay engine::tests prepare_open_source prepare_rename_destination \
             prepare_rename_source
           check_all umbra-platform-macos native::mapping::tests block_then_replace identity \
-            move_late place_forms shown_parts size_limit view_is_corrected
+            move_late move_program_ends place_forms shown_parts size_limit view_is_corrected
           check_all umbra-platform-macos native::teardown_tests window_owner_only
           check_all umbra-core journal::tests stores_field_missing_refuses_to_decode
           check_all umbra-journal-file tests stores_are_reported_until_settled
