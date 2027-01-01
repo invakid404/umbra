@@ -914,9 +914,11 @@ mod tests {
     #[test]
     fn mapped_ended_program_answers() {
         assert_eq!(park::hold_answer(0, 2).unwrap(), Some(2));
-        for code in [0x1000_0003, 4, 37, -308] {
+        for code in [0x1000_0003, 4, 37] {
             assert_eq!(park::hold_answer(code, 0).unwrap(), None, "{code}");
         }
+        // A parked wait does not take this answer for an end.
+        assert!(park::hold_answer(-308, 0).is_err());
         assert!(park::hold_answer(5, 0).is_err());
     }
 
@@ -987,6 +989,51 @@ mod tests {
             assert!(refusal.contains(reason), "{refusal}");
             assert!(refusal.contains("4294967296 bytes"), "{refusal}");
         }
+    }
+
+    /// The same after the last check. What was not checked then is checked before the hold, and
+    /// again under it. Growth whose pages are in memory is moved.
+    #[test]
+    fn mapped_growth_after_the_check() {
+        let (cold, most) = ("its pages do not stay in memory", MOVE_BYTES + 1);
+        let mut wrong = Vec::new();
+        for (at, now, reason) in [
+            ("before the hold", 64 << 20, cold),
+            ("before the hold", most, "at most 4294967296 bytes"),
+            ("under the hold", 64 << 20, cold),
+            ("under the hold", most, "at most 4294967296 bytes"),
+            ("before the hold", 0, ""),
+            ("under the hold", 0, ""),
+        ] {
+            let files = files(b"host");
+            let view = mapped(&files.view, true).path;
+            let mut last = String::new();
+            let result = move_with(&[], &mapped(&files.host, false), &view, &mut |step| {
+                last = step.to_owned();
+                if step == at {
+                    let host = File::options().write(true).open(&files.host).unwrap();
+                    if now > 0 {
+                        host.set_len(now).unwrap();
+                    } else {
+                        host.write_all_at(&[b'w'; 0x8000], 0).unwrap();
+                    }
+                }
+                Ok(())
+            });
+            let found = match result {
+                Ok(_) if reason.is_empty() => {
+                    (std::fs::read(&files.view).unwrap() == [b'w'; 0x8000]).then_some(())
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    (!reason.is_empty() && e.context.contains(reason) && last == at).then_some(())
+                }
+            };
+            if found.is_none() {
+                wrong.push(format!("{now} bytes {at}: last step {last}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A step that comes too late ends the move at that step, and the host file stays.
@@ -1112,13 +1159,27 @@ mod tests {
             ([0, PAGE, 5, shared | 0x20000, 1], 22),
             ([1, PAGE, 5, private | 0x80010, 0], 22),
             ([0, PAGE, 6, shared, 0], 13),
+            // A flag that is not valid, and a right that the descriptor does not have, each
+            // with a flag that changes what code may run.
+            ([0, PAGE, 5, private | 0x80004, 0], 22),
+            ([0, PAGE, 5, private | 0x20004, 0], 22),
+            ([0, PAGE, 6, shared | 0x80004, 0], 22),
+            ([0, PAGE, 6, shared | 0x20004, 0], 22),
+            ([0, PAGE, 6, shared | 0x20000, 0], 13),
+            ([0, PAGE, 5, private | 0x82000, 0], 22),
+            ([0, PAGE, 5, private | 0x84000, 0], 22),
         ] {
-            assert_eq!(answer(form).unwrap(), [errno], "{form:?}");
+            let found = answer(form).unwrap_or_else(|e| panic!("{form:x?}: {e}"));
+            assert_eq!(found, [errno], "{form:x?}");
         }
         for (rights, flags) in [
             (5, private),
             (5, private | 0x1000),
+            // The kernel answers these with errno 1, or with one that Umbra cannot learn.
             (5, private | 0x80000),
+            (5, private | 0x20000),
+            (6, shared | 0x80000),
+            (6, shared | 0x2000),
             (5, shared),
         ] {
             let refusal = answer([0, PAGE, rights, flags, 0]).unwrap_err();
