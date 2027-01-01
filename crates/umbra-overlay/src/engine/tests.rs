@@ -10914,6 +10914,26 @@ fn a_removed_base_program_is_removed() {
     assert_eq!(view(b"/never"), ScriptView::Base);
 }
 
+/// An unchanged name that leads to no file is known. A name that the run changed from a
+/// file to a folder is not.
+#[test]
+fn an_unchanged_folder_is_not_a_file() {
+    let mut f = Fixture::new(&[(b"lib/file", b"original"), (b"was-file", b"original")]);
+    let view =
+        |f: &mut Fixture, name: &[u8]| f.overlay.base_script(&f.process, &bytes(name)).unwrap();
+    let names: [&[u8]; 4] = [b"/", b"/lib", b"/lib/file/x", b"/lib/.."];
+    for name in names {
+        assert_eq!(view(&mut f, name), ScriptView::NotAFile, "{name:?}");
+    }
+    assert_eq!(view(&mut f, b"/lib/file"), ScriptView::Base);
+    // The folder also has a file of the run. It is still the folder that the host has.
+    fs::create_dir(f.shadow_root.join("lib")).unwrap();
+    fs::write(f.shadow_root.join("lib/new"), b"created").unwrap();
+    assert_eq!(view(&mut f, b"/lib"), ScriptView::NotAFile);
+    fs::create_dir(f.shadow_root.join("was-file")).unwrap();
+    assert_eq!(view(&mut f, b"/was-file"), ScriptView::Unverified);
+}
+
 #[test]
 fn twinsign_base_script() {
     let mut f = Fixture::new(&[(b"base", b"original"), (b"edited", b"original")]);
@@ -10951,7 +10971,7 @@ fn twinsign_base_script() {
     assert_eq!(base(&mut f, b"/script-link"), ScriptView::Modified);
 
     assert_eq!(base(&mut f, b"/edited/child"), ScriptView::ShadowNonScript);
-    assert_eq!(base(&mut f, b"/"), ScriptView::Unverified);
+    assert_eq!(base(&mut f, b"/"), ScriptView::NotAFile);
     f.process.root = bytes(b"/other");
     assert_eq!(base(&mut f, b"/absent"), ScriptView::Unverified);
 }

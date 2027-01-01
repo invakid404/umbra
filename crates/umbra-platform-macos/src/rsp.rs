@@ -338,6 +338,11 @@ impl Rsp {
             self.setup_deadline = Some(self.limit(Duration::from_secs(10)));
         }
     }
+    /// The setup that began is not finished, and its time is over.
+    pub fn setup_over(&self) -> bool {
+        self.setup_deadline
+            .is_some_and(|d| crate::clock::now() >= d)
+    }
     pub fn finish_setup(&mut self) {
         self.setup_deadline = None;
     }

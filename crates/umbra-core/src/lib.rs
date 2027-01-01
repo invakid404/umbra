@@ -1343,6 +1343,9 @@ pub enum ScriptView {
     ShadowNonScript,
     /// The walk could not establish a file or a modification.
     Unverified,
+    /// Unchanged host path that leads to no file: a folder, a name below a file, or links
+    /// without an end.
+    NotAFile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

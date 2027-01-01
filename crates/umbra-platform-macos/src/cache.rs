@@ -88,7 +88,7 @@ pub(crate) struct Origin {
 }
 impl Origin {
     fn open(source: &Path, given: &[u8]) -> Result<Self> {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let fail = |e: std::io::Error| {
             error(
                 "own path",
@@ -98,8 +98,27 @@ impl Origin {
                 ),
             )
         };
-        let file = fs::File::open(source).map_err(fail)?;
+        // The open must not wait for another process, and it must get the file that was
+        // looked at.
+        let before = fs::metadata(source).map_err(fail)?;
+        let other = || fail(std::io::Error::other("it is not a regular file"));
+        if !before.is_file() {
+            return Err(other());
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(source)
+            .map_err(fail)?;
         let meta = file.metadata().map_err(fail)?;
+        if !meta.is_file() {
+            return Err(other());
+        }
+        if (before.dev(), before.ino()) != (meta.dev(), meta.ino()) {
+            return Err(fail(std::io::Error::other(
+                "another file took its name meanwhile",
+            )));
+        }
         Ok(Self {
             given: given.to_vec(),
             file,

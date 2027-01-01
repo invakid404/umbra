@@ -974,8 +974,8 @@ mod tests {
     /// are moved.
     ///
     /// The test runs in a process of its own. `Program::start` changes the bootstrap port of
-    /// its process for a moment. A command that another test starts then would get that port,
-    /// and wait for the system's services without end.
+    /// its process for a moment. A command that another test starts then would get that port.
+    /// Signing commands of other tests timed out when they ran beside this one.
     #[test]
     fn mapped_move_program_ends() {
         const ALONE: &str = "UMBRA_TEST_MAPPED_MOVE_ALONE";

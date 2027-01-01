@@ -2653,7 +2653,7 @@ impl Session {
     fn install(&mut self) -> Result<()> {
         self.rsp.begin_setup();
         let result = self.install_inner();
-        if result.is_ok() {
+        if result.is_ok() && self.starting.is_none() {
             self.rsp.finish_setup();
         }
         result
@@ -2669,15 +2669,13 @@ impl Session {
         // itself -- measured: `[<target>, /usr/lib/dyld]` -- so an inserted dylib
         // is not mapped yet and its trap sites have no address to plant on. The
         // only way to reach the moment it *is* mapped is to let dyld run to its
-        // next image notification, and that means continuing the tracee. Doing
-        // that after the libc stubs were breakpointed would resume into a tree of
-        // planted breakpoints with no event loop to service them: a stub trap
-        // during the remaining image loading would leave the PC sitting on a
-        // `brk` this function does not know how to step over, and it would
-        // re-trap forever. Running to the notification first costs nothing --
-        // dyld's own loading was never intercepted anyway -- and leaves the
-        // tracee stopped before any initializer, which is still before the
-        // target's first instruction.
+        // next image notification, and that means continuing the tracee. This
+        // step has no event loop: a stub trap in it would leave the PC on a
+        // `brk` that nothing here steps over. The notification comes before any
+        // library initializer. From there the event loop takes over: the
+        // loader's look at each library and questions about a process are
+        // stopped at, and the remaining sites are planted at the entry point
+        // (`finish_start`).
         // The gate is "is the image this session is running the one whose
         // interposer umbra is responsible for arming", and `current` is
         // maintained to answer exactly that -- see `Session::interposer` and
@@ -2743,6 +2741,25 @@ impl Session {
             self.watch_loader()?;
         }
         self.install_rest(interposer)
+    }
+    /// The limit on the setup of a program covers its library initializers, which run under
+    /// the event loop.
+    fn start_in_time(&self) -> Result<()> {
+        if self.starting.is_none() || !self.rsp.setup_over() {
+            return Ok(());
+        }
+        let given = self
+            .twin
+            .origin
+            .as_ref()
+            .map_or(&b"program"[..], |o| &o.given);
+        Err(error(
+            "launch",
+            format!(
+                "{}: its library initializers did not finish within 10 seconds",
+                given.escape_ascii()
+            ),
+        ))
     }
     /// Whether this stop is the program's entry point. A signal that would have to be
     /// delivered before it ends the run by name.
@@ -2814,6 +2831,7 @@ impl Session {
             )
         })?;
         self.install_rest(Some((base, floor, false)))?;
+        self.rsp.finish_setup();
         self.continue_absorbed()
     }
     fn install_rest(&mut self, interposer: Option<(u64, u32, bool)>) -> Result<()> {
@@ -2823,8 +2841,10 @@ impl Session {
         // The names come from `abi::TRACED_STUBS`, which `intercept()` also
         // reads to decide what to do when one of these breakpoints fires. One
         // table, two gates -- see that table for why it exists.
-        for (name, number, _) in abi::TRACED_STUBS {
-            if *number == 344 && self.interposer.is_none() {
+        for (name, number, delivery) in abi::TRACED_STUBS {
+            if *number == 344 && self.interposer.is_none()
+                || *delivery == abi::Delivery::Identity && self.twin.origin.is_none()
+            {
                 continue;
             }
             for site in traced_stub_sites(name, *number)? {
@@ -2924,14 +2944,10 @@ impl Session {
                 self.write(buffer.address, &bytes)?;
             }
             Ok(path) => {
-                // The caller's bytes after the text stay, and nothing of the twin's
-                // longer path is left in a record.
-                if buffer.kind != OwnBuffer::PATH {
-                    bytes = vec![0; buffer.named + 1];
-                }
-                bytes.resize(bytes.len().max(path.len() + 1), 0);
-                bytes[..path.len()].copy_from_slice(path);
-                bytes[path.len()] = 0;
+                // The kernel fills the rest with zeros, and nothing of the twin's longer
+                // path is left.
+                bytes = path.to_vec();
+                bytes.resize(buffer.named.max(path.len()) + 1, 0);
                 self.write(buffer.text(), &bytes)?;
                 if let (8 | 22, Some((volume, number))) = (buffer.kind, file) {
                     self.write(buffer.address + 96, &(volume as u32).to_le_bytes())?;
@@ -2943,8 +2959,11 @@ impl Session {
     }
     /// The path at an address in the program, up to `PATH_MAX`. `None`: not readable.
     fn path_at(&self, address: u64) -> Option<Vec<u8>> {
+        self.text_at(address, libc::PATH_MAX as usize)
+    }
+    fn text_at(&self, address: u64, limit: usize) -> Option<Vec<u8>> {
         let mut text = vec![];
-        while text.len() < libc::PATH_MAX as usize {
+        while text.len() < limit {
             let mut b = [0; 1];
             self.task.read(address + text.len() as u64, &mut b).ok()?;
             if b[0] == 0 {
@@ -2976,7 +2995,8 @@ impl Session {
             full.extend(text);
             full
         };
-        if system_library(&text) {
+        // The root folder is the same in every run.
+        if text == b"/" || system_library(&text) || special_file(&text) {
             return Ok(None);
         }
         // The data volume shows the same files under its own name, which the run's view
@@ -2987,9 +3007,11 @@ impl Session {
         };
         Ok(Some(BytePath::new(text)?))
     }
-    /// Stop at the loader's own `stat`, and at questions about a process. The loader has
-    /// private copies of its file calls, which the sites found through libsystem do not
-    /// cover. It looks at every library here before it opens one. An initializer can ask
+    /// Stop at the loader's own `stat` and `open`, and at questions about a process. The
+    /// loader has private copies of its file calls, which the sites found through libsystem
+    /// do not cover. It looks at every library with `stat` before it opens one. Before and
+    /// after that it follows links, and there it only opens: without that stop, a link that
+    /// the run removed would still lead to the host's library. An initializer can ask
     /// for the program's path before `main`.
     fn watch_loader(&mut self) -> Result<()> {
         for (name, number, delivery) in abi::TRACED_STUBS {
@@ -2999,9 +3021,7 @@ impl Session {
                 }
             }
         }
-        // A loader without such a call is not stopped, and the launch goes on: a run that
-        // changes no library needs no answer here.
-        for site in loader_stat_sites() {
+        for site in loader_stat_sites()? {
             self.breakpoint(*site, false)?;
             self.loader.push(*site);
         }
@@ -3039,7 +3059,9 @@ impl Session {
         let mut entries = vec![];
         while word(self, at)? != 0 {
             let value = word(self, at)?;
-            entries.push((at, value, self.path_at(value).unwrap_or_default()));
+            // An entry is a name and a path, and the path alone can have the full length.
+            let whole = b"executable_path=".len() + libc::PATH_MAX as usize;
+            entries.push((at, value, self.text_at(value, whole).unwrap_or_default()));
             at += 8;
         }
         let (path, (file, text)) =
@@ -3529,29 +3551,39 @@ fn working_folder(pid: i32) -> Result<Vec<u8>> {
         .map(|c| *c as u8)
         .collect())
 }
-/// Whether a full name leads to a library of the system, which no run changes. Links and
-/// `..` are followed first. Most system libraries have no file, so a name without `..`
-/// that leads nowhere is judged as it stands.
+/// Whether a full name is one of the system's, which no run changes. The name itself must
+/// be in a folder of the system: a link elsewhere is the run's to change, whatever it
+/// leads to on the host. Links and `..` are followed too, because such a name can lead out
+/// again. Most system libraries have no file, and their names are judged as they stand.
 fn system_library(name: &[u8]) -> bool {
     let system = |p: &[u8]| {
         p.starts_with(b"/usr/lib/")
             || p.starts_with(b"/System/") && !p.starts_with(b"/System/Volumes/Data/")
     };
-    match std::fs::canonicalize(OsStr::from_bytes(name)) {
-        Ok(real) => system(real.as_os_str().as_bytes()),
-        Err(_) => system(name) && !name.split(|b| *b == b'/').any(|part| part == b".."),
-    }
+    system(name)
+        && match std::fs::canonicalize(OsStr::from_bytes(name)) {
+            Ok(real) => system(real.as_os_str().as_bytes()),
+            Err(_) => !name.split(|b| *b == b'/').any(|part| part == b".."),
+        }
 }
-/// The loader's own `stat` calls in this host's loader, found by the call number that
-/// stands directly before the trap. The loader is in the shared cache, at one address for
-/// every process.
-fn loader_stat_sites() -> &'static [u64] {
+/// Whether the host has a device, a pipe or a socket here. The loader can take no library
+/// from it, and the run's view has no answer about it.
+fn special_file(name: &[u8]) -> bool {
+    std::fs::metadata(OsStr::from_bytes(name)).is_ok_and(|m| {
+        let kind = m.file_type();
+        !kind.is_file() && !kind.is_dir()
+    })
+}
+/// The calls of this host's loader that look at a library, see `stat_calls`. The loader is
+/// in the shared cache, at one address for every process. Without its code there is no
+/// place to ask the run about a library, and a launch ends by name.
+fn loader_stat_sites() -> Result<&'static [u64]> {
     extern "C" {
         fn task_info(task: u32, flavor: u32, out: *mut u64, count: *mut u32) -> i32;
     }
     const TASK_DYLD_INFO: u32 = 17;
     static SITES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    SITES.get_or_init(|| {
+    let sites = SITES.get_or_init(|| {
         let (mut info, mut count) = ([0u64; 3], 5u32);
         // SAFETY: the record is five 32-bit words, and `info` has room for six.
         if unsafe {
@@ -3580,11 +3612,8 @@ fn loader_stat_sites() -> &'static [u64] {
                 for section in (0..u64::from(word(at + 64))).map(|i| at + 72 + i * 80) {
                     if bytes(section, 7) == b"__text\0" {
                         let text = base + long(section + 32) - vmaddr;
-                        #[cfg(feature = "read-path-witness")]
-                        if cache::order::take("other-loader") {
-                            return vec![];
-                        }
                         return stat_calls(bytes(text, long(section + 40) as usize))
+                            .into_iter()
                             .map(|offset| text + offset)
                             .collect();
                     }
@@ -3593,15 +3622,65 @@ fn loader_stat_sites() -> &'static [u64] {
             at += u64::from(size);
         }
         vec![]
-    })
+    });
+    if sites.is_empty() {
+        return Err(error(
+            "library",
+            "the host's loader has no call that Umbra knows, so a library that the run changed would not be seen",
+        ));
+    }
+    Ok(sites)
 }
-/// Offsets of each `svc` that directly follows `mov x16, #338`.
-fn stat_calls(text: &[u8]) -> impl Iterator<Item = u64> + '_ {
-    const CALL: [u8; 8] = [0x50, 0x2a, 0x80, 0xd2, 0x01, 0x10, 0x00, 0xd4];
-    (0..text.len().saturating_sub(7))
-        .step_by(4)
-        .filter(move |i| text[*i..*i + 8] == CALL)
-        .map(|i| i as u64 + 4)
+/// The register with the name of a file, for a call that the loader can look at a library
+/// with: `stat`, `open` and their kin.
+fn loader_name(number: u64) -> Option<usize> {
+    match number {
+        5 | 188 | 190 | 338 | 340 | 398 => Some(0),
+        463 | 464 | 469 | 470 => Some(1),
+        _ => None,
+    }
+}
+/// Offsets of each `svc` that directly follows `mov x16, #338` or `mov x16, #5`, the
+/// loader's looks at a library. In a loader without both forms, every `svc` that can take a file's name: the
+/// number is set up to eight instructions before, or it is not seen there.
+fn stat_calls(text: &[u8]) -> Vec<u64> {
+    const STAT: u32 = 0xd280_2a50;
+    const OPEN: u32 = 0xd280_00b0;
+    const TRAP: u32 = 0xd400_1001;
+    let (words, _) = text.as_chunks::<4>();
+    let words: Vec<_> = words.iter().map(|w| u32::from_le_bytes(*w)).collect();
+    let traps = || (0..words.len()).filter(|i| words[*i] == TRAP);
+    let at = |i: usize| i as u64 * 4;
+    let form = |call: u32| {
+        let words = &words;
+        traps().filter(move |i| *i > 0 && words[i - 1] == call)
+    };
+    let usual: Vec<_> = if form(STAT).next().is_some() && form(OPEN).next().is_some() {
+        form(STAT).chain(form(OPEN)).map(at).collect()
+    } else {
+        vec![]
+    };
+    #[cfg(feature = "read-path-witness")]
+    let usual = if cache::order::take("other-loader") {
+        vec![]
+    } else {
+        usual
+    };
+    if !usual.is_empty() {
+        return usual;
+    }
+    // `mov` of a number to x16 or w16.
+    let number = |w: u32| (w & 0x7fe0_001f == 0x5280_0010).then_some(u64::from(w >> 5 & 0xffff));
+    traps()
+        .filter(|i| {
+            let set = words[i.saturating_sub(8)..*i]
+                .iter()
+                .rev()
+                .find_map(|w| number(*w));
+            set.is_none_or(|n| loader_name(n).is_some())
+        })
+        .map(at)
+        .collect()
 }
 
 /// Scan one symbol for its `svc` and verify the syscall number it issues.
@@ -3829,9 +3908,9 @@ pub struct MacosTraceBackend {
     /// Set by `launch_traced` before the spawn and handed to every `Session` in
     /// the tree, so a descendant execing the same image breakpoints the same trap
     /// sites. See `Session::interposer`.
+    interposer: Option<(PathBuf, PathBuf, u32)>,
     /// The launch the sandbox helper is about to exec.
     handoff: Option<cache::Launch>,
-    interposer: Option<(PathBuf, PathBuf, u32)>,
     /// Test-only (#205): a session whose stops are not polled until the
     /// instant, so a fork it opened stays in its window across a teardown.
     #[cfg(feature = "mutation-probe-spawn-lifecycle")]
@@ -4582,6 +4661,10 @@ impl MacosTraceBackend {
             }
             return Err(error("watchdog", "session timed out"));
         }
+        for s in self.sessions.iter().filter(|s| !s.done && s.live.is_some()) {
+            s.start_in_time()?;
+            s.script.as_ref().map_or(Ok(()), Self::answer_in_time)?;
+        }
         Ok(())
     }
     /// Direct, deliberately unenforced tracer entry point for lower-level tests.
@@ -4746,11 +4829,9 @@ impl MacosTraceBackend {
             .map(|owner| owner.tasks.clone())
             .unwrap_or_else(|| Arc::new(Mutex::new(WatchedTasks::default())));
         self.watchdog = Some(Watchdog::new(deadline, None, tasks)?);
-        let twin = cache::launch_path(
+        let twin = self.prepare_twin(
             Path::new(OsStr::from_bytes(spec.executable.as_bytes())),
-            &self.options,
             operation_deadline(deadline, Duration::from_secs(10)),
-            Some(&self.ledger),
             false,
         )?;
         // Enforcement is installed before the target's first instruction and the
@@ -4828,7 +4909,7 @@ impl MacosTraceBackend {
                 // agree across both. The bootstrap sets the target's argv[0] to
                 // the path it was handed, so argv[0] is the twin path here.
                 // The helper execs this string next: that exec is this launch.
-                self.handoff = Some(cache::Launch {
+                self.handoff = twin.origin.is_some().then(|| cache::Launch {
                     handoff: true,
                     ..twin.clone()
                 });
@@ -5844,10 +5925,19 @@ impl MacosTraceBackend {
         // own sites. Installation must finish arming before dispatch resumes.
         if self.sessions[index].loader.contains(&pc) {
             let s = &mut self.sessions[index];
-            return match s.library_name(get(&regs, 0)?)? {
-                Some(name) if self.launch_view => {
-                    self.ask_own(index, thread, &regs, name, script::Ask::Library)
-                }
+            let Some(slot) = loader_name(number) else {
+                return s.return_stop(thread, ReturnKind::Plain);
+            };
+            return match s.library_name(get(&regs, slot)?)? {
+                Some(name) if self.launch_view => self.ask_own(
+                    index,
+                    thread,
+                    &regs,
+                    name,
+                    script::Ask::Library {
+                        open: matches!(number, 5 | 398 | 463 | 464),
+                    },
+                ),
                 _ => s.return_stop(thread, ReturnKind::Plain),
             };
         }
@@ -6305,13 +6395,15 @@ impl MacosTraceBackend {
                     .then(|| self.holder(pid))
                     .flatten()
                     .filter(|i| self.sessions[*i].twin.origin.is_some())
-                    .map(|i| self.sessions[i].twin.path.clone());
+                    .map(|i| self.runs(i).path.clone());
+                let size = (get(&regs, 5)? as usize).min(abi::MAX_PATH);
                 let s = &mut self.sessions[index];
                 let kind = match asked {
                     None => ReturnKind::Plain,
                     Some(twin) => {
-                        let mut before = vec![0; libc::PATH_MAX as usize];
-                        if kind != OwnBuffer::PATH || s.task.read(address, &mut before).is_err() {
+                        // An answer that turns into a refusal leaves all of it alone.
+                        let mut before = vec![0; size];
+                        if s.task.read(address, &mut before).is_err() {
                             before.clear();
                         }
                         let buffer = OwnBuffer {
@@ -6331,7 +6423,7 @@ impl MacosTraceBackend {
                 let old = abi::read_path(&mut &*self.sessions[index].task, get(&regs, slot)?)?;
                 if !old.is_absolute() {
                     return Err(unsupported(format!(
-                        "relative exec/spawn path {}",
+                        "relative exec/spawn path {}: Umbra cannot yet tell which folder of the run it starts from",
                         old.as_bytes().escape_ascii()
                     )));
                 }
@@ -6345,11 +6437,9 @@ impl MacosTraceBackend {
                 if self.lookup_script(index, thread, &regs, &old, deadline)? {
                     return Ok(());
                 }
-                let twin = cache::launch_path(
+                let twin = self.prepare_twin(
                     Path::new(OsStr::from_bytes(old.as_bytes())),
-                    &self.options,
                     deadline,
-                    Some(&self.ledger),
                     self.local_development,
                 )?;
                 self.start_twin(index, thread, regs, twin, None, deadline)?;
@@ -6364,6 +6454,42 @@ impl MacosTraceBackend {
             None => return Err(unsupported(format!("intercepted raw syscall {number}"))),
         }
         Ok(())
+    }
+    /// Whether programs are told their original's path. A mounted run is neither routed nor
+    /// local: its programs are told the twin's, as before, until a run with a mounted
+    /// store can test more.
+    fn tells_own_path(&self) -> bool {
+        self.routed_group || self.local_development
+    }
+    /// A twin for a program of this run.
+    fn prepare_twin(
+        &self,
+        given: &Path,
+        deadline: Instant,
+        local_caller: bool,
+    ) -> Result<cache::Launch> {
+        let mut twin = cache::launch_path(
+            given,
+            &self.options,
+            deadline,
+            Some(&self.ledger),
+            local_caller,
+        )?;
+        if !self.tells_own_path() {
+            twin.origin = None;
+        }
+        Ok(twin)
+    }
+    /// The program that a process runs now. Its exec can be over before its stop is read,
+    /// and the kernel then already answers for the new program: the old one's task is gone.
+    fn runs(&self, index: usize) -> &cache::Launch {
+        let s = &self.sessions[index];
+        let next = s.pending.values().find_map(|p| match &p.kind {
+            ReturnKind::Exec { twin, .. } => Some(twin),
+            _ => None,
+        });
+        next.filter(|_| !s.task.identifies(s.id.0.native_id as i32))
+            .unwrap_or(&s.twin)
     }
     /// The process that has this number now.
     fn holder(&self, pid: i32) -> Option<usize> {
@@ -6395,7 +6521,7 @@ impl MacosTraceBackend {
                 cache::order::take("asked-first");
             }
         }
-        let launch = holder.map(|i| self.sessions[i].twin.clone());
+        let launch = holder.map(|i| self.runs(i).clone());
         let s = &mut self.sessions[index];
         if !matches!(abi::outcome(&regs)?, OperationOutcome::Success { .. }) {
             return s.continue_run();
@@ -6458,12 +6584,12 @@ impl MacosTraceBackend {
         launch: &cache::Launch,
     ) -> Result<()> {
         let still = self.holder(pid).is_some_and(|i| {
-            let s = &self.sessions[i];
-            s.twin.same_launch(launch)
-                && !s
-                    .pending
-                    .values()
-                    .any(|p| matches!(p.kind, ReturnKind::Exec { .. }))
+            let now = self.runs(i);
+            // An exec that is under way can end the old program at any moment.
+            let leaves = |p: &Pending| {
+                matches!(&p.kind, ReturnKind::Exec { twin, .. } if !twin.same_launch(now))
+            };
+            now.same_launch(launch) && !self.sessions[i].pending.values().any(leaves)
         });
         if !still {
             return Err(launch
@@ -6818,6 +6944,10 @@ impl MacosTraceBackend {
                 let _ = s.rsp.request(&format!("z0,{address:x},4"))?;
             }
             s.breaks.clear();
+            s.loader.clear();
+            // A program that an initializer starts gets a limit of its own.
+            s.starting = None;
+            s.rsp.finish_setup();
             s.replaced = false;
             // **Before `install`, and that order is forced.** `twin` was set
             // from the pending candidate a few lines above, at the first moment
@@ -10448,16 +10578,36 @@ mod tests {
     fn the_loader_stat_is_found() {
         let words = |all: &[u32]| all.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
         let (number, other, trap, nop) = (0xd280_2a50, 0xd280_2a70, 0xd400_1001, 0xd503_201f);
-        let text = words(&[nop, number, trap, other, trap, number, nop, trap]);
-        assert_eq!(stat_calls(&text).collect::<Vec<_>>(), [8]);
-        assert_eq!(stat_calls(&words(&[nop, other, trap])).count(), 0);
-        assert_eq!(stat_calls(&[]).count(), 0);
-        // This host's loader has it.
-        assert!(!loader_stat_sites().is_empty());
+        let open = 0xd280_00b0;
+        let text = words(&[
+            nop, number, trap, other, trap, number, nop, trap, open, trap,
+        ]);
+        assert_eq!(stat_calls(&text), [8, 36]);
+        // Without both forms, each call that can take a file's name is a place to stop:
+        // one with such a number further before it, and one whose number is not seen.
+        let far = [nop; 9];
+        let text = words(
+            &[
+                &[number, nop, trap, other, trap, open, trap],
+                &far[..],
+                &[trap],
+            ]
+            .concat(),
+        );
+        assert_eq!(stat_calls(&text), [8, 24, 64]);
+        assert!(stat_calls(&words(&[nop, other, trap])).is_empty());
+        assert!(stat_calls(&[]).is_empty());
+        // This host's loader has both.
+        for call in [number, open] {
+            assert!(loader_stat_sites().unwrap().iter().any(|site| {
+                // SAFETY: each site is in the loader's mapped code, after another instruction.
+                unsafe { *((site - 4) as *const u32) == call }
+            }));
+        }
     }
 
     #[test]
-    fn a_system_library_is_found_through_links() {
+    fn only_a_name_of_the_system_is_skipped() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
         let file = root.join("libown.dylib");
@@ -10468,14 +10618,20 @@ mod tests {
         for (name, system) in [
             ("/usr/lib/libSystem.B.dylib", true),
             ("/System/Library/Frameworks/X.framework/X", true),
-            (link.to_str().unwrap(), true),
+            // The link is the run's to change.
+            (link.to_str().unwrap(), false),
             (own, false),
             (&format!("/usr/lib/../..{own}"), false),
             (&format!("/System/Volumes/Data{own}"), false),
+            (&format!("/System/volumes/data{own}"), false),
             ("/usr/lib/../../nowhere/libnone.dylib", false),
             ("/nowhere/libnone.dylib", false),
         ] {
             assert_eq!(system_library(name.as_bytes()), system, "{name}");
+        }
+        assert!(special_file(b"/dev/null"));
+        for name in [own, root.to_str().unwrap(), "/nowhere/libnone.dylib"] {
+            assert!(!special_file(name.as_bytes()), "{name}");
         }
     }
 

@@ -554,23 +554,33 @@ fn own_path_library_search_goes_on() {
 
 /// The name is the run's own, whatever the host's link leads to.
 #[test]
-fn own_path_library_link_to_the_system() {
+fn own_path_library_links() {
     if own::skipped() {
         return;
     }
-    let same = own::in_run(ROUTED, "lib-same-system");
-    same.exits(0);
-    same.has("libsystem.dylib)=ok");
-    let gone = own::in_run(ROUTED, "lib-gone-system");
-    gone.exits(0);
-    gone.has("libsystem.dylib)=NULL");
-    let changed = own::in_run(ROUTED, "lib-changed-system");
-    changed.has("same=1");
-    changed.lacks("libsystem.dylib)=");
-    changed.refused(&format!(
-        "{}: the run changed it",
-        own::installed("link/libsystem.dylib")
-    ));
+    // The third is a library of the workspace, named through a link to its folder.
+    for (target, file) in [
+        ("folder", "folder/libsib.dylib"),
+        ("alias", "libalias.dylib"),
+        ("system", "libsystem.dylib"),
+    ] {
+        let same = own::in_run(ROUTED, &format!("lib-same-{target}"));
+        same.exits(0);
+        same.has(&format!("{file})=ok"));
+        let gone = own::in_run(ROUTED, &format!("lib-gone-{target}"));
+        gone.exits(0);
+        gone.has(&format!("{file})=NULL"));
+        if target == "folder" {
+            continue;
+        }
+        let changed = own::in_run(ROUTED, &format!("lib-changed-{target}"));
+        changed.has("same=1");
+        changed.lacks(&format!("{file})="));
+        changed.refused(&format!(
+            "{}: the run changed it",
+            own::installed(&format!("link/{file}"))
+        ));
+    }
 }
 
 #[test]

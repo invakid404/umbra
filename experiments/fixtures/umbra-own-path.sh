@@ -56,3 +56,5 @@ mv "$w/linkedabs" "$w/linkedfull"
 # A workspace has no links.
 ln -s looped.dylib "$top/plain/looped.dylib"
 ln -s /usr/lib/libobjc-trampolines.dylib "$top/link/libsystem.dylib"
+ln -s ../ws/pkg/libsib.dylib "$top/link/libalias.dylib"
+ln -s ../ws/pkg "$top/link/folder"

@@ -458,7 +458,7 @@ fn copied(place: &Place, folder: &str) -> PathBuf {
 /// to a native run.
 pub fn outside(routed: bool, change: fn(&Path)) -> Out {
     let place = Place::new(routed);
-    let (theirs, ours) = (copied(&place, "native"), copied(&place, "umbra"));
+    let (theirs, ours) = (copied(&place, "native"), copied(&place, "in_run"));
     let native = Waiting::start(place.plain(&theirs), "wait");
     change(&theirs);
     let native = native.release();
@@ -473,7 +473,9 @@ pub fn outside(routed: bool, change: fn(&Path)) -> Out {
     let out = run.release();
     // The one exception: after a removal the kernel looks for the file first, and Umbra
     // asks the kernel about the buffer first. Both calls fail.
-    let gone = !ours.exists();
+    let gone = native
+        .both()
+        .contains("question path size=4096: -1 errno=2 ");
     let bad = "question path bad address: -1 errno=";
     native.has(&format!("{bad}{}\n", if gone { 2 } else { 14 }));
     out.has(&format!("{bad}14\n"));
@@ -481,11 +483,11 @@ pub fn outside(routed: bool, change: fn(&Path)) -> Out {
         o.answers()
             .into_iter()
             .filter(|l| !(gone && l.contains("bad address")))
-            .map(|l| l.replace(dir, "/umbra/"))
+            .map(|l| l.replace(dir, "/folder/"))
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        pick(&out, "/umbra/"),
+        pick(&out, "/in_run/"),
         pick(&native, "/native/"),
         "{}",
         out.both()

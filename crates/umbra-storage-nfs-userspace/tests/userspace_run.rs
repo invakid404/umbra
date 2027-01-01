@@ -10309,11 +10309,12 @@ fn slate_c10_10_fork_helper_refusal() {
     // the text of a fatal stop names the memory fault of a routed run. All three match e94879ce
     // byte for byte.
     // For #687, the start of an image, its own path and the questions about a process are in the
-    // install, stop and return paths, and the exec arm passes the launch record. All three match
-    // 33bd597e byte for byte.
+    // install, stop and return paths, and the exec arm passes the launch record. The limits on a
+    // start and on a question to the run are in check_deadline. All three match 33bd597e byte
+    // for byte.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("171d9c1daedfdcf1dbd2ece2da64331cc7c14f5d15cd56ebcfa94b8ccd05f9ba"),
+        Some("f143bf409baa355ec0069e10cedefe70fbffb4693b575d66fbe22b86ab23f16b"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

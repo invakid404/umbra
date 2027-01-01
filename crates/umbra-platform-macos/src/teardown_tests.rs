@@ -4543,6 +4543,57 @@ pub(super) mod routed {
             std::panic::resume_unwind(e)
         }
     }
+    /// A question about a file, and no time left for its answer.
+    fn overdue(b: &mut MacosTraceBackend, own: script::Ask) {
+        let regs = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
+        let path = BytePath::new(b"/p/asked".to_vec()).unwrap();
+        b.ask_own(0, tid(7, 1), &regs, path, own).unwrap();
+        b.sessions[0].script.as_mut().unwrap().expire();
+    }
+    fn questions() -> [script::Ask; 2] {
+        let buffer = OwnBuffer {
+            kind: OwnBuffer::PATH,
+            address: 4096,
+            before: vec![],
+            twin: PathBuf::new(),
+            named: 0,
+        };
+        let launch = crate::cache::Launch::default();
+        let pid = 7;
+        [
+            script::Ask::Library { open: false },
+            script::Ask::Own {
+                pid,
+                buffer,
+                launch,
+            },
+        ]
+    }
+    const LATE: &str =
+        "/p/asked: the run did not say within 10 seconds whether it still has this file";
+    /// The answer would let the program go on. It comes too late for that.
+    #[test]
+    fn a_late_answer_is_named() {
+        for own in questions() {
+            peer_case(|b, _| {
+                overdue(b, own);
+                let end = b.script_reply(0, tid(7, 1), ScriptView::Base);
+                assert!(end.unwrap_err().to_string().contains(LATE));
+            });
+        }
+    }
+    /// No answer comes, and the run is asked for its next event instead.
+    #[test]
+    fn a_missing_answer_is_named() {
+        for own in questions() {
+            peer_case(|b, _| {
+                overdue(b, own);
+                b.events.clear();
+                let end = b.poll_event(Duration::from_millis(1));
+                assert!(end.unwrap_err().to_string().contains(LATE));
+            });
+        }
+    }
     fn actions(p: &mut std::net::TcpStream) {
         packet(p, "m7,8");
         packet(p, "l");
