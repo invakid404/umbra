@@ -869,6 +869,34 @@ jobs:
           check_twin cache::policy_tests::twin_readonly_attribute_matrix --lib
           check_twin cache::policy_tests::twin_cache_error_is_fatal --lib
           check_twin native::tests::twin_routed_missing_source_is_fatal --lib
+      - name: Local own path answers
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$UMBRA_INTEGRATION_REQUIRED" = 1
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          cargo build -p umbra-cli -p umbra-platform-macos -p umbra-storage-local -p umbra-journal-file
+          log="$RUNNER_TEMP/own_path.log"
+          cargo test -p umbra-platform-macos --test own_path -- --show-output --test-threads=1 2>&1 | tee "$log"
+          for name in \
+            own_path_answers own_path_symlinked_answers own_path_bundle own_path_sibling_runs \
+            own_path_hardened_sibling_runs_its_own own_path_resource own_path_listing \
+            own_path_library_three_forms own_path_library_before_main own_path_path_before_main \
+            own_path_two_installs_first own_path_two_installs_second own_path_same_program_twice own_path_fork \
+            own_path_ended_process \
+            own_path_self_exec_twice own_path_script_sibling own_path_region_of_program own_path_run_files \
+            own_path_running_image_from_outside \
+            own_path_renamed_outside own_path_removed_outside own_path_replaced_outside own_path_removed_in_run \
+            own_path_library_unchanged own_path_library_changed_is_named \
+            own_path_library_changed_before_main_is_named own_path_library_removed \
+            own_path_library_added_is_named own_path_run_only_sibling_is_named \
+            own_path_relative_refusal_names_path own_path_held_file_released own_path_caller_argument_kept \
+            own_path_bad_question_fails_as_native own_path_long_spawn_argument own_path_replaced_in_run \
+            twin_in_use_keeps_its_file twin_in_use_record_name_first twin_in_use_record_name_second \
+            twin_in_use_other_bytes twin_both_folders_occupied_is_named; do
+            grep -Fx "test $name ... ok" "$log"
+          done
+          grep -F 'test result: ok. 41 passed; 0 failed; 0 ignored' "$log"
       - name: Qualify local directory descriptors
         run: cargo test -p umbra-cli --test local_descriptors -- --nocapture --test-threads=1
       - name: Local preference sync
@@ -1717,6 +1745,34 @@ jobs:
                            created_{searchable,refused}_{spawn,exec,spawnp,execvp}; do
             grep -Fx "routed: twinsign_routed_${case_name} verified" "$launches"
           done
+      - name: Qualify routed own path answers
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$UMBRA_INTEGRATION_REQUIRED" = 1 && : "${UMBRA_NFS_RAW_FIXTURE:?}"
+          test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
+          log="$RUNNER_TEMP/own_path_routed.log"
+          cargo test -p umbra-platform-macos --test own_path_routed -- --show-output --test-threads=1 2>&1 | tee "$log"
+          for name in \
+            own_path_routed_answers own_path_routed_symlinked_answers own_path_routed_bundle \
+            own_path_routed_sibling_runs own_path_routed_hardened_sibling_runs_its_own own_path_routed_resource \
+            own_path_routed_listing own_path_routed_library_three_forms own_path_routed_library_before_main \
+            own_path_routed_path_before_main own_path_routed_two_installs_first \
+            own_path_routed_two_installs_second own_path_routed_same_program_twice own_path_routed_fork \
+            own_path_routed_ended_process \
+            own_path_routed_self_exec_twice own_path_routed_script_sibling own_path_routed_region_of_program \
+            own_path_routed_run_files own_path_routed_running_image_from_outside \
+            own_path_routed_renamed_outside own_path_routed_removed_outside \
+            own_path_routed_replaced_outside own_path_routed_removed_in_run own_path_routed_library_unchanged \
+            own_path_routed_library_changed_is_named own_path_routed_library_changed_before_main_is_named \
+            own_path_routed_library_removed own_path_routed_library_added_is_named \
+            own_path_routed_run_only_sibling_is_named own_path_routed_relative_refusal_names_path \
+            own_path_routed_held_file_released own_path_routed_caller_argument_kept \
+            own_path_routed_bad_question_fails_as_native own_path_routed_long_spawn_argument \
+            own_path_routed_image_zero; do
+            grep -Fx "test $name ... ok" "$log"
+          done
+          grep -F 'test result: ok. 36 passed; 0 failed; 0 ignored' "$log"
       - name: Check routed first writable open
         run: |
           set -eo pipefail
