@@ -21,7 +21,7 @@ CONSTANTS
   AnswersFrom,     \* "load" or "main": from when questions are answered for the original
   AtReturn,        \* a question is answered for the process that has the number at the return
   SaysMoved,       \* "no such file" is only said of a process that still runs the program
-  Deadline,        \* the wait for the run's reply has an end
+  Deadline,        \* the time for the run's reply is checked; assumes that the supervisor calls again
   AsksRun,         \* the run is asked whether it still sees the original
   KernelFirst,     \* the kernel refuses a bad question before the run is asked
   Inherits,        \* a forked child keeps its parent's launch record
@@ -344,7 +344,8 @@ RunAnswers ==
   /\ asked.step = "run" /\ Goes
   /\ IF AsksRun /\ seen = "removed" /\ asked.got = App("p") THEN Gone(asked.from) ELSE Finish(asked.got) /\ UNCHANGED slot
   /\ UNCHANGED <<cache, first, world, happened, replaced, mixed>>
-(* No reply comes. The wait ends the run by name at its deadline.                 *)
+(* No reply comes. The run ends by name when the supervisor calls the platform    *)
+(* again after the deadline. That it does is an assumption, see README.md.        *)
 NoReply ==
   /\ MayFail /\ asked.step \in {"run", "library"} /\ Goes
   /\ asked' = [asked EXCEPT !.step = "silent"] /\ happened' = happened \cup {<<"silent", asked.target>>}

@@ -2020,8 +2020,9 @@ else. `TraceBackend::launch` and the provider IPC dispatcher reject that selecti
 
 For `UnsandboxedExperiment`, initial launch normalizes `argv[0]` to the
 absolute vendor executable path, after validating the caller's value for NULs.
-Under a required profile `sandbox-exec` sets `argv[0]` to the path it starts, and
-Umbra puts the requested path back before the target runs.
+Under a required profile `sandbox-exec` sets `argv[0]` to the path it starts. In a
+routed or local run Umbra puts the requested path back before the target runs. In
+a mounted run it stays the twin's path.
 The executed image remains the resigned twin. Nested `execve` and `posix_spawn`
 keep the caller's arguments for binary images. For scripts the execution
 copy uses the interpreter arguments described above. On a returning call
@@ -2033,7 +2034,8 @@ A program runs from its twin, but the twin folder lacks the files beside the
 original executable. So Umbra tells the program the original's location (#687),
 for the first program and every descendant that starts from a twin. This holds
 in routed and in local runs. A run with a mounted store is as it was before: its
-programs are told the twin's path, because CI starts no program in a mounted run.
+programs are told the twin's path, the loader is not checked, and the refusals keep
+their earlier words, because CI starts no program in a mounted run.
 
 | Question | Answer |
 | --- | --- |
@@ -2063,18 +2065,37 @@ system are skipped: the name must be in a folder of the system, and so must the
 file it leads to. A link elsewhere is asked about, whatever it leads to. A
 library that the run removed is missing for the loader. A name that leads to a
 folder or to no file is left to the loader, which refuses it and goes on.
+The root folder and the host's own names in `/dev` are not asked about.
 
 Umbra finds the loader's looks at a library by the instructions of its `stat` and
 `open` calls. The loader follows links with `open` alone, so without that stop a
-link that the run removed would still lead to the host's library. In a loader
-without both forms Umbra stops at every call that can take a
-file's name. The launch ends by name only if the loader has none of them.
+link that the run removed would still lead to the host's library. This is what the
+search covers:
+
+- In a loader that has both usual forms, the call number set by the instruction
+  just before the call, Umbra stops at every call in one of these two forms. This
+  host's loader has both. Another call in such a loader is not looked for, so a
+  loader that also opened libraries in another way would not be seen.
+- In a loader without one of the two forms, Umbra stops at each call whose number,
+  set in the eight instructions before it, is that of `open`, `openat`, `stat`,
+  `lstat`, `fstatat` or one of their variants, and at each call whose number is not
+  set there. A number that reaches the call in another way can be missed.
+- If the loader has no such call at all, the launch ends by name.
+
+A name that begins at an open folder is looked up in that folder. If the system
+does not say which folder it is, the run ends by name. The second and third cases
+were tested on this host's loader with the first one switched off, and not with
+another loader.
 
 These cases end the run by name, with the full path and the reason:
 
-- a library that the run changed or added;
-- a question to the run about a file that has no answer within 10 seconds,
-  whether the answer comes late or not at all;
+- a library that the run changed or added, or has a folder in the place of;
+- a library name that leads to a device, a pipe or a socket on the host, because
+  the run's view cannot tell whether the run still has it;
+- an answer of the run about a file that comes after 10 seconds. The platform checks
+  this when the supervisor calls it again. The supervisor looks the file up in the
+  same call, so this limit does not end a storage request that is still outstanding.
+  Only the storage provider's own limits and the session's apply to that;
 - in a routed run, a program whose library initializers do not finish within
   the 10 seconds for its setup. A local run has no such limit;
 - a program whose file is gone, and whose process ended or started another
@@ -2090,6 +2111,9 @@ Differences from a run without Umbra:
   entry point. A local run gives it the run's text.
 - In a routed run, `realpath` of a relative name that is missing fails with errno
   34 instead of 2 (#423).
+- In a routed run, a relative library name such as `./lib.dylib` is not found in the
+  run's working folder, because the kernel's working folder is `/`. The loader then
+  takes a library with the same last name beside the program, if there is one.
 - After the run has removed a program's file, `access` of its old name can still
   succeed (#695). In a routed run, making a new file under that name can end the
   run (#696).
@@ -2411,12 +2435,14 @@ with it, and compare the lines it prints. A case that changes the program's file
 waits for the program's own line first. The routed suite needs
 `UMBRA_NFS_RAW_FIXTURE`, which must be on the same machine. `UMBRA_OWN_PATH_BIN`
 selects another folder of Umbra binaries. The same steps run
-`--test own_path_order` with the feature `read-path-witness`. In such a build
+`--test own_path_order` with the feature `read-path-witness`, built in the target
+folder `target/own-path-order`. In such a build
 `UMBRA_OWN_PATH_ORDER` forces an order that a program cannot bring about: a
 rename between the two looks at the original, an answer of the run that comes
-late, a loader without the usual call, and a question during an exec.
-`a_mounted_launch_is_told_its_copy` in `tests/sandbox_launch.rs` holds the
-behavior of mounted runs.
+late, a loader without the usual calls, a loader without any known call, and a
+question during an exec. In `tests/sandbox_launch.rs` the tests that begin with
+`a_mounted_` hold the behavior of mounted runs. They use the launch policy of such a
+run and mount nothing.
 
 The native CI step `Local twin launch answers` runs `--test twin_launch`
 with `UMBRA_INTEGRATION_REQUIRED=1` and `UMBRA_TWIN_FIXTURE` pointing to the

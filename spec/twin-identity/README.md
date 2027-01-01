@@ -50,8 +50,16 @@ name.
 - `RefusedForCause`: a run ends by name only after its cause occurred. The cause
   is recorded when it happens, not read from the configuration.
 - `Settled`: every launch comes to run, or its run has ended.
-- `QuestionsEnd`: every question is answered, or its run has ended, even if the
-  run's reply never comes.
+- `QuestionsEnd`: every question is answered, or its run has ended. For a question
+  without a reply this rests on the assumption below.
+
+## Assumption
+
+The supervisor calls the platform again after a question, also when the run's reply
+did not come. `TimeUp` stands for the check that the platform then makes of the 10
+seconds. The code does not guarantee that call: the supervisor looks the file up in
+storage within the same call, and nothing checks the time while a storage request is
+outstanding. So the model does not show that a lookup which never returns is ended.
 
 ## Configurations
 
@@ -88,7 +96,7 @@ Each other configuration removes one safeguard:
 | `answer-for-the-process-at-entry` | The answer is for the process that has the number at the return | wrong path |
 | `gone-after-a-move` | "No such file" needs a process that still runs the program | wrong path |
 | `answers-from-main` | Questions before `main` are answered too | wrong path |
-| `reply-without-deadline` | The wait for the run's reply has an end | wait without end |
+| `reply-without-deadline` | The time for the run's reply is checked when the supervisor calls again (see the assumption) | wait without end |
 | `forked-child-forgets` | A forked child keeps the record | wrong path |
 | `record-before-exec` | A failed exec leaves the record alone | wrong path |
 | `missing-entry-silent` | A missing startup entry ends the run | wrong path |
@@ -112,6 +120,9 @@ Each other configuration removes one safeguard:
 - An initializer that reads another file the run changed before the program starts.
 - An initializer that never finishes. In a routed run the limit on a program's setup ends the run by name.
 - A question that begins between an exec in the kernel and its stop. Umbra then answers for the new program (`runs`).
+- A storage lookup that never returns, see the assumption.
+- How the loader's calls are found, and a library name that begins at an open folder.
+- Mounted runs. Their programs are told the twin's path.
 - A library name that leads to no file. The loader refuses it by itself.
 - The steps by which the loader follows a link. The model has one look at a library. Umbra stops at each `stat` and `open` of the loader.
 - A launch and a question go on by themselves; no other fairness is assumed.

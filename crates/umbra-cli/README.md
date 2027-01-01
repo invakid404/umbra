@@ -102,9 +102,9 @@ qualified by the provider handshake only for roles the run actually connects.
 
 Omitting `--agent` runs the trailing `--` arguments as a command; the executable
 argument must be absolute, because PATH is never searched. The program runs from
-a signed copy, but `argv[0]`, `_NSGetExecutablePath` and `proc_pidpath` name the
-requested program, and it finds the files beside its own executable. The
-platform's README lists
+a signed copy. In a routed or local run `argv[0]`, `_NSGetExecutablePath` and
+`proc_pidpath` still name the requested program, and it finds the files beside its
+own executable. In a mounted run they name the copy. The platform's README lists
 [the answers and the exceptions](../umbra-platform-macos/README.md#a-programs-own-location).
 Supplying
 `--agent ID` requires the registry's agent provider to have that exact ID and then
