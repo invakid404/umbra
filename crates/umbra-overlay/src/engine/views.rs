@@ -40,8 +40,10 @@ struct View {
 /// What the store has of a file that programs can change without a call.
 struct Sent {
     bytes: File,
-    /// Starts of the pieces sent since the last flush that worked.
+    /// Starts of the pieces sent since the last flush.
     unflushed: BTreeSet<u64>,
+    /// Starts of the pieces that a failed flush may have lost. Each is sent again.
+    lost: BTreeSet<u64>,
 }
 
 /// Why no local copy could be made.
@@ -359,8 +361,11 @@ impl Overlay {
         let bytes = bytes.map_err(|e| NoCopy::Failed(failed(e)))?;
         self.name_open(path, stat, &name).map_err(NoCopy::Failed)?;
         if let Some(view) = self.views.files.get_mut(&key) {
-            let unflushed = BTreeSet::new();
-            view.due = Some(Sent { bytes, unflushed });
+            view.due = Some(Sent {
+                bytes,
+                unflushed: BTreeSet::new(),
+                lost: BTreeSet::new(),
+            });
         }
         Ok(name)
     }
@@ -459,8 +464,10 @@ impl Overlay {
         }
         let context = self.context()?;
         let scope = FlushScope::EntireRun;
-        // The pieces stay noted, so the next sync sends them again.
         let Ok(receipt) = self.storage.flush(&FlushRequest { context, scope }) else {
+            for sent in self.views.files.values_mut().filter_map(|v| v.due.as_mut()) {
+                sent.lost.append(&mut sent.unflushed);
+            }
             return Ok(Some(Errno(5)));
         };
         self.stable(&receipt)?;
@@ -528,7 +535,7 @@ impl Overlay {
             let (now, before) = (&mut now[..len], &mut before[..len]);
             view.file.read_exact_at(now, at).map_err(failed)?;
             sent.bytes.read_exact_at(before, at).map_err(failed)?;
-            if now != before || sent.unflushed.contains(&at) {
+            if now != before || sent.lost.contains(&at) {
                 let mut done = 0;
                 while done < len {
                     self.renew_between_pieces()?;
@@ -545,6 +552,7 @@ impl Overlay {
                     done += count;
                 }
             }
+            sent.lost.remove(&at);
             at += len as u64;
         }
         Ok(true)

@@ -743,7 +743,8 @@ struct BaseRead {
 /// Call NamespaceSession::bind before use and serialize resolve/prepare/observe/commit.
 pub struct Overlay {
     // Shared by all tasks. Close and unmap cannot establish that the last
-    // inherited view disappeared, so keep each identity until run end.
+    // inherited view disappeared, so keep each identity until the file's mappings
+    // moved to the run's own view, or until run end.
     protected_maps: BTreeSet<ObjectId>,
     views: views::Views,
     /// The request of the call being resolved, while a mapped file may have to move first.

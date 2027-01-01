@@ -132,7 +132,7 @@ pub enum MapRequest {
         /// Address, length, protection, flags and offset, as in `mmap`.
         form: [u64; 5],
     },
-    /// Replace every mapping of `host`, in every process of the run, by `view`, which
+    /// Replace every shared mapping of `host`, in every process of the run, by `view`, which
     /// this creates with the bytes `host` has while all of them are held.
     Move {
         /// The unchanged base file.

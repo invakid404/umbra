@@ -3,7 +3,8 @@
  *
  * Every expected value is native behaviour, and the test runs each case without
  * umbra first. The seed is three pages of 'a', 'b' and 'c' and 100 bytes of 'd'.
- * Orders between processes are forced by a byte on a pipe or by a shared page.
+ * Orders between processes are forced by a byte on a pipe, and between threads by
+ * a shared variable.
  */
 #include <errno.h>
 #include <fcntl.h>

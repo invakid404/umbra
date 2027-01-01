@@ -326,6 +326,30 @@ fn mapped_sync_failures() {
     assert_eq!(run.stored("file"), b"aXa");
 }
 
+/// A flush that failed may have lost what was sent before it. A later sync of another
+/// range that works does not change that: the first range is sent again.
+#[test]
+fn mapped_sync_after_failed_flush() {
+    let mut run = Mapped::new(false, &[(b"file", PIECE + 3)]);
+    let view = run.lend(0).unwrap();
+    let name = run.names().remove(0);
+    let first = [(name.clone(), 0, 0x4000)];
+    let last = [(name, PIECE as u64, PIECE as u64 + 3)];
+    view.write_all_at(b"X", 1).unwrap();
+    run.events();
+    run.fail("store flush");
+    assert_eq!(run.f.overlay.sync_mapped(&first).unwrap(), Some(Errno(5)));
+    run.fail("");
+    run.events();
+    view.write_all_at(b"Y", PIECE as u64).unwrap();
+    assert_eq!(run.f.overlay.sync_mapped(&last).unwrap(), None);
+    assert_eq!(run.events(), [format!("write {PIECE} 3"), "flush".into()]);
+    assert_eq!(run.f.overlay.sync_mapped(&first).unwrap(), None);
+    assert_eq!(run.events(), [format!("write 0 {PIECE}"), "flush".into()]);
+    assert_eq!(run.f.overlay.sync_mapped(&first).unwrap(), None);
+    assert_eq!(run.events(), ["flush"]);
+}
+
 /// Send, flush, settle, complete. The views go with the completed run only.
 #[test]
 fn mapped_finish_unmanaged() {

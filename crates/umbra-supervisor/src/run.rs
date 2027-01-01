@@ -563,7 +563,7 @@ fn declares_routing(descriptor: &ProviderDescriptor) -> bool {
 /// store through the userspace client -- so neither is a weakening of where the
 /// run's contents live.
 ///
-/// The two live in sibling directories under `<state_root>/<run-id>/`, and the
+/// These live in sibling directories under `<state_root>/<run-id>/`, and the
 /// separation is load-bearing rather than tidy: `host/` is the only path the
 /// tracee may write on ordinary volumes, and the journal must not be inside anything the tracee can
 /// write. A single directory serving both would put umbra's own log inside the

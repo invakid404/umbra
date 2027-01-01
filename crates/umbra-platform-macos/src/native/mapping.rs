@@ -565,7 +565,7 @@ fn move_with(
     Ok(Moved { host, view })
 }
 
-/// Move every mapping of `file` to the new view at `path`.
+/// Move every shared mapping of `file` to the new view at `path`.
 pub(super) fn move_to(tasks: &[Arc<Task>], file: &MappedFile, path: &BytePath) -> Result<Moved> {
     let mut start = None;
     move_with(tasks, file, path, &mut |at| {
