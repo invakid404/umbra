@@ -67,6 +67,22 @@ impl From<UmbraError> for NoCopy {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The call that makes an entry on the run's volume and fails, and its errno.
+    pub(super) static FAILS: std::cell::Cell<(&'static str, i32)> =
+        const { std::cell::Cell::new(("", 0)) };
+}
+/// Make one of the run's own files or folders.
+fn made<T>(what: &str, make: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(test)]
+    if FAILS.get().0 == what {
+        return Err(std::io::Error::from_raw_os_error(FAILS.get().1));
+    }
+    let _ = what;
+    make()
+}
+
 fn failed(e: std::io::Error) -> UmbraError {
     error(ErrorKind::Io, &format!("local copy of a mapped file: {e}"))
 }
@@ -94,8 +110,8 @@ impl Views {
         if !self.created {
             let mut build = std::fs::DirBuilder::new();
             build.recursive(true).mode(0o700);
-            build.create(folder.join("directory")).map_err(failed)?;
-            File::create(folder.join("empty")).map_err(failed)?;
+            made("folder", || build.create(folder.join("directory"))).map_err(failed)?;
+            made("file", || File::create(folder.join("empty"))).map_err(failed)?;
             self.created = true;
         }
         Ok(folder)
@@ -427,7 +443,8 @@ impl Overlay {
         let key = path.as_bytes().to_vec();
         if !self.views.files.contains_key(&key) {
             let name = self.views.name()?;
-            let file = create(&name).map_err(|e| no_copy(&name, stat.len, e))?;
+            let file = made("file", || create(&name));
+            let file = file.map_err(|e| no_copy(&name, stat.len, e))?;
             self.fill(path, stat.len, shadow, &file, &name)?;
             let due = None;
             self.views.files.insert(key.clone(), View { name, due });

@@ -87,7 +87,7 @@ impl Journal for Log {
             _ => return self.inner.append(record),
         };
         if *self.fault.lock().unwrap() == event {
-            return Err(error(ErrorKind::Io, "journal log is full"));
+            return Err(unsupported("journal log is full"));
         }
         self.events.lock().unwrap().push(event.into());
         self.inner.append(record)
@@ -262,12 +262,49 @@ fn mapped_list_log_full() {
     let mut run = Mapped::new(false, &[(b"first", 3), (b"second", 3)]);
     run.lend(0).unwrap();
     run.fail("open");
-    let refusal = run.lend(1).unwrap_err();
-    assert!(refusal.context.contains("journal log is full"));
+    let answer = run
+        .f
+        .overlay
+        .lend_mapping(&run.f.process, TracedFd(4097), true);
+    let Ok(Ok(Lent::Refused { reason, room, .. })) = answer else {
+        panic!("{answer:?}")
+    };
+    assert!(reason.context.contains("journal log is full") && !room);
     assert_eq!(run.names().len(), 1);
     let found = run.reopen();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0.name, bytes(b"/first"));
+}
+
+/// No room for the folder of the copies, or for a file in it. A mapping can then be refused
+/// for room, which lets a plain private read work, also before the first copy. When there is
+/// room again the file is lent. Any other failure there is an error.
+#[test]
+fn mapped_no_room_for_entries() {
+    let fails = &super::super::views::FAILS;
+    let mut wrong = Vec::new();
+    for what in ["folder", "file"] {
+        let mut run = Mapped::new(false, &[(b"file", 3)]);
+        let fd = TracedFd(4096);
+        fails.set((what, 28));
+        for shared in [false, true] {
+            let answer = run.f.overlay.lend_mapping(&run.f.process, fd, shared);
+            match answer {
+                Ok(Ok(Lent::Refused {
+                    room: true, reason, ..
+                })) if reason.context.contains("no room") => {}
+                answer => wrong.push(format!("{what}, shared {shared}: {answer:?}")),
+            }
+        }
+        fails.set((what, 13));
+        let answer = run.f.overlay.lend_mapping(&run.f.process, fd, false);
+        if !matches!(&answer, Err(e) if e.kind == ErrorKind::Io) {
+            wrong.push(format!("{what} without the right: {answer:?}"));
+        }
+        fails.set(("", 0));
+        run.lend(0).unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Only the changed pieces of the synced range are sent, and then flushed.
