@@ -3137,6 +3137,13 @@ impl Supervisor {
                 }
                 // Darwin MAP_SHARED and PROT_READ are both 1, MAP_PRIVATE is 2.
                 let (rights, flags) = (form[2], form[3]);
+                // A call that is not valid for any file leaves nothing behind.
+                let check = MapRequest::Check { file: None, form };
+                let answer = self.platform.control.map_host(task, check)?;
+                if let Some(&errno) = answer.first().filter(|errno| **errno != 0) {
+                    let errno = umbra_core::Errno(errno as i32);
+                    return self.deny_to_tracee(thread, &mut registers, errno);
+                }
                 let context = self.process(task)?.context.clone();
                 let lent = self
                     .namespace

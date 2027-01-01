@@ -9128,11 +9128,7 @@ fn mapped_window_owner_only() {
     session.returned_syscall = Some(sibling);
     session.continue_run().unwrap();
     // A waiting sibling took a signal: its step to the start of its handler, and no other.
-    let at = park::Interrupted {
-        thread: sibling,
-        entry: 0,
-        signal: libc::SIGUSR1,
-    };
+    let step = "vCont;S1e:b2";
     for packet in [
         "vCont;c:b2",
         "vCont;C1e:b2",
@@ -9140,13 +9136,12 @@ fn mapped_window_owner_only() {
         "vCont;S1e:b21",
         "vCont;S14:b2",
     ] {
-        session.interrupt_packet(at).unwrap();
+        session.prepared = Some(step.into());
         assert!(session.go(packet).is_err(), "{packet}");
     }
-    let step = session.interrupt_packet(at).unwrap().unwrap();
-    session.go(&step).unwrap();
-    assert!(session.go(&step).is_err(), "the step is made once");
-    session.frame = None;
+    session.prepared = Some(step.into());
+    session.go(step).unwrap();
+    assert!(session.go(step).is_err(), "the step is made once");
     session.loan = None;
     session.go("vCont;c").unwrap();
     session.done = true;

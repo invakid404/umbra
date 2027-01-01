@@ -378,6 +378,23 @@ impl Overlay {
         }))
     }
 
+    /// The file behind a descriptor, for its `mmap`.
+    fn mapped_binding(
+        &mut self,
+        context: &ProcessContext,
+        fd: TracedFd,
+    ) -> Result<std::result::Result<(FdState, StoragePath, BlobStat, bool), ResolvedAction>> {
+        self.positioned_binding(context, fd).map_err(|mut e| {
+            if e.context.ends_with("while open") {
+                e.context = format!(
+                    "mmap of a routed file: {}, and Umbra finds the file to map only by its name",
+                    e.context
+                );
+            }
+            e
+        })
+    }
+
     /// The local file for a mapping of this descriptor.
     fn lend_file(
         &mut self,
@@ -396,7 +413,7 @@ impl Overlay {
                 }
             }
         }
-        let (state, path, stat, shadow) = match self.positioned_binding(context, fd)? {
+        let (state, path, stat, shadow) = match self.mapped_binding(context, fd)? {
             Ok(binding) => binding,
             Err(ResolvedAction::Deny(errno)) => return Ok(Err(errno)),
             Err(_) => return Err(error(ErrorKind::InvalidState, "descriptor of a mapping").into()),
@@ -454,7 +471,7 @@ impl Overlay {
             self.protected_maps.insert(loan.object);
             return Ok(false);
         }
-        match self.positioned_binding(context, fd)? {
+        match self.mapped_binding(context, fd)? {
             Ok((_, path, _, shadow)) => {
                 Ok(shadow || self.views.files.contains_key(path.as_bytes()))
             }

@@ -97,7 +97,7 @@ pub use umbra_core::{
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum MapRequest {
     /// Give the stopped thread a send right for the file. Until `End`, only that
-    /// thread runs in its process. Answers the right's name.
+    /// thread runs the program's code in its process. Answers the right's name.
     Lend {
         /// The thread that will map it.
         thread: ThreadId,

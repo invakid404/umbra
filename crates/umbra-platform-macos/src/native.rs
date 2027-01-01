@@ -1123,8 +1123,9 @@ struct LiveSession {
     replaced: bool,
     /// The check points on `sigwait`, once the image is installed.
     sigwait: Option<park::SigwaitStubs>,
-    /// The thread that maps a lent file, or is in its `msync`. It runs alone in its
-    /// process until it reports.
+    /// The thread that maps a lent file, or is in its `msync`. Until it reports, no other
+    /// thread of its process runs the program's code. One step is allowed beside it: the one
+    /// that takes a waiting thread to the start of its signal handler.
     loan: Option<ThreadId>,
     /// The one step that gives a waiting thread its signal, for the next resume only.
     prepared: Option<String>,
@@ -2180,7 +2181,8 @@ impl Session {
     /// Resume runnable threads when no return window is open.
     fn continue_run(&mut self) -> Result<()> {
         // While a file is lent, no other thread may see its descriptor, or change the
-        // address before the caller knows it.
+        // address before the caller knows it. A waiting thread can stand at the start of its
+        // signal handler. It goes on after the report.
         if let Some(thread) = self.loan {
             self.returned_syscall = None;
             self.stopped = false;
@@ -11089,9 +11091,13 @@ mod tests {
             .split_once("if self.routed_group && s.in_child_handler() {")
             .unwrap();
         assert!(window.contains("ReturnKind::AwaitChildSignal"));
+        // A notification is absorbed in three places: for a thread without a parked wait
+        // while a file is lent, for a sibling while the window's owner runs a handler, and
+        // for a parked wait of another child.
+        let (window, lent) = window.split_once("&& s.loan.is_some()").unwrap();
         assert_eq!(window.matches("continue_absorbed()").count(), 0);
-        // A notification is absorbed in two places: for a sibling while the window's
-        // owner runs a handler, and for a parked wait of another child.
+        assert_eq!(lent.matches("continue_absorbed()").count(), 1);
+        assert!(lent.contains("s.owe(thread)?;"));
         let chosen = notification.find("if self.routed_group\n").unwrap();
         let (handler, notification) = notification.split_at(chosen);
         let (gate, rest) = rest
@@ -11114,8 +11120,8 @@ mod tests {
         assert_eq!(exec.matches("continue_absorbed()").count(), 1);
         assert_eq!(
             body.matches("continue_absorbed()").count(),
-            11,
-            "a sigwait that is over, a finished step, a handler's sibling, other notifications, a call beside an open one, gate, parked \
+            12,
+            "a sigwait that is over, a finished step, a lent file, a handler's sibling, other notifications, a call beside an open one, gate, parked \
              owner, a waiting call, a waiting exec and other stops must resume through \
              `continue_absorbed`, which keeps an open window's freeze"
         );

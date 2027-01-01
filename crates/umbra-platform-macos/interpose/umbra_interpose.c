@@ -170,8 +170,8 @@
  *    descriptor fence above is load-bearing rather than tidy. `openat` with a
  *    tracked virtual dirfd is routed through the tracer's path resolver.
  *
- *    Private read-only file mappings are snapshots. Shared reads need a
- *    verified host view. Writable mappings stop the run.
+ *    Mappings of routed files are the kernel's own: `umbra_mmap` maps a local
+ *    file that the supervisor lends for the call.
  * 2. A program that reaches the syscall layer directly -- its own `svc`, or a
  *    libc entry point that is not interposed -- is not routed by this file at
  *    all. Nothing here can prevent that, and nothing here claims to: what stops
@@ -185,8 +185,9 @@
  *    is read as membership. Each is breakpointed at its libc stub, so a program that
  *    issues the `svc` itself bypasses every one of them exactly as it bypasses
  *    `open`, and Seatbelt is what refuses it.
- * 3. Writable shared file mappings are unreachable in principle. A store to a
- *    resident page is not a call of any kind.
+ * 3. A store to a resident page of a shared mapping is not a call of any kind, so
+ *    nothing here sees it. The supervisor finds the changed bytes at `msync`, at
+ *    a sync of the file and at the end of the run.
  * 4. Unlinking or renaming a file that is open is not representable: umbra maps
  *    a descriptor to a logical *path*, so an unlinked open object has no name
  *    left to route to.
