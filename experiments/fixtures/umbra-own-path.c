@@ -455,8 +455,9 @@ int main(int argc, char **argv) {
         strcpy(home, TOP "/link");
         const char *name = strstr(c, "-alias") ? "libalias.dylib" : strstr(c, "-folder") ? "folder" : "libsystem.dylib";
         snprintf(p, sizeof p, "%s/%s", home, name);
-        if (strncmp(c, "lib-same", 8)) { DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat(link)=%d errno=%d", u, u_e); must(!u); }
+        if (!strncmp(c, "lib-gone", 8) || !strncmp(c, "lib-changed", 11)) { DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat(link)=%d errno=%d", u, u_e); must(!u); }
         if (!strncmp(c, "lib-changed", 11)) must(put(name, "../ws/pkg/libalt.dylib", 0));
+        if (!strncmp(c, "lib-through", 11)) must(put(name, "../ws/pkg/libalt.dylib", 0));  // the write goes to the link's target
         if (!strcmp(name, "folder")) strcat(p, "/libsib.dylib");
         library(p);
     } else if (!strncmp(c, "lib-", 4) && strcmp(c, "lib-search")) {  // a library the run changed, added or removed: lib-<change>-<form>

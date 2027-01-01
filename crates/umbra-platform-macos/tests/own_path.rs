@@ -570,10 +570,14 @@ fn own_path_library_links() {
         let gone = own::in_run(ROUTED, &format!("lib-gone-{target}"));
         gone.exits(0);
         gone.has(&format!("{file})=NULL"));
-        if target == "folder" {
-            continue;
-        }
-        let changed = own::in_run(ROUTED, &format!("lib-changed-{target}"));
+        // A routed run cannot put another file in the place of a link (#696, and a move over
+        // it is refused). It can write to the file that the link leads to.
+        let how = match (target, ROUTED) {
+            ("folder", _) | ("system", true) => continue,
+            (_, true) => "through",
+            (_, false) => "changed",
+        };
+        let changed = own::in_run(ROUTED, &format!("lib-{how}-{target}"));
         changed.has("same=1");
         changed.lacks(&format!("{file})="));
         changed.refused(&format!(
