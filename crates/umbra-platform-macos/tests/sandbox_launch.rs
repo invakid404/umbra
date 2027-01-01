@@ -263,6 +263,96 @@ fn launch_returns_with_the_target_stopped_past_the_installer_exec() {
     assert_eq!(outcome.shadow.as_deref(), Some(b"libc\n".as_slice()));
 }
 
+/// A mounted run has the sandbox and no interposer. Its program is told the path of the
+/// signed copy it runs from: native answers there need a run with a mounted store to
+/// test them.
+#[test]
+fn a_mounted_launch_is_told_its_copy() {
+    if std::env::var_os("UMBRA_INTEGRATION_REQUIRED").is_none() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().canonicalize().unwrap();
+    let (source, program) = (folder.join("told.c"), folder.join("told"));
+    let answers = folder.join("answers");
+    std::fs::write(
+        &source,
+        r#"#include <libproc.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char own[PATH_MAX], file[PROC_PIDPATHINFO_MAXSIZE] = "";
+    uint32_t size = sizeof own;
+    FILE *out = fopen(argv[argc - 1], "w");
+    if (!out || _NSGetExecutablePath(own, &size)) return 1;
+    proc_pidpath(getpid(), file, sizeof file);
+    fprintf(out, "%s\n%s\n%s\n%s\n", argv[0], own, file, _dyld_get_image_name(0));
+    return fclose(out);
+}
+"#,
+    )
+    .unwrap();
+    assert!(std::process::Command::new("/usr/bin/clang")
+        .args(["-arch", "arm64"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&program)
+        .status()
+        .unwrap()
+        .success());
+    let mut tracer = MacosTraceBackend::new(Options {
+        twin_cache: Some(folder.join("twins")),
+        timeout_ms: Some(29_999),
+        ..Options::default()
+    });
+    let process = tracer
+        .launch(LaunchSpec {
+            executable: byte_path(&program),
+            argv: [&program, &answers]
+                .map(|a| a.as_os_str().as_bytes().to_vec())
+                .to_vec(),
+            environment: vec![],
+            cwd: byte_path(&folder),
+            policy: LaunchPolicy {
+                persistence: PersistencePolicy::NfsClientFsync,
+                inherited_fds: vec![TracedFd(0), TracedFd(1), TracedFd(2)],
+                interpose: false,
+                descriptor_limit: None,
+            },
+            sandbox: SandboxRequirement::Required(profile(&folder)),
+        })
+        .unwrap();
+    loop {
+        let thread = match tracer.next_event().unwrap() {
+            TraceEvent::ThreadStarted { thread, .. }
+            | TraceEvent::SyscallEntry { thread, .. }
+            | TraceEvent::SyscallExit { thread, .. } => thread,
+            TraceEvent::Exit { status, .. } => {
+                assert_eq!(status, ExitStatus::Code(0));
+                break;
+            }
+            other => panic!("unexpected event {other:?}"),
+        };
+        tracer
+            .resume(ResumeCommand {
+                thread,
+                mode: ResumeMode::Syscall,
+                signal: None,
+            })
+            .unwrap();
+    }
+    tracer
+        .terminate(process, TerminationPolicy::Immediate)
+        .unwrap();
+    let told = std::fs::read_to_string(&answers).unwrap();
+    assert_eq!(told.lines().count(), 4, "{told}");
+    for path in told.lines() {
+        assert!(Path::new(path).starts_with(folder.join("twins")), "{told}");
+    }
+}
+
 #[test]
 fn a_symlinked_run_root_allows_rewritten_writes() {
     let Some((fixture, root)) = inputs() else {

@@ -3580,6 +3580,10 @@ fn loader_stat_sites() -> &'static [u64] {
                 for section in (0..u64::from(word(at + 64))).map(|i| at + 72 + i * 80) {
                     if bytes(section, 7) == b"__text\0" {
                         let text = base + long(section + 32) - vmaddr;
+                        #[cfg(feature = "read-path-witness")]
+                        if cache::order::take("other-loader") {
+                            return vec![];
+                        }
                         return stat_calls(bytes(text, long(section + 40) as usize))
                             .map(|offset| text + offset)
                             .collect();
@@ -6380,6 +6384,17 @@ impl MacosTraceBackend {
         mut buffer: OwnBuffer,
     ) -> Result<()> {
         let holder = self.holder(pid);
+        #[cfg(feature = "read-path-witness")]
+        if let Some(i) = holder.filter(|i| *i != index && cache::order::is("asked-first")) {
+            // The kernel has the new program once the old one's task is gone.
+            let limit = Instant::now() + Duration::from_secs(10);
+            while self.sessions[i].task.identifies(pid) && Instant::now() < limit {
+                std::thread::yield_now();
+            }
+            if !self.sessions[i].task.identifies(pid) {
+                cache::order::take("asked-first");
+            }
+        }
         let launch = holder.map(|i| self.sessions[i].twin.clone());
         let s = &mut self.sessions[index];
         if !matches!(abi::outcome(&regs)?, OperationOutcome::Success { .. }) {
@@ -9477,6 +9492,18 @@ impl TraceBackend for MacosTraceBackend {
                 self.poll_cursor = (i + 1) % self.sessions.len();
                 if self.sessions[i].done {
                     continue;
+                }
+                // The stop of a new program is read after another process has asked about it.
+                #[cfg(feature = "read-path-witness")]
+                if cache::order::is("asked-first") && !cache::order::taken() {
+                    let s = &self.sessions[i];
+                    let starts = |p: &Pending| matches!(p.kind, ReturnKind::Exec { .. });
+                    if s.parent.is_some()
+                        && s.pending.values().any(starts)
+                        && !s.task.identifies(s.id.0.native_id as i32)
+                    {
+                        continue;
+                    }
                 }
                 #[cfg(feature = "test-park-order")]
                 if i == 1 && park::fixture::EXIT.with(|e| e.borrow().is_some()) {

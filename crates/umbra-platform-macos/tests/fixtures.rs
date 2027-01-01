@@ -33,6 +33,10 @@ fn fixture(case: &str, expected: &[u8]) {
         vec![bytes(vendor), case.as_bytes().to_vec(), bytes(host)]
     })
 }
+thread_local! {
+    /// The cases of this thread start the child through a link to its folder.
+    static LINKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 /// Serializes every fixture launch in this binary, from the process snapshot
 /// `StrayFixtureChildren` takes to the moment its cleanup finishes.
 ///
@@ -139,7 +143,14 @@ fn fixture_argv_locked(
         eprintln!("SKIP {case}: set UMBRA_TEST_FIXTURE_PATH and UMBRA_TEST_REDIRECT_ROOT");
         return;
     };
-    let fixture = PathBuf::from(fixture);
+    let mut fixture = PathBuf::from(fixture);
+    let linked = LINKED.get().then(|| tempfile::tempdir().unwrap());
+    if let Some(folder) = &linked {
+        let link = folder.path().join("link");
+        let home = fixture.parent().unwrap().canonicalize().unwrap();
+        std::os::unix::fs::symlink(home, &link).unwrap();
+        fixture = link.join(fixture.file_name().unwrap());
+    }
     let root = support::redirect_root(root);
     let host_dir =
         std::env::temp_dir().join(format!("umbra-rust-fixture-{}-{case}", std::process::id()));
@@ -191,6 +202,7 @@ fn fixture_argv_locked(
         .unwrap();
     let mut live = 1;
     let mut opens = 0;
+    let mut links = 0;
     let mut threads = BTreeMap::new();
     while live > 0 {
         let event = tracer.next_event().unwrap();
@@ -301,6 +313,20 @@ fn fixture_argv_locked(
                     // empty arm for it now would be the wildcard this comment
                     // exists to refuse.
                     FsOp::Close { .. } => {}
+                    // The child resolves its own path, and that is the path it was
+                    // started by. A link in it is the host's, so the kernel answers.
+                    FsOp::ReadLink {
+                        dir: DirRef::Cwd,
+                        ref path,
+                    } if fixture.ancestors().skip(1).any(|folder| {
+                        folder.is_symlink()
+                            && folder.parent().unwrap().canonicalize().is_ok_and(|up| {
+                                byte_path(&up.join(folder.file_name().unwrap())) == *path
+                            })
+                    }) =>
+                    {
+                        links += 1
+                    }
                     other => panic!("unexpected operation {other:?}"),
                 }
                 Some(thread)
@@ -427,6 +453,7 @@ fn fixture_argv_locked(
         return;
     }
     assert!(opens > 0);
+    assert!(linked.is_none() || links > 0, "{case}: no link was read");
     assert!(!host.exists(), "MISSED {case}: host output exists");
     assert_eq!(
         std::fs::read(&shadow).unwrap(),
@@ -458,6 +485,13 @@ fn posix_spawn_write() {
 #[test]
 fn exec_write() {
     fixture("exec-write", b"libc\n")
+}
+/// The children find their program through the link that it was started by.
+#[test]
+fn own_path_through_a_link() {
+    LINKED.set(true);
+    fixture("exec-write", b"libc\n");
+    fixture("posix-spawn-write", b"libc\n");
 }
 #[test]
 fn grandchild_write() {

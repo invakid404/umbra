@@ -207,6 +207,15 @@ static int pair(const char *a, const char *b) {
     }
     return ready == 2 && !bad ? 0 : 96;
 }
+// The program's own folder, spelled so that the path of "app" in it has exactly this many bytes.
+static char *spelled(size_t size) {
+    static char p[PATH_MAX * 2];
+    size_t n = strlen(strcpy(p, dir));
+    if (size < n + 4 || size >= sizeof p) { SAY("precondition not met: a path of %zu bytes", size); exit(91); }
+    for (; size - n >= 6; n += 2) strcpy(p + n, "/.");
+    strcpy(p + n, size - n == 5 ? "//app" : "/app");
+    return p;
+}
 // Change files beside the program inside the run.
 static int put(const char *name, const char *from, const char *text) {
     static char b[1 << 20];
@@ -245,16 +254,25 @@ static int put(const char *name, const char *from, const char *text) {
     return n > 0 && done == n && !c && same;
 }
 static void must(int ok) { if (!ok) { SAY("precondition not met: the run's change failed"); exit(95); } }
+// Each buffer is filled first. "kept" is the number of bytes that a question left as they were.
+static char b_[8192];
+static void fill(void) { memset(b_, 0x5a, sizeof b_); }
+static size_t kept(void) { size_t n = 0; for (size_t i = 0; i < sizeof b_; i++) n += b_[i] == 0x5a; return n; }
 // Every question about the running file, and about a file that is not it.
 static void questions(void) {
     extern int __proc_info(int, int, unsigned, uint64_t, uint64_t, int);
-    static char b[8192];
+    char *b = b_;
     void *lib = dlopen("@executable_path/libkeep.dylib", RTLD_NOW), *f = lib ? dlsym(lib, "sib_text") : 0, *heap = malloc(1 << 20);
     struct { const char *n; uint64_t a; } r[] = {{"program", (uintptr_t)questions}, {"library", (uintptr_t)f}, {"memory", (uintptr_t)heap}};
     int sizes[] = {4096, 1023, 0, 4097};
-    for (int i = 0; i < 4; i++) { b[0] = 0; DO(int, k, __proc_info(2, getpid(), 11, 0, (uintptr_t)b, sizes[i])); SAY("question path size=%d: %d errno=%d %s", sizes[i], k, k_e, k ? "-" : b); }
+    for (int i = 0; i < 4; i++) {
+        fill(); DO(int, k, __proc_info(2, getpid(), 11, 0, (uintptr_t)b, sizes[i])); size_t left = kept();
+        SAY("question path size=%d: %d errno=%d %s", sizes[i], k, k_e, k ? "-" : b); SAY("question path size=%d kept=%zu", sizes[i], left);
+    }
+    fill(); DO(int, pub, proc_pidpath(getpid(), b, PROC_PIDPATHINFO_MAXSIZE)); size_t left = kept();
+    SAY("question public path: %d errno=%d %s", pub, pub_e, pub > 0 ? b : "-"); SAY("question public path kept=%zu", left);
     for (int i = 0; i < 3; i++) {
-        b[16] = 0; DO(int, k, __proc_info(2, getpid(), 31, r[i].a, (uintptr_t)b, 1040)); SAY("question region-name %s: %d errno=%d %s", r[i].n, k, k_e, k > 0 && b[16] ? b + 16 : "-");
+        fill(); b[16] = 0; DO(int, k, __proc_info(2, getpid(), 31, r[i].a, (uintptr_t)b, 1040)); SAY("question region-name %s: %d errno=%d %s", r[i].n, k, k_e, k > 0 && b[16] ? b + 16 : "-");
         DO(int, s1, __proc_info(2, getpid(), 31, r[i].a, (uintptr_t)b, 100)); SAY("question region-name %s short: %d errno=%d", r[i].n, s1, s1_e);
         struct proc_regionwithpathinfo i8; memset(&i8, 0, sizeof i8);
         DO(int, j, __proc_info(2, getpid(), 8, r[i].a, (uintptr_t)&i8, sizeof i8)); SAY("question region-file %s: %d errno=%d %s", r[i].n, j, j_e, j > 0 && i8.prp_vip.vip_path[0] ? i8.prp_vip.vip_path : "-");
@@ -272,8 +290,15 @@ static int away(const char *how) {
 #ifdef EARLY
 // The same questions before main: this runs with the library initializers. The library whose own
 // initializer asks is umbra-own-path-lib.c with EARLY.
+// With "stay" it first waits for a line, and says so. Without one it never finishes.
 __attribute__((constructor)) static void before(int argc, char **argv) {
     to = stdout;
+    if (argc > 1 && !strcmp(argv[1], "stay")) {
+        char c = 0;
+        printf("up pid=%d in an initializer\n", getpid()); fflush(stdout);
+        while (read(0, &c, 1) == 1 && c != '\n') {}
+        printf("routed: initializer goes on\n"); fflush(stdout);
+    }
     who = "initializer";
     self(0, 0);
     paths(argc ? argv[0] : "-");
@@ -385,10 +410,11 @@ int main(int argc, char **argv) {
         if (pipe(up)) return 91;
         pid_t pid = fork();
         if (!pid) {
-            char g;
+            char g = 0;
             who = "forked";
             close(up[1]);
-            read(up[0], &g, 1);
+            DO(ssize_t, got, read(up[0], &g, 1));
+            if (got != 1 || g != 'g') { SAY("precondition not met: release read=%zd errno=%d", got, got_e); _exit(91); }
             DO(int, k, proc_pidpath(getpid(), p, sizeof p));
             SAY("proc_pidpath(self)=%d errno=%d %s", k, k_e, k > 0 ? p : "-");
             resource();
@@ -425,7 +451,13 @@ int main(int argc, char **argv) {
         snprintf(p, sizeof p, "%s/../share/data.txt", dir);
         show(p);
         list();
-    } else if (!strncmp(c, "lib-", 4)) {  // a library the run changed, added or removed: lib-<change>-<form>
+    } else if (!strncmp(c, "lib-", 4) && strstr(c, "-system")) {  // a link to a library of the system
+        strcpy(home, TOP "/link");
+        snprintf(p, sizeof p, "%s/libsystem.dylib", home);
+        if (strcmp(c, "lib-same-system")) { DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat(link)=%d errno=%d", u, u_e); must(!u); }
+        if (!strcmp(c, "lib-changed-system")) must(put("libsystem.dylib", "../ws/pkg/libalt.dylib", 0));
+        library(p);
+    } else if (!strncmp(c, "lib-", 4) && strcmp(c, "lib-search")) {  // a library the run changed, added or removed: lib-<change>-<form>
         const char *form = strrchr(c, '-') + 1;
         const char *file = !strcmp(form, "loader") ? "libloader.dylib" : !strcmp(form, "rpath") ? "librpath.dylib" : "libsib.dylib";
         if (!strncmp(c, "lib-new", 7)) { file = "libnew.dylib"; must(put(file, "libalt.dylib", 0)); }
@@ -444,21 +476,32 @@ int main(int argc, char **argv) {
         if (!strncmp(c, "start-changed", 13)) must(put(lib, "libalt.dylib", 0));
         spawn(prog, "x");
     } else if (!strcmp(c, "early")) spawn("early", "x");
+    else if (!strcmp(c, "early-stay")) spawn("early", "stay");
     else if (!strcmp(c, "early-changed")) {  // a resource the run changed, read by an initializer and by main
         must(put("resources/data.txt", 0, "text of the run\n"));
         spawn("early", "x");
     } else if (!strcmp(c, "runsib")) { must(put("sib", "hard", 0)); spawn("sib", "plain"); }   // a sibling the run changed
     else if (!strcmp(c, "runnew")) { must(put("newsib", "sib", 0)); spawn("newsib", "plain"); }  // a sibling only the run has
     else if (!strcmp(c, "uncollected")) {  // a child that ended, before and after the parent collects it
-        char *next[] = {raw, "none", 0};
+        // The child ends when its pipe does, and that is after the kernel was asked to report the end.
+        int go[2];
+        if (pipe(go) || fcntl(go[1], F_SETFD, FD_CLOEXEC)) { SAY("precondition not met: pipe errno=%d", errno); return 91; }
+        char g[12];
+        snprintf(g, sizeof g, "%d", go[0]);
+        char *next[] = {raw, "await", g, 0};
         pid_t pid;
         if (!start(raw, next, &pid)) {
-            // The kernel reports the end here without collecting the child.
+            close(go[0]);
             struct kevent ask, end = {0};
             EV_SET(&ask, pid, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, 0);
             int queue = kqueue();
-            DO(int, w, kevent(queue, &ask, 1, &end, 1, 0));
+            DO(int, added, kevent(queue, &ask, 1, 0, 0, 0));
+            SAY("end asked for=%d errno=%d", added, added_e);
+            close(go[1]);
+            // The kernel reports the end here without collecting the child.
+            DO(int, w, added ? -1 : kevent(queue, 0, 0, &end, 1, 0));
             SAY("end reported=%d errno=%d", w == 1 && end.fflags & NOTE_EXIT, w_e);
+            if (w != 1) return 91;
             close(queue);
             DO(int, k, proc_pidpath(pid, p, sizeof p));
             SAY("proc_pidpath(uncollected child)=%d errno=%d", k, k_e);
@@ -466,6 +509,53 @@ int main(int argc, char **argv) {
             DO(int, z, proc_pidpath(pid, p, sizeof p));
             SAY("proc_pidpath(collected child)=%d errno=%d", z, z_e);
         }
+    }
+    else if (!strcmp(c, "await")) {  // ends when the other end of this pipe is closed
+        char g;
+        ssize_t n;
+        do { errno = 0; n = read(atoi(argv[2]), &g, 1); } while (n < 0 && errno == EINTR);
+        return n == 0 ? 5 : 94;
+    } else if (!strcmp(c, "ask-exec")) {  // a child starts another program, and its parent asks about it at once
+        int began[2], go[2];
+        if (pipe(began) || pipe(go) || fcntl(began[1], F_SETFD, FD_CLOEXEC)) { SAY("precondition not met: pipe errno=%d", errno); return 91; }
+        pid_t pid = fork();
+        if (!pid) {
+            char g[12];
+            close(began[0]); close(go[1]);
+            snprintf(g, sizeof g, "%d", go[0]);
+            char *next[] = {TOP "/other/app", "await", g, 0};
+            execv(next[0], next);
+            _exit(90);
+        }
+        close(began[1]); close(go[0]);
+        char g;
+        ssize_t n; int e;
+        do { errno = 0; n = read(began[0], &g, 1); e = errno; } while (n < 0 && e == EINTR);
+        SAY("the other program begins: read=%zd errno=%d", n, e);
+        DO(int, k, proc_pidpath(pid, p, sizeof p));
+        SAY("proc_pidpath(other program)=%d errno=%d %s", k, k_e, k > 0 ? p : "-");
+        close(go[1]);
+        finish(pid);
+    } else if (!strcmp(c, "where")) {
+        SAY("own path of %zu bytes %s", strlen(raw), raw);
+        DO(int, k, proc_pidpath(getpid(), p, sizeof p));
+        SAY("proc_pidpath(self)=%d errno=%d %s", k, k_e, k > 0 ? p : "-");
+    } else if (!strcmp(c, "spelled")) {  // the longest paths that a program can be started by
+        size_t sizes[] = {1008, 1009, 1022, 1023};
+        for (int i = 0; i < 4; i++) {
+            char *name = spelled(sizes[i]), *next[] = {name, "where", 0};
+            pid_t pid;
+            if (!start(name, next, &pid)) finish(pid);
+        }
+    } else if (!strcmp(c, "search")) {  // names that are no library, then a good one
+        library(TOP "/plain/resources");
+        library(TOP "/plain/resources/data.txt/libsib.dylib");
+        library(TOP "/plain/looped.dylib");
+        library(TOP "/plain/libsib.dylib");
+    } else if (!strcmp(c, "lib-search")) {  // the same in a folder in which the run changed a file
+        must(put("resources/data.txt", 0, "text of the run\n"));
+        snprintf(p, sizeof p, "%s/resources", home); library(p);
+        snprintf(p, sizeof p, "%s/libsib.dylib", home); library(p);
     }
     else if (!strcmp(c, "long")) {  // arguments close to the limit of 1 MiB
         int sizes[] = {1040000, 1048576};

@@ -404,6 +404,13 @@ impl MacosTraceBackend {
         path: BytePath,
         own: Ask,
     ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        #[cfg(feature = "read-path-witness")]
+        let deadline = if matches!(own, Ask::Own { .. }) && cache::order::take("late-answer") {
+            Instant::now()
+        } else {
+            deadline
+        };
         let s = &mut self.sessions[index];
         if s.script.is_some() {
             return Err(refuse(&path, "program", "lookup already pending"));
@@ -412,7 +419,7 @@ impl MacosTraceBackend {
             thread,
             regs: regs.clone(),
             path: path.clone(),
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline,
             file: File::Image,
             interpreter: None,
             own: Some(own),

@@ -116,6 +116,7 @@ pub struct Place {
     root: tempfile::TempDir,
     pub cache: PathBuf,
     routed: bool,
+    order: Option<&'static str>,
 }
 impl Place {
     pub fn new(routed: bool) -> Self {
@@ -127,6 +128,7 @@ impl Place {
             root,
             cache,
             routed,
+            order: None,
         }
     }
     /// The same, with the signed copies of the earlier tests. Each run still has a
@@ -141,6 +143,14 @@ impl Place {
         });
         Self {
             cache: cache.clone(),
+            ..Self::new(routed)
+        }
+    }
+    /// Force one order inside the platform. Only a build with `read-path-witness` can.
+    #[allow(dead_code)]
+    pub fn ordered(routed: bool, order: &'static str) -> Self {
+        Self {
+            order: Some(order),
             ..Self::new(routed)
         }
     }
@@ -206,6 +216,11 @@ impl Place {
                 "UMBRA_NFS_RAW_FIXTURE names the NFS fixture",
             );
             let (host, port) = endpoint.rsplit_once(':').unwrap();
+            ready(
+                host.parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()),
+                &format!("the NFS fixture is on this machine, not at {host}"),
+            );
             provider(
                 "umbra-storage-nfs-userspace",
                 &["userspace-nfsv4-v1", "experimental-userspace-routing-v1"],
@@ -244,6 +259,9 @@ impl Place {
         ]);
         run.arg(program);
         self.environment(&mut run);
+        if let Some(order) = self.order {
+            run.env("UMBRA_OWN_PATH_ORDER", order);
+        }
         run
     }
     /// The checked files that stand for programs, records apart.
@@ -308,7 +326,10 @@ pub fn parity_in(place: &Place, program: &str, args: &[&str], keep: fn(&str) -> 
 /// The host's files must stay as they were. Cases about what the run sees of a file name
 /// its folder, so that they do not depend on the program's own path.
 pub fn in_run(routed: bool, case: &str) -> Out {
-    let (place, ws) = (Place::shared(routed), installs().join("ws"));
+    in_run_at(&Place::shared(routed), case)
+}
+pub fn in_run_at(place: &Place, case: &str) -> Out {
+    let ws = installs().join("ws");
     let files = || {
         let mut all: Vec<_> = fs::read_dir(ws.join("pkg"))
             .unwrap()
@@ -450,8 +471,12 @@ pub fn outside(routed: bool, change: fn(&Path)) -> Out {
     );
     change(&ours);
     let out = run.release();
-    // The one exception: a bad buffer after a removal is refused before the missing file.
+    // The one exception: after a removal the kernel looks for the file first, and Umbra
+    // asks the kernel about the buffer first. Both calls fail.
     let gone = !ours.exists();
+    let bad = "question path bad address: -1 errno=";
+    native.has(&format!("{bad}{}\n", if gone { 2 } else { 14 }));
+    out.has(&format!("{bad}14\n"));
     let pick = |o: &Out, dir: &str| {
         o.answers()
             .into_iter()
@@ -468,6 +493,80 @@ pub fn outside(routed: bool, change: fn(&Path)) -> Out {
     out.exits(0);
     println!("routed: outside change is as native");
     out
+}
+
+/// A program one of whose initializers waits for a line. Without the line it never
+/// finishes, and the run has to end by itself. `launched` is the run's own program, and
+/// otherwise a program of the run starts it.
+#[allow(dead_code)]
+pub fn initializer(routed: bool, launched: bool, line: bool) -> Out {
+    let place = Place::shared(routed);
+    let plain = installs().join("plain");
+    let (program, case) = if launched {
+        (plain.join("early"), "stay")
+    } else {
+        (plain.join("app"), "early-stay")
+    };
+    // A run that does not end by itself is ended here, and then has no refusal to show.
+    let ours = place.supervised(&installs().join("ws"), &program);
+    let mut run = Command::new("/usr/bin/perl");
+    run.args(["-e", "alarm shift; exec @ARGV", "60"]);
+    run.arg(ours.get_program()).args(ours.get_args());
+    place.environment(&mut run);
+    run.arg(case)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = run.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut text = String::new();
+    while !text.contains("in an initializer\n") {
+        if out.read_line(&mut text).unwrap() == 0 {
+            break;
+        }
+    }
+    if line {
+        input.write_all(b"go\n").unwrap();
+    }
+    let (mut rest, mut errors) = (vec![], vec![]);
+    out.read_to_end(&mut rest).unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut errors)
+        .unwrap();
+    // The input stays open until the run has ended.
+    let status = child.wait().unwrap();
+    drop(input);
+    text.push_str(&String::from_utf8_lossy(&rest));
+    ready(
+        text.contains("in an initializer\n"),
+        &format!(
+            "the initializer began\n{text}{}",
+            String::from_utf8_lossy(&errors)
+        ),
+    );
+    Out::new(status, text.as_bytes(), &errors)
+}
+#[allow(dead_code)]
+pub fn installed(name: &str) -> String {
+    installs().join(name).display().to_string()
+}
+/// A name with this many bytes for a program of the installs.
+pub fn spelled(size: usize) -> String {
+    let mut text = installs().join("plain").display().to_string();
+    while size - text.len() >= 6 {
+        text.push_str("/.");
+    }
+    text.push_str(if size - text.len() == 5 {
+        "//app"
+    } else {
+        "/app"
+    });
+    assert_eq!(text.len(), size);
+    text
 }
 
 /// Open copies of a file in the processes of a run.

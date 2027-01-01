@@ -153,8 +153,9 @@ fn own_path_ended_process() {
     }
     let place = own::Place::new(ROUTED);
     let out = own::parity_in(&place, "plain/app", &["uncollected"], |l| {
-        l.contains("collected child") || l.contains("end reported")
+        l.contains("collected child") || l.contains("end ")
     });
+    out.has("end reported=1");
     out.has("proc_pidpath(uncollected child)=0 errno=3");
     out.has("proc_pidpath(collected child)=0 errno=3");
 }
@@ -355,7 +356,7 @@ fn own_path_run_only_sibling_is_named() {
         own::workspace_path("newsib")
     ));
     own::in_run(ROUTED, "runsib").refused(&format!(
-        "cannot supervise program {}: modified in run",
+        "cannot supervise program {}: modified in run, and Umbra can start only the program file that the host has",
         own::workspace_path("sib")
     ));
 }
@@ -365,7 +366,9 @@ fn own_path_relative_refusal_names_path() {
     if own::skipped() {
         return;
     }
-    own::in_run(ROUTED, "relative").refused("relative exec/spawn path ./sib");
+    own::in_run(ROUTED, "relative").refused(
+        "relative exec/spawn path ./sib: Umbra cannot yet tell which folder of the run it starts from",
+    );
 }
 
 #[test]
@@ -522,4 +525,63 @@ fn twin_both_folders_occupied_is_named() {
         "{}: both cache folders for its copy hold other bytes",
         app.display()
     ));
+}
+
+#[test]
+fn own_path_longest_path() {
+    if own::skipped() {
+        return;
+    }
+    for size in [1008, 1009, 1022, 1023] {
+        own::parity(ROUTED, &own::spelled(size), &["where"])
+            .has(&format!("own path of {size} bytes"));
+    }
+    own::parity(ROUTED, "plain/app", &["spelled"]).has("own path of 1023 bytes");
+}
+
+/// Names that lead to no library end a `dlopen`, not the run.
+#[test]
+fn own_path_library_search_goes_on() {
+    if own::skipped() {
+        return;
+    }
+    own::parity(ROUTED, "plain/app", &["search"]).has("library answers sib library of plain");
+    let out = own::in_run(ROUTED, "lib-search");
+    out.exits(0);
+    out.has("/resources)=NULL");
+    out.has("library answers sib library of the host");
+}
+
+/// The name is the run's own, whatever the host's link leads to.
+#[test]
+fn own_path_library_link_to_the_system() {
+    if own::skipped() {
+        return;
+    }
+    let same = own::in_run(ROUTED, "lib-same-system");
+    same.exits(0);
+    same.has("libsystem.dylib)=ok");
+    let gone = own::in_run(ROUTED, "lib-gone-system");
+    gone.exits(0);
+    gone.has("libsystem.dylib)=NULL");
+    let changed = own::in_run(ROUTED, "lib-changed-system");
+    changed.has("same=1");
+    changed.lacks("libsystem.dylib)=");
+    changed.refused(&format!(
+        "{}: the run changed it",
+        own::installed("link/libsystem.dylib")
+    ));
+}
+
+#[test]
+fn own_path_initializer_waits() {
+    if own::skipped() {
+        return;
+    }
+    for launched in [true, false] {
+        let out = own::initializer(ROUTED, launched, true);
+        out.exits(0);
+        out.has("routed: initializer goes on");
+        out.has("routed: app main runs");
+    }
 }

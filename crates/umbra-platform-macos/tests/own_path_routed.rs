@@ -153,8 +153,9 @@ fn own_path_routed_ended_process() {
     }
     let place = own::Place::new(ROUTED);
     let out = own::parity_in(&place, "plain/app", &["uncollected"], |l| {
-        l.contains("collected child") || l.contains("end reported")
+        l.contains("collected child") || l.contains("end ")
     });
+    out.has("end reported=1");
     out.has("proc_pidpath(uncollected child)=0 errno=3");
     out.has("proc_pidpath(collected child)=0 errno=3");
 }
@@ -355,7 +356,7 @@ fn own_path_routed_run_only_sibling_is_named() {
         own::workspace_path("newsib")
     ));
     own::in_run(ROUTED, "runsib").refused(&format!(
-        "cannot supervise program {}: modified in run",
+        "cannot supervise program {}: modified in run, and Umbra can start only the program file that the host has",
         own::workspace_path("sib")
     ));
 }
@@ -365,7 +366,9 @@ fn own_path_routed_relative_refusal_names_path() {
     if own::skipped() {
         return;
     }
-    own::in_run(ROUTED, "relative").refused("relative exec/spawn path ./sib");
+    own::in_run(ROUTED, "relative").refused(
+        "relative exec/spawn path ./sib: Umbra cannot yet tell which folder of the run it starts from",
+    );
 }
 
 #[test]
@@ -434,4 +437,80 @@ fn own_path_routed_image_zero() {
     let out = own::parity_in(&place, "plain/app", &["paths"], |l| l.contains("image 0"));
     out.has("image 0 name=");
     out.has("image 0 is the program: header=1 kind=2 slide=1");
+}
+
+#[test]
+fn own_path_routed_longest_path() {
+    if own::skipped() {
+        return;
+    }
+    for size in [1008, 1009, 1022, 1023] {
+        own::parity(ROUTED, &own::spelled(size), &["where"])
+            .has(&format!("own path of {size} bytes"));
+    }
+    own::parity(ROUTED, "plain/app", &["spelled"]).has("own path of 1023 bytes");
+}
+
+/// Names that lead to no library end a `dlopen`, not the run.
+#[test]
+fn own_path_routed_library_search_goes_on() {
+    if own::skipped() {
+        return;
+    }
+    own::parity(ROUTED, "plain/app", &["search"]).has("library answers sib library of plain");
+    let out = own::in_run(ROUTED, "lib-search");
+    out.exits(0);
+    out.has("/resources)=NULL");
+    out.has("library answers sib library of the host");
+}
+
+/// The name is the run's own, whatever the host's link leads to.
+#[test]
+fn own_path_routed_library_link_to_the_system() {
+    if own::skipped() {
+        return;
+    }
+    let same = own::in_run(ROUTED, "lib-same-system");
+    same.exits(0);
+    same.has("libsystem.dylib)=ok");
+    let gone = own::in_run(ROUTED, "lib-gone-system");
+    gone.exits(0);
+    gone.has("libsystem.dylib)=NULL");
+    let changed = own::in_run(ROUTED, "lib-changed-system");
+    changed.has("same=1");
+    changed.lacks("libsystem.dylib)=");
+    changed.refused(&format!(
+        "{}: the run changed it",
+        own::installed("link/libsystem.dylib")
+    ));
+}
+
+#[test]
+fn own_path_routed_initializer_waits() {
+    if own::skipped() {
+        return;
+    }
+    for launched in [true, false] {
+        let out = own::initializer(ROUTED, launched, true);
+        out.exits(0);
+        out.has("routed: initializer goes on");
+        out.has("routed: app main runs");
+    }
+}
+
+/// The limit on the start of a program covers its initializers, as it did before they ran
+/// under the event loop. A local run never had one.
+#[test]
+fn own_path_routed_endless_initializer_is_named() {
+    if own::skipped() {
+        return;
+    }
+    for launched in [true, false] {
+        let out = own::initializer(ROUTED, launched, false);
+        out.lacks("main runs");
+        out.refused(&format!(
+            "{}: its library initializers did not finish within 10 seconds",
+            own::installed("plain/early")
+        ));
+    }
 }

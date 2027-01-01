@@ -56,6 +56,27 @@ fn download_origin_policy(twin: &Path, creating: bool) -> Result<()> {
     Ok(())
 }
 
+/// Orders that `tests/own_path_order.rs` forces. Absent from normal builds.
+#[cfg(feature = "read-path-witness")]
+pub(crate) mod order {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    pub fn is(name: &str) -> bool {
+        std::env::var("UMBRA_OWN_PATH_ORDER").as_deref() == Ok(name)
+    }
+    /// The order is forced here, once.
+    pub fn take(name: &str) -> bool {
+        let now = is(name) && !TAKEN.swap(true, SeqCst);
+        if now {
+            eprintln!("routed: own path order {name}");
+        }
+        now
+    }
+    pub fn taken() -> bool {
+        TAKEN.load(SeqCst)
+    }
+}
+
 /// The program a launch was asked for: the caller's spelling and the one open file
 /// that was hashed, copied and named to the loader.
 #[derive(Debug)]
@@ -146,6 +167,11 @@ impl Origin {
     pub fn now(&self) -> std::io::Result<Option<Vec<u8>>> {
         use std::os::unix::fs::MetadataExt;
         let name = self.name()?;
+        #[cfg(feature = "read-path-witness")]
+        if order::take("renamed-between") {
+            let given = Path::new(std::ffi::OsStr::from_bytes(&name));
+            fs::rename(given, given.with_extension("new"))?;
+        }
         if self.file.metadata()?.nlink() > 0 {
             return Ok(Some(name));
         }
@@ -871,8 +897,12 @@ mod policy_tests {
         );
     }
 
-    /// A program copy, its cache options and a deadline.
-    fn program(root: &Path, name: &str) -> (PathBuf, Options, Instant) {
+    /// The time the product gives each launch.
+    fn limit() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+    /// A program copy and its cache options.
+    fn program(root: &Path, name: &str) -> (PathBuf, Options) {
         let source = root.canonicalize().unwrap().join(name);
         fs::copy("/usr/bin/true", &source).unwrap();
         fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
@@ -880,7 +910,7 @@ mod policy_tests {
             twin_cache: Some(root.join("cache")),
             ..Options::default()
         };
-        (source, options, Instant::now() + Duration::from_secs(20))
+        (source, options)
     }
     fn number(file: &Path) -> u64 {
         use std::os::unix::fs::MetadataExt;
@@ -903,11 +933,11 @@ mod policy_tests {
     #[test]
     fn an_unrecorded_twin_is_adopted() {
         let root = tempfile::tempdir().unwrap();
-        let (source, options, deadline) = program(root.path(), "program");
-        let twin = resign(&source, &options, deadline, None).unwrap();
+        let (source, options) = program(root.path(), "program");
+        let twin = resign(&source, &options, limit(), None).unwrap();
         let before = number(&twin);
         fs::remove_file(record_of(&twin).unwrap()).unwrap();
-        assert_eq!(resign(&source, &options, deadline, None).unwrap(), twin);
+        assert_eq!(resign(&source, &options, limit(), None).unwrap(), twin);
         assert_eq!(number(&twin), before);
         assert!(record_of(&twin).unwrap().is_file());
     }
@@ -915,17 +945,17 @@ mod policy_tests {
     #[test]
     fn other_bytes_go_to_the_second_folder() {
         let root = tempfile::tempdir().unwrap();
-        let (source, options, deadline) = program(root.path(), "program");
-        let twin = resign(&source, &options, deadline, None).unwrap();
+        let (source, options) = program(root.path(), "program");
+        let twin = resign(&source, &options, limit(), None).unwrap();
         fs::remove_file(record_of(&twin).unwrap()).unwrap();
         fs::write(&twin, "other bytes").unwrap();
         let before = number(&twin);
-        let second = resign(&source, &options, deadline, None).unwrap();
+        let second = resign(&source, &options, limit(), None).unwrap();
         assert_ne!(second, twin);
-        verify(&second, deadline, None).unwrap();
+        verify(&second, limit(), None).unwrap();
         // The next launch finds the second folder without signing again.
         let made = number(&second);
-        assert_eq!(resign(&source, &options, deadline, None).unwrap(), second);
+        assert_eq!(resign(&source, &options, limit(), None).unwrap(), second);
         assert_eq!(number(&second), made);
         assert_eq!(number(&twin), before);
         assert_eq!(fs::read(&twin).unwrap(), b"other bytes");
@@ -934,14 +964,14 @@ mod policy_tests {
     #[test]
     fn a_bad_second_folder_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let (source, options, deadline) = program(root.path(), "program");
-        let twin = resign(&source, &options, deadline, None).unwrap();
+        let (source, options) = program(root.path(), "program");
+        let twin = resign(&source, &options, limit(), None).unwrap();
         fs::remove_file(record_of(&twin).unwrap()).unwrap();
         fs::write(&twin, "other bytes").unwrap();
-        let second = resign(&source, &options, deadline, None).unwrap();
+        let second = resign(&source, &options, limit(), None).unwrap();
         fs::remove_file(record_of(&second).unwrap()).unwrap();
         fs::write(&second, "more bytes").unwrap();
-        let refusal = resign(&source, &options, deadline, None)
+        let refusal = resign(&source, &options, limit(), None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -968,8 +998,8 @@ mod policy_tests {
     #[test]
     fn exec_string_has_room() {
         let root = tempfile::tempdir().unwrap();
-        let (source, options, deadline) = program(root.path(), "program");
-        let launch = launch_path(&source, &options, deadline, None, true).unwrap();
+        let (source, options) = program(root.path(), "program");
+        let launch = launch_path(&source, &options, limit(), None, true).unwrap();
         let path = launch.path.as_os_str().as_bytes();
         assert_eq!(launch.exec_string(), path);
         // A spelling longer than the twin's path gets slashes, and names the same file.
@@ -977,7 +1007,7 @@ mod policy_tests {
         dots.extend(b"/.".repeat(path.len()));
         dots.extend(b"/program");
         let long = PathBuf::from(std::ffi::OsStr::from_bytes(&dots));
-        let launch = launch_path(&long, &options, deadline, None, true).unwrap();
+        let launch = launch_path(&long, &options, limit(), None, true).unwrap();
         let string = launch.exec_string();
         assert_eq!(string.len(), dots.len());
         let named = Path::new(std::ffi::OsStr::from_bytes(&string));
@@ -1043,6 +1073,27 @@ mod policy_tests {
                 "{}: the sandbox helper started /other",
                 source.display()
             )),
+            "{refusal}"
+        );
+    }
+
+    /// Only a regular file is opened, and the refusal has the caller's spelling.
+    #[test]
+    fn a_program_is_a_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().canonicalize().unwrap().join("fifo");
+        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name is a live string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o700) }, 0);
+        // With a writer present an open for reading does not wait.
+        let _writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        let refusal = Origin::open(&fifo, b"/given/name").unwrap_err().to_string();
+        assert!(
+            refusal.contains("/given/name: ") && refusal.contains("not a regular file"),
             "{refusal}"
         );
     }

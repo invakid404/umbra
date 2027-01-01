@@ -52,3 +52,7 @@ $cc -dynamiclib -DTEXT='"rpath library of the host"' -install_name @rpath/librpa
 $cc -framework CoreFoundation -DLINKED "$src/umbra-own-path.c" "$w/libloader.dylib" -o "$w/linkedloader"
 $cc -framework CoreFoundation -DLINKED "$src/umbra-own-path.c" "$w/librpath.dylib" -rpath @executable_path -o "$w/linkedrpath"
 mv "$w/linkedabs" "$w/linkedfull"
+# Names for a search: a link to itself, and a link to a library of the system that is a file on the disk.
+# A workspace has no links.
+ln -s looped.dylib "$top/plain/looped.dylib"
+ln -s /usr/lib/libobjc-trampolines.dylib "$top/link/libsystem.dylib"
