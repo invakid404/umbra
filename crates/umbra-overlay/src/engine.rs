@@ -3928,14 +3928,15 @@ impl Overlay {
                 return self.resolve_routed_write(context, operation, *fd, *length, *offset, routed)
             }
             FsOp::Sync { fd, .. } => {
-                if !context.fds.contains_key(fd) {
+                let Some(state) = context.fds.get(fd) else {
                     return Ok(ResolvedAction::Deny(Errno(9)));
-                }
-                if let Ok((_, path)) = self.routed_binding(context, *fd, true)? {
-                    if self.is_due(&path) {
-                        if let Some(errno) = self.sync_file(&path)? {
-                            return Ok(ResolvedAction::Deny(errno));
-                        }
+                };
+                // The plan names a file whose mapped stores are sent and flushed here, where
+                // a failure can still be the call's answer. Otherwise `prepare` flushes.
+                let due = self.due(&state.object);
+                if let Some(path) = due.clone() {
+                    if let Some(errno) = self.sync_file(path)? {
+                        return Ok(ResolvedAction::Deny(errno));
                     }
                 }
                 let action = ResolvedAction::Emulate(EmulatedResult {
@@ -3947,7 +3948,7 @@ impl Overlay {
                     local_open: None,
                     action: action.clone(),
                     operation: operation.clone(),
-                    path: StoragePath::new(StorageAnchor::Root, Vec::new())?,
+                    path: StoragePath::new(StorageAnchor::Root, due.unwrap_or_default())?,
                     destination: None,
                     mutation: false,
                     directory_next: None,
@@ -5730,6 +5731,7 @@ impl NamespaceSession for Overlay {
                 // may answer short, and `resolve` already promised the tracee the
                 // whole count. A backend that makes no progress is an error rather
                 // than an infinite retry.
+                FsOp::Sync { .. } if !plan.path.as_bytes().is_empty() => {}
                 FsOp::Sync { .. } => {
                     let context = self.context()?;
                     let receipt = self.storage.flush(&FlushRequest {

@@ -49,6 +49,8 @@ struct View {
 
 /// What the store has of a file that programs can change without a call.
 struct Sent {
+    /// The run's own file in the store.
+    object: ObjectId,
     bytes: PathBuf,
     /// Starts of the pieces sent since the last flush.
     unflushed: BTreeSet<u64>,
@@ -510,6 +512,7 @@ impl Overlay {
         self.name_open(path, stat, &name)?;
         if let Some(view) = self.views.files.get_mut(&key) {
             view.due = Some(Sent {
+                object: stat.object_id,
                 bytes: copy,
                 unflushed: BTreeSet::new(),
                 lost: BTreeSet::new(),
@@ -578,9 +581,18 @@ impl Overlay {
     }
 
     /// Whether a program can have stored to this file through a mapping.
-    pub(super) fn is_due(&self, path: &StoragePath) -> bool {
-        let view = self.views.files.get(path.as_bytes());
-        view.is_some_and(|v| v.due.is_some())
+    ///
+    /// `object` is the one of the open file, or the host's file that it was before its copy.
+    /// A name does not decide: by now it can lead to another file, or nowhere.
+    pub(super) fn due(&self, object: &ObjectId) -> Option<Vec<u8>> {
+        let due = |(path, view): &(&Vec<u8>, &View)| {
+            view.due.as_ref().is_some_and(|sent| {
+                let copy = self.routed_copies.get(*path);
+                sent.object == *object || copy == Some(&(*object, sent.object))
+            })
+        };
+        let found = self.views.files.iter().find(due);
+        found.map(|(path, _)| path.clone())
     }
 
     /// An `msync` that the kernel answered with 0: send what its range changed, then flush.
@@ -596,8 +608,8 @@ impl Overlay {
     }
 
     /// `fsync` and its variants on a file with mapped stores.
-    pub(super) fn sync_file(&mut self, path: &StoragePath) -> Result<Option<Errno>> {
-        self.sync_parts(&[(path.as_bytes().to_vec(), 0, u64::MAX)])
+    pub(super) fn sync_file(&mut self, path: Vec<u8>) -> Result<Option<Errno>> {
+        self.sync_parts(&[(path, 0, u64::MAX)])
     }
 
     fn sync_parts(&mut self, parts: &[(Vec<u8>, u64, u64)]) -> Result<Option<Errno>> {

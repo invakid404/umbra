@@ -104,7 +104,9 @@ A shared mapping through a descriptor that can write makes the file *due*, also 
 mapping itself is only for reading at first. Before the file is lent, a
 `JournalLifecycle::MappedStoresOpen` record with its object, name and view is flushed,
 and a second copy keeps the bytes that the store is known to have. A sync compares the
-two, sends the pieces that differ and flushes them. `finish_run` and `prepare_finish`
+two, sends the pieces that differ and flushes them once. `fsync` and its variants find the
+due file by the open descriptor: its object, or the host's object that the run copied. They
+do not look at the file's name, which can lead nowhere by then. `finish_run` and `prepare_finish`
 do this for every due file, then flush a record that settles them, and only then
 complete the run. In a sync, a piece that the store takes
 nothing of, or a failed flush, answers `EIO`, and the next sync of that range sends it again,
