@@ -267,6 +267,9 @@ empty, and its first pointer must be readable. The new image can see the
 setting. Without a descriptor, a program that is not a script still needs its
 caller to pass it (#586); a missing interposer stops the run.
 
+Both self-hosted jobs run one program with and without Umbra and compare what it
+is told about its own location, and whether it finds the files beside it.
+
 The routed job compares native and routed spawn groups and sessions. It checks
 child cleanup even when a child leaves the run’s session. Dropping a stopped child's receipt must fail the count check even
 when the program succeeds and the run drains cleanly.

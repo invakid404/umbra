@@ -396,6 +396,13 @@ the same caller launches `echo`; a failed spawn must leave no child. The
 `Local twin launch answers` step compiles the program and sets
 `UMBRA_TWIN_FIXTURE`. Each launch uses a fresh workspace, store and twin cache.
 
+## A program's own path
+
+`umbra-own-path.c` and `umbra-own-path-lib.c` drive the platform's `own_path`
+and `own_path_routed` tests. `umbra-own-path.sh` builds their installs. The
+program prints what it is told about its own location, and opens or starts the
+files beside it. The tests compare those lines with a run without Umbra.
+
 ## Packed-spawn fixtures
 
 `routed-group.c` compares the group a child requests with the one it gets.
