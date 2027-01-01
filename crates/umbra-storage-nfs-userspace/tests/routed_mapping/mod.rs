@@ -284,6 +284,7 @@ fn check(case: &str) {
             "parked_wait" => "child ended inside a loan",
             "second_thread" => "held inside a loan",
             "private_outside" => "changed inside a loan",
+            "signal_in_loan" | "signal_ends_in_loan" => "both taken inside a loan",
             "many_threads" => "many_threads has the slot in use",
             "port_names" => "port_names has the slot in use",
             _ => "",
@@ -376,6 +377,8 @@ cases! {
     routed_mapping_shared_rights_ro "shared_rights_ro"
     routed_mapping_shared_rights_rw "shared_rights_rw"
     routed_mapping_shared_two "shared_two"
+    routed_mapping_signal_ends_in_loan "signal_ends_in_loan"
+    routed_mapping_signal_in_loan "signal_in_loan"
     routed_mapping_store_exit "store_exit"
     routed_mapping_truncating_open "truncating_open"
     routed_mapping_unaligned_private "unaligned_private"

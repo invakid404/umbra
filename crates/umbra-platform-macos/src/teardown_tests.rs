@@ -7659,15 +7659,16 @@ pub(super) mod routed {
     }
     /// Thread 8 maps a lent file, and thread 9, which has no parked wait, stops with a signal.
     /// The call for a child's end is owed until after the report, with and without a parked
-    /// wait. An ordinary signal ends the run with the reason of every return window.
+    /// wait. An ordinary signal is kept. With a pending call it ends the run as on any other
+    /// return window.
     #[test]
     fn routed_park_loan_other_thread() {
         let mut wrong = Vec::new();
         for (parked, stop, expected) in [
             (true, "T14thread:9;", "owed"),
             (false, "T14thread:9;", "owed"),
-            (true, "T1ethread:9;", "signal-during-return-window"),
-            (false, "T1ethread:9;", "signal-during-return-window"),
+            (true, "T1ethread:9;", "[\"vCont;c:8\"]"),
+            (false, "T1ethread:9;", "[\"vCont;c:8\"]"),
         ] {
             peer_case(|b, p| {
                 let pc = readable_wait(b);
@@ -7700,6 +7701,152 @@ pub(super) mod routed {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
         eprintln!("\nrouted: routed_park_loan_other_thread verified");
+    }
+    /// The helper's side of a program whose threads stand where `at` says: PC, stack position
+    /// and x4 of each. A resume has no answer. Returns the resumes.
+    type Stands = Arc<std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>>>;
+    fn stands(
+        p: &std::net::TcpStream,
+        threads: &'static str,
+        at: &Stands,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        let at = at.clone();
+        let mut helper = p.try_clone().unwrap();
+        helper.set_read_timeout(None).unwrap();
+        std::thread::spawn(move || {
+            let (mut byte, mut body, mut seen) = ([0], String::new(), vec![]);
+            while helper.read(&mut byte).is_ok_and(|n| n == 1) {
+                body.push(byte[0] as char);
+                let Some((request, sum)) = body.split_once('#') else {
+                    continue;
+                };
+                if sum.len() < 2 {
+                    continue;
+                }
+                let request = request.trim_start_matches(['$', '+']).to_owned();
+                body.clear();
+                let reply = match &request[..] {
+                    r if r.starts_with("vCont") || r == "c" => {
+                        seen.push(request);
+                        continue;
+                    }
+                    r if r.starts_with("g;thread:") => {
+                        let id = r[9..].trim_end_matches(';');
+                        let id = u64::from_str_radix(id, 16).unwrap();
+                        let [pc, sp, x4] = at.lock().unwrap()[&id];
+                        let mut regs = rsp::unhex(&context(pc)).unwrap();
+                        regs[31 * 8..][..8].copy_from_slice(&sp.to_le_bytes());
+                        regs[4 * 8..][..8].copy_from_slice(&x4.to_le_bytes());
+                        rsp::hex(&regs)
+                    }
+                    "qfThreadInfo" => threads.into(),
+                    "qsThreadInfo" => "l".into(),
+                    _ => "OK".into(),
+                };
+                packet(&mut helper, &reply);
+            }
+            seen
+        })
+    }
+    /// Thread 8 maps a lent file. Threads 9 and 10 have no parked wait and take ordinary signals:
+    /// each of `stops`. Until the last report only thread 8 runs, also through a second loan.
+    /// Then the signals come in this order, each alone for one step, to the start of its handler.
+    /// With `late` the step finds the signal still pending, and the thread's own stop is first.
+    /// Returns the resumes after the last report, or the reason of the run's end.
+    fn kept(parked: bool, late: bool, stops: &[&'static str]) -> Vec<String> {
+        let mut found = vec![];
+        peer_case(|b, p| {
+            const SP: u64 = 0x9000;
+            let pc = readable_wait(b);
+            let owner = tid(8, 1);
+            // The state that the kernel saved for a handler: where the thread was.
+            let mut saved = [0u64; 64];
+            (saved[272 / 8], saved[264 / 8]) = (pc + 4, SP);
+            let mut outer = [0u64; 8];
+            outer[48 / 8] = saved.as_mut_ptr() as u64;
+            let at = Stands::default();
+            let standing = [7, 8, 9, 10].map(|t| (t, [if t == 7 { pc } else { pc + 4 }, SP, 0]));
+            at.lock().unwrap().extend(standing);
+            let s = &mut b.sessions[0];
+            s.id.0.native_id = (i32::MAX - 2) as u64;
+            s.news.routed = true;
+            s.loan = Some(owner);
+            if !parked {
+                s.parked.clear();
+            }
+            let replies = stands(p, if parked { "m7,8,9,a" } else { "m8,9,a" }, &at);
+            let mut end = Ok(());
+            for stop in stops {
+                end = end.and_then(|_| b.stop(0, (*stop).into(), false));
+            }
+            // The report asks for a second loan.
+            if end.is_ok() {
+                b.sessions[0].stopped = true;
+                end = b.sessions[0].continue_run();
+            }
+            let mut steps = 0;
+            if end.is_ok() {
+                b.sessions[0].stopped = true;
+                let task = b.sessions[0].id;
+                b.map_host(task, umbra_platform::MapRequest::End).unwrap();
+                end = b.sessions[0].continue_run();
+                steps = stops.len();
+            }
+            for stop in stops.iter().take(steps) {
+                if end.is_err() {
+                    break;
+                }
+                let id = if stop.contains(":9;") { 9 } else { 10 };
+                if late {
+                    end = b.stop(0, (*stop).into(), false);
+                }
+                at.lock()
+                    .unwrap()
+                    .insert(id, [trampoline(), SP - 0x800, outer.as_ptr() as u64]);
+                let step = format!("T05thread:{id:x};");
+                end = end.and_then(|_| b.stop(0, step, false));
+            }
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            assert!(b.events.is_empty(), "no signal goes to the supervisor");
+            found = match end {
+                Err(e) => vec![e.to_string()],
+                Ok(()) => {
+                    let (loan, rest) = seen.split_at(stops.len() + 1);
+                    assert!(loan.iter().all(|r| r == "vCont;c:8"), "{seen:?}");
+                    rest.to_vec()
+                }
+            };
+        });
+        found
+    }
+    /// An ordinary signal of a thread without a parked wait waits for the last report.
+    #[test]
+    fn routed_park_loan_kept() {
+        let mut wrong = Vec::new();
+        for (parked, late, all) in [
+            (false, false, "c"),
+            (false, true, "c"),
+            (true, false, "vCont;c:8;c:9;c:a"),
+            (true, true, "vCont;c:8;c:9;c:a"),
+        ] {
+            let found = kept(parked, late, &["T1ethread:9;"]);
+            let steps = if late { 2 } else { 1 };
+            let mut expected = vec!["vCont;S1e:9".to_owned(); steps];
+            expected.push(all.into());
+            if found != expected {
+                wrong.push(format!("parked {parked}, late {late}: {found:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        eprintln!("\nrouted: routed_park_loan_kept verified");
+    }
+    /// Two threads took one each. Both handlers begin before the program goes on.
+    #[test]
+    fn routed_park_loan_kept_order() {
+        let found = kept(false, false, &["T1ethread:9;", "T1fthread:a;"]);
+        assert_eq!(found, ["vCont;S1e:9", "vCont;S1f:a", "c"]);
+        eprintln!("\nrouted: routed_park_loan_kept_order verified");
     }
     /// The CPU time of waiting thread 7 rose when its child ended, and no stop has shown the
     /// child's signal. A call is made in its place only if thread 7 must have taken it. If the

@@ -23,6 +23,7 @@
 #include <sys/proc.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -191,8 +192,8 @@ static struct thread_basic_info basics(thread_act_t t) {
     must("thread state", !thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&info, &n));
     return info;
 }
-/* Does the thread stand in `wait4`: asleep in the kernel, or stopped at its entry? */
-static int stands_in_wait(thread_act_t t) {
+/* Does the thread stand in this call: asleep in the kernel, or stopped at its entry? */
+static int stands_in(thread_act_t t, const char *call) {
     arm_thread_state64_t regs;
     mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
     struct thread_basic_info info = basics(t);
@@ -200,8 +201,9 @@ static int stands_in_wait(thread_act_t t) {
     must("registers", !thread_get_state(t, ARM_THREAD_STATE64, (thread_state_t)&regs, &n));
     return (info.run_state == TH_STATE_WAITING || info.suspend_count > 0) &&
            dladdr((void *)arm_thread_state64_get_pc(regs), &where) && where.dli_sname &&
-           strstr(where.dli_sname, "wait4");
+           strstr(where.dli_sname, call);
 }
+static int stands_in_wait(thread_act_t t) { return stands_in(t, "wait4"); }
 
 static int signal_of(int status) { return WIFSIGNALED(status) ? WTERMSIG(status) : 0; }
 static int exit_of(int status) { return WIFEXITED(status) ? WEXITSTATUS(status) : -1; }
@@ -250,6 +252,57 @@ static int holds(const struct stat *s, unsigned long long where) {
 static atomic_int handled;
 static void count(int s) { (void)s; handled++; }
 static struct waiter { pid_t child, got; int status; uint64_t id; atomic_int on, over; } *waiter;
+/* Two threads that sleep until a signal comes. The handler makes an ordinary call. */
+static struct { uint64_t maps, id[2]; atomic_int on, over, handled, paused, got; } *signals;
+static void calls(int s) {
+    (void)s;
+    int e = errno;
+    close(opened(seed, O_RDONLY));
+    signals->handled++;
+    errno = e;
+}
+static void *pauses(void *v) {
+    sigset_t set;
+    (void)v;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    must("mask", !pthread_sigmask(SIG_UNBLOCK, &set, 0));
+    pthread_threadid_np(0, &signals->id[0]);
+    signals->on++;
+    signals->paused = pause() == -1 ? errno : 0;
+    return 0;
+}
+static void *ignores(void *v) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    must("mask", !pthread_sigmask(SIG_UNBLOCK, &set, 0));
+    pthread_threadid_np(0, &signals->id[1]);
+    signals->on++;
+    pause();
+    return v;
+}
+static void *takes(void *v) {
+    sigset_t set;
+    int got = 0;
+    (void)v;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    pthread_threadid_np(0, &signals->id[1]);
+    signals->on++;
+    must("sigwait", !sigwait(&set, &got));
+    signals->got = got;
+    return 0;
+}
+/* The thread's time while it sleeps, -1 while it does not, -2 after its end. */
+static long spent(thread_act_t t) {
+    struct thread_basic_info info;
+    mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&info, &n)) return -2;
+    if (info.run_state != TH_STATE_WAITING) return -1;
+    return (info.user_time.seconds + info.system_time.seconds) * 1000000L + info.user_time.microseconds +
+           info.system_time.microseconds;
+}
 static void *waits(void *v) {
     (void)v;
     pthread_threadid_np(0, &waiter->id);
@@ -744,6 +797,78 @@ static int run(void) {
         want("the wait's child", waiter->got, waiter->child);
         want("its status", WEXITSTATUS(waiter->status), 7);
         want("handler calls", handled, 1);
+        return 0;
+    }
+    if (IS("signal_in_loan") || IS("signal_ends_in_loan")) {
+        /* The second: SIGUSR2 is ignored, and SIGUSR1 ends the program after that. */
+        int ends = IS("signal_ends_in_loan");
+        pthread_t t[2];
+        sigset_t set;
+        struct sigaction a = {.sa_handler = calls, .sa_flags = SA_RESTART};
+        fd = opened(seed, O_RDONLY);
+        signals = common();
+        /* The first process keeps the mapping thread inside a loan. One thread sleeps in `pause`
+         * and one in `sigwait`, and each takes its signal there. */
+        if (routed() && (p = mapper())) {
+            do hold_in_loan();
+            while (signals->on < 3 && (release(), 1));
+            thread_act_t maps = thread_of(held, signals->maps);
+            must("keep the mapping thread", !thread_suspend(maps));
+            for (int k = 0; k < 2; k++) {
+                int i = ends ? !k : k;
+                thread_act_t sleeps = thread_of(held, signals->id[i]);
+                long before = spent(sleeps), after;
+                int in_call = before >= 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                /* `kill` is not allowed here. This is what `pthread_kill` does, with the port. */
+                int sent = in_call && !syscall(SYS___pthread_kill, sleeps, i ? SIGUSR2 : SIGUSR1);
+#pragma clang diagnostic pop
+                if (!k) release();
+                /* A program that ended, for whatever reason, must not keep a thread held. */
+                while (sent && (after = spent(sleeps)) >= -1 && (after < 0 || after == before)) {}
+                if (!sent || after < -1 || signals->handled) thread_resume(maps);
+                want("asleep and sent", in_call + sent, 2);
+                want("the program lives", after >= 0, 1);
+                want("handler calls inside a loan", signals->handled, 0);
+            }
+            SAY("%s both taken inside a loan\n", name);
+            signals->over = 1;
+            must("let it map", !thread_resume(maps));
+            int status = ended(p);
+            want("the signal that ended it", signal_of(status), ends ? SIGUSR1 : 0);
+            want("the program that maps", ends ? 0 : exit_of(status), 0);
+            return 0;
+        }
+        if (ends && !routed() && (p = forked())) {
+            want("the signal that ended it", signal_of(ended(p)), SIGUSR1);
+            return 0;
+        }
+        must("handler", ends ? signal(SIGUSR2, SIG_IGN) != SIG_ERR : !sigaction(SIGUSR1, &a, 0));
+        sigemptyset(&set);
+        sigaddset(&set, SIGUSR1);
+        sigaddset(&set, SIGUSR2);
+        must("mask", !pthread_sigmask(SIG_BLOCK, &set, 0));
+        pthread_threadid_np(0, &signals->maps);
+        must("thread", !pthread_create(&t[0], 0, pauses, 0));
+        must("thread", !pthread_create(&t[1], 0, ends ? ignores : takes, 0));
+        while (signals->on < 2) {}
+        while (!stands_in(thread_of(mach_task_self(), signals->id[0]), "sigsuspend")) {}
+        while (!stands_in(thread_of(mach_task_self(), signals->id[1]), ends ? "sigsuspend" : "sigwait")) {}
+        signals->on++;
+        for (int i = 0; i < 60 || (routed() && !signals->over); i++) {
+            want("mmap", mapped(0, SIZE, 1, MAP_PRIVATE, fd, 0), 0);
+            want("byte", map[PAGE], 'b');
+            want("munmap", munmap(map, SIZE), 0);
+            if (i == 30 && !routed()) {
+                must("signal", !pthread_kill(t[1], SIGUSR2));
+                must("signal", !pthread_kill(t[0], SIGUSR1));
+            }
+        }
+        must("join", !pthread_join(t[0], 0) && !pthread_join(t[1], 0));
+        want("errno of pause", signals->paused, EINTR);
+        want("handler calls", signals->handled, 1);
+        want("the signal of sigwait", signals->got, SIGUSR2);
         return 0;
     }
     if (IS("second_thread")) {
