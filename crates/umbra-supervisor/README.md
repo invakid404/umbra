@@ -718,6 +718,12 @@ spawn's starting directory, `start_entry` identifies special entries as
 non-directories without opening them. `can_search` asks the kernel to
 traverse the selected directory with the caller's permissions.
 
+In routed and local runs, the platform's question about a file can end at a special
+entry. If the host's own name leads to the same entry, the answer is that the name is
+unchanged and is no file. If it leads to something else, the run changed the name or
+the answer is uncertain. Nothing is opened. In a mounted run such a question ends the
+run.
+
 While a host file that was mapped shared, or is lent for that, has not been moved, `stage_copy` checks the open
 file's type, device, inode and size against the resolved source. It reads
 that handle into an anonymous temporary file so the overlay can recheck

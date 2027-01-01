@@ -2065,7 +2065,10 @@ system are skipped: the name must be in a folder of the system, and so must the
 file it leads to. A link elsewhere is asked about, whatever it leads to. A
 library that the run removed is missing for the loader. A name that leads to a
 folder or to no file is left to the loader, which refuses it and goes on.
-The root folder and the host's own names in `/dev` are not asked about.
+The root folder and the host's own names in `/dev` are not asked about. A name that
+leads to a device, a pipe or a socket of the host is left to the loader too, if the
+run did not change it. Umbra opens nothing to find that out. For a pipe the loader
+itself waits until another process opens it, as it does without Umbra.
 
 Umbra finds the loader's looks at a library by the instructions of its `stat` and
 `open` calls. The loader follows links with `open` alone, so without that stop a
@@ -2090,8 +2093,10 @@ another loader.
 These cases end the run by name, with the full path and the reason:
 
 - a library that the run changed or added, or has a folder in the place of;
-- a library name that leads to a device, a pipe or a socket on the host, because
-  the run's view cannot tell whether the run still has it;
+- a library name that the run made lead to a device, a pipe or a socket of the host;
+- in a routed run, a library name that begins at the working folder, such as
+  `./lib.dylib`. The kernel's working folder is `/` there, so the loader would miss the
+  file and take one with the same last name beside the program;
 - an answer of the run about a file that comes after 10 seconds. The platform checks
   this when the supervisor calls it again. The supervisor looks the file up in the
   same call, so this limit does not end a storage request that is still outstanding.
@@ -2111,9 +2116,9 @@ Differences from a run without Umbra:
   entry point. A local run gives it the run's text.
 - In a routed run, `realpath` of a relative name that is missing fails with errno
   34 instead of 2 (#423).
-- In a routed run, a relative library name such as `./lib.dylib` is not found in the
-  run's working folder, because the kernel's working folder is `/`. The loader then
-  takes a library with the same last name beside the program, if there is one.
+- In a routed run, the loader does not find a library by its plain name, such as
+  `lib.dylib`, in the run's working folder. Without Umbra it looks there first. It goes
+  on with the program's own search path, so it can take another library of that name.
 - After the run has removed a program's file, `access` of its old name can still
   succeed (#695). In a routed run, making a new file under that name can end the
   run (#696).
