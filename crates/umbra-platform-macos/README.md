@@ -397,6 +397,14 @@ The M1 mechanisms named in the tracker spec are all present:
    against the current policy. Older twins are rebuilt, and their old cache
    folders are retained. The cache key does not distinguish files with the
    same name and bytes but different modes or attributes.
+   A program may be running from a published twin, so Umbra never replaces
+   one. A twin's record is kept apart, in `trace-v2-<sha256>.records/`. A twin
+   without a record is checked and used if its bytes are the ones signing
+   gives. If other bytes have its name, the new twin goes to
+   `trace-v2-<sha256>-<sha256 of the twin>/`. If that name is taken by other
+   bytes too, the launch is refused with the original's path.
+   What a program is told about its own location is described in
+   [A program's own location](#a-programs-own-location).
 
    For an absolute descendant `execve` or `posix_spawn`, Umbra reads up to
    512 bytes before signing. An executable script uses a twin of the
@@ -406,7 +414,8 @@ The M1 mechanisms named in the tracker spec are all present:
    the run still sees the host file. If the run edits, redirects, hides or
    replaces a host executable, Umbra stops the run and
    names the requested path. This includes replacing a binary with a script
-   or with another binary.
+   or with another binary. A program that only the run has is refused by
+   name too, and not reported as missing (#523).
    For an unchanged script, Umbra also checks the named interpreter in
    the run before choosing its twin. If the lookup reports a changed,
    run-only or unverified interpreter, the refusal names both paths.
@@ -847,7 +856,7 @@ These rules keep the order the supervisor relies on:
   Requests of the handler's own process stay, as its other threads are held (#242).
 - **`LiveSession::go` sends every packet that lets a process run once its image is
   set up.** It sets first whether the image's readers may publish. While a fresh
-  image is set up, `run_to` and `run_to_dyld_notification` send their own
+  image is set up, `run_to_dyld_notification` and `finish_start` send their own
   continue; that image has no slot page yet.
 - **Publication and retirement use compare-and-swap.** Close marks the page, then
   changes each waiting slot's word before waking that reader. A live reader whose
@@ -2010,15 +2019,59 @@ else. `TraceBackend::launch` and the provider IPC dispatcher reject that selecti
 
 For `UnsandboxedExperiment`, initial launch normalizes `argv[0]` to the
 absolute vendor executable path, after validating the caller's value for NULs.
+Under a required profile `sandbox-exec` sets `argv[0]` to the path it starts, and
+Umbra puts the requested path back before the target runs.
 The executed image remains the resigned twin. Nested `execve` and `posix_spawn`
 keep the caller's arguments for binary images. For scripts the execution
 copy uses the interpreter arguments described above. On a returning call
 Umbra restores the argument pointers while preserving the kernel result.
 
-Under a required profile the target observes `argv[0]` as its resigned twin cache
-path: `sandbox-exec` provides no way to preserve the requested value. `argv[1..]`
-and `_NSGetExecutablePath` are unaffected by enforcement; the latter already
-returns the twin path on both launch paths.
+### A program's own location
+
+A program runs from its twin, but the twin folder lacks the files beside the
+original executable. So Umbra tells the program the original's location (#687),
+with and without a sandbox profile, and for the first program and every
+descendant that starts from a twin:
+
+| Question | Answer |
+| --- | --- |
+| `_NSGetExecutablePath`, `KERN_PROCARGS2`, the main bundle | the path as it was given to exec, links included |
+| Image 0 in the loader's list, `dladdr`, `@executable_path`, `@loader_path`, `@rpath` | the original file |
+| `proc_pidpath`, and the path of a mapped region of the program | the original file's present path, also after a rename |
+
+The first two come from the startup data that the kernel writes for the loader.
+Umbra corrects it before the loader runs. The third is a system call. The kernel
+checks it first, so a bad question fails as it does without Umbra. Umbra then
+writes the original's path into the caller's buffer. These answers hold from the
+first instruction, in library initializers too. A forked child keeps them, and a
+later exec replaces them. Umbra keeps the original file open for each running
+program, and closes it when the last process that runs it ends.
+
+After the original is removed, `proc_pidpath` answers `ENOENT`, as the kernel
+does. That also holds when only the run has removed it.
+
+Libraries beside the program are loaded from the host. Before the loader opens
+one, Umbra asks whether the run still sees the host's file. Links and `..` are
+followed first, and libraries of the system are skipped. A library that the run
+removed is missing for the loader. These cases end the run by name, with the
+full path and the reason:
+
+- a library that the run changed or added;
+- a program whose file is gone, and whose process ended or started another
+  program while it was asked about;
+- a startup entry of the kernel that is missing or has another form;
+- a sandbox helper that starts something other than the prepared program.
+
+Differences from a run without Umbra:
+
+- An initializer that runs before the program's entry point reads the host's
+  text of a file that the run changed. Routed opens start at the entry point.
+- `proc_pidpath` with a bad buffer fails with `EFAULT` after the original is
+  removed. Without Umbra it fails with `ENOENT`.
+- Each `proc_pidpath` call about a program under Umbra takes two stops.
+
+`spec/twin-identity/` models these answers, and `tests/own_path.rs` and
+`tests/own_path_routed.rs` compare them with runs without Umbra.
 
 The backend advertises `sandboxed-stopped-launch-v1` and
 `experimental-syscall-rewrite-v1`. `tests/sandbox_launch.rs` qualifies the first
@@ -2880,10 +2933,10 @@ whose `CAPTURED` line the C fixture prints rather than the harness: only the
 tracee can observe its own `argv[0]`, a poll that did not block, or its own
 view of a renamed name or a followed link. The harness hands
 the launcher a decoy `argv[0]`, and the fixture captures only when `argv[0]`
-equals the vendor path passed as its operand and differs from the running image
-reported by `_NSGetExecutablePath`. The shadow bytes the harness then asserts
-are written only after that check passes, so a redirect failure still fails the
-test.
+equals the vendor path passed as its operand. The shadow bytes the harness then
+asserts are written only after that check passes, so a redirect failure still
+fails the test. The program is told the vendor path as its own too, so
+`tests/own_path.rs` checks from outside the run that a twin is running.
 
 `mt-write` and `mt-spawn` also opt out of the harness verdict, for a different
 reason: their second destination is checked after `fixture_argv` returns, so the
