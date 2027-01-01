@@ -195,7 +195,7 @@ Init ==
   IN /\ k = x /\ nat = Closed({x}, {"W"}) /\ mem = {"W"}
      /\ u = [window |-> 0, loan |-> FALSE, maps |-> 0, again |-> FALSE,
              stands |-> [t \in Threads |-> FALSE], prepared |-> <<>>,
-             later |-> [t \in Threads |-> {}], beside |-> {}, owed |-> [t \in Threads |-> 0],
+             later |-> [t \in Threads |-> {}], marks |-> {}, beside |-> {}, owed |-> [t \in Threads |-> 0],
              sent |-> [t \in Threads |-> FALSE], ran |-> [t \in Threads |-> FALSE],
              losses |-> 0, unclear |-> FALSE, told |-> {},
              from |-> [t \in Threads |-> {}],
@@ -206,10 +206,13 @@ Init ==
 Goes == u.refused = "no"
 Owes == \E t \in Threads: u.owed[t] > 0
 KeepsNone == \A v \in Threads: u.later[v] = {}
+\* Safeguards; a configuration can replace one of them.
+LoanKeptBeforeRuns == TRUE   \* no thread runs on before a kept signal is sent again
+LoanKeptBeforeWakes == TRUE  \* and no parked wait is woken before that
 \* A thread runs if no window is open, or in its own, or beside another's. A step that
 \* is prepared is the next resume. A signal that was kept during a loan comes first.
 Runs(t) == /\ Goes /\ ~u.stands[t] /\ u.prepared = <<>> /\ (u.window \in {0, t} \/ t \in u.beside)
-           /\ u.window = 0 => KeepsNone
+           /\ u.window = 0 /\ LoanKeptBeforeRuns => KeepsNone
 Sees(e) == nat' = Closed(After(e), mem)
 Refuse(why) == /\ u' = [u EXCEPT !.refused = why] /\ UNCHANGED <<k, mem, nat>>
 Traced(op) == op[1] \in {"wait", "file", "map"}
@@ -235,6 +238,14 @@ LoanChecksSignal == TRUE  \* and gives it that signal
 LoanStepsOnce == TRUE     \* one resume uses it up
 LoanKeepsSignal == TRUE   \* a signal whose stop was answered with none is kept or owed
 LoanGivesLater == TRUE    \* it is sent again after the last report
+\* The record of it is gone once its handler begins, so the handler has one call. Without that
+\* the record stays. To show this for a signal of a loan, and not for an older loss, `marks`
+\* then has the threads of such records, and whether the record went through a second loan.
+LoanClearsKept == TRUE    \* the record of an ordinary signal
+LoanClearsOwed == TRUE    \* the record of an owed SIGCHLD call
+Marked(sig) == IF sig = "A" THEN ~LoanClearsKept ELSE ~LoanClearsOwed
+\* Off: a SIGCHLD is lost in a loan only. It selects orders and is no safeguard.
+LosesOutside == TRUE
 \* `from` has the children for whose end the lost signal can stand: they had
 \* ended when it was lost, and no handler call had begun since. While none of
 \* them is collected, the program cannot know yet that the signal has come.
@@ -356,11 +367,11 @@ InWindow(t) ==
 MapsAgain(t) ==
   /\ Goes /\ u.prepared = <<>> /\ u.loan /\ u.window = t /\ k.th[t].st = "back" /\ ~u.again
   /\ k' = [k EXCEPT !.th[t].st = "at", !.th[t].val = "none"]
-  /\ u' = [u EXCEPT !.again = TRUE, !.loan = LoanKeeps, !.window = IF LoanKeeps THEN t ELSE 0]
+  /\ u' = [u EXCEPT !.again = TRUE, !.marks = {<<m[1], m[2], "again">>: m \in @}, !.loan = LoanKeeps, !.window = IF LoanKeeps THEN t ELSE 0]
   /\ UNCHANGED <<mem, nat>>
 \* Session::wake_waiter: a parked wait has its answer.
 WakeWaiter(t) ==
-  /\ Goes /\ u.window = 0 /\ KeepsNone /\ IsWait(k, t, "wait") /\ k' \in Wakes(Restored(k), t)
+  /\ Goes /\ u.window = 0 /\ (LoanKeptBeforeWakes => KeepsNone) /\ IsWait(k, t, "wait") /\ k' \in Wakes(Restored(k), t)
   /\ u' = [Forgets(k, u) EXCEPT !.window = t] /\ UNCHANGED <<mem, nat>>
 
 \* --- signals
@@ -383,7 +394,8 @@ Deliver(t, sig) ==
         ELSE /\ k' = Begins(Restored(k), t, sig)
              /\ Sees(Seen(t, sig))
              /\ u' = [v EXCEPT !.kept[t] = <<>>, !.wrong[t] = FALSE,
-                        !.owed[t] = IF late THEN @ - 1 ELSE @,
+                        !.later[t] = IF <<t, sig, "again">> \in u.marks /\ sig = "A" THEN {sig} ELSE @,
+                        !.owed[t] = IF late /\ <<t, sig, "again">> \notin u.marks THEN @ - 1 ELSE @,
                         !.sent[t] = IF late THEN FALSE ELSE @,
                         !.from[t] = IF late /\ u.owed[t] = 1 THEN {} ELSE @,
                         !.told = IF sig = "C" THEN Ended ELSE @]
@@ -418,7 +430,7 @@ Keeps(t, sig) ==
   /\ Goes /\ u.loan /\ u.prepared = <<>> /\ t # u.maps /\ ~IsWait(k, t, "wait") /\ sig \in Takes(k, t)
   /\ sig = "C" => u.losses < MaxLoss
   /\ k' = [Restored(k) EXCEPT !.th[t].pend = @ \ {sig}]
-  /\ LET v == Forgets(k, u) IN
+  /\ LET v == [Forgets(k, u) EXCEPT !.marks = IF Marked(sig) THEN @ \cup {<<t, sig, "once">>} ELSE @] IN
      u' = IF ~LoanKeepsSignal THEN v
           ELSE IF sig = "A" THEN [v EXCEPT !.later[t] = @ \cup {sig}]
           ELSE [v EXCEPT !.losses = @ + 1, !.sent[t] = FALSE, !.ran[t] = FALSE, !.from[t] = @ \cup (Ended \ u.told),
@@ -442,7 +454,7 @@ HandlerGoesOn(t) ==
   /\ UNCHANGED <<k, mem, nat>>
 \* Session::lose: the stop is answered with no signal.
 Lose(t) ==
-  /\ CanTake(t) /\ "C" \in Takes(k, t) /\ u.losses < MaxLoss
+  /\ LosesOutside /\ CanTake(t) /\ "C" \in Takes(k, t) /\ u.losses < MaxLoss
   /\ k.th[t].st \in {"user", "at", "back"}
   /\ k' = [Restored(k) EXCEPT !.th[t].pend = @ \ {"C"}]
   /\ u' = [Forgets(k, u) EXCEPT !.losses = @ + 1, !.sent[t] = FALSE,
@@ -557,6 +569,7 @@ LoanIsAlone == u.maps # 0 => /\ u.loan /\ u.window = u.maps /\ u.beside = {}
 NeverStands == u.maps # 0 => \A t \in Threads: ~u.stands[t]
 NeverStandsAgain == u.again => NeverStands
 \* The same: a signal is kept, or a call owed, during a second loan, and a kept one is sent again.
+\* With LosesOutside off the call is owed since a loan.
 NeverKeepsAgain == u.again => \A t \in Threads: u.later[t] = {}
 NeverOwesAgain == u.again => \A t \in Threads: u.owed[t] = 0
 NeverGivesKept == [][\A t \in Threads: u'.later[t] = {} => u.later[t] = {}]_u

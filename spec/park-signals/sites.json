@@ -115,6 +115,9 @@
       ]
     },
     "WakeWaiter": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "continue_run"
+      ],
       "crates/umbra-platform-macos/src/native/park.rs": [
         "wake_waiter",
         "complete_child"
@@ -125,7 +128,8 @@
         "child_packet",
         "signal_parked",
         "before_own_code",
-        "called"
+        "called",
+        "kept_given"
       ]
     },
     "Lose": {

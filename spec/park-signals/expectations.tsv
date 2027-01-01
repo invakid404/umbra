@@ -72,3 +72,7 @@ loan-suspend-beside	12	Invariant LoanIsAlone is violated.
 loan-signal-other-thread	12	Invariant LoanIsAlone is violated.
 loan-signal-other-signal	12	Invariant AsNative is violated.
 loan-signal-twice	12	Invariant LoanIsAlone is violated.
+loan-kept-twice	12	Invariant AsNative is violated.
+loan-suspend-twice	12	Invariant AsNative is violated.
+loan-kept-run-first	12	Invariant AsNative is violated.
+loan-kept-wake-first	12	Invariant AsNative is violated.

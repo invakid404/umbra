@@ -82,10 +82,17 @@ where it sleeps:
 | `loan-takes-signals`, `loan-opens-between` | the mapping thread takes a signal, or the others run between the report and the second loan: `LoanIsAlone` is violated |
 | `loan-kept-lost`, `loan-suspend-lost` | the signal is not kept or owed: `AsNative` and `NoEndlessWait` are violated |
 | `loan-kept-stays`, `loan-suspend-stays` | it is never sent again: `NoEndlessWait` is violated |
+| `loan-kept-run-first`, `loan-kept-wake-first` | a thread runs or a parked wait wakes before the kept signal is sent again: `AsNative` is violated |
+| `loan-kept-twice`, `loan-suspend-twice` | its record stays when its handler begins, so it is sent again and the handler gets a second call: `AsNative` is violated |
 | `loan-signal-other-thread`, `loan-signal-other-signal`, `loan-signal-twice` | the resume beside the loan runs another thread, gives another signal, or uses the prepared step again: `LoanIsAlone`, `AsNative` and `LoanIsAlone` are violated |
 | `loan-signal-runs`, `loan-signal-asks` | the step runs on into the handler, or the question comes at once: `LoanIsAlone` is violated |
 | `loan-signal-refused` | the step is refused: the run ends without one of the named reasons |
 | `loan-signal-lost`, `loan-signal-stays` | the step gives no signal, or the handler never goes on: `AsNative` and `NoEndlessWait` are violated |
+
+The two `-twice` cases are about a signal that was kept or owed in a loan and carried over the
+second one. Only for them `marks` remembers that; in every other configuration it stays empty. In
+`loan-suspend-order`, `-stays` and `-beside` a `SIGCHLD` is lost in a loan only (`LosesOutside` is
+off). Otherwise a loss before the loan would give the same result.
 
 **When the signal is sent again.** Normally the code sends it before the thread runs any
 of its own code, and a signal that a thread can take comes before its next call.
