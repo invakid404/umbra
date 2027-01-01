@@ -7736,10 +7736,7 @@ pub(super) mod routed {
                 b.sessions[0].continue_run().unwrap();
                 // The program is asked what is pending and which handler it has. Nothing is, and
                 // the handler is the one from before the loan. Each answer returns at its gate.
-                loop {
-                    let Some((&asked, question)) = b.sessions[0].pending.iter().next() else {
-                        break;
-                    };
+                while let Some((&asked, question)) = b.sessions[0].pending.iter().next() {
                     let id = asked.0.native_id;
                     let gate = question.gate;
                     let mut all = at.lock().unwrap();
