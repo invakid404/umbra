@@ -377,7 +377,7 @@ jobs:
           check_all umbra-overlay engine::tests::views cut_off finish_managed_and_repeated \
             finish_unmanaged first_change_reads_the_view list_before_loan list_log_full \
             list_not_flushed msync_pieces no_room_for_entries script_marker settle_fails sync_after_failed_flush \
-            sync_failures view_update_fails
+            sync_failures sync_needs_no_name sync_once view_update_fails
           check_all umbra-overlay engine::tests lost_name prepare_open_source prepare_rename_destination \
             prepare_rename_source report
           check_all umbra-platform-macos native::mapping::tests block_then_replace check_forms \
