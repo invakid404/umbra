@@ -7552,6 +7552,38 @@ pub(super) mod routed {
         });
         eprintln!("\nrouted: routed_park_signal_before_answer verified");
     }
+    /// Thread 8 maps a lent file, and parked thread 7 takes SIGUSR1 while the process is
+    /// stopped for that. Thread 7 gets its one step to the start of its handler.
+    #[test]
+    fn routed_park_signal_during_loan() {
+        peer_case(|b, p| {
+            static CODE: [u32; 2] = [0xd400_1001; 2];
+            let pc = CODE.as_ptr() as u64;
+            let s = &mut b.sessions[0];
+            s.task = Arc::new(Task::acquire(std::process::id() as i32).unwrap());
+            let saved = s.breaks.remove(&4096).unwrap();
+            s.breaks.insert(pc, saved);
+            s.news.routed = true;
+            s.news.begun.insert(tid(7, 1));
+            s.stopped = true;
+            s.thread = tid(8, 1);
+            s.loan = Some(tid(8, 1));
+            s.parked.get_mut(&tid(7, 1)).unwrap().call[0] = pc;
+            b.sessions[1].done = true;
+            park::TAKEN.set(Some(libc::SIGUSR1 as u32));
+            let replies = helper(p, pc, "m7,8", "", |_, _| "T1ethread:7;".into());
+            let end = b.sessions[0].continue_run();
+            park::TAKEN.set(None);
+            // The peer reads what was sent up to here, and then the end.
+            b.sessions[0].rsp.test_close();
+            let seen = replies.join().unwrap();
+            end.unwrap_or_else(|e| panic!("{e}: {seen:?}"));
+            let sent: Vec<_> = seen.iter().filter(|r| r.starts_with("vCont")).collect();
+            assert_eq!(sent, ["vCont;S1e:7"], "{seen:?}");
+            assert_eq!(b.sessions[0].loan, Some(tid(8, 1)));
+        });
+        eprintln!("\nrouted: routed_park_signal_during_loan verified");
+    }
     /// The CPU time of waiting thread 7 rose when its child ended, and no stop has shown the
     /// child's signal. A call is made in its place only if thread 7 must have taken it. If the
     /// thread blocks SIGCHLD, the rise was a wake. If a SIGUSR1 that it blocks became pending on
