@@ -2031,8 +2031,9 @@ Umbra restores the argument pointers while preserving the kernel result.
 
 A program runs from its twin, but the twin folder lacks the files beside the
 original executable. So Umbra tells the program the original's location (#687),
-with and without a sandbox profile, and for the first program and every
-descendant that starts from a twin:
+for the first program and every descendant that starts from a twin. This holds
+in routed and in local runs. A run with a mounted store is as it was before: its
+programs are told the twin's path, because CI starts no program in a mounted run.
 
 | Question | Answer |
 | --- | --- |
@@ -2049,24 +2050,49 @@ later exec replaces them. Umbra keeps the original file open for each running
 program, and closes it when the last process that runs it ends.
 
 After the original is removed, `proc_pidpath` answers `ENOENT`, as the kernel
-does. That also holds when only the run has removed it.
+does, and leaves the caller's buffer alone. That also holds when only the run has
+removed it. Once any other file has the original's last name, the answer is that
+name again, as it is without Umbra.
+
+A process can ask about another one that has just started a new program. Umbra
+then answers for the new program, as the kernel does.
 
 Libraries beside the program are loaded from the host. Before the loader opens
-one, Umbra asks whether the run still sees the host's file. Links and `..` are
-followed first, and libraries of the system are skipped. A library that the run
-removed is missing for the loader. These cases end the run by name, with the
-full path and the reason:
+one, Umbra asks whether the run still sees the host's file. Libraries of the
+system are skipped: the name must be in a folder of the system, and so must the
+file it leads to. A link elsewhere is asked about, whatever it leads to. A
+library that the run removed is missing for the loader. A name that leads to a
+folder or to no file is left to the loader, which refuses it and goes on.
+
+Umbra finds the loader's looks at a library by the instructions of its `stat` and
+`open` calls. The loader follows links with `open` alone, so without that stop a
+link that the run removed would still lead to the host's library. In a loader
+without both forms Umbra stops at every call that can take a
+file's name. The launch ends by name only if the loader has none of them.
+
+These cases end the run by name, with the full path and the reason:
 
 - a library that the run changed or added;
+- a question to the run about a file that has no answer within 10 seconds,
+  whether the answer comes late or not at all;
+- in a routed run, a program whose library initializers do not finish within
+  the 10 seconds for its setup. A local run has no such limit;
 - a program whose file is gone, and whose process ended or started another
   program while it was asked about;
 - a startup entry of the kernel that is missing or has another form;
-- a sandbox helper that starts something other than the prepared program.
+- a sandbox helper that starts something other than the prepared program;
+- a program that is not a regular file.
 
 Differences from a run without Umbra:
 
-- An initializer that runs before the program's entry point reads the host's
-  text of a file that the run changed. Routed opens start at the entry point.
+- In a routed run, an initializer that runs before the program's entry point
+  reads the host's text of a file that the run changed. Routed opens start at the
+  entry point. A local run gives it the run's text.
+- In a routed run, `realpath` of a relative name that is missing fails with errno
+  34 instead of 2 (#423).
+- After the run has removed a program's file, `access` of its old name can still
+  succeed (#695). In a routed run, making a new file under that name can end the
+  run (#696).
 - `proc_pidpath` with a bad buffer fails with `EFAULT` after the original is
   removed. Without Umbra it fails with `ENOENT`.
 - Each `proc_pidpath` call about a program under Umbra takes two stops.
@@ -2375,16 +2401,22 @@ newly signed twin. Each test uses a fresh cache. Run these cases with
 `cargo test -p umbra-platform-macos --test sandbox_launch program_returns_stopped_handle -- --nocapture --test-threads=1`.
 
 `native::mapping::tests::mapped_move_program_ends` changes the bootstrap port of
-its process for a moment, so it runs in a process of its own. A signing command
-that another test starts in that moment would wait without end.
+its process for a moment, so it runs in a process of its own. Signing commands
+of other tests timed out when they ran beside it in one process.
 
 The CI steps `Local own path answers` and `Qualify routed own path answers` run
 `--test own_path` and `--test own_path_routed`. They build their installs with
 `experiments/fixtures/umbra-own-path.sh`, run the same program without Umbra and
 with it, and compare the lines it prints. A case that changes the program's file
 waits for the program's own line first. The routed suite needs
-`UMBRA_NFS_RAW_FIXTURE`. `UMBRA_OWN_PATH_BIN` selects another folder of Umbra
-binaries.
+`UMBRA_NFS_RAW_FIXTURE`, which must be on the same machine. `UMBRA_OWN_PATH_BIN`
+selects another folder of Umbra binaries. The same steps run
+`--test own_path_order` with the feature `read-path-witness`. In such a build
+`UMBRA_OWN_PATH_ORDER` forces an order that a program cannot bring about: a
+rename between the two looks at the original, an answer of the run that comes
+late, a loader without the usual call, and a question during an exec.
+`a_mounted_launch_is_told_its_copy` in `tests/sandbox_launch.rs` holds the
+behavior of mounted runs.
 
 The native CI step `Local twin launch answers` runs `--test twin_launch`
 with `UMBRA_INTEGRATION_REQUIRED=1` and `UMBRA_TWIN_FIXTURE` pointing to the

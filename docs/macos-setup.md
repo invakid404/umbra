@@ -36,6 +36,12 @@ The vendor `codex` 0.153.4 and `claude` 2.1.263 binaries tested in M0 had harden
 ~/Library/Caches/umbra/twins/trace-v2-<sha256>/<basename>
 ```
 
+`<sha256>` is the hash of the original. A record in `trace-v2-<sha256>.records/` holds the hash of the signed copy, and a copy is used only if its record, its bytes and its signature agree. A program may be running from a copy, so Umbra never replaces one:
+
+- A copy without a record is checked. If it has the bytes that signing gives, Umbra writes its record and uses it.
+- If other bytes have the name, they stay, and the copy goes to `trace-v2-<sha256>-<hash of the signed copy>/<basename>`.
+- If that folder also holds other bytes under the name, the run ends and names the program.
+
 The vendor binary at `/opt/homebrew/bin/codex` (etc.) is not modified. Vendor updates (`brew upgrade`, in-app updates) continue to work against the vendor binary; umbra observes the new binary's SHA-256 and rebuilds the twin on next launch.
 
 Ordinary cache lookup and a cached executable passed directly both require the current policy. Older twins are rebuilt; their old cache folders are retained.
