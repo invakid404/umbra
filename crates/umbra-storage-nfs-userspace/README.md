@@ -1222,8 +1222,8 @@ name from the run without copying the file or changing the host.
 Each case prints `routed: host_map_<case> verified` only after its checks.
 
 `routed_mapping_*` compiles `umbra-userspace-mapping.c` unless
-`UMBRA_MAPPING_PATH` names it. Each of its 58 cases must first pass natively.
-Then 52 must complete under Umbra. Where such a run changed the file, the stored size and the
+`UMBRA_MAPPING_PATH` names it. Each of its 60 cases must first pass natively.
+Then 54 must complete under Umbra. Where such a run changed the file, the stored size and the
 first 128 bytes of each page must match the native file, except in `outside_after`, where the
 run keeps its own bytes. Six cases expect a named stop: three at a memory fault (#684),
 `several_names` (#685), `no_room`, and `script_marker`, which starts a file the run changed. For three

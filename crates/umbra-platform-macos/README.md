@@ -550,7 +550,9 @@ The M1 mechanisms named in the tracker spec are all present:
    time buffer that cannot be read answers `EFAULT`.
    Public `mmap` of a routed file makes the kernel's own `mmap`: Umbra lends a local
    file as a file port, the library makes a descriptor of it, maps it, closes it and
-   reports. Between the loan and the report only that thread of the process runs and it takes no
+   reports. The port gets the first free slot of the program's port table from slot 0x7a
+   on; a slot in use, under any generation, is passed over. Between the loan and the
+   report only that thread of the process runs and it takes no
    signal, so no other thread sees the number. If no number is free the library raises
    its soft limit for that one call. At the hard limit the provider maps the file and
    places the range with `mach_vm_remap`; an executable form is refused there, naming the
@@ -890,8 +892,9 @@ they map and read one copy.
 **The first change of a host file that is mapped shared moves those mappings.** `native/mapping.rs`
 copies the file while the other programs run, holds every task, corrects the copy to the file's
 bytes at that moment, takes all access from every shared range of the host file, and
-only then replaces the ranges one by one. Any failure or refusal ends the run. After the block
-a program can meet a fault, but never two different files. A private mapping keeps its
+only then replaces the ranges one by one. A program that ends meanwhile, also while it is
+held, is left out. Any other failure or refusal ends the run; a failed kernel call is named
+with its reason. After the block a program can meet a fault, but never two different files. A private mapping keeps its
 own moment and is not moved. The move is refused before any task is held for a file
 over 4 GiB or whose pages do not stay in memory; one that grows past 4 GiB later is refused
 under the hold. Once the copy is made the move has five seconds. The limit is checked
