@@ -8996,10 +8996,10 @@ fn mapped_window_owner_only() {
         "vCont;c:a1;c:b2",
         "vCont;C14:b2;c:a1",
         "vCont;S14:b2;c:a1",
-        // One step of one thread, but of another one.
+        // One step with a signal, which no waiting thread took.
         "vCont;S14:b2",
+        "vCont;S14:a1",
         "vCont;s:b2",
-        "vCont;S14:a11",
     ] {
         let Err(refusal) = session.go(packet) else {
             panic!("{packet} was sent")
@@ -9010,7 +9010,21 @@ fn mapped_window_owner_only() {
     session.stopped = true;
     session.returned_syscall = Some(sibling);
     session.continue_run().unwrap();
-    session.go("vCont;S14:a1").unwrap();
+    // A waiting sibling took a signal: its step to the start of its handler, and no other.
+    session.frame = Some(park::Frame {
+        thread: sibling,
+        ends: None,
+    });
+    for packet in [
+        "vCont;c:b2",
+        "vCont;C14:b2",
+        "vCont;S14:b2;c",
+        "vCont;S14:b21",
+    ] {
+        assert!(session.go(packet).is_err(), "{packet}");
+    }
+    session.go("vCont;S14:b2").unwrap();
+    session.frame = None;
     session.loan = None;
     session.go("vCont;c").unwrap();
     session.done = true;
@@ -9023,5 +9037,5 @@ fn mapped_window_owner_only() {
         .skip(1)
         .map(|p| p.split('#').next().unwrap())
         .collect();
-    assert_eq!(packets, ["vCont;c:a1", "vCont;S14:a1", "vCont;c"]);
+    assert_eq!(packets, ["vCont;c:a1", "vCont;S14:b2", "vCont;c"]);
 }

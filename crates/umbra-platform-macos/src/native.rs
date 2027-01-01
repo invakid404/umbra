@@ -1270,13 +1270,16 @@ impl LiveSession {
     /// channel's gate is set first, and requests the ended window held are seen.
     fn go(&mut self, packet: &str, window: bool) -> Result<()> {
         if let Some(owner) = self.loan {
-            // The owner alone: it runs on, or takes one step with a signal.
-            let id = format!(":{:x}", owner.0.native_id);
-            let step = packet
-                .strip_prefix("vCont;S")
-                .and_then(|p| p.strip_suffix(&id));
-            let step = step.is_some_and(|p| p.bytes().all(|b| b.is_ascii_hexdigit()));
-            if packet != format!("vCont;c{id}") && !step {
+            // The owner runs alone. The one exception runs none of the program's code: a waiting
+            // thread took a signal, and its one step ends at the start of its handler.
+            let step = self.frame.as_ref().is_some_and(|f| {
+                let id = format!(":{:x}", f.thread.0.native_id);
+                let signal = packet
+                    .strip_prefix("vCont;S")
+                    .and_then(|p| p.strip_suffix(&id));
+                signal.is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            });
+            if packet != format!("vCont;c:{:x}", owner.0.native_id) && !step {
                 return Err(unsupported(format!(
                     "mmap: another thread would run beside the one that maps a routed file: {packet}"
                 )));
