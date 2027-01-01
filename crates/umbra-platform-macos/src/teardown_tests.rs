@@ -61,6 +61,7 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             interposer: None,
             sigwait: None,
             loan: None,
+            prepared: None,
             channel: None,
             spawn: None,
             replaced: false,

@@ -2907,14 +2907,14 @@ impl Session {
                 })
             }
         }
-        Ok(Some(format!(
-            "vCont;S{:02x}:{:x}",
-            at.signal, at.thread.0.native_id
-        )))
+        let step = format!("vCont;S{:02x}:{:x}", at.signal, at.thread.0.native_id);
+        self.prepared = Some(step.clone());
+        Ok(Some(step))
     }
 
     /// A parked thread stopped with an ordinary signal. Its handler comes before its wait
-    /// goes on, but not into a window that another thread has open.
+    /// goes on, but not into a window that another thread has open. While a file is lent, the
+    /// thread gets its step, and the handler goes on after the report.
     pub(super) fn signal_parked(
         &mut self,
         thread: ThreadId,
@@ -2925,7 +2925,7 @@ impl Session {
         if action(self.id.0.native_id as i32, signal)? == Action::Ignored {
             return self.continue_absorbed();
         }
-        if self.pending.is_empty() && !self.can_ask() {
+        if self.pending.is_empty() && self.loan.is_none() && !self.can_ask() {
             return Err(unsupported(format!(
                 "park: signal {signal} for a parked thread during internal work"
             )));

@@ -1126,6 +1126,8 @@ struct LiveSession {
     /// The thread that maps a lent file, or is in its `msync`. It runs alone in its
     /// process until it reports.
     loan: Option<ThreadId>,
+    /// The one step that gives a waiting thread its signal, for the next resume only.
+    prepared: Option<String>,
     /// Open return windows, keyed by the thread inside each one.
     ///
     /// **At most one is ever open, and the freeze is what makes that true** --
@@ -1250,6 +1252,7 @@ impl LiveSession {
             replaced: false,
             sigwait: None,
             loan: None,
+            prepared: None,
             pending: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "pending"),
             parked: BTreeMap::new(),
             frame: None,
@@ -1269,17 +1272,14 @@ impl LiveSession {
     /// The one place a packet that lets the process run is sent: the read
     /// channel's gate is set first, and requests the ended window held are seen.
     fn go(&mut self, packet: &str, window: bool) -> Result<()> {
+        let prepared = self.prepared.take();
         if let Some(owner) = self.loan {
             // The owner runs alone. The one exception runs none of the program's code: a waiting
-            // thread took a signal, and its one step ends at the start of its handler.
-            let step = self.frame.as_ref().is_some_and(|f| {
-                let id = format!(":{:x}", f.thread.0.native_id);
-                let signal = packet
-                    .strip_prefix("vCont;S")
-                    .and_then(|p| p.strip_suffix(&id));
-                signal.is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            });
-            if packet != format!("vCont;c:{:x}", owner.0.native_id) && !step {
+            // thread took a signal, and the step that was prepared for it ends at the start of
+            // its handler, or with the process.
+            if packet != format!("vCont;c:{:x}", owner.0.native_id)
+                && prepared.as_deref() != Some(packet)
+            {
                 return Err(unsupported(format!(
                     "mmap: another thread would run beside the one that maps a routed file: {packet}"
                 )));
@@ -6614,6 +6614,15 @@ impl MacosTraceBackend {
                 s.stopped = false;
                 return s.go(&packet);
             }
+            // While a file is lent no handler may begin. The call is made after the report.
+            if self.routed_group
+                && s.loan.is_some()
+                && !s.torn_down
+                && !s.parked.contains_key(&thread)
+            {
+                s.owe(thread)?;
+                return s.continue_absorbed();
+            }
             // Another thread's call can take long. The handler runs beside it, as natively.
             if self.routed_group && s.runs_beside(thread)? {
                 let packet = s.child_packet(thread)?;
@@ -6770,7 +6779,7 @@ impl MacosTraceBackend {
                 .any(|p| matches!(p.kind, ReturnKind::Exec { .. }))
             {
                 Some("signal-exec-transition")
-            } else if !s.pending.is_empty() && !gate_child {
+            } else if s.loan.is_some() || !s.pending.is_empty() && !gate_child {
                 Some("signal-during-return-window")
             } else if (s.breaks.contains_key(&pc) && !forward_child && !asked)
                 || !s.entry.is_empty()
@@ -10885,6 +10894,7 @@ mod tests {
                     replaced: false,
                     sigwait: None,
                     loan: None,
+                    prepared: None,
                     pending: crate::ownership::Owned::new(
                         BTreeMap::new(),
                         later_id.0.native_id,
