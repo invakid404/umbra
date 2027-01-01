@@ -121,8 +121,8 @@ copy the file without entering the staging barrier.
 
 `umbra-userspace-mapping.c` takes a case, a file and a second name. It checks one rule
 of `mmap`, `msync`, `mprotect` or `fork` per case and exits 1 with the value it got.
-Pipes order its processes, and
-shared variables its threads. A failed precondition exits 81. Where the harness has to act,
+Pipes, or a hold of one process by its
+parent, order its processes, and atomic variables its threads. A failed precondition exits 81. Where the harness has to act,
 the program writes one byte to its output and waits for one on its input.
 
 ## Routed descriptor permissions

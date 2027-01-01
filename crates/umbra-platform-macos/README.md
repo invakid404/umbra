@@ -555,8 +555,11 @@ The M1 mechanisms named in the tracker spec are all present:
    report only that thread of the process runs and it takes no
    signal, so no other thread sees the number. If no number is free the library raises
    its soft limit for that one call. At the hard limit the provider maps the file and
-   places the range with `mach_vm_remap`; an executable form is refused there, naming the
-   descriptor limit, except a private one that the kernel answers with `EINVAL` or `EACCES`.
+   places the range with `mach_vm_remap`; an executable form is refused there, naming its
+   protection, its flags and the descriptor limit, except one that the kernel answers with
+   `EINVAL` or `EACCES`. The report can ask for the mapping once more: if the run changed
+   the file after the host file was lent for a private mapping, the library drops that
+   mapping and maps the run's copy before the call returns.
    If the local volume has no room for the copy of a changed file, a plain private read
    gets anonymous memory filled by positional reads, and any other valid form ends the run.
    Public `msync` holds the process's other threads, makes the kernel's call and, if that
@@ -895,9 +898,10 @@ bytes at that moment, takes all access from every shared range of the host file,
 only then replaces the ranges one by one. A program that ends meanwhile, also while it is
 held, is left out. Any other failure or refusal ends the run; a failed kernel call is named
 with its reason. After the block a program can meet a fault, but never two different files. A private mapping keeps its
-own moment and is not moved. The move is refused before any task is held for a file
-over 4 GiB or whose pages do not stay in memory; one that grows past 4 GiB later is refused
-under the hold. Once the copy is made the move has five seconds. The limit is checked
+own moment and is not moved. The size and the pages are checked once more after the
+copy, so a file over 4 GiB, or whose pages do not stay in memory, is refused before any
+task is held, also if it grew meanwhile. One that grows past 4 GiB after that check is
+refused under the hold. Of a moved file only its name and one small mapping are kept, no descriptor. Once the copy is made the move has five seconds. The limit is checked
 between its steps, so one long step can hold the programs for longer before the run ends.
 A child that attaches after a move is moved before it runs.
 

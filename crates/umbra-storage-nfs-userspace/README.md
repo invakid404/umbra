@@ -1222,13 +1222,15 @@ name from the run without copying the file or changing the host.
 Each case prints `routed: host_map_<case> verified` only after its checks.
 
 `routed_mapping_*` compiles `umbra-userspace-mapping.c` unless
-`UMBRA_MAPPING_PATH` names it. Each of its 60 cases must first pass natively.
-Then 54 must complete under Umbra. Where such a run changed the file, the stored size and the
-first 128 bytes of each page must match the native file, except in `outside_after`, where the
-run keeps its own bytes. Six cases expect a named stop: three at a memory fault (#684),
+`UMBRA_MAPPING_PATH` names it. Each of its 67 cases must first pass natively.
+Then 61 must complete under Umbra. Where such a run changed the file, the stored size and the
+first 128 bytes of each page must match the native file. In `outside_after` the one byte that was
+changed outside after the run's first change must be the run's own instead. Six cases expect a named stop: three at a memory fault (#684),
 `several_names` (#685), `no_room`, and `script_marker`, which starts a file the run changed. For three
 sync cases the store is read while the program waits after the sync. `no_room` gives
-the run a volume of 8 MiB.
+the run a volume of 8 MiB, and the `many_*` cases map 280 files under a soft limit of 256. In
+`private_outside`, `parked_wait` and `second_thread` the program's first process holds the one that maps
+between the loan and its `mmap`, and the case fails if that did not happen.
 
 The rank-13 `slate_c13_` cases independently probe Rust `File::try_lock`,
 exclusive nonblocking `flock`, `fcntl(F_SETLK)`, shared file-backed mapping and anonymous

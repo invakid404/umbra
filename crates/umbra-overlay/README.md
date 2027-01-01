@@ -87,11 +87,19 @@ Local selected-mount operations return `LocalHost` before these handlers;
 For a routed `mmap` the supervisor asks `lend_mapping` which local file the program
 maps. A descriptor that cannot write, on a file the run has not changed and has no view
 of, gets the host file itself. Every other one gets the file's *view*: one local file
-per routed file, in the run's state directory, made from its current bytes. From then
+per routed file, in the run's state directory, made from its current bytes. Umbra keeps the names of views and opens one only for a use, so
+the number of its open files does not grow with the files a run maps. From then
 on reads and sizes come from the view. A write, a new length or a truncating open goes
 to the store first and then to the view. If the view cannot follow, the run ends.
 
-A shared mapping that can write makes the file *due*. Before the file is lent, a
+The program's report, `mapping_reported`, decides what the loan of a host file meant. A
+call that failed mapped nothing. A shared one that worked marks the file as mapped. For a
+private one the file is looked up again: if the run changed it after the loan, the bytes
+can be from outside, and the answer is to map again, now from the view. If its name went
+meanwhile, or shows another file, the run ends.
+
+A shared mapping through a descriptor that can write makes the file *due*, also if the
+mapping itself is only for reading at first. Before the file is lent, a
 `JournalLifecycle::MappedStoresOpen` record with its object, name and view is flushed,
 and a second copy keeps the bytes that the store is known to have. A sync compares the
 two, sends the pieces that differ and flushes them. `finish_run` and `prepare_finish`
@@ -110,7 +118,7 @@ appear in it. Removing the name with `unlinkat` only records a whiteout. While a
 mapped shared, copies of other host files are staged from one checked handle,
 and the source is checked again before intent is recorded.
 
-Two cases are refused by name. A file with several names cannot be mapped shared for
+Two cases are refused by name, after the kernel's own answer for a call that is not valid. A file with several names cannot be mapped shared for
 writing, nor changed once it was mapped shared, even after the unmap: the run's copy would change one name
 only (#685). A view that does not fit the local volume is refused with the bytes needed
 and free, except for a plain private read, which gets an anonymous copy instead.

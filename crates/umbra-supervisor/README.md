@@ -329,10 +329,12 @@ or the floored interval leaves no timeout headroom before expiry.
 
 A routed `mmap` stops twice. At the first stop the supervisor asks the overlay which
 local file to lend and the platform to lend it. At the second the program has made the
-kernel's call. With no descriptor number free, Umbra places the mapping at a stop in between.
-A missing descriptor returns `EBADF`; what the overlay refuses ends the run. With no room for
-the local copy, an invalid call gets the kernel's errno and a plain private read is copied;
-anything else ends the run. `msync` also has two stops: which parts of which views the range shows is noted
+kernel's call and says whether it worked. If the overlay then wants a private mapping made
+again, both stops come once more, and the program's other threads wait until the last one. With no descriptor number free, Umbra places the mapping at a stop in between.
+A missing descriptor returns `EBADF`; for anything else the
+overlay refuses, the platform first asks the kernel about the same form on an empty file. An
+invalid call gets that errno. With no room for the local copy a plain private read is copied;
+any other valid call ends the run. `msync` also has two stops: which parts of which views the range shows is noted
 before the kernel's call, and they are sent to the store after it, if it worked.
 Closing or reusing the number has no effect on a mapping.
 

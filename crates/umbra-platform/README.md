@@ -325,7 +325,7 @@ report the mapping, and begin a sync of a mapped range.
 `TraceBackend::map_host` takes the stopped task and a `MapRequest`. `Lend` gives the
 task a port for a local file, and from then on only the calling thread of that process may run until
 `End`. `Shown` does the same for a sync and answers which parts of the named files the
-range shows. `Check` takes the kernel's answer for a form on an empty file. `Place`
+range shows. `Check` takes the kernel's answer for a form on an empty file, a fixed address in that task included. `Place`
 maps for a program that has no descriptor number free. `Move` puts a local copy into
 every shared mapping of an unchanged host file, in all live tasks, or fails; private
 mappings stay. The default refuses.
