@@ -599,3 +599,79 @@ fn own_path_initializer_waits() {
         out.has("routed: app main runs");
     }
 }
+
+/// A name that begins at the working folder. The folder above it has another library with
+/// the same name.
+#[test]
+fn own_path_library_below_working_folder() {
+    if own::skipped() {
+        return;
+    }
+    let same = own::in_run(ROUTED, "lib-same-below");
+    same.exits(0);
+    same.has("library answers sub library of the host from ");
+    let changed = own::in_run(ROUTED, "lib-changed-below");
+    changed.has("same=1");
+    changed.lacks("library answers");
+    changed.refused(&format!(
+        "{}: the run changed it",
+        own::workspace_path("sub/./libsib.dylib")
+    ));
+}
+
+/// The loader names a library from a folder that it has open. The run is asked about the
+/// file in that folder, and not about the one in the working folder.
+#[test]
+fn own_path_library_from_open_folder() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "loader-folder");
+    out.has("folders open=1");
+    out.has("unchanged library opens=1");
+    out.lacks("the other library opens");
+    out.refused(&format!(
+        "{}: the run changed it",
+        own::workspace_path("libsib.dylib")
+    ));
+    let out = own::in_run(ROUTED, "loader-nofolder");
+    out.has("unchanged library opens=1");
+    out.lacks("the other library opens");
+    out.refused(&format!(
+        "{}: the loader names the library libsib.dylib from an open folder, and Umbra cannot tell which: ",
+        own::workspace_path("app")
+    ));
+}
+
+/// The host's link leads to a device. The name is the run's to change, and the run's view
+/// cannot say whether it did, so the load ends by name in both cases.
+#[test]
+fn own_path_library_link_to_device() {
+    if own::skipped() {
+        return;
+    }
+    for case in ["lib-same-device", "lib-changed-device"] {
+        let out = own::in_run(ROUTED, case);
+        out.lacks("libdevice.dylib)=");
+        out.refused(&format!(
+            "cannot load library {}: the host has a device, a pipe or a socket there",
+            own::installed("link/libdevice.dylib")
+        ));
+    }
+}
+
+/// The run has a folder where the host has the library. The message says why the host's
+/// library is not used.
+#[test]
+fn own_path_library_replaced_by_folder_is_named() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "lib-replaced-exec");
+    out.has("mkdir(libsib.dylib)=0");
+    out.lacks("library answers");
+    out.refused(&format!(
+        "cannot load library {}: Umbra cannot tell whether the run still has the host's file, so it does not use that one",
+        own::workspace_path("libsib.dylib")
+    ));
+}

@@ -71,6 +71,21 @@ fn other_loader(routed: bool) {
     ));
 }
 
+/// The loader has no call that Umbra knows, so no library can be checked.
+fn unknown_loader(routed: bool) {
+    if own::skipped() {
+        return;
+    }
+    let place = own::Place::ordered(routed, "unknown-loader");
+    let out = own::in_run_at(&place, "lib-same-exec");
+    forced(&out, "unknown-loader");
+    out.lacks("library answers");
+    out.refused(&format!(
+        "{}: the host's loader has no call that Umbra knows",
+        own::workspace_path("app")
+    ));
+}
+
 /// A process asks about another one that runs a new program, before Umbra has seen the exec.
 fn asked_first(routed: bool) {
     if own::skipped() {
@@ -112,6 +127,14 @@ fn own_path_order_local_other_loader() {
 #[test]
 fn own_path_order_routed_other_loader() {
     other_loader(true);
+}
+#[test]
+fn own_path_order_local_unknown_loader() {
+    unknown_loader(false);
+}
+#[test]
+fn own_path_order_routed_unknown_loader() {
+    unknown_loader(true);
 }
 #[test]
 fn own_path_order_local_asked_first() {

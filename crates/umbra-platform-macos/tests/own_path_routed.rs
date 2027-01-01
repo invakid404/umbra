@@ -528,3 +528,56 @@ fn own_path_routed_endless_initializer_is_named() {
         ));
     }
 }
+
+/// A known limit, as it is now. The kernel's working folder of a routed run is `/`, and the
+/// loader looks there for a name that begins at the working folder. It finds nothing, and
+/// then takes a library with the same last name beside the program, as it does natively.
+#[test]
+fn own_path_routed_library_below_working_folder() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "lib-same-below");
+    out.exits(0);
+    out.has("library answers sib library of the host from ");
+}
+
+/// The loader names a library from a folder that it has open. The run is asked about the
+/// file in that folder, and not about the one in the working folder.
+#[test]
+fn own_path_routed_library_from_open_folder() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "loader-folder");
+    out.has("folders open=1");
+    out.has("unchanged library opens=1");
+    out.lacks("the other library opens");
+    out.refused(&format!(
+        "{}: the run changed it",
+        own::workspace_path("libsib.dylib")
+    ));
+    let out = own::in_run(ROUTED, "loader-nofolder");
+    out.has("unchanged library opens=1");
+    out.lacks("the other library opens");
+    out.refused(&format!(
+        "{}: the loader names the library libsib.dylib from an open folder, and Umbra cannot tell which: ",
+        own::workspace_path("app")
+    ));
+}
+
+/// The host's link leads to a device. The name is the run's to change, and the run's view
+/// cannot say whether it did, so the load ends by name.
+/// A routed run cannot put another file in its place (#696).
+#[test]
+fn own_path_routed_library_link_to_device() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "lib-same-device");
+    out.lacks("libdevice.dylib)=");
+    out.refused(&format!(
+        "cannot load library {}: the host has a device, a pipe or a socket there",
+        own::installed("link/libdevice.dylib")
+    ));
+}

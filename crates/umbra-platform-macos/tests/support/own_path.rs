@@ -498,7 +498,7 @@ pub fn outside(routed: bool, change: fn(&Path)) -> Out {
 }
 
 /// A program one of whose initializers waits for a line. Without the line it never
-/// finishes, and the run has to end by itself. `launched` is the run's own program, and
+/// finishes, and the run has to end by itself: no limit here stands in for that. `launched` is the run's own program, and
 /// otherwise a program of the run starts it.
 #[allow(dead_code)]
 pub fn initializer(routed: bool, launched: bool, line: bool) -> Out {
@@ -509,12 +509,7 @@ pub fn initializer(routed: bool, launched: bool, line: bool) -> Out {
     } else {
         (plain.join("app"), "early-stay")
     };
-    // A run that does not end by itself is ended here, and then has no refusal to show.
-    let ours = place.supervised(&installs().join("ws"), &program);
-    let mut run = Command::new("/usr/bin/perl");
-    run.args(["-e", "alarm shift; exec @ARGV", "60"]);
-    run.arg(ours.get_program()).args(ours.get_args());
-    place.environment(&mut run);
+    let mut run = place.supervised(&installs().join("ws"), &program);
     run.arg(case)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -528,9 +523,8 @@ pub fn initializer(routed: bool, launched: bool, line: bool) -> Out {
             break;
         }
     }
-    if line {
-        input.write_all(b"go\n").unwrap();
-    }
+    // A program that has ended takes no line. Its output, below, says why.
+    let sent = !line || input.write_all(b"go\n").is_ok();
     let (mut rest, mut errors) = (vec![], vec![]);
     out.read_to_end(&mut rest).unwrap();
     child
@@ -547,6 +541,13 @@ pub fn initializer(routed: bool, launched: bool, line: bool) -> Out {
         text.contains("in an initializer\n"),
         &format!(
             "the initializer began\n{text}{}",
+            String::from_utf8_lossy(&errors)
+        ),
+    );
+    ready(
+        sent,
+        &format!(
+            "the initializer took its line\n{text}{}",
             String::from_utf8_lossy(&errors)
         ),
     );

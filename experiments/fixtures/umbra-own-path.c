@@ -14,7 +14,10 @@
 #include <fcntl.h>
 #include <libproc.h>
 #include <limits.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <mach-o/dyld_images.h>
+#include <mach-o/getsect.h>
 #include <mach-o/loader.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -145,6 +148,20 @@ static void library(const char *name) {
     DO(int, g, proc_regionfilename(getpid(), (uint64_t)(uintptr_t)f, b, sizeof b));
     SAY("library answers %s from %s", f ? f() : "-", info.dli_fname);
     SAY("proc_regionfilename(library)=%d errno=%d %s", g, g_e, g > 0 ? b : "-");
+}
+// A system call made at a place in the loader's own code, as the loader makes it there.
+long at_loader(const uint32_t *place, long number, long a, long b, long c);
+__asm__(".text\n.p2align 2\n.globl _at_loader\n_at_loader:\n mov x9, x0\n mov x16, x1\n mov x0, x2\n mov x1, x3\n mov x2, x4\n br x9\n");
+// The place where the loader calls open: the instruction after `mov x16, #5`. It is a call, or the stop that Umbra put there.
+static const uint32_t *loader_open(void) {
+    struct task_dyld_info info;
+    mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&info, &count)) return 0;
+    const struct dyld_all_image_infos *all = (void *)(uintptr_t)info.all_image_info_addr;
+    unsigned long size = 0;
+    const uint32_t *code = (void *)getsectiondata((const struct mach_header_64 *)all->dyldImageLoadAddress, "__TEXT", "__text", &size);
+    for (size_t i = 1; code && i < size / 4; i++) if (code[i - 1] == 0xd28000b0 && code[i] >> 24 == 0xd4) return code + i;
+    return 0;
 }
 static int start(const char *program, char *const argv[], pid_t *pid) {
     int rc = posix_spawn(pid, program, 0, 0, argv, environ);
@@ -451,9 +468,9 @@ int main(int argc, char **argv) {
         snprintf(p, sizeof p, "%s/../share/data.txt", dir);
         show(p);
         list();
-    } else if (!strncmp(c, "lib-", 4) && (strstr(c, "-system") || strstr(c, "-alias") || strstr(c, "-folder"))) {  // a link to a library of the system, to one of the workspace, or to its folder
+    } else if (!strncmp(c, "lib-", 4) && (strstr(c, "-system") || strstr(c, "-alias") || strstr(c, "-folder") || strstr(c, "-device"))) {  // a link to a library of the system, to one of the workspace, to its folder, or to a device
         strcpy(home, TOP "/link");
-        const char *name = strstr(c, "-alias") ? "libalias.dylib" : strstr(c, "-folder") ? "folder" : "libsystem.dylib";
+        const char *name = strstr(c, "-alias") ? "libalias.dylib" : strstr(c, "-folder") ? "folder" : strstr(c, "-device") ? "libdevice.dylib" : "libsystem.dylib";
         snprintf(p, sizeof p, "%s/%s", home, name);
         if (!strncmp(c, "lib-gone", 8) || !strncmp(c, "lib-changed", 11)) { DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat(link)=%d errno=%d", u, u_e); must(!u); }
         if (!strncmp(c, "lib-changed", 11)) must(put(name, "../ws/pkg/libalt.dylib", 0));
@@ -462,15 +479,39 @@ int main(int argc, char **argv) {
         library(p);
     } else if (!strncmp(c, "lib-", 4) && strcmp(c, "lib-search")) {  // a library the run changed, added or removed: lib-<change>-<form>
         const char *form = strrchr(c, '-') + 1;
-        const char *file = !strcmp(form, "loader") ? "libloader.dylib" : !strcmp(form, "rpath") ? "librpath.dylib" : "libsib.dylib";
+        const char *file = !strcmp(form, "loader") ? "libloader.dylib" : !strcmp(form, "rpath") ? "librpath.dylib" : !strcmp(form, "below") ? "sub/libsib.dylib" : "libsib.dylib";
         if (!strncmp(c, "lib-new", 7)) { file = "libnew.dylib"; must(put(file, "libalt.dylib", 0)); }
         else if (!strncmp(c, "lib-gone", 8)) { snprintf(p, sizeof p, "%s/%s", home, file); DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat(%s)=%d errno=%d", file, u, u_e); must(!u); }
         else if (!strncmp(c, "lib-changed", 11)) must(put(file, "libalt.dylib", 0));
+        else if (!strncmp(c, "lib-replaced", 12)) {  // a folder of the run has the library's name
+            snprintf(p, sizeof p, "%s/%s", home, file);
+            DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat(%s)=%d errno=%d", file, u, u_e); must(!u);
+            DO(int, m, mkdir(p, 0755)); SAY("mkdir(%s)=%d errno=%d", file, m, m_e); must(!m);
+        }
         // "dots" and "data" are names that begin with a system folder and lead to the same file.
         const char *before = !strcmp(form, "dots") ? "/usr/lib/../.." : !strcmp(form, "data") ? "/System/Volumes/Data" : "";
         snprintf(p, sizeof p, "%s%s/%s", before, !strcmp(form, "loader") ? "@loader_path" : !strcmp(form, "rpath") ? "@rpath" : !strcmp(form, "full") || *before ? dir : "@executable_path", file);
         if (!strcmp(form, "cwd")) { DO(int, k, chdir(dir)); SAY("chdir=%d errno=%d", k, k_e); strcpy(p, file); }
+        if (!strcmp(form, "below")) {  // the folder above has another library with this name
+            snprintf(p, sizeof p, "%s/sub", dir);
+            DO(int, k, chdir(p)); SAY("chdir=%d errno=%d", k, k_e); strcpy(p, "./libsib.dylib");
+        }
         library(p);
+    } else if (!strncmp(c, "loader-", 7)) {  // the loader opens a library by its name in a folder that it opened before
+        // It is made to do so at its own call. The working folder has an unchanged library with the same name.
+        const uint32_t *place = loader_open();
+        if (!place) { SAY("precondition not met: the loader has no call of open"); return 95; }
+        must(put("libsib.dylib", "libalt.dylib", 0));
+        snprintf(p, sizeof p, "%s/sub", home);
+        DO(int, k, chdir(p)); SAY("chdir=%d errno=%d", k, k_e);
+        long below = at_loader(place, 5, (long)p, O_RDONLY, 0), above = at_loader(place, 5, (long)home, O_RDONLY, 0);
+        SAY("folders open=%d", below > 2 && above > 2);
+        if (below <= 2 || above <= 2) return 95;
+        if (!strcmp(c, "loader-nofolder")) { close(99); above = 99; }
+        long same = at_loader(place, 463, below, (long)"libsib.dylib", O_RDONLY);
+        SAY("unchanged library opens=%d", same > 2);
+        long other = at_loader(place, 463, above, (long)"libsib.dylib", O_RDONLY);
+        SAY("the other library opens=%d", other > 2);
     } else if (!strncmp(c, "start-", 6)) {  // a library the run changed, needed before main: start-<change>-<form>
         const char *form = strrchr(c, '-') + 1;
         char lib[64], prog[64];
