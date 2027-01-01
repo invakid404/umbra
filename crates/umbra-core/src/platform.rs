@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Architecture, ProcessHandle, TaskId};
+use crate::{Architecture, BytePath, ObjectId, ProcessHandle, TaskId};
 
 /// Qualified runtime support reported by a platform provider.
 ///
@@ -46,4 +46,18 @@ pub enum TerminationPolicy {
     },
     /// Forcibly terminate the complete tree without an orderly-exit grace period.
     Immediate,
+}
+
+/// A local file that programs map: an unchanged base file, or the run's view of a
+/// changed one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappedFile {
+    /// Absolute name, never a store path.
+    pub path: BytePath,
+    /// The identity the open handle must have. A view has none to compare.
+    pub object: Option<ObjectId>,
+    /// Open for reading.
+    pub read: bool,
+    /// Open for writing.
+    pub write: bool,
 }

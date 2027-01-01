@@ -361,6 +361,29 @@ jobs:
           for case_name in counts_child_stats answers replaced removed repeated_file list_error cursor repeated_link view local_interposition changes; do
             check_case umbra-overlay "engine::tests::routed_refill_$case_name"
           done
+      - name: Check mapped routed files
+        if: runner.os == 'macOS'
+        run: |
+          set -eo pipefail
+          check_all() {
+            local package=$1 module=$2 log="$RUNNER_TEMP/mapped-$1-${2//:/-}.log" name
+            shift 2
+            cargo test -p "$package" --lib "$module::mapped_" 2>&1 | tee "$log"
+            for name in "$@"; do
+              grep -Fxq "test $module::mapped_$name ... ok" "$log"
+            done
+            grep -q "^test result: ok\. $# passed; 0 failed; 0 ignored;" "$log"
+          }
+          check_all umbra-overlay engine::tests::views cut_off finish_managed_and_repeated \
+            finish_unmanaged first_change_reads_the_view list_before_loan list_log_full \
+            list_not_flushed msync_pieces script_marker settle_fails sync_failures view_update_fails
+          check_all umbra-overlay engine::tests prepare_open_source prepare_rename_destination \
+            prepare_rename_source
+          check_all umbra-platform-macos native::mapping::tests block_then_replace identity \
+            move_late place_forms shown_parts size_limit view_is_corrected
+          check_all umbra-platform-macos native::teardown_tests window_owner_only
+          check_all umbra-core journal::tests stores_field_missing_refuses_to_decode
+          check_all umbra-journal-file tests stores_are_reported_until_settled
       - name: Test workspace
         run: cargo test --workspace --all-targets
       - name: ordinary-build-free-of-trace
@@ -2239,11 +2262,11 @@ jobs:
               truncating_open unaligned_private unaligned_shared unmap_then_write write_only \
               zero_private zero_shared; do
             grep -Fq "test routed_mapping::routed_mapping_${case} ... " "$proof"
-            grep -Fxq "routed: mapping_${case} verified" "$proof"
+            test "$(grep -Fxc "routed: mapping_${case} verified" "$proof")" -eq 1
           done
           for case in lower_private lower_shared past_end; do
             grep -Fq "test routed_mapping::routed_mapping_${case} ... " "$proof"
-            grep -Fxq "routed: mapping_${case} stops at #684" "$proof"
+            test "$(grep -Fxc "routed: mapping_${case} stops at #684" "$proof")" -eq 1
           done
           grep -Fq 'test routed_dev_missing_parent ... ' "$proof"
           grep -Fxq 'routed: dev_missing_parent verified' "$proof"

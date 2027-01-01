@@ -1149,7 +1149,10 @@ impl Supervisor {
                             | umbra_platform::INTERPOSE_SEEK
                             | umbra_platform::INTERPOSE_PREAD
                             | umbra_platform::INTERPOSE_GETPATH
-                            | umbra_platform::INTERPOSE_REFUSE_MAP
+                            | umbra_platform::INTERPOSE_PLACE_MAP
+                            | umbra_platform::INTERPOSE_LEND_MAP
+                            | umbra_platform::INTERPOSE_END_MAP
+                            | umbra_platform::INTERPOSE_SYNC_MAP
                             | umbra_platform::INTERPOSE_DUP
                             | umbra_platform::INTERPOSE_DUP2
                             | umbra_platform::INTERPOSE_PWRITE
@@ -1357,42 +1360,16 @@ impl Supervisor {
                 self.namespace.descriptor_alias_changed();
                 return self.descriptor_success(thread, &mut registers, target.0 as u64);
             }
-            if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_REFUSE_MAP) {
-                let fd = umbra_core::TracedFd(raw as i32);
-                let Some(state) = self.process(task)?.context.fds.get(&fd).cloned() else {
-                    return self.deny_to_tracee(thread, &mut registers, umbra_core::Errno(9));
-                };
-                // Darwin MAP_SHARED and PROT_READ are both 1; PROT_WRITE is 2.
-                let mode = darwin_word(&registers, 2).unwrap();
-                let (flags, prot) = (mode >> 32, mode as u32);
-                if flags & 1 != 0 && prot & 2 == 0 {
-                    let offset = darwin_word(&registers, 3).unwrap();
-                    let length = darwin_word(&registers, 4).unwrap();
-                    let size = self
-                        .namespace
-                        .register_host_mapping(&state, (flags, prot) == (1, 1), offset, length)
-                        .map_err(|refusal| self.name_pending_pair(refusal, task, &registers))?;
-                    let path = state.logical_path.ok_or_else(|| {
-                        error(ErrorKind::InvalidState, "mmap", "missing mapped path")
-                    })?;
-                    let addr = self.platform.control.map_host(
-                        task,
-                        umbra_platform::HostMapping {
-                            path,
-                            object: state.object,
-                            offset,
-                            length,
-                            size,
-                        },
-                    )?;
-                    return self.descriptor_success(thread, &mut registers, addr);
-                }
-                let reason = match (flags & 1, prot & 2) {
-                    (1, 2) => "shared writable mapping of routed file",
-                    (0, 2) => "writable mapping of routed file",
-                    _ => "invalid routed mapping request",
-                };
-                return Err(error(ErrorKind::UnsupportedCapability, "mmap", reason));
+            if matches!(
+                darwin_word(&registers, 0),
+                Some(
+                    umbra_platform::INTERPOSE_LEND_MAP
+                        | umbra_platform::INTERPOSE_PLACE_MAP
+                        | umbra_platform::INTERPOSE_SYNC_MAP
+                        | umbra_platform::INTERPOSE_END_MAP
+                )
+            ) {
+                return self.map_routed(thread, task, umbra_core::TracedFd(raw as i32), registers);
             }
             if darwin_word(&registers, 0) == Some(umbra_platform::INTERPOSE_GETPATH) {
                 let fd = umbra_core::TracedFd(raw as i32);
@@ -1999,7 +1976,19 @@ impl Supervisor {
         if let FsOp::Open { path, .. } = &operation {
             umbra_overlay::descriptor_mark(&format!("open-path {:?}", path.as_bytes()));
         }
-        let action = match self.namespace.resolve(&context, &operation) {
+        let mut resolved = self.namespace.resolve(&context, &operation);
+        // The first change of a file whose unchanged host bytes programs map. They all show
+        // the run's own copy before the change, and then the call is resolved again.
+        while resolved.is_err() {
+            let Some((host, view)) = self.namespace.mapping_to_move()? else {
+                break;
+            };
+            let request = umbra_platform::MapRequest::Move { host, view };
+            self.platform.control.map_host(task, request)?;
+            self.namespace.mapping_moved()?;
+            resolved = self.namespace.resolve(&context, &operation);
+        }
+        let action = match resolved {
             Ok(action) => action,
             // **A routed operation must never be resumed.** The fallback below
             // resumes the tracee's own syscall; for a routed operation that
@@ -3081,6 +3070,107 @@ impl Supervisor {
         )?;
         self.platform.control.set_registers(thread, registers)?;
         self.resume_thread(thread)
+    }
+
+    /// One step of a program's `mmap` or `msync` of a routed file.
+    ///
+    /// The kernel answers the call itself, on a local file that Umbra lends. From the loan
+    /// to the report the platform runs only this thread of the program.
+    fn map_routed(
+        &mut self,
+        thread: ThreadId,
+        task: TaskId,
+        fd: umbra_core::TracedFd,
+        mut registers: umbra_core::RegisterSet,
+    ) -> Result<()> {
+        use umbra_platform::MapRequest;
+        let word = |at| darwin_word(&registers, at).unwrap_or(0);
+        let (call, second, third) = (word(0), word(2), word(3));
+        match call {
+            umbra_platform::INTERPOSE_SYNC_MAP => {
+                let files = self.namespace.mapped_views()?;
+                let request = MapRequest::Shown {
+                    thread,
+                    files: files.clone(),
+                    address: second,
+                    length: third,
+                };
+                let shown = self.platform.control.map_host(task, request)?;
+                let mut ranges = Vec::new();
+                for range in shown.as_chunks::<3>().0 {
+                    let file = files.get(range[0] as usize).ok_or_else(|| {
+                        error(ErrorKind::ProtocolMismatch, "msync", "unknown mapped file")
+                    })?;
+                    ranges.push((file.clone(), range[1], range[2]));
+                }
+                self.syncs.insert(thread, ranges);
+                self.descriptor_success(thread, &mut registers, 0)
+            }
+            umbra_platform::INTERPOSE_END_MAP => {
+                self.platform.control.map_host(task, MapRequest::End)?;
+                let ranges = self.syncs.remove(&thread).unwrap_or_default();
+                if second == 1 {
+                    if let Some(errno) = self.namespace.sync_mapped(&ranges)? {
+                        return self.deny_to_tracee(thread, &mut registers, errno);
+                    }
+                }
+                self.descriptor_success(thread, &mut registers, 0)
+            }
+            _ => {
+                let mut bytes = [0u8; 40];
+                self.platform
+                    .control
+                    .read_memory(task, second, &mut bytes)?;
+                let mut form = [0u64; 5];
+                for (word, bytes) in form.iter_mut().zip(bytes.as_chunks::<8>().0) {
+                    *word = u64::from_le_bytes(*bytes);
+                }
+                // Darwin MAP_SHARED and PROT_READ are both 1, MAP_PRIVATE is 2.
+                let (rights, flags) = (form[2], form[3]);
+                let context = self.process(task)?.context.clone();
+                let lent = self
+                    .namespace
+                    .lend_mapping(&context, fd, flags & 1 != 0)
+                    .map_err(|refusal| self.name_pending_pair(refusal, task, &registers))?;
+                let file = match lent {
+                    Err(errno) => return self.deny_to_tracee(thread, &mut registers, errno),
+                    Ok(umbra_overlay::Lent::File(file)) => file,
+                    Ok(umbra_overlay::Lent::NoRoom { empty, reason }) => {
+                        // A call the kernel refuses needs no copy.
+                        let check = MapRequest::Check { file: empty, form };
+                        let answer = self.platform.control.map_host(task, check)?;
+                        let errno = answer.first().copied().unwrap_or(0);
+                        if errno != 0 {
+                            let errno = umbra_core::Errno(errno as i32);
+                            return self.deny_to_tracee(thread, &mut registers, errno);
+                        }
+                        if call == umbra_platform::INTERPOSE_LEND_MAP && (rights, flags) == (1, 2) {
+                            return self.descriptor_success(thread, &mut registers, 0);
+                        }
+                        return Err(reason);
+                    }
+                };
+                if call == umbra_platform::INTERPOSE_LEND_MAP {
+                    let lend = MapRequest::Lend { thread, file };
+                    let name = self.platform.control.map_host(task, lend)?;
+                    let name = name.first().copied().unwrap_or(0);
+                    return self.descriptor_success(thread, &mut registers, name);
+                }
+                let place = MapRequest::Place { file, form };
+                match self.platform.control.map_host(task, place)?[..] {
+                    [0, address] => self.descriptor_success(thread, &mut registers, address),
+                    [errno] => {
+                        let errno = umbra_core::Errno(errno as i32);
+                        self.deny_to_tracee(thread, &mut registers, errno)
+                    }
+                    _ => Err(error(
+                        ErrorKind::ProtocolMismatch,
+                        "mmap",
+                        "invalid answer to a mapping",
+                    )),
+                }
+            }
+        }
     }
 
     fn descriptor_success(

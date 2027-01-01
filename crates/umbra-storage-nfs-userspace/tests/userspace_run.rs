@@ -10275,9 +10275,11 @@ fn slate_c10_10_fork_helper_refusal() {
     // match 34d5cb51.
     // A sigwait that begins alone is in the resume path and the stop handling. All three still
     // match 34d5cb51.
+    // For #613, the loan of a file to map is in the resume path, map_host and attach_child, and
+    // the text of a fatal stop names a memory fault. All three match e94879ce byte for byte.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("9d82db7fde89670b9239a4bcb6c1be1c09419b26c2f23bd6bfabc2bf680c09c8"),
+        Some("553a27f83616a700667a667126053d9a94be5424a73ddb22d372f6110c934893"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.

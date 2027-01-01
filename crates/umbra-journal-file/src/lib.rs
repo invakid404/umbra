@@ -35,8 +35,8 @@ use std::path::{Path, PathBuf};
 use umbra_core::{
     Checkpoint, CheckpointId, DurableSequence, ErrorKind, JournalAccess, JournalLifecycle,
     JournalOpenRequest, JournalPayload, JournalPendingOperation, JournalRecord,
-    JournalTailRecovery, JournalWriterAuthority, LeaseEpoch, RecoveryState, Result, RunId,
-    Sequence, UmbraError,
+    JournalTailRecovery, JournalWriterAuthority, LeaseEpoch, MappedStores, RecoveryState, Result,
+    RunId, Sequence, UmbraError,
 };
 use umbra_journal::Journal;
 
@@ -322,6 +322,7 @@ impl Journal for FileJournal {
             BTreeMap::new();
         // Latched by the replay below, never cleared. See `apply_recovery`.
         let mut recovery_required = false;
+        let mut mapped_stores = Vec::new();
         let mut custody = None;
         let mut custody_sequence = None;
         let mut tail = JournalTailRecovery::Intact;
@@ -380,7 +381,12 @@ impl Journal for FileJournal {
                             )?);
                             custody_sequence = Some(frame.record.sequence);
                         }
-                        apply_recovery(&mut pending, &mut recovery_required, &frame.record);
+                        apply_recovery(
+                            &mut pending,
+                            &mut recovery_required,
+                            &mut mapped_stores,
+                            &frame.record,
+                        );
                     }
                 }
             }
@@ -448,6 +454,7 @@ impl Journal for FileJournal {
         }));
 
         let clean = recovery_is_clean(&pending, recovery_required, &tail)
+            && mapped_stores.is_empty()
             && !custody.as_ref().is_some_and(|state| state.recovery_only());
         Ok(RecoveryState {
             custody,
@@ -463,6 +470,7 @@ impl Journal for FileJournal {
             // inferred from it. See the field, and `apply_recovery` for why no
             // amount of looking at `pending` could reconstruct this.
             recovery_required,
+            mapped_stores,
             // Anything left prepared-but-uncommitted needs reconciliation by the
             // namespace owner before this run can be called clean.
             clean,
@@ -767,6 +775,7 @@ fn read_checkpoint(directory: &Path) -> Result<Option<Checkpoint>> {
 fn apply_recovery(
     pending: &mut BTreeMap<umbra_core::OperationId, JournalPendingOperation>,
     recovery_required: &mut bool,
+    mapped_stores: &mut Vec<MappedStores>,
     record: &JournalRecord,
 ) {
     match &record.payload {
@@ -793,6 +802,10 @@ fn apply_recovery(
         JournalPayload::Lifecycle(JournalLifecycle::RecoveryRequired) => {
             *recovery_required = true;
         }
+        JournalPayload::Lifecycle(JournalLifecycle::MappedStoresOpen { file }) => match file {
+            Some(file) => mapped_stores.push(file.clone()),
+            None => mapped_stores.clear(),
+        },
         JournalPayload::Lifecycle(_) | JournalPayload::Custody(_) => {}
     }
 }
@@ -1688,6 +1701,44 @@ mod tests {
         assert!(state.pending.is_empty());
         assert!(state.recovery_required, "the latch is never cleared");
         assert!(!state.clean);
+    }
+
+    /// Every file named since the last settling record is reported, in order, and such a
+    /// run is not clean. A settled one is.
+    #[test]
+    fn mapped_stores_are_reported_until_settled() {
+        let file = |name: &str| MappedStores {
+            object: ObjectId(uuid_v4()),
+            name: BytePath::new(format!("/{name}").into_bytes()).unwrap(),
+            view: BytePath::new(format!("/views/{name}").into_bytes()).unwrap(),
+        };
+        let (a, b, c) = (file("a"), file("b"), file("c"));
+        let steps = [
+            (vec![Some(&a)], vec![&a]),
+            (vec![Some(&a), Some(&b)], vec![&a, &b]),
+            (vec![Some(&a), Some(&b), None], vec![]),
+            (vec![Some(&a), None, Some(&b), Some(&c)], vec![&b, &c]),
+        ];
+        for (index, (records, expected)) in steps.into_iter().enumerate() {
+            let scratch = scratch(&format!("mapped-{index}"));
+            let run_id = RunId(uuid_v4());
+            let mut journal = FileJournal::new();
+            journal.open(&request(scratch.path(), run_id, 1)).unwrap();
+            let last = Sequence(records.len() as u64);
+            for file in records {
+                let file = file.cloned();
+                let lifecycle = JournalLifecycle::MappedStoresOpen { file };
+                let payload = JournalPayload::Lifecycle(lifecycle);
+                let id = OperationId(uuid_v4());
+                journal.append(&record(1, id, payload)).unwrap();
+            }
+            journal.flush(last).unwrap();
+            journal.close().unwrap();
+            let mut journal = FileJournal::new();
+            let state = journal.open(&request(scratch.path(), run_id, 2)).unwrap();
+            assert_eq!(state.mapped_stores.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(state.clean, expected.is_empty(), "step {index}");
+        }
     }
 
     fn uuid_v4() -> uuid::Uuid {

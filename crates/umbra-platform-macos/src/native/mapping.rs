@@ -1,115 +1,799 @@
-//! Share a read-only file view without publishing a native descriptor in the child.
+//! Map routed files into programs: lend a local file for the program's own `mmap`, and
+//! move live mappings of a file to the run's view of it.
 use super::*;
-use mach2::vm::{mach_vm_deallocate, mach_vm_remap};
-use mach2::vm_inherit::VM_INHERIT_SHARE;
-use mach2::vm_prot::{VM_PROT_READ, VM_PROT_WRITE};
-use mach2::vm_statistics::VM_FLAGS_ANYWHERE;
+use mach2::boolean::boolean_t;
+use mach2::vm::{mach_vm_protect, mach_vm_region_recurse, mach_vm_remap};
+use mach2::vm_inherit::{VM_INHERIT_COPY, VM_INHERIT_SHARE};
+use mach2::vm_region::vm_region_submap_info_64;
+use mach2::vm_statistics::{VM_FLAGS_ANYWHERE, VM_FLAGS_FIXED, VM_FLAGS_OVERWRITE};
 use std::fs::File;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use umbra_platform::HostMapping;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use umbra_core::MappedFile;
 
-fn checked_file(view: &HostMapping) -> Result<File> {
-    // SAFETY: sysconf takes a scalar selector, no pointers.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page <= 0
-        || !view.offset.is_multiple_of(page as u64)
-        || view.length == 0
-        || view.offset >= view.size
-        || view.length > view.size - view.offset
-        || view.size > i64::MAX as u64
-        || !view.path.as_bytes().starts_with(b"/")
-    {
-        return Err(unsupported("unsupported shared mapping request"));
-    }
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(OsStr::from_bytes(view.path.as_bytes()))
-        .map_err(|e| error("mmap host open", e))?;
-    // Compare the open handle, not a second lookup of the name. The supervisor
-    // encodes the host device and inode in that order, both big endian.
-    let meta = file.metadata().map_err(|e| error("mmap host stat", e))?;
-    let identity = (u128::from(meta.dev()) << 64) | u128::from(meta.ino());
-    if !meta.is_file() || meta.len() != view.size || view.object.0.as_u128() != identity {
-        return Err(unsupported("shared mapping binding changed"));
-    }
-    Ok(file)
+/// The largest file that is moved. Comparing it takes about 0.3 s of the hold.
+const MOVE_BYTES: u64 = 4 << 30;
+/// How long the programs of a run may be held for one move.
+const MOVE_TIME: Duration = Duration::from_secs(5);
+/// The bytes compared, copied or corrected at once.
+const PIECE: usize = 1 << 20;
+
+/// A file whose mappings were moved, and the view they show now.
+pub(super) struct Moved {
+    host: File,
+    view: File,
 }
 
-pub(super) fn place(task: &Task, view: HostMapping) -> Result<u64> {
-    let file = checked_file(&view)?;
-    let length = view.length as usize;
-    let (mut address, mut current, mut maximum) = (0, 0, 0);
-    // SAFETY: the checked descriptor stays live across mmap. The source range
-    // is ours until munmap. The stopped target's task right is held throughout;
-    // ANYWHERE allocates a fresh range and copy=false shares the file object.
-    unsafe {
-        let source = libc::mmap(
-            std::ptr::null_mut(),
-            length,
-            libc::PROT_READ,
-            libc::MAP_SHARED,
-            file.as_raw_fd(),
-            view.offset as i64,
-        );
-        if source == libc::MAP_FAILED {
-            return Err(error("mmap host", std::io::Error::last_os_error()));
+/// One range of a program.
+#[derive(Clone, Copy)]
+struct Range {
+    at: u64,
+    size: u64,
+    offset: u64,
+    rights: i32,
+    most: i32,
+    /// The kernel's number for the memory behind it. Every shared mapping of one open
+    /// file has the same one; a private mapping has its own.
+    object: u64,
+}
+
+/// A mapping in Umbra's own process.
+struct Own(*mut libc::c_void, usize);
+impl Own {
+    fn new(file: &File, len: usize, rights: i32, flags: i32, offset: i64) -> std::io::Result<Self> {
+        // SAFETY: a new range at an address the kernel picks, from a live descriptor.
+        let at = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                rights,
+                flags,
+                file.as_raw_fd(),
+                offset,
+            )
+        };
+        if at == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
         }
-        let result = mach_vm_remap(
-            task.0,
-            &mut address,
-            view.length,
-            0,
-            VM_FLAGS_ANYWHERE,
-            mach_task_self(),
-            source as u64,
-            0,
-            &mut current,
-            &mut maximum,
-            VM_INHERIT_SHARE,
-        );
-        let released = libc::munmap(source, length);
-        mach(result, "share host mapping")?;
-        if released != 0 || current != VM_PROT_READ || maximum & VM_PROT_WRITE != 0 {
-            mach(
-                mach_vm_deallocate(task.0, address, view.length),
-                "discard host mapping",
-            )?;
-            return Err(unsupported("shared mapping cleanup or protection failed"));
+        Ok(Self(at, len))
+    }
+}
+impl Drop for Own {
+    fn drop(&mut self) {
+        // SAFETY: the range this value mapped, used by nothing after it.
+        unsafe { libc::munmap(self.0, self.1) };
+    }
+}
+
+fn open(file: &MappedFile) -> Result<File> {
+    if !file.path.as_bytes().starts_with(b"/") {
+        return Err(unsupported("mmap: the file has no absolute name"));
+    }
+    let opened = File::options()
+        .read(file.read)
+        .write(file.write)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(OsStr::from_bytes(file.path.as_bytes()))
+        .map_err(|e| error("mmap open", e))?;
+    if let Some(object) = file.object {
+        // Compare the open handle, not a second lookup of the name. The supervisor
+        // encodes the host device and inode in that order, both big endian.
+        let meta = opened.metadata().map_err(|e| error("mmap stat", e))?;
+        let identity = (u128::from(meta.dev()) << 64) | u128::from(meta.ino());
+        if !meta.is_file() || object.0.as_u128() != identity {
+            return Err(unsupported("shared mapping binding changed"));
         }
     }
-    Ok(address)
+    Ok(opened)
+}
+
+/// The first range at or after `at`, or `None` after the last one.
+fn range(task: u32, at: u64) -> Result<Option<Range>> {
+    let (mut at, mut size, mut depth) = (at, 0, 0);
+    let mut info = vm_region_submap_info_64::default();
+    let mut count = vm_region_submap_info_64::count();
+    // SAFETY: writable places of the sizes given; the task right is held by the caller.
+    let code = unsafe {
+        mach_vm_region_recurse(
+            task,
+            &mut at,
+            &mut size,
+            &mut depth,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    if code == mach2::kern_return::KERN_INVALID_ADDRESS {
+        return Ok(None);
+    }
+    mach(code, "mmap: list ranges")?;
+    Ok(Some(Range {
+        at,
+        size,
+        offset: info.offset,
+        rights: info.protection,
+        most: info.max_protection,
+        // A shared system region holds no mapping of a lent file.
+        object: if info.is_submap != 0 {
+            0
+        } else {
+            info.object_id_full
+        },
+    }))
+}
+
+/// The ranges between two addresses that show the memory `object`.
+fn ranges(task: u32, object: u64, from: u64, end: u64) -> Result<Vec<Range>> {
+    let (mut at, mut found) = (from, Vec::new());
+    while let Some(next) = range(task, at)?.filter(|r| r.at < end) {
+        if next.object == object {
+            found.push(next);
+        }
+        at = next.at + next.size;
+    }
+    Ok(found)
+}
+
+/// Umbra's own shared mapping of a file, and the kernel's number for its memory. The
+/// number stays the file's while the mapping lives. It loads nothing, so an empty file
+/// has one too.
+fn object(file: &File) -> Result<(Own, u64)> {
+    let own = Own::new(file, 1, libc::PROT_READ, libc::MAP_SHARED, 0)
+        .map_err(|e| error("mmap: identify file", e))?;
+    // SAFETY: the call returns this process's own task right.
+    let found = range(unsafe { mach_task_self() }, own.0 as u64)?
+        .filter(|r| r.at == own.0 as u64 && r.object != 0)
+        .ok_or_else(|| unsupported("mmap: the kernel names no memory for the file"))?;
+    Ok((own, found.object))
+}
+
+/// Give the program a send right for the file, and return the right's name there.
+pub(super) fn lend(task: &Task, file: &MappedFile) -> Result<u64> {
+    unsafe extern "C" {
+        fn fileport_makeport(fd: i32, port: *mut u32) -> i32;
+    }
+    let file = open(file)?;
+    let mut port = 0;
+    // SAFETY: a live descriptor and a writable place for the port's name.
+    if unsafe { fileport_makeport(file.as_raw_fd(), &mut port) } != 0 {
+        return Err(error("mmap lend", std::io::Error::last_os_error()));
+    }
+    let mut name = 0x7a03;
+    // SAFETY: this process owns the right it copies, and drops its own copy once.
+    let code = unsafe {
+        let copy = mach2::message::MACH_MSG_TYPE_COPY_SEND;
+        let mut code = mach2::mach_port::mach_port_insert_right(task.0, name, port, copy);
+        // The program uses that name already.
+        while code == mach2::kern_return::KERN_NAME_EXISTS {
+            name += 0x100;
+            code = mach2::mach_port::mach_port_insert_right(task.0, name, port, copy);
+        }
+        mach2::mach_port::mach_port_deallocate(mach_task_self(), port);
+        code
+    };
+    mach(code, "mmap lend")?;
+    Ok(u64::from(name))
+}
+
+/// The parts of the files that the range shows.
+pub(super) fn shown(task: &Task, files: &[BytePath], at: u64, length: u64) -> Result<Vec<u64>> {
+    let end = at.saturating_add(length);
+    let mut found = Vec::new();
+    for (position, path) in files.iter().enumerate() {
+        let view = open(&MappedFile {
+            path: path.clone(),
+            object: None,
+            read: true,
+            write: false,
+        })?;
+        let (_own, object) = object(&view)?;
+        for r in ranges(task.0, object, at, end)? {
+            let (from, until) = (r.at.max(at), end.min(r.at + r.size));
+            let start = r.offset + (from - r.at);
+            found.extend([position as u64, start, start + (until - from)]);
+        }
+    }
+    Ok(found)
+}
+
+/// The errno `mmap` gives for these arguments, or 0. Only the address is not tried.
+pub(super) fn check(file: &MappedFile, form: [u64; 5]) -> Result<u64> {
+    let [to, length, rights, flags, offset] = form;
+    let (rights, flags) = (rights as i32, flags as i32);
+    // SAFETY: sysconf takes a scalar selector, no pointers.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    if flags & libc::MAP_FIXED != 0 && to % page != 0 {
+        return Ok(libc::EINVAL as u64);
+    }
+    let file = open(file)?;
+    let plain = flags & !libc::MAP_FIXED;
+    match Own::new(&file, length as usize, rights, plain, offset as i64) {
+        Ok(_) => Ok(0),
+        Err(e) => Ok(e.raw_os_error().unwrap_or(0) as u64),
+    }
+}
+
+/// `mmap` for a program that has no number for a descriptor: the same call here, then
+/// the range is shared into it. Answers an errno, or 0 and the address.
+pub(super) fn place(task: &Task, file: &MappedFile, form: [u64; 5]) -> Result<Vec<u64>> {
+    let [mut to, length, rights, flags, offset] = form;
+    let (rights, flags) = (rights as i32, flags as i32);
+    let (fixed, shared) = (flags & libc::MAP_FIXED != 0, flags & libc::MAP_SHARED != 0);
+    let refused = |what: &str| {
+        unsupported(format!(
+            "mmap of routed file: {what} with every descriptor below the hard limit in use: \
+             Umbra maps the file for the program then, and its own right to run code can differ"
+        ))
+    };
+    let code = rights & libc::PROT_EXEC != 0;
+    if code && shared {
+        return Err(refused("a shared executable mapping"));
+    }
+    // SAFETY: sysconf takes a scalar selector, no pointers.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    if fixed && to % page != 0 {
+        return Ok(vec![libc::EINVAL as u64]);
+    }
+    // The form with read rights gives an invalid executable one its errno. That holds
+    // for the flags below 0x1000 only.
+    if code && flags & !0xfff != 0 {
+        return Err(refused("a private executable mapping"));
+    }
+    let asked = if code {
+        (rights & !libc::PROT_EXEC) | libc::PROT_READ
+    } else {
+        rights
+    };
+    let file = open(file)?;
+    let plain = flags & !libc::MAP_FIXED;
+    let own = match Own::new(&file, length as usize, asked, plain, offset as i64) {
+        Ok(_) if code => return Err(refused("a private executable mapping")),
+        Ok(own) => own,
+        Err(e) => {
+            let errno = e.raw_os_error().unwrap_or(0);
+            if code && !matches!(errno, libc::EINVAL | libc::EACCES) {
+                return Err(refused("a private executable mapping"));
+            }
+            return Ok(vec![errno as u64]);
+        }
+    };
+    let inherit = if shared {
+        VM_INHERIT_SHARE
+    } else {
+        VM_INHERIT_COPY
+    };
+    let result = if fixed {
+        share(
+            task.0,
+            &mut to,
+            length,
+            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            &own,
+            inherit,
+        )
+    } else if to != 0 && share(task.0, &mut to, length, VM_FLAGS_FIXED, &own, inherit) == 0 {
+        0
+    } else {
+        share(task.0, &mut to, length, VM_FLAGS_ANYWHERE, &own, inherit)
+    };
+    // The errno `mmap` gives for the same answer of the kernel's map.
+    use mach2::kern_return::{KERN_INVALID_ADDRESS, KERN_NO_SPACE, KERN_PROTECTION_FAILURE};
+    match result {
+        0 => Ok(vec![0, to]),
+        KERN_INVALID_ADDRESS | KERN_NO_SPACE => Ok(vec![libc::ENOMEM as u64]),
+        KERN_PROTECTION_FAILURE => Ok(vec![libc::EACCES as u64]),
+        code => Err(error("mmap place", format!("Mach status {code}"))),
+    }
+}
+
+/// Share a range of this process into a program, with the same pages behind it.
+fn share(task: u32, to: &mut u64, size: u64, flags: i32, own: &Own, inherit: u32) -> i32 {
+    let (mut rights, mut most) = (0, 0);
+    // SAFETY: `own` is mapped for at least `size` bytes; the caller holds the task right.
+    unsafe {
+        mach_vm_remap(
+            task,
+            to,
+            size,
+            0,
+            flags,
+            mach_task_self(),
+            own.0 as u64,
+            0,
+            &mut rights,
+            &mut most,
+            inherit,
+        )
+    }
+}
+
+/// Every program of a run, held still. The holds end with this value on every path, and
+/// the kernel ends them if this process ends.
+struct Held(Vec<u32>);
+impl Held {
+    fn take(&mut self, task: u32) -> Result<()> {
+        let mut token = 0;
+        // SAFETY: a task right the backend owns, and a writable token.
+        let code = unsafe { mach2::task::task_suspend2(task, &mut token) };
+        if code != 0 && park::holds(task)?.is_none() {
+            // The process ended. Its mappings ended with it.
+            return Ok(());
+        }
+        mach(code, "mmap: hold a program")?;
+        self.0.push(token);
+        Ok(())
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        for &token in &self.0 {
+            // SAFETY: a hold this value took, ended once.
+            unsafe { mach2::task::task_resume2(token) };
+        }
+    }
+}
+
+/// Replace the listed ranges by the view. First all of them lose every right, the right to
+/// ask for access again included; then each one shows the view with its old rights. So
+/// wherever this stops, no two ranges show different files.
+fn replace(
+    list: &[(u32, Range)],
+    view: &File,
+    step: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut sources = Vec::new();
+    for (_, r) in list {
+        sources.push(
+            Own::new(
+                view,
+                r.size as usize,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                r.offset as i64,
+            )
+            .map_err(|e| error("mmap: map the view", e))?,
+        );
+    }
+    let protect = |task, r: &Range, most: bool, rights| {
+        // SAFETY: scalars only, on a task the caller holds.
+        let code = unsafe { mach_vm_protect(task, r.at, r.size, boolean_t::from(most), rights) };
+        mach(code, "mmap: change the rights of a moved range")
+    };
+    step("before the block")?;
+    for (task, r) in list {
+        protect(*task, r, true, 0)?;
+    }
+    step("after the block")?;
+    for (k, ((task, r), own)) in list.iter().zip(&sources).enumerate() {
+        let mut to = r.at;
+        let flags = VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE;
+        let code = share(*task, &mut to, r.size, flags, own, VM_INHERIT_SHARE);
+        mach(code, "mmap: replace a range by the view")?;
+        protect(*task, r, true, r.most)?;
+        protect(*task, r, false, r.rights)?;
+        step(&format!("after {} of {} ranges", k + 1, list.len()))?;
+    }
+    Ok(())
+}
+
+/// A child that stood at its gate during a move, or a program that was mapping the file
+/// then, still shows the old file. Its ranges follow before it runs.
+pub(super) fn follow(task: &Task, moved: &[Moved]) -> Result<()> {
+    for Moved { host, view } in moved {
+        let (_own, object) = object(host)?;
+        let list: Vec<_> = ranges(task.0, object, 0, u64::MAX)?
+            .into_iter()
+            .map(|r| (task.0, r))
+            .collect();
+        replace(&list, view, &mut |_| Ok(()))?;
+    }
+    Ok(())
+}
+
+fn size(file: &File) -> Result<u64> {
+    Ok(file.metadata().map_err(|e| error("mmap stat", e))?.len())
+}
+
+/// Writing the view failed, which ends the run. A full volume is named with its numbers,
+/// taken without the unfinished view.
+fn no_room(view: &Path, need: u64, failure: std::io::Error) -> UmbraError {
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let folder = view.parent().map(|p| cstr(p.as_os_str().as_bytes()));
+    if failure.raw_os_error() == Some(libc::ENOSPC) {
+        // The view may still be open, so removing it alone frees nothing.
+        let _ = File::options()
+            .write(true)
+            .open(view)
+            .and_then(|view| view.set_len(0));
+        let _ = std::fs::remove_file(view);
+        if let Some(Ok(folder)) = folder {
+            // SAFETY: a terminated name and a writable record.
+            if unsafe { libc::statfs(folder.as_ptr(), &mut stat) } == 0 {
+                let free = stat.f_bavail * u64::from(stat.f_bsize);
+                return unsupported(format!(
+                    "mmap of routed file: no room for Umbra's local copy: {need} bytes needed, {free} free"
+                ));
+            }
+        }
+    }
+    error("mmap: write the view", failure)
+}
+
+/// The slow part of a move, while every program runs: a copy of the file, and the file's
+/// pages in memory, so that the comparison under the hold is short.
+fn prepare(host: &File, view: &Path) -> Result<File> {
+    unsafe extern "C" {
+        fn fclonefileat(fd: i32, dir: i32, name: *const libc::c_char, flags: u32) -> i32;
+    }
+    let first = size(host)?;
+    fits(first)?;
+    let options = |new| {
+        let mut options = File::options();
+        options.read(true).write(true).create_new(new).mode(0o600);
+        options
+    };
+    let name = cstr(view.as_os_str().as_bytes())?;
+    // SAFETY: a live descriptor and a terminated name.
+    let cloned = unsafe { fclonefileat(host.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } == 0;
+    // A clone has the file's flags and mode, which can deny a write.
+    // SAFETY: a terminated name.
+    let ready = cloned
+        && unsafe { libc::chflags(name.as_ptr(), 0) } == 0
+        && std::fs::set_permissions(view, std::fs::Permissions::from_mode(0o600)).is_ok();
+    // Another volume, or a file system without clones: the comparison writes the copy.
+    if cloned && !ready {
+        std::fs::remove_file(view).map_err(|e| error("mmap: write the view", e))?;
+    }
+    let copy = options(!ready)
+        .open(view)
+        .map_err(|e| no_room(view, first, e))?;
+    let mut piece = vec![0; PIECE];
+    let mut at = 0;
+    loop {
+        let read = host
+            .read_at(&mut piece, at)
+            .map_err(|e| error("mmap: read the host file", e))?;
+        if read == 0 {
+            break;
+        }
+        if !ready {
+            copy.write_all_at(&piece[..read], at)
+                .map_err(|e| no_room(view, first, e))?;
+        }
+        at += read as u64;
+        // A file that grows meanwhile must not extend the work.
+        fits(at)?;
+    }
+    if first > 0 && !in_memory(host, first as usize)? && size(host)? == first {
+        return Err(unsupported(format!(
+            "first change of a mapped routed file of {first} bytes: its pages do not stay in \
+             memory, so Umbra cannot compare its copy in the time it may hold the programs"
+        )));
+    }
+    Ok(copy)
+}
+
+fn fits(size: u64) -> Result<()> {
+    if size <= MOVE_BYTES {
+        return Ok(());
+    }
+    Err(unsupported(format!(
+        "first change of a mapped routed file of {size} bytes: Umbra holds every program while \
+         it compares its copy, and at most {MOVE_BYTES} bytes fit that time"
+    )))
+}
+
+fn in_memory(file: &File, len: usize) -> Result<bool> {
+    let failed = |e| error("mmap: pages in memory", e);
+    let own = Own::new(file, len, libc::PROT_READ, libc::MAP_SHARED, 0).map_err(failed)?;
+    // SAFETY: sysconf takes a scalar selector, no pointers.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let mut pages: Vec<libc::c_char> = vec![0; len.div_ceil(page)];
+    // SAFETY: the range is mapped, and there is one byte for each of its pages.
+    if unsafe { libc::mincore(own.0, len, pages.as_mut_ptr()) } != 0 {
+        return Err(failed(std::io::Error::last_os_error()));
+    }
+    Ok(pages
+        .iter()
+        .all(|p| i32::from(*p) & libc::MINCORE_INCORE != 0))
+}
+
+/// Make the view equal to the file as it is now. The private mapping is that moment: later
+/// changes by other programs do not reach it.
+fn correct(host: &File, view: &File, path: &Path) -> Result<()> {
+    let len = size(host)?;
+    fits(len)?;
+    let failed = |e| error("mmap: compare the view", e);
+    let now = if len == 0 {
+        None
+    } else {
+        let flags = libc::MAP_PRIVATE;
+        Some(Own::new(host, len as usize, libc::PROT_READ, flags, 0).map_err(failed)?)
+    };
+    if size(host)? != len {
+        return Err(unsupported(
+            "first change of a mapped routed file: another program changed its size at that moment",
+        ));
+    }
+    view.set_len(len).map_err(|e| no_room(path, len, e))?;
+    let Some(now) = now else {
+        return Ok(());
+    };
+    // SAFETY: `len` bytes are mapped and nobody writes to this private range. The file had
+    // this size when it was mapped, and the private range keeps those pages.
+    let now = unsafe { std::slice::from_raw_parts(now.0.cast::<u8>(), now.1) };
+    let mut copy = vec![0; PIECE];
+    for (k, piece) in now.chunks(PIECE).enumerate() {
+        let (at, copy) = ((k * PIECE) as u64, &mut copy[..piece.len()]);
+        view.read_exact_at(copy, at).map_err(failed)?;
+        if copy != piece {
+            view.write_all_at(piece, at)
+                .map_err(|e| no_room(path, len, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// The first change of a file that programs map. `step` is asked between the parts; an
+/// error there, as from any part, ends the run.
+fn move_with(
+    tasks: &[Arc<Task>],
+    file: &MappedFile,
+    path: &BytePath,
+    step: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<Moved> {
+    let host = open(file)?;
+    let (_own, object) = object(&host)?;
+    let path = Path::new(OsStr::from_bytes(path.as_bytes()));
+    let view = prepare(&host, path)?;
+    step("before the hold")?;
+    let mut held = Held(Vec::new());
+    for task in tasks {
+        held.take(task.0)?;
+    }
+    step("under the hold")?;
+    correct(&host, &view, path)?;
+    step("after the copy")?;
+    let mut list = Vec::new();
+    for task in tasks {
+        if park::holds(task.0)?.is_some() {
+            let found = ranges(task.0, object, 0, u64::MAX)?;
+            list.extend(found.into_iter().map(|r| (task.0, r)));
+        }
+    }
+    replace(&list, &view, step)?;
+    drop(held);
+    Ok(Moved { host, view })
+}
+
+/// Move every mapping of `file` to the new view at `path`.
+pub(super) fn move_to(tasks: &[Arc<Task>], file: &MappedFile, path: &BytePath) -> Result<Moved> {
+    let mut start = None;
+    move_with(tasks, file, path, &mut |at| {
+        // The copy before the hold keeps nobody waiting but the caller.
+        let start = *start.get_or_insert_with(Instant::now);
+        if start.elapsed() > MOVE_TIME {
+            return Err(unsupported(format!(
+                "first change of a mapped routed file: not finished in {} seconds, stopped {at}",
+                MOVE_TIME.as_secs()
+            )));
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::ManuallyDrop;
+
+    const PAGE: u64 = 0x4000;
+
+    struct Files {
+        _dir: tempfile::TempDir,
+        host: PathBuf,
+        view: PathBuf,
+    }
+    fn files(bytes: &[u8]) -> Files {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, view) = (dir.path().join("host"), dir.path().join("view"));
+        std::fs::write(&host, bytes).unwrap();
+        Files {
+            _dir: dir,
+            host,
+            view,
+        }
+    }
+    fn mapped(path: &Path, write: bool) -> MappedFile {
+        MappedFile {
+            path: BytePath::new(path.as_os_str().as_bytes().to_vec()).unwrap(),
+            object: None,
+            read: true,
+            write,
+        }
+    }
+    /// This process as the program. Its own right is never given back.
+    fn own_task() -> ManuallyDrop<Task> {
+        // SAFETY: the call returns this process's own task right.
+        ManuallyDrop::new(Task(unsafe { mach_task_self() }, None, None))
+    }
+    fn share_of(file: &File, pages: u64, offset: u64) -> Own {
+        let (len, offset) = ((pages * PAGE) as usize, (offset * PAGE) as i64);
+        Own::new(file, len, libc::PROT_READ, libc::MAP_SHARED, offset).unwrap()
+    }
+    /// The first byte of a range, or `None` if it cannot be read. It asks for the right to
+    /// read first, as a program can.
+    fn byte(own: &Own) -> Option<u8> {
+        // SAFETY: a range this test mapped. A refused request changes nothing.
+        unsafe {
+            if libc::mprotect(own.0, own.1, libc::PROT_READ) != 0 {
+                return None;
+            }
+            Some(own.0.cast::<u8>().read_volatile())
+        }
+    }
+
+    /// Wherever the move of several ranges stops, no two of them show different files,
+    /// though every program then asks for its access again.
+    #[test]
+    fn mapped_block_then_replace() {
+        let task = own_task();
+        let mut steps = 1;
+        let mut stop = 0;
+        while stop < steps {
+            let files = files(&vec![b'h'; 3 * PAGE as usize]);
+            std::fs::write(&files.view, vec![b'v'; 3 * PAGE as usize]).unwrap();
+            let host = File::open(&files.host).unwrap();
+            let view = File::open(&files.view).unwrap();
+            let programs = [
+                share_of(&host, 3, 0),
+                share_of(&host, 2, 1),
+                share_of(&host, 1, 2),
+            ];
+            let (_own, object) = object(&host).unwrap();
+            let list: Vec<_> = ranges(task.0, object, 0, u64::MAX)
+                .unwrap()
+                .into_iter()
+                .filter(|r| programs.iter().any(|p| p.0 as u64 == r.at))
+                .map(|r| (task.0, r))
+                .collect();
+            assert_eq!(list.len(), 3);
+            let mut at = 0;
+            let result = replace(&list, &view, &mut |step| {
+                at += 1;
+                if at == stop + 1 {
+                    return Err(unsupported(step));
+                }
+                Ok(())
+            });
+            if stop == 0 {
+                // Before the block, two steps and one after each range.
+                steps = 1 + 2 + 3;
+            }
+            assert_eq!(result.is_ok(), stop + 1 == steps);
+            let shown: Vec<_> = programs.iter().filter_map(byte).collect();
+            assert!(
+                shown.windows(2).all(|two| two[0] == two[1]),
+                "{stop}: {shown:?}"
+            );
+            let expected: &[u8] = match stop {
+                0 => b"hhh",
+                1 => b"",
+                n => &b"vvv"[..(n - 1).min(3)],
+            };
+            assert_eq!(shown, expected, "after step {stop}");
+            stop += 1;
+        }
+        eprintln!("routed: mapped_block_then_replace verified");
+    }
+
+    /// A step that comes too late ends the move at that step, and the host file stays.
+    #[test]
+    fn mapped_move_late() {
+        let steps = [
+            "before the hold",
+            "under the hold",
+            "after the copy",
+            "before the block",
+            "after the block",
+        ];
+        for late in steps {
+            let files = files(b"host");
+            let view = mapped(&files.view, true).path;
+            let result = move_with(&[], &mapped(&files.host, false), &view, &mut |step| {
+                if step == late {
+                    return Err(unsupported(step));
+                }
+                Ok(())
+            });
+            let Err(refusal) = result else {
+                panic!("{late} did not stop the move")
+            };
+            assert_eq!(refusal.context, late);
+            assert_eq!(std::fs::read(&files.host).unwrap(), b"host");
+        }
+    }
+
+    /// The view is the file at one moment, whatever the copy before it caught, and it can
+    /// be written though the host file cannot.
+    #[test]
+    fn mapped_view_is_corrected() {
+        for now in [&b""[..], b"X", b"another and longer"] {
+            let files = files(b"first bytes");
+            let read_only = std::fs::Permissions::from_mode(0o444);
+            std::fs::set_permissions(&files.host, read_only).unwrap();
+            let host = File::open(&files.host).unwrap();
+            let view = prepare(&host, &files.view).unwrap();
+            let writable = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(&files.host, writable).unwrap();
+            std::fs::write(&files.host, now).unwrap();
+            correct(&host, &view, &files.view).unwrap();
+            assert_eq!(std::fs::read(&files.view).unwrap(), now);
+            view.write_all_at(b"!", 0).unwrap();
+            assert_eq!(std::fs::read(&files.host).unwrap(), now);
+        }
+    }
 
     #[test]
-    fn rechecks_identity_and_size_after_authorization() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mapped");
-        let original = File::create(&path).unwrap();
-        original.set_len(8).unwrap();
-        let meta = original.metadata().unwrap();
-        let mut view = HostMapping {
-            path: BytePath::new(path.as_os_str().as_bytes().to_vec()).unwrap(),
-            object: ObjectId(uuid::Uuid::from_u128(
-                (u128::from(meta.dev()) << 64) | u128::from(meta.ino()),
-            )),
-            size: 8,
-            offset: 0,
-            length: 1,
-        };
-        let pinned = checked_file(&view).unwrap();
-        view.offset = 1;
-        assert!(checked_file(&view).is_err());
-        view.offset = 0;
-        original.set_len(7).unwrap();
-        assert!(checked_file(&view).is_err());
-        std::fs::remove_file(&path).unwrap();
-        File::create(&path).unwrap().set_len(8).unwrap();
-        assert!(checked_file(&view).is_err());
-        assert_eq!(pinned.metadata().unwrap().len(), 7);
+    fn mapped_size_limit() {
+        fits(MOVE_BYTES).unwrap();
+        let refusal = fits(MOVE_BYTES + 1).unwrap_err();
+        assert!(refusal.context.contains("at most 4294967296 bytes"));
+    }
+
+    /// The file behind the name changed since the program opened it.
+    #[test]
+    fn mapped_identity() {
+        let files = files(b"host");
+        let meta = std::fs::metadata(&files.host).unwrap();
+        let identity = (u128::from(meta.dev()) << 64) | u128::from(meta.ino());
+        let mut file = mapped(&files.host, false);
+        file.object = Some(ObjectId(uuid::Uuid::from_u128(identity)));
+        let _first = open(&file).unwrap();
+        std::fs::remove_file(&files.host).unwrap();
+        std::fs::write(&files.host, b"host").unwrap();
+        let refusal = open(&file).unwrap_err();
+        assert!(refusal.context.contains("shared mapping binding changed"));
+    }
+
+    /// The parts of a file that a range of the program shows.
+    #[test]
+    fn mapped_shown_parts() {
+        let task = own_task();
+        let (one, two) = (files(&[b'1'; 0x10000]), files(&[b'2'; 0x10000]));
+        let own = share_of(&File::open(&two.host).unwrap(), 3, 1);
+        let names = [mapped(&one.host, false).path, mapped(&two.host, false).path];
+        let at = own.0 as u64;
+        let found = shown(&task, &names, at + PAGE, PAGE).unwrap();
+        assert_eq!(found, [1, 2 * PAGE, 3 * PAGE]);
+        assert!(shown(&task, &names[..1], at, 3 * PAGE).unwrap().is_empty());
+    }
+
+    /// With no number free, invalid calls get the kernel's errno, and only a valid
+    /// executable one is refused.
+    #[test]
+    fn mapped_place_forms() {
+        let task = own_task();
+        let files = files(&[b'p'; 0x8000]);
+        let file = mapped(&files.host, false);
+        let answer = |form| place(&task, &file, form);
+        let (read, private, shared) = (1, 2, 1);
+        for (form, errno) in [
+            ([0, 0, read, private, 0], 22),
+            ([0, PAGE, read, private, 1], 22),
+            ([1, PAGE, read, private | 0x10, 0], 22),
+            ([0, PAGE, 3, shared, 0], 13),
+            ([0, 0, 5, private, 0], 22),
+        ] {
+            assert_eq!(answer(form).unwrap(), [errno], "{form:?}");
+        }
+        for (rights, flags) in [(5, private), (5, private | 0x1000), (5, shared)] {
+            let refusal = answer([0, PAGE, rights, flags, 0]).unwrap_err();
+            assert!(refusal.context.contains("hard limit"));
+        }
+        for flags in [private, shared] {
+            let placed = answer([0, PAGE, read, flags, PAGE]).unwrap();
+            let own = Own(placed[1] as *mut libc::c_void, PAGE as usize);
+            assert_eq!((placed[0], byte(&own)), (0, Some(b'p')));
+        }
     }
 }

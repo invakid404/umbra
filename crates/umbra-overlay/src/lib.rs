@@ -97,6 +97,20 @@ pub trait NamespaceResolver {
     fn resolve(&mut self, context: &ProcessContext, operation: &FsOp) -> Result<ResolvedAction>;
 }
 
+/// What a program maps for a routed descriptor.
+#[derive(Debug)]
+pub enum Lent {
+    /// This file.
+    File(umbra_core::MappedFile),
+    /// The file changed, and this machine has no room for its local copy.
+    NoRoom {
+        /// An empty file to ask the kernel about the arguments.
+        empty: umbra_core::MappedFile,
+        /// The numbers.
+        reason: umbra_core::UmbraError,
+    },
+}
+
 /// Transaction lifecycle; errors require retaining a stopped or recovery-required run.
 pub trait NamespaceSession: NamespaceResolver {
     /// Capture the verified copy origin and any run-local creation at open.
@@ -104,20 +118,44 @@ pub trait NamespaceSession: NamespaceResolver {
         (state.object, None)
     }
 
-    /// Verify the open host binding and guard its identity until run end.
-    /// A failed placement ends the run; no later operation can reuse the guard.
-    fn register_host_mapping(
+    /// Name the local folder for the views of mapped files. It is removed when the run
+    /// completes, and kept on every other end.
+    fn set_mapped_views(&mut self, _folder: std::path::PathBuf) {}
+    /// The local file a program maps for a routed descriptor, or the errno of a bad one.
+    fn lend_mapping(
         &mut self,
-        _state: &umbra_core::FdState,
-        _plain_read: bool,
-        _offset: u64,
-        _length: u64,
-    ) -> Result<u64> {
+        _context: &ProcessContext,
+        _fd: umbra_core::TracedFd,
+        _shared: bool,
+    ) -> Result<std::result::Result<Lent, umbra_core::Errno>> {
         Err(umbra_core::UmbraError::new(
             umbra_core::ErrorKind::UnsupportedCapability,
             "mmap",
-            "shared mapping of routed file",
+            "mapping of routed file",
         ))
+    }
+    /// After `resolve` refused the first change of a file whose unchanged host bytes
+    /// programs map: that file, and the name for its new view. Once every mapping shows the
+    /// view, report [`NamespaceSession::mapping_moved`] and resolve the same call again.
+    fn mapping_to_move(
+        &mut self,
+    ) -> Result<Option<(umbra_core::MappedFile, umbra_core::BytePath)>> {
+        Ok(None)
+    }
+    /// Every mapping shows the view now.
+    fn mapping_moved(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// The views that programs can have stored to.
+    fn mapped_views(&self) -> Result<Vec<umbra_core::BytePath>> {
+        Ok(vec![])
+    }
+    /// An `msync` worked on these byte ranges of views: bring them to stable storage.
+    fn sync_mapped(
+        &mut self,
+        _ranges: &[(umbra_core::BytePath, u64, u64)],
+    ) -> Result<Option<umbra_core::Errno>> {
+        Ok(None)
     }
     /// Rebind surviving directory views after exec or child descriptor inheritance.
     fn inherit_listings(

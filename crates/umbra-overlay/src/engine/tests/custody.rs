@@ -5,7 +5,7 @@ fn setup() -> (Fixture, JournalOpenRequest, CustodyFinishProof) {
     setup_with_arm(true)
 }
 
-fn setup_with_arm(arm: bool) -> (Fixture, JournalOpenRequest, CustodyFinishProof) {
+pub(super) fn setup_with_arm(arm: bool) -> (Fixture, JournalOpenRequest, CustodyFinishProof) {
     let mut fixture = Fixture::new(&[]);
     if let Some(descriptor) = registry_descriptor() {
         let config = fixture.overlay.config.as_mut().unwrap();
@@ -271,7 +271,7 @@ fn r2_reopen_armed_before_go() {
     assert!(f.overlay.idle().is_err());
 }
 
-fn reopen(request: &JournalOpenRequest) -> RecoveryState {
+pub(super) fn reopen(request: &JournalOpenRequest) -> RecoveryState {
     let mut request = request.clone();
     request.access = JournalAccess::ReadOnly;
     FileJournal::new().open(&request).unwrap()

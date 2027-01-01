@@ -404,6 +404,8 @@ pub struct Supervisor {
     keeps_close_on_fork: Option<bool>,
     /// Numbers that held an F_DUPFD copy which this process closed.
     retired: std::collections::BTreeSet<(TaskId, umbra_core::TracedFd)>,
+    /// What each thread's open `msync` shows: a view, and the bytes of it.
+    syncs: std::collections::BTreeMap<umbra_core::ThreadId, Vec<(umbra_core::BytePath, u64, u64)>>,
     /// A write that answers EFAULT although this many bytes landed.
     landed: Option<(ThreadId, u64)>,
     /// The open file descriptions routed descriptors refer to, shared by every
@@ -570,6 +572,7 @@ impl Supervisor {
             unforked: std::collections::BTreeSet::new(),
             keeps_close_on_fork: None,
             retired: std::collections::BTreeSet::new(),
+            syncs: std::collections::BTreeMap::new(),
             landed: None,
             ofds: Default::default(),
             directory: crate::directory::DirectoryBuffer::default(),

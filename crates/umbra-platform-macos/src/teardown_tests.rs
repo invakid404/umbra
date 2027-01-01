@@ -60,6 +60,7 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             twin: PathBuf::new(),
             interposer: None,
             sigwait: None,
+            loan: None,
             channel: None,
             spawn: None,
             replaced: false,
@@ -8928,4 +8929,49 @@ pub(super) mod routed {
         }
         eprintln!("\nrouted: read_channel_stale_image verified");
     }
+}
+
+/// While a program maps a lent file, or is in its `msync`, no path can let another of its
+/// threads run: not a sibling, not one that is owed a signal, not all of them.
+#[test]
+fn mapped_window_owner_only() {
+    let (rsp, mut peer) = Rsp::retirement_test_pair();
+    let limit = std::time::Duration::from_secs(5);
+    peer.set_read_timeout(Some(limit)).unwrap();
+    // The next packet. One that a refused resume had sent would come first.
+    let mut sent = move || {
+        let mut bytes = vec![];
+        while !bytes.contains(&b'#') {
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            bytes.push(byte[0]);
+        }
+        let mut checksum = [0; 2];
+        peer.read_exact(&mut checksum).unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let mut session = session(i32::MAX, rsp);
+    let (owner, sibling) = (tid(0xa1, 1), tid(0xb2, 1));
+    session.thread = owner;
+    session.loan = Some(owner);
+    for packet in [
+        "c",
+        "vCont;c",
+        "vCont;c:b2",
+        "vCont;c:a1;c:b2",
+        "vCont;C14:b2;c:a1",
+        "vCont;S14:b2;c:a1",
+    ] {
+        let refusal = session.go(packet).unwrap_err();
+        assert!(refusal.context.contains("another thread would run"));
+    }
+    assert!(session.window_open() && !session.can_ask());
+    session.stopped = true;
+    session.returned_syscall = Some(sibling);
+    session.continue_run().unwrap();
+    assert_eq!(sent(), "$vCont;c:a1#");
+    session.loan = None;
+    session.go("vCont;c").unwrap();
+    assert_eq!(sent(), "$vCont;c#");
+    session.done = true;
 }

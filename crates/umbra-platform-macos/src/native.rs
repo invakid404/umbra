@@ -1123,6 +1123,9 @@ struct LiveSession {
     replaced: bool,
     /// The check points on `sigwait`, once the image is installed.
     sigwait: Option<park::SigwaitStubs>,
+    /// The thread that maps a lent file, or is in its `msync`. It runs alone in its
+    /// process until it reports.
+    loan: Option<ThreadId>,
     /// Open return windows, keyed by the thread inside each one.
     ///
     /// **At most one is ever open, and the freeze is what makes that true** --
@@ -1246,6 +1249,7 @@ impl LiveSession {
             breaks: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "breaks"),
             replaced: false,
             sigwait: None,
+            loan: None,
             pending: crate::ownership::Owned::new(BTreeMap::new(), pid as u64, "pending"),
             parked: BTreeMap::new(),
             frame: None,
@@ -1265,6 +1269,15 @@ impl LiveSession {
     /// The one place a packet that lets the process run is sent: the read
     /// channel's gate is set first, and requests the ended window held are seen.
     fn go(&mut self, packet: &str, window: bool) -> Result<()> {
+        if let Some(owner) = self.loan {
+            let alone = format!("vCont;c:{:x}", owner.0.native_id);
+            let step = packet.starts_with("vCont;S") && packet.matches(';').count() == 1;
+            if packet != alone && !step {
+                return Err(unsupported(format!(
+                    "mmap: another thread would run beside the one that maps a routed file: {packet}"
+                )));
+            }
+        }
         if let Some(channel) = &self.channel {
             channel.gate(!window);
         }
@@ -2097,7 +2110,10 @@ impl Session {
 
     /// A return window or a child handler of this process is open.
     fn window_open(&self) -> bool {
-        !self.pending.is_empty() || self.handler_call.is_some() || self.in_child_handler()
+        !self.pending.is_empty()
+            || self.loan.is_some()
+            || self.handler_call.is_some()
+            || self.in_child_handler()
     }
     /// A child handler of this process runs, or is about to, in a window it holds
     /// open. It is the program's own code, so it can wait for another process.
@@ -2156,6 +2172,13 @@ impl Session {
 
     /// Resume runnable threads when no return window is open.
     fn continue_run(&mut self) -> Result<()> {
+        // While a file is lent, no other thread may see its descriptor, or change the
+        // address before the caller knows it.
+        if let Some(thread) = self.loan {
+            self.returned_syscall = None;
+            self.stopped = false;
+            return self.go(&format!("vCont;c:{:x}", thread.0.native_id));
+        }
         if self.call_goes_on() {
             return self.continue_absorbed();
         }
@@ -3501,6 +3524,8 @@ pub struct MacosTraceBackend {
     launch_view: bool,
     options: Options,
     sessions: Vec<Session>,
+    /// Files whose mappings show the run's view since their first change.
+    moved: Vec<mapping::Moved>,
     failed_retirements: Vec<Session>,
     /// Every ordered teardown this backend ran, in order. It is the teardown's
     /// diagnostic record: read-only, and never consulted by the backend itself.
@@ -3597,6 +3622,7 @@ impl MacosTraceBackend {
             launch_view: false,
             options,
             sessions: vec![],
+            moved: vec![],
             failed_retirements: vec![],
             teardown_reports: vec![],
             events: VecDeque::new(),
@@ -4986,6 +5012,7 @@ impl MacosTraceBackend {
             return self.probe_teardown_trigger("acquired");
         }
         let mut child = child_result?;
+        mapping::follow(&child.task, &self.moved)?;
         // Any setup error from here drops the stopped session. Decide what
         // Drop may trust before even resolving the child's image.
         let group = leader
@@ -6909,10 +6936,7 @@ impl MacosTraceBackend {
                     {
                         return s.continue_absorbed();
                     }
-                    return Err(error(
-                        "tracee stop",
-                        format!("fatal signal/exception: {reply}"),
-                    ));
+                    return Err(error("tracee stop", fatal_stop(signal, &reply)));
                 }
                 if get(&regs, 31)? != sp || s.validate_park(thread, &regs).is_err() {
                     if s.in_handler(thread, &regs)? != park::Seen::Over
@@ -7026,11 +7050,18 @@ impl MacosTraceBackend {
             s.continue_absorbed()?;
             return Ok(());
         }
-        Err(error(
-            "tracee stop",
-            format!("fatal signal/exception: {reply}"),
-        ))
+        Err(error("tracee stop", fatal_stop(signal, &reply)))
     }
+}
+/// Why a stop ends the run. The reason comes before the registers of the reply.
+fn fatal_stop(signal: i32, reply: &str) -> String {
+    // debugserver's 0x91 is EXC_BAD_ACCESS, before it is a signal.
+    let fault = if matches!(signal, 0x91 | libc::SIGBUS | libc::SIGSEGV) {
+        ", a memory fault, which Umbra does not hand to the program (#684)"
+    } else {
+        ""
+    };
+    format!("fatal signal/exception: T{signal:02x}{fault}: {reply}")
 }
 /// The interposer's control-block segment and section, named exactly as Mach-O
 /// stores them.
@@ -9132,12 +9163,44 @@ impl TraceBackend for MacosTraceBackend {
             }
         }
     }
-    fn map_host(&mut self, task: TaskId, mapping: umbra_platform::HostMapping) -> Result<u64> {
-        let session = &self.sessions[self.task_index(task)?];
+    fn map_host(&mut self, task: TaskId, request: umbra_platform::MapRequest) -> Result<Vec<u64>> {
+        use umbra_platform::MapRequest;
+        let index = self.task_index(task)?;
+        let session = &mut self.sessions[index];
         if !session.stopped || session.done {
             return Err(error("mmap", "target is not stopped"));
         }
-        mapping::place(&session.task, mapping)
+        match request {
+            MapRequest::Lend { thread, file } => {
+                let name = mapping::lend(&session.task, &file)?;
+                session.loan = Some(thread);
+                Ok(vec![name])
+            }
+            MapRequest::Shown {
+                thread,
+                files,
+                address,
+                length,
+            } => {
+                let shown = mapping::shown(&session.task, &files, address, length)?;
+                session.loan = Some(thread);
+                Ok(shown)
+            }
+            MapRequest::End => {
+                session.loan = None;
+                mapping::follow(&session.task, &self.moved)?;
+                Ok(vec![])
+            }
+            MapRequest::Check { file, form } => mapping::check(&file, form).map(|e| vec![e]),
+            MapRequest::Place { file, form } => mapping::place(&session.task, &file, form),
+            MapRequest::Move { host, view } => {
+                let live = self.sessions.iter().filter(|s| !s.done);
+                let tasks: Vec<_> = live.map(|s| s.task.clone()).collect();
+                let moved = mapping::move_to(&tasks, &host, &view)?;
+                self.moved.push(moved);
+                Ok(vec![])
+            }
+        }
     }
     fn read_memory(&mut self, task: TaskId, address: u64, out: &mut [u8]) -> Result<()> {
         let i = self.task_index(task)?;
@@ -10809,6 +10872,7 @@ mod tests {
                     ),
                     replaced: false,
                     sigwait: None,
+                    loan: None,
                     pending: crate::ownership::Owned::new(
                         BTreeMap::new(),
                         later_id.0.native_id,

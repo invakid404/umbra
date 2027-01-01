@@ -114,6 +114,14 @@ fn report(outcome: ResumeOutcome) -> Result<()> {
         "umbra: run {} requires recovery and cannot be served",
         outcome.run_id.0
     );
+    for file in &outcome.mapped_stores {
+        eprintln!(
+            "umbra: {} was mapped for writing and not settled: the run may have older bytes than \
+             Umbra's local copy {}; nothing is restored automatically",
+            String::from_utf8_lossy(file.name.as_bytes()),
+            String::from_utf8_lossy(file.view.as_bytes()),
+        );
+    }
     // A structured error, so the exit code is nonzero and the reason is one line.
     // Reconciling the run is not implemented, and saying so here is better than a
     // status that reads like something the operator can act on.

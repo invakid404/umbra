@@ -823,7 +823,7 @@ fn named(packet: &str) -> Option<Vec<u64>> {
 /// How often the task is held. Zero means the last resume is in effect. `None`: the
 /// task is gone, because its process execs or exits. The exec stop or the exit report
 /// that follows settles what is owed.
-fn holds(task: u32) -> Result<Option<i32>> {
+pub(super) fn holds(task: u32) -> Result<Option<i32>> {
     // MACH_SEND_INVALID_DEST, KERN_INVALID_ARGUMENT, KERN_TERMINATED
     const GONE: [i32; 3] = [0x1000_0003, 4, 37];
     let mut info = mach2::task_info::task_basic_info_64 {
@@ -1944,17 +1944,18 @@ impl Session {
         };
         // In a window the thread makes this platform's call or its own, and then stops.
         let window = |thread: &ThreadId| {
-            self.pending.get(thread).is_some_and(|p| {
-                p.forwarded.is_none() && !matches!(p.kind, ReturnKind::WaitAfterSignal { .. })
-            })
+            self.loan == Some(*thread)
+                || self.pending.get(thread).is_some_and(|p| {
+                    p.forwarded.is_none() && !matches!(p.kind, ReturnKind::WaitAfterSignal { .. })
+                })
         };
         // One step of a delivery ends at the start of the handler.
         let code = |action: &str| match action.split_once(':') {
             None => true,
             Some((kind, id)) => {
-                let is = |p: &Pending| format!("{:x}", p.thread.0.native_id) == id;
-                let held = self.pending.values().find(|p| is(p));
-                !kind.starts_with('S') && !held.is_some_and(|p| window(&p.thread))
+                let is = |t: &ThreadId| format!("{:x}", t.0.native_id) == id;
+                let held = self.pending.keys().chain(&self.loan).find(|t| is(t));
+                !kind.starts_with('S') && !held.is_some_and(window)
             }
         };
         let own = !packet.starts_with("vCont") || packet.split(';').skip(1).any(code);
@@ -2497,6 +2498,7 @@ impl Session {
         };
         back?;
         let now = self.pending.is_empty()
+            && self.loan.is_none()
             && self.frame.is_none()
             && self.handler_call.is_none()
             && self.spawn.is_none()
@@ -2839,6 +2841,7 @@ impl Session {
             || own
             || self.frame.is_some()
             || !self.pending.is_empty()
+            || self.loan.is_some()
             || self.handler_call.is_some()
             || self.torn_down
         {
@@ -3144,6 +3147,7 @@ impl Session {
     /// and it is held during the question.
     pub(super) fn can_ask(&self) -> bool {
         self.pending.is_empty()
+            && self.loan.is_none()
             && self.handler_call.is_none()
             && self.spawn.is_none()
             && self.script.is_none()
@@ -3182,7 +3186,7 @@ impl Session {
         if self.can_ask() {
             return self.query_restart(at, regs);
         }
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.loan.is_none() {
             return Err(unsupported("park: signal handler without its next resume"));
         }
         self.news.entered.push(at);
@@ -5743,6 +5747,7 @@ impl MacosTraceBackend {
         if !quiet && !matches!(s.news.notice, Notice::Due | Notice::Lost)
             || s.frame.is_some()
             || !s.pending.is_empty()
+            || s.loan.is_some()
             || s.handler_call.is_some()
             || s.torn_down
             || s.initial

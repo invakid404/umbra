@@ -39,8 +39,9 @@ pub const INTERPOSE_SEEK: u64 = 9;
 pub const INTERPOSE_PREAD: u64 = 10;
 /// Darwin F_GETPATH: descriptor and caller's MAXPATHLEN buffer.
 pub const INTERPOSE_GETPATH: u64 = 11;
-/// Classify a shared or writable routed mapping.
-pub const INTERPOSE_REFUSE_MAP: u64 = 12;
+/// Map a routed file for a program with no free descriptor: x1 descriptor, x2 the
+/// address of `mmap`'s other five arguments, as 64-bit words.
+pub const INTERPOSE_PLACE_MAP: u64 = 12;
 /// Duplicate a routed descriptor onto the lowest free virtual number.
 pub const INTERPOSE_DUP: u64 = 13;
 /// Replace a descriptor with another reference to a routed open description.
@@ -74,27 +75,71 @@ pub const INTERPOSE_PWRITEV: u64 = 26;
 pub const INTERPOSE_READV: u64 = 27;
 /// `preadv`: as [`INTERPOSE_READV`], with the offset in x4.
 pub const INTERPOSE_PREADV: u64 = 28;
+/// Lend the caller a routed file to map: x1 and x2 as in [`INTERPOSE_PLACE_MAP`].
+/// Answers the name of a send right for the file, or 0 to ask for a private copy.
+pub const INTERPOSE_LEND_MAP: u64 = 29;
+/// The loan or the `msync` is over: x1 a routed descriptor number, x2 whether an
+/// `msync` worked.
+pub const INTERPOSE_END_MAP: u64 = 30;
+/// An `msync` starts: x1 a routed descriptor number, x2 address, x3 length.
+pub const INTERPOSE_SYNC_MAP: u64 = 31;
 pub mod shutdown;
 
 pub use umbra_core::{
-    BytePath, EmulatedResult, FsOp, IoBuffer, LaunchSpec, PlatformCapabilities, PreparedRewrite,
-    ProcessHandle, QuiescedTree, RegisterSet, Result, ResumeCommand, TaskId, TerminationPolicy,
-    ThreadId, TraceEvent,
+    BytePath, EmulatedResult, FsOp, IoBuffer, LaunchSpec, MappedFile, PlatformCapabilities,
+    PreparedRewrite, ProcessHandle, QuiescedTree, RegisterSet, Result, ResumeCommand, TaskId,
+    TerminationPolicy, ThreadId, TraceEvent,
 };
 
-/// A shared read-only view authorized against an open routed descriptor.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct HostMapping {
-    /// Absolute resolved base name, never a store path.
-    pub path: BytePath,
-    /// Identity captured at descriptor open.
-    pub object: umbra_core::ObjectId,
-    /// File size at authorization, verified again on the platform handle.
-    pub size: u64,
-    /// Page-aligned file offset.
-    pub offset: u64,
-    /// Requested bytes, before page rounding.
-    pub length: u64,
+/// What the mapping of a routed file asks from the platform.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum MapRequest {
+    /// Give the stopped thread a send right for the file. Until `End`, only that
+    /// thread runs in its process. Answers the right's name.
+    Lend {
+        /// The thread that will map it.
+        thread: ThreadId,
+        /// The file.
+        file: MappedFile,
+    },
+    /// Which of these files does the range show? Only the thread runs until `End`.
+    /// Answers three words for each range found: the file's position in the list, and
+    /// the first and last-plus-one byte of the file.
+    Shown {
+        /// The thread in its `msync`.
+        thread: ThreadId,
+        /// The files asked about.
+        files: Vec<BytePath>,
+        /// Start of the range.
+        address: u64,
+        /// Its length.
+        length: u64,
+    },
+    /// The thread reported. Its process runs freely again.
+    End,
+    /// Would the kernel take these arguments? Answers an errno or 0.
+    Check {
+        /// The file.
+        file: MappedFile,
+        /// As in `Place`.
+        form: [u64; 5],
+    },
+    /// Map the file here and share the range into the program, which has no free
+    /// descriptor. Answers an errno, or 0 and the address.
+    Place {
+        /// The file.
+        file: MappedFile,
+        /// Address, length, protection, flags and offset, as in `mmap`.
+        form: [u64; 5],
+    },
+    /// Replace every mapping of `host`, in every process of the run, by `view`, which
+    /// this creates with the bytes `host` has while all of them are held.
+    Move {
+        /// The unchanged base file.
+        host: MappedFile,
+        /// Absolute name of the view to create.
+        view: BytePath,
+    },
 }
 
 /// Where the copy of a routed sequential read's bytes ended.
@@ -155,9 +200,9 @@ pub trait TraceBackend {
     /// the provider request deadline remains the fail-closed outer bound.
     fn poll_event(&mut self, max_wait: std::time::Duration) -> Result<EventPoll>;
 
-    /// Share a checked host view into a stopped task. Never install a file
-    /// descriptor there. An error leaves the task stopped for teardown.
-    fn map_host(&mut self, _task: TaskId, _mapping: HostMapping) -> Result<u64> {
+    /// Serve one step of mapping a routed file in a stopped task; see
+    /// [`MapRequest`] for each answer. An error leaves the task stopped for teardown.
+    fn map_host(&mut self, _task: TaskId, _request: MapRequest) -> Result<Vec<u64>> {
         Err(umbra_core::UmbraError::new(
             umbra_core::ErrorKind::UnsupportedCapability,
             "mmap",

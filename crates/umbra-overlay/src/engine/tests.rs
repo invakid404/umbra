@@ -13,6 +13,7 @@ use umbra_storage_local::LocalStorage;
 use uuid::Uuid;
 mod custody;
 mod routed_calls;
+mod views;
 
 thread_local! {
     /// What `clock_now` answers on this thread; `None` is the real clock.
@@ -129,6 +130,7 @@ fn recovery(run_id: RunId) -> RecoveryState {
         tail: JournalTailRecovery::Intact,
         // Nothing declared this run unrecoverable; see the field.
         recovery_required: false,
+        mapped_stores: vec![],
         clean: true,
     }
 }
@@ -998,6 +1000,17 @@ impl Fixture {
         }
         self.complete(prepared);
     }
+    /// A program maps this unchanged file, shared.
+    fn lend(&mut self, fd: TracedFd) -> FdState {
+        let views = self.shadow_root.with_file_name("views");
+        self.overlay.set_mapped_views(views);
+        let lent = self.overlay.lend_mapping(&self.process, fd, true);
+        let Ok(Ok(Lent::File(file))) = lent else {
+            panic!("{lent:?}")
+        };
+        assert!(file.object.is_some() && !file.write);
+        self.process.fds[&fd].clone()
+    }
     fn read(&mut self, name: &[u8]) -> Result<Vec<u8>> {
         let mut buffer = vec![0; 128];
         let count = self.overlay.read_at(&root(name)?, 0, &mut buffer)?;
@@ -1042,8 +1055,7 @@ fn positioned_fixture() -> Fixture {
 #[test]
 fn routed_append_open_without_write_access_leaves_a_shared_mapping() {
     let mut f = positioned_fixture();
-    let state = &f.process.fds[&TracedFd(4096)];
-    f.overlay.register_host_mapping(state, true, 0, 1).unwrap();
+    f.lend(TracedFd(4096));
     let open = |flags| FsOp::Open {
         dir: DirRef::Cwd,
         path: bytes(b"seed"),
@@ -1089,8 +1101,7 @@ fn routed_append_open_without_write_access_leaves_a_shared_mapping() {
 // Replace the selected name only after resolution has accepted an unrelated file.
 fn mapped_prepare_swap(op: FsOp, replaced: &str) {
     let mut f = positioned_fixture();
-    let state = &f.process.fds[&TracedFd(4096)];
-    f.overlay.register_host_mapping(state, true, 0, 1).unwrap();
+    let state = f.lend(TracedFd(4096));
     for name in ["src", "dst"] {
         fs::write(f.base_root.join(name), b"unmapped").unwrap();
     }
@@ -9812,10 +9823,7 @@ fn routed_fchmod_authority() {
 
     let mut mapped = positioned_fixture();
     let fd = TracedFd(4096);
-    mapped
-        .overlay
-        .register_host_mapping(&mapped.process.fds[&fd], true, 0, 1)
-        .unwrap();
+    mapped.lend(fd);
     for mode in [0o755, 0o100755] {
         let err = mapped
             .overlay
