@@ -192,6 +192,21 @@ impl Mapped {
             .open(native(&file.path))
             .unwrap())
     }
+    /// `fsync`, up to its answer.
+    fn sync(&mut self, fd: i32) -> Result<Option<Errno>> {
+        let (fd, data_only) = (TracedFd(fd), false);
+        let op = FsOp::Sync { fd, data_only };
+        let action = self.f.overlay.resolve(&self.f.process, &op)?;
+        if let ResolvedAction::Deny(errno) = action {
+            return Ok(Some(errno));
+        }
+        let id = OperationId(Uuid::new_v4());
+        self.f.overlay.prepare(id, &action)?;
+        let done = OperationOutcome::Success { return_value: 0 };
+        self.f.overlay.observe_result(id, &done)?;
+        self.f.overlay.commit(id)?;
+        Ok(None)
+    }
     fn fail(&self, step: &'static str) {
         *self.fault.lock().unwrap() = step;
     }
@@ -361,6 +376,71 @@ fn mapped_sync_failures() {
     assert_eq!(run.f.overlay.sync_mapped(&range).unwrap(), None);
     assert_eq!(run.events(), ["flush"]);
     assert_eq!(run.stored("file"), b"aXa");
+}
+
+/// `fsync` answers from the open file. Its name can lead nowhere by then, with and without
+/// another file's mapped stores to send, and nothing looks at the name.
+#[test]
+fn mapped_sync_needs_no_name() {
+    let mut wrong = Vec::new();
+    for other_due in [false, true] {
+        let mut run = Mapped::new(false, &[(b"file", 3), (b"other", 3)]);
+        if other_due {
+            run.lend(1).unwrap().write_all_at(b"X", 1).unwrap();
+        }
+        let file = run.f.shadow_root.join("file");
+        fs::rename(&file, run.f.shadow_root.join("moved")).unwrap();
+        std::os::unix::fs::symlink("file", &file).unwrap();
+        run.events();
+        super::DESCRIPTOR_WALKS.with(|n| n.set(0));
+        let found = run.sync(4096).map_err(|e| e.to_string());
+        let walks = super::DESCRIPTOR_WALKS.with(|n| n.get());
+        let events = run.events();
+        if found != Ok(None) || events != ["flush"] || walks != 0 {
+            wrong.push(format!(
+                "due {other_due}: {found:?} {events:?} walks={walks}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Every descriptor of a file with mapped stores sends them, also one that was opened before
+/// the run had its copy. One flush makes them safe, and a failure is the call's own.
+#[test]
+fn mapped_sync_once() {
+    let mut wrong = Vec::new();
+    for before_copy in [false, true] {
+        let mut run = Mapped::new(false, &[(b"file", 3), (b"other", 3)]);
+        let view = run.lend(0).unwrap();
+        let mut second = run.f.process.fds[&TracedFd(4096)].clone();
+        if before_copy {
+            // The host's file, whose copy this is.
+            let host = run.f.process.fds[&TracedFd(4097)].object;
+            let copy = std::mem::replace(&mut second.object, host);
+            let copies = &mut run.f.overlay.routed_copies;
+            copies.insert(b"file".to_vec(), (host, copy));
+        }
+        run.f.process.fds.insert(TracedFd(5000), second);
+        for (step, expected, events) in [
+            ("write takes nothing", Some(Errno(5)), vec![]),
+            ("store flush", Some(Errno(5)), vec!["write 0 3"]),
+            ("", None, vec!["write 0 3", "flush"]),
+        ] {
+            view.write_all_at(b"X", 1).unwrap();
+            run.events();
+            run.fail(step);
+            let found = run.sync(5000).map_err(|e| e.to_string());
+            let seen = run.events();
+            if found != Ok(expected) || seen != events {
+                wrong.push(format!(
+                    "before {before_copy}, {step:?}: {found:?} {seen:?}"
+                ));
+            }
+        }
+        assert_eq!(run.stored("file"), b"aXa");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A flush that failed may have lost what was sent before it. A later sync of another
