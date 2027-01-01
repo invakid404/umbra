@@ -7700,11 +7700,113 @@ pub(super) mod routed {
             });
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+        // The owed call comes after the report, once: nothing is owed after the handler's entry,
+        // and a further resume without a new end of a child sends nothing.
+        for parked in [true, false] {
+            peer_case(|b, p| {
+                const SP: u64 = 0x9000;
+                let (owner, thread) = (tid(8, 1), tid(9, 1));
+                let pc = readable_wait(b);
+                let mut saved = [0u64; 64];
+                (saved[272 / 8], saved[264 / 8]) = (pc + 4, SP);
+                let mut outer = [0u64; 8];
+                outer[48 / 8] = saved.as_mut_ptr() as u64;
+                let at = Stands::default();
+                let all = [7, 8, 9].map(|t| (t, standing(if t == 7 { pc } else { pc + 4 }, SP)));
+                at.lock().unwrap().extend(all);
+                let s = &mut b.sessions[0];
+                s.id.0.native_id = (i32::MAX - 2) as u64;
+                s.news.routed = true;
+                s.loan = Some(owner);
+                if !parked {
+                    s.parked.clear();
+                }
+                park::TOLD.with(|told| told.borrow_mut().clear());
+                let sent = || park::TOLD.with(|told| told.borrow().clone());
+                let replies = stands(p, if parked { "m7,8,9" } else { "m8,9" }, &at);
+                b.stop(0, "T14thread:9;".into(), false).unwrap();
+                // The report asks for a second loan.
+                b.sessions[0].stopped = true;
+                b.sessions[0].continue_run().unwrap();
+                assert!(sent().is_empty(), "nothing is sent during a loan");
+                assert_eq!(b.sessions[0].news.owed[&thread].len(), 1);
+                let task = b.sessions[0].id;
+                b.sessions[0].stopped = true;
+                b.map_host(task, umbra_platform::MapRequest::End).unwrap();
+                b.sessions[0].continue_run().unwrap();
+                // The program is asked what is pending and which handler it has. Nothing is, and
+                // the handler is the one from before the loan. Each answer returns at its gate.
+                loop {
+                    let Some((&asked, question)) = b.sessions[0].pending.iter().next() else {
+                        break;
+                    };
+                    let id = asked.0.native_id;
+                    let gate = question.gate;
+                    let mut all = at.lock().unwrap();
+                    let regs = all.get_mut(&id).unwrap();
+                    (regs[PC], regs[0]) = (gate, 0);
+                    drop(all);
+                    b.stop(0, format!("T05thread:{id};"), false).unwrap();
+                }
+                assert_eq!(sent(), [9], "parked {parked}");
+                // Its own stop, then the step to the start of the handler. Without a parked wait
+                // the supervisor gives the signal back.
+                b.stop(0, "T14thread:9;".into(), false).unwrap();
+                if let Some(TraceEvent::Signal {
+                    thread,
+                    signal,
+                    token,
+                    ..
+                }) = b.events.pop_front()
+                {
+                    assert!(!parked);
+                    b.resume(ResumeCommand {
+                        thread,
+                        signal: Some(signal),
+                        mode: ResumeMode::Signal(token),
+                    })
+                    .unwrap();
+                }
+                let begun = in_handler(libc::SIGCHLD, SP - 0x800, &outer);
+                at.lock().unwrap().insert(9, begun);
+                b.stop(0, "T05thread:9;".into(), false).unwrap();
+                let clear = |b: &MacosTraceBackend| {
+                    let news = &b.sessions[0].news;
+                    news.owed.is_empty() && news.notice != park::Notice::Lost
+                };
+                assert!(
+                    clear(b),
+                    "parked {parked}: still owed at the handler's entry"
+                );
+                b.sessions[0].stopped = true;
+                b.sessions[0].continue_absorbed().unwrap();
+                b.sessions[0].rsp.test_close();
+                let seen = replies.join().unwrap();
+                assert!(clear(b) && b.events.is_empty());
+                assert_eq!(sent(), [9], "parked {parked}: {seen:?}");
+                let steps = seen.iter().filter(|r| *r == "vCont;S14:9").count();
+                assert_eq!(steps, 1, "parked {parked}: {seen:?}");
+            });
+        }
         eprintln!("\nrouted: routed_park_loan_other_thread verified");
     }
-    /// The helper's side of a program whose threads stand where `at` says: PC, stack position
-    /// and x4 of each. A resume has no answer. Returns the resumes.
-    type Stands = Arc<std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>>>;
+    /// The registers of each thread, as the platform and the test last set them.
+    type Stands = Arc<std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 34]>>>;
+    /// A thread at `pc`, with the registers of a `wait4` for child 42.
+    fn standing(pc: u64, sp: u64) -> [u64; 34] {
+        let mut regs = [0; 34];
+        (regs[0], regs[16], regs[31], regs[PC]) = (42, 7, sp, pc);
+        regs
+    }
+    /// The start of a handler for `signal`, whose saved state is at `outer`.
+    fn in_handler(signal: i32, sp: u64, outer: &[u64; 8]) -> [u64; 34] {
+        let mut regs = standing(trampoline(), sp);
+        // No details are in the saved state, so the same place serves for them.
+        (regs[2], regs[3], regs[4]) = (signal as u64, outer.as_ptr() as u64, outer.as_ptr() as u64);
+        regs
+    }
+    /// The helper's side of a program whose threads stand where `at` says. A resume has no answer.
+    /// Returns the resumes.
     fn stands(
         p: &std::net::TcpStream,
         threads: &'static str,
@@ -7734,16 +7836,30 @@ pub(super) mod routed {
                     r if r.starts_with("g;thread:") => {
                         let id = r[9..].trim_end_matches(';');
                         let id = u64::from_str_radix(id, 16).unwrap();
-                        let [pc, sp, x4] = at.lock().unwrap()[&id];
-                        let mut regs = rsp::unhex(&context(pc)).unwrap();
-                        regs[31 * 8..][..8].copy_from_slice(&sp.to_le_bytes());
-                        regs[4 * 8..][..8].copy_from_slice(&x4.to_le_bytes());
-                        rsp::hex(&regs)
+                        let regs = at.lock().unwrap()[&id];
+                        rsp::hex(
+                            &regs
+                                .iter()
+                                .flat_map(|x| x.to_le_bytes())
+                                .collect::<Vec<_>>(),
+                        )
                     }
                     "qfThreadInfo" => threads.into(),
                     "qsThreadInfo" => "l".into(),
                     r if r.starts_with("_M") => format!("{scratch:x}"),
-                    _ => "OK".into(),
+                    r => {
+                        if let Some((number, rest)) =
+                            r.strip_prefix('P').and_then(|r| r.split_once('='))
+                        {
+                            let (value, thread) = rest.split_once(";thread:").unwrap();
+                            let value = rsp::unhex(value).unwrap().try_into().unwrap();
+                            let hex = |n: &str| u64::from_str_radix(n, 16).unwrap();
+                            let id = hex(thread.trim_end_matches(';'));
+                            at.lock().unwrap().get_mut(&id).unwrap()[hex(number) as usize] =
+                                u64::from_le_bytes(value);
+                        }
+                        "OK".into()
+                    }
                 };
                 packet(&mut helper, &reply);
             }
@@ -7767,8 +7883,8 @@ pub(super) mod routed {
             let mut outer = [0u64; 8];
             outer[48 / 8] = saved.as_mut_ptr() as u64;
             let at = Stands::default();
-            let standing = [7, 8, 9, 10].map(|t| (t, [if t == 7 { pc } else { pc + 4 }, SP, 0]));
-            at.lock().unwrap().extend(standing);
+            let all = [7, 8, 9, 10].map(|t| (t, standing(if t == 7 { pc } else { pc + 4 }, SP)));
+            at.lock().unwrap().extend(all);
             let s = &mut b.sessions[0];
             s.id.0.native_id = (i32::MAX - 2) as u64;
             s.news.routed = true;
@@ -7802,9 +7918,9 @@ pub(super) mod routed {
                 if late {
                     end = b.stop(0, (*stop).into(), false);
                 }
-                at.lock()
-                    .unwrap()
-                    .insert(id, [trampoline(), SP - 0x800, outer.as_ptr() as u64]);
+                let signal = if stop.starts_with("T1e") { 30 } else { 31 };
+                let begun = in_handler(signal, SP - 0x800, &outer);
+                at.lock().unwrap().insert(id, begun);
                 let step = format!("T05thread:{id:x};");
                 end = end.and_then(|_| b.stop(0, step, false));
             }
