@@ -240,18 +240,17 @@ rank-14 graph evidence, separate from subsequent refusal qualification.
 ## Shadow-only executable aliases
 
 The direct-host-image exec coverage below does not establish executable lookup
-through a logical shadow alias. The macOS exec handler passes the requested
-absolute pathname to the host-side signed-twin cache; that cache canonicalizes
-it in the host filesystem (`umbra-platform-macos/src/native.rs`, Exec delivery;
-`src/cache.rs`, `launch_path`). Logical symlink visibility in the overlay alone does
-not make that pathname available to the cache.
+through a logical shadow alias. A signed twin needs a host image, and the alias
+exists only in the run. Before the platform looks in its twin cache it asks the
+run about the path (`umbra-platform-macos/src/native/script.rs`), and it ends the
+run with a refusal that names the path: only the run has it.
 
 `slate_c15_01_shadow_alias_exec` isolates this boundary. The launcher creates the
 same directory, alias and pre-exec sentinel in both modes; only the exec pathname
 changes between the absolute host helper and its logical alias. Each mode has a
 disposable native control before the routed comparison. The first live reading at
-`fe47e2a6` confirmed the expected explicit supervisor `twin source` ENOENT
-refusal (status 1), before helper effects and without a completed-run journal
+`fe47e2a6` showed a supervisor `twin source` ENOENT refusal, which did not name
+the path. The refusal now names it (status 1), before helper effects and without a completed-run journal
 record. Native direct/alias and routed direct controls exited 0 with the exact
 helper bytes; all four launches reaped cleanly without survivors or zombies.
 This characterizes an unsupported alias-exec boundary, not successful alias

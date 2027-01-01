@@ -16958,19 +16958,14 @@ fn slate_c15_01_shadow_alias_exec() {
             );
             assert!(journal_records_completion(&run));
         } else {
-            assert!(run.stderr.contains("twin source"), "{}", run.stderr);
-            assert!(
-                run.stderr.contains("No such file or directory"),
-                "{}",
-                run.stderr
+            let refusal = format!(
+                "cannot supervise program {}: only the run has this path, and Umbra can start only a program the host has",
+                run.workspace.join("helpers/helper").display()
             );
+            assert!(run.stderr.contains(&refusal), "{}", run.stderr);
             assert!(!run.stderr.contains("finished:"));
             assert!(output.is_none());
             assert_eq!(run.status, Some(1));
-            assert_eq!(
-                run.stderr.lines().last(),
-                Some("Io during twin source: No such file or directory (os error 2) (errno: None)")
-            );
             assert!(!journal_records_completion(&run));
         }
         assert_no_nfs_mount(&host, port, &[&run.workspace], "C15 after");
