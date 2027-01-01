@@ -1256,8 +1256,8 @@ crate's `standard_namespace` and never opens a namespace descriptor.
   and the caller must stop resuming tracees rather than retry into a mutation.
   Renewal is permitted while a transaction is pending. A failed renewal latches
   the session poisoned, and an already-poisoned session refuses renewal.
-- `finish_run` durably completes an unarmed fresh command run: flush run data, append and
-  flush a `RunCompleted` record, close the journal, release the writer, close
+- `finish_run` durably completes an unarmed fresh command run: send mapped stores, flush run data,
+  settle the mapped files, append and flush a `RunCompleted` record, close the journal, release the writer, close
   storage. The storage flush receipt must match the run and writer epoch and
   report non-None durability before completion is recorded. Once completion is
   durable, the session is terminal: each cleanup
@@ -1295,7 +1295,7 @@ file and journal history and refuses completion. A failed settlement stops
 the session. Nonlocal sessions still reject pending calls before checking
 the proof.
 
-Preparation retains authority. The storage receipt must match the run and writer epoch, report
+Preparation sends and settles mapped stores too. It retains authority. The storage receipt must match the run and writer epoch, report
 nonzero durability, and cover `FlushScope::EntireRun`; a partial-scope receipt
 cannot authorize preparation. It prevents further ordinary namespace operations. Commit accepts
 only the exact prepared generation and certificate, flushes Complete, then

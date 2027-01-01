@@ -1002,9 +1002,9 @@ through the overlay and this client.
 * The platform descriptor must declare `experimental-userspace-interpose-v1`
   alongside its usual two names. `experimental-open-rewrite-v1` is **not**
   required and must not be declared: it claims kernel-visible rewrite targets.
-* `umbra run --state-dir <PATH>` names a host directory holding two things a
-  routed run cannot keep in its store: umbra's own journal, and the single
-  directory the enforcement profile grants the tracee. **`umbra resume` must be
+* `umbra run --state-dir <PATH>` names a host directory holding what a
+  routed run cannot keep in its store: umbra's own journal, the single
+  directory the enforcement profile grants the tracee, and local copies of mapped files. **`umbra resume` must be
   given the same value** — see *Single-host* below.
 * `timeout_ms` in the registry must leave renewal headroom under the 30 s writer
   lease. The supervisor refuses anything at or above 15 s before the run starts;
@@ -1014,7 +1014,7 @@ At launch the platform loads umbra's interposer into the target image, lowers th
 tracee's `RLIMIT_NOFILE` — soft *and* hard — to 4096, and breakpoints the
 interposer's trap instruction. The interposer replaces libc's `open`, `read`,
 `write`, `close`, `lseek`, `pread`, `pwrite`, `readv`, `writev`, `preadv`, `pwritev`,
-`ftruncate`, `fsync`, `fdatasync`, `dup`, `dup2`, `mmap`, `fcntl`, `ioctl`, `fchmod`,
+`ftruncate`, `fsync`, `fdatasync`, `dup`, `dup2`, `mmap`, `msync`, `fcntl`, `ioctl`, `fchmod`,
 `futimes`, `futimens`, `fsetattrlist`, `getcwd` and public `flock`, and the
 `_nocancel` names that the system library uses for its own calls.
 The supervisor handles locks on open descriptions. File operations use
@@ -1213,7 +1213,7 @@ an outside writer, and a change of the mapped file: the mapping must show it, th
 store must have it and the host file must not. The two renames expect the errno 45
 of any routed rename (#158, #475). A file with two names is refused (#685).
 The `copy_swap` case uses `probe-copy-swap` to replace the host name after
-one chunk. From the first shared host mapping until run end, each host copy
+one chunk. From the first shared mapping of a host file until run end, each copy of an unmapped host file
 reads one checked handle into an anonymous temporary file, then checks the
 names again before recording intent. Allow temporary space for that copy.
 The `no_mapping` case checks that a run without a shared host mapping copies

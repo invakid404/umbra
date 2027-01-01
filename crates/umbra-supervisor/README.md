@@ -656,6 +656,7 @@ Three things change for a routed run and nothing else does:
    store-root grant a kernel-path run receives, and anything appearing under it
    is an operation that escaped routing -- which the fixture suite asserts
    against.
+4. **Local copies of mapped files** live in `<state_root>/<run-id>/mapped`.
 
 **A routed run is single-host, and the refusal that keeps that honest is not
 optional.** A writer `journal.open` against an existing-but-empty directory

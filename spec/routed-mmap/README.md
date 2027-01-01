@@ -1,6 +1,7 @@
 # Routed file mappings
 
-A model of how Umbra serves `mmap`, `msync` and the first change of a routed file.
+Current state: a checked model of how Umbra serves `mmap`, `msync` and the first
+change of a routed file.
 Scope: one file of three cells (two on one page), three processes, one run.
 
 ## Native rules and where each comes from
