@@ -51,12 +51,26 @@ debt on exit; the third sends to a sleeping thread without refusing and leaves t
 outstanding. Each has to violate a property.
 
 **A thread that maps a lent file.** Umbra lends the file at one stop, the thread makes
-the kernel's own `mmap`, and a second stop reports it (`loan`). In between no other thread
-runs, not even one that is owed a handler call: its signal is sent after the report. The
-mapping thread blocks every signal from before the first stop until after the second.
-`loan-*` hold with two waits, a blocked signal, two children and three threads.
-`loan-lets-beside` and `loan-takes-signals` each remove one of the two rules and violate
-`LoanIsAlone`. An `msync` uses the same rules.
+the kernel's own `mmap`, and a second stop reports it (`loan`). The report of a private
+mapping can ask for a second loan (`again`). From the first loan to the last report no other
+thread runs any of the program's code, not even one that is owed a handler call: its signal
+is sent after the report. The mapping thread blocks every signal from before the first stop
+until after the last one. An `msync` uses the same rules, with one loan.
+
+One step is allowed beside it. A held thread that sleeps in the kernel can take a signal
+(`Steps`). It is stepped alone up to the start of its handler and stands there. The handler's
+first instruction, and the question whether the handler was installed with `SA_RESTART`, wait
+for the last report (`HandlerGoesOn`).
+
+| Configuration | Result |
+| --- | --- |
+| `loan-waits*`, `loan-beside`, `loan-children`, `loan-three` | hold: two waits, a blocked signal, two children, three threads |
+| `loan-signal`, `loan-signal-restart`, `loan-suspend` | hold: a signal taken in `wait4`, without and with `SA_RESTART`, and in `sigsuspend` |
+| `loan-signal-order`, `loan-signal-order-again` | a thread does stand at its handler during a loan, and during a second one: `NeverStands` and `NeverStandsAgain` are false |
+| `loan-lets-beside`, `loan-takes-signals`, `loan-opens-between` | an owed signal is sent at once, the mapping thread takes one, or the others run between the report and the second loan: `LoanIsAlone` is violated |
+| `loan-signal-runs`, `loan-signal-asks` | the step runs on into the handler, or the question comes at once: `LoanIsAlone` is violated |
+| `loan-signal-refused` | the step is refused: the run ends without one of the named reasons |
+| `loan-signal-lost`, `loan-signal-stays` | the step gives no signal, or the handler never goes on: `AsNative` and `NoEndlessWait` are violated |
 
 **When the signal is sent again.** Normally the code sends it before the thread runs any
 of its own code, and a signal that a thread can take comes before its next call.
@@ -137,6 +151,10 @@ ones in a run.
   calls at program exit; a fresh resend with no intervening stop and no run-on need not
   give a warning. In the code the end of the thread is noticed before the signal is sent
   again; after that the run ends with the reason when the program ends.
+- During a loan: a signal that ends the process, which needs no handler; a `SIGCHLD`
+  without a handler; and an ordinary signal for a thread that is not in a parked wait, which
+  ends the run with the reason. A parked wait's `SIGCHLD` stays pending here until after the
+  report. In the code it is owed and sent again.
 - A stop is one step, because the whole process is held during it. The debug
   helper's packets and time limits are not modelled. A hold that the source ends
   after a time limit simply lasts here.

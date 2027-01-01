@@ -74,5 +74,8 @@ No == FALSE
 \* One thread maps lent files while another waits, blocks or is owed its handler.
 LoanWaits == <<<<{Wait, File, Block}, {Wait, File}>>, <<Do(Map), Do(Map)>>>>
 LoanBeside == <<<<Some \ {Suspend}, Do(Block)>>, <<{Map, File}, Do(Map)>>>>
+\* A thread sleeps in wait4 or sigsuspend and takes a signal while another one maps.
+LoanSignal == <<<<Do(Wait), Do(File)>>, <<Do(Send(1, "A")), Do(Map), {File, Map}>>>>
+LoanSuspend == <<<<Do(Suspend), Do(File)>>, <<Do(Map), {File, Map}>>>>
 LoanThree == <<<<{Wait, Block}>>, <<Do(Map)>>, <<{Map, Sigwait(330, {"C"})}>>>>
 =============================================================================

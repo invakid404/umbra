@@ -46,3 +46,14 @@ loan-children	0	Model checking completed. No error has been found.
 loan-three	0	Model checking completed. No error has been found.
 loan-lets-beside	12	Invariant LoanIsAlone is violated.
 loan-takes-signals	12	Invariant LoanIsAlone is violated.
+loan-signal	0	Model checking completed. No error has been found.
+loan-signal-restart	0	Model checking completed. No error has been found.
+loan-suspend	0	Model checking completed. No error has been found.
+loan-signal-order	12	Invariant NeverStands is violated.
+loan-signal-order-again	12	Invariant NeverStandsAgain is violated.
+loan-signal-refused	12	Invariant OnlyNamed is violated.
+loan-signal-lost	12	Invariant AsNative is violated.
+loan-signal-runs	12	Invariant LoanIsAlone is violated.
+loan-signal-asks	12	Invariant LoanIsAlone is violated.
+loan-signal-stays	12	Invariant NoEndlessWait is violated.
+loan-opens-between	12	Invariant LoanIsAlone is violated.

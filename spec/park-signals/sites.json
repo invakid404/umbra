@@ -25,7 +25,10 @@
     "park-signals.SigwaitEnters",
     "park-signals.SigwaitStub",
     "park-signals.SigwaitRefused",
-    "park-signals.SigwaitAlone"
+    "park-signals.SigwaitAlone",
+    "park-signals.MapsAgain",
+    "park-signals.Steps",
+    "park-signals.HandlerGoesOn"
   ],
   "actions": [
     "park-signals.UserCall",
@@ -46,7 +49,10 @@
     "park-signals.SigwaitEnters",
     "park-signals.SigwaitStub",
     "park-signals.SigwaitRefused",
-    "park-signals.SigwaitAlone"
+    "park-signals.SigwaitAlone",
+    "park-signals.MapsAgain",
+    "park-signals.Steps",
+    "park-signals.HandlerGoesOn"
   ],
   "sites": [],
   "functions": {
@@ -165,6 +171,32 @@
         "sigwait_began",
         "sigwait_took",
         "sigwait_stays"
+      ]
+    },
+    "MapsAgain": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "continue_run",
+        "map_host"
+      ]
+    },
+    "Steps": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "go"
+      ],
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "signal_held",
+        "signal_parked",
+        "interrupt_packet",
+        "child_packet"
+      ]
+    },
+    "HandlerGoesOn": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "continue_run"
+      ],
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "handler_entered",
+        "query_restart"
       ]
     }
   }
