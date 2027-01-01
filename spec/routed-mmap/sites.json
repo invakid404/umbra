@@ -24,6 +24,7 @@
     "routed-mmap.Confirm",
     "routed-mmap.PrivateLend",
     "routed-mmap.PrivateMap",
+    "routed-mmap.PrivateReport",
     "routed-mmap.WriteBetween",
     "routed-mmap.Start",
     "routed-mmap.Hold",
@@ -78,6 +79,7 @@
     "routed-mmap.Confirm",
     "routed-mmap.PrivateLend",
     "routed-mmap.PrivateMap",
+    "routed-mmap.PrivateReport",
     "routed-mmap.WriteBetween",
     "routed-mmap.Start",
     "routed-mmap.Hold",
@@ -209,6 +211,14 @@
     "PrivateMap": {
       "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
         "umbra_mmap"
+      ]
+    },
+    "PrivateReport": {
+      "crates/umbra-platform-macos/interpose/umbra_interpose.c": [
+        "umbra_mmap"
+      ],
+      "crates/umbra-supervisor/src/events.rs": [
+        "map_routed"
       ]
     },
     "WriteBetween": {

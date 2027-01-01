@@ -34,6 +34,11 @@ mapped stores. A sync has no entry of its own. One call is served at
 a time. Stores, `munmap`, `mprotect` and the program's own `mmap` on a lent file
 are not calls Umbra sees. Another program changes the host file without any sign.
 
+A private mapping of an unchanged file is made from the host file, and the program reports it.
+If the run has changed the file since the loan, the bytes can be from outside, so the program
+drops that mapping and maps the run's file before its call returns (`PrivateReport`).
+`outside-private-writes` holds with this rule, and `private-unchecked` fails without it.
+
 `expectations.tsv` lists every configuration and its result. `view-*`, `stops-*`, `outside-*`
 and `sends-all`: the design holds, except `view-fails-and-goes-on`, where a run goes on after
 its view could not follow a write. `as-built-*`: one refusal text each, and the

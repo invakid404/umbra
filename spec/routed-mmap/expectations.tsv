@@ -31,6 +31,7 @@ outside-read-then-write	0	Model checking completed. No error has been found.
 outside-both-read	0	Model checking completed. No error has been found.
 outside-fork-moves	0	Model checking completed. No error has been found.
 outside-private-only	0	Model checking completed. No error has been found.
+outside-private-writes	0	Model checking completed. No error has been found.
 outside-stops	0	Model checking completed. No error has been found.
 stops-three-read	0	Model checking completed. No error has been found.
 stops-two-holders	0	Model checking completed. No error has been found.
@@ -98,3 +99,4 @@ with-managed-misses-send	0	Model checking completed. No error has been found.
 with-lends-before-list	0	Model checking completed. No error has been found.
 with-view-fails-and-goes-on	0	Model checking completed. No error has been found.
 with-no-seal-loads	0	Model checking completed. No error has been found.
+private-unchecked	12	Invariant PrivateIsNative is violated.

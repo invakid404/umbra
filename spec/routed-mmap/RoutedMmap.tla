@@ -24,6 +24,8 @@ CONSTANTS Procs, Prog,
   ChecksChild,
   Confirms,     \* "move": the report of a loan moves a range that is still the host's;
                 \* "no": nobody looks
+  Rechecks,     \* the report of a private loan of the host file asks whether the run has
+                \* changed the file since; if so, the mapping is made again
   Window,       \* from loan to report, and through msync, the caller runs alone
   Second,       \* the caller has a second thread that interferes once
   RightsHold,   \* mprotect follows the descriptor's rights
@@ -145,13 +147,23 @@ PrivateLend(p) ==
   /\ Served(p) /\ Op(p)[1] \in {"mapP", "mapPW"} /\ s.during[p] = {}
   /\ s' = [s EXCEPT !.during[p] = {s.N}, !.pr[p] = [None EXCEPT !.k = IF s.view THEN "lentV" ELSE IF s.copied THEN "lentS" ELSE "lentH"],
            !.busy = IF PrivateBy = "calls" THEN [who |-> p, call |-> "snap", step |-> "page2", got |-> Bytes] ELSE @]
+Lent(p) == s.pr[p].k \in {"lentH", "lentV", "lentS"}
 PrivateMap(p) ==
-  /\ s.during[p] # {} /\ Go
+  /\ s.during[p] # {} /\ Go /\ Lent(p)
   /\ IF PrivateBy = "calls" THEN s.busy.who = p ELSE Runs(p)
   /\ LET b == IF PrivateBy = "calls" THEN [s.busy.got EXCEPT ![3] = Bytes[3]]
               ELSE CASE s.pr[p].k = "lentH" -> s.H [] s.pr[p].k = "lentV" -> s.V [] OTHER -> s.S IN
-     s' = Next1([s EXCEPT !.pr[p] = [None EXCEPT !.k = IF PrivateBy = "shared" /\ s.view THEN "view" ELSE "own", !.w = TRUE, !.now = Op(p)[1] = "mapPW", !.b = b],
+     IF Rechecks /\ PrivateBy = "kernel" /\ s.pr[p].k = "lentH"
+     THEN s' = [s EXCEPT !.pr[p] = [None EXCEPT !.k = "mapped", !.b = b]]
+     ELSE s' = Next1([s EXCEPT !.pr[p] = [None EXCEPT !.k = IF PrivateBy = "shared" /\ s.view THEN "view" ELSE "own", !.w = TRUE, !.now = Op(p)[1] = "mapPW", !.b = b],
                  !.odd = @ \/ b \notin s.during[p], !.during[p] = {}, !.busy = IF PrivateBy = "calls" THEN Idle ELSE @], p)
+\* The report. If the run has changed the file since the loan, the bytes can be from
+\* outside: the program maps the run's file before its call returns.
+PrivateReport(p) ==
+  /\ Free /\ p \notin s.held /\ s.pr[p].k = "mapped"
+  /\ s' = IF s.taken THEN [s EXCEPT !.pr[p].k = IF s.view THEN "lentV" ELSE "lentS"]
+          ELSE Next1([s EXCEPT !.pr[p].k = "own", !.pr[p].w = TRUE, !.pr[p].now = Op(p)[1] = "mapPW",
+                      !.odd = @ \/ s.pr[p].b \notin s.during[p], !.during[p] = {}], p)
 WriteBetween(p) ==   \* as built, others are served between two pages
   /\ Go /\ s.busy.call = "snap" /\ s.busy.who # p /\ Op(p)[1] = "write" /\ ~s.view
   /\ LET c == Op(p)[2] IN
@@ -305,7 +317,7 @@ LateLoad(q) ==
 Next ==
   \/ \E p \in Procs :
      \/ Store(p) \/ Skip(p) \/ PrivateStore(p) \/ Raise(p) \/ RaisePrivate(p) \/ SecondThread(p) \/ Abort(p) \/ Unmap(p) \/ End(p) \/ Fork(p) \/ Enrol(p)
-     \/ Refuse(p) \/ Lend(p) \/ MapLent(p) \/ Confirm(p) \/ PrivateLend(p) \/ PrivateMap(p) \/ WriteBetween(p)
+     \/ Refuse(p) \/ Lend(p) \/ MapLent(p) \/ Confirm(p) \/ PrivateLend(p) \/ PrivateMap(p) \/ PrivateReport(p) \/ WriteBetween(p)
      \/ Start(p) \/ Hold(p) \/ Stage(p) \/ Block(p) \/ Move(p) \/ List(p) \/ Release(p) \/ Copy(p) \/ Put(p) \/ Show(p) \/ Place(p) \/ Done(p)
      \/ Read(p) \/ Sync(p) \/ TooLong(p) \/ Reopens(p) \/ LateLoad(p)
   \/ OutsideStore \/ RunEnd \/ Kernel \/ Submits \/ Settle \/ LateList \/ Commit \/ Again \/ EndOne \/ Failed \/ SendLook \/ SendPut \/ SendNote \/ SendNext \/ Flush \/ Fail \/ Cut
