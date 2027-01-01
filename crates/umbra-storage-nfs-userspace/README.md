@@ -208,7 +208,7 @@ empty or matches the seed byte for byte. Neither WAL nor SHM appears. The host
 stays unchanged. Journal completion and a clean resume describe the run,
 not a successful transaction. The readings do not identify the failing call.
 Positional writes and `fsync` are now served (#610), and the reading is the same with
-them. Locking and shared writable mappings remain open under #214. Dotlock access and removal are incomplete (#158 tracks rmdir).
+them. Shared writable mappings are served too (#613), again with the same reading. Locking remains open under #214. Dotlock access and removal are incomplete (#158 tracks rmdir).
 
 Path `statfs` keeps its native host view, while routed `fstatfs` reports synthetic
 run identity. These views may disagree, and an overlay-only pathname may fail
@@ -1107,7 +1107,7 @@ umbra must be able to represent it too.
 | Operation | Disposition |
 | --- | --- |
 | **A syscall the tracee issues from memory it wrote itself** | **Not mediated, and not mediable by this architecture.** Measured: a process can allocate memory, write `svc #0x80` into it, flip the page to `r-x` with no entitlement, and execute it. umbra breakpoints `svc` sites in the main image and in its own interposer, so an instruction at neither site is never trapped — under interposition and under syscall-breakpoint tracing alike. What fail-closes host file writes is the **kernel-enforced Seatbelt profile** installed before the target's first instruction, not the interception. Closing this needs kernel-assisted whole-process syscall filtering, which is outside the accepted setup. |
-| File mappings | Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies a regular file snapshot using positional reads and protects the result read-only. This does not model later changes, truncation or faults past EOF. Plain `MAP_SHARED` with `PROT_READ` on a read-only descriptor for an unshadowed regular host file shares the original bytes, including outside writes. The offset must be page aligned and the nonempty range must fit the file. A later read-only open is served, with `O_APPEND` too. A later copy into the store stops the run even after unmap, including through another name or child. Other shared requests and writable mappings end the run with a named refusal. In `slate_c13_04_shared_mapping` the native write succeeds; the routed call never returns, so neither the report nor the sentinel appears. The seed remains unchanged, the journal lacks completion and writer authority reopens. Anonymous mappings pass through (`slate_c13_05_anonymous_mapping`). |
+| File mappings | Regular files map natively, private and shared, with the kernel's own errno for invalid calls. Stores through a shared mapping are seen by reads and mappings of the same run at once, and reach the export at `msync`, a sync of the file or the end of the run. An interrupted run is refused at reopen, naming each file and its kept local copy; nothing is restored automatically. A mapping of an unchanged host file shows outside writes until the run first changes that file. Named refusals: a shared writable mapping, or a first change under a shared mapping, of a file with several names (#685); a first change of a mapped file over 4 GiB or whose pages do not stay in memory; a local volume without room for the copy (a plain private read is still served); a valid executable form when the process is at its hard descriptor limit. A load past the last page ends the run (#684). Only regular files the run routes: mounted and local modes are unchanged. Anonymous mappings pass through (`slate_c13_05_anonymous_mapping`). |
 | `unlinkat` of a shadow object | **A routed run cannot complete server-side unlink successfully against a server that does not report atomic `change_info4` for REMOVE: the server name is deleted, then the provider stops.** Measured against the Ganesha fixture, with the descriptor open *and* after closing it: `LeaseLost during namespace.remove: authority: object identity unproven: BLOCKED_RECOVERABLE: the REMOVE of <name> succeeded, but the server did not report atomic change info`, the run left recovery-required, and the writer release withheld. This is **this provider's own authority layer**, pre-existing and unrelated to routing — the same refusal a non-routed caller of `unlink` meets. Removing a base-only file through an overlay whiteout does not issue this REMOVE and can succeed; that is the path used by the descriptor metadata lifetime control. |
 | `rename` on an object **this run created or copied up** | Refused with **`ENOTSUP`** (`Errno(45)`), visibly, and the run survives. `rewrite` needs a kernel path this backend does not have, so `resolve` answers the tracee instead — see the “Intercepted path operations requiring a kernel rewrite target on an object this run created or copied up” row. |
 | Descriptor byte I/O after its **name stops resolving** | Routed reads can reuse a successful name walk until a possible mutation. Only the immediately following sequential read on the same open can also reuse the absence of a store copy and hiding markers. Base bytes are read fresh. Walking again can return `ENOENT`; retaining an open description does not supply handle-based storage I/O. Close uses the binding and `F_GETFD` reads only the live descriptor table. Filesystem metadata is different: `fstatfs` uses the immutable filesystem binding captured at open and remains valid after a successful routed unlink. This metadata lifetime does not establish byte-I/O lifetime. |
@@ -1209,8 +1209,9 @@ missing-evidence refusal back into a clean verdict.
 `routed_host_map_*` runs in Proof 1 with `UMBRA_NFS_RAW_FIXTURE` set.
 The tests compile `umbra-host-map.c` unless `UMBRA_HOST_MAP_PATH` names
 the compiled `umbra-host-map`. They check native and routed loads, including
-an outside writer, and require a named refusal before a conflicting mutation
-can record intent or create a shadow. Reopening must need no reconciliation.
+an outside writer, and a change of the mapped file: the mapping must show it, the
+store must have it and the host file must not. The two renames expect the errno 45
+of any routed rename (#158, #475). A file with two names is refused (#685).
 The `copy_swap` case uses `probe-copy-swap` to replace the host name after
 one chunk. From the first shared host mapping until run end, each host copy
 reads one checked handle into an anonymous temporary file, then checks the
@@ -1220,13 +1221,17 @@ directly into the store without staging. The `unlinkat` case removes the
 name from the run without copying the file or changing the host.
 Each case prints `routed: host_map_<case> verified` only after its checks.
 
+`routed_mapping_*` compiles `umbra-userspace-mapping.c` unless
+`UMBRA_MAPPING_PATH` names it. Each of its 58 cases must first pass natively, and
+the store must then have the bytes that the native run left in its file. For three
+sync cases the store is read while the program waits after the sync. `no_room` gives
+the run a volume of 8 MiB. Three cases expect the stop at a memory fault (#684).
+
 The rank-13 `slate_c13_` cases independently probe Rust `File::try_lock`,
 exclusive nonblocking `flock`, `fcntl(F_SETLK)`, shared file-backed mapping and anonymous
 mapping. Each native control succeeds. Rust and C exclusive locks and unlocks succeed
-in routed runs. Only the record lock returns `EBADF`(9), with tracee exit 9, `RunCompleted`, pipe bytes and EOF intact.
-The shared writable mapping ends the run before the second pipe round. The
-test checks the named refusal, absence of the report and sentinel, unchanged
-seed, no journal completion and successful writer reopen.
+in routed runs. A shared file mapping is stored to as natively.
+Only the record lock returns `EBADF`(9), with tracee exit 9, `RunCompleted`, pipe bytes and EOF intact.
 The anonymous mapping is supported and correct:
 tracee exit 0. The anonymous case still opens, reads and closes the seed before
 its `MAP_ANON` call, so the seed's unchanged copy-up is observable; the mapping

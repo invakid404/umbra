@@ -548,14 +548,14 @@ The M1 mechanisms named in the tracker spec are all present:
    anything but one or both times, or has another option or a wrong buffer size, ends
    the run and names the call, its descriptor and the reason. An attribute list or a
    time buffer that cannot be read answers `EFAULT`.
-   Public `mmap` with plain `MAP_PRIVATE` and `PROT_READ` copies a snapshot
-   using positional reads and `mprotect`, without modeling later changes or truncation.
-   For plain shared reads the provider opens the resolved host file read-only,
-   verifies the open handle's device, inode and size, and checks the requested
-   range and runtime page alignment. It maps the file locally, shares that view
-   into the stopped task with `mach_vm_remap` and releases the local view and
-   file. The child receives an address without a native file descriptor.
-   Writable views, extra shared flags and shared views of store files stop the run.
+   Public `mmap` of a routed file makes the kernel's own `mmap`: Umbra lends a local
+   file as a file port, the library makes a descriptor of it, maps it, closes it and
+   reports. Between the loan and the report only that thread runs and it takes no
+   signal, so no other thread sees the number. If no number is free the library raises
+   its soft limit for that one call. At the hard limit the provider maps the file and
+   places the range with `mach_vm_remap`; a valid executable form is refused there,
+   naming the descriptor limit. Public `msync` makes the kernel's call and then has
+   Umbra send what the range stored.
    Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The library
    replaces the names that the system library uses for its own reads, writes,
    closes, syncs and `fcntl` (`__write_nocancel` and the like), so a stdio flush is
@@ -878,10 +878,24 @@ system-wide certificate change counter `com.apple.AppleDatabaseChanged` in
 every mode. This shared memory object lives outside the run store. Changes
 are visible to other users of that object and can outlast the run.
 
-**Writable shared file mappings are unreachable in principle.** A store to a
-resident page is not a call of any kind, so neither a breakpoint nor an
-interposed function observes it. This needs a pager, and is tracked separately
-in `docs/design/syscall-matrix.md`.
+**Stores to a shared file mapping are not observed as they happen.** A store to a
+resident page is not a call of any kind. Umbra compares the mapped local copy with the
+stored bytes at `msync`, at a sync of the file and at the end of the run, so until then
+another run or a reader of the store sees older bytes. Programs of the same run do not:
+they map and read one copy.
+
+**The first change of a mapped host file moves its mappings.** `native/mapping.rs`
+copies the file while programs run, holds every task, corrects the copy to the file's
+bytes at that moment, takes all access from every shared range of the host file, and
+only then replaces the ranges one by one. If a step fails after that, the run ends;
+a program can meet a fault, but never two different files. A private mapping keeps its
+own moment and is not moved. The move is refused before any task is held for a file
+over 4 GiB or whose pages do not stay in memory, and it has five seconds from its start.
+A child that attaches after a move is moved before it runs.
+
+**A memory fault ends the run.** A load past the last page of a mapped file, or without
+rights, raises `SIGBUS` or `SIGSEGV` natively. Umbra does not hand a memory fault to
+the program (#684), so a handler does not run and the stop text names the issue.
 
 **Library initializers run before the syscall sites are planted, on a routed
 launch, and the interposer is inert until they have.** Finding the interposer's

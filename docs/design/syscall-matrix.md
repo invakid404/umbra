@@ -47,7 +47,7 @@ Statuses are intended M2 behavior for run-backed files: **emulated** through the
 | `flock` | Partial | Public routed shared and exclusive locks follow the open description within one run. Nonblocking conflicts give `EWOULDBLOCK`. Blocking conflicts, exclusive directory locks and mixed flags are refused. Direct kernel calls bypass the wrapper. M2 still requires external lock coordination, including fcntl interaction and NFS mapping with git/agent runtimes. |
 | `fsync`, `fdatasync` | emulated | H; explicit data/metadata barrier, original write errors and verifier recovery; receipts limited by qualification. No host fdatasync surrogate. |
 | `pipe` (and `pipe2`) | passthrough | Kernel pipe only; track descriptors, inheritance, poll and read/write dispatch. No persistent file content. |
-| `mmap`, `munmap`, `msync` | TODO | Routed macOS copies private read-only snapshots. Plain shared reads of unshadowed host files use a verified host view. Copy-up stops the run for the rest of that session, even after unmap. Shared store mappings and writable mappings stop the run. Full file-backed semantics require the design below. Anonymous mappings may pass through after flag/address validation and descriptor classification. |
+| `mmap`, `munmap`, `msync` | Partial | Routed macOS serves private and shared mappings of regular files; see the routed answers in the mmap section. Local and mounted modes are unchanged. Anonymous mappings pass through. |
 
 ## Darwin-facing surface
 
@@ -74,6 +74,20 @@ File-backed mmap remains in scope; leaving it permanently rejected does not comp
 | Replacement/unlink | Existing mappings remain on H. New opens/maps use P. Specify unlinked-object retention, truncate-below-mapping/SIGBUS, holes and partial last-page handling. |
 | `msync` | MS_SYNC waits for relevant dirty writeback and the advertised barrier; MS_ASYNC queues bounded work with retained errors. Specify INVALIDATE behavior and error reporting. |
 | `munmap`, exit, fork, `mprotect` | Define dirty-data ownership after unmap/exit, inherited/shared versus COW behavior, MAP_FIXED replacement and permission transitions. No success path may silently discard promised dirty shared bytes. Quiescence includes dirty mappings. |
+
+Answers of routed macOS runs (#613), where a mapped file is a local file that the kernel maps:
+
+| Mapping | Routed macOS |
+| --- | --- |
+| MAP_PRIVATE | The kernel's own private mapping, taken from the file's bytes at one moment of the call. Later changes by others do not show; its stores never leave the program. |
+| MAP_SHARED | All programs of the run map one local copy (the view), or the host file while the run has not changed it. Routed reads use the view. The first change moves every mapping to the view with all programs held; it is refused before the hold for a file over 4 GiB or whose pages do not stay in memory. |
+| External in-place edit | Shows in a mapping of an unchanged file, as for a native program. The run's copy no longer follows the host file. |
+| Replacement/unlink | Mappings keep their bytes. A routed rename is still refused (#158, #475). A load past the last page ends the run and is not handed to the program (#684). |
+| `msync` | The kernel answers first. Then the changed pieces of the range are sent and flushed; a storage error gives `EIO` and the pieces are sent again at the next sync. MS_ASYNC does the same work before it answers, so nothing is queued. |
+| `munmap`, exit, fork, `mprotect` | The kernel's own. Stores stay in the view and are sent before the run completes. An interrupted run is refused at reopen, which names each file and its kept view; nothing is restored automatically. |
+
+A shared mapping that can write, and the first change of a file mapped shared, are refused for a
+file with several names (#685).
 
 M2 design artifact must select a mechanism feasible on supported macOS with the existing security posture, prove controller-loss behavior, and state CPU/page-size/executable-map limits. If a new kernel extension, privileged service or FUSE dependency is required, return for scope approval; do not add it as an implementation detail. File-backed `execve`/`posix_spawn` and dynamic loading require a separate executable materialization/pager decision consistent with this table.
 

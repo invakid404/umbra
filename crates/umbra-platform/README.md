@@ -314,18 +314,20 @@ one `copyout_memory`.
 Routed positional reads use the same checked copy. The reserved seek and
 pread requests use opcodes 9 and 10. Only pread has an output buffer; its
 fourth argument is the explicit signed file offset. The supervisor handles
-logical descriptor paths, shared or writable mapping requests, `dup` and
+logical descriptor paths, mappings placed by Umbra, `dup` and
 `dup2` with opcodes 11 through 14. A routed `dup2` targeting a number below
 the fence reserves that kernel slot and adds a process-local binding. Opcodes 17
 through 28 carry the other descriptor calls: positional and vector transfers,
 `ftruncate`, status flags, `F_DUPFD`, syncs, times and the table of low numbers
 that a new image asks for. A vector call names its part list, and the
-supervisor reads the list and the parts.
-For a plain shared read, `TraceBackend::map_host` takes the stopped task and
-`HostMapping` (resolved path, object, size and range). The provider must
-check the binding and return a shared address without giving the task a
-native descriptor. The default refuses. Other shared and writable requests
-stop the run.
+supervisor reads the list and the parts. Opcodes 29 through 31 lend a file to map,
+report the mapping, and begin a sync of a mapped range.
+`TraceBackend::map_host` takes the stopped task and a `MapRequest`. `Lend` gives the
+task a port for a local file, and from then on only the calling thread may run until
+`End`. `Shown` does the same for a sync and answers which parts of the named files the
+range shows. `Check` takes the kernel's answer for a form on an empty file. `Place`
+maps for a program that has no descriptor number free. `Move` puts a local copy into
+every mapping of an unchanged host file, in all tasks, or fails. The default refuses.
 
 Bounded event polling uses the `bounded-event-poll-v1` platform capability.
 `EventPoll::Idle` is a quiet interval, not a trace event or a process exit. The

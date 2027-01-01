@@ -24,7 +24,8 @@ parsed arguments, because argv and environment carry paths and secrets.
 can be reconciled. It does not relaunch the program — that would need checkpoint-based
 recovery, which is unimplemented. A run that requires recovery prints a status line
 on stderr and exits nonzero, so a script cannot read success from a run it cannot
-use; a healthy run exits 0. Run enumeration is out of scope: the run ID is an
+use; a healthy run exits 0. For each file whose mapped stores may be missing from the
+run it also names the local copy that has them; it restores nothing. Run enumeration is out of scope: the run ID is an
 argument.
 
 ```text

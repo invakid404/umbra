@@ -158,14 +158,12 @@ routed regular files. An append of at least one byte lands whole at the file's
 current end. A sync call needs a run with `Durability::Remote`; any other receipt
 stops the run. Public `fchmod` sets ordinary permission bits in the run's store
 when the run's user owns the file. Copies of a descriptor share the position changed by seek;
-positional reads leave it alone. Plain `MAP_PRIVATE` with `PROT_READ` copies a
-snapshot without modeling later changes or truncation.
-Plain shared reads of unshadowed host files see outside writes. Once mapped,
-a file cannot be copied into the run's store, even after unmap. Removing
-its name with `unlinkat` needs no copy. From the first shared host mapping
-until run end, every host copy reads one checked handle and rechecks the
-name before recording a change. A conflicting
-copy, a shared mapping of a store file or a writable mapping stops the run. `F_GETPATH` returns the logical
+positional reads leave it alone. A routed regular file can be mapped, private or shared, for reading and
+writing: the program makes the kernel's own `mmap` on a local copy, or on the host file while
+the run has not changed it. Stores through a mapping reach the run's file at `msync`, a sync of
+the file or the end of the run. The first change of a file that programs map moves their
+mappings to the run's own copy; a file over 4 GiB, or with several names (#685), is refused
+there. A load past the end of a mapped file ends the run (#684). `F_GETPATH` returns the logical
 name and `F_GETLK` reports no record locks because none can be acquired. Selected devfs character devices and literal
 `/dev/fd/N` opens for descriptors outside the routed table go to the kernel.
 Ordinary files still

@@ -82,19 +82,36 @@ The transaction behavior below applies to ordinary-volume namespace operations.
 Local selected-mount operations return `LocalHost` before these handlers;
 `prepare` explicitly refuses that outcome.
 
-For a routed shared read the supervisor asks `register_host_mapping` to
-check the open descriptor against the current regular host file. The range
-must fit, the descriptor must be read-only and the file must have no shadow.
-The session remembers that object across all tasks until run end, even after
-close or unmap. A conflicting mutation, including a write through another
-hard link or a rename involving either endpoint, stops before preparation.
-Removing the name with `unlinkat` only records a whiteout. Until the first
-shared host mapping, copies use ordinary bounded reads without staging.
-After that, any name could be replaced by the mapped file. For every host
-copy the supervisor stages the bytes from one handle checked against
-the resolved file's device, inode, size and type. The overlay checks the
-source and any rename destination again before setting pending state or
-recording intent. The store receives only the staged bytes.
+### Mapped files
+
+For a routed `mmap` the supervisor asks `lend_mapping` which local file the program
+maps. A descriptor that cannot write, on a file the run has not changed and has no view
+of, gets the host file itself. Every other one gets the file's *view*: one local file
+per routed file, in the run's state directory, made from its current bytes. From then
+on reads and sizes come from the view. A write, a new length or a truncating open goes
+to the store first and then to the view. If the view cannot follow, the run ends.
+
+A shared mapping that can write makes the file *due*. Before the file is lent, a
+`JournalLifecycle::MappedStoresOpen` record with its object, name and view is flushed,
+and a second copy keeps the bytes that the store is known to have. A sync compares the
+two, sends the pieces that differ and flushes them. `finish_run` and `prepare_finish`
+do this for every due file, then flush a record that settles them, and only then
+complete the run. A refused piece answers `EIO` and stays due. `bind` never serves a
+run with unsettled files: `RecoveryState::mapped_stores` names each one and its view,
+which is kept. Nothing is restored, because only the user can tell which bytes are wanted.
+
+The first change of a host file that is mapped shared cannot be prepared at once.
+`mapping_to_move` then names the file and a new view, the platform moves all mappings
+to it, `mapping_moved` adopts it, and the supervisor resolves the call again. The copy
+into the store is read from the view, so an outside change after the move cannot
+appear in it. Removing the name with `unlinkat` only records a whiteout. From the
+first shared mapping of a host file, other copies are staged from one checked handle,
+and the source is checked again before intent is recorded.
+
+Two cases are refused by name. A file with several names cannot be mapped shared for
+writing, nor changed while it is mapped shared: the run's copy would change one name
+only (#685). A view that does not fit the local volume is refused with the bytes needed
+and free, except for a plain private read, which gets an anonymous copy instead.
 
 Existing-target exclusive creates, mkdirs and symlink creates answer `EEXIST`
 through `ResolvedAction::Deny`, including when the target is the namespace root.
