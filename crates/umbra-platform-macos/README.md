@@ -550,12 +550,15 @@ The M1 mechanisms named in the tracker spec are all present:
    time buffer that cannot be read answers `EFAULT`.
    Public `mmap` of a routed file makes the kernel's own `mmap`: Umbra lends a local
    file as a file port, the library makes a descriptor of it, maps it, closes it and
-   reports. Between the loan and the report only that thread runs and it takes no
+   reports. Between the loan and the report only that thread of the process runs and it takes no
    signal, so no other thread sees the number. If no number is free the library raises
    its soft limit for that one call. At the hard limit the provider maps the file and
-   places the range with `mach_vm_remap`; a valid executable form is refused there,
-   naming the descriptor limit. Public `msync` makes the kernel's call and then has
-   Umbra send what the range stored.
+   places the range with `mach_vm_remap`; an executable form is refused there, naming the
+   descriptor limit, except a private one that the kernel answers with `EINVAL` or `EACCES`.
+   If the local volume has no room for the copy of a changed file, a plain private read
+   gets anonymous memory filled by positional reads, and any other valid form ends the run.
+   Public `msync` holds the process's other threads, makes the kernel's call and, if that
+   worked, has Umbra send what the range stored.
    Neither `__fcntl` nor `__fcntl_nocancel` is a traced stub. The library
    replaces the names that the system library uses for its own reads, writes,
    closes, syncs and `fcntl` (`__write_nocancel` and the like), so a stdio flush is
@@ -879,18 +882,20 @@ every mode. This shared memory object lives outside the run store. Changes
 are visible to other users of that object and can outlast the run.
 
 **Stores to a shared file mapping are not observed as they happen.** A store to a
-resident page is not a call of any kind. Umbra compares the mapped local copy with the
-stored bytes at `msync`, at a sync of the file and at the end of the run, so until then
+resident page is not a call of any kind. Umbra compares the mapped local copy with a
+second one, of the bytes the store has, at `msync`, at a sync of the file and at the end of the run, so until then
 another run or a reader of the store sees older bytes. Programs of the same run do not:
 they map and read one copy.
 
-**The first change of a mapped host file moves its mappings.** `native/mapping.rs`
-copies the file while programs run, holds every task, corrects the copy to the file's
+**The first change of a host file that is mapped shared moves those mappings.** `native/mapping.rs`
+copies the file while the other programs run, holds every task, corrects the copy to the file's
 bytes at that moment, takes all access from every shared range of the host file, and
-only then replaces the ranges one by one. If a step fails after that, the run ends;
+only then replaces the ranges one by one. Any failure or refusal ends the run. After the block
 a program can meet a fault, but never two different files. A private mapping keeps its
 own moment and is not moved. The move is refused before any task is held for a file
-over 4 GiB or whose pages do not stay in memory, and it has five seconds from its start.
+over 4 GiB or whose pages do not stay in memory; one that grows past 4 GiB later is refused
+under the hold. Once the copy is made the move has five seconds. The limit is checked
+between its steps, so one long step can hold the programs for longer before the run ends.
 A child that attaches after a move is moved before it runs.
 
 **A memory fault ends the run.** A load past the last page of a mapped file, or without
@@ -998,8 +1003,8 @@ repeated checks for absent store names and clear whiteout markers without
 skipping device selection or the directory binding check.
 Every sequential read still reaches the supervisor and binds its own buffer,
 through a slot or a trap. Only the overlay
-can reuse the previous negative store lookup; the process never receives a
-host descriptor for a base file.
+can reuse the previous negative store lookup; a read never gives the process a
+host descriptor for a base file. Only `mmap` does, for the length of that one call.
 
 The last five rows are descriptor-relative and use the descriptor fence.
 `readdir` refills through `__getdirentries64`. The other four form a set for
@@ -1745,6 +1750,9 @@ returns (#646):
   `sigwait` is owed nothing);
 - the signal was sent again, and the thread was held before it took it;
 - another held thread has taken a signal in this way, which comes first.
+
+While a thread maps a routed file or is in its `msync`, no other thread of that process
+runs. An owed handler call comes after the report, and no notice is written for that time.
 
 Each recorded loss that waits behind another thread's call gets its own notice on the run's
 error output after one second of such waiting. A parked thread that is known to block the

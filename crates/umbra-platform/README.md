@@ -323,11 +323,12 @@ that a new image asks for. A vector call names its part list, and the
 supervisor reads the list and the parts. Opcodes 29 through 31 lend a file to map,
 report the mapping, and begin a sync of a mapped range.
 `TraceBackend::map_host` takes the stopped task and a `MapRequest`. `Lend` gives the
-task a port for a local file, and from then on only the calling thread may run until
+task a port for a local file, and from then on only the calling thread of that process may run until
 `End`. `Shown` does the same for a sync and answers which parts of the named files the
 range shows. `Check` takes the kernel's answer for a form on an empty file. `Place`
 maps for a program that has no descriptor number free. `Move` puts a local copy into
-every mapping of an unchanged host file, in all tasks, or fails. The default refuses.
+every shared mapping of an unchanged host file, in all live tasks, or fails; private
+mappings stay. The default refuses.
 
 Bounded event polling uses the `bounded-event-poll-v1` platform capability.
 `EventPoll::Idle` is a quiet interval, not a trace event or a process exit. The

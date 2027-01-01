@@ -329,8 +329,10 @@ or the floored interval leaves no timeout headroom before expiry.
 
 A routed `mmap` stops twice. At the first stop the supervisor asks the overlay which
 local file to lend and the platform to lend it. At the second the program has made the
-kernel's call. A missing descriptor returns `EBADF`; what the overlay refuses ends the
-run. `msync` also has two stops: which parts of which views the range shows is noted
+kernel's call. With no descriptor number free, Umbra places the mapping at a stop in between.
+A missing descriptor returns `EBADF`; what the overlay refuses ends the run. With no room for
+the local copy, an invalid call gets the kernel's errno and a plain private read is copied;
+anything else ends the run. `msync` also has two stops: which parts of which views the range shows is noted
 before the kernel's call, and they are sent to the store after it, if it worked.
 Closing or reusing the number has no effect on a mapping.
 
@@ -640,7 +642,7 @@ the two disagree. `validate` requires `experimental-userspace-interpose-v1` from
 the platform for such a run and `experimental-open-rewrite-v1` from storage for
 every other.
 
-Three things change for a routed run and nothing else does:
+Four things change for a routed run and nothing else does:
 
 1. **The launch** sets `LaunchPolicy::interpose` and `descriptor_limit`, so the
    platform loads umbra's interposer into the target image and fences the
@@ -712,12 +714,11 @@ spawn's starting directory, `start_entry` identifies special entries as
 non-directories without opening them. `can_search` asks the kernel to
 traverse the selected directory with the caller's permissions.
 
-After the first shared mapping of a host file, `stage_copy` checks the open
+While a host file that was mapped shared has not been moved, `stage_copy` checks the open
 file's type, device, inode and size against the resolved source. It reads
 that handle into an anonymous temporary file so the overlay can recheck
 the names before changing the store. A file that programs map is copied from its view.
-A run without a shared host mapping
-keeps using `read_at` for each chunk.
+Otherwise copies use `read_at` for each chunk.
 
 On macOS, for a component over 255 bytes, `start_name_too_long` uses
 `rustix::fs::open` with `libc::O_SEARCH` to open the selected directory

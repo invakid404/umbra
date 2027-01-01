@@ -1107,7 +1107,7 @@ umbra must be able to represent it too.
 | Operation | Disposition |
 | --- | --- |
 | **A syscall the tracee issues from memory it wrote itself** | **Not mediated, and not mediable by this architecture.** Measured: a process can allocate memory, write `svc #0x80` into it, flip the page to `r-x` with no entitlement, and execute it. umbra breakpoints `svc` sites in the main image and in its own interposer, so an instruction at neither site is never trapped — under interposition and under syscall-breakpoint tracing alike. What fail-closes host file writes is the **kernel-enforced Seatbelt profile** installed before the target's first instruction, not the interception. Closing this needs kernel-assisted whole-process syscall filtering, which is outside the accepted setup. |
-| File mappings | Regular files map natively, private and shared, with the kernel's own errno for invalid calls. Stores through a shared mapping are seen by reads and mappings of the same run at once, and reach the export at `msync`, a sync of the file or the end of the run. An interrupted run is refused at reopen, naming each file and its kept local copy; nothing is restored automatically. A mapping of an unchanged host file shows outside writes until the run first changes that file. Named refusals: a shared writable mapping, or a first change under a shared mapping, of a file with several names (#685); a first change of a mapped file over 4 GiB or whose pages do not stay in memory; a local volume without room for the copy (a plain private read is still served); a valid executable form when the process is at its hard descriptor limit. A load past the last page ends the run (#684). Only regular files the run routes: mounted and local modes are unchanged. Anonymous mappings pass through (`slate_c13_05_anonymous_mapping`). |
+| File mappings | Regular files map natively, private and shared, with the kernel's own errno for invalid calls. Stores through a shared mapping are seen by reads and mappings of the same run at once, and reach the export at `msync`, a sync of the file or the end of the run. An interrupted run is refused at reopen, naming each file and its kept local copy; nothing is restored automatically. A shared mapping of an unchanged host file shows outside writes until the run first changes that file. Named refusals: a shared writable mapping, or a first change under a shared mapping, of a file with several names (#685); a first change of a mapped file over 4 GiB or whose pages do not stay in memory; a local volume without room for the copy (a plain private read is still served); a valid executable form when the process is at its hard descriptor limit. A load past the last page ends the run (#684). Only regular files the run routes: mounted and local modes are unchanged. Anonymous mappings pass through (`slate_c13_05_anonymous_mapping`). |
 | `unlinkat` of a shadow object | **A routed run cannot complete server-side unlink successfully against a server that does not report atomic `change_info4` for REMOVE: the server name is deleted, then the provider stops.** Measured against the Ganesha fixture, with the descriptor open *and* after closing it: `LeaseLost during namespace.remove: authority: object identity unproven: BLOCKED_RECOVERABLE: the REMOVE of <name> succeeded, but the server did not report atomic change info`, the run left recovery-required, and the writer release withheld. This is **this provider's own authority layer**, pre-existing and unrelated to routing — the same refusal a non-routed caller of `unlink` meets. Removing a base-only file through an overlay whiteout does not issue this REMOVE and can succeed; that is the path used by the descriptor metadata lifetime control. |
 | `rename` on an object **this run created or copied up** | Refused with **`ENOTSUP`** (`Errno(45)`), visibly, and the run survives. `rewrite` needs a kernel path this backend does not have, so `resolve` answers the tracee instead — see the “Intercepted path operations requiring a kernel rewrite target on an object this run created or copied up” row. |
 | Descriptor byte I/O after its **name stops resolving** | Routed reads can reuse a successful name walk until a possible mutation. Only the immediately following sequential read on the same open can also reuse the absence of a store copy and hiding markers. Base bytes are read fresh. Walking again can return `ENOENT`; retaining an open description does not supply handle-based storage I/O. Close uses the binding and `F_GETFD` reads only the live descriptor table. Filesystem metadata is different: `fstatfs` uses the immutable filesystem binding captured at open and remains valid after a successful routed unlink. This metadata lifetime does not establish byte-I/O lifetime. |
@@ -1209,12 +1209,12 @@ missing-evidence refusal back into a clean verdict.
 `routed_host_map_*` runs in Proof 1 with `UMBRA_NFS_RAW_FIXTURE` set.
 The tests compile `umbra-host-map.c` unless `UMBRA_HOST_MAP_PATH` names
 the compiled `umbra-host-map`. They check native and routed loads, including
-an outside writer, and a change of the mapped file: the mapping must show it, the
-store must have it and the host file must not. The two renames expect the errno 45
-of any routed rename (#158, #475). A file with two names is refused (#685).
+an outside writer, and the first change of a mapped file (a write-open, a truncating open, new times): the
+mapping must keep its bytes, the store must have the copy and the host file must stay as it was. The two renames expect the errno 45
+of any routed rename (#158, #475). The first change of a file with two names is refused (#685).
 The `copy_swap` case uses `probe-copy-swap` to replace the host name after
-one chunk. From the first shared mapping of a host file until run end, each copy of an unmapped host file
-reads one checked handle into an anonymous temporary file, then checks the
+one chunk. While the run has a shared mapping of a host file
+that it has not changed, also after an unmap, each copy of another host file reads one checked handle into an anonymous temporary file, then checks the
 names again before recording intent. Allow temporary space for that copy.
 The `no_mapping` case checks that a run without a shared host mapping copies
 directly into the store without staging. The `unlinkat` case removes the
@@ -1222,10 +1222,13 @@ name from the run without copying the file or changing the host.
 Each case prints `routed: host_map_<case> verified` only after its checks.
 
 `routed_mapping_*` compiles `umbra-userspace-mapping.c` unless
-`UMBRA_MAPPING_PATH` names it. Each of its 58 cases must first pass natively, and
-the store must then have the bytes that the native run left in its file. For three
+`UMBRA_MAPPING_PATH` names it. Each of its 58 cases must first pass natively.
+Then 52 must complete under Umbra. Where such a run changed the file, the stored size and the
+first 128 bytes of each page must match the native file, except in `outside_after`, where the
+run keeps its own bytes. Six cases expect a named stop: three at a memory fault (#684),
+`several_names` (#685), `no_room`, and `script_marker`, which starts a file the run changed. For three
 sync cases the store is read while the program waits after the sync. `no_room` gives
-the run a volume of 8 MiB. Three cases expect the stop at a memory fault (#684).
+the run a volume of 8 MiB.
 
 The rank-13 `slate_c13_` cases independently probe Rust `File::try_lock`,
 exclusive nonblocking `flock`, `fcntl(F_SETLK)`, shared file-backed mapping and anonymous

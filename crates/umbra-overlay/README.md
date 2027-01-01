@@ -4,8 +4,8 @@ Storage-independent MVP overlay. Runtime dependencies are `umbra-core`,
 `umbra-storage`, `umbra-journal`, `rustix`, `serde`, `tracing`, and `uuid`.
 `umbra-storage-local`, `umbra-journal-file`, and `tempfile` are dev-dependencies
 for real-filesystem tests. This document covers the manifest, namespace contract,
-engine, provider protocol, and tests. The library selects no backend and performs
-no direct host filesystem I/O; storage and journal access use injected contracts.
+engine, provider protocol, and tests. The library selects no backend and performs no direct host filesystem I/O, except for the local copies
+of mapped files in the folder given to `set_mapped_views`; storage and journal access use injected contracts.
 
 `standard_namespace(storage, journal)` returns `Box<dyn NamespaceSession + Send>`;
 `Overlay::new(Box<dyn Storage>, Box<dyn Journal>)` exposes the same engine directly.
@@ -96,20 +96,22 @@ A shared mapping that can write makes the file *due*. Before the file is lent, a
 and a second copy keeps the bytes that the store is known to have. A sync compares the
 two, sends the pieces that differ and flushes them. `finish_run` and `prepare_finish`
 do this for every due file, then flush a record that settles them, and only then
-complete the run. A refused piece answers `EIO` and stays due. `bind` never serves a
+complete the run. In a sync, a piece that the store takes
+nothing of, or a failed flush, answers `EIO`, and the next sync of that range sends it again,
+also if a sync of another range worked meanwhile. A storage error on a write ends the run. `bind` never serves a
 run with unsettled files: `RecoveryState::mapped_stores` names each one and its view,
 which is kept. Nothing is restored, because only the user can tell which bytes are wanted.
 
 The first change of a host file that is mapped shared cannot be prepared at once.
-`mapping_to_move` then names the file and a new view, the platform moves all mappings
-to it, `mapping_moved` adopts it, and the supervisor resolves the call again. The copy
+`mapping_to_move` then names the file and a new view, the platform moves all shared
+mappings to it, `mapping_moved` adopts it, and the supervisor resolves the call again. The copy
 into the store is read from the view, so an outside change after the move cannot
-appear in it. Removing the name with `unlinkat` only records a whiteout. From the
-first shared mapping of a host file, other copies are staged from one checked handle,
+appear in it. Removing the name with `unlinkat` only records a whiteout. While a host file that the run has not changed has been
+mapped shared, copies of other host files are staged from one checked handle,
 and the source is checked again before intent is recorded.
 
 Two cases are refused by name. A file with several names cannot be mapped shared for
-writing, nor changed while it is mapped shared: the run's copy would change one name
+writing, nor changed once it was mapped shared, even after the unmap: the run's copy would change one name
 only (#685). A view that does not fit the local volume is refused with the bytes needed
 and free, except for a plain private read, which gets an anonymous copy instead.
 
@@ -123,7 +125,8 @@ local tests also resume the completed run and compare journal and object bytes.
 Resume does not restore a lost process or promise exactly-once syscall delivery.
 
 
-`resolve` performs lookups and plans actions without mutating storage or journal.
+`resolve` performs lookups and plans actions without mutating storage or journal,
+with one exception: a sync of a file with mapped stores sends and flushes them there.
 Only the most recently resolved plan can be prepared. Calls are serialized through
 `resolve -> prepare -> observe_result -> commit` (or `abort`); logical reads and
 new resolutions are blocked while a transaction is pending.
@@ -439,7 +442,8 @@ every case the engine cannot represent:
   with a refusal that names the call, its offset, the file's size and the readable
   bytes. A plain `write` keeps answering `EFAULT`.
 - `Sync` answers success only for a `Remote` receipt of the whole of this run, in
-  this epoch. Any other receipt, or a failed flush, stops the run. It never answers
+  this epoch. Any other receipt stops the run. So does a failed flush, except on a file
+  with mapped stores, where it answers `EIO`. It never answers
   `EBADF` for a live descriptor.
 - `SetDescriptorTimes` names no path. Like a write and an `Ftruncate`, it finds the
   file by the name it was opened with. After an unlink and a new file under that name,
@@ -522,6 +526,7 @@ Each mutation appends and flushes a typed Prepare intent before effects, then an
 ObservedResult, then a Commit. Record IDs and epochs are explicit; each storage
 primitive gets a distinct idempotency key. Reusing a completed operation ID is
 rejected. Physical mount paths never enter journal payloads.
+The one host path in a payload is the local copy named by `MappedStoresOpen`.
 
 Whiteout marker files are stored through injected Storage at
 `<run_root>/control/whiteouts/`. Each logical byte component becomes `c/<hex>`
@@ -1147,6 +1152,9 @@ stats for already proven misses. The tests cover the root, links, capacity,
 empty listings, short buffers, changes and aborts. Local and mounted modes
 must keep their original work on a second lookup.
 
+`cargo test -p umbra-overlay --lib mapped_` records the order of store writes, flushes
+and journal records for mapped files, and fails each of them in turn.
+
 `cargo test -p umbra-overlay --lib routed_copy_` uses controlled storage and
 provider frames. For the 16 MiB pattern the framed write requests must total
 less than four times the input, with identical shadow bytes. Separate short,
@@ -1257,8 +1265,8 @@ crate's `standard_namespace` and never opens a namespace descriptor.
   Renewal is permitted while a transaction is pending. A failed renewal latches
   the session poisoned, and an already-poisoned session refuses renewal.
 - `finish_run` durably completes an unarmed fresh command run: send mapped stores, flush run data,
-  settle the mapped files, append and flush a `RunCompleted` record, close the journal, release the writer, close
-  storage. The storage flush receipt must match the run and writer epoch and
+  settle the mapped files, append and flush a `RunCompleted` record, remove the local copies of
+  mapped files, close the journal, release the writer, close storage. The storage flush receipt must match the run and writer epoch and
   report non-None durability before completion is recorded. Once completion is
   durable, the session is terminal: each cleanup
   stage is attempted once, errors retain stage context, and bindings are cleared.

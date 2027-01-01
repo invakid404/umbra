@@ -22,6 +22,10 @@ Scope: one file of three cells (two on one page), three processes, one run.
 | A held program ended by signal 9 runs nothing more | 16 failed moves, six programs each |
 | A range without access faults, and a replaced one shows the new file | mover ended after each of 24 steps, programs run on: two files in 0; replaced one by one: 7 |
 
+Names in this table are cases of the check program used for the design, which is not in the
+tree, and `same-page-*` also of `umbra-userspace-mapping.c`. The `routed_mapping_*` tests check
+most of these rules natively before each routed run.
+
 ## Umbra
 
 `H` host file, `S` store, `D` its flushed state, `V` the view, `B` the bytes
@@ -30,11 +34,15 @@ mapped stores. A sync has no entry of its own. One call is served at
 a time. Stores, `munmap`, `mprotect` and the program's own `mmap` on a lent file
 are not calls Umbra sees. Another program changes the host file without any sign.
 
-`expectations.tsv` lists every configuration. `view-*`, `stops-*`, `outside-*`
-and `sends-all`: the design holds. `as-built-*`: one refusal text each, and the
-mixed snapshot. The others remove one safeguard and name the property that
-breaks. `managed-*` ends the run through prepare and commit, the others through
-one call. `no-block*`
+`expectations.tsv` lists every configuration and its result. `view-*`, `stops-*`, `outside-*`
+and `sends-all`: the design holds, except `view-fails-and-goes-on`, where a run goes on after
+its view could not follow a write. `as-built-*`: one refusal text each, and the
+mixed snapshot. `too-long*`: the
+move is refused before any hold, and holds. `with-X` is configuration X with its safeguard
+back, and holds. Of the rest, those that hold are `refused-change`, `releases-before-ending`
+and `managed-*` except `managed-misses-send`; every other one removes a safeguard and names
+the property that breaks. `managed-*` and `with-managed-misses-send` end the run through
+prepare and commit, the others through one call. `no-block*`
 replaces ranges one by one. `lost-store` has no other writer, so the run reaches its end and only the
 store is short.
 
@@ -45,6 +53,7 @@ exec, several files or names, short writes, the provider's own
 replay. Executable tests cover these. `sites.json` names the function that does
 each step; the checker proves the names exist, not what the functions do.
 
-Each program has two ranges of the file. One configuration removes one safeguard.
+Each program has two ranges of the file. `no-block-fails` and `no-seal-fails` remove a
+safeguard and also release programs before they end.
 `releases-before-ending` holds: once ranges are blocked first, the order of ending
 and releasing no longer matters.

@@ -80,10 +80,10 @@ Answers of routed macOS runs (#613), where a mapped file is a local file that th
 | Mapping | Routed macOS |
 | --- | --- |
 | MAP_PRIVATE | The kernel's own private mapping, taken from the file's bytes at one moment of the call. Later changes by others do not show; its stores never leave the program. |
-| MAP_SHARED | All programs of the run map one local copy (the view), or the host file while the run has not changed it. Routed reads use the view. The first change moves every mapping to the view with all programs held; it is refused before the hold for a file over 4 GiB or whose pages do not stay in memory. |
-| External in-place edit | Shows in a mapping of an unchanged file, as for a native program. The run's copy no longer follows the host file. |
+| MAP_SHARED | All programs of the run map one local copy (the view), or the host file while the run has not changed it. Routed reads use the view. The first change moves every shared mapping to the view with all programs held; it is refused before the hold for a file over 4 GiB or whose pages do not stay in memory. |
+| External in-place edit | Shows in a shared mapping of an unchanged file, as for a native program. The run's copy no longer follows the host file. |
 | Replacement/unlink | Mappings keep their bytes. A routed rename is still refused (#158, #475). A load past the last page ends the run and is not handed to the program (#684). |
-| `msync` | The kernel answers first. Then the changed pieces of the range are sent and flushed; a storage error gives `EIO` and the pieces are sent again at the next sync. MS_ASYNC does the same work before it answers, so nothing is queued. |
+| `msync` | The kernel answers first. Then the changed pieces of the range are sent and flushed; a failed flush, or a write that the store takes nothing of, gives `EIO` and the pieces are sent again at the next sync; any other storage error ends the run. MS_ASYNC does the same work before it answers, so nothing is queued. |
 | `munmap`, exit, fork, `mprotect` | The kernel's own. Stores stay in the view and are sent before the run completes. An interrupted run is refused at reopen, which names each file and its kept view; nothing is restored automatically. |
 
 A shared mapping that can write, and the first change of a file mapped shared, are refused for a
