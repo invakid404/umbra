@@ -3106,6 +3106,16 @@ impl Supervisor {
                 self.syncs.insert(thread, ranges);
                 self.descriptor_success(thread, &mut registers, 0)
             }
+            // An `mmap` reports with 1, an `msync` with 0.
+            umbra_platform::INTERPOSE_END_MAP if third == 1 => {
+                let context = self.process(task)?.context.clone();
+                let again = self.namespace.mapping_reported(&context, fd, second == 1)?;
+                if !again {
+                    self.platform.control.map_host(task, MapRequest::End)?;
+                }
+                // Until the next loan only this thread runs on.
+                self.descriptor_success(thread, &mut registers, u64::from(again))
+            }
             umbra_platform::INTERPOSE_END_MAP => {
                 self.platform.control.map_host(task, MapRequest::End)?;
                 let ranges = self.syncs.remove(&thread).unwrap_or_default();
@@ -3132,11 +3142,19 @@ impl Supervisor {
                     .namespace
                     .lend_mapping(&context, fd, flags & 1 != 0)
                     .map_err(|refusal| self.name_pending_pair(refusal, task, &registers))?;
+                if third == 1 && !matches!(lent, Ok(umbra_overlay::Lent::File(_))) {
+                    // The second loan of one `mmap` is not made, so nothing is left to report.
+                    self.platform.control.map_host(task, MapRequest::End)?;
+                }
                 let file = match lent {
                     Err(errno) => return self.deny_to_tracee(thread, &mut registers, errno),
                     Ok(umbra_overlay::Lent::File(file)) => file,
-                    Ok(umbra_overlay::Lent::NoRoom { empty, reason }) => {
-                        // A call the kernel refuses needs no copy.
+                    Ok(umbra_overlay::Lent::Refused {
+                        empty,
+                        reason,
+                        room,
+                    }) => {
+                        // The kernel answers an invalid call before any limit of Umbra.
                         let check = MapRequest::Check { file: empty, form };
                         let answer = self.platform.control.map_host(task, check)?;
                         let errno = answer.first().copied().unwrap_or(0);
@@ -3144,10 +3162,11 @@ impl Supervisor {
                             let errno = umbra_core::Errno(errno as i32);
                             return self.deny_to_tracee(thread, &mut registers, errno);
                         }
-                        if call == umbra_platform::INTERPOSE_LEND_MAP && (rights, flags) == (1, 2) {
+                        let plain = room && (rights, flags) == (1, 2);
+                        if plain && call == umbra_platform::INTERPOSE_LEND_MAP {
                             return self.descriptor_success(thread, &mut registers, 0);
                         }
-                        return Err(reason);
+                        return Err(self.name_pending_pair(reason, task, &registers));
                     }
                 };
                 if call == umbra_platform::INTERPOSE_LEND_MAP {

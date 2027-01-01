@@ -630,9 +630,12 @@ static void *umbra_mmap(void *address, size_t length, int prot, int flags,
     const unsigned all = ~0u;
     unsigned before;
     int failed = 0, told = 0, saved = 0;
-    void *result = MAP_FAILED;
+    long again = 0;
+    void *result;
     pthread_sigmask(1 /* SIG_BLOCK */, &all, &before);
-    long port = umbra_trap(UMBRA_OP_LEND_MAP, fd, (long)form, 0, &failed);
+map:
+    result = MAP_FAILED;
+    long port = umbra_trap(UMBRA_OP_LEND_MAP, fd, (long)form, again, &failed);
     if (failed || !port) {
         pthread_sigmask(3 /* SIG_SETMASK */, &before, 0);
         if (!failed) return umbra_map_copy(address, length, fd, offset);
@@ -654,7 +657,13 @@ static void *umbra_mmap(void *address, size_t length, int prot, int flags,
         else result = (void *)placed;
     }
     if (result != MAP_FAILED && (flags & MAP_SHARED)) umbra_mapped_shared = 1;
-    umbra_trap(UMBRA_OP_END_MAP, (long)umbra_control.floor, 0, 0, &told);
+    again = umbra_trap(UMBRA_OP_END_MAP, fd, result != MAP_FAILED, 1, &told);
+    if (again == 1 && !told) {
+        /* The run changed the file since the loan, so a private mapping can have bytes
+         * that the run never had. Nobody has seen it. The next loan is the run's file. */
+        munmap(result, length);
+        goto map;
+    }
     pthread_sigmask(3 /* SIG_SETMASK */, &before, 0);
     if (result == MAP_FAILED) errno = saved;
     return result;

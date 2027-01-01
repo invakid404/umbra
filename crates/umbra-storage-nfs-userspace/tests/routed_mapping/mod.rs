@@ -37,11 +37,8 @@ fn pages(bytes: &[u8]) -> (u64, Vec<Vec<u8>>) {
 /// Does the program of this case wait for an act outside?
 pub(super) fn waits(case: &str, routed: bool) -> bool {
     case.starts_with("outside_")
-        || routed
-            && matches!(
-                case,
-                "msync_reader" | "msync_page" | "fsync_other" | "private_outside"
-            )
+        || matches!(case, "msync_reader" | "msync_page" | "fsync_other")
+        || routed && case == "private_outside"
 }
 
 /// Run `command` with a socket as its standard input and output. When the program
@@ -61,11 +58,14 @@ pub(super) fn acknowledged(
         .unwrap();
     drop(command);
     // A run that ends first closes the socket: its own text then says why.
-    let said = (&here).bytes().next().map(|byte| {
-        byte.expect("the program's word");
-        act();
-        here.write_all(b"x")
-    });
+    let said = match here.read_exact(&mut [0]) {
+        Ok(()) => {
+            act();
+            Some(here.write_all(b"x"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+        Err(e) => panic!("routed: the program's word: {e}"),
+    };
     drop(here);
     let output = child.wait_with_output().unwrap();
     let text = String::from_utf8_lossy(&output.stderr);

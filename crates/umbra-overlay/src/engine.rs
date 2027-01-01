@@ -2333,14 +2333,21 @@ impl Overlay {
         changes: bool,
     ) -> Result<()> {
         let current = absent(self.lookup(path))?;
-        let mapped = |(s, _): &CopyEntry| self.protected_maps.contains(&s.object_id);
+        let mapped = |(s, _): &CopyEntry| self.maps_host(&s.object_id);
         // The call was resolved without a view, so the name shows another file now.
         if changes && current.as_ref().is_some_and(mapped) {
-            return Err(unsupported("shadow of shared mapped file"));
+            return Err(unsupported(
+                "first copy of a routed file: its name shows another file since the call was \
+                 looked up, and programs map that one. Its mappings had to move to the run's \
+                 copy before the call, so the change cannot reach them now",
+            ));
         }
         let identity = |(s, shadow): &CopyEntry| (s.object_id, s.kind, s.len, *shadow);
         if current.as_ref().map(identity) != expected.as_ref().map(identity) {
-            return Err(unsupported("shared mapping binding changed"));
+            return Err(unsupported(
+                "first copy of a routed file: its name shows another file or size than when the \
+                 call was looked up, so Umbra cannot tell which bytes the call is for",
+            ));
         }
         Ok(())
     }
@@ -3009,7 +3016,7 @@ impl Overlay {
             memory_writes: vec![],
         });
         self.planned = Some(Plan {
-            bindings: (!self.protected_maps.is_empty()).then_some(CopyBindings {
+            bindings: self.maps_hosts().then_some(CopyBindings {
                 source: Some((stat, shadow)),
                 destination: None,
             }),
@@ -3978,7 +3985,7 @@ impl Overlay {
                     memory_writes: vec![],
                 });
                 self.planned = Some(Plan {
-                    bindings: (!self.protected_maps.is_empty()).then_some(CopyBindings {
+                    bindings: self.maps_hosts().then_some(CopyBindings {
                         source: Some((stat, shadow)),
                         destination: None,
                     }),
@@ -4013,7 +4020,7 @@ impl Overlay {
                     memory_writes: vec![],
                 });
                 self.planned = Some(Plan {
-                    bindings: (!self.protected_maps.is_empty()).then_some(CopyBindings {
+                    bindings: self.maps_hosts().then_some(CopyBindings {
                         source: Some((stat, shadow)),
                         destination: None,
                     }),
@@ -4056,7 +4063,7 @@ impl Overlay {
                 self.check_mapped(&path, &stat)?;
                 let action = success();
                 self.planned = Some(Plan {
-                    bindings: (!self.protected_maps.is_empty()).then_some(CopyBindings {
+                    bindings: self.maps_hosts().then_some(CopyBindings {
                         source: Some((stat, shadow)),
                         destination: None,
                     }),
@@ -4164,7 +4171,7 @@ impl Overlay {
         // Before validation can return an errno and before a Prepare record.
         // Match object identity so another process or hard link cannot copy it.
         // An append open that can not write changes no object.
-        let guard = !self.protected_maps.is_empty()
+        let guard = self.maps_hosts()
             && !reads_only
             && super::dispatch(operation) == super::Dispatch::Materialise;
         // A mapping keeps the bytes of a file whose name goes, and a routed rename is
@@ -4904,6 +4911,14 @@ impl NamespaceSession for Overlay {
     ) -> Result<std::result::Result<Lent, Errno>> {
         self.lend(context, fd, shared)
     }
+    fn mapping_reported(
+        &mut self,
+        context: &ProcessContext,
+        fd: TracedFd,
+        worked: bool,
+    ) -> Result<bool> {
+        self.reported(context, fd, worked)
+    }
     fn mapping_to_move(&mut self) -> Result<Option<(MappedFile, BytePath)>> {
         self.wanted_move()
     }
@@ -5093,7 +5108,7 @@ impl NamespaceSession for Overlay {
             }
         }
         // Resolving takes the request. If a mapped file must move first, it is needed again.
-        self.kept_request = (!self.protected_maps.is_empty()).then(|| request.clone());
+        self.kept_request = self.maps_hosts().then(|| request.clone());
         self.routed_request = Some(request);
         Ok(())
     }
@@ -5303,7 +5318,7 @@ impl NamespaceSession for Overlay {
         // distinguish "this journal is unreconcilable" from "binding failed".
         // Exposing a read surface on a poisoned session would be a separate
         // decision, and #65 does not make it.
-        // Two independent grounds, ORed, and they answer different questions.
+        // Three independent grounds, ORed, and they answer different questions.
         //
         // `recovery_required` is a *declaration*: a previous session journaled
         // `JournalLifecycle::RecoveryRequired` because it aborted a transaction it
@@ -5324,12 +5339,12 @@ impl NamespaceSession for Overlay {
         // half the test and why `observed_result` is a complete discriminator
         // for it.
         //
-        // Neither ground subsumes the other, and both poison rather than refuse.
+        // Mapped stores that no record settled are the third: the store may have older
+        // bytes than the view, and nothing here can say which are wanted.
+        //
+        // No ground subsumes another, and each poisons rather than refuses.
         // `all`, so an inventory with nothing in it is vacuously reconcilable --
         // which is right, and is the E6 case.
-        //
-        // Mapped stores that no record settled are a third ground: the store may have
-        // older bytes than the view, and nothing here can say which are wanted.
         let poisoned = config.recovery.recovery_required
             || !config.recovery.mapped_stores.is_empty()
             || config

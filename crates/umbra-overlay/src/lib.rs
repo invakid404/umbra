@@ -102,12 +102,14 @@ pub trait NamespaceResolver {
 pub enum Lent {
     /// This file.
     File(umbra_core::MappedFile),
-    /// The file changed, and this machine has no room for its local copy.
-    NoRoom {
+    /// Umbra has no file for a valid call. The kernel still answers an invalid one.
+    Refused {
         /// An empty file to ask the kernel about the arguments.
         empty: umbra_core::MappedFile,
-        /// The numbers.
+        /// Why there is none.
         reason: umbra_core::UmbraError,
+        /// Only room for a local copy is missing.
+        room: bool,
     },
 }
 
@@ -133,6 +135,16 @@ pub trait NamespaceSession: NamespaceResolver {
             "mmap",
             "mapping of routed file",
         ))
+    }
+    /// The program's `mmap` of a lent file is over, and `worked` says whether it mapped.
+    /// `true`: the run changed the file meanwhile, so the mapping must be made again.
+    fn mapping_reported(
+        &mut self,
+        _context: &ProcessContext,
+        _fd: umbra_core::TracedFd,
+        _worked: bool,
+    ) -> Result<bool> {
+        Ok(false)
     }
     /// After `resolve` refused the first change of a file whose unchanged host bytes
     /// programs map: that file, and the name for its new view. Once every mapping shows the

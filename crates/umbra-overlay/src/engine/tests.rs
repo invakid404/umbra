@@ -1132,7 +1132,7 @@ fn mapped_prepare_swap(op: FsOp, replaced: &str) {
         .prepare(OperationId(Uuid::new_v4()), &action)
         .unwrap_err();
     assert_eq!(refusal.kind, ErrorKind::UnsupportedCapability);
-    assert!(refusal.context.contains("shadow of shared mapped file"));
+    assert!(refusal.context.contains("programs map that one"));
     assert!(f.overlay.pending.is_none() && !f.overlay.poisoned);
     assert!(f.log.lock().unwrap().records.is_empty());
     assert_eq!(fs::read_dir(&f.shadow_root).unwrap().count(), 0);
@@ -1151,6 +1151,47 @@ fn mapped_prepare_swap(op: FsOp, replaced: &str) {
             .object_id,
         state.object
     );
+}
+
+/// The report of a mapped host file. A failed call leaves nothing mapped. A private mapping
+/// must be made again exactly if the run changed the file since the loan.
+#[test]
+fn mapped_report() {
+    let fd = TracedFd(4096);
+    let mut f = positioned_fixture();
+    let object = f.process.fds[&fd].object;
+    f.lend(fd);
+    assert!(f.overlay.maps_host(&object), "during the loan");
+    assert!(!f.overlay.mapping_reported(&f.process, fd, false).unwrap());
+    assert!(!f.overlay.maps_host(&object), "after a call that failed");
+
+    let private = |f: &mut Fixture| {
+        let lent = f.overlay.lend_mapping(&f.process, fd, false);
+        let Ok(Ok(Lent::File(file))) = lent else {
+            panic!("{lent:?}")
+        };
+        file.object.is_some()
+    };
+    assert!(private(&mut f) && !f.overlay.maps_host(&object));
+    assert!(!f.overlay.mapping_reported(&f.process, fd, true).unwrap());
+
+    f.lend(fd);
+    assert!(!f.overlay.mapping_reported(&f.process, fd, true).unwrap());
+    assert!(f.overlay.maps_host(&object), "a shared mapping that worked");
+
+    // Lent before the run's first change, and reported after it.
+    assert!(private(&mut f));
+    let (path, stat) = (
+        root(b"seed").unwrap(),
+        f.overlay.lookup(&root(b"seed").unwrap()),
+    );
+    f.overlay.check_mapped(&path, &stat.unwrap().0).unwrap_err();
+    let (_, view) = f.overlay.mapping_to_move().unwrap().unwrap();
+    fs::write(native(&view), b"run").unwrap();
+    f.overlay.mapping_moved().unwrap();
+    assert!(f.overlay.mapping_reported(&f.process, fd, true).unwrap());
+    assert!(!private(&mut f), "the second loan is the view");
+    assert!(!f.overlay.mapping_reported(&f.process, fd, true).unwrap());
 }
 
 #[test]

@@ -2,6 +2,9 @@
 //!
 //! From the moment a file has a view, its size and every read of it come from the view.
 //! A change goes to the store first, then to the view, then to the bytes noted as sent.
+//!
+//! Umbra keeps the names of these files and opens one only for a use: a run can map more
+//! files than a process may have open.
 use super::*;
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
@@ -19,6 +22,9 @@ pub(super) struct Views {
     files: BTreeMap<Vec<u8>, View>,
     /// The first change of a file whose unchanged host bytes programs map.
     wanted: Option<Wanted>,
+    /// Unchanged host files that programs are mapping: lent, and not reported yet. A
+    /// program has one at most, because only the thread that maps runs in it.
+    loans: BTreeMap<TaskId, Loan>,
     /// A record names files whose stores no record settled.
     open: bool,
 }
@@ -29,9 +35,13 @@ struct Wanted {
     name: PathBuf,
 }
 
+struct Loan {
+    object: ObjectId,
+    shared: bool,
+}
+
 /// One local file with the run's bytes. Programs map it.
 struct View {
-    file: File,
     name: PathBuf,
     /// Set when a program can store to it through a mapping.
     due: Option<Sent>,
@@ -39,7 +49,7 @@ struct View {
 
 /// What the store has of a file that programs can change without a call.
 struct Sent {
-    bytes: File,
+    bytes: PathBuf,
     /// Starts of the pieces sent since the last flush.
     unflushed: BTreeSet<u64>,
     /// Starts of the pieces that a failed flush may have lost. Each is sent again.
@@ -51,9 +61,27 @@ enum NoCopy {
     Room(UmbraError),
     Failed(UmbraError),
 }
+impl From<UmbraError> for NoCopy {
+    fn from(e: UmbraError) -> Self {
+        Self::Failed(e)
+    }
+}
 
 fn failed(e: std::io::Error) -> UmbraError {
     error(ErrorKind::Io, &format!("local copy of a mapped file: {e}"))
+}
+
+/// One of the run's own files, for one use.
+fn open(name: &Path) -> Result<File> {
+    let file = File::options().read(true).write(true).open(name);
+    file.map_err(failed)
+}
+
+impl View {
+    /// The files that follow each change the store took.
+    fn files(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.name).chain(self.due.as_ref().map(|sent| &sent.bytes))
+    }
 }
 
 impl Views {
@@ -86,12 +114,14 @@ impl Views {
         out: &mut [u8],
     ) -> Option<Result<usize>> {
         let view = self.files.get(path.as_bytes())?;
-        Some(view.file.read_at(out, at).map_err(failed))
+        let file = File::open(&view.name);
+        Some(file.and_then(|f| f.read_at(out, at)).map_err(failed))
     }
 
     pub(super) fn len(&self, path: &StoragePath) -> Option<Result<u64>> {
         let view = self.files.get(path.as_bytes())?;
-        Some(view.file.metadata().map(|m| m.len()).map_err(failed))
+        let found = std::fs::metadata(&view.name);
+        Some(found.map(|m| m.len()).map_err(failed))
     }
 
     /// The view as the source of the first stored copy.
@@ -106,11 +136,8 @@ impl Views {
         let Some(view) = self.files.get(path.as_bytes()) else {
             return Ok(());
         };
-        view.file.write_all_at(bytes, at).map_err(failed)?;
-        if let Some(sent) = &view.due {
-            sent.bytes.write_all_at(bytes, at).map_err(failed)?;
-        }
-        Ok(())
+        view.files()
+            .try_for_each(|name| open(name)?.write_all_at(bytes, at).map_err(failed))
     }
 
     /// The store cut or extended the file.
@@ -118,18 +145,16 @@ impl Views {
         let Some(view) = self.files.get(path.as_bytes()) else {
             return Ok(());
         };
-        view.file.set_len(len).map_err(failed)?;
-        if let Some(sent) = &view.due {
-            sent.bytes.set_len(len).map_err(failed)?;
-        }
-        Ok(())
+        view.files()
+            .try_for_each(|name| open(name)?.set_len(len).map_err(failed))
     }
 
     /// Make the next change of this view fail.
     #[cfg(test)]
     pub(super) fn stop_writes(&mut self, path: &StoragePath) {
-        let view = self.files.get_mut(path.as_bytes()).unwrap();
-        view.file = File::open(&view.name).unwrap();
+        let view = &self.files[path.as_bytes()];
+        let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o400);
+        std::fs::set_permissions(&view.name, read_only).unwrap();
     }
 
     /// The name went. Mappings keep the file, and no name can show later stores.
@@ -197,10 +222,21 @@ impl Overlay {
         Ok(origin.map_or(1, |s| s.link_count).max(stat.link_count))
     }
 
+    /// Whether programs map this unchanged host file, shared, or are about to.
+    pub(super) fn maps_host(&self, object: &ObjectId) -> bool {
+        let lent = |l: &Loan| l.shared && l.object == *object;
+        self.protected_maps.contains(object) || self.views.loans.values().any(lent)
+    }
+
+    /// Whether programs map any unchanged host file, shared, or are about to.
+    pub(super) fn maps_hosts(&self) -> bool {
+        !self.protected_maps.is_empty() || self.views.loans.values().any(|l| l.shared)
+    }
+
     /// Before the first change of a file whose unchanged host bytes programs map: ask for
     /// its view. The caller moves the mappings and resolves the call again.
     pub(super) fn check_mapped(&mut self, path: &StoragePath, stat: &BlobStat) -> Result<()> {
-        if !self.protected_maps.contains(&stat.object_id) {
+        if !self.maps_host(&stat.object_id) {
             return Ok(());
         }
         if stat.link_count > 1 {
@@ -235,13 +271,14 @@ impl Overlay {
         let wanted = self.views.wanted.take();
         let wanted = wanted.ok_or_else(|| error(ErrorKind::InvalidState, "no mapping to move"))?;
         self.routed_request = self.kept_request.take();
+        // A program that is mapping the file now gets the view at its report.
         self.protected_maps.remove(&wanted.object);
-        let file = File::options().read(true).write(true).open(&wanted.name);
-        let file = file.map_err(failed)?;
+        let stays = |l: &Loan| !l.shared || l.object != wanted.object;
+        self.views.loans.retain(|_, l| stays(l));
         let (name, due) = (wanted.name, None);
         self.views
             .files
-            .insert(wanted.path.as_bytes().to_vec(), View { file, name, due });
+            .insert(wanted.path.as_bytes().to_vec(), View { name, due });
         // A cached walk may hold the host's size.
         self.clear_prefixes();
         Ok(())
@@ -255,6 +292,7 @@ impl Overlay {
     ) -> Result<std::result::Result<Lent, Errno>> {
         self.idle()?;
         self.views.wanted = None;
+        self.views.loans.remove(&context.task);
         if !self.routed()? {
             return Err(unsupported("mapping of routed file"));
         }
@@ -271,60 +309,109 @@ impl Overlay {
                 write: false,
             })));
         }
+        let (reason, room) = match self.lend_file(context, fd, shared) {
+            Ok(lent) => return Ok(lent.map(Lent::File)),
+            Err(NoCopy::Room(reason)) => (reason, true),
+            // A limit of Umbra, or a name that went. Other failures are not the call's.
+            Err(NoCopy::Failed(reason)) => match reason.kind {
+                ErrorKind::UnsupportedCapability | ErrorKind::NotFound => (reason, false),
+                _ => return Err(reason),
+            },
+        };
+        let empty = MappedFile {
+            path: local_name(&self.views.folder()?.join("empty"))?,
+            object: None,
+            read: state.flags.read,
+            write: state.flags.write,
+        };
+        Ok(Ok(Lent::Refused {
+            empty,
+            reason,
+            room,
+        }))
+    }
+
+    /// The local file for a mapping of this descriptor.
+    fn lend_file(
+        &mut self,
+        context: &ProcessContext,
+        fd: TracedFd,
+        shared: bool,
+    ) -> std::result::Result<std::result::Result<MappedFile, Errno>, NoCopy> {
         if shared {
-            if let Ok((_, path)) = self.routed_binding(context, fd, true)? {
+            if let Ok((state, path)) = self.routed_binding(context, fd, true)? {
                 let found = absent(self.lookup(&path))?;
                 if found.is_some_and(|(s, shadow)| !shadow && s.object_id != state.object) {
-                    return Err(unsupported("shared mapping binding changed"));
+                    return Err(NoCopy::Failed(unsupported(
+                        "shared mmap of a routed file: its name shows another file than the one \
+                         the program opened, and Umbra finds the file to map only by its name",
+                    )));
                 }
             }
         }
         let (state, path, stat, shadow) = match self.positioned_binding(context, fd)? {
             Ok(binding) => binding,
             Err(ResolvedAction::Deny(errno)) => return Ok(Err(errno)),
-            Err(_) => return Err(error(ErrorKind::InvalidState, "descriptor of a mapping")),
+            Err(_) => return Err(error(ErrorKind::InvalidState, "descriptor of a mapping").into()),
         };
         if stat.kind != ObjectKind::File {
-            return Err(error(ErrorKind::InvalidPath, "mapped object is not a file"));
+            return Err(error(ErrorKind::InvalidPath, "mapped object is not a file").into());
         }
         if !shadow && !state.flags.write && !self.views.files.contains_key(path.as_bytes()) {
-            if shared {
-                self.protected_maps.insert(stat.object_id);
-            }
-            return Ok(Ok(Lent::File(MappedFile {
+            let object = stat.object_id;
+            let loan = Loan { object, shared };
+            self.views.loans.insert(context.task, loan);
+            return Ok(Ok(MappedFile {
                 path: host_name(&path)?,
-                object: Some(stat.object_id),
+                object: Some(object),
                 read: true,
                 write: false,
-            })));
+            }));
         }
         let writes = shared && state.flags.write;
         if writes {
             let names = self.several_names(&path, &stat, shadow)?;
             if names > 1 {
-                return Err(unsupported(&format!(
+                return Err(NoCopy::Failed(unsupported(&format!(
                     "shared writable mapping of a routed file with {names} names: the run's copy \
                      would change one name only (#685)"
-                )));
+                ))));
             }
         }
-        match self.view_for(&path, &stat, shadow, writes) {
-            Ok(name) => Ok(Ok(Lent::File(MappedFile {
-                path: local_name(&name)?,
-                object: None,
-                read: state.flags.read,
-                write: state.flags.write,
-            }))),
-            Err(NoCopy::Failed(e)) => Err(e),
-            Err(NoCopy::Room(reason)) => {
-                let empty = MappedFile {
-                    path: local_name(&self.views.folder()?.join("empty"))?,
-                    object: None,
-                    read: state.flags.read,
-                    write: state.flags.write,
-                };
-                Ok(Ok(Lent::NoRoom { empty, reason }))
+        let name = self.view_for(&path, &stat, shadow, writes)?;
+        Ok(Ok(MappedFile {
+            path: local_name(&name)?,
+            object: None,
+            read: state.flags.read,
+            write: state.flags.write,
+        }))
+    }
+
+    /// The program's `mmap` of a lent file is over. `true`: it must drop that mapping and
+    /// map again.
+    ///
+    /// A private mapping of the host file has the file's bytes of its own moment. If the
+    /// run still follows the host file now, it did at that moment too. If the run changed
+    /// the file meanwhile, the bytes can be from outside.
+    pub(super) fn reported(
+        &mut self,
+        context: &ProcessContext,
+        fd: TracedFd,
+        worked: bool,
+    ) -> Result<bool> {
+        self.idle()?;
+        let Some(loan) = self.views.loans.remove(&context.task).filter(|_| worked) else {
+            return Ok(false);
+        };
+        if loan.shared {
+            self.protected_maps.insert(loan.object);
+            return Ok(false);
+        }
+        match self.positioned_binding(context, fd)? {
+            Ok((_, path, _, shadow)) => {
+                Ok(shadow || self.views.files.contains_key(path.as_bytes()))
             }
+            Err(_) => Err(error(ErrorKind::InvalidState, "descriptor of a mapping")),
         }
     }
 
@@ -339,13 +426,11 @@ impl Overlay {
     ) -> std::result::Result<PathBuf, NoCopy> {
         let key = path.as_bytes().to_vec();
         if !self.views.files.contains_key(&key) {
-            let name = self.views.name().map_err(NoCopy::Failed)?;
+            let name = self.views.name()?;
             let file = create(&name).map_err(|e| no_copy(&name, stat.len, e))?;
             self.fill(path, stat.len, shadow, &file, &name)?;
             let due = None;
-            self.views
-                .files
-                .insert(key.clone(), View { file, name, due });
+            self.views.files.insert(key.clone(), View { name, due });
         }
         let view = &self.views.files[&key];
         let name = view.name.clone();
@@ -357,12 +442,10 @@ impl Overlay {
         if let Err(e) = std::fs::copy(&name, &copy) {
             return Err(no_copy(&copy, stat.len, e));
         }
-        let bytes = File::options().read(true).write(true).open(&copy);
-        let bytes = bytes.map_err(|e| NoCopy::Failed(failed(e)))?;
-        self.name_open(path, stat, &name).map_err(NoCopy::Failed)?;
+        self.name_open(path, stat, &name)?;
         if let Some(view) = self.views.files.get_mut(&key) {
             view.due = Some(Sent {
-                bytes,
+                bytes: copy,
                 unflushed: BTreeSet::new(),
                 lost: BTreeSet::new(),
             });
@@ -378,16 +461,15 @@ impl Overlay {
         file: &File,
         name: &Path,
     ) -> std::result::Result<(), NoCopy> {
-        let bound = self.transfer_bound().map_err(NoCopy::Failed)?;
+        let bound = self.transfer_bound()?;
         let mut buffer = vec![0; bound.min(len) as usize];
         let mut at = 0;
         while at < len {
             if at > 0 {
-                self.renew_between_pieces().map_err(NoCopy::Failed)?;
+                self.renew_between_pieces()?;
             }
             let piece = &mut buffer[..bound.min(len - at) as usize];
-            let read = self.read_file(path, shadow, at, piece);
-            let read = read.map_err(NoCopy::Failed)?;
+            let read = self.read_file(path, shadow, at, piece)?;
             if read == 0 {
                 let short = error(ErrorKind::ProtocolMismatch, "mapped file read is short");
                 return Err(NoCopy::Failed(short));
@@ -526,15 +608,16 @@ impl Overlay {
         let Some(sent) = view.due.as_mut() else {
             return Ok(true);
         };
+        let (file, bytes) = (open(&view.name)?, open(&sent.bytes)?);
         // Read once, so that stores made meanwhile cannot extend the work.
-        let end = view.file.metadata().map_err(failed)?.len();
+        let end = file.metadata().map_err(failed)?.len();
         let until = until.min(end);
         let (mut now, mut before) = (vec![0; bound as usize], vec![0; bound as usize]);
         while at < until {
             let len = bound.min(end - at) as usize;
             let (now, before) = (&mut now[..len], &mut before[..len]);
-            view.file.read_exact_at(now, at).map_err(failed)?;
-            sent.bytes.read_exact_at(before, at).map_err(failed)?;
+            file.read_exact_at(now, at).map_err(failed)?;
+            bytes.read_exact_at(before, at).map_err(failed)?;
             if now != before || sent.lost.contains(&at) {
                 let mut done = 0;
                 while done < len {
@@ -546,7 +629,7 @@ impl Overlay {
                         return Ok(false);
                     }
                     sent.unflushed.insert(at);
-                    sent.bytes
+                    bytes
                         .write_all_at(&now[done..done + count], to)
                         .map_err(failed)?;
                     done += count;

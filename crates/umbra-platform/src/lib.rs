@@ -76,10 +76,12 @@ pub const INTERPOSE_READV: u64 = 27;
 /// `preadv`: as [`INTERPOSE_READV`], with the offset in x4.
 pub const INTERPOSE_PREADV: u64 = 28;
 /// Lend the caller a routed file to map: x1 and x2 as in [`INTERPOSE_PLACE_MAP`].
-/// Answers the name of a send right for the file, or 0 to ask for a private copy.
+/// x3 is 1 for the second loan of one `mmap`. Answers the name of a send right for the
+/// file, or 0 to ask for a private copy.
 pub const INTERPOSE_LEND_MAP: u64 = 29;
-/// The loan or the `msync` is over: x1 a routed descriptor number, x2 whether an
-/// `msync` worked.
+/// The `mmap` (x3 is 1) or the `msync` (x3 is 0) of a loan is over: x1 a routed descriptor
+/// number, x2 whether it worked. Answers 1 if the caller must drop the mapping and lend
+/// again, because the run has changed the file since the loan.
 pub const INTERPOSE_END_MAP: u64 = 30;
 /// An `msync` starts: x1 a routed descriptor number, x2 address, x3 length.
 pub const INTERPOSE_SYNC_MAP: u64 = 31;
