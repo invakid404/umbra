@@ -194,7 +194,8 @@ Init ==
       x == [kid |-> [c \in Kids |-> "runs"], th |-> [t \in Threads |-> thread(t)]]
   IN /\ k = x /\ nat = Closed({x}, {"W"}) /\ mem = {"W"}
      /\ u = [window |-> 0, loan |-> FALSE, maps |-> 0, again |-> FALSE,
-             stands |-> [t \in Threads |-> FALSE], beside |-> {}, owed |-> [t \in Threads |-> 0],
+             stands |-> [t \in Threads |-> FALSE], prepared |-> <<>>,
+             later |-> [t \in Threads |-> {}], beside |-> {}, owed |-> [t \in Threads |-> 0],
              sent |-> [t \in Threads |-> FALSE], ran |-> [t \in Threads |-> FALSE],
              losses |-> 0, unclear |-> FALSE, told |-> {},
              from |-> [t \in Threads |-> {}],
@@ -204,26 +205,36 @@ Init ==
 
 Goes == u.refused = "no"
 Owes == \E t \in Threads: u.owed[t] > 0
-\* A thread runs if no window is open, or in its own, or beside another's.
-Runs(t) == Goes /\ ~u.stands[t] /\ (u.window \in {0, t} \/ t \in u.beside)
+KeepsNone == \A v \in Threads: u.later[v] = {}
+\* A thread runs if no window is open, or in its own, or beside another's. A step that
+\* is prepared is the next resume. A signal that was kept during a loan comes first.
+Runs(t) == /\ Goes /\ ~u.stands[t] /\ u.prepared = <<>> /\ (u.window \in {0, t} \/ t \in u.beside)
+           /\ u.window = 0 => KeepsNone
 Sees(e) == nat' = Closed(After(e), mem)
 Refuse(why) == /\ u' = [u EXCEPT !.refused = why] /\ UNCHANGED <<k, mem, nat>>
 Traced(op) == op[1] \in {"wait", "file", "map"}
 \* A map of a lent file: Umbra lends at one stop, the thread makes the kernel's
 \* own call, and a second stop reports it. `loan` is the time between the stops.
 \* Safeguards; a configuration can replace one of them.
-LoanHoldsBeside == TRUE   \* nobody runs beside it: an owed signal is sent after the report
+LoanHoldsBeside == TRUE   \* nobody runs beside it: an owed or kept signal is sent after the report
 LoanHoldsSignals == TRUE  \* its thread blocks every signal from before the first stop
 \* `maps` is the thread of that `mmap`, from the first loan to the last report. The
 \* report of a private mapping can ask for a second loan (`again`). A held thread that
-\* sleeps in the kernel can take a signal meanwhile. It makes one step, to the start of
-\* its handler, and `stands` there: none of the program's code has run.
+\* sleeps in the kernel can take a signal meanwhile. In a parked wait it makes one step, to
+\* the start of its handler, and `stands` there: none of the program's code has run. Anywhere
+\* else its stop is answered with no signal. An ordinary one is in `later`, a SIGCHLD is owed.
 LoanKeeps == TRUE     \* the process stays held between the report and the second loan
 LoanSteps == TRUE     \* the step is made; else the run is refused
 LoanGives == TRUE     \* the step gives the signal to its thread
 LoanStops == TRUE     \* the step ends before the handler's first instruction
 LoanPutsOff == TRUE   \* the question about the handler waits for the last report
 LoanReleases == TRUE  \* after it the handler goes on
+\* `prepared` is the step for the next resume: its thread and its signal.
+LoanChecksThread == TRUE  \* the resume beside the loan runs that thread
+LoanChecksSignal == TRUE  \* and gives it that signal
+LoanStepsOnce == TRUE     \* one resume uses it up
+LoanKeepsSignal == TRUE   \* a signal whose stop was answered with none is kept or owed
+LoanGivesLater == TRUE    \* it is sent again after the last report
 \* `from` has the children for whose end the lost signal can stand: they had
 \* ended when it was lost, and no handler call had begun since. While none of
 \* them is collected, the program cannot know yet that the signal has come.
@@ -339,17 +350,17 @@ Park(t) ==
      THEN Refuse("second parked owner")
      ELSE /\ k' = [Restored(k) EXCEPT !.th[t].st = "in"] /\ u' = Forgets(k, u) /\ UNCHANGED <<mem, nat>>
 InWindow(t) ==
-  /\ Goes /\ u.window = t /\ k.th[t].st = "at" /\ Traced(k.th[t].op)
+  /\ Goes /\ u.prepared = <<>> /\ u.window = t /\ k.th[t].st = "at" /\ Traced(k.th[t].op)
   /\ k' \in Enter(k, t, {}) /\ UNCHANGED <<mem, nat, u>>
 \* The report asks for the mapping once more. The program does not see the first one.
 MapsAgain(t) ==
-  /\ Goes /\ u.loan /\ u.window = t /\ k.th[t].st = "back" /\ ~u.again
+  /\ Goes /\ u.prepared = <<>> /\ u.loan /\ u.window = t /\ k.th[t].st = "back" /\ ~u.again
   /\ k' = [k EXCEPT !.th[t].st = "at", !.th[t].val = "none"]
   /\ u' = [u EXCEPT !.again = TRUE, !.loan = LoanKeeps, !.window = IF LoanKeeps THEN t ELSE 0]
   /\ UNCHANGED <<mem, nat>>
 \* Session::wake_waiter: a parked wait has its answer.
 WakeWaiter(t) ==
-  /\ Goes /\ u.window = 0 /\ IsWait(k, t, "wait") /\ k' \in Wakes(Restored(k), t)
+  /\ Goes /\ u.window = 0 /\ KeepsNone /\ IsWait(k, t, "wait") /\ k' \in Wakes(Restored(k), t)
   /\ u' = [Forgets(k, u) EXCEPT !.window = t] /\ UNCHANGED <<mem, nat>>
 
 \* --- signals
@@ -377,23 +388,55 @@ Deliver(t, sig) ==
                         !.from[t] = IF late /\ u.owed[t] = 1 THEN {} ELSE @,
                         !.told = IF sig = "C" THEN Ended ELSE @]
              /\ UNCHANGED mem
-\* Session::signal_held, signal_parked and child_packet while a file is lent. A parked
-\* wait's SIGCHLD stays owed until after the report; here it stays pending.
-Steps(t, sig) ==
-  /\ Goes /\ u.loan /\ t # u.maps /\ k.th[t].st = "in" /\ sig \in Takes(k, t)
-  /\ IsWait(k, t, "wait") = (sig = "A") /\ u.owed[t] = 0
+\* Session::interrupt_packet while a file is lent: a parked wait took an ordinary signal. Its
+\* SIGCHLD is owed until after the report; here it stays pending.
+Prepares(t) ==
+  /\ Goes /\ u.loan /\ u.prepared = <<>> /\ t # u.maps /\ IsWait(k, t, "wait") /\ "A" \in Takes(k, t)
   /\ IF ~LoanSteps THEN Refuse("another thread would run beside the loan")
-     ELSE IF ~LoanGives
-     THEN /\ k' = [k EXCEPT !.th[t].pend = @ \ {sig}] /\ UNCHANGED <<mem, nat, u>>
-     ELSE /\ k' = Begins(Restored(k), t, sig) /\ Sees(Seen(t, sig))
-          /\ u' = [Forgets(k, u) EXCEPT !.stands[t] = LoanStops,
-                     !.beside = IF LoanStops THEN @ ELSE @ \cup {t},
-                     !.told = IF sig = "C" THEN Ended ELSE @]
-          /\ UNCHANGED mem
+     ELSE u' = [u EXCEPT !.prepared = <<t, "A">>] /\ UNCHANGED <<k, mem, nat>>
+\* LiveSession::go: the next resume runs a thread beside the one that maps. The guard lets only
+\* the prepared step pass. Without a part of it any other thread, signal or repeat can come.
+Steps(t, sig) ==
+  /\ Goes /\ u.loan /\ u.prepared # <<>> /\ t # u.maps
+  /\ LoanChecksThread => t = u.prepared[1]
+  /\ LoanChecksSignal => sig = u.prepared[2]
+  /\ LET used == [Forgets(k, u) EXCEPT !.prepared = IF LoanStepsOnce THEN <<>> ELSE @]
+         \* The stop is answered, so the signal that the thread took is gone.
+         x == [Restored(k) EXCEPT !.th[t].pend = @ \ {u.prepared[2]}]
+     IN IF t # u.prepared[1] \/ u.stands[t]
+        THEN \* It runs its own code, or its handler's.
+             u' = [used EXCEPT !.beside = @ \cup {t}] /\ UNCHANGED <<k, mem, nat>>
+        ELSE IF ~LoanGives
+        THEN k' = x /\ u' = used /\ UNCHANGED <<mem, nat>>
+        ELSE /\ k' = Begins(x, t, sig) /\ Sees(Seen(t, sig))
+             /\ u' = [used EXCEPT !.stands[t] = LoanStops,
+                        !.beside = IF LoanStops THEN @ ELSE @ \cup {t}]
+             /\ UNCHANGED mem
+\* A thread that is not in a parked wait stops with a signal while a file is lent. The stop is
+\* answered with none: Session::owe for a SIGCHLD, and an ordinary signal is kept.
+Keeps(t, sig) ==
+  /\ Goes /\ u.loan /\ u.prepared = <<>> /\ t # u.maps /\ ~IsWait(k, t, "wait") /\ sig \in Takes(k, t)
+  /\ sig = "C" => u.losses < MaxLoss
+  /\ k' = [Restored(k) EXCEPT !.th[t].pend = @ \ {sig}]
+  /\ LET v == Forgets(k, u) IN
+     u' = IF ~LoanKeepsSignal THEN v
+          ELSE IF sig = "A" THEN [v EXCEPT !.later[t] = @ \cup {sig}]
+          ELSE [v EXCEPT !.losses = @ + 1, !.sent[t] = FALSE, !.ran[t] = FALSE, !.from[t] = @ \cup (Ended \ u.told),
+                  !.told = Ended,
+                  !.owed[t] = IF u.sent[t] \/ (u.owed[t] > 0 /\ ~u.ran[t]) THEN @ ELSE @ + 1]
+  /\ UNCHANGED <<mem, nat>>
+\* After the last report the kept signal is sent to its own thread again, before the program
+\* goes on. Deliver then gives it as at any other stop.
+GivesKept(t) ==
+  /\ Goes /\ u.later[t] # {} /\ LoanGivesLater
+  /\ (u.maps = 0 /\ u.window = 0) \/ ~LoanHoldsBeside
+  /\ k' = [Restored(k) EXCEPT !.th[t].pend = @ \cup u.later[t]]
+  /\ u' = [Forgets(k, u) EXCEPT !.later[t] = {}, !.beside = IF u.window \in {0, t} THEN @ ELSE @ \cup {t}]
+  /\ UNCHANGED <<mem, nat>>
 \* Session::handler_entered and continue_run: the question about SA_RESTART is a call in
 \* the place of the wait, so it opens a window. Nothing else runs until it is answered.
 HandlerGoesOn(t) ==
-  /\ Goes /\ u.stands[t] /\ LoanReleases
+  /\ Goes /\ u.prepared = <<>> /\ u.stands[t] /\ LoanReleases
   /\ (u.window = 0 /\ u.maps = 0) \/ (~LoanPutsOff /\ u.maps # 0)
   /\ u' = [u EXCEPT !.stands[t] = FALSE, !.window = IF u.maps = 0 THEN 0 ELSE t]
   /\ UNCHANGED <<k, mem, nat>>
@@ -411,7 +454,7 @@ Lose(t) ==
 \* whatever its set is: it blocks every other signal.
 SendAgain(t) ==
   /\ Goes /\ u.owed[t] > 0 /\ "C" \notin k.th[t].pend /\ k.th[t].st # "ended"
-  /\ u.loan => ~LoanHoldsBeside
+  /\ LoanGivesLater /\ (u.loan => ~LoanHoldsBeside)
   /\ u.window = 0 \/ u.window = t \/ (~u.ran[t] /\ ~IsWait(k, t, "wait"))
   /\ IF IsWait(k, t, "sigwait") /\ ~(Settles /\ CanSettle) /\ ("C" \in k.th[t].cs \/ "asleep" \in Refuses)
      THEN Refuse("the owed thread waits in sigwait")
@@ -492,7 +535,8 @@ Next ==
   \/ ChildEnds \/ OtherStop
   \/ \E t \in Threads:
        \/ KernelCall(t) \/ KernelWakes(t) \/ Forward(t) \/ Park(t) \/ InWindow(t) \/ WakeWaiter(t)
-       \/ MapsAgain(t) \/ Steps(t, "C") \/ Steps(t, "A") \/ HandlerGoesOn(t)
+       \/ MapsAgain(t) \/ Prepares(t) \/ Steps(t, "C") \/ Steps(t, "A") \/ HandlerGoesOn(t)
+       \/ Keeps(t, "C") \/ Keeps(t, "A") \/ GivesKept(t)
        \/ Lose(t) \/ SendAgain(t)
        \/ SigwaitEnters(t) \/ SigwaitStub(t) \/ SigwaitRefused(t) \/ SigwaitAlone(t)
        \/ Answer(t) \/ HandlerReturns(t) \/ ThreadEnds(t) \/ UserCall(t)
@@ -512,6 +556,10 @@ LoanIsAlone == u.maps # 0 => /\ u.loan /\ u.window = u.maps /\ u.beside = {}
 \* Both are false: a thread stands at its handler during a loan, and during a second one.
 NeverStands == u.maps # 0 => \A t \in Threads: ~u.stands[t]
 NeverStandsAgain == u.again => NeverStands
+\* The same: a signal is kept, or a call owed, during a second loan, and a kept one is sent again.
+NeverKeepsAgain == u.again => \A t \in Threads: u.later[t] = {}
+NeverOwesAgain == u.again => \A t \in Threads: u.owed[t] = 0
+NeverGivesKept == [][\A t \in Threads: u'.later[t] = {} => u.later[t] = {}]_u
 Settled == <>[](~ENABLED <<Next>>_vars)
 \* (c) A refusal has one of the named reasons, in a state where Umbra cannot
 \* know a native answer.

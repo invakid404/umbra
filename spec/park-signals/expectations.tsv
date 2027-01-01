@@ -57,3 +57,18 @@ loan-signal-runs	12	Invariant LoanIsAlone is violated.
 loan-signal-asks	12	Invariant LoanIsAlone is violated.
 loan-signal-stays	12	Invariant NoEndlessWait is violated.
 loan-opens-between	12	Invariant LoanIsAlone is violated.
+loan-kept	0	Model checking completed. No error has been found.
+loan-kept-runs	0	Model checking completed. No error has been found.
+loan-kept-three	0	Model checking completed. No error has been found.
+loan-kept-order	12	Invariant NeverKeepsAgain is violated.
+loan-kept-given	13	Action property NeverGivesKept is violated.
+loan-suspend-order	12	Invariant NeverOwesAgain is violated.
+loan-kept-lost	12	Invariant AsNative is violated.
+loan-kept-stays	12	Invariant NoEndlessWait is violated.
+loan-kept-beside	12	Invariant LoanIsAlone is violated.
+loan-suspend-lost	12	Invariant NoEndlessWait is violated.
+loan-suspend-stays	12	Invariant NoEndlessWait is violated.
+loan-suspend-beside	12	Invariant LoanIsAlone is violated.
+loan-signal-other-thread	12	Invariant LoanIsAlone is violated.
+loan-signal-other-signal	12	Invariant AsNative is violated.
+loan-signal-twice	12	Invariant LoanIsAlone is violated.

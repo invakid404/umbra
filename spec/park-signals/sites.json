@@ -28,7 +28,10 @@
     "park-signals.SigwaitAlone",
     "park-signals.MapsAgain",
     "park-signals.Steps",
-    "park-signals.HandlerGoesOn"
+    "park-signals.HandlerGoesOn",
+    "park-signals.Prepares",
+    "park-signals.Keeps",
+    "park-signals.GivesKept"
   ],
   "actions": [
     "park-signals.UserCall",
@@ -52,7 +55,10 @@
     "park-signals.SigwaitAlone",
     "park-signals.MapsAgain",
     "park-signals.Steps",
-    "park-signals.HandlerGoesOn"
+    "park-signals.HandlerGoesOn",
+    "park-signals.Prepares",
+    "park-signals.Keeps",
+    "park-signals.GivesKept"
   ],
   "sites": [],
   "functions": {
@@ -182,12 +188,6 @@
     "Steps": {
       "crates/umbra-platform-macos/src/native.rs": [
         "go"
-      ],
-      "crates/umbra-platform-macos/src/native/park.rs": [
-        "signal_held",
-        "signal_parked",
-        "interrupt_packet",
-        "child_packet"
       ]
     },
     "HandlerGoesOn": {
@@ -197,6 +197,30 @@
       "crates/umbra-platform-macos/src/native/park.rs": [
         "handler_entered",
         "query_restart"
+      ]
+    },
+    "Prepares": {
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "signal_held",
+        "signal_parked",
+        "interrupt_packet"
+      ]
+    },
+    "Keeps": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "stop",
+        "continue_absorbed"
+      ],
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "owe"
+      ]
+    },
+    "GivesKept": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "continue_run"
+      ],
+      "crates/umbra-platform-macos/src/native/park.rs": [
+        "send_stopped"
       ]
     }
   }
