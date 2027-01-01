@@ -84,11 +84,20 @@ fn kernel(code: i32, call: &str, purpose: &str) -> Result<()> {
     ))
 }
 
+/// Whether a program has ended. While the port of an ended one goes, the kernel's reply can be
+/// lost with it, which is MIG_SERVER_DIED.
+fn gone(task: u32) -> Result<bool> {
+    gone_answer(park::hold_count(task))
+}
+fn gone_answer((code, holds): (i32, i32)) -> Result<bool> {
+    Ok(code == -308 || park::hold_answer(code, holds)?.is_none())
+}
+
 /// The answer of a call on a program that is held for a move. A program can end although it
 /// is held. Its mappings ended with it, so what the call was for no longer matters.
 fn unless_ended(task: u32, done: Result<()>) -> Result<()> {
     match done {
-        Err(_) if park::holds(task)?.is_none() => Ok(()),
+        Err(_) if gone(task)? => Ok(()),
         done => done,
     }
 }
@@ -241,6 +250,27 @@ fn invalid([to, length, _, flags, offset]: [u64; 5]) -> bool {
     length == 0 || offset % page != 0 || (fixed && to % page != 0)
 }
 
+/// `MAP_TRANSLATED_ALLOW_EXECUTE` and `MAP_TPRO`.
+const TRANSLATED: i32 = 0x2_0000;
+const TPRO: i32 = 0x8_0000;
+
+/// The errno the kernel gives an executable form with these `flags`, when the same form with
+/// read rights, and without the two flags above, gives `errno`. `None`: it depends on the
+/// program's right to run code.
+///
+/// Compared with the kernel for every set of three flags, each with none, one and both of the
+/// two flags above, every protection and read, write and read-write descriptors.
+fn code_errno(errno: i32, flags: i32) -> Option<i32> {
+    // MAP_RESILIENT_CODESIGN, which no executable form may have, and MAP_RESILIENT_MEDIA.
+    let (codesign, media) = (flags & 0x2000 != 0, flags & 0x4000 != 0);
+    match errno {
+        libc::EINVAL => Some(errno),
+        _ if flags & TPRO != 0 => (codesign || media).then_some(libc::EINVAL),
+        libc::EACCES if !codesign => Some(errno),
+        _ => None,
+    }
+}
+
 /// The errno `mmap` gives the program for these arguments, or 0. Nothing stays mapped.
 pub(super) fn check(task: &Task, file: &MappedFile, form: [u64; 5]) -> Result<u64> {
     if invalid(form) {
@@ -288,29 +318,29 @@ pub(super) fn place(task: &Task, file: &MappedFile, form: [u64; 5]) -> Result<Ve
         return Ok(vec![libc::EINVAL as u64]);
     }
     let code = rights & libc::PROT_EXEC != 0;
-    // The form with read rights gives an invalid executable one its errno. Compared for
-    // every set of three flags, the two answers differ with 0x20000 or 0x80000 only, and an
-    // anonymous mapping (0x1000) never comes here.
-    if code && flags & 0xa_1000 != 0 {
+    // An anonymous form never comes here. Its errno would depend on Umbra's descriptor number.
+    if code && flags & libc::MAP_ANON != 0 {
         return Err(refused());
     }
-    let asked = if code {
-        (rights & !libc::PROT_EXEC) | libc::PROT_READ
+    // For an executable form, ask for the same one with read rights, and without the two flags
+    // for code of other kinds. That call cannot fail for a right to run code.
+    let (asked, plain) = if code {
+        let rights = (rights & !libc::PROT_EXEC) | libc::PROT_READ;
+        (rights, flags & !(libc::MAP_FIXED | TRANSLATED | TPRO))
     } else {
-        rights
+        (rights, flags & !libc::MAP_FIXED)
     };
     let file = open(file)?;
-    let plain = flags & !libc::MAP_FIXED;
-    let own = match Own::new(&file, length as usize, asked, plain, offset as i64) {
-        Ok(_) if code => return Err(refused()),
+    let own = Own::new(&file, length as usize, asked, plain, offset as i64);
+    if code {
+        let errno = own.err().and_then(|e| e.raw_os_error()).unwrap_or(0);
+        return code_errno(errno, flags)
+            .map(|errno| vec![errno as u64])
+            .ok_or_else(refused);
+    }
+    let own = match own {
         Ok(own) => own,
-        Err(e) => {
-            let errno = e.raw_os_error().unwrap_or(0);
-            if code && !matches!(errno, libc::EINVAL | libc::EACCES) {
-                return Err(refused());
-            }
-            return Ok(vec![errno as u64]);
-        }
+        Err(e) => return Ok(vec![e.raw_os_error().unwrap_or(0) as u64]),
     };
     let inherit = if shared {
         VM_INHERIT_SHARE
@@ -370,7 +400,7 @@ impl Held {
         let mut token = 0;
         // SAFETY: a task right the backend owns, and a writable token.
         let code = unsafe { mach2::task::task_suspend2(task, &mut token) };
-        if code != 0 && park::holds(task)?.is_none() {
+        if code != 0 && gone(task)? {
             // The process ended. Its mappings ended with it.
             return Ok(());
         }
@@ -485,8 +515,13 @@ fn no_room(view: &Path, need: u64, failure: std::io::Error) -> UmbraError {
 }
 
 /// The slow part of a move, while every program runs: a copy of the file, and the file's
-/// pages in memory, so that the comparison under the hold is short.
-fn prepare(host: &File, view: &Path, step: &mut dyn FnMut(&str) -> Result<()>) -> Result<File> {
+/// pages in memory, so that the comparison under the hold is short. Returns the copy, and the
+/// size up to which the file passed the last check.
+fn prepare(
+    host: &File,
+    view: &Path,
+    step: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<(File, u64)> {
     unsafe extern "C" {
         fn fclonefileat(fd: i32, dir: i32, name: *const libc::c_char, flags: u32) -> i32;
     }
@@ -530,13 +565,19 @@ fn prepare(host: &File, view: &Path, step: &mut dyn FnMut(&str) -> Result<()>) -
         fits(at)?;
     }
     step("before the last check")?;
+    Ok((copy, checked(host, 0)?))
+}
+
+/// The size of the file now, if so much can be compared under a hold: it is at most the cap,
+/// and its pages are in memory. Up to `before` that is known.
+fn checked(host: &File, before: u64) -> Result<u64> {
     // The size of now, not of the start: the file can have grown. After a cut the missing
     // pages say nothing, and each new turn is for a smaller file.
     let mut len = size(host)?;
     loop {
         fits(len)?;
-        if len == 0 || in_memory(host, len as usize)? {
-            return Ok(copy);
+        if len <= before || in_memory(host, len as usize)? {
+            return Ok(len);
         }
         let now = size(host)?;
         if now >= len {
@@ -576,10 +617,10 @@ fn in_memory(file: &File, len: usize) -> Result<bool> {
 }
 
 /// Make the view equal to the file as it is now. The private mapping is that moment: later
-/// changes by other programs do not reach it.
-fn correct(host: &File, view: &File, path: &Path) -> Result<()> {
-    let len = size(host)?;
-    fits(len)?;
+/// changes by other programs do not reach it. The programs are held, so what the file grew
+/// by since it was `known` to fit is checked before it is read.
+fn correct(host: &File, view: &File, path: &Path, known: u64) -> Result<()> {
+    let len = checked(host, known)?;
     let failed = |e| error("mmap: compare the view", e);
     let now = if len == 0 {
         None
@@ -622,18 +663,19 @@ fn move_with(
     let host = open(file)?;
     let (own, object) = object(&host)?;
     let path = Path::new(OsStr::from_bytes(path.as_bytes()));
-    let view = prepare(&host, path, step)?;
+    let (view, known) = prepare(&host, path, step)?;
     step("before the hold")?;
+    let known = checked(&host, known)?;
     let mut held = Held(Vec::new());
     for task in tasks {
         held.take(task.0)?;
     }
     step("under the hold")?;
-    correct(&host, &view, path)?;
+    correct(&host, &view, path, known)?;
     step("after the copy")?;
     let mut list = Vec::new();
     for task in tasks {
-        if park::holds(task.0)?.is_some() {
+        if !gone(task.0)? {
             let found = ranges(task.0, |o| o == object, 0, u64::MAX).map(|found| {
                 list.extend(found.into_iter().map(|r| (task.0, r)));
             });
@@ -917,8 +959,10 @@ mod tests {
         for code in [0x1000_0003, 4, 37] {
             assert_eq!(park::hold_answer(code, 0).unwrap(), None, "{code}");
         }
-        // A parked wait does not take this answer for an end.
+        // A parked wait does not take this answer for an end. A move does.
         assert!(park::hold_answer(-308, 0).is_err());
+        assert!(gone_answer((-308, 0)).unwrap() && gone_answer((37, 0)).unwrap());
+        assert!(!gone_answer((0, 2)).unwrap() && gone_answer((5, 0)).is_err());
         assert!(park::hold_answer(5, 0).is_err());
     }
 
@@ -1073,11 +1117,11 @@ mod tests {
             let read_only = std::fs::Permissions::from_mode(0o444);
             std::fs::set_permissions(&files.host, read_only).unwrap();
             let host = File::open(&files.host).unwrap();
-            let view = prepare(&host, &files.view, &mut |_| Ok(())).unwrap();
+            let (view, known) = prepare(&host, &files.view, &mut |_| Ok(())).unwrap();
             let writable = std::fs::Permissions::from_mode(0o644);
             std::fs::set_permissions(&files.host, writable).unwrap();
             std::fs::write(&files.host, now).unwrap();
-            correct(&host, &view, &files.view).unwrap();
+            correct(&host, &view, &files.view, known).unwrap();
             assert_eq!(std::fs::read(&files.view).unwrap(), now);
             view.write_all_at(b"!", 0).unwrap();
             assert_eq!(std::fs::read(&files.host).unwrap(), now);

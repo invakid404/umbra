@@ -7594,7 +7594,7 @@ pub(super) mod routed {
                 outer[48 / 8] = saved.as_mut_ptr() as u64;
                 let mut regs = rsp::unhex(&context(trampoline())).unwrap();
                 regs[4 * 8..][..8].copy_from_slice(&(outer.as_ptr() as u64).to_le_bytes());
-                let replies = remembers(p, regs, "");
+                let replies = remembers(p, regs, "c");
                 b.stop(0, "T05thread:7;".into(), false).unwrap();
                 let waits = |b: &MacosTraceBackend| {
                     let s = &b.sessions[0];
@@ -7620,7 +7620,6 @@ pub(super) mod routed {
                 // SAFETY: a zero `sigaction` is valid, and the question names scratch memory.
                 unsafe { (*address as *mut libc::sigaction).write_volatile(std::mem::zeroed()) };
                 b.stop(0, "T05thread:7;".into(), false).unwrap();
-                b.sessions[0].rsp.test_close();
                 let seen = replies.join().unwrap();
                 let run = |r: &&String| r.starts_with("vCont") || *r == "c";
                 let runs: Vec<_> = seen.iter().filter(run).collect();

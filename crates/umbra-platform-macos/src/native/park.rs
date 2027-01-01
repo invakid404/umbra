@@ -824,6 +824,12 @@ fn named(packet: &str) -> Option<Vec<u64>> {
 /// task is gone, because its process execs or exits. The exec stop or the exit report
 /// that follows settles what is owed.
 pub(super) fn holds(task: u32) -> Result<Option<i32>> {
+    let (rc, holds) = hold_count(task);
+    hold_answer(rc, holds)
+}
+
+/// The kernel's own answer: its status and the count.
+pub(super) fn hold_count(task: u32) -> (i32, i32) {
     let mut info = mach2::task_info::task_basic_info_64 {
         suspend_count: 0,
         ..unsafe { std::mem::zeroed() }
@@ -838,14 +844,13 @@ pub(super) fn holds(task: u32) -> Result<Option<i32>> {
             &mut count,
         )
     };
-    hold_answer(rc, info.suspend_count)
+    (rc, info.suspend_count)
 }
 
 /// What `task_info` said: the holds of a process, or that it ended.
 pub(super) fn hold_answer(rc: i32, holds: i32) -> Result<Option<i32>> {
-    // MACH_SEND_INVALID_DEST, KERN_INVALID_ARGUMENT, KERN_TERMINATED, and MIG_SERVER_DIED
-    // while the port of an ended process goes.
-    const GONE: [i32; 4] = [0x1000_0003, 4, 37, -308];
+    // MACH_SEND_INVALID_DEST, KERN_INVALID_ARGUMENT, KERN_TERMINATED.
+    const GONE: [i32; 3] = [0x1000_0003, 4, 37];
     match rc {
         0 => Ok(Some(holds)),
         rc if GONE.contains(&rc) => Ok(None),
