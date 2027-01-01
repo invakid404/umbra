@@ -893,10 +893,29 @@ jobs:
             own_path_relative_refusal_names_path own_path_held_file_released own_path_caller_argument_kept \
             own_path_bad_question_fails_as_native own_path_long_spawn_argument own_path_replaced_in_run \
             twin_in_use_keeps_its_file twin_in_use_record_name_first twin_in_use_record_name_second \
-            twin_in_use_other_bytes twin_both_folders_occupied_is_named; do
+            twin_in_use_other_bytes twin_both_folders_occupied_is_named \
+            own_path_longest_path own_path_library_search_goes_on own_path_library_links \
+            own_path_initializer_waits; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 41 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 45 passed; 0 failed; 0 ignored' "$log"
+          # Rules that need no run of a program.
+          log="$RUNNER_TEMP/own_path_units.log"
+          cargo test -p umbra-platform-macos --features test-park-order,read-path-witness --lib -- --exact --test-threads=1 \
+            native::teardown_tests::routed::a_late_answer_is_named \
+            native::teardown_tests::routed::a_missing_answer_is_named \
+            native::tests::the_loader_stat_is_found \
+            native::tests::only_a_name_of_the_system_is_skipped \
+            cache::policy_tests::a_program_is_a_regular_file 2>&1 | tee "$log"
+          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored' "$log"
+          # Orders that only a build for this test can force. The normal platform is built again after it.
+          log="$RUNNER_TEMP/own_path_order.log"
+          cargo test -p umbra-platform-macos --features read-path-witness --test own_path_order -- --show-output --test-threads=1 own_path_order_local_ 2>&1 | tee "$log"
+          for name in renamed_between late_answer other_loader asked_first; do
+            grep -Fx "test own_path_order_local_$name ... ok" "$log"
+          done
+          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored' "$log"
+          cargo build -p umbra-platform-macos
       - name: Qualify local directory descriptors
         run: cargo test -p umbra-cli --test local_descriptors -- --nocapture --test-threads=1
       - name: Local preference sync
@@ -1749,7 +1768,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$UMBRA_INTEGRATION_REQUIRED" = 1 && : "${UMBRA_NFS_RAW_FIXTURE:?}"
+          test "$UMBRA_INTEGRATION_REQUIRED" = 1
+          test -n "$UMBRA_NFS_RAW_FIXTURE"
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
           log="$RUNNER_TEMP/own_path_routed.log"
           cargo test -p umbra-platform-macos --test own_path_routed -- --show-output --test-threads=1 2>&1 | tee "$log"
@@ -1769,10 +1789,20 @@ jobs:
             own_path_routed_run_only_sibling_is_named own_path_routed_relative_refusal_names_path \
             own_path_routed_held_file_released own_path_routed_caller_argument_kept \
             own_path_routed_bad_question_fails_as_native own_path_routed_long_spawn_argument \
-            own_path_routed_image_zero; do
+            own_path_routed_image_zero own_path_routed_longest_path own_path_routed_library_search_goes_on \
+            own_path_routed_library_links own_path_routed_initializer_waits \
+            own_path_routed_endless_initializer_is_named; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 36 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 41 passed; 0 failed; 0 ignored' "$log"
+          # Orders that only a build for this test can force. The normal platform is built again after it.
+          log="$RUNNER_TEMP/own_path_order_routed.log"
+          cargo test -p umbra-platform-macos --features read-path-witness --test own_path_order -- --show-output --test-threads=1 own_path_order_routed_ 2>&1 | tee "$log"
+          for name in renamed_between late_answer other_loader asked_first; do
+            grep -Fx "test own_path_order_routed_$name ... ok" "$log"
+          done
+          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored' "$log"
+          cargo build -p umbra-platform-macos
       - name: Check routed first writable open
         run: |
           set -eo pipefail
