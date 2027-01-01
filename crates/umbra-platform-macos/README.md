@@ -908,8 +908,9 @@ held, is left out. Any other failure or refusal ends the run; a failed kernel ca
 with its reason. After the block a program can meet a fault, but never two different files. A private mapping keeps its
 own moment and is not moved. After the copy the size is checked again, and whether
 the pages are in memory, so a file over 4 GiB, or whose pages do not stay in memory, is refused before any
-task is held, also if it grew meanwhile. One that grows past 4 GiB after that check is
-refused under the hold. Of a moved file Umbra keeps the local copy's name, one small
+task is held, also if it grew meanwhile. The size that passed is kept. What the file grows by
+after that is checked in the same way right before the hold and again under it, before any of it
+is read there. Of a moved file Umbra keeps the local copy's name, one small
 mapping of the host file and the kernel's number for it, no descriptor. Once the copy is made the move has five seconds. The limit is checked
 between its steps, so one long step can hold the programs for longer before the run ends.
 A child that attaches after a move is moved before it runs.
