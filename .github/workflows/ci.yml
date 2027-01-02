@@ -898,10 +898,11 @@ jobs:
             own_path_initializer_waits own_path_library_below_working_folder own_path_library_from_open_folder \
             own_path_library_link_to_device own_path_library_replaced_by_folder_is_named own_path_library_plain_name \
             own_path_library_added_pipe_is_named own_path_library_replaced_device_is_named \
-            own_path_library_from_working_folder; do
+            own_path_library_two_names \
+            own_path_library_plain_name_folder_removed own_path_library_from_working_folder; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 53 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 55 passed; 0 failed; 0 ignored' "$log"
           # Orders that only a build for this test can force. It has a target folder of its own: the normal
           # platform stays as built, and target/debug/build keeps one interposer.
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
@@ -1807,10 +1808,11 @@ jobs:
             own_path_routed_library_plain_name own_path_routed_library_added_pipe_is_named \
             own_path_routed_library_plain_name_in_working_folder own_path_routed_library_plain_name_in_new_folder \
             own_path_routed_library_plain_name_in_moved_folder own_path_routed_library_plain_name_on_data_volume \
-            own_path_routed_library_plain_name_removed own_path_routed_library_plain_name_changed_is_named; do
+            own_path_routed_library_plain_name_removed own_path_routed_library_plain_name_folder_removed \
+            own_path_routed_library_two_names own_path_routed_library_plain_name_changed_is_named; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 52 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 54 passed; 0 failed; 0 ignored' "$log"
           # Orders that only a build for this test can force. It has a target folder of its own: the normal
           # platform stays as built, and target/debug/build keeps one interposer.
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
