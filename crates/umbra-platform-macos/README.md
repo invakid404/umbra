@@ -2085,6 +2085,12 @@ search covers:
   set there. A number that reaches the call in another way can be missed.
 - If the loader has no such call at all, the launch ends by name.
 
+The loader looks for a plain name, such as `lib.dylib`, in the working folder first. In
+a routed run only the supervisor knows that folder. It looks the name up there, and if
+the run has not changed the file, it puts the full name into the loader's call. The
+loader then finds the host's file, or finds none and goes on with the program's own
+search path.
+
 A name that begins at an open folder is looked up in that folder. If the system
 does not say which folder it is, the run ends by name. The second and third cases
 were tested on this host's loader with the first one switched off, and not with
@@ -2097,6 +2103,8 @@ These cases end the run by name, with the path and the reason:
 - in a routed run, a library name that begins at the working folder, such as
   `./lib.dylib`. The kernel's working folder is `/` there, so the loader would miss the
   file and take one with the same last name beside the program;
+- in a routed run, a library's plain name, such as `lib.dylib`, if the run added,
+  changed or removed that file in its working folder, or if Umbra cannot tell;
 - an answer of the run about a file that comes after 10 seconds. The platform checks
   this when the supervisor calls it again. The supervisor looks the file up in the
   same call, so this limit does not end a storage request that is still outstanding.
@@ -2116,9 +2124,6 @@ Differences from a run without Umbra:
   entry point. A local run gives it the run's text.
 - In a routed run, `realpath` of a relative name that is missing fails with errno
   34 instead of 2 (#423).
-- In a routed run, the loader does not find a library by its plain name, such as
-  `lib.dylib`, in the run's working folder. Without Umbra it looks there first. It goes
-  on with the program's own search path, so it can take another library of that name.
 - After the run has removed a program's file, `access` of its old name can still
   succeed (#695). In a routed run, making a new file under that name can end the
   run (#696).

@@ -215,13 +215,17 @@
         "open_folder"
       ],
       "crates/umbra-supervisor/src/base.rs": [
-        "special_view"
+        "special_view",
+        "plain_library",
+        "plain_library_view"
       ],
       "crates/umbra-platform-macos/src/native/script.rs": [
         "script_reply"
       ],
       "crates/umbra-supervisor/src/events.rs": [
-        "dispatch_script_lookup"
+        "dispatch_script_lookup",
+        "plain_library",
+        "script_view"
       ]
     },
     "LoaderOpens": {},
