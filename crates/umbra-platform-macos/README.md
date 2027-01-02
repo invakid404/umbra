@@ -2827,7 +2827,9 @@ admission, thread replies, resume bytes and ordinary-child collection. The
 fixture driver sets `UMBRA_PARK_HELPER` and `UMBRA_PARK_TEST` internally. Some cases
 also set `UMBRA_PARK_ORDER`, for the order in which the platform reads a child's end and
 the parent's stop for its `SIGCHLD`: `child_first` or `signal_first`. For `child_first`
-the stop waits unread until the child's end is handled.
+the stop waits unread until the child's end is handled. If one of the two does not come
+within 10 seconds of the child's end in the kernel, the run ends and names it. The endings
+`_no_end` and `_no_record` keep the child's end or its kernel record back, to test that.
 `UMBRA_PARK_CACHE` optionally selects a private test cache root. Leave these
 unset for ordinary runs. Production builds omit the test hooks.
 
