@@ -462,6 +462,9 @@ pub fn path_operands(number: u64) -> Result<&'static [(PathOperand, usize)]> {
         // mode in x1 -- the bare form, whose `mkdirat` sibling is in the at-form
         // row below.
         5 | 398 | 59 | 58 | 136 => &[(PathOperand::Path, 0)],
+        // stat, lstat, stat64, lstat64, as the loader calls them: path in x0. Umbra stops
+        // these only in the loader.
+        188 | 190 | 338 | 340 => &[(PathOperand::Path, 0)],
         // symlink: x0 holds literal target bytes, x1 the link name.
         57 => &[(PathOperand::Path, 1)],
         // openat, openat_nocancel, posix_spawn: path in x1. unlinkat,

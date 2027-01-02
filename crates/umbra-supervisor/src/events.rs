@@ -954,6 +954,56 @@ impl Supervisor {
         path: umbra_core::BytePath,
     ) -> Result<()> {
         self.track_thread(task, thread, StopReason::SyscallEntry)?;
+        let base = if path.is_absolute() {
+            self.script_view(task, &path)?
+        } else {
+            self.plain_library(task, thread, &path)?
+        };
+        self.resume_checked(ResumeCommand {
+            thread,
+            mode: ResumeMode::ScriptBase(base),
+            signal: None,
+        })
+    }
+
+    /// The loader of a routed run looks for a library in the working folder, which the
+    /// kernel does not know. An unchanged answer puts the full name into the stopped call.
+    /// That is done for a missing file too: the kernel would look for it in `/`.
+    fn plain_library(
+        &mut self,
+        task: TaskId,
+        thread: ThreadId,
+        library: &umbra_core::BytePath,
+    ) -> Result<umbra_core::ScriptView> {
+        let known = self.budget.as_ref().is_some_and(|b| b.routed_chdir)
+            && !self.unverified_cwd.contains(&task);
+        let folder = &self.process(task)?.context.cwd;
+        let full = crate::base::plain_library(library, known.then_some(folder))?;
+        let view = self.script_view(task, &full);
+        let view = crate::base::plain_library_view(library, &full, view)?;
+        let mut registers = self.platform.control.registers(thread)?;
+        let stat = FsOp::Stat {
+            dir: umbra_core::DirRef::Cwd,
+            path: library.clone(),
+            follow: true,
+        };
+        let physical = umbra_core::PhysicalOperation {
+            operation: stat.clone(),
+            paths: vec![umbra_core::PathRewrite {
+                operand: umbra_core::PathOperand::Path,
+                path: umbra_core::PhysicalPath(full),
+            }],
+        };
+        self.apply_rewrite(task, thread, &mut registers, &physical, &stat)?;
+        Ok(view)
+    }
+
+    /// Whether the run still has the host's file under a full name.
+    fn script_view(
+        &mut self,
+        task: TaskId,
+        path: &umbra_core::BytePath,
+    ) -> Result<umbra_core::ScriptView> {
         let process = self
             .state
             .processes
@@ -965,21 +1015,15 @@ impl Supervisor {
             .budget
             .as_ref()
             .is_some_and(|b| b.local_descriptors || b.routed_chdir);
-        let base = self
-            .namespace
-            .base_script(&process.context, &path)
+        self.namespace
+            .base_script(&process.context, path)
             .or_else(|mut e| {
-                if let Some(view) = crate::base::special_view(&path, &e).filter(|_| answers) {
+                if let Some(view) = crate::base::special_view(path, &e).filter(|_| answers) {
                     return Ok(view);
                 }
                 e.context = format!("script lookup {path:?}: {}", e.context);
                 Err(e)
-            })?;
-        self.resume_checked(ResumeCommand {
-            thread,
-            mode: ResumeMode::ScriptBase(base),
-            signal: None,
-        })
+            })
     }
 
     fn syscall_entry(

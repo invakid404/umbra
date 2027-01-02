@@ -2976,7 +2976,8 @@ impl Session {
     /// The full name of a library that the loader is about to look at, if the run has to
     /// be asked about it. `None` for the program itself, which the launch has asked about,
     /// and for the system's own libraries. `folder` is the open folder that a relative name
-    /// begins at, if it is not the working folder.
+    /// begins at, if it is not the working folder. In a routed run, a plain name is given as
+    /// it is.
     fn library_name(
         &self,
         address: u64,
@@ -2997,10 +2998,18 @@ impl Session {
             // The loader opens a relative name from the folder the kernel has for the
             // process, whatever the run calls that folder. In a routed run that is `/`:
             // the loader would miss the file, and then take one with the same last name
-            // beside the program. A name without a folder is searched for in any case.
-            // The loader tries an `@` name as it stands before it puts the folder in.
-            if routed && folder.is_none() && text[0] != b'@' && text.contains(&b'/') {
-                return Err(unsupported(format!("relative library path {}: Umbra cannot yet tell which folder of the run it starts from", text.escape_ascii())));
+            // beside the program. The supervisor knows the run's folder: it gets a plain
+            // name as it is, and puts the full name into the call if the run has not
+            // changed the file. The loader tries an `@` name as it stands before it puts
+            // the folder in.
+            if routed && folder.is_none() {
+                if !text.contains(&b'/') {
+                    let folder = matches!(text.as_slice(), b"." | b"..");
+                    return (!folder).then(|| BytePath::new(text)).transpose();
+                }
+                if text[0] != b'@' {
+                    return Err(unsupported(format!("relative library path {}: Umbra cannot yet tell which folder of the run it starts from", text.escape_ascii())));
+                }
             }
             let pid = self.id.0.native_id as i32;
             let mut full = match folder {
