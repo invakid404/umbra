@@ -288,6 +288,34 @@ fn output(mut run: Command, args: &[&str]) -> Out {
     Out::new(out.status, &out.stdout, &out.stderr)
 }
 
+#[allow(dead_code)]
+pub fn natively(program: &str, case: &str) -> Out {
+    output(Place::new(false).plain(&installs().join(program)), &[case])
+}
+/// Run a case whose input ends once the platform has printed `line`, and not before.
+#[allow(dead_code)]
+pub fn input_until(place: &Place, program: &str, case: &str, line: &str) -> Out {
+    let mut run = place.supervised(&installs().join("ws"), &installs().join(program));
+    run.arg(case).stdin(Stdio::piped());
+    let mut child = run
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take();
+    let mut errors = BufReader::new(child.stderr.take().unwrap());
+    let mut stderr = String::new();
+    while !stderr.contains(line) && errors.read_line(&mut stderr).unwrap() > 0 {}
+    drop(input);
+    errors.read_to_string(&mut stderr).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let out = Out::new(out.status, &out.stdout, stderr.as_bytes());
+    ready(
+        out.stderr.contains(line),
+        &format!("the line {line:?} came: {}", out.both()),
+    );
+    out
+}
 /// Run a case natively and under Umbra in the same install, and compare every answer.
 pub fn parity(routed: bool, program: &str, args: &[&str]) -> Out {
     let place = Place::shared(routed);
@@ -529,6 +557,32 @@ pub fn outside(routed: bool, change: fn(&Path)) -> Out {
     out.exits(0);
     println!("routed: outside change is as native");
     out
+}
+
+/// The program makes a call of its own, and the instructions right after it have to run. In
+/// two of the cases its file is gone when it asks for its path: something outside removed it,
+/// or the run did. The third has calls that end with an error for another reason.
+#[allow(dead_code)]
+pub fn own_calls(routed: bool) {
+    let place = Place::new(routed);
+    let (theirs, ours) = (copied(&place, "native"), copied(&place, "in_run"));
+    let native = Waiting::start(place.plain(&theirs), "next-wait");
+    fs::remove_file(&theirs).unwrap();
+    let native = native.release();
+    let gone = "own call path: error 2, next=3\n";
+    native.has(gone);
+    let run = Waiting::supervised(&place, &ours, "next-wait");
+    fs::remove_file(&ours).unwrap();
+    let out = run.release();
+    out.has(gone);
+    out.exits(0);
+    let out = in_run(routed, "next-gone");
+    out.has(gone);
+    out.exits(0);
+    let out = parity(routed, "plain/app", &["next-entry"]);
+    out.has("own call execve: error 2, next=3\n");
+    out.has("own call path of process 0: error 3, next=3\n");
+    out.has("own call path: answer 0, next=3\n");
 }
 
 /// The program enters a folder. Then something outside the run moves that folder's parent

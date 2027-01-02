@@ -104,6 +104,26 @@ fn asked_first(routed: bool) {
     ));
 }
 
+/// The kernel answers a question about a child, and the child ends before Umbra has read
+/// that answer. The program gets the error for an ended process, and goes on right after
+/// its call.
+fn ended_first(routed: bool) {
+    if own::skipped() {
+        return;
+    }
+    let ended = "own call child: error 3, next=3\n";
+    let native = own::natively("plain/app", "next-ended");
+    native.exits(0);
+    native.has(ended);
+    let place = own::Place::ordered(routed, "ended-first");
+    let answered = "routed: own path question answered\n";
+    let out = own::input_until(&place, "plain/app", "next-ended", answered);
+    forced(&out, "ended-first");
+    // The first question is the forced one. The second comes after the parent's wait.
+    assert_eq!(out.stdout.matches(ended).count(), 2, "{}", out.both());
+    out.exits(0);
+}
+
 #[test]
 fn own_path_order_local_renamed_between() {
     renamed_between(false);
@@ -143,4 +163,12 @@ fn own_path_order_local_asked_first() {
 #[test]
 fn own_path_order_routed_asked_first() {
     asked_first(true);
+}
+#[test]
+fn own_path_order_local_ended_first() {
+    ended_first(false);
+}
+#[test]
+fn own_path_order_routed_ended_first() {
+    ended_first(true);
 }

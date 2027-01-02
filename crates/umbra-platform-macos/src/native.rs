@@ -6576,6 +6576,29 @@ impl MacosTraceBackend {
             .iter()
             .position(|s| s.id.0.native_id as i32 == pid && !s.done && s.live.is_some())
     }
+    /// For the order `ended-first`: whether the stop of a session has to wait. The kernel has
+    /// answered its question about another process, and that one is still to end.
+    #[cfg(feature = "read-path-witness")]
+    fn ends_first(&mut self, index: usize) -> Result<bool> {
+        let s = &mut self.sessions[index];
+        let own = s.id.0.native_id as i32;
+        let asked = s.pending.values().find_map(|p| match p.kind {
+            ReturnKind::Identity { pid, .. } if pid != own => Some(pid),
+            _ => None,
+        });
+        let Some(asked) = asked else {
+            return Ok(false);
+        };
+        s.rsp.wait_readable()?;
+        if self.holder(asked).is_some() {
+            // The test reads this line, and only then lets that process end.
+            static ANSWERED: std::sync::Once = std::sync::Once::new();
+            ANSWERED.call_once(|| eprintln!("routed: own path question answered"));
+            return Ok(true);
+        }
+        cache::order::take("ended-first");
+        Ok(false)
+    }
     /// The kernel has answered a question about a process that ran from a twin. Its
     /// refusals stand: process, rights, buffer and region are its to check. Since the
     /// kernel looked, the process may have ended or started another program, so the
@@ -9716,6 +9739,14 @@ impl TraceBackend for MacosTraceBackend {
                         continue;
                     }
                 }
+                // The answer about another process is read after that process has ended.
+                #[cfg(feature = "read-path-witness")]
+                if cache::order::is("ended-first")
+                    && !cache::order::taken()
+                    && self.ends_first(i)?
+                {
+                    continue;
+                }
                 #[cfg(feature = "test-park-order")]
                 if i == 1 && park::fixture::EXIT.with(|e| e.borrow().is_some()) {
                     if park::fixture::POLLED.get() || self.sessions[0].done {
@@ -10718,6 +10749,13 @@ mod tests {
             (&format!("/usr/lib/../..{own}"), false),
             (&format!("/System/Volumes/Data{own}"), false),
             (&format!("/System/volumes/data{own}"), false),
+            // A file that the host does not have: the name alone decides.
+            ("/System/Volumes/Data/nowhere/libnone.dylib", false),
+            ("/System/volumes/data/nowhere/libnone.dylib", false),
+            ("/system/VOLUMES/Data/nowhere/libnone.dylib", false),
+            ("/System/Volumes/Database/libnone.dylib", true),
+            ("/System/Library/nowhere/libnone.dylib", true),
+            ("/usr/lib/nowhere/libnone.dylib", true),
             ("/usr/lib/../../nowhere/libnone.dylib", false),
             ("/nowhere/libnone.dylib", false),
         ] {

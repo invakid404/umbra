@@ -163,6 +163,19 @@ static const uint32_t *loader_open(void) {
     for (size_t i = 1; code && i < size / 4; i++) if (code[i - 1] == 0xd28000b0 && code[i] >> 24 == 0xd4) return code + i;
     return 0;
 }
+// A system call made here, and the two instructions after it, which count up to 3. The library's own calls
+// do not show a missed instruction: the one after them is a branch that an error does not take.
+// call: the number and six arguments. out: x0, the error flag, the count.
+void own_call(const uint64_t call[7], uint64_t out[3]);
+__asm__(".text\n.p2align 2\n.globl _own_call\n_own_call:\n mov x9, x0\n mov x10, x1\n ldp x16, x0, [x9]\n ldp x1, x2, [x9, #16]\n"
+    " ldp x3, x4, [x9, #32]\n ldr x5, [x9, #48]\n mov x11, #0\n svc #0x80\n add x11, x11, #1\n add x11, x11, #2\n cset x12, cs\n"
+    " stp x0, x12, [x10]\n str x11, [x10, #16]\n ret\n");
+static void next(const char *what, uint64_t number, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    uint64_t call[7] = {number, a, b, c, d, e, f}, out[3] = {0};
+    own_call(call, out);
+    SAY("own call %s: %s %llu, next=%llu", what, out[1] ? "error" : "answer", out[0], out[2]);
+}
+static void next_path(const char *what, pid_t pid) { static char b[4096]; next(what, 336, 2, (uint64_t)pid, 11, 0, (uintptr_t)b, sizeof b); }
 static int start(const char *program, char *const argv[], pid_t *pid) {
     int rc = posix_spawn(pid, program, 0, 0, argv, environ);
     SAY("posix_spawn(%s) returns %d", program, rc);
@@ -690,6 +703,29 @@ int main(int argc, char **argv) {
     }
     else if (!strcmp(c, "absent")) spawn("no-such-program", "plain");
     else if (!strcmp(c, "questions")) questions();
+    else if (!strcmp(c, "next-wait")) {  // its own call about its own path, after something outside the run changed the file
+        printf("up pid=%d\n", getpid()); fflush(stdout);
+        char line[64];
+        if (!fgets(line, sizeof line, stdin)) return 9;
+        next_path("path", getpid());
+    } else if (!strcmp(c, "next-gone")) {  // the same after the run removed the file
+        snprintf(real, sizeof real, "%s/app", home);
+        must(!away("unlinkat"));
+        next_path("path", getpid());
+    } else if (!strcmp(c, "next-entry")) {  // calls that the kernel refuses, or Umbra in its place
+        char *none[] = {"none", 0};
+        snprintf(p, sizeof p, "%s/no-such-program", dir);
+        next("execve", 59, (uintptr_t)p, (uintptr_t)none, (uintptr_t)environ, 0, 0, 0);
+        next("path of process 0", 336, 2, 0, 11, 0, (uintptr_t)p, sizeof p);
+        next_path("path", getpid());
+    } else if (!strcmp(c, "next-ended")) {  // about a child that ends when the input does, and again after its end
+        char *then[] = {raw, "await", "0", 0};
+        pid_t pid;
+        if (start(raw, then, &pid)) return 91;
+        next_path("child", pid);
+        finish(pid);
+        next_path("child", pid);
+    }
     else if (!strcmp(c, "replaced") || !strcmp(c, "replaced-data") || !strcmp(c, "replaced-other")) {  // the run gives the program's own name to another file; "data": under its name on the data volume; "other": removed by the usual name and made by that one
         snprintf(real, sizeof real, "%s/app", home);
         if (c[8]) { char folder[PATH_MAX]; snprintf(folder, sizeof folder, "/System/Volumes/Data%s", home); snprintf(home, sizeof home, "%s", folder); }

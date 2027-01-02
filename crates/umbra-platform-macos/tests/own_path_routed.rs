@@ -737,3 +737,12 @@ fn own_path_routed_library_plain_name_folder_removed() {
     }
     own::removed_folder(ROUTED);
 }
+
+/// The instruction after a call runs once, also after an error that Umbra puts in.
+#[test]
+fn own_path_routed_own_call_goes_on() {
+    if own::skipped() {
+        return;
+    }
+    own::own_calls(ROUTED);
+}

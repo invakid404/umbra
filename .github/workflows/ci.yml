@@ -899,10 +899,11 @@ jobs:
             own_path_library_link_to_device own_path_library_replaced_by_folder_is_named own_path_library_plain_name \
             own_path_library_added_pipe_is_named own_path_library_replaced_device_is_named \
             own_path_library_two_names own_path_library_two_names_made_again \
-            own_path_library_plain_name_folder_removed own_path_library_from_working_folder; do
+            own_path_library_plain_name_folder_removed own_path_library_from_working_folder \
+            own_path_own_call_goes_on; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 56 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 57 passed; 0 failed; 0 ignored' "$log"
           # Orders that only a build for this test can force. It has a target folder of its own: the normal
           # platform stays as built, and target/debug/build keeps one interposer.
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
@@ -922,10 +923,10 @@ jobs:
           grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored' "$log"
           log="$RUNNER_TEMP/own_path_order.log"
           cargo test --target-dir "$own" -p umbra-platform-macos --features read-path-witness --test own_path_order -- --show-output --test-threads=1 own_path_order_local_ 2>&1 | tee "$log"
-          for name in renamed_between late_answer other_loader unknown_loader asked_first; do
+          for name in renamed_between late_answer other_loader unknown_loader asked_first ended_first; do
             grep -Fx "test own_path_order_local_$name ... ok" "$log"
           done
-          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored' "$log"
           rm -rf "$own"
       - name: Qualify local directory descriptors
         run: cargo test -p umbra-cli --test local_descriptors -- --nocapture --test-threads=1
@@ -1810,10 +1811,10 @@ jobs:
             own_path_routed_library_plain_name_in_moved_folder own_path_routed_library_plain_name_on_data_volume \
             own_path_routed_library_plain_name_removed own_path_routed_library_plain_name_folder_removed \
             own_path_routed_library_two_names own_path_routed_library_two_names_made_again own_path_routed_replaced_in_run \
-            own_path_routed_library_plain_name_changed_is_named; do
+            own_path_routed_library_plain_name_changed_is_named own_path_routed_own_call_goes_on; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 56 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 57 passed; 0 failed; 0 ignored' "$log"
           # Orders that only a build for this test can force. It has a target folder of its own: the normal
           # platform stays as built, and target/debug/build keeps one interposer.
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
@@ -1823,10 +1824,10 @@ jobs:
           cp target/debug/umbra target/debug/umbra-journal-file target/debug/umbra-storage-nfs-userspace "$own/debug/"
           log="$RUNNER_TEMP/own_path_order_routed.log"
           cargo test --target-dir "$own" -p umbra-platform-macos --features read-path-witness --test own_path_order -- --show-output --test-threads=1 own_path_order_routed_ 2>&1 | tee "$log"
-          for name in renamed_between late_answer other_loader unknown_loader asked_first; do
+          for name in renamed_between late_answer other_loader unknown_loader asked_first ended_first; do
             grep -Fx "test own_path_order_routed_$name ... ok" "$log"
           done
-          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored' "$log"
           rm -rf "$own"
       - name: Check routed first writable open
         run: |
