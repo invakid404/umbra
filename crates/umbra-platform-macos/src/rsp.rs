@@ -271,7 +271,11 @@ enum Interrupt {
 }
 
 #[cfg(feature = "test-park-order")]
-thread_local! {pub(crate) static HOLD_EXIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};}
+thread_local! {
+    pub(crate) static HOLD_EXIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    /// Asked at a stop for `SIGCHLD` that can be read: whether it stays unread for now.
+    pub(crate) static HOLD_STOP: std::cell::Cell<Option<HoldsStop>> = const {std::cell::Cell::new(None)};
+}
 impl Rsp {
     fn managed_cutoff(&self) -> Result<Option<u64>> {
         self.ownership
@@ -337,6 +341,11 @@ impl Rsp {
         if self.setup_deadline.is_none() {
             self.setup_deadline = Some(self.limit(Duration::from_secs(10)));
         }
+    }
+    /// The setup that began is not finished, and its time is over.
+    pub fn setup_over(&self) -> bool {
+        self.setup_deadline
+            .is_some_and(|d| crate::clock::now() >= d)
     }
     pub fn finish_setup(&mut self) {
         self.setup_deadline = None;
@@ -842,14 +851,14 @@ impl Rsp {
         self.interrupt = Some(Interrupt::Waking);
         Ok(())
     }
-    #[cfg(feature = "test-park-order")]
+    #[cfg(any(feature = "test-park-order", feature = "read-path-witness"))]
     pub fn wait_readable(&mut self) -> Result<()> {
         if self.buffer.is_empty()
             && !self.ready(libc::POLLIN, self.limit(Duration::from_secs(2)), false)?
         {
-            return Err(error("fork: quiesce", "no readable stop"));
+            return Err(error("stop", "no readable stop"));
         }
-        eprintln!("fork: server readable before interrupt");
+        eprintln!("stop: server readable before interrupt");
         Ok(())
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<String>> {
@@ -900,6 +909,12 @@ impl Rsp {
                     if self.buffer.len() >= end + 3 {
                         #[cfg(feature = "test-park-order")]
                         if HOLD_EXIT.get() && matches!(self.buffer[start + 1], b'W' | b'X') {
+                            return Ok(None);
+                        }
+                        #[cfg(feature = "test-park-order")]
+                        if self.buffer[start + 1..end].starts_with(b"T14")
+                            && HOLD_STOP.get().map_or(Ok(false), |holds| holds())?
+                        {
                             return Ok(None);
                         }
                         if exit_only && !matches!(self.buffer[start + 1], b'W' | b'X') {
@@ -2182,6 +2197,10 @@ mod poll_bound_tests {
 
 #[cfg(test)]
 thread_local! { static EARLY_PACKET:std::cell::Cell<bool>=const{std::cell::Cell::new(false)}; }
+/// Whether a stop that can be read stays unread. The look behind it can fail.
+#[cfg(feature = "test-park-order")]
+pub(crate) type HoldsStop = fn() -> Result<bool>;
+
 #[cfg(test)]
 mod early_packet_test {
     use super::*;

@@ -3651,7 +3651,7 @@ impl Overlay {
                 if self.whiteouted(&path)? {
                     if let Some(view) = &mut script {
                         if **view != ScriptView::ShadowNonScript {
-                            **view = ScriptView::Modified;
+                            **view = ScriptView::Removed;
                         }
                     }
                     return Ok(Missing);
@@ -3710,6 +3710,7 @@ impl Overlay {
             if stat.kind == ObjectKind::LogicalSymlink {
                 links += 1;
                 if links > MAX_SYMLINK_EXPANSIONS {
+                    no_file(&mut script);
                     return Ok(Loop);
                 }
                 let target = self.target(&path, &stat, shadow)?;
@@ -3726,6 +3727,7 @@ impl Overlay {
                 continue;
             }
             if stat.kind != ObjectKind::Directory {
+                no_file(&mut script);
                 return Ok(NotDirectory);
             }
             let mut object = stat.object_id;
@@ -3800,6 +3802,13 @@ impl Overlay {
                 continue;
             }
             if script.is_some() {
+                // A folder of the run can have the name of a host file.
+                if !shadow
+                    || absent(self.base().stat(&path))?
+                        .is_some_and(|base| base.kind == ObjectKind::Directory)
+                {
+                    no_file(&mut script);
+                }
                 return Ok(NotDirectory);
             }
             if routed {
@@ -3816,6 +3825,15 @@ impl Overlay {
                 kernel_object: neutral.unwrap_or(object),
                 ancestors: routed.then_some(chain),
             }));
+        }
+    }
+}
+
+/// The walk ends at no file. That is the host's own answer if it met no change.
+fn no_file(view: &mut Option<&mut ScriptView>) {
+    if let Some(view) = view {
+        if **view == ScriptView::Unverified {
+            **view = ScriptView::NotAFile;
         }
     }
 }

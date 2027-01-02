@@ -6,6 +6,17 @@ use std::{
 };
 use umbra_platform::SyscallAbi;
 
+pub(super) enum Ask {
+    /// The kernel has answered with the twin. This is the place to write the name.
+    Own {
+        pid: i32,
+        buffer: OwnBuffer,
+        launch: cache::Launch,
+    },
+    /// The loader is about to look at this file, or to `open` it. It also opens the folders
+    /// on the way to a library, to follow links.
+    Library { open: bool },
+}
 pub(super) struct Lookup {
     thread: ThreadId,
     regs: RegisterSet,
@@ -13,6 +24,16 @@ pub(super) struct Lookup {
     deadline: Instant,
     file: File,
     interpreter: Option<BytePath>,
+    /// Not a launch: a running program's file, or a library.
+    own: Option<Ask>,
+}
+
+#[cfg(all(test, feature = "test-park-order"))]
+impl Lookup {
+    /// The time for the answer is over.
+    pub(super) fn expire(&mut self) {
+        self.deadline = Instant::now();
+    }
 }
 
 enum File {
@@ -341,6 +362,9 @@ fn expand(
     })
 }
 
+const MODIFIED: &str =
+    "modified in run, and Umbra can start only the program file that the host has";
+
 fn refuse(path: &BytePath, kind: &str, reason: &str) -> UmbraError {
     unsupported(format!(
         "cannot supervise {kind} {}: {reason}",
@@ -373,6 +397,7 @@ impl MacosTraceBackend {
             deadline,
             file,
             interpreter: None,
+            own: None,
         });
         self.events.push_back(TraceEvent::ScriptLookup {
             task: s.id,
@@ -382,12 +407,69 @@ impl MacosTraceBackend {
         Ok(true)
     }
 
+    /// The time for an answer about a file. It is checked when the supervisor calls again:
+    /// a late reply is refused, and so is a wait for the next event without a reply. While
+    /// the supervisor looks the file up it makes no such call, so this alone does not end
+    /// a lookup that never returns.
+    pub(super) fn answer_in_time(lookup: &Lookup) -> Result<()> {
+        if lookup.own.is_some() && Instant::now() >= lookup.deadline {
+            return Err(refuse(
+                &lookup.path,
+                "a program that uses",
+                "the run did not say within 10 seconds whether it still has this file",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ask whether the run still sees a running program's file as the host has it.
+    pub(super) fn ask_own(
+        &mut self,
+        index: usize,
+        thread: ThreadId,
+        regs: &RegisterSet,
+        path: BytePath,
+        own: Ask,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        #[cfg(feature = "read-path-witness")]
+        let deadline = if matches!(own, Ask::Own { .. }) && cache::order::take("late-answer") {
+            Instant::now()
+        } else {
+            deadline
+        };
+        let s = &mut self.sessions[index];
+        if s.script.is_some() {
+            return Err(refuse(&path, "program", "lookup already pending"));
+        }
+        s.script = Some(Lookup {
+            thread,
+            regs: regs.clone(),
+            path: path.clone(),
+            deadline,
+            file: File::Image,
+            interpreter: None,
+            own: Some(own),
+        });
+        self.events.push_back(TraceEvent::ScriptLookup {
+            task: s.id,
+            thread,
+            path,
+        });
+        Ok(())
+    }
+
     pub(super) fn script_reply(
         &mut self,
         index: usize,
         thread: ThreadId,
         view: ScriptView,
     ) -> Result<()> {
+        let lookup = self.sessions[index]
+            .script
+            .take()
+            .ok_or_else(|| unsupported("unsolicited script reply"))?;
+        Self::answer_in_time(&lookup)?;
         let Lookup {
             thread: owner,
             regs,
@@ -395,24 +477,65 @@ impl MacosTraceBackend {
             deadline,
             file,
             interpreter: pending,
-        } = self.sessions[index]
-            .script
-            .take()
-            .ok_or_else(|| unsupported("unsolicited script reply"))?;
+            own,
+        } = lookup;
+        if let Some(own) = own {
+            if thread != owner {
+                return Err(refuse(&path, "program", "wrong lookup thread"));
+            }
+            let name = path.as_bytes().escape_ascii();
+            let s = &mut self.sessions[index];
+            return match (own, view) {
+                // A folder of the run. No library is read from it, and the files in it are
+                // asked about by their own names.
+                (Ask::Library { open: true }, ScriptView::Unverified)
+                    if !Path::new(OsStr::from_bytes(path.as_bytes())).is_file()
+                        && !special_file(path.as_bytes()) =>
+                {
+                    s.return_stop(thread, ReturnKind::Plain)
+                }
+                (Ask::Library { .. }, ScriptView::Unverified) => Err(unsupported(format!("cannot load library {name}: Umbra cannot tell whether the run still has the host's file, so it does not use that one"))),
+                (Ask::Own { .. }, ScriptView::Unverified) => Err(unsupported(format!("cannot tell a program its own path {name}: Umbra cannot tell whether the run still has this file"))),
+                // The file is gone for the run. That was true of the process only if it
+                // still runs the program.
+                (Ask::Own { pid, buffer, launch }, ScriptView::Removed) => {
+                    self.own_gone(index, thread, regs, pid, buffer, &launch)
+                }
+                // Another file under the name does not change a running program's name.
+                (Ask::Own { buffer, .. }, _) => s.own_answer(thread, regs, buffer, None, Ok(path.as_bytes())),
+                // The loader says itself that a folder or a device is no library, and goes on.
+                (Ask::Library { .. }, ScriptView::Base | ScriptView::NotAFile) => s.return_stop(thread, ReturnKind::Plain),
+                (Ask::Library { .. }, ScriptView::Removed) => {
+                    let mut regs = regs;
+                    abi::DarwinArm64Abi.emulate_result(&mut regs, &EmulatedResult { outcome: OperationOutcome::Failure(Errno(libc::ENOENT)), memory_writes: vec![] })?;
+                    s.set_regs(thread, &regs)?;
+                    s.continue_absorbed()
+                }
+                (Ask::Library { .. }, _) => Err(unsupported(format!("cannot load library {name}: the run changed it, and Umbra cannot yet give the loader the run's copy"))),
+            };
+        }
         let kind = if matches!(&file, File::Text(bytes) if bytes.starts_with(b"#!")) {
             "script"
         } else {
             "program"
         };
         let refusal = |reason: &str| refuse(&path, kind, reason);
+        // A mounted run keeps its earlier words.
+        let modified = if self.tells_own_path() {
+            MODIFIED
+        } else {
+            "modified in run"
+        };
         if thread != owner {
             return Err(refusal("wrong lookup thread"));
         }
         if let Some(name) = &pending {
             let reason = match view {
                 ScriptView::Base => None,
-                ScriptView::Unverified => Some("cannot verify launch path"),
-                ScriptView::Modified | ScriptView::ShadowNonScript => Some("modified in run"),
+                ScriptView::Unverified | ScriptView::NotAFile => Some("cannot verify launch path"),
+                ScriptView::Modified | ScriptView::Removed | ScriptView::ShadowNonScript => {
+                    Some(modified)
+                }
             };
             if let Some(reason) = reason {
                 return Err(refusal(&format!(
@@ -423,13 +546,18 @@ impl MacosTraceBackend {
         } else {
             match view {
                 ScriptView::Base => (),
+                // Without an answer of its own, a mounted run goes on to the preparation,
+                // which does not find the file.
+                ScriptView::ShadowNonScript
+                    if matches!(file, File::Missing) && !self.tells_own_path() => {}
                 ScriptView::ShadowNonScript if matches!(file, File::Missing) => {
-                    // A run-only non-script still requires strict preparation
-                    // in routed mode. Only local development returns ENOENT here.
+                    return Err(refusal("only the run has this path, and Umbra can start only a program the host has"));
                 }
-                ScriptView::Unverified => return Err(refusal("cannot verify launch path")),
-                ScriptView::Modified | ScriptView::ShadowNonScript => {
-                    return Err(refusal("modified in run"))
+                ScriptView::Unverified | ScriptView::NotAFile => {
+                    return Err(refusal("cannot verify launch path"))
+                }
+                ScriptView::Modified | ScriptView::Removed | ScriptView::ShadowNonScript => {
+                    return Err(refusal(modified))
                 }
             }
         }
@@ -449,13 +577,7 @@ impl MacosTraceBackend {
             return answer(&mut self.sessions[index], regs, libc::ENOENT);
         }
         if matches!(file, File::Missing | File::Image) {
-            let twin = cache::launch_path(
-                source,
-                &self.options,
-                deadline,
-                Some(&self.ledger),
-                self.local_development,
-            )?;
+            let twin = self.prepare_twin(source, deadline, self.local_development)?;
             // Proof 1 can spend the remaining lookup budget without a sleep.
             #[cfg(feature = "shutdown-witness")]
             let deadline = if self.routed_group
@@ -487,6 +609,7 @@ impl MacosTraceBackend {
                 deadline,
                 file,
                 interpreter: Some(name.clone()),
+                own: None,
             });
             self.events.push_back(TraceEvent::ScriptLookup {
                 task: s.id,
@@ -511,7 +634,7 @@ impl MacosTraceBackend {
                 )));
             }
         }
-        let prepare = || -> Result<Option<(PathBuf, Expansion)>> {
+        let prepare = || -> Result<Option<(cache::Launch, Expansion)>> {
             if !interpreter.is_absolute() {
                 return Err(unsupported("relative interpreter"));
             }
@@ -530,13 +653,7 @@ impl MacosTraceBackend {
                 self.interposer.as_ref().map(|(lib, _, _)| lib.as_path()),
                 deadline,
             )?;
-            let twin = cache::launch_path(
-                interpreter,
-                &self.options,
-                deadline,
-                Some(&self.ledger),
-                false,
-            )?;
+            let twin = self.prepare_twin(interpreter, deadline, false)?;
             check_time(deadline)?;
             Ok(Some((twin, data)))
         };

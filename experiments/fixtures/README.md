@@ -52,16 +52,13 @@ Limitations and integration notes:
   `_NSGetExecutablePath` and `realpath`, with a PATH_MAX buffer. The executable
   must remain accessible. Inherited-fd coverage uses fork inheritance, without
   an explicit dup syscall.
-- `--argv0-check` is the one case smoke.sh does not run. It asserts the tracer's
-  unsandboxed launch contract: `argv[0]` must equal the `<vendor-argv0>` operand byte for
-  byte *and* differ from the image actually running (`_NSGetExecutablePath`,
-  compared raw and through `realpath`). Only then does it write `argv0\n` and
-  print `CAPTURED argv0-check` to stderr. Running the binary directly makes
-  `argv[0]` the running image, so the second leg fails by construction; POSIX
-  `sh` cannot set a different `argv[0]`. Its coverage is
+- `--argv0-check` is the one case smoke.sh does not run. `argv[0]` must equal the
+  `<vendor-argv0>` operand byte for byte. Only then does it write `argv0\n` and
+  print `CAPTURED argv0-check` to stderr. Its coverage is
   `tests/fixtures.rs::argv0_check` in `umbra-platform-macos`, which launches a
-  signed twin with a decoy `argv[0]`. Required-profile launches instead expose
-  the twin path as `argv[0]`, so this case is outside the enforced CLI matrix.
+  signed twin with a decoy `argv[0]`. Run directly, the program passes when the
+  operand is the path it was started with, so only that launch shows anything
+  about Umbra.
 - `--wnohang-wait` polls with `WNOHANG` — mask value 1, the least significant
   bit, not `1 << 1` — through five entry points: the public `wait4`, the
   `__wait4` and `__wait4_nocancel` stubs resolved with `dlsym(RTLD_DEFAULT, …)`
@@ -395,6 +392,13 @@ spawn, spawn with file actions, exec and PATH search. After a refused launch
 the same caller launches `echo`; a failed spawn must leave no child. The
 `Local twin launch answers` step compiles the program and sets
 `UMBRA_TWIN_FIXTURE`. Each launch uses a fresh workspace, store and twin cache.
+
+## A program's own path
+
+`umbra-own-path.c` and `umbra-own-path-lib.c` drive the platform's `own_path`
+and `own_path_routed` tests. `umbra-own-path.sh` builds their installs. The
+program prints what it is told about its own location, and opens or starts the
+files beside it. The tests compare those lines with a run without Umbra.
 
 ## Packed-spawn fixtures
 

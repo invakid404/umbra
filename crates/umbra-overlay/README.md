@@ -1407,9 +1407,12 @@ routed runs. For a shadow file or a file reached through a shadow link,
 the provider checks the first two bytes for `#!`. A shadow link that
 reaches no file, including a link to a whiteout, gets the non-script
 answer. So do a directory absent on the host and a shadow file used as
-a directory. A whiteout on the original path still counts as a change.
+a directory. A whiteout on the original path is answered as removed, not as
+changed.
 A path absent from both views is unchanged, so the platform can
-preserve a missing-path answer. The lookup binds no descriptor.
+preserve a missing-path answer. An unchanged path that leads to no file has an
+answer of its own: a folder, a name below a file, or links without an end. A
+folder of the run in the place of a host file stays unverified. The lookup binds no descriptor.
 
 `starting_directory` walks a spawn path through links and whiteouts
 without preparing a mutation. It checks search access to

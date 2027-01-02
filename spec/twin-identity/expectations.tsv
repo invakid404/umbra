@@ -1,0 +1,52 @@
+as-built-sibling	12	Invariant SiblingAsNative is violated.
+as-built-paths	12	Invariant PathsAsNative is violated.
+as-built-library	12	Invariant LibraryAsNative is violated.
+as-built-replaces	12	Invariant InUseKept is violated.
+as-built-replaces-other-bytes	12	Invariant InUseKept is violated.
+as-built-record-name	12	Invariant InUseKept is violated.
+as-built-no-chain	0	Model checking completed. No error has been found.
+as-built-no-self-check	12	Invariant NoChain is violated.
+original-path	0	Model checking completed. No error has been found.
+original-path-links	0	Model checking completed. No error has been found.
+original-path-same-bytes	0	Model checking completed. No error has been found.
+original-path-questions	0	Model checking completed. No error has been found.
+original-path-ends	0	Model checking completed. No error has been found.
+original-path-number-used-again	0	Model checking completed. No error has been found.
+original-path-library	0	Model checking completed. No error has been found.
+original-path-library-no-reply	0	Model checking completed. No error has been found.
+original-path-record-name	0	Model checking completed. No error has been found.
+original-path-other-bytes	0	Model checking completed. No error has been found.
+original-path-both-folders	0	Model checking completed. No error has been found.
+links-beside-twin	0	Model checking completed. No error has been found.
+links-beside-twin-paths	12	Invariant PathsAsNative is violated.
+links-beside-twin-same-bytes	12	Invariant SiblingAsNative is violated.
+string-only	12	Invariant PathsAsNative is violated.
+after-loader	12	Invariant PathsAsNative is violated.
+original-per-twin	12	Invariant PathsAsNative is violated.
+no-handoff	12	Invariant PathsAsNative is violated.
+helper-unchecked	12	Invariant OneIdentity is violated.
+no-room	12	Invariant PathsAsNative is violated.
+entry-read-short	12	Invariant RefusedForCause is violated.
+two-looks-at-the-name	12	Invariant OneIdentity is violated.
+kernel-answers	12	Invariant PathsAsNative is violated.
+kernel-from-string	12	Invariant PathsAsNative is violated.
+held-name-unchecked	12	Invariant PathsAsNative is violated.
+run-not-asked	12	Invariant PathsAsNative is violated.
+run-asked-first	12	Invariant RefusedForCause is violated.
+name-checked-not-file	12	Invariant PathsAsNative is violated.
+answers-from-main	12	Invariant PathsAsNative is violated.
+gone-after-a-move	12	Invariant PathsAsNative is violated.
+library-skipped-by-prefix	12	Invariant LibraryAsNative is violated.
+answer-for-the-process-at-entry	12	Invariant PathsAsNative is violated.
+forked-child-forgets	12	Invariant PathsAsNative is violated.
+record-before-exec	12	Invariant PathsAsNative is violated.
+missing-entry-silent	12	Invariant PathsAsNative is violated.
+file-held-after-end	12	Invariant ReleasedAtEnd is violated.
+library-not-asked	12	Invariant LibraryAsNative is violated.
+library-asked-only-later	12	Invariant LibraryAsNative is violated.
+records-beside-programs	12	Invariant InUseKept is violated.
+publishes-over	12	Invariant InUseKept is violated.
+other-bytes-over	12	Invariant InUseKept is violated.
+other-bytes-refused	12	Invariant RefusedForCause is violated.
+loser-waits	13	Temporal properties were violated.
+reply-without-deadline	13	Temporal properties were violated.

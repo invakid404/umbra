@@ -997,9 +997,10 @@ int main(int argc, char **v) {
     files = (owners == 2 && !all_parked) || !strcmp(mode, "exec_reply") || !strcmp(mode, "nested");
     if (single) CHECK(!pthread_sigmask(SIG_BLOCK, &set, NULL));
     CHECK(signal(SIGUSR1, handler) != SIG_ERR);
-    int off_main = !strcmp(mode, "worker") || !strcmp(mode, "worker_close");
+    int blocked = !strcmp(mode, "worker_close_blocked");  // no thread can take SIGCHLD
+    int off_main = !strcmp(mode, "worker") || !strcmp(mode, "worker_close") || blocked;
     // The disposition cases do not use the acknowledgement pipe.
-    close_in_handler = !strcmp(mode, "caught_close") || !strcmp(mode, "worker_close");
+    close_in_handler = !strcmp(mode, "caught_close") || !strcmp(mode, "worker_close") || blocked;
     int two = all_parked || overlap || !strcmp(mode, "two");
     needs_ack = !strcmp(mode, "handler_ack");
     int caught = needs_ack || two || off_main || !strcmp(mode, "caught") || close_in_handler;
@@ -1016,8 +1017,8 @@ int main(int argc, char **v) {
         action.sa_handler = handler;
         CHECK(!sigaction(SIGCHLD, &action, NULL));
     }
-    if (needs_ack || !strcmp(mode, "interrupt")) {
-        if (!strcmp(v[1], "native")) native_owner = pthread_mach_thread_np(pthread_self());
+    if (needs_ack || !strcmp(mode, "interrupt") || blocked) {
+        if (!blocked && !strcmp(v[1], "native")) native_owner = pthread_mach_thread_np(pthread_self());
         sigset_t mask;
         sigemptyset(&mask);
         sigaddset(&mask, SIGCHLD);
@@ -1098,7 +1099,7 @@ int main(int argc, char **v) {
         CHECK(first && finished && calls >= 2);
         fprintf(stderr, "routed: handler start %llu end %llu last %llu\n", first, finished, last);
     } else if (!strcmp(mode,"siginfo")) CHECK(calls>=1);
-    else CHECK(calls == two + (files || caught || !strcmp(mode, "change") ||
+    else CHECK(calls == two + (files || (caught && !blocked) || !strcmp(mode, "change") ||
                     !strcmp(mode, "interrupt")));
     CHECK(wait_call(child, NULL, 0, NULL) == -1 && errno == ECHILD);
     fprintf(stderr, "routed: finished ECHILD\n");

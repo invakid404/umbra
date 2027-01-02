@@ -1111,13 +1111,15 @@ pub enum ExitStatus {
 /// Child events must be delivered while the child is stopped, before mutation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TraceEvent {
-    /// A stopped descendant needs a read-only launch lookup.
+    /// A stopped process needs a read-only lookup: of a program to launch, of a running
+    /// program's own file, or of a library.
     ScriptLookup {
         /// Issuing process.
         task: TaskId,
         /// Issuing thread.
         thread: ThreadId,
-        /// Absolute path as supplied by the caller.
+        /// Absolute path, or in a routed run a library's plain name, which the supervisor
+        /// looks up in the working folder.
         path: BytePath,
     },
     /// A captured packed spawn awaiting logical descriptor authorization.
@@ -1335,12 +1337,17 @@ pub struct SignalToken {
 pub enum ScriptView {
     /// Unchanged host path, including an unchanged miss.
     Base,
-    /// Changed link, whiteout or script.
+    /// Changed link or script.
     Modified,
+    /// The run removed the host file.
+    Removed,
     /// A run file or link known not to lead to a script.
     ShadowNonScript,
     /// The walk could not establish a file or a modification.
     Unverified,
+    /// Unchanged host path that leads to no file: a folder, a name below a file, or links
+    /// without an end.
+    NotAFile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

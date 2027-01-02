@@ -350,6 +350,27 @@ lookup for its interpreter while the same launch stays stopped.
 This happens before any packed spawn
 preparation. It neither prepares a write nor records a child.
 
+In a routed run the path can also be a library's plain name. The supervisor joins it
+with the run's working folder and asks about the full name. The namespace gives the
+folder's present name after it has checked the folder's identity, as for a relative read.
+If the full name is unchanged or missing on the host too, the supervisor puts it into the
+stopped call before it replies. If the run removed the file, it replies so, and the
+platform tells the loader that the file is missing. Otherwise the run ends, and the
+message gives the reason: the run added or changed the file, the name is too long, the
+lookup failed, or the folder is not known. If the run removed the folder itself, the
+file is missing too.
+
+The data volume shows most files of the host a second time, and the run keeps its changes
+by name. If the run did not change the name it is asked about, or removed it, the
+supervisor also asks about the file's names on the other side, for each link on the way
+too. Two names belong together if they lead to one entry of the host. A file that was
+removed under one of them, and not changed under the other, is missing. If the run has a
+file of its own under the other name, the supervisor replies that the file is changed. The
+platform then refuses to load or start it, and the message names both names, but it still
+tells a running program its own path. For a library's plain name the supervisor refuses by
+itself. A change that cannot be ruled out ends the run. A mounted run is asked about one
+name, as before.
+
 `Supervisor::launch_prepared` takes ownership of the stopped tree.
 `run`/`step`/`handle_event` maintain process, thread and exec-generation
 inventory, service lease renewal between provider/namespace calls (including
@@ -717,6 +738,12 @@ skip unrepresentable special entries and advance past them. For a
 spawn's starting directory, `start_entry` identifies special entries as
 non-directories without opening them. `can_search` asks the kernel to
 traverse the selected directory with the caller's permissions.
+
+In routed and local runs, the platform's question about a file can end at a special
+entry. If the host's own name leads to the same entry, the answer is that the name is
+unchanged and is no file. If it leads to something else, the run changed the name or
+the answer is uncertain. Nothing is opened. In a mounted run such a question ends the
+run.
 
 While a host file that was mapped shared, or is lent for that, has not been moved, `stage_copy` checks the open
 file's type, device, inode and size against the resolved source. It reads

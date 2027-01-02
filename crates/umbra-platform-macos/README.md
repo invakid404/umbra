@@ -397,6 +397,14 @@ The M1 mechanisms named in the tracker spec are all present:
    against the current policy. Older twins are rebuilt, and their old cache
    folders are retained. The cache key does not distinguish files with the
    same name and bytes but different modes or attributes.
+   A program may be running from a published twin, so Umbra never replaces
+   one. A twin's record is kept apart, in `trace-v2-<sha256>.records/`. A twin
+   without a record is checked and used if its bytes are the ones signing
+   gives. If other bytes have its name, the new twin goes to
+   `trace-v2-<sha256>-<sha256 of the twin>/`. If that name is taken by other
+   bytes too, the launch is refused with the original's path.
+   What a program is told about its own location is described in
+   [A program's own location](#a-programs-own-location).
 
    For an absolute descendant `execve` or `posix_spawn`, Umbra reads up to
    512 bytes before signing. An executable script uses a twin of the
@@ -406,7 +414,8 @@ The M1 mechanisms named in the tracker spec are all present:
    the run still sees the host file. If the run edits, redirects, hides or
    replaces a host executable, Umbra stops the run and
    names the requested path. This includes replacing a binary with a script
-   or with another binary.
+   or with another binary. A program that only the run has is refused by
+   name too, and not reported as missing (#523).
    For an unchanged script, Umbra also checks the named interpreter in
    the run before choosing its twin. If the lookup reports a changed,
    run-only or unverified interpreter, the refusal names both paths.
@@ -445,12 +454,11 @@ The M1 mechanisms named in the tracker spec are all present:
    including when lookup finds no program under a searchable directory
    created in the run. If NFS denies lookup, the run ends.
 
-   If a program exists only in the run, Umbra
-   follows links to check for `#!`. A script stops the run by name in both
-   modes. For a non-script, the local caller gets `ENOENT` and can continue.
-   In routed mode the run ends with `twin source: No such file or directory`.
-   These missing-host answers also apply to a run-only directory and a
-   path that uses a run-only file as a directory.
+   If a path exists only in the run, Umbra
+   follows links to check for `#!`. A script stops the run by name. So does
+   any other run-only path: `only the run has this path, and Umbra can start
+   only a program the host has`. This also applies to a run-only directory and a
+   path that uses a run-only file as a directory. Both modes do the same.
    Other lookup errors and failures building a twin still
    end the run. The first program and bootstrap require a host image.
    Entitlements match `experiments/gate-1/ent.plist`; a copy is shipped as
@@ -600,7 +608,7 @@ The M1 mechanisms named in the tracker spec are all present:
 10. **Inherited arming across `fork`**: a forked child of a routed tracee starts
     with the interposer already mapped *and* already armed, because `fork` copies
     `__DATA,__umbra_arm` with the rest of the address space. So `install` finds
-    the load address in the child's own image list instead of running it to
+    the load address in the child's own image list instead of letting it run to
     `main` — a forked child is past `main` and never reaches it again — and
     skips `arm_interposer`, whose zero-block precondition stays strict rather
     than being relaxed for this path. The copied block still names the parent's
@@ -847,7 +855,7 @@ These rules keep the order the supervisor relies on:
   Requests of the handler's own process stay, as its other threads are held (#242).
 - **`LiveSession::go` sends every packet that lets a process run once its image is
   set up.** It sets first whether the image's readers may publish. While a fresh
-  image is set up, `run_to` and `run_to_dyld_notification` send their own
+  image is set up, `run_to_dyld_notification` and `finish_start` send their own
   continue; that image has no slot page yet.
 - **Publication and retirement use compare-and-swap.** Close marks the page, then
   changes each waiting slot's word before waking that reader. A live reader whose
@@ -929,9 +937,11 @@ names the issue.
 
 **Library initializers run before the syscall sites are planted, on a routed
 launch, and the interposer is inert until they have.** Finding the interposer's
-load address requires letting dyld map it, which means running the tracee to its
-`LC_MAIN` entry point — see `Session::wait_for_image` for the two ways of
-watching dyld that were tried and do not work. So the window exists, and what
+load address requires letting dyld map it, which means letting the tracee run to its
+`LC_MAIN` entry point — see `Session::finish_start` for the two ways of
+watching dyld that were tried and do not work. Two kinds of call are stopped
+before that: questions about a process, and the loader's own look at a library
+(`Session::watch_loader`). So the window exists, and what
 makes it survivable is the arming order: `Session::arm_interposer` writes the
 library's `__DATA,__umbra_arm` control block *after* `install_image` has
 breakpointed its traps, and before that write every interposed call passes
@@ -941,8 +951,8 @@ straight through to libc.
 are the same was wrong.** A rewrite-backed run plants its breakpoints at the
 dyld image-notifier stop, which *precedes* every initializer — so an
 initializer's `open` is intercepted and rewritten into the store. A routed run
-cannot: `wait_for_image` has to run the tracee to `LC_MAIN` first, so
-initializers execute with no breakpoints planted and the interposer inert.
+cannot: the tracee has to reach `LC_MAIN` first, so initializers execute with no
+breakpoints on file calls and the interposer inert.
 
 What happens in that window, measured with the same program on both backends —
 a constructor doing `open(<workspace>/from-ctor.txt, O_CREAT|O_WRONLY)`:
@@ -2010,15 +2020,140 @@ else. `TraceBackend::launch` and the provider IPC dispatcher reject that selecti
 
 For `UnsandboxedExperiment`, initial launch normalizes `argv[0]` to the
 absolute vendor executable path, after validating the caller's value for NULs.
+Under a required profile `sandbox-exec` sets `argv[0]` to the path it starts. In a
+routed or local run Umbra puts the requested path back before the target runs. In
+a mounted run it stays the twin's path.
 The executed image remains the resigned twin. Nested `execve` and `posix_spawn`
 keep the caller's arguments for binary images. For scripts the execution
 copy uses the interpreter arguments described above. On a returning call
 Umbra restores the argument pointers while preserving the kernel result.
 
-Under a required profile the target observes `argv[0]` as its resigned twin cache
-path: `sandbox-exec` provides no way to preserve the requested value. `argv[1..]`
-and `_NSGetExecutablePath` are unaffected by enforcement; the latter already
-returns the twin path on both launch paths.
+### A program's own location
+
+A program runs from its twin, but the twin folder lacks the files beside the
+original executable. So Umbra tells the program the original's location (#687),
+for the first program and every descendant that starts from a twin. This holds
+in routed and in local runs. A run with a mounted store is as it was before: its
+programs are told the twin's path, the loader is not checked, and the refusals keep
+their earlier words, because CI starts no program in a mounted run.
+
+| Question | Answer |
+| --- | --- |
+| `_NSGetExecutablePath`, `KERN_PROCARGS2`, the main bundle | the path as it was given to exec, links included |
+| Image 0 in the loader's list, `dladdr`, `@executable_path`, `@loader_path`, `@rpath` | the original file |
+| `proc_pidpath`, and the path of a mapped region of the program | the original file's present path, also after a rename |
+
+The first two come from the startup data that the kernel writes for the loader.
+Umbra corrects it before the loader runs. The third is a system call. The kernel
+checks it first, so a bad question fails as it does without Umbra. Umbra then
+writes the original's path into the caller's buffer. These answers hold from the
+first instruction, in library initializers too. A forked child keeps them, and a
+later exec replaces them. Umbra keeps the original file open for each running
+program, and closes it when the last process that runs it ends.
+
+After the original is removed, `proc_pidpath` answers `ENOENT`, as the kernel
+does, and leaves the caller's buffer alone. That also holds when only the run has
+removed it. Once any other file has the original's last name, the answer is that
+name again, as it is without Umbra.
+
+A process can ask about another one that has just started a new program. Umbra
+then answers for the new program, as the kernel does.
+
+Libraries beside the program are loaded from the host. Before the loader opens
+one, Umbra asks whether the run still sees the host's file. Libraries of the
+system are skipped: the name must be in a folder of the system, and so must the
+file it leads to. A link elsewhere is asked about, whatever it leads to. A
+library that the run removed is missing for the loader. A name that leads to a
+folder or to no file is left to the loader, which refuses it and goes on.
+The root folder and the host's own names in `/dev` are not asked about. A name that
+leads to a device, a pipe or a socket of the host is left to the loader too, if the
+run did not change it. Umbra opens nothing to find that out. For a pipe the loader
+itself waits until another process opens it, as it does without Umbra.
+
+Umbra finds the loader's looks at a library by the instructions of its `stat` and
+`open` calls. The loader follows links with `open` alone, so without that stop a
+link that the run removed would still lead to the host's library. This is what the
+search covers:
+
+- In a loader that has both usual forms, the call number set by the instruction
+  just before the call, Umbra stops at every call in one of these two forms. This
+  host's loader has both. Another call in such a loader is not looked for, so a
+  loader that also opened libraries in another way would not be seen.
+- In a loader without one of the two forms, Umbra stops at each call whose number,
+  set in the eight instructions before it, is that of `open`, `openat`, `stat`,
+  `lstat`, `fstatat` or one of their variants, and at each call whose number is not
+  set there. A number that reaches the call in another way can be missed.
+- If the loader has no such call at all, the launch ends by name.
+
+The loader looks for a plain name, such as `lib.dylib`, in the working folder first. In
+a routed run only the supervisor knows that folder. It finds the folder by its identity,
+so a folder that was moved is found under its new name. It looks the library up there, and
+if the run has not changed the file, it puts the full name into the loader's call. The
+loader then finds the host's file, or finds none and goes on with the program's own
+search path. If the run removed the file, or the folder itself, the loader is told that
+the file is missing and goes on too.
+
+The data volume shows most files a second time, under `/System/Volumes/Data`. The run
+keeps its changes by name, so a change that it made under one of the two names is not
+seen under the other. For a library, a program to start and a program's own file, the
+supervisor therefore asks about both names. It compares the entries and not the text:
+`/usr` and `/System/Volumes/Data/usr` are two folders. A file that the run removed under
+one of the names, and did not change under the other, is missing under both. If the run
+has a file of its own under the other name, a library or a program to start ends the run
+by name. A running program that asks for its own path still gets that path, as it does
+without Umbra, because the answer does not depend on the file's bytes.
+
+A name that begins at an open folder is looked up in that folder. If the system
+does not say which folder it is, the run ends by name. The second and third cases
+were tested on this host's loader with the first one switched off, and not with
+another loader.
+
+These cases end the run by name, with the path and the reason:
+
+- a library that the run changed or added, or has a folder in the place of;
+- a library name that the run made lead to a device, a pipe or a socket of the host;
+- in a routed run, a relative library name that contains a slash, such as
+  `./lib.dylib`. The kernel's working folder is `/` there, so the loader would miss the
+  file and take one with the same last name beside the program;
+- in a routed run, a library's plain name, such as `lib.dylib`, if the run added
+  or changed that file in its working folder, or if Umbra cannot tell. The
+  message says which. It also ends if Umbra does not know the folder, or if the full
+  name is too long;
+- a library or a program that the run changed or added under its other name on the data
+  volume, also after it removed the first one. The message gives both names;
+- an answer of the run about a file that comes after 10 seconds. The platform checks
+  this when the supervisor calls it again. The supervisor looks the file up in the
+  same call, so this limit does not end a storage request that is still outstanding.
+  Only the storage provider's own limits and the session's apply to that;
+- in a routed run, a program whose library initializers do not finish within
+  the 10 seconds for its setup. A local run has no such limit;
+- a program whose file is gone, and whose process ended or started another
+  program while it was asked about;
+- a startup entry of the kernel that is missing or has another form;
+- a sandbox helper that starts something other than the prepared program;
+- a program that is not a regular file.
+
+Differences from a run without Umbra:
+
+- In a routed run, an initializer that runs before the program's entry point
+  reads the host's text of a file that the run changed. Routed opens start at the
+  entry point. A local run gives it the run's text.
+- In a routed run, `realpath` of a relative name that is missing fails with errno
+  34 instead of 2 (#423).
+- After the run has removed a program's file, `access` of its old name can still
+  succeed (#695). In a routed run, making a new file under that name can end the
+  run (#696).
+- If the run replaces a link by a folder of its own, a library name that goes
+  through it and then up with `..` is still followed through the host's link. So an
+  unchanged library in the folder above is missed, and the host's file beside the
+  link's target is loaded. A library that the run added there ends the run by name.
+  An ordinary `open` of such a name reads the right file.
+- `proc_pidpath` with a bad buffer fails with `EFAULT` after the original is
+  removed. Without Umbra it fails with `ENOENT`.
+- Each `proc_pidpath` call about a program under Umbra takes two stops.
+
+`spec/twin-identity/` models these answers, and `tests/own_path.rs` and
+`tests/own_path_routed.rs` compare them with runs without Umbra.
 
 The backend advertises `sandboxed-stopped-launch-v1` and
 `experimental-syscall-rewrite-v1`. `tests/sandbox_launch.rs` qualifies the first
@@ -2320,6 +2455,30 @@ and unrelated twin metadata to survive, and the old-cache case requires a
 newly signed twin. Each test uses a fresh cache. Run these cases with
 `cargo test -p umbra-platform-macos --test sandbox_launch program_returns_stopped_handle -- --nocapture --test-threads=1`.
 
+`native::mapping::tests::mapped_move_program_ends` changes the bootstrap port of
+its process for a moment, so it runs in a process of its own. Signing commands
+of other tests timed out when they ran beside it in one process.
+
+The CI steps `Local own path answers` and `Qualify routed own path answers` run
+`--test own_path` and `--test own_path_routed`. They build their installs with
+`experiments/fixtures/umbra-own-path.sh`, run the same program without Umbra and
+with it, and compare the lines it prints. A case that changes the program's file
+waits for the program's own line first. The routed suite needs
+`UMBRA_NFS_RAW_FIXTURE`, which must be on the same machine. `UMBRA_OWN_PATH_BIN`
+selects another folder of Umbra binaries. The same steps run
+`--test own_path_order` with the feature `read-path-witness`, built in the target
+folder `target/own-path-order`. In such a build
+`UMBRA_OWN_PATH_ORDER` forces an order that a program cannot bring about: a
+rename between the two looks at the original, an answer of the run that comes
+late, a loader without the usual calls, a loader without any known call, a
+question during an exec, and a process that ends right after the kernel answered
+a question about it. The tests whose names end in `own_call_goes_on` and
+`ended_first` use a program that makes the call itself. It counts the instructions
+after the call, because a call of the system library does not show a missed one. In
+`tests/sandbox_launch.rs` the tests that begin with
+`a_mounted_` hold the behavior of mounted runs. They use the launch policy of such a
+run and mount nothing.
+
 The native CI step `Local twin launch answers` runs `--test twin_launch`
 with `UMBRA_INTEGRATION_REQUIRED=1` and `UMBRA_TWIN_FIXTURE` pointing to the
 compiled `umbra-twin.c`. Without the required gate the tests return early.
@@ -2381,8 +2540,7 @@ compare direct calls with supervised launches. Both self-hosted jobs install
 `twinsign` (built from `experiments/fixtures/twinsign.c`) and executable
 `twinsign.sh` next to the provider binaries and set `UMBRA_INTEGRATION_REQUIRED=1`.
 The local cases check child exit 37, native errors and named refusals.
-A run-only binary or link to a binary must return `ENOENT` and let the
-local caller continue. A run-only link to a script must stop the run by name.
+A run-only binary, or a link to a binary or a script, must stop the run by name.
 The routed cases also require `UMBRA_NFS_RAW_FIXTURE`. The four script
 cases check native output and exit status: direct and linked exec exit 37;
 spawn with or without file actions waits for 37 and exits zero.
@@ -2390,7 +2548,7 @@ The routed missing program cases check direct errors, PATH continuation
 and process exit counts. Under a directory created in the run, they
 distinguish a missing name from a lookup refused by the NFS fixture.
 The run-only binary or directory must end the run
-with the missing `twin source` error. Both suites check that an unchanged
+by name. Both suites check that an unchanged
 host binary runs and a replacement is refused. With the same script,
 the unchanged `true` interpreter exits zero; replacing it or creating it
 only in the run must produce a named refusal before any interpreter twin.
@@ -2675,7 +2833,12 @@ termination; require one passing outer test per exact filter. `mt_write` uses
 **the original `umbra-test-child`** and `UMBRA_FORCE_DUPLICATE=1` to require
 an exact repeat followed by the register reply. The `--lib` controls check
 admission, thread replies, resume bytes and ordinary-child collection. The
-fixture driver sets `UMBRA_PARK_HELPER` and `UMBRA_PARK_TEST` internally;
+fixture driver sets `UMBRA_PARK_HELPER` and `UMBRA_PARK_TEST` internally. Some cases
+also set `UMBRA_PARK_ORDER`, for the order in which the platform reads a child's end and
+the parent's stop for its `SIGCHLD`: `child_first` or `signal_first`. For `child_first`
+the stop waits unread until the child's end is handled. If one of the two does not come
+within 10 seconds of the child's end in the kernel, the run ends and names it. The endings
+`_no_end` and `_no_record` keep the child's end or its kernel record back, to test that.
 `UMBRA_PARK_CACHE` optionally selects a private test cache root. Leave these
 unset for ordinary runs. Production builds omit the test hooks.
 
@@ -2880,10 +3043,10 @@ whose `CAPTURED` line the C fixture prints rather than the harness: only the
 tracee can observe its own `argv[0]`, a poll that did not block, or its own
 view of a renamed name or a followed link. The harness hands
 the launcher a decoy `argv[0]`, and the fixture captures only when `argv[0]`
-equals the vendor path passed as its operand and differs from the running image
-reported by `_NSGetExecutablePath`. The shadow bytes the harness then asserts
-are written only after that check passes, so a redirect failure still fails the
-test.
+equals the vendor path passed as its operand. The shadow bytes the harness then
+asserts are written only after that check passes, so a redirect failure still
+fails the test. The program is told the vendor path as its own too, so
+`tests/own_path.rs` checks from outside the run that a twin is running.
 
 `mt-write` and `mt-spawn` also opt out of the harness verdict, for a different
 reason: their second destination is checked after `fixture_argv` returns, so the

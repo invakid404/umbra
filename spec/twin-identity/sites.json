@@ -1,0 +1,284 @@
+{
+  "model": "twin-identity",
+  "mapping": "spec/twin-identity/TwinIdentity.tla",
+  "source_files": [
+    "crates/umbra-platform-macos/src/cache.rs",
+    "crates/umbra-platform-macos/src/native.rs",
+    "crates/umbra-platform-macos/src/native/script.rs",
+    "crates/umbra-supervisor/src/base.rs",
+    "crates/umbra-supervisor/src/events.rs"
+  ],
+  "observable": [],
+  "internal": [
+    "twin-identity.Launch",
+    "twin-identity.Look",
+    "twin-identity.PublishTwin",
+    "twin-identity.Record",
+    "twin-identity.StopRun",
+    "twin-identity.Exec",
+    "twin-identity.Astray",
+    "twin-identity.Restore",
+    "twin-identity.Unmatched",
+    "twin-identity.Missing",
+    "twin-identity.AskOwn",
+    "twin-identity.AskLoaded",
+    "twin-identity.Ask",
+    "twin-identity.KernelAnswers",
+    "twin-identity.LookUp",
+    "twin-identity.SecondCheck",
+    "twin-identity.RunAnswers",
+    "twin-identity.NoReply",
+    "twin-identity.TimeUp",
+    "twin-identity.RunOver",
+    "twin-identity.LibraryAnswered",
+    "twin-identity.LoaderOpens",
+    "twin-identity.Main",
+    "twin-identity.AskForked",
+    "twin-identity.Sibling",
+    "twin-identity.Load",
+    "twin-identity.SelfExec",
+    "twin-identity.FailedExec",
+    "twin-identity.ProcessEnds",
+    "twin-identity.Move",
+    "twin-identity.ChangeInRun",
+    "twin-identity.ChangeLibrary"
+  ],
+  "actions": [
+    "twin-identity.Launch",
+    "twin-identity.Look",
+    "twin-identity.PublishTwin",
+    "twin-identity.Record",
+    "twin-identity.StopRun",
+    "twin-identity.Exec",
+    "twin-identity.Astray",
+    "twin-identity.Restore",
+    "twin-identity.Unmatched",
+    "twin-identity.Missing",
+    "twin-identity.AskOwn",
+    "twin-identity.AskLoaded",
+    "twin-identity.Ask",
+    "twin-identity.KernelAnswers",
+    "twin-identity.LookUp",
+    "twin-identity.SecondCheck",
+    "twin-identity.RunAnswers",
+    "twin-identity.NoReply",
+    "twin-identity.TimeUp",
+    "twin-identity.RunOver",
+    "twin-identity.LibraryAnswered",
+    "twin-identity.LoaderOpens",
+    "twin-identity.Main",
+    "twin-identity.AskForked",
+    "twin-identity.Sibling",
+    "twin-identity.Load",
+    "twin-identity.SelfExec",
+    "twin-identity.FailedExec",
+    "twin-identity.ProcessEnds",
+    "twin-identity.Move",
+    "twin-identity.ChangeInRun",
+    "twin-identity.ChangeLibrary"
+  ],
+  "sites": [],
+  "functions": {
+    "Launch": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "launch_traced"
+      ]
+    },
+    "Look": {
+      "crates/umbra-platform-macos/src/cache.rs": [
+        "launch_path"
+      ],
+      "crates/umbra-platform-macos/src/native/script.rs": [
+        "lookup_script",
+        "script_reply"
+      ]
+    },
+    "PublishTwin": {
+      "crates/umbra-platform-macos/src/cache.rs": [
+        "launch_path",
+        "publish_new"
+      ]
+    },
+    "Record": {
+      "crates/umbra-platform-macos/src/cache.rs": [
+        "launch_path",
+        "record_of"
+      ]
+    },
+    "StopRun": {
+      "crates/umbra-platform-macos/src/cache.rs": [
+        "launch_path"
+      ]
+    },
+    "Exec": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "start_twin",
+        "complete_sandboxed_handoff"
+      ]
+    },
+    "Astray": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "intercept"
+      ],
+      "crates/umbra-platform-macos/src/cache.rs": [
+        "mismatch"
+      ]
+    },
+    "Restore": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "restore_own_path"
+      ]
+    },
+    "Unmatched": {
+      "crates/umbra-platform-macos/src/cache.rs": [
+        "startup_entries"
+      ],
+      "crates/umbra-platform-macos/src/native.rs": [
+        "restore_own_path",
+        "text_at"
+      ]
+    },
+    "Missing": {
+      "crates/umbra-platform-macos/src/cache.rs": [
+        "startup_entries"
+      ]
+    },
+    "AskOwn": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "restore_own_path"
+      ]
+    },
+    "AskLoaded": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "restore_own_path",
+        "wait_for_dyld"
+      ]
+    },
+    "Ask": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "intercept"
+      ]
+    },
+    "KernelAnswers": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "return_stop",
+        "own_question"
+      ]
+    },
+    "LookUp": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "own_question",
+        "runs"
+      ],
+      "crates/umbra-platform-macos/src/cache.rs": [
+        "name"
+      ]
+    },
+    "SecondCheck": {
+      "crates/umbra-platform-macos/src/cache.rs": [
+        "now"
+      ]
+    },
+    "RunAnswers": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "own_gone"
+      ],
+      "crates/umbra-platform-macos/src/native/script.rs": [
+        "script_reply",
+        "ask_own"
+      ],
+      "crates/umbra-supervisor/src/events.rs": [
+        "dispatch_script_lookup"
+      ]
+    },
+    "NoReply": {},
+    "TimeUp": {
+      "crates/umbra-platform-macos/src/native/script.rs": [
+        "answer_in_time",
+        "script_reply"
+      ],
+      "crates/umbra-platform-macos/src/native.rs": [
+        "check_deadline"
+      ]
+    },
+    "RunOver": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "service_retirements"
+      ]
+    },
+    "LibraryAnswered": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "intercept",
+        "library_name",
+        "system_library",
+        "special_file",
+        "device",
+        "open_folder"
+      ],
+      "crates/umbra-supervisor/src/base.rs": [
+        "special_view",
+        "plain_library",
+        "plain_library_view",
+        "other_names",
+        "other_view"
+      ],
+      "crates/umbra-platform-macos/src/native/script.rs": [
+        "script_reply"
+      ],
+      "crates/umbra-supervisor/src/events.rs": [
+        "dispatch_script_lookup",
+        "entered_folder",
+        "other_views",
+        "plain_library",
+        "script_view"
+      ]
+    },
+    "LoaderOpens": {},
+    "Main": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "finish_start"
+      ]
+    },
+    "AskForked": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "attach_child"
+      ]
+    },
+    "Sibling": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "start_twin",
+        "capture_spawn"
+      ]
+    },
+    "Load": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "watch_loader",
+        "loader_stat_sites",
+        "stat_calls",
+        "intercept"
+      ]
+    },
+    "SelfExec": {
+      "crates/umbra-platform-macos/src/cache.rs": [
+        "launch_path"
+      ],
+      "crates/umbra-platform-macos/src/native.rs": [
+        "start_twin"
+      ]
+    },
+    "FailedExec": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "finish_return"
+      ]
+    },
+    "ProcessEnds": {
+      "crates/umbra-platform-macos/src/native.rs": [
+        "stop",
+        "service_retirements"
+      ]
+    },
+    "Move": {},
+    "ChangeInRun": {},
+    "ChangeLibrary": {}
+  }
+}

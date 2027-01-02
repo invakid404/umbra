@@ -51,6 +51,16 @@ fn audit(cache: &Path, routed: bool) -> Vec<String> {
             interposed = true;
             continue;
         }
+        if let Some(twins) = folder.to_str().unwrap().strip_suffix(".records") {
+            for item in fs::read_dir(&folder).unwrap() {
+                let item = item.unwrap();
+                let name = item.file_name().into_string().unwrap();
+                assert!(Path::new(twins)
+                    .join(name.strip_suffix(".sha256").unwrap())
+                    .is_file());
+            }
+            continue;
+        }
         assert!(folder
             .file_name()
             .unwrap()
@@ -60,10 +70,6 @@ fn audit(cache: &Path, routed: bool) -> Vec<String> {
             let item = item.unwrap();
             assert!(item.file_type().unwrap().is_file(), "stage left: {item:?}");
             let image = item.path();
-            if image.extension().is_some_and(|s| s == "sha256") {
-                assert!(image.with_extension("").is_file());
-                continue;
-            }
             names.push(item.file_name().into_string().unwrap());
             let hash = Command::new("/usr/bin/shasum")
                 .args(["-a", "256"])
@@ -73,9 +79,11 @@ fn audit(cache: &Path, routed: bool) -> Vec<String> {
             assert!(hash.status.success());
             let digest = String::from_utf8(hash.stdout).unwrap();
             assert_eq!(
-                fs::read_to_string(image.with_extension("sha256"))
-                    .unwrap()
-                    .trim(),
+                fs::read_to_string(image.parent().unwrap().with_extension("records").join(
+                    format!("{}.sha256", image.file_name().unwrap().to_str().unwrap())
+                ))
+                .unwrap()
+                .trim(),
                 format!("trace-v2 {}", digest.split_whitespace().next().unwrap())
             );
             assert!(Command::new("/usr/bin/codesign")
@@ -467,21 +475,21 @@ pub fn view(mode: &str, routed: bool) {
         expected = "twinsign: directory created\n".into();
     }
     let missing_binary = matches!(mode, "binary" | "alias" | "directory");
-    if missing_binary && !routed {
-        expected.push_str("twinsign: exec errno=2; continued\n");
-    }
     assert_eq!(out.stdout, expected.as_bytes());
-    if missing_binary && routed {
+    if missing_binary {
         assert_eq!(out.status.code(), Some(1));
-        assert_eq!(
-            errors.lines().last(),
-            Some("Io during twin source: No such file or directory (os error 2) (errno: None)")
+        assert!(
+            errors.contains(&format!(
+                "cannot supervise program {}: only the run has this path",
+                target.display()
+            )),
+            "{errors}"
         );
         assert!(!errors.contains("finished:"));
         assert_eq!(names, ["sandbox-exec", "twinsign"]);
-    } else if matches!(mode, "control" | "interp-control") || missing_binary {
+    } else if matches!(mode, "control" | "interp-control") {
         assert!(out.status.success() && errors.contains("finished: Some(Code(0))"));
-        assert_eq!(names.contains(&"program".to_string()), !missing_binary);
+        assert!(names.contains(&"program".to_string()));
     } else {
         assert_eq!(out.status.code(), Some(1));
         let subject = if interpreter {

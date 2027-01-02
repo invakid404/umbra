@@ -1350,7 +1350,7 @@ fn launch_seeded(
         command.env("UMBRA_COPY_INPUT", source);
     }
     #[cfg(feature = "test-routed-park")]
-    if let ["routed", case] = leading {
+    if let ["routed", case, order @ ..] = leading {
         if let Some(helper) = ["routed-park", "routed-waits", "routed-entries"]
             .iter()
             .find(|name| program.ends_with(name))
@@ -1358,6 +1358,10 @@ fn launch_seeded(
             command
                 .env("UMBRA_PARK_HELPER", helper)
                 .env("UMBRA_PARK_TEST", case);
+            if let [order] = order {
+                command.env("UMBRA_PARK_ORDER", order);
+            }
+            command.envs(own_home(scratch, host, case, order.first().copied()));
         }
     }
     let output =
@@ -7183,6 +7187,12 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
         "futimens",
         "fsetattrlist",
     ];
+    // The loader's list of images. These three only change which image is number 0.
+    let images = [
+        ("image_name", "_dyld_get_image_name"),
+        ("image_header", "_dyld_get_image_header"),
+        ("image_slide", "_dyld_get_image_vmaddr_slide"),
+    ];
     // The names the system library uses for its own calls.
     let internal = [
         "read", "pread", "readv", "preadv", "write", "pwrite", "writev", "pwritev", "close",
@@ -7190,9 +7200,17 @@ fn checked_interposer_symbols(interpose: &str) -> &str {
     ];
     assert_eq!(
         replaced.matches("(const void *)umbra_").count(),
-        symbols.len() + internal.len() + 2,
+        symbols.len() + internal.len() + images.len() + 2,
         "the fcntl row for internal calls names two symbols of the interposer"
     );
+    for (name, original) in images {
+        assert!(
+            replaced.contains(&format!(
+                "(const void *)umbra_{name}, (const void *){original}}}"
+            )),
+            "missing interposition for {original}"
+        );
+    }
     assert!(replaced.contains("(const void *)umbra_fcntl_nc, (const void *)umbra_real_fcntl_nc}"));
     for name in internal {
         assert!(
@@ -10294,9 +10312,13 @@ fn slate_c10_10_fork_helper_refusal() {
     // For #613, the loan of a file to map is in the resume path, map_host and attach_child, and
     // the text of a fatal stop names the memory fault of a routed run. All three match e94879ce
     // byte for byte.
+    // For #687, the start of an image, its own path and the questions about a process are in the
+    // install, stop and return paths, and the exec arm passes the launch record. The limits on a
+    // start and on a question to the run are in check_deadline. All three match 33bd597e byte
+    // for byte.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("1deac6cebb69542bc56f549bd4a1904d39e4ded09946cfd1565ca3e821b87285"),
+        Some("9b422e794d58d1caa252f99455811d21c135e8e21220cb6281a2614d2a6bb782"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -16941,19 +16963,14 @@ fn slate_c15_01_shadow_alias_exec() {
             );
             assert!(journal_records_completion(&run));
         } else {
-            assert!(run.stderr.contains("twin source"), "{}", run.stderr);
-            assert!(
-                run.stderr.contains("No such file or directory"),
-                "{}",
-                run.stderr
+            let refusal = format!(
+                "cannot supervise program {}: only the run has this path, and Umbra can start only a program the host has",
+                run.workspace.join("helpers/helper").display()
             );
+            assert!(run.stderr.contains(&refusal), "{}", run.stderr);
             assert!(!run.stderr.contains("finished:"));
             assert!(output.is_none());
             assert_eq!(run.status, Some(1));
-            assert_eq!(
-                run.stderr.lines().last(),
-                Some("Io during twin source: No such file or directory (os error 2) (errno: None)")
-            );
             assert!(!journal_records_completion(&run));
         }
         assert_no_nfs_mount(&host, port, &[&run.workspace], "C15 after");
@@ -19983,15 +20000,74 @@ fn routed_spawn_env_overlap() {
     println!("routed: spawn-env-overlap checked=1");
 }
 
+/// The cases that hold a report of a child's end (#702) have a home folder of their own, so
+/// the platform's caches are new too, and use a fixture on this machine only.
+#[cfg(feature = "test-routed-park")]
+fn own_home(
+    root: &Path,
+    host: &str,
+    case: &str,
+    order: Option<&str>,
+) -> Option<(&'static str, PathBuf)> {
+    if order.is_none() && case != "worker_close_blocked" {
+        return None;
+    }
+    let local = host.parse::<std::net::IpAddr>();
+    assert!(
+        local.is_ok_and(|ip| ip.is_loopback()),
+        "the NFS fixture is on this machine, not at {host}"
+    );
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    Some(("HOME", home))
+}
+
+/// The platform made its copies of the program below that home folder.
+#[cfg(feature = "test-routed-park")]
+fn assert_own_caches(home: Option<(&str, PathBuf)>) {
+    if let Some((_, home)) = home {
+        let twins = home.join("Library/Caches/umbra/twins");
+        let twins = std::fs::read_dir(twins).expect("the platform's cache");
+        let twins = twins.count();
+        eprintln!("routed: twin cache entries in the case's own home: {twins}");
+        assert_ne!(twins, 0);
+    }
+}
+
 #[cfg(feature = "test-routed-park")]
 fn park_pair(case: &str, refusal: Option<&str>) {
+    park_ordered(case, None, refusal);
+}
+
+/// The platform's check point for the order of the two reports of a child's end.
+#[cfg(feature = "test-routed-park")]
+fn assert_read_first(log: &str, order: Option<&str>) {
+    let first = match order {
+        Some("child_first") => "child's end",
+        Some("signal_first") => "signal",
+        _ => return,
+    };
+    let mark = format!("routed: check point {first} read first");
+    assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    // The parent's stop had arrived and was held until the child's end was handled.
+    let held = log
+        .matches("routed: check point signal waits for the child's end")
+        .count();
+    assert_eq!(held, usize::from(order == Some("child_first")));
+}
+
+/// `park_pair`, and the platform reads the child's end or the parent's signal stop first.
+#[cfg(feature = "test-routed-park")]
+fn park_ordered(case: &str, order: Option<&str>, refusal: Option<&str>) {
     let (host, port) = fixture().expect("routed park needs the NFS fixture");
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     let prog = fixture_binary(root, "routed-park", "UMBRA_ROUTED_PARK");
+    let home = own_home(root, &host, case, order);
     let native = Command::new(&prog)
         .args(["native", case])
         .arg(root.join("control"))
+        .envs(home.clone())
         .output()
         .unwrap();
     let control = String::from_utf8_lossy(&native.stderr);
@@ -20005,10 +20081,15 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         assert_eq!(std::fs::read(root.join("control")).unwrap(), b"ABCD");
     }
     assert_no_nfs_mount(&host, port, &[root], "before");
-    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let leading: Vec<_> = ["routed", case].into_iter().chain(order).collect();
+    let run = launch(root, &host, port, &prog, &leading, &[]);
     let log = &run.stderr;
     for line in log.lines() {
         eprintln!("routed: {line}");
+    }
+    assert_own_caches(home);
+    if refusal.is_none() {
+        assert_read_first(log, order);
     }
     assert_workspace_pristine(&run);
     assert!(!run.destination.exists());
@@ -20096,6 +20177,16 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         assert!(log.contains("routed: finished ECHILD"));
     } else {
         assert!(log.contains(answer));
+    }
+    if case == "worker_close" {
+        // The wait's own answer: the child, its status and no error.
+        for stream in [control.as_ref(), log.as_str()] {
+            let (_, rest) = stream.split_once("routed: wanted=").unwrap();
+            let (wanted, rest) = rest.split_once(" wait=").unwrap();
+            let answer = rest.lines().next().unwrap();
+            assert_eq!(answer, format!("{wanted} status=9472 errno=0"));
+            assert!(stream.contains("routed: finished ECHILD"));
+        }
     }
     let owners = match case {
         "single" => 0,
@@ -20243,6 +20334,11 @@ fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
 /// check point that must have acted once.
 #[cfg(feature = "test-routed-park")]
 fn waits_pair(case: &str, checked: Option<&str>) {
+    waits_ordered(case, None, checked);
+}
+/// `waits_pair`, and the platform reads the child's end or the parent's signal stop first.
+#[cfg(feature = "test-routed-park")]
+fn waits_ordered(case: &str, order: Option<&str>, checked: Option<&str>) {
     fn lines(log: &str) -> Vec<&str> {
         let own = |line| str::strip_prefix(line, "routed: waits ");
         log.lines().filter_map(own).collect()
@@ -20251,9 +20347,11 @@ fn waits_pair(case: &str, checked: Option<&str>) {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     let prog = fixture_binary(root, "routed-waits", "UMBRA_ROUTED_WAITS");
+    let home = own_home(root, &host, case, order);
     let native = Command::new(&prog)
         .args(["native", case])
         .arg(root.join("control"))
+        .envs(home.clone())
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -20265,11 +20363,14 @@ fn waits_pair(case: &str, checked: Option<&str>) {
     assert_eq!(wanted.last(), Some(&last.as_str()));
 
     assert_no_nfs_mount(&host, port, &[root], "before");
-    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let leading: Vec<_> = ["routed", case].into_iter().chain(order).collect();
+    let run = launch(root, &host, port, &prog, &leading, &[]);
     let log = &run.stderr;
     for line in log.lines() {
         eprintln!("routed: {line}");
     }
+    assert_own_caches(home);
+    assert_read_first(log, order);
     assert_workspace_pristine(&run);
     assert_host_write_root_empty(&run);
     // The first parked wait made the call this case is about, not libc's choice.
@@ -20285,6 +20386,13 @@ fn waits_pair(case: &str, checked: Option<&str>) {
     if let Some(point) = checked {
         let mark = format!("routed: check point {point}");
         assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    }
+    if case == "sent_while_ready" {
+        // The stop for the child's signal was read before the second signal counted as taken.
+        let (before, _) = log
+            .split_once("routed: check point signal taken before the look")
+            .unwrap();
+        assert!(before.contains(" read first\n"), "the first signal");
     }
     // Each owed call has its own notice, once. The `sigwait` for another signal met its check point.
     let notices = |text: &str| log.lines().filter(|l| l.contains(text)).count();
@@ -20528,6 +20636,24 @@ macro_rules! waits_tests {
             eprintln!("\nrouted: {} verified", stringify!($name));
         }
     )*};
+}
+#[cfg(feature = "test-routed-park")]
+macro_rules! waits_ordered_tests {
+    ($($name:ident: $case:literal, $order:literal;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            waits_ordered($case, Some($order), Some("signal taken"));
+            eprintln!("\nrouted: {} verified", stringify!($name));
+        }
+    )*};
+}
+#[cfg(feature = "test-routed-park")]
+waits_ordered_tests! {
+    routed_waits_last_call_child_first: "last_call", "child_first";
+    routed_waits_last_call_signal_first: "last_call", "signal_first";
+    routed_waits_sent_while_ready_child_first: "sent_while_ready", "child_first";
+    routed_waits_sent_while_ready_signal_first: "sent_while_ready", "signal_first";
 }
 #[cfg(feature = "test-routed-park")]
 waits_tests! {
@@ -21641,6 +21767,57 @@ fn routed_park_worker_close() {
     // while the worker's wait stays parked, as natively.
     park_pair("worker_close", None);
     eprintln!("\nrouted: routed_park_worker_close verified");
+}
+// The child's end and the parent's signal stop come from two debugger servers, and the
+// platform can read either first (#702).
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_worker_close_child_first() {
+    park_ordered("worker_close", Some("child_first"), None);
+    eprintln!("\nrouted: routed_park_worker_close_child_first verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_worker_close_signal_first() {
+    park_ordered("worker_close", Some("signal_first"), None);
+    eprintln!("\nrouted: routed_park_worker_close_signal_first verified");
+}
+// Every thread blocks the signal, so none takes it: the check point has to say so.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_worker_close_blocked() {
+    park_pair(
+        "worker_close_blocked",
+        Some("check point signal taken: none was taken"),
+    );
+    eprintln!("\nrouted: routed_park_worker_close_blocked verified");
+}
+// An order holds one report of the child's end until the other one is there. If that one
+// never comes, or the child cannot be looked up, the run ends and says so.
+#[cfg(feature = "test-routed-park")]
+macro_rules! order_fails_tests {
+    ($($name:ident: $case:literal, $order:literal, $reason:literal;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            let reason = concat!("UnsupportedCapability during macos: check point order: ", $reason);
+            park_ordered($case, Some($order), Some(reason));
+            eprintln!("\nrouted: {} verified", stringify!($name));
+        }
+    )*};
+}
+#[cfg(feature = "test-routed-park")]
+order_fails_tests! {
+    routed_park_worker_close_blocked_child_first: "worker_close_blocked", "child_first",
+        "the stop for SIGCHLD did not come";
+    routed_park_worker_close_blocked_signal_first: "worker_close_blocked", "signal_first",
+        "the stop for SIGCHLD did not come";
+    routed_park_worker_close_child_first_no_end: "worker_close", "child_first_no_end",
+        "the child's end was not reported";
+    routed_park_worker_close_signal_first_no_end: "worker_close", "signal_first_no_end",
+        "the child's end was not reported";
+    routed_park_worker_close_child_first_no_record: "worker_close", "child_first_no_record",
+        "cannot look up the child: withheld by the test";
 }
 #[cfg(feature = "test-routed-park")]
 #[test]

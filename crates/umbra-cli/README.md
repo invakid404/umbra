@@ -101,11 +101,12 @@ message, not the outcome. Capabilities in a registry are operator-written claims
 qualified by the provider handshake only for roles the run actually connects.
 
 Omitting `--agent` runs the trailing `--` arguments as a command; the executable
-argument must be absolute, because PATH is never searched. Under the required
-sandbox profile, the target observes `argv[0]` as its resigned twin cache path:
-`sandbox-exec` provides no way to preserve the requested `argv[0]`. `argv[1..]`
-and `_NSGetExecutablePath` are unaffected by enforcement (the latter already
-returns the twin path on both launch paths). Supplying
+argument must be absolute, because PATH is never searched. The program runs from
+a signed copy. In a routed or local run `argv[0]`, `_NSGetExecutablePath` and
+`proc_pidpath` still name the requested program, and it finds the files beside its
+own executable. In a mounted run they name the copy. The platform's README lists
+[the answers and the exceptions](../umbra-platform-macos/README.md#a-programs-own-location).
+Supplying
 `--agent ID` requires the registry's agent provider to have that exact ID and then
 reports `NotImplemented`, since adapters are not implemented.
 

@@ -19,6 +19,66 @@ impl Drop for TestChild {
     }
 }
 
+impl Session {
+    /// Continue until the tracee stops at exactly this address, then retire the
+    /// breakpoint that stopped it.
+    ///
+    /// Plants no breakpoint but its own, so a caller must not have planted syscall
+    /// sites yet: a stub trap during the run would leave the PC on a `brk` this
+    /// loop does not know how to step over, and it would re-trap forever.
+    ///
+    /// Startup goes through the event loop. These fixtures still drive the resume and
+    /// its stop parsing through this function.
+    fn run_to(&mut self, address: u64) -> Result<()> {
+        self.temporary_breakpoint(address)?;
+        #[cfg(feature = "signal-witness")]
+        self.signal_probe("internal")?;
+        loop {
+            self.returned_syscall = None;
+            self.stopped = false;
+            let reply = self.rsp.request("c");
+            let consumed_stop = self.rsp.take_stop_evidence();
+            let stop = match reply {
+                Ok(stop) => stop,
+                Err(error) => {
+                    self.stopped = consumed_stop;
+                    return Err(error);
+                }
+            };
+            if !stop.starts_with('T') {
+                self.stopped = stop_reply_signal("run_to", &stop).is_ok();
+                return Err(error("run_to", stop));
+            }
+            let signal = stop_reply_signal("run_to", &stop)? as i32;
+            self.stopped = true;
+            let fields = rsp::fields(&stop[3..]);
+            self.thread = tid(
+                rsp::number(
+                    fields
+                        .get("thread")
+                        .ok_or_else(|| error("run_to", "no thread"))?,
+                )?,
+                self.id.0.generation,
+            );
+            // The tracee is stopped at its first instruction with one thread, so
+            // the slot just assigned is the only thread there is to read.
+            let regs = self.regs(self.thread)?;
+            if deliverable_signal(signal) {
+                return Err(unsupported(format!(
+                    "signal-during-internal-operation: signal={signal} stop={stop}"
+                )));
+            }
+            if get(&regs, PC)? == address {
+                self.remove_breakpoint(address)?;
+                return Ok(());
+            }
+            if ![libc::SIGSTOP, libc::SIGTRAP, libc::SIGCONT].contains(&signal) {
+                return Err(error("run_to", stop));
+            }
+        }
+    }
+}
+
 fn session(pid: i32, rsp: Rsp) -> Session {
     let later_id = TaskId(TaskIdentity {
         native_id: pid as u64,
@@ -57,7 +117,10 @@ fn session(pid: i32, rsp: Rsp) -> Session {
             _witness: crate::ownership::Witness::new(later_id.0.native_id, "body"),
             task,
             rsp,
-            twin: PathBuf::new(),
+            forked: false,
+            loader: vec![],
+            starting: None,
+            twin: crate::cache::Launch::default(),
             interposer: None,
             sigwait: None,
             loan: None,
@@ -4478,6 +4541,57 @@ pub(super) mod routed {
         }
         if let Err(e) = result {
             std::panic::resume_unwind(e)
+        }
+    }
+    /// A question about a file, and no time left for its answer.
+    fn overdue(b: &mut MacosTraceBackend, own: script::Ask) {
+        let regs = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
+        let path = BytePath::new(b"/p/asked".to_vec()).unwrap();
+        b.ask_own(0, tid(7, 1), &regs, path, own).unwrap();
+        b.sessions[0].script.as_mut().unwrap().expire();
+    }
+    fn questions() -> [script::Ask; 2] {
+        let buffer = OwnBuffer {
+            kind: OwnBuffer::PATH,
+            address: 4096,
+            before: vec![],
+            twin: PathBuf::new(),
+            named: 0,
+        };
+        let launch = crate::cache::Launch::default();
+        let pid = 7;
+        [
+            script::Ask::Library { open: false },
+            script::Ask::Own {
+                pid,
+                buffer,
+                launch,
+            },
+        ]
+    }
+    const LATE: &str =
+        "/p/asked: the run did not say within 10 seconds whether it still has this file";
+    /// The answer would let the program go on. It comes too late for that.
+    #[test]
+    fn a_late_answer_is_named() {
+        for own in questions() {
+            peer_case(|b, _| {
+                overdue(b, own);
+                let end = b.script_reply(0, tid(7, 1), ScriptView::Base);
+                assert!(end.unwrap_err().to_string().contains(LATE));
+            });
+        }
+    }
+    /// No answer comes, and the run is asked for its next event instead.
+    #[test]
+    fn a_missing_answer_is_named() {
+        for own in questions() {
+            peer_case(|b, _| {
+                overdue(b, own);
+                b.events.clear();
+                let end = b.poll_event(Duration::from_millis(1));
+                assert!(end.unwrap_err().to_string().contains(LATE));
+            });
         }
     }
     fn actions(p: &mut std::net::TcpStream) {

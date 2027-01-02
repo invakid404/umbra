@@ -263,6 +263,242 @@ fn launch_returns_with_the_target_stopped_past_the_installer_exec() {
     assert_eq!(outcome.shadow.as_deref(), Some(b"libc\n".as_slice()));
 }
 
+/// What a program of a mounted run did: its end or the refusal, its answers, and all that
+/// was written to standard error meanwhile.
+struct Mounted {
+    end: Result<ExitStatus>,
+    told: String,
+    errors: String,
+}
+impl Mounted {
+    fn refused(&self, message: &str) {
+        match &self.end {
+            Err(e) if e.context == message => (),
+            other => panic!("expected {message:?}, got {other:?}\n{}", self.errors),
+        }
+    }
+}
+/// Send standard error to a file, for this process and the ones it starts, until dropped.
+/// It belongs to the whole process, so one test at a time holds it.
+struct Errors {
+    old: i32,
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+static ERRORS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+impl Errors {
+    fn to(file: &Path) -> Self {
+        use std::os::fd::AsRawFd;
+        let _held = ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        let file = std::fs::File::create(file).unwrap();
+        // SAFETY: both descriptors are open.
+        let old = unsafe { libc::dup(2) };
+        assert!(old > 2 && unsafe { libc::dup2(file.as_raw_fd(), 2) } == 2);
+        Self { old, _held }
+    }
+}
+impl Drop for Errors {
+    fn drop(&mut self) {
+        // SAFETY: the saved descriptor is open and is not used again.
+        unsafe {
+            libc::dup2(self.old, 2);
+            libc::close(self.old);
+        }
+    }
+}
+/// Run a program with the policy of a mounted run: the sandbox and no interposer. Nothing
+/// is mounted. The test answers for the run's view, as the supervisor does.
+fn mounted(folder: &Path, case: &str, view: impl Fn(&Path) -> ScriptView) -> Mounted {
+    let (source, program) = (folder.join("told.c"), folder.join("told"));
+    let (answers, errors) = (folder.join("answers"), folder.join("errors"));
+    std::fs::write(&answers, "").unwrap();
+    std::fs::write(
+        &source,
+        r#"#include <libproc.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+// A question about this process, from the program's own code and not through the library.
+static long ask(char *path, long size) {
+    register long x0 __asm__("x0") = 2, x1 __asm__("x1") = getpid(), x2 __asm__("x2") = 11, x3 __asm__("x3") = 0,
+        x4 __asm__("x4") = (long)path, x5 __asm__("x5") = size, x16 __asm__("x16") = 336;
+    __asm__ volatile("svc #0x80" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16) : "cc", "memory");
+    return x0;
+}
+int main(int argc, char **argv) {
+    char own[PATH_MAX], file[PROC_PIDPATHINFO_MAXSIZE] = "";
+    uint32_t size = sizeof own;
+    FILE *out = fopen(argv[2], "w");
+    if (!out || _NSGetExecutablePath(own, &size)) return 1;
+    if (!strcmp(argv[1], "direct")) {
+        long n = ask(file, sizeof file);
+        fprintf(out, "%ld %s\n", n, file);
+    } else if (!strcmp(argv[1], "told")) {
+        proc_pidpath(getpid(), file, sizeof file);
+        fprintf(out, "%s\n%s\n%s\n%s\n", argv[0], own, file, _dyld_get_image_name(0));
+    } else {
+        char *next[] = {argv[1], "told", argv[2], 0};
+        execv(argv[1], next);
+        fprintf(out, "execv failed\n");
+    }
+    return fclose(out);
+}
+"#,
+    )
+    .unwrap();
+    let built = std::process::Command::new("/usr/bin/clang")
+        .args(["-arch", "arm64"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut tracer = MacosTraceBackend::new(Options {
+        twin_cache: Some(folder.join("twins")),
+        timeout_ms: Some(29_999),
+        ..Options::default()
+    });
+    let held = Errors::to(&errors);
+    let mut run = || -> Result<ExitStatus> {
+        let process = tracer.launch(LaunchSpec {
+            executable: byte_path(&program),
+            argv: [program.as_os_str(), case.as_ref(), answers.as_os_str()]
+                .map(|a| a.as_bytes().to_vec())
+                .to_vec(),
+            environment: vec![],
+            cwd: byte_path(folder),
+            policy: LaunchPolicy {
+                persistence: PersistencePolicy::NfsClientFsync,
+                inherited_fds: vec![TracedFd(0), TracedFd(1), TracedFd(2)],
+                interpose: false,
+                descriptor_limit: None,
+            },
+            sandbox: SandboxRequirement::Required(profile(folder)),
+        })?;
+        let status = loop {
+            let (thread, mode) = match tracer.next_event()? {
+                TraceEvent::ThreadStarted { thread, .. }
+                | TraceEvent::SyscallEntry { thread, .. }
+                | TraceEvent::SyscallExit { thread, .. } => (thread, ResumeMode::Syscall),
+                TraceEvent::ScriptLookup { thread, path, .. } => {
+                    let path = Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()));
+                    (thread, ResumeMode::ScriptBase(view(path)))
+                }
+                TraceEvent::Exit { status, .. } => break status,
+                _ => continue,
+            };
+            tracer.resume(ResumeCommand {
+                thread,
+                mode,
+                signal: None,
+            })?;
+        };
+        tracer.terminate(process, TerminationPolicy::Immediate)?;
+        Ok(status)
+    };
+    let end = run();
+    drop(tracer);
+    drop(held);
+    Mounted {
+        end,
+        told: std::fs::read_to_string(&answers).unwrap(),
+        errors: std::fs::read_to_string(&errors).unwrap(),
+    }
+}
+fn mounted_folder() -> Option<(tempfile::TempDir, PathBuf)> {
+    std::env::var_os("UMBRA_INTEGRATION_REQUIRED")?;
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().canonicalize().unwrap();
+    Some((root, folder))
+}
+
+/// A mounted run's program is told the path of the signed copy it runs from: native answers
+/// there need a run with a mounted store to test them.
+#[test]
+fn a_mounted_launch_is_told_its_copy() {
+    let Some((_root, folder)) = mounted_folder() else {
+        return;
+    };
+    let run = mounted(&folder, "told", |_| ScriptView::Base);
+    let (told, errors) = (&run.told, &run.errors);
+    assert!(
+        matches!(run.end, Ok(ExitStatus::Code(0))),
+        "{:?}\n{errors}",
+        run.end
+    );
+    assert_eq!(told.lines().count(), 4, "{told}\n{errors}");
+    for path in told.lines() {
+        assert!(
+            Path::new(path).starts_with(folder.join("twins")),
+            "{told}\n{errors}"
+        );
+    }
+}
+
+/// What a mounted run refuses, it refuses with the words it had before programs were told
+/// their own path.
+#[test]
+fn a_mounted_run_refuses_as_before() {
+    let Some((_root, folder)) = mounted_folder() else {
+        return;
+    };
+    let program = folder.join("told");
+    let (new, script) = (folder.join("new"), folder.join("script"));
+    let name = |p: &Path| p.to_str().unwrap().to_owned();
+    std::fs::write(&script, format!("#!{}\n", program.display())).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    // Only the run has the program.
+    let run = mounted(&folder, &name(&new), |_| ScriptView::ShadowNonScript);
+    match &run.end {
+        Err(e) if e.to_string().contains("twin source") => (),
+        other => panic!("{other:?}\n{}", run.errors),
+    }
+    // The run changed or removed it.
+    for view in [
+        ScriptView::Modified,
+        ScriptView::ShadowNonScript,
+        ScriptView::Removed,
+    ] {
+        mounted(&folder, &name(&program), |_| view).refused(&format!(
+            "cannot supervise program {}: modified in run",
+            program.display()
+        ));
+    }
+    // The run changed the program that a script names.
+    mounted(&folder, &name(&script), |asked| {
+        if asked == script {
+            ScriptView::Base
+        } else {
+            ScriptView::Modified
+        }
+    })
+    .refused(&format!(
+        "cannot supervise script {}: interpreter {}: modified in run",
+        script.display(),
+        program.display()
+    ));
+    mounted(&folder, "./told", |_| ScriptView::Base).refused("relative exec/spawn path");
+}
+
+/// A question about a process that the program's own code asks is a call that a mounted run
+/// does not know.
+#[test]
+fn a_mounted_run_refuses_a_direct_question() {
+    let Some((_root, folder)) = mounted_folder() else {
+        return;
+    };
+    let run = mounted(&folder, "direct", |_| ScriptView::Base);
+    assert_eq!(run.told, "", "{}", run.errors);
+    run.refused("intercepted raw syscall 336");
+}
+
 #[test]
 fn a_symlinked_run_root_allows_rewritten_writes() {
     let Some((fixture, root)) = inputs() else {

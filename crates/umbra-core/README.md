@@ -319,9 +319,10 @@ make no ABI portability or cleanup guarantee.
 can compare it with virtual operands in caller order. It never authorizes that
 opcode; the platform also rejects it before kernel execution.
 `TraceEvent::ScriptLookup` asks about one absolute path for a stopped task
-and thread. `ResumeMode::ScriptBase` reports an unchanged path, a modified
-path, a run file or link known not to lead to a script, or an unverified
-lookup. It carries no file data and grants no descriptor actions.
+and thread, or in a routed run about a library's plain name in the working folder. `ResumeMode::ScriptBase` reports an unchanged path, a modified
+path, a host file the run removed, a run file or link known not to lead to a
+script, an unchanged path that leads to no file, or an unverified lookup. It carries no file data and grants no
+descriptor actions.
 
 `SpawnAction::Chdir` carries the original starting directory bytes.
 `SpawnDirectories` binds ordered `SpawnPath` replacements and the expected

@@ -307,6 +307,8 @@ pub enum Delivery {
     /// `execve` and `posix_spawn`. The backend rewrites the image path to a
     /// resigned twin before letting the call through.
     Exec,
+    /// A question about a process, answered by the kernel and corrected for a twin.
+    Identity,
 }
 
 /// **Every libc stub umbra breakpoints, and the syscall its `svc` issues.**
@@ -410,6 +412,7 @@ pub const TRACED_STUBS: &[(&str, u64, Delivery)] = &[
     ("fchdir", 13, Delivery::Namespace),
     ("__close_nocancel", 399, Delivery::Namespace),
     ("close", 6, Delivery::Namespace),
+    ("__proc_info", 336, Delivery::Identity),
 ];
 
 /// Raw-stub names a [`TRACED_STUBS`] row may also be found under (#205).
@@ -459,6 +462,9 @@ pub fn path_operands(number: u64) -> Result<&'static [(PathOperand, usize)]> {
         // mode in x1 -- the bare form, whose `mkdirat` sibling is in the at-form
         // row below.
         5 | 398 | 59 | 58 | 136 => &[(PathOperand::Path, 0)],
+        // stat, lstat, stat64, lstat64, as the loader calls them: path in x0. Umbra stops
+        // these only in the loader.
+        188 | 190 | 338 | 340 => &[(PathOperand::Path, 0)],
         // symlink: x0 holds literal target bytes, x1 the link name.
         57 => &[(PathOperand::Path, 1)],
         // openat, openat_nocancel, posix_spawn: path in x1. unlinkat,
@@ -1378,7 +1384,7 @@ impl SyscallAbi for DarwinArm64Abi {
                 fd: TracedFd(get(regs, 0)? as i32),
             },
             // Positively classified process-control calls handled by the backend.
-            1 | 2 | 7 | 20 | 59 | 244 | 400 => return Ok(None),
+            1 | 2 | 7 | 20 | 59 | 244 | 336 | 400 => return Ok(None),
             _ => return Err(unsupported(format!("unclassified Darwin syscall {number}"))),
         };
         Ok(Some(op))
@@ -1573,19 +1579,24 @@ impl SyscallAbi for DarwinArm64Abi {
         let pc = get(regs, PC)?
             .checked_add(4)
             .ok_or_else(|| error("emulate", "PC overflow"))?;
-        let mut flags = get(regs, CPSR)? & !(1 << 29);
-        let value = match result.outcome {
-            OperationOutcome::Success { return_value } => return_value,
-            OperationOutcome::Failure(Errno(errno)) if errno > 0 => {
-                flags |= 1 << 29;
-                errno as u64
-            }
-            _ => return Err(error("emulate", "errno must be positive")),
-        };
-        set(regs, 0, value)?;
-        set(regs, CPSR, flags)?;
+        set_outcome(regs, &result.outcome)?;
         set(regs, PC, pc)
     }
+}
+/// Put an answer in the registers of a call that has returned. Its program counter stands
+/// after the call already, so it stays. `emulate_result` answers a call at its entry.
+pub fn set_outcome(regs: &mut RegisterSet, outcome: &OperationOutcome) -> Result<()> {
+    let mut flags = get(regs, CPSR)? & !(1 << 29);
+    let value = match *outcome {
+        OperationOutcome::Success { return_value } => return_value,
+        OperationOutcome::Failure(Errno(errno)) if errno > 0 => {
+            flags |= 1 << 29;
+            errno as u64
+        }
+        _ => return Err(error("emulate", "errno must be positive")),
+    };
+    set(regs, 0, value)?;
+    set(regs, CPSR, flags)
 }
 pub fn outcome(regs: &RegisterSet) -> Result<OperationOutcome> {
     Ok(if get(regs, CPSR)? & (1 << 29) != 0 {
@@ -2814,6 +2825,36 @@ mod tests {
         }
     }
 
+    /// An answer at the entry of a call moves on by that one instruction. An answer after the
+    /// return does not move. Both leave everything else alone.
+    #[test]
+    fn an_answer_moves_on_once_and_only_at_the_entry() {
+        for answer in [
+            OperationOutcome::Failure(Errno(2)),
+            OperationOutcome::Failure(Errno(3)),
+            OperationOutcome::Success { return_value: 7 },
+        ] {
+            let mut entry = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
+            for i in 0..34 {
+                set(&mut entry, i, 100 + i as u64).unwrap();
+            }
+            set(&mut entry, PC, 64).unwrap();
+            set(&mut entry, CPSR, 1 << 30).unwrap();
+            let mut returned = entry.clone();
+            set(&mut returned, PC, 68).unwrap();
+            let result = EmulatedResult {
+                outcome: answer.clone(),
+                memory_writes: vec![],
+            };
+            DarwinArm64Abi.emulate_result(&mut entry, &result).unwrap();
+            set_outcome(&mut returned, &answer).unwrap();
+            assert_eq!(entry, returned);
+            assert_eq!(get(&returned, PC).unwrap(), 68);
+            assert_eq!(get(&returned, CPSR).unwrap() & 1 << 30, 1 << 30);
+            assert_eq!(outcome(&returned).unwrap(), answer);
+        }
+    }
+
     #[test]
     fn openat_rewrite_and_errno() {
         let mut r = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
@@ -3300,7 +3341,7 @@ mod tests {
             let backend_handles = matches!(classified, Ok(None));
             let expected = if backend_handles {
                 // The backend handles it, so `Namespace` would be wrong. Which
-                // of Fork/Wait/Exec is right is what the spot-check below pins.
+                // of the others is right is what the spot-check below pins.
                 assert_ne!(
                     *delivery,
                     Delivery::Namespace,
@@ -3321,7 +3362,7 @@ mod tests {
         }
     }
 
-    /// A spot-check of the five process-control numbers and the filesystem ones
+    /// A spot-check of the six process-control numbers and the filesystem ones
     /// this slice cares about, against values measured on this host.
     ///
     /// Independent of the biconditional above rather than redundant with it:
@@ -3340,6 +3381,7 @@ mod tests {
             (400, Delivery::Wait),
             (59, Delivery::Exec),
             (244, Delivery::Exec),
+            (336, Delivery::Identity),
         ] {
             assert_eq!(delivery(number), Some(expected), "syscall {number}");
         }
