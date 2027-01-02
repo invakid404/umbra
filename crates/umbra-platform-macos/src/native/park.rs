@@ -6680,9 +6680,7 @@ pub(super) mod waits {
     /// open at the next resume. No other report of child 2 is read before.
     pub(crate) fn report_first(sessions: &mut [Session]) -> Result<bool> {
         if ordered("child_first") {
-            let child = sessions.get(1);
-            let child = child.and_then(|c| Some((c.id.0.native_id as i32, c.birth?)));
-            *CHILD_ENDS.lock().unwrap() = child;
+            *CHILD_ENDS.lock().unwrap() = sessions.get(1).map(named_child).transpose()?;
             rsp::HOLD_STOP.set(Some(stop_waits));
         }
         let first = report_now(sessions);
@@ -6755,11 +6753,8 @@ pub(super) mod waits {
     }
     /// Whether the kernel shows the end of this child to its parent.
     fn over(child: &Session) -> bool {
-        ended_at(child.id.0.native_id as i32, child.birth)
-    }
-    fn ended_at(pid: i32, birth: Option<(u64, u64)>) -> bool {
-        matches!(lookup(pid),
-            Lookup::Found { status: SZOMB, start, .. } if Some(start) == birth)
+        matches!(lookup(child.id.0.native_id as i32),
+            Lookup::Found { status: SZOMB, start, .. } if Some(start) == child.birth)
     }
     /// The same case: a signal that every thread blocks wakes the first thread, just before
     /// this platform runs it for its wait's answer.
@@ -6833,6 +6828,9 @@ pub(super) mod waits {
     /// The `idle_*` cases: the signal comes now, or was sent by the last thread before
     /// its wait. If the loop gets here again before the handler ran, no thread will run.
     pub(crate) fn idle(sessions: &[Session], index: usize) -> Result<()> {
+        if index == 1 {
+            reports_due(&sessions[1])?;
+        }
         let s = &sessions[index];
         let name = std::env::var("UMBRA_PARK_TEST").unwrap_or_default();
         let both = s.parked.len() == 2 && s.ready_waiter().is_none();
@@ -7316,28 +7314,118 @@ pub(super) mod waits {
         i == 1
             && (selected() && (polls || first || test("one_wait_sigwait"))
                 || ordered("signal_first") && !STOPPED.load(SeqCst)
-                || ordered("child_first") && !WAITS.load(SeqCst))
+                || ordered("child_first") && !WAITS.load(SeqCst)
+                || withheld("_no_end"))
     }
     /// The order that the test wants for the two reports of one end: the child's end and the
     /// parent's stop for `SIGCHLD`. Without a name here either can be read first.
     fn ordered(first: &str) -> bool {
-        (selected() || fixture::selected())
-            && std::env::var("UMBRA_PARK_ORDER").as_deref() == Ok(first)
+        order().is_some_and(|order| {
+            let name = WITHHELD.iter().find_map(|w| order.strip_suffix(w));
+            name.unwrap_or(&order) == first
+        })
+    }
+    /// What an order can also keep back, to show that the test then ends and says so: the
+    /// child's end is never read, or the look at the child fails when the stop has come.
+    const WITHHELD: [&str; 2] = ["_no_end", "_no_record"];
+    fn withheld(what: &str) -> bool {
+        order().is_some_and(|order| order.ends_with(what))
+    }
+    fn order() -> Option<String> {
+        ((selected() || fixture::selected()) && !RELEASED.load(SeqCst))
+            .then(|| std::env::var("UMBRA_PARK_ORDER").ok())
+            .flatten()
+    }
+    /// The order failed. Nothing is held from here on, so the end of the run reads each report.
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    fn order_failed(why: &str) -> UmbraError {
+        RELEASED.store(true, SeqCst);
+        unsupported(format!("check point order: {why}"))
+    }
+    /// Asked at each poll of the child. Both reports are due once the kernel shows its end, and
+    /// a held one waits for the other. This names the one that is missing after `LIMIT`.
+    fn reports_due(child: &Session) -> Result<()> {
+        static ENDS: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let held = ordered("child_first") || ordered("signal_first");
+        if !held || REPORTED_END.load(SeqCst) {
+            return Ok(());
+        }
+        let (pid, birth) = named_child(child)?;
+        if !has_ended(lookup(pid), birth)? {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now <= *ENDS.lock().unwrap().get_or_insert(now + LIMIT) {
+            return Ok(());
+        }
+        Err(order_failed(
+            if WAITS.load(SeqCst) || STOPPED.load(SeqCst) {
+                "the child's end was not reported"
+            } else {
+                "the stop for SIGCHLD did not come"
+            },
+        ))
+    }
+    fn named_child(child: &Session) -> Result<(i32, (u64, u64))> {
+        let birth = child.birth;
+        let birth = birth.ok_or_else(|| order_failed("the child's start is not known"))?;
+        Ok((child.id.0.native_id as i32, birth))
+    }
+    /// Whether the kernel shows the end of the child with this start. A look that fails does
+    /// not say that the child still runs.
+    fn has_ended(found: Lookup, birth: (u64, u64)) -> Result<bool> {
+        let why = match found {
+            Lookup::Found { status, start, .. } if start == birth => return Ok(status == SZOMB),
+            Lookup::Found { .. } => "another process has its number".into(),
+            Lookup::Absent => "it is gone".into(),
+            Lookup::Error(e) => e,
+        };
+        Err(order_failed(&format!("cannot look up the child: {why}")))
+    }
+    #[cfg(test)]
+    #[test]
+    fn order_child_lookup() {
+        let found = |status, start| Lookup::Found {
+            status,
+            start,
+            ppid: 1,
+        };
+        assert!(has_ended(found(SZOMB, (1, 2)), (1, 2)).unwrap());
+        // A stop that comes while the child still runs is an earlier one.
+        assert!(!has_ended(found(SZOMB - 1, (1, 2)), (1, 2)).unwrap());
+        for (found, why) in [
+            (found(SZOMB, (1, 3)), "another process has its number"),
+            (Lookup::Absent, "it is gone"),
+            (Lookup::Error("no answer".into()), "no answer"),
+        ] {
+            let end = has_ended(found, (1, 2)).unwrap_err().context;
+            let named = format!("check point order: cannot look up the child: {why}");
+            assert_eq!(end, named);
+        }
+        eprintln!("\nrouted: order_child_lookup verified");
     }
     /// `child_first`: a stop of the parent for `SIGCHLD` has arrived. It stays unread until the
     /// child's end is handled, and that end is not read before. A stop from before the child
     /// ended is for another signal, so it is read at once.
-    fn stop_waits() -> bool {
-        let child = *CHILD_ENDS.lock().unwrap();
-        if REPORTED_END.load(SeqCst)
-            || !child.is_some_and(|(pid, birth)| ended_at(pid, Some(birth)))
-        {
-            return false;
+    fn stop_waits() -> Result<bool> {
+        if !ordered("child_first") || REPORTED_END.load(SeqCst) {
+            return Ok(false);
+        }
+        let Some((pid, birth)) = *CHILD_ENDS.lock().unwrap() else {
+            return Ok(false);
+        };
+        let found = if withheld("_no_record") {
+            Lookup::Error("withheld by the test".into())
+        } else {
+            lookup(pid)
+        };
+        if !has_ended(found, birth)? {
+            return Ok(false);
         }
         if !WAITS.swap(true, SeqCst) {
             eprintln!("routed: check point signal waits for the child's end");
         }
-        true
+        Ok(true)
     }
     static CHILD_ENDS: std::sync::Mutex<Option<(i32, (u64, u64))>> = std::sync::Mutex::new(None);
     static WAITS: AtomicBool = AtomicBool::new(false);

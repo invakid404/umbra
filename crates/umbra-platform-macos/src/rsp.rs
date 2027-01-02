@@ -274,7 +274,7 @@ enum Interrupt {
 thread_local! {
     pub(crate) static HOLD_EXIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     /// Asked at a stop for `SIGCHLD` that can be read: whether it stays unread for now.
-    pub(crate) static HOLD_STOP: std::cell::Cell<Option<fn() -> bool>> = const {std::cell::Cell::new(None)};
+    pub(crate) static HOLD_STOP: std::cell::Cell<Option<HoldsStop>> = const {std::cell::Cell::new(None)};
 }
 impl Rsp {
     fn managed_cutoff(&self) -> Result<Option<u64>> {
@@ -913,7 +913,7 @@ impl Rsp {
                         }
                         #[cfg(feature = "test-park-order")]
                         if self.buffer[start + 1..end].starts_with(b"T14")
-                            && HOLD_STOP.get().is_some_and(|holds| holds())
+                            && HOLD_STOP.get().map_or(Ok(false), |holds| holds())?
                         {
                             return Ok(None);
                         }
@@ -2197,6 +2197,10 @@ mod poll_bound_tests {
 
 #[cfg(test)]
 thread_local! { static EARLY_PACKET:std::cell::Cell<bool>=const{std::cell::Cell::new(false)}; }
+/// Whether a stop that can be read stays unread. The look behind it can fail.
+#[cfg(feature = "test-park-order")]
+pub(crate) type HoldsStop = fn() -> Result<bool>;
+
 #[cfg(test)]
 mod early_packet_test {
     use super::*;

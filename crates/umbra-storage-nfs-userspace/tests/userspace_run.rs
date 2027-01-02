@@ -1361,6 +1361,7 @@ fn launch_seeded(
             if let [order] = order {
                 command.env("UMBRA_PARK_ORDER", order);
             }
+            command.envs(own_home(scratch, host, case, order.first().copied()));
         }
     }
     let output =
@@ -19999,6 +20000,40 @@ fn routed_spawn_env_overlap() {
     println!("routed: spawn-env-overlap checked=1");
 }
 
+/// The cases that hold a report of a child's end (#702) have a home folder of their own, so
+/// the platform's caches are new too, and use a fixture on this machine only.
+#[cfg(feature = "test-routed-park")]
+fn own_home(
+    root: &Path,
+    host: &str,
+    case: &str,
+    order: Option<&str>,
+) -> Option<(&'static str, PathBuf)> {
+    if order.is_none() && case != "worker_close_blocked" {
+        return None;
+    }
+    let local = host.parse::<std::net::IpAddr>();
+    assert!(
+        local.is_ok_and(|ip| ip.is_loopback()),
+        "the NFS fixture is on this machine, not at {host}"
+    );
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    Some(("HOME", home))
+}
+
+/// The platform made its copies of the program below that home folder.
+#[cfg(feature = "test-routed-park")]
+fn assert_own_caches(home: Option<(&str, PathBuf)>) {
+    if let Some((_, home)) = home {
+        let twins = home.join("Library/Caches/umbra/twins");
+        let twins = std::fs::read_dir(twins).expect("the platform's cache");
+        let twins = twins.count();
+        eprintln!("routed: twin cache entries in the case's own home: {twins}");
+        assert_ne!(twins, 0);
+    }
+}
+
 #[cfg(feature = "test-routed-park")]
 fn park_pair(case: &str, refusal: Option<&str>) {
     park_ordered(case, None, refusal);
@@ -20028,9 +20063,11 @@ fn park_ordered(case: &str, order: Option<&str>, refusal: Option<&str>) {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     let prog = fixture_binary(root, "routed-park", "UMBRA_ROUTED_PARK");
+    let home = own_home(root, &host, case, order);
     let native = Command::new(&prog)
         .args(["native", case])
         .arg(root.join("control"))
+        .envs(home.clone())
         .output()
         .unwrap();
     let control = String::from_utf8_lossy(&native.stderr);
@@ -20050,7 +20087,10 @@ fn park_ordered(case: &str, order: Option<&str>, refusal: Option<&str>) {
     for line in log.lines() {
         eprintln!("routed: {line}");
     }
-    assert_read_first(log, order);
+    assert_own_caches(home);
+    if refusal.is_none() {
+        assert_read_first(log, order);
+    }
     assert_workspace_pristine(&run);
     assert!(!run.destination.exists());
     assert_host_write_root_empty(&run);
@@ -20307,9 +20347,11 @@ fn waits_ordered(case: &str, order: Option<&str>, checked: Option<&str>) {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     let prog = fixture_binary(root, "routed-waits", "UMBRA_ROUTED_WAITS");
+    let home = own_home(root, &host, case, order);
     let native = Command::new(&prog)
         .args(["native", case])
         .arg(root.join("control"))
+        .envs(home.clone())
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -20327,6 +20369,7 @@ fn waits_ordered(case: &str, order: Option<&str>, checked: Option<&str>) {
     for line in log.lines() {
         eprintln!("routed: {line}");
     }
+    assert_own_caches(home);
     assert_read_first(log, order);
     assert_workspace_pristine(&run);
     assert_host_write_root_empty(&run);
@@ -21747,6 +21790,33 @@ fn routed_park_worker_close_blocked() {
         Some("check point signal taken: none was taken"),
     );
     eprintln!("\nrouted: routed_park_worker_close_blocked verified");
+}
+// An order holds one report of the child's end until the other one is there. If that one
+// never comes, or the child cannot be looked up, the run ends and says so.
+#[cfg(feature = "test-routed-park")]
+macro_rules! order_fails_tests {
+    ($($name:ident: $case:literal, $order:literal, $reason:literal;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            let reason = concat!("UnsupportedCapability during macos: check point order: ", $reason);
+            park_ordered($case, Some($order), Some(reason));
+            eprintln!("\nrouted: {} verified", stringify!($name));
+        }
+    )*};
+}
+#[cfg(feature = "test-routed-park")]
+order_fails_tests! {
+    routed_park_worker_close_blocked_child_first: "worker_close_blocked", "child_first",
+        "the stop for SIGCHLD did not come";
+    routed_park_worker_close_blocked_signal_first: "worker_close_blocked", "signal_first",
+        "the stop for SIGCHLD did not come";
+    routed_park_worker_close_child_first_no_end: "worker_close", "child_first_no_end",
+        "the child's end was not reported";
+    routed_park_worker_close_signal_first_no_end: "worker_close", "signal_first_no_end",
+        "the child's end was not reported";
+    routed_park_worker_close_child_first_no_record: "worker_close", "child_first_no_record",
+        "cannot look up the child: withheld by the test";
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
