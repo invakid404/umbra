@@ -465,21 +465,21 @@ pub(crate) fn other_names(name: &BytePath) -> Vec<BytePath> {
 }
 
 /// `view` is the run's answer for `name`, and `seen` its answer for another name of the same
-/// file. A change under the name that was asked stands. One under the other name only, or
-/// one that Umbra cannot rule out, ends the run.
+/// file. If the run removed the file under one name and did not change it under the other,
+/// the file is gone. A file that the run has under the other name, or a change there that
+/// Umbra cannot rule out, ends the run.
 pub(crate) fn other_view(
     name: &BytePath,
     view: ScriptView,
     other: &BytePath,
     seen: Result<ScriptView>,
-) -> Result<()> {
+) -> Result<ScriptView> {
     let host = Path::new(std::ffi::OsStr::from_bytes(other.as_bytes()));
     let what = match seen {
-        Ok(ScriptView::Base | ScriptView::NotAFile) => return Ok(()),
-        Ok(ScriptView::Removed) if view == ScriptView::Removed => return Ok(()),
+        Ok(ScriptView::Base | ScriptView::NotAFile) => return Ok(view),
+        Ok(ScriptView::Removed) => return Ok(ScriptView::Removed),
         // The files in a folder are asked about by their own names.
-        Ok(ScriptView::Unverified) if host.is_dir() => return Ok(()),
-        Ok(ScriptView::Removed) => "the run removed it".into(),
+        Ok(ScriptView::Unverified) if host.is_dir() => return Ok(view),
         Ok(ScriptView::Modified | ScriptView::ShadowNonScript) => run_file(host),
         Ok(ScriptView::Unverified) => "Umbra cannot tell whether the run changed it".into(),
         Err(e) => format!("Umbra could not look it up in the run: {e}"),
@@ -882,21 +882,22 @@ mod tests {
         let absent = name(scratch.path().join("absent").to_str().unwrap());
         let asked = name("/asked");
         use ScriptView::{Base, Modified, NotAFile, Removed, ShadowNonScript, Unverified};
-        for (view, other, seen) in [
-            (Base, &there, Base),
-            (NotAFile, &there, Base),
-            (Base, &there, NotAFile),
-            (Removed, &there, Removed),
-            // The run changed it under the name that is asked about.
-            (Removed, &there, Base),
-            (NotAFile, &folder, Unverified),
+        for (view, other, seen, answer) in [
+            (Base, &there, Base, Base),
+            (NotAFile, &there, Base, NotAFile),
+            (Base, &there, NotAFile, Base),
+            (NotAFile, &folder, Unverified, NotAFile),
+            // Removed under one name, and not changed under the other.
+            (Removed, &there, Base, Removed),
+            (Base, &there, Removed, Removed),
+            (NotAFile, &there, Removed, Removed),
+            (Removed, &there, Removed, Removed),
         ] {
-            other_view(&asked, view, other, Ok(seen)).unwrap();
+            assert_eq!(other_view(&asked, view, other, Ok(seen)).unwrap(), answer);
         }
         let failed = error(ErrorKind::Io, "lookup", "no answer");
         let looked = format!("Umbra could not look it up in the run: {failed}");
         for (view, other, seen, what) in [
-            (Base, &there, Ok(Removed), "the run removed it"),
             (Base, &there, Ok(Modified), "the run changed it"),
             (Removed, &there, Ok(Modified), "the run changed it"),
             (Base, &absent, Ok(ShadowNonScript), "the run added it"),

@@ -1044,13 +1044,14 @@ impl Supervisor {
         }
     }
 
-    /// The answer `view` for a full name, if the run did not change the host's file under
-    /// another name of the same file. A mounted run keeps its answers.
+    /// The answer `view` for a full name, once the run was asked about the other names of the
+    /// same file. A file that it removed under one of them is missing. One that it changed
+    /// under another name ends the run. A mounted run keeps its answers.
     fn other_views(
         &mut self,
         task: TaskId,
         path: &umbra_core::BytePath,
-        view: umbra_core::ScriptView,
+        mut view: umbra_core::ScriptView,
     ) -> Result<umbra_core::ScriptView> {
         use umbra_core::ScriptView::{Base, NotAFile, Removed};
         let answers = self
@@ -1060,7 +1061,7 @@ impl Supervisor {
         if answers && matches!(view, Base | NotAFile | Removed) {
             for other in crate::base::other_names(path) {
                 let seen = self.script_view(task, &other);
-                crate::base::other_view(path, view, &other, seen)?;
+                view = crate::base::other_view(path, view, &other, seen)?;
             }
         }
         Ok(view)
