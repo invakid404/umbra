@@ -357,7 +357,15 @@ If the full name is unchanged or missing on the host too, the supervisor puts it
 stopped call before it replies. If the run removed the file, it replies so, and the
 platform tells the loader that the file is missing. Otherwise the run ends, and the
 message gives the reason: the run added or changed the file, the name is too long, the
-lookup failed, or the folder is not known.
+lookup failed, or the folder is not known. If the run removed the folder itself, the
+file is missing too.
+
+The data volume shows most files of the host a second time, and the run keeps its changes
+by name. If the run did not change the name it is asked about, or removed it, the
+supervisor also asks about the file's names on the other side, for each link on the way
+too. Two names belong together if they lead to one entry of the host. A change under the
+other name only ends the run, and so does one that cannot be ruled out. A mounted run is
+asked about one name, as before.
 
 `Supervisor::launch_prepared` takes ownership of the stopped tree.
 `run`/`step`/`handle_event` maintain process, thread and exec-generation

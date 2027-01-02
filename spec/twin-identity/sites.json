@@ -217,7 +217,9 @@
       "crates/umbra-supervisor/src/base.rs": [
         "special_view",
         "plain_library",
-        "plain_library_view"
+        "plain_library_view",
+        "other_names",
+        "other_view"
       ],
       "crates/umbra-platform-macos/src/native/script.rs": [
         "script_reply"
@@ -225,6 +227,7 @@
       "crates/umbra-supervisor/src/events.rs": [
         "dispatch_script_lookup",
         "entered_folder",
+        "other_views",
         "plain_library",
         "script_view"
       ]
