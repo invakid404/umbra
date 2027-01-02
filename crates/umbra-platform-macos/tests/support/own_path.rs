@@ -580,15 +580,18 @@ pub fn moved_folder(routed: bool) -> Out {
     out
 }
 
-/// The program removes a library from its working folder and then loads it by its plain
-/// name. Its own folder has another one. The same is done to a native run.
+/// Two installs with a library beside the program and another one in the folder below. The
+/// case runs natively in the first and under Umbra in the second. What the run changed must
+/// not reach the host.
 #[allow(dead_code)]
-pub fn removed_library(routed: bool) -> Out {
+pub fn two_libraries(routed: bool, case: &str) -> (Out, Out) {
     let place = Place::new(routed);
     let held = |name: &str| {
         let app = copied(&place, name);
-        fs::create_dir(app.with_file_name("sub")).unwrap();
-        for file in ["libsib.dylib", "sub/libsib.dylib"] {
+        for folder in ["sub", "empty"] {
+            fs::create_dir(app.with_file_name(folder)).unwrap();
+        }
+        for file in ["libsib.dylib", "libalt.dylib", "sub/libsib.dylib"] {
             fs::copy(
                 installs().join("ws/pkg").join(file),
                 app.with_file_name(file),
@@ -598,32 +601,116 @@ pub fn removed_library(routed: bool) -> Out {
         app
     };
     let (theirs, ours) = (held("native"), held("in_run"));
-    let file = |app: &Path| app.with_file_name("sub/libsib.dylib");
     let args = |app: &Path| {
         let folder = app.parent().unwrap().to_str().unwrap().to_owned();
-        ["lib-gone-leafbelow".to_owned(), folder, "named".to_owned()]
+        [case.to_owned(), folder, "named".to_owned()]
     };
     let started = |run: Command, app: &Path| output(run, &args(app).each_ref().map(|a| &**a));
     let native = started(place.plain(&theirs), &theirs);
     native.exits(0);
-    native.has("library answers sib library of the host from ");
-    assert!(!file(&theirs).exists());
+    let mut before = BTreeMap::new();
+    contents(ours.parent().unwrap(), &mut before);
     let out = started(place.supervised(&installs().join("ws"), &ours), &ours);
+    let mut after = BTreeMap::new();
+    contents(ours.parent().unwrap(), &mut after);
+    assert!(
+        before == after,
+        "{case}: the host's files changed\n{}",
+        out.both()
+    );
+    (native, out)
+}
+/// Every answer of the run is as native. The line about the other name's file is left out:
+/// the run keeps its changes by name.
+#[allow(dead_code)]
+pub fn as_native(native: &Out, out: &Out) {
     let pick = |o: &Out, dir: &str| {
         o.answers()
             .into_iter()
+            .filter(|l| !l.contains("the name asked: "))
             .map(|l| l.replace(dir, "/folder/"))
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        pick(&out, "/in_run/"),
-        pick(&native, "/native/"),
+        pick(out, "/in_run/"),
+        pick(native, "/native/"),
         "{}",
         out.both()
     );
     out.exits(0);
-    assert!(file(&ours).is_file(), "the host's file is gone");
-    out
+}
+/// The program removes a library from its working folder and then loads it by its plain
+/// name. Its own folder has another one.
+#[allow(dead_code)]
+pub fn removed_library(routed: bool) {
+    let (native, out) = two_libraries(routed, "lib-gone-leafbelow");
+    native.has("library answers sib library of the host from ");
+    as_native(&native, &out);
+}
+/// The program enters an empty folder and removes it, then loads a plain name.
+#[allow(dead_code)]
+pub fn removed_folder(routed: bool) {
+    let (native, out) = two_libraries(routed, "foldergone-empty");
+    native.has("library answers sib library of the host from ");
+    as_native(&native, &out);
+}
+/// A file under its usual name and its name on the data volume. The run changes it under
+/// one of them and asks for it under one of them. It gets the native answer or ends by name,
+/// and it never gets the host's file.
+#[allow(dead_code)]
+pub fn two_names(routed: bool) {
+    let names = ["usual", "data"];
+    let pairs = names.map(|changed| names.map(|asked| (changed, asked)));
+    for (how, form) in [
+        ("gone", "plain"),
+        ("gone", "full"),
+        ("gone", "launch"),
+        ("changed", "plain"),
+        ("changed", "full"),
+    ] {
+        for (changed, asked) in pairs.as_flattened() {
+            let case = format!("volume-{how}-{form}-{changed}-{asked}");
+            let (native, out) = two_libraries(routed, &case);
+            println!("answer {case}\n{}", out.both());
+            native.has(match (how, form) {
+                (_, "launch") => "posix_spawn(app)=2 ",
+                ("gone", "full") => "sub/libsib.dylib)=NULL",
+                ("gone", _) => "library answers sib library of the host from ",
+                _ => "library answers library of the run from ",
+            });
+            // An ordinary call sees the change under the name it was made with.
+            out.has(match how {
+                "gone" => "the name changed: open=-1 errno=2 ",
+                _ => "the name changed: open=ok errno=0 new bytes=1",
+            });
+            // A local run asks for a plain name in the kernel's folder, which always has
+            // the usual name. The loader looks for a missing full name under the usual name
+            // too.
+            let same = match (how, form) {
+                (_, "plain") if !routed => *changed == "usual",
+                ("gone", "full") => (*changed, *asked) == ("usual", "usual"),
+                _ => changed == asked,
+            };
+            if how == "gone" && form != "launch" && same {
+                as_native(&native, &out);
+                continue;
+            }
+            for answer in ["dlopen(", "posix_spawn("] {
+                out.lacks(answer);
+            }
+            let file = match form {
+                "launch" => "/app",
+                _ => "/sub/libsib.dylib",
+            };
+            out.refused(&match (same, how) {
+                // No program starts that the run removed (#427).
+                (true, "gone") => format!("{file}: modified in run, and Umbra can start only "),
+                (true, _) => format!("{file}: the run changed it, and Umbra cannot yet give "),
+                (_, "gone") => format!("{file}: the run removed it under its other name /"),
+                _ => format!("{file}: the run changed it under its other name /"),
+            });
+        }
+    }
 }
 
 /// A program one of whose initializers waits for a line. Without the line it never

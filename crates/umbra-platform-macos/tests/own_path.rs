@@ -282,16 +282,18 @@ fn own_path_library_changed_is_named() {
         let out = own::in_run(ROUTED, &format!("lib-changed-{form}"));
         out.has("same=1");
         out.lacks("library answers");
-        let file = match form {
+        let file = own::workspace_path(match form {
             "loader" => "libloader.dylib",
             "rpath" => "librpath.dylib",
             _ => "libsib.dylib",
-        };
-        out.refused("cannot load library ");
-        out.refused(&format!(
-            "{}: the run changed it",
-            own::workspace_path(file)
-        ));
+        });
+        out.refused(&match form {
+            // The run changed the file under its usual name.
+            "data" => format!(
+                "cannot use the host's file /System/Volumes/Data{file}: the run changed it under its other name {file}"
+            ),
+            _ => format!("{file}: the run changed it"),
+        });
     }
 }
 
@@ -732,4 +734,22 @@ fn own_path_library_from_working_folder() {
         "{}: the run changed it",
         own::workspace_path("libsib.dylib")
     ));
+}
+
+/// A change that the run made under a library's other name.
+#[test]
+fn own_path_library_two_names() {
+    if own::skipped() {
+        return;
+    }
+    own::two_names(ROUTED);
+}
+
+/// The run removed its working folder: the loader goes on to the library beside the program.
+#[test]
+fn own_path_library_plain_name_folder_removed() {
+    if own::skipped() {
+        return;
+    }
+    own::removed_folder(ROUTED);
 }

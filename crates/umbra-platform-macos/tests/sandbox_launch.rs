@@ -279,23 +279,29 @@ impl Mounted {
     }
 }
 /// Send standard error to a file, for this process and the ones it starts, until dropped.
-struct Errors(i32);
+/// It belongs to the whole process, so one test at a time holds it.
+struct Errors {
+    old: i32,
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+static ERRORS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 impl Errors {
     fn to(file: &Path) -> Self {
         use std::os::fd::AsRawFd;
+        let _held = ERRORS.lock().unwrap_or_else(|e| e.into_inner());
         let file = std::fs::File::create(file).unwrap();
         // SAFETY: both descriptors are open.
         let old = unsafe { libc::dup(2) };
         assert!(old > 2 && unsafe { libc::dup2(file.as_raw_fd(), 2) } == 2);
-        Self(old)
+        Self { old, _held }
     }
 }
 impl Drop for Errors {
     fn drop(&mut self) {
         // SAFETY: the saved descriptor is open and is not used again.
         unsafe {
-            libc::dup2(self.0, 2);
-            libc::close(self.0);
+            libc::dup2(self.old, 2);
+            libc::close(self.old);
         }
     }
 }

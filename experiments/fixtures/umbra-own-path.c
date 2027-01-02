@@ -377,6 +377,54 @@ int main(int argc, char **argv) {
         char line[64];
         if (k || !fgets(line, sizeof line, stdin)) return 9;
         library("libsib.dylib");
+    } else if (!strncmp(c, "volume-", 7)) {  // one library under its two names: volume-<gone|changed>-<plain|full|launch>-<name changed>-<name asked>
+        // The names are the usual one and the one on the data volume. "sub" has the library, and so has the folder above.
+        // "launch" removes the program's own file and starts it again.
+        const char *file = strstr(c, "-launch-") ? "app" : "sub/libsib.dylib";
+        const char *volume = "/System/Volumes/Data", *asked = !strcmp(strrchr(c, '-'), "-data") ? volume : "";
+        const char *changed = strstr(c, "-data-") ? volume : "";
+        struct stat one, two;
+        snprintf(p, sizeof p, "%s%s/%s", volume, dir, file);
+        DO(int, s, stat(p, &one) || stat(p + strlen(volume), &two));
+        must(!s && one.st_dev == two.st_dev && one.st_ino == two.st_ino);
+        snprintf(home, sizeof home, "%s%s", changed, dir);
+        snprintf(p, sizeof p, "%s/%s", home, file);
+        if (strstr(c, "-gone-")) { DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat=%d errno=%d", u, u_e); must(!u); }
+        else must(put("sub/libsib.dylib", "libalt.dylib", 0));
+        // Ordinary file calls show what the run sees under each name.
+        for (int i = 0; i < 2; i++) {
+            static char got[1 << 20], alt[1 << 20];
+            snprintf(p, sizeof p, "%s%s/%s", i ? asked : changed, dir, file);
+            DO(int, f, open(p, O_RDONLY));
+            ssize_t n = f < 0 ? -1 : read(f, got, sizeof got);
+            if (f >= 0) close(f);
+            snprintf(p, sizeof p, "%s/libalt.dylib", home);
+            DO(int, g, open(p, O_RDONLY));
+            ssize_t m = g < 0 ? -2 : read(g, alt, sizeof alt);
+            if (g >= 0) close(g);
+            SAY("the name %s: open=%s errno=%d new bytes=%d", i ? "asked" : "changed", f < 0 ? "-1" : "ok", f < 0 ? f_e : 0, n > 0 && n == m && !memcmp(got, alt, (size_t)n));
+        }
+        if (strstr(c, "-launch-")) {
+            snprintf(p, sizeof p, "%s%s/app", asked, dir);
+            pid_t child = 0;
+            char *av[] = {p, "none", 0};
+            int s = posix_spawn(&child, p, 0, 0, av, environ), st = 0;
+            if (!s) waitpid(child, &st, 0);
+            SAY("posix_spawn(app)=%d status=%d", s, st);
+            return 0;
+        }
+        snprintf(p, sizeof p, "%s%s/sub", asked, dir);
+        if (strstr(c, "-plain-")) { DO(int, k, chdir(p)); SAY("chdir=%d errno=%d", k, k_e); must(!k); strcpy(p, "libsib.dylib"); }
+        else strcat(p, "/libsib.dylib");
+        library(p);
+    } else if (!strncmp(c, "foldergone-", 11)) {  // enters an empty folder, its own or the host's, and removes it; then a plain library name
+        snprintf(p, sizeof p, "%s/%s", home, c + 11);
+        if (!strcmp(c + 11, "made")) { DO(int, m, mkdir(p, 0755)); SAY("mkdir=%d errno=%d", m, m_e); must(!m); }
+        DO(int, k, chdir(p)); SAY("chdir=%d errno=%d", k, k_e); must(!k);
+        DO(int, u, unlinkat(AT_FDCWD, p, AT_REMOVEDIR)); SAY("unlinkat(folder)=%d errno=%d", u, u_e); must(!u);
+        char b[PATH_MAX];
+        DO(char *, g, getcwd(b, sizeof b)); SAY("getcwd=%s errno=%d", g ? "ok" : "NULL", g_e);
+        library("libsib.dylib");
     } else if (!strcmp(c, "none")) return 0;
     else if (!strcmp(c, "list")) list();
     else if (!strcmp(c, "library")) {
