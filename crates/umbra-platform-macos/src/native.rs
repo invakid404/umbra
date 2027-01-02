@@ -5508,8 +5508,8 @@ impl MacosTraceBackend {
         ))]
         let image = if std::env::var("UMBRA_GROUP_PHASE").as_deref() == Ok("setup-conflict") {
             group_receipt(pid, child.task.2, self.deadline)?;
-            // The executable is a file, so resolving a path below it must fail.
-            image.join("not-a-directory")
+            let path = image.join("not-a-directory"); // below a file, so resolving it must fail
+            cache::Launch { path, ..image }
         } else {
             image
         };

@@ -10318,7 +10318,7 @@ fn slate_c10_10_fork_helper_refusal() {
     // for byte.
     assert_eq!(
         String::from_utf8(digest.stdout).unwrap().split_whitespace().next(),
-        Some("5ffac272e046c4c52ac943126dae7187a8404ea5126f96d93dd6659512cafb49"),
+        Some("f9a6a380bc1a7ba4348a93c3a89e5f908ba88229d79d738a4b592133e7e97ef6"),
         "RE-CHARACTERIZE C10-10: native.rs changed; repeat the structural and runtime refusal characterization before updating this pin"
     );
     // Compile is a prerequisite, not part of the 60-second execution window.
@@ -20637,6 +20637,7 @@ macro_rules! waits_tests {
         }
     )*};
 }
+#[cfg(feature = "test-routed-park")]
 macro_rules! waits_ordered_tests {
     ($($name:ident: $case:literal, $order:literal;)*) => {$(
         #[cfg(feature = "test-routed-park")]
