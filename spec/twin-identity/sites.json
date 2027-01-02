@@ -224,6 +224,7 @@
       ],
       "crates/umbra-supervisor/src/events.rs": [
         "dispatch_script_lookup",
+        "entered_folder",
         "plain_library",
         "script_view"
       ]

@@ -122,9 +122,9 @@ Each other configuration removes one safeguard:
 - A question that begins between an exec in the kernel and its stop. Umbra then answers for the new program (`runs`).
 - A storage lookup that never returns, see the assumption.
 - How the loader's calls are found, and a library name that begins at an open folder.
-- A library name without a full path in a routed run. Such a name with a folder in it ends the run. A plain name is looked up in the run's working folder, and the model has only the answer about the full name.
+- A library name without a full path in a routed run. A relative name that contains a slash ends the run. A plain name is looked up in the run's working folder, which Umbra finds by identity. The model has only the answer about the full name.
 - A name that leads to a device, a pipe or a socket. An unchanged one is left to the loader.
 - Mounted runs. Their programs are told the twin's path.
 - A library name that leads to no file. The loader refuses it by itself.
-- The steps by which the loader follows a link. The model has one look at a library. Umbra stops at each `stat` and `open` of the loader.
+- The steps by which the loader follows a link. The model has one look at a library. Umbra stops at each `stat` and `open` of the loader that its search finds.
 - A launch and a question go on by themselves; no other fairness is assumed.

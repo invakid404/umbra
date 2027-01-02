@@ -2086,8 +2086,9 @@ search covers:
 - If the loader has no such call at all, the launch ends by name.
 
 The loader looks for a plain name, such as `lib.dylib`, in the working folder first. In
-a routed run only the supervisor knows that folder. It looks the name up there, and if
-the run has not changed the file, it puts the full name into the loader's call. The
+a routed run only the supervisor knows that folder. It finds the folder by its identity,
+so a folder that was moved is found under its new name. It looks the library up there, and
+if the run has not changed the file, it puts the full name into the loader's call. The
 loader then finds the host's file, or finds none and goes on with the program's own
 search path.
 
@@ -2100,11 +2101,13 @@ These cases end the run by name, with the path and the reason:
 
 - a library that the run changed or added, or has a folder in the place of;
 - a library name that the run made lead to a device, a pipe or a socket of the host;
-- in a routed run, a library name that begins at the working folder, such as
+- in a routed run, a relative library name that contains a slash, such as
   `./lib.dylib`. The kernel's working folder is `/` there, so the loader would miss the
   file and take one with the same last name beside the program;
 - in a routed run, a library's plain name, such as `lib.dylib`, if the run added,
-  changed or removed that file in its working folder, or if Umbra cannot tell;
+  changed or removed that file in its working folder, or if Umbra cannot tell. The
+  message says which. It also ends if Umbra does not know the folder, for example
+  because it was removed, or if the full name is too long;
 - an answer of the run about a file that comes after 10 seconds. The platform checks
   this when the supervisor calls it again. The supervisor looks the file up in the
   same call, so this limit does not end a storage request that is still outstanding.
