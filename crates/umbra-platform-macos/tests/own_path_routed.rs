@@ -586,23 +586,51 @@ fn own_path_routed_library_plain_name_in_new_folder() {
     out.has("library answers sib library of the host from ");
 }
 
+/// The folder that the program entered was moved, and another one has its name now.
+#[test]
+fn own_path_routed_library_plain_name_in_moved_folder() {
+    if own::skipped() {
+        return;
+    }
+    own::moved_folder(ROUTED);
+}
+
+/// The program entered the folder by its name on the data volume, and the run changes the
+/// file under its usual name.
+#[test]
+fn own_path_routed_library_plain_name_on_data_volume() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "lib-same-cwddata");
+    out.exits(0);
+    out.has("library answers sib library of the host from ");
+    let out = own::in_run(ROUTED, "lib-changed-cwddata");
+    out.has("chdir=0");
+    out.lacks("dlopen(");
+    out.refused(&format!(
+        "cannot load library {}: the run changed it",
+        own::workspace_path("libsib.dylib")
+    ));
+}
+
 /// The run added, changed or removed the file that the plain name leads to.
 #[test]
 fn own_path_routed_library_plain_name_changed_is_named() {
     if own::skipped() {
         return;
     }
-    for (case, file) in [
-        ("lib-added-leaf", "resources/libsib.dylib"),
-        ("lib-changed-leafbelow", "sub/libsib.dylib"),
-        ("lib-changed-cwd", "libsib.dylib"),
-        ("lib-gone-leafbelow", "sub/libsib.dylib"),
+    for (case, file, how) in [
+        ("lib-added-leaf", "resources/libsib.dylib", "added"),
+        ("lib-changed-leafbelow", "sub/libsib.dylib", "changed"),
+        ("lib-changed-cwd", "libsib.dylib", "changed"),
+        ("lib-gone-leafbelow", "sub/libsib.dylib", "removed"),
     ] {
         let out = own::in_run(ROUTED, case);
         out.has("chdir=0");
         out.lacks("dlopen(");
         out.refused(&format!(
-            "relative library path libsib.dylib: Umbra cannot yet tell which folder of the run it starts from; the run changed {}",
+            "cannot load library {}: the run {how} it",
             own::workspace_path(file)
         ));
     }

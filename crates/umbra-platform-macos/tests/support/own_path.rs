@@ -2,6 +2,7 @@
 // natively and under Umbra, and prints each answer. `experiments/fixtures/umbra-own-path.sh`
 // builds the installs.
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
@@ -322,6 +323,32 @@ pub fn parity_in(place: &Place, program: &str, args: &[&str], keep: fn(&str) -> 
     ours
 }
 
+#[derive(PartialEq)]
+enum Kept {
+    Folder,
+    File(Vec<u8>),
+    Link(PathBuf),
+    Other,
+}
+/// Everything below a folder. A name that is not there is not in the list.
+fn contents(folder: &Path, all: &mut BTreeMap<PathBuf, Kept>) {
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = fs::symlink_metadata(&path).unwrap().file_type();
+        let kept = if kind.is_dir() {
+            contents(&path, all);
+            Kept::Folder
+        } else if kind.is_symlink() {
+            Kept::Link(fs::read_link(&path).unwrap())
+        } else if kind.is_file() {
+            Kept::File(fs::read(&path).unwrap())
+        } else {
+            Kept::Other
+        };
+        all.insert(path, kept);
+    }
+}
+
 /// Run a case that changes the run's view of the install inside the workspace.
 /// The host's files must stay as they were. Cases about what the run sees of a file name
 /// its folder, so that they do not depend on the program's own path.
@@ -331,17 +358,18 @@ pub fn in_run(routed: bool, case: &str) -> Out {
 pub fn in_run_at(place: &Place, case: &str) -> Out {
     let ws = installs().join("ws");
     let files = || {
-        let mut all: Vec<_> = fs::read_dir(ws.join("pkg"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        all.push(ws.join("pkg/resources/data.txt"));
-        all.sort();
-        all.into_iter()
-            .map(|p| (fs::read(&p).unwrap_or_default(), p))
-            .collect::<Vec<_>>()
+        let mut all = BTreeMap::new();
+        contents(&ws, &mut all);
+        contents(&installs().join("link"), &mut all);
+        all
     };
     let before = files();
+    for name in ["ws/pkg/sub/libsib.dylib", "ws/pkg/resources/data.txt"] {
+        ready(
+            matches!(before.get(&installs().join(name)), Some(Kept::File(_))),
+            name,
+        );
+    }
     let folder = ws.join("pkg");
     let mut args = vec![case, folder.to_str().unwrap()];
     if ["lib-", "start-", "runnew", "runsib"]
@@ -423,7 +451,8 @@ impl Waiting {
         found
     }
     pub fn release(mut self) -> Out {
-        self.child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        // A program that has ended takes no line. Its output says why.
+        let sent = self.child.stdin.take().unwrap().write_all(b"go\n");
         let (mut stdout, mut stderr) = (vec![], vec![]);
         self.out.read_to_end(&mut stdout).unwrap();
         self.child
@@ -432,7 +461,12 @@ impl Waiting {
             .unwrap()
             .read_to_end(&mut stderr)
             .unwrap();
-        Out::new(self.child.wait().unwrap(), &stdout, &stderr)
+        let out = Out::new(self.child.wait().unwrap(), &stdout, &stderr);
+        ready(
+            sent.is_ok(),
+            &format!("the program took its line: {}{}", self.up, out.both()),
+        );
+        out
     }
 }
 
@@ -494,6 +528,55 @@ pub fn outside(routed: bool, change: fn(&Path)) -> Out {
     );
     out.exits(0);
     println!("routed: outside change is as native");
+    out
+}
+
+/// The program enters a folder. Then something outside the run moves that folder's parent
+/// and puts another one in its place, with another library of the same name. The program
+/// then loads that name. The line it waits for is sent only after the change. The same is
+/// done to a native run.
+#[allow(dead_code)]
+pub fn moved_folder(routed: bool) -> Out {
+    let place = Place::new(routed);
+    let library = |name: &str, folder: &Path| {
+        fs::create_dir_all(folder).unwrap();
+        fs::copy(
+            installs().join("ws/pkg").join(name),
+            folder.join("libsib.dylib"),
+        )
+        .unwrap();
+    };
+    let held = |name: &str| {
+        let app = copied(&place, name);
+        library("sub/libsib.dylib", &app.with_file_name("old/leaf"));
+        app
+    };
+    let change = |app: &Path| {
+        fs::rename(app.with_file_name("old"), app.with_file_name("new")).unwrap();
+        library("libalt.dylib", &app.with_file_name("old/leaf"));
+    };
+    let (theirs, ours) = (held("native"), held("in_run"));
+    let native = Waiting::start(place.plain(&theirs), "leafwait");
+    change(&theirs);
+    let native = native.release();
+    native.has("library answers sub library of the host from ");
+    let run = Waiting::supervised(&place, &ours, "leafwait");
+    assert!(run.up.contains("chdir=0"), "{}", run.up);
+    change(&ours);
+    let out = run.release();
+    let pick = |o: &Out, dir: &str| {
+        o.answers()
+            .into_iter()
+            .map(|l| l.replace(dir, "/folder/"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        pick(&out, "/in_run/"),
+        pick(&native, "/native/"),
+        "{}",
+        out.both()
+    );
+    out.exits(0);
     out
 }
 

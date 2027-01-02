@@ -370,6 +370,13 @@ int main(int argc, char **argv) {
         char line[64];
         if (!fgets(line, sizeof line, stdin)) return 9;
         questions();
+    } else if (!strcmp(c, "leafwait")) {  // enters a folder; that folder is moved outside and another put in its place; then a plain library name
+        snprintf(p, sizeof p, "%s/old/leaf", home);
+        DO(int, k, chdir(p));
+        printf("up pid=%d chdir=%d errno=%d\n", getpid(), k, k_e); fflush(stdout);
+        char line[64];
+        if (k || !fgets(line, sizeof line, stdin)) return 9;
+        library("libsib.dylib");
     } else if (!strcmp(c, "none")) return 0;
     else if (!strcmp(c, "list")) list();
     else if (!strcmp(c, "library")) {
@@ -498,7 +505,10 @@ int main(int argc, char **argv) {
         // "dots" and "data" are names that begin with a system folder and lead to the same file.
         const char *before = !strcmp(form, "dots") ? "/usr/lib/../.." : !strcmp(form, "data") ? "/System/Volumes/Data" : "";
         snprintf(p, sizeof p, "%s%s/%s", before, !strcmp(form, "loader") ? "@loader_path" : !strcmp(form, "rpath") ? "@rpath" : !strcmp(form, "full") || *before ? dir : "@executable_path", file);
-        if (!strcmp(form, "cwd")) { DO(int, k, chdir(dir)); SAY("chdir=%d errno=%d", k, k_e); strcpy(p, file); }
+        if (!strcmp(form, "cwd") || !strcmp(form, "cwddata")) {  // "cwddata": the folder by its name on the data volume
+            snprintf(p, sizeof p, "%s%s", form[3] ? "/System/Volumes/Data" : "", dir);
+            DO(int, k, chdir(p)); SAY("chdir=%d errno=%d", k, k_e); strcpy(p, file);
+        }
         if (!strncmp(form, "leaf", 4)) {  // a name without a folder; "sub" has such a file, "resources" and a new folder do not
             snprintf(p, sizeof p, "%s/%s", dir, !strcmp(form, "leafbelow") ? "sub" : !strcmp(form, "leafmade") ? "made" : "resources");
             if (!strcmp(form, "leafmade")) { DO(int, m, mkdir(p, 0755)); SAY("mkdir(made)=%d errno=%d", m, m_e); must(!m); }

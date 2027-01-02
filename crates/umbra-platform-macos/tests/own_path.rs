@@ -726,4 +726,8 @@ fn own_path_library_from_working_folder() {
     let out = own::in_run(ROUTED, "loader-cwd");
     out.has("unchanged library opens=1");
     out.lacks("the other library opens");
+    out.refused(&format!(
+        "{}: the run changed it",
+        own::workspace_path("libsib.dylib")
+    ));
 }
