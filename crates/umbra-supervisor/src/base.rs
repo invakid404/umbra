@@ -374,13 +374,13 @@ pub(crate) fn plain_library(library: &BytePath, folder: &BytePath) -> Result<Byt
 }
 
 /// What the run's view of a library means for the loader: an unchanged name, also a
-/// missing one, is the host's.
+/// missing one, is the host's. One that the run removed is missing, and the platform tells
+/// the loader so.
 pub(crate) fn plain_library_view(full: &BytePath, view: Result<ScriptView>) -> Result<ScriptView> {
     let host = Path::new(std::ffi::OsStr::from_bytes(full.as_bytes()));
     let reason = match view {
-        Ok(view @ (ScriptView::Base | ScriptView::NotAFile)) => return Ok(view),
+        Ok(view @ (ScriptView::Base | ScriptView::NotAFile | ScriptView::Removed)) => return Ok(view),
         Ok(ScriptView::Unverified) => "Umbra cannot tell whether the run still has the host's file, so it does not use that one".into(),
-        Ok(ScriptView::Removed) => "the run removed it".into(),
         Ok(ScriptView::Modified | ScriptView::ShadowNonScript) => {
             let how = if fs::symlink_metadata(host).is_ok() { "changed" } else { "added" };
             format!("the run {how} it, and Umbra cannot yet give the loader the run's copy")
@@ -756,7 +756,7 @@ mod tests {
         fs::write(&there, b"host").unwrap();
         let there = name(there.as_os_str().as_bytes());
         let absent = name(scratch.path().join("absent").as_os_str().as_bytes());
-        for view in [ScriptView::Base, ScriptView::NotAFile] {
+        for view in [ScriptView::Base, ScriptView::NotAFile, ScriptView::Removed] {
             assert_eq!(plain_library_view(&there, Ok(view)), Ok(view));
         }
         let failed = error(ErrorKind::Io, "lookup", "no answer");
@@ -773,7 +773,6 @@ mod tests {
                 Ok(ScriptView::ShadowNonScript),
                 "the run added it, ",
             ),
-            (&there, Ok(ScriptView::Removed), "the run removed it"),
             (
                 &there,
                 Ok(ScriptView::Unverified),

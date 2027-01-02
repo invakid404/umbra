@@ -968,7 +968,8 @@ impl Supervisor {
 
     /// The loader of a routed run looks for a library in the working folder, which the
     /// kernel does not know. An unchanged answer puts the full name into the stopped call.
-    /// That is done for a missing file too: the kernel would look for it in `/`.
+    /// That is done for a missing file too: the kernel would look for it in `/`. A file that
+    /// the run removed keeps its plain name: the platform answers that it is missing.
     fn plain_library(
         &mut self,
         task: TaskId,
@@ -981,6 +982,9 @@ impl Supervisor {
         let full = crate::base::plain_library(library, &folder)?;
         let view = self.script_view(task, &full);
         let view = crate::base::plain_library_view(&full, view)?;
+        if view == umbra_core::ScriptView::Removed {
+            return Ok(view);
+        }
         let mut registers = self.platform.control.registers(thread)?;
         let stat = FsOp::Stat {
             dir: umbra_core::DirRef::Cwd,
