@@ -1809,11 +1809,11 @@ jobs:
             own_path_routed_library_plain_name_in_working_folder own_path_routed_library_plain_name_in_new_folder \
             own_path_routed_library_plain_name_in_moved_folder own_path_routed_library_plain_name_on_data_volume \
             own_path_routed_library_plain_name_removed own_path_routed_library_plain_name_folder_removed \
-            own_path_routed_library_two_names own_path_routed_library_two_names_made_again \
+            own_path_routed_library_two_names own_path_routed_library_two_names_made_again own_path_routed_replaced_in_run \
             own_path_routed_library_plain_name_changed_is_named; do
             grep -Fx "test $name ... ok" "$log"
           done
-          grep -F 'test result: ok. 55 passed; 0 failed; 0 ignored' "$log"
+          grep -F 'test result: ok. 56 passed; 0 failed; 0 ignored' "$log"
           # Orders that only a build for this test can force. It has a target folder of its own: the normal
           # platform stays as built, and target/debug/build keeps one interposer.
           test "$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')" -ge 5242880
