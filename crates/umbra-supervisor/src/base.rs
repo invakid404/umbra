@@ -880,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_under_another_name_is_refused() {
+    fn another_name_tells_a_change_or_ends_the_run() {
         let name = |t: &str| BytePath::new(t.as_bytes().to_vec()).unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let there = scratch.path().join("there");
@@ -925,17 +925,16 @@ mod tests {
         }
         let failed = error(ErrorKind::Io, "lookup", "no answer");
         let looked = format!("Umbra could not look it up in the run: {failed}");
-        for (view, other, seen, what) in [
-            (
-                Base,
-                &there,
-                Ok(Unverified),
-                "Umbra cannot tell whether the run changed it",
-            ),
-            (Base, &there, Err(failed), looked.as_str()),
-        ] {
-            let end = other_view(&asked, view, other, seen).unwrap_err().context;
-            assert_eq!(end, text(what, other));
+        let unknown = "Umbra cannot tell whether the run changed it";
+        // A change that is known under one name does not make up for another name's answer.
+        for view in [Base, Modified] {
+            for (seen, what) in [
+                (Ok(Unverified), unknown),
+                (Err(failed.clone()), looked.as_str()),
+            ] {
+                let end = other_view(&asked, view, &there, seen).unwrap_err().context;
+                assert_eq!(end, text(what, &there));
+            }
         }
     }
 
