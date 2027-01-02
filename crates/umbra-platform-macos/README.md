@@ -2143,6 +2143,11 @@ Differences from a run without Umbra:
 - After the run has removed a program's file, `access` of its old name can still
   succeed (#695). In a routed run, making a new file under that name can end the
   run (#696).
+- If the run replaces a link by a folder of its own, a library name that goes
+  through it and then up with `..` is still followed through the host's link. So an
+  unchanged library in the folder above is missed, and the host's file beside the
+  link's target is loaded. A library that the run added there ends the run by name.
+  An ordinary `open` of such a name reads the right file.
 - `proc_pidpath` with a bad buffer fails with `EFAULT` after the original is
   removed. Without Umbra it fails with `ENOENT`.
 - Each `proc_pidpath` call about a program under Umbra takes two stops.
@@ -2465,8 +2470,12 @@ selects another folder of Umbra binaries. The same steps run
 folder `target/own-path-order`. In such a build
 `UMBRA_OWN_PATH_ORDER` forces an order that a program cannot bring about: a
 rename between the two looks at the original, an answer of the run that comes
-late, a loader without the usual calls, a loader without any known call, and a
-question during an exec. In `tests/sandbox_launch.rs` the tests that begin with
+late, a loader without the usual calls, a loader without any known call, a
+question during an exec, and a process that ends right after the kernel answered
+a question about it. The tests whose names end in `own_call_goes_on` and
+`ended_first` use a program that makes the call itself. It counts the instructions
+after the call, because a call of the system library does not show a missed one. In
+`tests/sandbox_launch.rs` the tests that begin with
 `a_mounted_` hold the behavior of mounted runs. They use the launch policy of such a
 run and mount nothing.
 
