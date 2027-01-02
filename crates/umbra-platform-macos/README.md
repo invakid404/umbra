@@ -2090,7 +2090,7 @@ does not say which folder it is, the run ends by name. The second and third case
 were tested on this host's loader with the first one switched off, and not with
 another loader.
 
-These cases end the run by name, with the full path and the reason:
+These cases end the run by name, with the path and the reason:
 
 - a library that the run changed or added, or has a folder in the place of;
 - a library name that the run made lead to a device, a pipe or a socket of the host;
