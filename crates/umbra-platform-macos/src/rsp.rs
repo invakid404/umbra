@@ -271,7 +271,11 @@ enum Interrupt {
 }
 
 #[cfg(feature = "test-park-order")]
-thread_local! {pub(crate) static HOLD_EXIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};}
+thread_local! {
+    pub(crate) static HOLD_EXIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    /// Asked at a stop for `SIGCHLD` that can be read: whether it stays unread for now.
+    pub(crate) static HOLD_STOP: std::cell::Cell<Option<fn() -> bool>> = const {std::cell::Cell::new(None)};
+}
 impl Rsp {
     fn managed_cutoff(&self) -> Result<Option<u64>> {
         self.ownership
@@ -905,6 +909,12 @@ impl Rsp {
                     if self.buffer.len() >= end + 3 {
                         #[cfg(feature = "test-park-order")]
                         if HOLD_EXIT.get() && matches!(self.buffer[start + 1], b'W' | b'X') {
+                            return Ok(None);
+                        }
+                        #[cfg(feature = "test-park-order")]
+                        if self.buffer[start + 1..end].starts_with(b"T14")
+                            && HOLD_STOP.get().is_some_and(|holds| holds())
+                        {
                             return Ok(None);
                         }
                         if exit_only && !matches!(self.buffer[start + 1], b'W' | b'X') {

@@ -20014,6 +20014,11 @@ fn assert_read_first(log: &str, order: Option<&str>) {
     };
     let mark = format!("routed: check point {first} read first");
     assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    // The parent's stop had arrived and was held until the child's end was handled.
+    let held = log
+        .matches("routed: check point signal waits for the child's end")
+        .count();
+    assert_eq!(held, usize::from(order == Some("child_first")));
 }
 
 /// `park_pair`, and the platform reads the child's end or the parent's signal stop first.
@@ -20338,6 +20343,13 @@ fn waits_ordered(case: &str, order: Option<&str>, checked: Option<&str>) {
     if let Some(point) = checked {
         let mark = format!("routed: check point {point}");
         assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+    }
+    if case == "sent_while_ready" {
+        // The stop for the child's signal was read before the second signal counted as taken.
+        let (before, _) = log
+            .split_once("routed: check point signal taken before the look")
+            .unwrap();
+        assert!(before.contains(" read first\n"), "the first signal");
     }
     // Each owed call has its own notice, once. The `sigwait` for another signal met its check point.
     let notices = |text: &str| log.lines().filter(|l| l.contains(text)).count();

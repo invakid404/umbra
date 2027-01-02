@@ -1018,7 +1018,7 @@ int main(int argc, char **v) {
         CHECK(!sigaction(SIGCHLD, &action, NULL));
     }
     if (needs_ack || !strcmp(mode, "interrupt") || blocked) {
-        if (needs_ack && !strcmp(v[1], "native")) native_owner = pthread_mach_thread_np(pthread_self());
+        if (!blocked && !strcmp(v[1], "native")) native_owner = pthread_mach_thread_np(pthread_self());
         sigset_t mask;
         sigemptyset(&mask);
         sigaddset(&mask, SIGCHLD);

@@ -6679,8 +6679,11 @@ pub(super) mod waits {
     /// already there to read. So the wake's interrupt comes after that stop, and is still
     /// open at the next resume. No other report of child 2 is read before.
     pub(crate) fn report_first(sessions: &mut [Session]) -> Result<bool> {
-        if stop_waits(sessions) {
-            return Ok(true);
+        if ordered("child_first") {
+            let child = sessions.get(1);
+            let child = child.and_then(|c| Some((c.id.0.native_id as i32, c.birth?)));
+            *CHILD_ENDS.lock().unwrap() = child;
+            rsp::HOLD_STOP.set(Some(stop_waits));
         }
         let first = report_now(sessions);
         if first {
@@ -6752,8 +6755,11 @@ pub(super) mod waits {
     }
     /// Whether the kernel shows the end of this child to its parent.
     fn over(child: &Session) -> bool {
-        matches!(lookup(child.id.0.native_id as i32),
-            Lookup::Found { status: SZOMB, start, .. } if Some(start) == child.birth)
+        ended_at(child.id.0.native_id as i32, child.birth)
+    }
+    fn ended_at(pid: i32, birth: Option<(u64, u64)>) -> bool {
+        matches!(lookup(pid),
+            Lookup::Found { status: SZOMB, start, .. } if Some(start) == birth)
     }
     /// The same case: a signal that every thread blocks wakes the first thread, just before
     /// this platform runs it for its wait's answer.
@@ -7309,7 +7315,8 @@ pub(super) mod waits {
         // `report_at_entry` reads the one of `one_wait_sigwait`.
         i == 1
             && (selected() && (polls || first || test("one_wait_sigwait"))
-                || ordered("signal_first") && !STOPPED.load(SeqCst))
+                || ordered("signal_first") && !STOPPED.load(SeqCst)
+                || ordered("child_first") && !WAITS.load(SeqCst))
     }
     /// The order that the test wants for the two reports of one end: the child's end and the
     /// parent's stop for `SIGCHLD`. Without a name here either can be read first.
@@ -7317,14 +7324,23 @@ pub(super) mod waits {
         (selected() || fixture::selected())
             && std::env::var("UMBRA_PARK_ORDER").as_deref() == Ok(first)
     }
-    /// `child_first`: the parent has taken the signal, and its stop stays unread until the
-    /// child's end is read.
-    fn stop_waits(sessions: &[Session]) -> bool {
-        ordered("child_first")
-            && sessions.len() > 1
-            && !sessions[1].done
-            && taken(sessions[0].id.0.native_id as i32) == Some(libc::SIGCHLD)
+    /// `child_first`: a stop of the parent for `SIGCHLD` has arrived. It stays unread until the
+    /// child's end is handled, and that end is not read before. A stop from before the child
+    /// ended is for another signal, so it is read at once.
+    fn stop_waits() -> bool {
+        let child = *CHILD_ENDS.lock().unwrap();
+        if REPORTED_END.load(SeqCst)
+            || !child.is_some_and(|(pid, birth)| ended_at(pid, Some(birth)))
+        {
+            return false;
+        }
+        if !WAITS.swap(true, SeqCst) {
+            eprintln!("routed: check point signal waits for the child's end");
+        }
+        true
     }
+    static CHILD_ENDS: std::sync::Mutex<Option<(i32, (u64, u64))>> = std::sync::Mutex::new(None);
+    static WAITS: AtomicBool = AtomicBool::new(false);
     /// The platform has read a stop of the program for `SIGCHLD`.
     static STOPPED: AtomicBool = AtomicBool::new(false);
     /// At a question about the program's `SIGCHLD` action. The kernel's record shows whether
@@ -7336,7 +7352,7 @@ pub(super) mod waits {
         {
             return;
         }
-        if ordered("child_first") || ordered("signal_first") {
+        if ordered("child_first") || ordered("signal_first") || test("sent_while_ready") {
             let first = if REPORTED_END.load(SeqCst) {
                 "child's end"
             } else {
@@ -7471,15 +7487,21 @@ pub(super) mod waits {
                 Ok("last_call" | "worker_close" | "worker_close_blocked")
             )
             || nested && taken(pid) == Some(libc::SIGCHLD)
-            || HELD.swap(true, SeqCst)
+            || HELD.load(SeqCst)
         {
             return Ok(());
+        }
+        // The handler sends the second signal only once the word below is set. Until the stop
+        // for the first one is read, a signal that is taken is that first one.
+        let second = nested && STOPPED.load(SeqCst);
+        if second || !nested {
+            HELD.store(true, SeqCst);
         }
         if !nested && STOPPED.load(SeqCst) {
             eprintln!("routed: check point signal taken before the look, and its stop was read");
             return Ok(());
         }
-        if nested {
+        if second {
             assert_eq!(s.task.copy_pages(PAGE, &1i32.to_le_bytes()), (4, 0));
         }
         let limit = Instant::now() + LIMIT;
@@ -7489,7 +7511,9 @@ pub(super) mod waits {
             }
             std::thread::yield_now();
         }
-        eprintln!("routed: check point signal taken before the look");
+        if second || !nested {
+            eprintln!("routed: check point signal taken before the look");
+        }
         Ok(())
     }
 
