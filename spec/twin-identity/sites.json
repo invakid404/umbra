@@ -5,6 +5,7 @@
     "crates/umbra-platform-macos/src/cache.rs",
     "crates/umbra-platform-macos/src/native.rs",
     "crates/umbra-platform-macos/src/native/script.rs",
+    "crates/umbra-supervisor/src/base.rs",
     "crates/umbra-supervisor/src/events.rs"
   ],
   "observable": [],

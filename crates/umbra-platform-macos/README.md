@@ -2099,7 +2099,9 @@ seen under the other. For a library, a program to start and a program's own file
 supervisor therefore asks about both names. It compares the entries and not the text:
 `/usr` and `/System/Volumes/Data/usr` are two folders. A file that the run removed under
 one of the names, and did not change under the other, is missing under both. If the run
-has a file of its own under the other name, the run ends by name.
+has a file of its own under the other name, a library or a program to start ends the run
+by name. A running program that asks for its own path still gets that path, as it does
+without Umbra, because the answer does not depend on the file's bytes.
 
 A name that begins at an open folder is looked up in that folder. If the system
 does not say which folder it is, the run ends by name. The second and third cases
@@ -2824,7 +2826,8 @@ an exact repeat followed by the register reply. The `--lib` controls check
 admission, thread replies, resume bytes and ordinary-child collection. The
 fixture driver sets `UMBRA_PARK_HELPER` and `UMBRA_PARK_TEST` internally. Some cases
 also set `UMBRA_PARK_ORDER`, for the order in which the platform reads a child's end and
-the parent's stop for its `SIGCHLD`: `child_first` or `signal_first`.
+the parent's stop for its `SIGCHLD`: `child_first` or `signal_first`. For `child_first`
+the stop waits unread until the child's end is handled.
 `UMBRA_PARK_CACHE` optionally selects a private test cache root. Leave these
 unset for ordinary runs. Production builds omit the test hooks.
 

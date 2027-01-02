@@ -364,9 +364,12 @@ The data volume shows most files of the host a second time, and the run keeps it
 by name. If the run did not change the name it is asked about, or removed it, the
 supervisor also asks about the file's names on the other side, for each link on the way
 too. Two names belong together if they lead to one entry of the host. A file that was
-removed under one of them, and not changed under the other, is missing. A file of the run
-under the other name ends the run, and so does a change that cannot be ruled out. A
-mounted run is asked about one name, as before.
+removed under one of them, and not changed under the other, is missing. If the run has a
+file of its own under the other name, the supervisor replies that the file is changed. The
+platform then refuses to load or start it, and the message names both names, but it still
+tells a running program its own path. For a library's plain name the supervisor refuses by
+itself. A change that cannot be ruled out ends the run. A mounted run is asked about one
+name, as before.
 
 `Supervisor::launch_prepared` takes ownership of the stopped tree.
 `run`/`step`/`handle_event` maintain process, thread and exec-generation
