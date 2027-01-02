@@ -852,9 +852,9 @@ impl Rsp {
         if self.buffer.is_empty()
             && !self.ready(libc::POLLIN, self.limit(Duration::from_secs(2)), false)?
         {
-            return Err(error("fork: quiesce", "no readable stop"));
+            return Err(error("stop", "no readable stop"));
         }
-        eprintln!("fork: server readable before interrupt");
+        eprintln!("stop: server readable before interrupt");
         Ok(())
     }
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<String>> {

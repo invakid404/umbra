@@ -330,58 +330,67 @@ pub(crate) fn special_view(name: &BytePath, ended: &UmbraError) -> Option<Script
     })
 }
 
-/// The end of a routed run at a library name that has no full path.
-fn plain_library_refusal(library: &BytePath, reason: std::fmt::Arguments<'_>) -> UmbraError {
+/// The end of a routed run at a library's plain name.
+fn library_refusal(context: String) -> UmbraError {
     error(
         ErrorKind::UnsupportedCapability,
         "supervisor.library",
-        format!(
-            "relative library path {}: Umbra cannot yet tell which folder of the run it starts from{reason}",
-            library.as_bytes().escape_ascii()
-        ),
+        context,
     )
 }
 
+/// Umbra does not know the folder that the loader looks in.
+pub(crate) fn unknown_library_folder(library: &BytePath, cause: &str) -> UmbraError {
+    library_refusal(format!(
+        "relative library path {}: Umbra cannot yet tell which folder of the run it starts from: {cause}",
+        library.as_bytes().escape_ascii()
+    ))
+}
+
 /// The full name of a library that the loader looks for in the run's working folder.
-/// `folder` is `None` if Umbra does not know that folder.
-pub(crate) fn plain_library(library: &BytePath, folder: Option<&BytePath>) -> Result<BytePath> {
-    let Some(folder) = folder.filter(|f| f.is_absolute() && !library.as_bytes().contains(&b'/'))
-    else {
-        return Err(plain_library_refusal(library, format_args!("")));
-    };
+pub(crate) fn plain_library(library: &BytePath, folder: &BytePath) -> Result<BytePath> {
+    if !folder.is_absolute() || library.as_bytes().contains(&b'/') {
+        return Err(unknown_library_folder(library, "no full name"));
+    }
     let mut full = folder.as_bytes().to_vec();
     if full.last() != Some(&b'/') {
         full.push(b'/');
     }
     full.extend(library.as_bytes());
+    // The data volume shows the same files under its own name, which the run's view does
+    // not know. The platform does the same for a full name.
+    if let Some(rest) = full.strip_prefix(b"/System/Volumes/Data/") {
+        full = [b"/", rest].concat();
+    }
     // The kernel takes no longer name. It would report the file as missing, and the loader
     // could then take another one.
     if full.len() >= 1024 {
-        return Err(plain_library_refusal(
-            library,
-            format_args!("; its full name there is too long"),
-        ));
+        return Err(library_refusal(format!(
+            "cannot load library {}: its full name is too long",
+            full.escape_ascii()
+        )));
     }
     BytePath::new(full)
 }
 
-/// What the run's view of `full` means for the loader: an unchanged name, also a missing
-/// one, is the host's.
-pub(crate) fn plain_library_view(
-    library: &BytePath,
-    full: &BytePath,
-    view: Result<ScriptView>,
-) -> Result<ScriptView> {
-    let name = full.as_bytes().escape_ascii();
-    Err(match view {
+/// What the run's view of a library means for the loader: an unchanged name, also a
+/// missing one, is the host's.
+pub(crate) fn plain_library_view(full: &BytePath, view: Result<ScriptView>) -> Result<ScriptView> {
+    let host = Path::new(std::ffi::OsStr::from_bytes(full.as_bytes()));
+    let reason = match view {
         Ok(view @ (ScriptView::Base | ScriptView::NotAFile)) => return Ok(view),
-        Ok(ScriptView::Unverified) => plain_library_refusal(
-            library,
-            format_args!("; it cannot tell whether the run still has the host's {name}"),
-        ),
-        Ok(_) => plain_library_refusal(library, format_args!("; the run changed {name}")),
-        Err(e) => plain_library_refusal(library, format_args!("; {e}")),
-    })
+        Ok(ScriptView::Unverified) => "Umbra cannot tell whether the run still has the host's file, so it does not use that one".into(),
+        Ok(ScriptView::Removed) => "the run removed it".into(),
+        Ok(ScriptView::Modified | ScriptView::ShadowNonScript) => {
+            let how = if fs::symlink_metadata(host).is_ok() { "changed" } else { "added" };
+            format!("the run {how} it, and Umbra cannot yet give the loader the run's copy")
+        }
+        Err(e) => format!("Umbra could not look it up in the run: {e}"),
+    };
+    Err(library_refusal(format!(
+        "cannot load library {}: {reason}",
+        full.as_bytes().escape_ascii()
+    )))
 }
 
 fn blob_stat(metadata: &fs::Metadata) -> Result<BlobStat> {
@@ -711,45 +720,73 @@ mod tests {
     }
 
     /// A library name without a folder begins at the run's working folder. Only an answer
-    /// that is the host's goes on.
+    /// that is the host's goes on, and each other one has its own reason.
     #[test]
     fn a_plain_library_name_is_the_hosts_or_is_refused() {
         let name = |t: &[u8]| BytePath::new(t.to_vec()).unwrap();
         let library = name(b"lib.dylib");
-        let start = "relative library path lib.dylib: Umbra cannot yet tell which folder of the run it starts from";
-        for (folder, full) in [("/", "/lib.dylib"), ("/a/b", "/a/b/lib.dylib")] {
-            let joined = plain_library(&library, Some(&name(folder.as_bytes()))).unwrap();
+        for (folder, full) in [
+            ("/", "/lib.dylib"),
+            ("/a/b", "/a/b/lib.dylib"),
+            ("/System/Volumes/Data", "/lib.dylib"),
+            ("/System/Volumes/Data/a/b", "/a/b/lib.dylib"),
+            (
+                "/System/Volumes/Database",
+                "/System/Volumes/Database/lib.dylib",
+            ),
+        ] {
+            let joined = plain_library(&library, &name(folder.as_bytes())).unwrap();
             assert_eq!(joined.as_bytes(), full.as_bytes());
         }
-        // An unknown folder.
-        for folder in [None, Some(name(b"b"))] {
-            let refused = plain_library(&library, folder.as_ref()).unwrap_err();
-            assert_eq!(refused.context, start);
-        }
+        let refused = plain_library(&library, &name(b"b")).unwrap_err();
+        assert!(refused.context.starts_with("relative library path lib.dylib: Umbra cannot yet tell which folder of the run it starts from"), "{refused}");
         let long = name(&[b"/".as_slice(), &[b'a'; 1014]].concat());
-        let refused = plain_library(&library, Some(&long)).unwrap_err();
-        assert!(refused.context.ends_with("too long"), "{refused}");
+        let refused = plain_library(&library, &long).unwrap_err();
+        assert!(
+            refused.context.starts_with("cannot load library /aaa"),
+            "{refused}"
+        );
+        assert!(
+            refused.context.ends_with(": its full name is too long"),
+            "{refused}"
+        );
 
-        let full = name(b"/a/lib.dylib");
+        let scratch = tempfile::tempdir().unwrap();
+        let there = scratch.path().join("there");
+        fs::write(&there, b"host").unwrap();
+        let there = name(there.as_os_str().as_bytes());
+        let absent = name(scratch.path().join("absent").as_os_str().as_bytes());
         for view in [ScriptView::Base, ScriptView::NotAFile] {
-            assert_eq!(plain_library_view(&library, &full, Ok(view)), Ok(view));
+            assert_eq!(plain_library_view(&there, Ok(view)), Ok(view));
         }
         let failed = error(ErrorKind::Io, "lookup", "no answer");
-        for (view, end) in [
-            (Ok(ScriptView::Modified), "; the run changed /a/lib.dylib"),
-            (Ok(ScriptView::Removed), "; the run changed /a/lib.dylib"),
+        let looked = format!("Umbra could not look it up in the run: {failed}");
+        for (full, view, reason) in [
+            (&there, Ok(ScriptView::Modified), "the run changed it, "),
             (
+                &there,
                 Ok(ScriptView::ShadowNonScript),
-                "; the run changed /a/lib.dylib",
+                "the run changed it, ",
             ),
             (
-                Ok(ScriptView::Unverified),
-                "; it cannot tell whether the run still has the host's /a/lib.dylib",
+                &absent,
+                Ok(ScriptView::ShadowNonScript),
+                "the run added it, ",
             ),
-            (Err(failed.clone()), format!("; {failed}").as_str()),
+            (&there, Ok(ScriptView::Removed), "the run removed it"),
+            (
+                &there,
+                Ok(ScriptView::Unverified),
+                "Umbra cannot tell whether ",
+            ),
+            (&there, Err(failed.clone()), looked.as_str()),
         ] {
-            let refused = plain_library_view(&library, &full, view).unwrap_err();
-            assert_eq!(refused.context, format!("{start}{end}"));
+            let refused = plain_library_view(full, view).unwrap_err().context;
+            let start = format!(
+                "cannot load library {}: {reason}",
+                full.as_bytes().escape_ascii()
+            );
+            assert!(refused.starts_with(&start), "{refused}");
         }
     }
 

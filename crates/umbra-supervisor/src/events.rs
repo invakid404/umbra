@@ -975,12 +975,12 @@ impl Supervisor {
         thread: ThreadId,
         library: &umbra_core::BytePath,
     ) -> Result<umbra_core::ScriptView> {
-        let known = self.budget.as_ref().is_some_and(|b| b.routed_chdir)
-            && !self.unverified_cwd.contains(&task);
-        let folder = &self.process(task)?.context.cwd;
-        let full = crate::base::plain_library(library, known.then_some(folder))?;
+        let folder = self
+            .entered_folder(task)
+            .map_err(|cause| crate::base::unknown_library_folder(library, &cause.to_string()))?;
+        let full = crate::base::plain_library(library, &folder)?;
         let view = self.script_view(task, &full);
-        let view = crate::base::plain_library_view(library, &full, view)?;
+        let view = crate::base::plain_library_view(&full, view)?;
         let mut registers = self.platform.control.registers(thread)?;
         let stat = FsOp::Stat {
             dir: umbra_core::DirRef::Cwd,
@@ -996,6 +996,37 @@ impl Supervisor {
         };
         self.apply_rewrite(task, thread, &mut registers, &physical, &stat)?;
         Ok(view)
+    }
+
+    /// The present name of the folder that a process of a routed run entered. It is found by
+    /// identity, as for a relative read: another folder can have the old name by now.
+    fn entered_folder(&mut self, task: TaskId) -> Result<umbra_core::BytePath> {
+        if !self.budget.as_ref().is_some_and(|b| b.routed_chdir) {
+            return Err(ofd_error("not a routed run"));
+        }
+        if self.unverified_cwd.contains(&task) {
+            return Err(ofd_error("unverified working directory"));
+        }
+        let context = self.process(task)?.context.clone();
+        // No program memory is written: the address only asks for the text.
+        let request = umbra_core::RoutedRequest {
+            read_buffer: Some(Ok(umbra_core::IoBuffer {
+                address: 1,
+                length: 4096,
+            })),
+            ..Default::default()
+        };
+        match self.namespace.query_routed_cwd(&context, request)? {
+            ResolvedAction::Emulate(EmulatedResult { memory_writes, .. }) => {
+                let text = memory_writes.into_iter().next().map(|write| write.bytes);
+                let name = text.as_deref().and_then(|t| t.strip_suffix(&[0]));
+                umbra_core::BytePath::new(name.unwrap_or_default())
+            }
+            ResolvedAction::Deny(errno) => {
+                Err(ofd_error("the working folder is gone").with_errno(errno))
+            }
+            _ => Err(ofd_error("unexpected working folder answer")),
+        }
     }
 
     /// Whether the run still has the host's file under a full name.

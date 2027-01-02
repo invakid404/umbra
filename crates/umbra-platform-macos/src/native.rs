@@ -10659,8 +10659,8 @@ fn termination_result(sessions: Vec<String>, unenrolled: Vec<String>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    /// One call in a made-up loader, and none in code without it. A loader without the
-    /// call only loses an early answer, so finding none is no error.
+    /// One call in a made-up loader, and none in code without it. The launch of a program
+    /// whose loader has none ends by name.
     #[test]
     fn the_loader_stat_is_found() {
         let words = |all: &[u32]| all.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
