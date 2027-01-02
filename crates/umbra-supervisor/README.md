@@ -354,9 +354,10 @@ In a routed run the path can also be a library's plain name. The supervisor join
 with the run's working folder and asks about the full name. The namespace gives the
 folder's present name after it has checked the folder's identity, as for a relative read.
 If the full name is unchanged or missing on the host too, the supervisor puts it into the
-stopped call before it replies. Otherwise the run ends, and the message gives the reason:
-the run added, changed or removed the file, the name is too long, the lookup failed, or
-the folder is not known.
+stopped call before it replies. If the run removed the file, it replies so, and the
+platform tells the loader that the file is missing. Otherwise the run ends, and the
+message gives the reason: the run added or changed the file, the name is too long, the
+lookup failed, or the folder is not known.
 
 `Supervisor::launch_prepared` takes ownership of the stopped tree.
 `run`/`step`/`handle_event` maintain process, thread and exec-generation

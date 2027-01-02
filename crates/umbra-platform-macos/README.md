@@ -2090,7 +2090,8 @@ a routed run only the supervisor knows that folder. It finds the folder by its i
 so a folder that was moved is found under its new name. It looks the library up there, and
 if the run has not changed the file, it puts the full name into the loader's call. The
 loader then finds the host's file, or finds none and goes on with the program's own
-search path.
+search path. If the run removed the file, the loader is told that it is missing and goes
+on too.
 
 A name that begins at an open folder is looked up in that folder. If the system
 does not say which folder it is, the run ends by name. The second and third cases
@@ -2104,8 +2105,8 @@ These cases end the run by name, with the path and the reason:
 - in a routed run, a relative library name that contains a slash, such as
   `./lib.dylib`. The kernel's working folder is `/` there, so the loader would miss the
   file and take one with the same last name beside the program;
-- in a routed run, a library's plain name, such as `lib.dylib`, if the run added,
-  changed or removed that file in its working folder, or if Umbra cannot tell. The
+- in a routed run, a library's plain name, such as `lib.dylib`, if the run added
+  or changed that file in its working folder, or if Umbra cannot tell. The
   message says which. It also ends if Umbra does not know the folder, for example
   because it was removed, or if the full name is too long;
 - an answer of the run about a file that comes after 10 seconds. The platform checks
