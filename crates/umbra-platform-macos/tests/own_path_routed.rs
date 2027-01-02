@@ -278,7 +278,7 @@ fn own_path_routed_library_changed_is_named() {
     if own::skipped() {
         return;
     }
-    for form in ["full", "exec", "loader", "rpath", "cwd", "dots", "data"] {
+    for form in ["full", "exec", "loader", "rpath", "dots", "data"] {
         let out = own::in_run(ROUTED, &format!("lib-changed-{form}"));
         out.has("same=1");
         out.lacks("library answers");
@@ -558,6 +558,54 @@ fn own_path_routed_library_plain_name() {
     let out = own::in_run(ROUTED, "lib-same-leaf");
     out.exits(0);
     out.has("library answers sib library of the host from ");
+}
+
+/// The working folder has a library with the plain name, and the program's own folder has
+/// another. The loader looks in the working folder first, and that is the run's folder.
+#[test]
+fn own_path_routed_library_plain_name_in_working_folder() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "lib-same-leafbelow");
+    out.exits(0);
+    out.has(&format!(
+        "library answers sub library of the host from {}",
+        own::workspace_path("sub/libsib.dylib")
+    ));
+}
+
+/// A working folder that only the run has, without such a file.
+#[test]
+fn own_path_routed_library_plain_name_in_new_folder() {
+    if own::skipped() {
+        return;
+    }
+    let out = own::in_run(ROUTED, "lib-same-leafmade");
+    out.exits(0);
+    out.has("library answers sib library of the host from ");
+}
+
+/// The run added, changed or removed the file that the plain name leads to.
+#[test]
+fn own_path_routed_library_plain_name_changed_is_named() {
+    if own::skipped() {
+        return;
+    }
+    for (case, file) in [
+        ("lib-added-leaf", "resources/libsib.dylib"),
+        ("lib-changed-leafbelow", "sub/libsib.dylib"),
+        ("lib-changed-cwd", "libsib.dylib"),
+        ("lib-gone-leafbelow", "sub/libsib.dylib"),
+    ] {
+        let out = own::in_run(ROUTED, case);
+        out.has("chdir=0");
+        out.lacks("dlopen(");
+        out.refused(&format!(
+            "relative library path libsib.dylib: Umbra cannot yet tell which folder of the run it starts from; the run changed {}",
+            own::workspace_path(file)
+        ));
+    }
 }
 
 /// The loader names a library from a folder that it has open. The run is asked about the

@@ -486,10 +486,10 @@ int main(int argc, char **argv) {
         library(p);
     } else if (!strncmp(c, "lib-", 4) && strcmp(c, "lib-search")) {  // a library the run changed, added or removed: lib-<change>-<form>
         const char *form = strrchr(c, '-') + 1;
-        const char *file = !strcmp(form, "loader") ? "libloader.dylib" : !strcmp(form, "rpath") ? "librpath.dylib" : !strcmp(form, "below") ? "sub/libsib.dylib" : "libsib.dylib";
+        const char *file = !strcmp(form, "loader") ? "libloader.dylib" : !strcmp(form, "rpath") ? "librpath.dylib" : !strcmp(form, "below") || !strcmp(form, "leafbelow") ? "sub/libsib.dylib" : !strcmp(form, "leaf") ? "resources/libsib.dylib" : "libsib.dylib";
         if (!strncmp(c, "lib-new", 7)) { file = "libnew.dylib"; must(put(file, "libalt.dylib", 0)); }
         else if (!strncmp(c, "lib-gone", 8)) { snprintf(p, sizeof p, "%s/%s", home, file); DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat(%s)=%d errno=%d", file, u, u_e); must(!u); }
-        else if (!strncmp(c, "lib-changed", 11)) must(put(file, "libalt.dylib", 0));
+        else if (!strncmp(c, "lib-changed", 11) || !strncmp(c, "lib-added", 9)) must(put(file, "libalt.dylib", 0));
         else if (!strncmp(c, "lib-replaced", 12)) {  // a folder of the run has the library's name
             snprintf(p, sizeof p, "%s/%s", home, file);
             DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat(%s)=%d errno=%d", file, u, u_e); must(!u);
@@ -499,9 +499,10 @@ int main(int argc, char **argv) {
         const char *before = !strcmp(form, "dots") ? "/usr/lib/../.." : !strcmp(form, "data") ? "/System/Volumes/Data" : "";
         snprintf(p, sizeof p, "%s%s/%s", before, !strcmp(form, "loader") ? "@loader_path" : !strcmp(form, "rpath") ? "@rpath" : !strcmp(form, "full") || *before ? dir : "@executable_path", file);
         if (!strcmp(form, "cwd")) { DO(int, k, chdir(dir)); SAY("chdir=%d errno=%d", k, k_e); strcpy(p, file); }
-        if (!strcmp(form, "leaf") || !strcmp(form, "leafbelow")) {  // a name without a folder; only "sub" has such a file
-            snprintf(p, sizeof p, "%s/%s", dir, form[4] ? "sub" : "resources");
-            DO(int, k, chdir(p)); SAY("chdir=%d errno=%d", k, k_e); strcpy(p, file);
+        if (!strncmp(form, "leaf", 4)) {  // a name without a folder; "sub" has such a file, "resources" and a new folder do not
+            snprintf(p, sizeof p, "%s/%s", dir, !strcmp(form, "leafbelow") ? "sub" : !strcmp(form, "leafmade") ? "made" : "resources");
+            if (!strcmp(form, "leafmade")) { DO(int, m, mkdir(p, 0755)); SAY("mkdir(made)=%d errno=%d", m, m_e); must(!m); }
+            DO(int, k, chdir(p)); SAY("chdir=%d errno=%d", k, k_e); strcpy(p, "libsib.dylib");
         }
         if (!strcmp(form, "below")) {  // the folder above has another library with this name
             snprintf(p, sizeof p, "%s/sub", dir);
