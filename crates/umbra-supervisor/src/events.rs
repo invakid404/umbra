@@ -954,16 +954,24 @@ impl Supervisor {
         path: umbra_core::BytePath,
     ) -> Result<()> {
         self.track_thread(task, thread, StopReason::SyscallEntry)?;
-        let base = if path.is_absolute() {
+        let (base, cause) = if path.is_absolute() {
             let view = self.script_view(task, &path)?;
             self.other_views(task, &path, view)?
         } else {
-            self.plain_library(task, thread, &path)?
+            (self.plain_library(task, thread, &path)?, None)
         };
+        // The platform knows the question. It refuses to load or start a changed file, and
+        // tells a running program its own path, which no change of the file alters.
         self.resume_checked(ResumeCommand {
             thread,
             mode: ResumeMode::ScriptBase(base),
             signal: None,
+        })
+        .map_err(|mut e| {
+            if let Some(cause) = cause {
+                e.context = format!("{cause}: {}", e.context);
+            }
+            e
         })
     }
 
@@ -987,7 +995,10 @@ impl Supervisor {
         let full = crate::base::plain_library(library, &folder)?;
         let view = self.script_view(task, &full);
         let view = crate::base::plain_library_view(&full, view)?;
-        let view = self.other_views(task, &full, view)?;
+        let (view, cause) = self.other_views(task, &full, view)?;
+        if let Some(cause) = cause {
+            return Err(crate::base::library_refusal(cause));
+        }
         if view == umbra_core::ScriptView::Removed {
             return Ok(view);
         }
@@ -1046,13 +1057,14 @@ impl Supervisor {
 
     /// The answer `view` for a full name, once the run was asked about the other names of the
     /// same file. A file that it removed under one of them is missing. One that it changed
-    /// under another name ends the run. A mounted run keeps its answers.
+    /// under another name is changed, and the text names both. A mounted run keeps its answers.
     fn other_views(
         &mut self,
         task: TaskId,
         path: &umbra_core::BytePath,
         mut view: umbra_core::ScriptView,
-    ) -> Result<umbra_core::ScriptView> {
+    ) -> Result<(umbra_core::ScriptView, Option<String>)> {
+        let mut cause = None;
         use umbra_core::ScriptView::{Base, NotAFile, Removed};
         let answers = self
             .budget
@@ -1061,10 +1073,12 @@ impl Supervisor {
         if answers && matches!(view, Base | NotAFile | Removed) {
             for other in crate::base::other_names(path) {
                 let seen = self.script_view(task, &other);
-                view = crate::base::other_view(path, view, &other, seen)?;
+                let (now, why) = crate::base::other_view(path, view, &other, seen)?;
+                view = now;
+                cause = cause.or(why);
             }
         }
-        Ok(view)
+        Ok((view, cause))
     }
 
     /// Whether the run still has the host's file under a full name.

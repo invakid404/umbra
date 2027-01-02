@@ -331,7 +331,7 @@ pub(crate) fn special_view(name: &BytePath, ended: &UmbraError) -> Option<Script
 }
 
 /// The end of a routed run at a library's plain name.
-fn library_refusal(context: String) -> UmbraError {
+pub(crate) fn library_refusal(context: String) -> UmbraError {
     error(
         ErrorKind::UnsupportedCapability,
         "supervisor.library",
@@ -466,29 +466,37 @@ pub(crate) fn other_names(name: &BytePath) -> Vec<BytePath> {
 
 /// `view` is the run's answer for `name`, and `seen` its answer for another name of the same
 /// file. If the run removed the file under one name and did not change it under the other,
-/// the file is gone. A file that the run has under the other name, or a change there that
-/// Umbra cannot rule out, ends the run.
+/// the file is gone. If the run has a file of its own under the other name, the file is
+/// changed, and the text says so for a question that needs the file. A change that Umbra
+/// cannot rule out ends the run.
 pub(crate) fn other_view(
     name: &BytePath,
     view: ScriptView,
     other: &BytePath,
     seen: Result<ScriptView>,
-) -> Result<ScriptView> {
+) -> Result<(ScriptView, Option<String>)> {
     let host = Path::new(std::ffi::OsStr::from_bytes(other.as_bytes()));
+    let cause = |what: String| {
+        format!(
+            "cannot use the host's file {}: {what} under its other name {}",
+            name.as_bytes().escape_ascii(),
+            other.as_bytes().escape_ascii()
+        )
+    };
     let what = match seen {
-        Ok(ScriptView::Base | ScriptView::NotAFile) => return Ok(view),
-        Ok(ScriptView::Removed) => return Ok(ScriptView::Removed),
+        Ok(ScriptView::Base | ScriptView::NotAFile) => return Ok((view, None)),
+        // The run has a file of its own under a third name.
+        Ok(ScriptView::Removed) if view == ScriptView::Modified => return Ok((view, None)),
+        Ok(ScriptView::Removed) => return Ok((ScriptView::Removed, None)),
         // The files in a folder are asked about by their own names.
-        Ok(ScriptView::Unverified) if host.is_dir() => return Ok(view),
-        Ok(ScriptView::Modified | ScriptView::ShadowNonScript) => run_file(host),
+        Ok(ScriptView::Unverified) if host.is_dir() => return Ok((view, None)),
+        Ok(ScriptView::Modified | ScriptView::ShadowNonScript) => {
+            return Ok((ScriptView::Modified, Some(cause(run_file(host)))))
+        }
         Ok(ScriptView::Unverified) => "Umbra cannot tell whether the run changed it".into(),
         Err(e) => format!("Umbra could not look it up in the run: {e}"),
     };
-    Err(library_refusal(format!(
-        "cannot use the host's file {}: {what} under its other name {}",
-        name.as_bytes().escape_ascii(),
-        other.as_bytes().escape_ascii()
-    )))
+    Err(library_refusal(cause(what)))
 }
 
 /// What the run's view of a library means for the loader: an unchanged name, also a
@@ -892,15 +900,32 @@ mod tests {
             (Base, &there, Removed, Removed),
             (NotAFile, &there, Removed, Removed),
             (Removed, &there, Removed, Removed),
+            (Modified, &there, Base, Modified),
+            (Modified, &there, Removed, Modified),
         ] {
-            assert_eq!(other_view(&asked, view, other, Ok(seen)).unwrap(), answer);
+            assert_eq!(
+                other_view(&asked, view, other, Ok(seen)).unwrap(),
+                (answer, None)
+            );
+        }
+        let text = |what: &str, other: &BytePath| {
+            let other = other.as_bytes().escape_ascii();
+            format!("cannot use the host's file /asked: {what} under its other name {other}")
+        };
+        // The caller decides whether its question needs the file.
+        for (view, other, seen, what) in [
+            (Base, &there, Modified, "the run changed it"),
+            (Removed, &there, Modified, "the run changed it"),
+            (Base, &absent, ShadowNonScript, "the run added it"),
+        ] {
+            assert_eq!(
+                other_view(&asked, view, other, Ok(seen)).unwrap(),
+                (Modified, Some(text(what, other)))
+            );
         }
         let failed = error(ErrorKind::Io, "lookup", "no answer");
         let looked = format!("Umbra could not look it up in the run: {failed}");
         for (view, other, seen, what) in [
-            (Base, &there, Ok(Modified), "the run changed it"),
-            (Removed, &there, Ok(Modified), "the run changed it"),
-            (Base, &absent, Ok(ShadowNonScript), "the run added it"),
             (
                 Base,
                 &there,
@@ -910,11 +935,7 @@ mod tests {
             (Base, &there, Err(failed), looked.as_str()),
         ] {
             let end = other_view(&asked, view, other, seen).unwrap_err().context;
-            let other = other.as_bytes().escape_ascii();
-            assert_eq!(
-                end,
-                format!("cannot use the host's file /asked: {what} under its other name {other}")
-            );
+            assert_eq!(end, text(what, other));
         }
     }
 
