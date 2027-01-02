@@ -633,6 +633,8 @@ fn own_path_library_plain_name() {
     let out = own::in_run(ROUTED, "lib-same-leafbelow");
     out.exits(0);
     out.has("library answers sub library of the host from ");
+    // After the run removed that one, the loader goes on to the one beside the program.
+    own::removed_library(ROUTED);
 }
 
 /// The loader names a library from a folder that it has open. The run is asked about the

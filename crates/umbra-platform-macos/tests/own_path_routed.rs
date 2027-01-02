@@ -614,7 +614,17 @@ fn own_path_routed_library_plain_name_on_data_volume() {
     ));
 }
 
-/// The run added, changed or removed the file that the plain name leads to.
+/// The run removed the file that the plain name leads to: the loader goes on to the
+/// library beside the program.
+#[test]
+fn own_path_routed_library_plain_name_removed() {
+    if own::skipped() {
+        return;
+    }
+    own::removed_library(ROUTED);
+}
+
+/// The run added or changed the file that the plain name leads to.
 #[test]
 fn own_path_routed_library_plain_name_changed_is_named() {
     if own::skipped() {
@@ -624,7 +634,6 @@ fn own_path_routed_library_plain_name_changed_is_named() {
         ("lib-added-leaf", "resources/libsib.dylib", "added"),
         ("lib-changed-leafbelow", "sub/libsib.dylib", "changed"),
         ("lib-changed-cwd", "libsib.dylib", "changed"),
-        ("lib-gone-leafbelow", "sub/libsib.dylib", "removed"),
     ] {
         let out = own::in_run(ROUTED, case);
         out.has("chdir=0");

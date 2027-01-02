@@ -580,6 +580,52 @@ pub fn moved_folder(routed: bool) -> Out {
     out
 }
 
+/// The program removes a library from its working folder and then loads it by its plain
+/// name. Its own folder has another one. The same is done to a native run.
+#[allow(dead_code)]
+pub fn removed_library(routed: bool) -> Out {
+    let place = Place::new(routed);
+    let held = |name: &str| {
+        let app = copied(&place, name);
+        fs::create_dir(app.with_file_name("sub")).unwrap();
+        for file in ["libsib.dylib", "sub/libsib.dylib"] {
+            fs::copy(
+                installs().join("ws/pkg").join(file),
+                app.with_file_name(file),
+            )
+            .unwrap();
+        }
+        app
+    };
+    let (theirs, ours) = (held("native"), held("in_run"));
+    let file = |app: &Path| app.with_file_name("sub/libsib.dylib");
+    let args = |app: &Path| {
+        let folder = app.parent().unwrap().to_str().unwrap().to_owned();
+        ["lib-gone-leafbelow".to_owned(), folder, "named".to_owned()]
+    };
+    let started = |run: Command, app: &Path| output(run, &args(app).each_ref().map(|a| &**a));
+    let native = started(place.plain(&theirs), &theirs);
+    native.exits(0);
+    native.has("library answers sib library of the host from ");
+    assert!(!file(&theirs).exists());
+    let out = started(place.supervised(&installs().join("ws"), &ours), &ours);
+    let pick = |o: &Out, dir: &str| {
+        o.answers()
+            .into_iter()
+            .map(|l| l.replace(dir, "/folder/"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        pick(&out, "/in_run/"),
+        pick(&native, "/native/"),
+        "{}",
+        out.both()
+    );
+    out.exits(0);
+    assert!(file(&ours).is_file(), "the host's file is gone");
+    out
+}
+
 /// A program one of whose initializers waits for a line. Without the line it never
 /// finishes, and the run has to end by itself: no limit here stands in for that. `launched` is the run's own program, and
 /// otherwise a program of the run starts it.
