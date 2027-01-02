@@ -6679,6 +6679,9 @@ pub(super) mod waits {
     /// already there to read. So the wake's interrupt comes after that stop, and is still
     /// open at the next resume. No other report of child 2 is read before.
     pub(crate) fn report_first(sessions: &mut [Session]) -> Result<bool> {
+        if stop_waits(sessions) {
+            return Ok(true);
+        }
         let first = report_now(sessions);
         if first {
             sessions[0].rsp.wait_readable()?;
@@ -7304,7 +7307,43 @@ pub(super) mod waits {
         let polls = (test("early_poll") || test("early_poll_any")) && !fixture::POLLED.get();
         let first = (test("near_child_first") || test("near_exec")) && BEGUN.load(SeqCst) == 0;
         // `report_at_entry` reads the one of `one_wait_sigwait`.
-        i == 1 && selected() && (polls || first || test("one_wait_sigwait"))
+        i == 1
+            && (selected() && (polls || first || test("one_wait_sigwait"))
+                || ordered("signal_first") && !STOPPED.load(SeqCst))
+    }
+    /// The order that the test wants for the two reports of one end: the child's end and the
+    /// parent's stop for `SIGCHLD`. Without a name here either can be read first.
+    fn ordered(first: &str) -> bool {
+        (selected() || fixture::selected())
+            && std::env::var("UMBRA_PARK_ORDER").as_deref() == Ok(first)
+    }
+    /// `child_first`: the parent has taken the signal, and its stop stays unread until the
+    /// child's end is read.
+    fn stop_waits(sessions: &[Session]) -> bool {
+        ordered("child_first")
+            && sessions.len() > 1
+            && !sessions[1].done
+            && taken(sessions[0].id.0.native_id as i32) == Some(libc::SIGCHLD)
+    }
+    /// The platform has read a stop of the program for `SIGCHLD`.
+    static STOPPED: AtomicBool = AtomicBool::new(false);
+    /// At a question about the program's `SIGCHLD` action. The kernel's record shows whether
+    /// the program is stopped because a thread took that signal.
+    pub(crate) fn stop_read(pid: i32) {
+        if !(selected() || fixture::selected())
+            || taken(pid) != Some(libc::SIGCHLD)
+            || STOPPED.swap(true, SeqCst)
+        {
+            return;
+        }
+        if ordered("child_first") || ordered("signal_first") {
+            let first = if REPORTED_END.load(SeqCst) {
+                "child's end"
+            } else {
+                "signal"
+            };
+            eprintln!("routed: check point {first} read first");
+        }
     }
     pub(crate) fn polled(how: &str) {
         if selected() && !fixture::POLLED.replace(true) {
@@ -7420,14 +7459,24 @@ pub(super) mod waits {
 
     /// Before a look at a ready wait: a thread of the fixture has taken the child's
     /// signal or, for `sent_while_ready`, the one its handler sends once the wait is ready.
+    /// The platform can have read the stop for the child's signal before the child's end
+    /// (#702). Then that signal was taken, and no other one comes.
     pub(crate) fn signal_taken(s: &mut Session) -> Result<()> {
         let pid = s.id.0.native_id as i32;
         let test = std::env::var("UMBRA_PARK_TEST");
         let nested = test.as_deref() == Ok("sent_while_ready");
-        if !nested && !matches!(test.as_deref(), Ok("last_call" | "worker_close"))
+        if !nested
+            && !matches!(
+                test.as_deref(),
+                Ok("last_call" | "worker_close" | "worker_close_blocked")
+            )
             || nested && taken(pid) == Some(libc::SIGCHLD)
             || HELD.swap(true, SeqCst)
         {
+            return Ok(());
+        }
+        if !nested && STOPPED.load(SeqCst) {
+            eprintln!("routed: check point signal taken before the look, and its stop was read");
             return Ok(());
         }
         if nested {
@@ -7513,6 +7562,8 @@ pub(super) fn child_action(pid: i32) -> Result<bool> {
         // The peer uses synthetic PIDs for default and caught actions.
         return Ok(pid == i32::MAX - 2);
     }
+    #[cfg(feature = "test-park-order")]
+    waits::stop_read(pid);
     #[cfg(feature = "test-park-order")]
     if fixture::selected() {
         eprintln!("routed: disposition pid={pid}");

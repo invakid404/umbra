@@ -1350,7 +1350,7 @@ fn launch_seeded(
         command.env("UMBRA_COPY_INPUT", source);
     }
     #[cfg(feature = "test-routed-park")]
-    if let ["routed", case] = leading {
+    if let ["routed", case, order @ ..] = leading {
         if let Some(helper) = ["routed-park", "routed-waits", "routed-entries"]
             .iter()
             .find(|name| program.ends_with(name))
@@ -1358,6 +1358,9 @@ fn launch_seeded(
             command
                 .env("UMBRA_PARK_HELPER", helper)
                 .env("UMBRA_PARK_TEST", case);
+            if let [order] = order {
+                command.env("UMBRA_PARK_ORDER", order);
+            }
         }
     }
     let output =
@@ -19998,6 +20001,24 @@ fn routed_spawn_env_overlap() {
 
 #[cfg(feature = "test-routed-park")]
 fn park_pair(case: &str, refusal: Option<&str>) {
+    park_ordered(case, None, refusal);
+}
+
+/// The platform's check point for the order of the two reports of a child's end.
+#[cfg(feature = "test-routed-park")]
+fn assert_read_first(log: &str, order: Option<&str>) {
+    let first = match order {
+        Some("child_first") => "child's end",
+        Some("signal_first") => "signal",
+        _ => return,
+    };
+    let mark = format!("routed: check point {first} read first");
+    assert_eq!(log.matches(&mark).count(), 1, "{mark}");
+}
+
+/// `park_pair`, and the platform reads the child's end or the parent's signal stop first.
+#[cfg(feature = "test-routed-park")]
+fn park_ordered(case: &str, order: Option<&str>, refusal: Option<&str>) {
     let (host, port) = fixture().expect("routed park needs the NFS fixture");
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
@@ -20018,11 +20039,13 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         assert_eq!(std::fs::read(root.join("control")).unwrap(), b"ABCD");
     }
     assert_no_nfs_mount(&host, port, &[root], "before");
-    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let leading: Vec<_> = ["routed", case].into_iter().chain(order).collect();
+    let run = launch(root, &host, port, &prog, &leading, &[]);
     let log = &run.stderr;
     for line in log.lines() {
         eprintln!("routed: {line}");
     }
+    assert_read_first(log, order);
     assert_workspace_pristine(&run);
     assert!(!run.destination.exists());
     assert_host_write_root_empty(&run);
@@ -20109,6 +20132,16 @@ fn park_pair(case: &str, refusal: Option<&str>) {
         assert!(log.contains("routed: finished ECHILD"));
     } else {
         assert!(log.contains(answer));
+    }
+    if case == "worker_close" {
+        // The wait's own answer: the child, its status and no error.
+        for stream in [control.as_ref(), log.as_str()] {
+            let (_, rest) = stream.split_once("routed: wanted=").unwrap();
+            let (wanted, rest) = rest.split_once(" wait=").unwrap();
+            let answer = rest.lines().next().unwrap();
+            assert_eq!(answer, format!("{wanted} status=9472 errno=0"));
+            assert!(stream.contains("routed: finished ECHILD"));
+        }
     }
     let owners = match case {
         "single" => 0,
@@ -20256,6 +20289,11 @@ fn assert_park_completion(run: &Run, host: &str, port: u16, root: &Path) {
 /// check point that must have acted once.
 #[cfg(feature = "test-routed-park")]
 fn waits_pair(case: &str, checked: Option<&str>) {
+    waits_ordered(case, None, checked);
+}
+/// `waits_pair`, and the platform reads the child's end or the parent's signal stop first.
+#[cfg(feature = "test-routed-park")]
+fn waits_ordered(case: &str, order: Option<&str>, checked: Option<&str>) {
     fn lines(log: &str) -> Vec<&str> {
         let own = |line| str::strip_prefix(line, "routed: waits ");
         log.lines().filter_map(own).collect()
@@ -20278,11 +20316,13 @@ fn waits_pair(case: &str, checked: Option<&str>) {
     assert_eq!(wanted.last(), Some(&last.as_str()));
 
     assert_no_nfs_mount(&host, port, &[root], "before");
-    let run = launch(root, &host, port, &prog, &["routed", case], &[]);
+    let leading: Vec<_> = ["routed", case].into_iter().chain(order).collect();
+    let run = launch(root, &host, port, &prog, &leading, &[]);
     let log = &run.stderr;
     for line in log.lines() {
         eprintln!("routed: {line}");
     }
+    assert_read_first(log, order);
     assert_workspace_pristine(&run);
     assert_host_write_root_empty(&run);
     // The first parked wait made the call this case is about, not libc's choice.
@@ -20541,6 +20581,23 @@ macro_rules! waits_tests {
             eprintln!("\nrouted: {} verified", stringify!($name));
         }
     )*};
+}
+macro_rules! waits_ordered_tests {
+    ($($name:ident: $case:literal, $order:literal;)*) => {$(
+        #[cfg(feature = "test-routed-park")]
+        #[test]
+        fn $name() {
+            waits_ordered($case, Some($order), Some("signal taken"));
+            eprintln!("\nrouted: {} verified", stringify!($name));
+        }
+    )*};
+}
+#[cfg(feature = "test-routed-park")]
+waits_ordered_tests! {
+    routed_waits_last_call_child_first: "last_call", "child_first";
+    routed_waits_last_call_signal_first: "last_call", "signal_first";
+    routed_waits_sent_while_ready_child_first: "sent_while_ready", "child_first";
+    routed_waits_sent_while_ready_signal_first: "sent_while_ready", "signal_first";
 }
 #[cfg(feature = "test-routed-park")]
 waits_tests! {
@@ -21654,6 +21711,30 @@ fn routed_park_worker_close() {
     // while the worker's wait stays parked, as natively.
     park_pair("worker_close", None);
     eprintln!("\nrouted: routed_park_worker_close verified");
+}
+// The child's end and the parent's signal stop come from two debugger servers, and the
+// platform can read either first (#702).
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_worker_close_child_first() {
+    park_ordered("worker_close", Some("child_first"), None);
+    eprintln!("\nrouted: routed_park_worker_close_child_first verified");
+}
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_worker_close_signal_first() {
+    park_ordered("worker_close", Some("signal_first"), None);
+    eprintln!("\nrouted: routed_park_worker_close_signal_first verified");
+}
+// Every thread blocks the signal, so none takes it: the check point has to say so.
+#[cfg(feature = "test-routed-park")]
+#[test]
+fn routed_park_worker_close_blocked() {
+    park_pair(
+        "worker_close_blocked",
+        Some("check point signal taken: none was taken"),
+    );
+    eprintln!("\nrouted: routed_park_worker_close_blocked verified");
 }
 #[cfg(feature = "test-routed-park")]
 #[test]
