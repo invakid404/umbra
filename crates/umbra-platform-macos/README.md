@@ -2097,8 +2097,9 @@ The data volume shows most files a second time, under `/System/Volumes/Data`. Th
 keeps its changes by name, so a change that it made under one of the two names is not
 seen under the other. For a library, a program to start and a program's own file, the
 supervisor therefore asks about both names. It compares the entries and not the text:
-`/usr` and `/System/Volumes/Data/usr` are two folders. If only the other name was
-changed, the run ends by name.
+`/usr` and `/System/Volumes/Data/usr` are two folders. A file that the run removed under
+one of the names, and did not change under the other, is missing under both. If the run
+has a file of its own under the other name, the run ends by name.
 
 A name that begins at an open folder is looked up in that folder. If the system
 does not say which folder it is, the run ends by name. The second and third cases
@@ -2116,8 +2117,8 @@ These cases end the run by name, with the path and the reason:
   or changed that file in its working folder, or if Umbra cannot tell. The
   message says which. It also ends if Umbra does not know the folder, or if the full
   name is too long;
-- a library or a program that the run changed, added or removed under its other name on
-  the data volume only. The message gives both names;
+- a library or a program that the run changed or added under its other name on the data
+  volume, also after it removed the first one. The message gives both names;
 - an answer of the run about a file that comes after 10 seconds. The platform checks
   this when the supervisor calls it again. The supervisor looks the file up in the
   same call, so this limit does not end a storage request that is still outstanding.
@@ -2821,7 +2822,9 @@ termination; require one passing outer test per exact filter. `mt_write` uses
 **the original `umbra-test-child`** and `UMBRA_FORCE_DUPLICATE=1` to require
 an exact repeat followed by the register reply. The `--lib` controls check
 admission, thread replies, resume bytes and ordinary-child collection. The
-fixture driver sets `UMBRA_PARK_HELPER` and `UMBRA_PARK_TEST` internally;
+fixture driver sets `UMBRA_PARK_HELPER` and `UMBRA_PARK_TEST` internally. Some cases
+also set `UMBRA_PARK_ORDER`, for the order in which the platform reads a child's end and
+the parent's stop for its `SIGCHLD`: `child_first` or `signal_first`.
 `UMBRA_PARK_CACHE` optionally selects a private test cache root. Leave these
 unset for ordinary runs. Production builds omit the test hooks.
 

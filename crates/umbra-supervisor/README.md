@@ -363,9 +363,10 @@ file is missing too.
 The data volume shows most files of the host a second time, and the run keeps its changes
 by name. If the run did not change the name it is asked about, or removed it, the
 supervisor also asks about the file's names on the other side, for each link on the way
-too. Two names belong together if they lead to one entry of the host. A change under the
-other name only ends the run, and so does one that cannot be ruled out. A mounted run is
-asked about one name, as before.
+too. Two names belong together if they lead to one entry of the host. A file that was
+removed under one of them, and not changed under the other, is missing. A file of the run
+under the other name ends the run, and so does a change that cannot be ruled out. A
+mounted run is asked about one name, as before.
 
 `Supervisor::launch_prepared` takes ownership of the stopped tree.
 `run`/`step`/`handle_event` maintain process, thread and exec-generation

@@ -123,7 +123,7 @@ Each other configuration removes one safeguard:
 - A storage lookup that never returns, see the assumption.
 - How the loader's calls are found, and a library name that begins at an open folder.
 - A library name without a full path in a routed run. A relative name that contains a slash ends the run. A plain name is looked up in the run's working folder, which Umbra finds by identity. The model has only the answer about the full name.
-- The second name that the data volume gives a file. The supervisor asks about both, and a change under the other name only ends the run. The model has one name for each file.
+- The second name that the data volume gives a file. The supervisor asks about both. A file that the run removed under one of them is missing, and a file of the run under the other name ends the run. The model has one name for each file.
 - A name that leads to a device, a pipe or a socket. An unchanged one is left to the loader.
 - Mounted runs. Their programs are told the twin's path.
 - A library name that leads to no file. The loader refuses it by itself.
