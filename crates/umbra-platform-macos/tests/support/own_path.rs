@@ -655,12 +655,10 @@ pub fn removed_folder(routed: bool) {
     as_native(&native, &out);
 }
 /// A file under its usual name and its name on the data volume. The run changes it under
-/// one of them and asks for it under one of them. It gets the native answer or ends by name,
-/// and it never gets the host's file.
+/// one of them and asks for it under one of them. A removed library is missing under both,
+/// as in a native run. A changed one ends the run by name. No case gets the host's file.
 #[allow(dead_code)]
 pub fn two_names(routed: bool) {
-    let names = ["usual", "data"];
-    let pairs = names.map(|changed| names.map(|asked| (changed, asked)));
     for (how, form) in [
         ("gone", "plain"),
         ("gone", "full"),
@@ -668,48 +666,69 @@ pub fn two_names(routed: bool) {
         ("changed", "plain"),
         ("changed", "full"),
     ] {
-        for (changed, asked) in pairs.as_flattened() {
-            let case = format!("volume-{how}-{form}-{changed}-{asked}");
-            let (native, out) = two_libraries(routed, &case);
-            println!("answer {case}\n{}", out.both());
-            native.has(match (how, form) {
-                (_, "launch") => "posix_spawn(app)=2 ",
-                ("gone", "full") => "sub/libsib.dylib)=NULL",
-                ("gone", _) => "library answers sib library of the host from ",
-                _ => "library answers library of the run from ",
-            });
-            // An ordinary call sees the change under the name it was made with.
-            out.has(match how {
-                "gone" => "the name changed: open=-1 errno=2 ",
-                _ => "the name changed: open=ok errno=0 new bytes=1",
-            });
-            // A local run asks for a plain name in the kernel's folder, which always has
-            // the usual name. The loader looks for a missing full name under the usual name
-            // too.
-            let same = match (how, form) {
-                (_, "plain") if !routed => *changed == "usual",
-                ("gone", "full") => (*changed, *asked) == ("usual", "usual"),
-                _ => changed == asked,
-            };
-            if how == "gone" && form != "launch" && same {
-                as_native(&native, &out);
-                continue;
-            }
-            for answer in ["dlopen(", "posix_spawn("] {
-                out.lacks(answer);
-            }
-            let file = match form {
-                "launch" => "/app",
-                _ => "/sub/libsib.dylib",
-            };
-            out.refused(&match (same, how) {
-                // No program starts that the run removed (#427).
-                (true, "gone") => format!("{file}: modified in run, and Umbra can start only "),
-                (true, _) => format!("{file}: the run changed it, and Umbra cannot yet give "),
-                (_, "gone") => format!("{file}: the run removed it under its other name /"),
-                _ => format!("{file}: the run changed it under its other name /"),
-            });
+        two_names_of(routed, how, form);
+    }
+}
+/// The run removes the library under one of its names and makes it again under the same name
+/// or under the other one.
+#[allow(dead_code)]
+pub fn two_names_made_again(routed: bool) {
+    for how in ["same", "other"] {
+        for form in ["plain", "full"] {
+            two_names_of(routed, how, form);
         }
+    }
+}
+#[allow(dead_code)]
+fn two_names_of(routed: bool, how: &str, form: &str) {
+    for (changed, asked) in [
+        ("usual", "usual"),
+        ("usual", "data"),
+        ("data", "usual"),
+        ("data", "data"),
+    ] {
+        let case = format!("volume-{how}-{form}-{changed}-{asked}");
+        let (native, out) = two_libraries(routed, &case);
+        println!("answer {case}\n{}", out.both());
+        native.has(match (how, form) {
+            (_, "launch") => "posix_spawn(app)=2 ",
+            ("gone", "full") => "sub/libsib.dylib)=NULL",
+            ("gone", _) => "library answers sib library of the host from ",
+            _ => "library answers library of the run from ",
+        });
+        if how == "same" && routed {
+            // The server of these tests does not report a removal in one step, so the run ends
+            // when it makes a removed name again, before it asks for the library.
+            out.lacks("dlopen(");
+            out.refused("the server did not report atomic change info for the REMOVE of .wh");
+            continue;
+        }
+        // An ordinary call sees the change under the name it was made with.
+        out.has(match how {
+            "gone" => "the name changed: open=-1 errno=2 ",
+            _ => "the name changed: open=ok errno=0 new bytes=1",
+        });
+        if how == "gone" && form != "launch" {
+            as_native(&native, &out);
+            continue;
+        }
+        for answer in ["dlopen(", "posix_spawn("] {
+            out.lacks(answer);
+        }
+        if form == "launch" {
+            // No program starts that the run removed (#427).
+            out.refused("/app: modified in run, and Umbra can start only ");
+            continue;
+        }
+        // The name that has the run's file. A local run asks for a plain name in the kernel's
+        // folder, which always has the usual name.
+        let has = (changed == "usual") != (how == "other");
+        let asks = asked == "usual" || form == "plain" && !routed;
+        out.refused(if has == asks {
+            "/sub/libsib.dylib: the run changed it, and Umbra cannot yet give "
+        } else {
+            "/sub/libsib.dylib: the run changed it under its other name /"
+        });
     }
 }
 

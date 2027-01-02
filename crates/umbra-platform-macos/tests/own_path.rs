@@ -255,10 +255,13 @@ fn own_path_removed_in_run() {
     if own::skipped() {
         return;
     }
-    let out = own::in_run(ROUTED, "away-unlinkat");
-    out.exits(0);
-    out.has("unlinkat(own file)=0");
-    out.has("proc_pidpath(self)=0 errno=2");
+    // The second one removes the file under its name on the data volume.
+    for how in ["unlinkat", "data"] {
+        let out = own::in_run(ROUTED, &format!("away-{how}"));
+        out.exits(0);
+        out.has("unlinkat(own file)=0");
+        out.has("proc_pidpath(self)=0 errno=2");
+    }
 }
 
 #[test]
@@ -743,6 +746,15 @@ fn own_path_library_two_names() {
         return;
     }
     own::two_names(ROUTED);
+}
+
+/// A library that the run removed and made again has the run's bytes, whichever name is asked.
+#[test]
+fn own_path_library_two_names_made_again() {
+    if own::skipped() {
+        return;
+    }
+    own::two_names_made_again(ROUTED);
 }
 
 /// The run removed its working folder: the loader goes on to the library beside the program.

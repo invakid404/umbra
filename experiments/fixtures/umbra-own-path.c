@@ -302,7 +302,8 @@ static int away(const char *how) {
     if (!strcmp(how, "rename")) { DO(int, rc, rename(real, p)); SAY("rename(own file)=%d errno=%d", rc, rc_e); return rc; }
     if (!strcmp(how, "renameat")) { DO(int, rc, renameat(AT_FDCWD, real, AT_FDCWD, p)); SAY("renameat(own file)=%d errno=%d", rc, rc_e); return rc; }
     if (!strcmp(how, "unlink")) { DO(int, rc, unlink(real)); SAY("unlink(own file)=%d errno=%d", rc, rc_e); return rc; }
-    DO(int, rc, unlinkat(AT_FDCWD, real, 0)); SAY("unlinkat(own file)=%d errno=%d", rc, rc_e); return rc;
+    snprintf(p, sizeof p, "%s%s", !strcmp(how, "data") ? "/System/Volumes/Data" : "", real);  // "data": by its name there
+    DO(int, rc, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat(own file)=%d errno=%d", rc, rc_e); return rc;
 }
 #ifdef EARLY
 // The same questions before main: this runs with the library initializers. The library whose own
@@ -377,7 +378,8 @@ int main(int argc, char **argv) {
         char line[64];
         if (k || !fgets(line, sizeof line, stdin)) return 9;
         library("libsib.dylib");
-    } else if (!strncmp(c, "volume-", 7)) {  // one library under its two names: volume-<gone|changed>-<plain|full|launch>-<name changed>-<name asked>
+    } else if (!strncmp(c, "volume-", 7)) {  // one library under its two names: volume-<gone|same|other|changed>-<plain|full|launch>-<name changed>-<name asked>
+        // "same" and "other": removed, and made again under that name or under the other one.
         // The names are the usual one and the one on the data volume. "sub" has the library, and so has the folder above.
         // "launch" removes the program's own file and starts it again.
         const char *file = strstr(c, "-launch-") ? "app" : "sub/libsib.dylib";
@@ -389,8 +391,9 @@ int main(int argc, char **argv) {
         must(!s && one.st_dev == two.st_dev && one.st_ino == two.st_ino);
         snprintf(home, sizeof home, "%s%s", changed, dir);
         snprintf(p, sizeof p, "%s/%s", home, file);
-        if (strstr(c, "-gone-")) { DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat=%d errno=%d", u, u_e); must(!u); }
-        else must(put("sub/libsib.dylib", "libalt.dylib", 0));
+        if (!strstr(c, "-changed-")) { DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat=%d errno=%d", u, u_e); must(!u); }
+        if (strstr(c, "-other-")) { changed = *changed ? "" : volume; snprintf(home, sizeof home, "%s%s", changed, dir); }
+        if (!strstr(c, "-gone-")) must(put("sub/libsib.dylib", "libalt.dylib", 0));
         // Ordinary file calls show what the run sees under each name.
         for (int i = 0; i < 2; i++) {
             static char got[1 << 20], alt[1 << 20];
