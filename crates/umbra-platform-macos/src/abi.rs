@@ -1579,19 +1579,24 @@ impl SyscallAbi for DarwinArm64Abi {
         let pc = get(regs, PC)?
             .checked_add(4)
             .ok_or_else(|| error("emulate", "PC overflow"))?;
-        let mut flags = get(regs, CPSR)? & !(1 << 29);
-        let value = match result.outcome {
-            OperationOutcome::Success { return_value } => return_value,
-            OperationOutcome::Failure(Errno(errno)) if errno > 0 => {
-                flags |= 1 << 29;
-                errno as u64
-            }
-            _ => return Err(error("emulate", "errno must be positive")),
-        };
-        set(regs, 0, value)?;
-        set(regs, CPSR, flags)?;
+        set_outcome(regs, &result.outcome)?;
         set(regs, PC, pc)
     }
+}
+/// Put an answer in the registers of a call that has returned. Its program counter stands
+/// after the call already, so it stays. `emulate_result` answers a call at its entry.
+pub fn set_outcome(regs: &mut RegisterSet, outcome: &OperationOutcome) -> Result<()> {
+    let mut flags = get(regs, CPSR)? & !(1 << 29);
+    let value = match *outcome {
+        OperationOutcome::Success { return_value } => return_value,
+        OperationOutcome::Failure(Errno(errno)) if errno > 0 => {
+            flags |= 1 << 29;
+            errno as u64
+        }
+        _ => return Err(error("emulate", "errno must be positive")),
+    };
+    set(regs, 0, value)?;
+    set(regs, CPSR, flags)
 }
 pub fn outcome(regs: &RegisterSet) -> Result<OperationOutcome> {
     Ok(if get(regs, CPSR)? & (1 << 29) != 0 {
@@ -2817,6 +2822,36 @@ mod tests {
             assert_eq!(other, r);
             assert_eq!(get(&r, PC).unwrap(), 68);
             assert_eq!(outcome(&r).unwrap(), result.outcome);
+        }
+    }
+
+    /// An answer at the entry of a call moves on by that one instruction. An answer after the
+    /// return does not move. Both leave everything else alone.
+    #[test]
+    fn an_answer_moves_on_once_and_only_at_the_entry() {
+        for answer in [
+            OperationOutcome::Failure(Errno(2)),
+            OperationOutcome::Failure(Errno(3)),
+            OperationOutcome::Success { return_value: 7 },
+        ] {
+            let mut entry = RegisterSet::new(Architecture::Aarch64, vec![0; 272]).unwrap();
+            for i in 0..34 {
+                set(&mut entry, i, 100 + i as u64).unwrap();
+            }
+            set(&mut entry, PC, 64).unwrap();
+            set(&mut entry, CPSR, 1 << 30).unwrap();
+            let mut returned = entry.clone();
+            set(&mut returned, PC, 68).unwrap();
+            let result = EmulatedResult {
+                outcome: answer.clone(),
+                memory_writes: vec![],
+            };
+            DarwinArm64Abi.emulate_result(&mut entry, &result).unwrap();
+            set_outcome(&mut returned, &answer).unwrap();
+            assert_eq!(entry, returned);
+            assert_eq!(get(&returned, PC).unwrap(), 68);
+            assert_eq!(get(&returned, CPSR).unwrap() & 1 << 30, 1 << 30);
+            assert_eq!(outcome(&returned).unwrap(), answer);
         }
     }
 

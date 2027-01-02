@@ -2929,14 +2929,8 @@ impl Session {
         let mut bytes = buffer.before.clone();
         match answer {
             Err(code) => {
-                umbra_platform::SyscallAbi::emulate_result(
-                    &abi::DarwinArm64Abi,
-                    &mut regs,
-                    &EmulatedResult {
-                        outcome: OperationOutcome::Failure(Errno(code)),
-                        memory_writes: vec![],
-                    },
-                )?;
+                // The call has returned, so the program is at its next instruction.
+                abi::set_outcome(&mut regs, &OperationOutcome::Failure(Errno(code)))?;
                 self.set_regs(thread, &regs)?;
                 if bytes.is_empty() {
                     bytes.push(0);
@@ -3613,10 +3607,13 @@ fn open_folder(pid: i32, fd: i32) -> std::io::Result<Vec<u8>> {
 /// leads to on the host. Links and `..` are followed too, because such a name can lead out
 /// again. Most system libraries have no file, and their names are judged as they stand.
 fn system_library(name: &[u8]) -> bool {
-    let system = |p: &[u8]| {
-        p.starts_with(b"/usr/lib/")
-            || p.starts_with(b"/System/") && !p.starts_with(b"/System/Volumes/Data/")
+    // The data volume has the run's files, in any case of letters.
+    const DATA: &[u8] = b"/System/Volumes/Data/";
+    let data = |p: &[u8]| {
+        p.get(..DATA.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(DATA))
     };
+    let system = |p: &[u8]| p.starts_with(b"/usr/lib/") || p.starts_with(b"/System/") && !data(p);
     system(name)
         && match std::fs::canonicalize(OsStr::from_bytes(name)) {
             Ok(real) => system(real.as_os_str().as_bytes()),
