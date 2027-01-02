@@ -264,6 +264,16 @@ fn own_path_routed_removed_in_run() {
     }
 }
 
+/// The server of these tests ends a run that makes a removed name again (#696). So the file is
+/// removed by one of its names and made by the other.
+#[test]
+fn own_path_routed_replaced_in_run() {
+    if own::skipped() {
+        return;
+    }
+    own::replaced(ROUTED, "replaced-other");
+}
+
 #[test]
 fn own_path_routed_library_unchanged() {
     if own::skipped() {

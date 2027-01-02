@@ -441,6 +441,10 @@ fn own_path_replaced_in_run() {
     let out = own::in_run(ROUTED, "replaced");
     out.exits(0);
     out.has(&format!("errno=0 {}\n", own::workspace_path("app")));
+    // Under the file's name on the data volume, and removed by one name and made by the other.
+    for case in ["replaced-data", "replaced-other"] {
+        own::replaced(ROUTED, case);
+    }
 }
 
 #[test]

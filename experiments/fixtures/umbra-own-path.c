@@ -381,8 +381,8 @@ int main(int argc, char **argv) {
     } else if (!strncmp(c, "volume-", 7)) {  // one library under its two names: volume-<gone|same|other|changed>-<plain|full|launch>-<name changed>-<name asked>
         // "same" and "other": removed, and made again under that name or under the other one.
         // The names are the usual one and the one on the data volume. "sub" has the library, and so has the folder above.
-        // "launch" removes the program's own file and starts it again.
-        const char *file = strstr(c, "-launch-") ? "app" : "sub/libsib.dylib";
+        // "launch" removes or changes the program's own file and starts it again.
+        const char *file = strstr(c, "-launch-") ? "app" : "sub/libsib.dylib", *from = strstr(c, "-launch-") ? "sib" : "libalt.dylib";
         const char *volume = "/System/Volumes/Data", *asked = !strcmp(strrchr(c, '-'), "-data") ? volume : "";
         const char *changed = strstr(c, "-data-") ? volume : "";
         struct stat one, two;
@@ -393,7 +393,7 @@ int main(int argc, char **argv) {
         snprintf(p, sizeof p, "%s/%s", home, file);
         if (!strstr(c, "-changed-")) { DO(int, u, unlinkat(AT_FDCWD, p, 0)); SAY("unlinkat=%d errno=%d", u, u_e); must(!u); }
         if (strstr(c, "-other-")) { changed = *changed ? "" : volume; snprintf(home, sizeof home, "%s%s", changed, dir); }
-        if (!strstr(c, "-gone-")) must(put("sub/libsib.dylib", "libalt.dylib", 0));
+        if (!strstr(c, "-gone-")) must(put(file, from, 0));
         // Ordinary file calls show what the run sees under each name.
         for (int i = 0; i < 2; i++) {
             static char got[1 << 20], alt[1 << 20];
@@ -401,7 +401,7 @@ int main(int argc, char **argv) {
             DO(int, f, open(p, O_RDONLY));
             ssize_t n = f < 0 ? -1 : read(f, got, sizeof got);
             if (f >= 0) close(f);
-            snprintf(p, sizeof p, "%s/libalt.dylib", home);
+            snprintf(p, sizeof p, "%s/%s", home, from);
             DO(int, g, open(p, O_RDONLY));
             ssize_t m = g < 0 ? -2 : read(g, alt, sizeof alt);
             if (g >= 0) close(g);
@@ -690,8 +690,10 @@ int main(int argc, char **argv) {
     }
     else if (!strcmp(c, "absent")) spawn("no-such-program", "plain");
     else if (!strcmp(c, "questions")) questions();
-    else if (!strcmp(c, "replaced")) {  // the run gives the program's own name to another file
+    else if (!strcmp(c, "replaced") || !strcmp(c, "replaced-data") || !strcmp(c, "replaced-other")) {  // the run gives the program's own name to another file; "data": under its name on the data volume; "other": removed by the usual name and made by that one
         snprintf(real, sizeof real, "%s/app", home);
+        if (c[8]) { char folder[PATH_MAX]; snprintf(folder, sizeof folder, "/System/Volumes/Data%s", home); snprintf(home, sizeof home, "%s", folder); }
+        if (!strcmp(c, "replaced-data")) snprintf(real, sizeof real, "%s/app", home);
         DO(int, u, unlinkat(AT_FDCWD, real, 0)); SAY("unlinkat(own file)=%d errno=%d", u, u_e);
         must(!u && put("app", "sib", 0));
         questions();

@@ -107,7 +107,7 @@ impl Out {
             self.both()
         );
     }
-    fn both(&self) -> String {
+    pub fn both(&self) -> String {
         format!("stdout:\n{}stderr:\n{}", self.stdout, self.stderr)
     }
 }
@@ -591,7 +591,7 @@ pub fn two_libraries(routed: bool, case: &str) -> (Out, Out) {
         for folder in ["sub", "empty"] {
             fs::create_dir(app.with_file_name(folder)).unwrap();
         }
-        for file in ["libsib.dylib", "libalt.dylib", "sub/libsib.dylib"] {
+        for file in ["sib", "libsib.dylib", "libalt.dylib", "sub/libsib.dylib"] {
             fs::copy(
                 installs().join("ws/pkg").join(file),
                 app.with_file_name(file),
@@ -639,6 +639,15 @@ pub fn as_native(native: &Out, out: &Out) {
     );
     out.exits(0);
 }
+/// The run gives the program's own name to another file, and the program asks for its path.
+/// `case` says which name it uses for the file.
+#[allow(dead_code)]
+pub fn replaced(routed: bool, case: &str) {
+    let (native, out) = two_libraries(routed, case);
+    native.has("question path size=4096: 0 errno=0 ");
+    native.has("/native/app\n");
+    as_native(&native, &out);
+}
 /// The program removes a library from its working folder and then loads it by its plain
 /// name. Its own folder has another one.
 #[allow(dead_code)]
@@ -665,6 +674,7 @@ pub fn two_names(routed: bool) {
         ("gone", "launch"),
         ("changed", "plain"),
         ("changed", "full"),
+        ("changed", "launch"),
     ] {
         two_names_of(routed, how, form);
     }
@@ -691,7 +701,8 @@ fn two_names_of(routed: bool, how: &str, form: &str) {
         let (native, out) = two_libraries(routed, &case);
         println!("answer {case}\n{}", out.both());
         native.has(match (how, form) {
-            (_, "launch") => "posix_spawn(app)=2 ",
+            ("gone", "launch") => "posix_spawn(app)=2 ",
+            (_, "launch") => "posix_spawn(app)=0 ",
             ("gone", "full") => "sub/libsib.dylib)=NULL",
             ("gone", _) => "library answers sib library of the host from ",
             _ => "library answers library of the run from ",
@@ -716,8 +727,11 @@ fn two_names_of(routed: bool, how: &str, form: &str) {
             out.lacks(answer);
         }
         if form == "launch" {
-            // No program starts that the run removed (#427).
+            // No program starts that the run removed or changed (#427).
             out.refused("/app: modified in run, and Umbra can start only ");
+            if how == "changed" && changed != asked {
+                out.refused("/app: the run changed it under its other name /");
+            }
             continue;
         }
         // The name that has the run's file. A local run asks for a plain name in the kernel's
