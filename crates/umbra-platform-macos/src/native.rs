@@ -3027,12 +3027,6 @@ impl Session {
         if text == b"/" || system_library(&text) || device(&text) {
             return Ok(None);
         }
-        // The data volume shows the same files under its own name, which the run's view
-        // does not know.
-        let text = match text.strip_prefix(b"/System/Volumes/Data/") {
-            Some(rest) => [b"/", rest].concat(),
-            None => text,
-        };
         Ok(Some(BytePath::new(text)?))
     }
     /// Stop at the loader's own `stat` and `open`, and at questions about a process. The

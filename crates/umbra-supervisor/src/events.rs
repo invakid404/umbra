@@ -955,7 +955,8 @@ impl Supervisor {
     ) -> Result<()> {
         self.track_thread(task, thread, StopReason::SyscallEntry)?;
         let base = if path.is_absolute() {
-            self.script_view(task, &path)?
+            let view = self.script_view(task, &path)?;
+            self.other_views(task, &path, view)?
         } else {
             self.plain_library(task, thread, &path)?
         };
@@ -976,12 +977,17 @@ impl Supervisor {
         thread: ThreadId,
         library: &umbra_core::BytePath,
     ) -> Result<umbra_core::ScriptView> {
-        let folder = self
+        // In a folder that the run removed there is no file.
+        let Some(folder) = self
             .entered_folder(task)
-            .map_err(|cause| crate::base::unknown_library_folder(library, &cause.to_string()))?;
+            .map_err(|cause| crate::base::unknown_library_folder(library, &cause.to_string()))?
+        else {
+            return Ok(umbra_core::ScriptView::Removed);
+        };
         let full = crate::base::plain_library(library, &folder)?;
         let view = self.script_view(task, &full);
         let view = crate::base::plain_library_view(&full, view)?;
+        let view = self.other_views(task, &full, view)?;
         if view == umbra_core::ScriptView::Removed {
             return Ok(view);
         }
@@ -1003,8 +1009,9 @@ impl Supervisor {
     }
 
     /// The present name of the folder that a process of a routed run entered. It is found by
-    /// identity, as for a relative read: another folder can have the old name by now.
-    fn entered_folder(&mut self, task: TaskId) -> Result<umbra_core::BytePath> {
+    /// identity, as for a relative read: another folder can have the old name by now. None if
+    /// the run removed the folder.
+    fn entered_folder(&mut self, task: TaskId) -> Result<Option<umbra_core::BytePath>> {
         if !self.budget.as_ref().is_some_and(|b| b.routed_chdir) {
             return Err(ofd_error("not a routed run"));
         }
@@ -1024,13 +1031,39 @@ impl Supervisor {
             ResolvedAction::Emulate(EmulatedResult { memory_writes, .. }) => {
                 let text = memory_writes.into_iter().next().map(|write| write.bytes);
                 let name = text.as_deref().and_then(|t| t.strip_suffix(&[0]));
-                umbra_core::BytePath::new(name.unwrap_or_default())
+                umbra_core::BytePath::new(name.unwrap_or_default()).map(Some)
+            }
+            ResolvedAction::Deny(umbra_core::Errno(2)) => Ok(None),
+            ResolvedAction::Deny(errno @ umbra_core::Errno(34)) => {
+                Err(ofd_error("the name of the working folder is too long").with_errno(errno))
             }
             ResolvedAction::Deny(errno) => {
-                Err(ofd_error("the working folder is gone").with_errno(errno))
+                Err(ofd_error("the working folder cannot be looked up").with_errno(errno))
             }
             _ => Err(ofd_error("unexpected working folder answer")),
         }
+    }
+
+    /// The answer `view` for a full name, if the run did not change the host's file under
+    /// another name of the same file. A mounted run keeps its answers.
+    fn other_views(
+        &mut self,
+        task: TaskId,
+        path: &umbra_core::BytePath,
+        view: umbra_core::ScriptView,
+    ) -> Result<umbra_core::ScriptView> {
+        use umbra_core::ScriptView::{Base, NotAFile, Removed};
+        let answers = self
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.local_descriptors || b.routed_chdir);
+        if answers && matches!(view, Base | NotAFile | Removed) {
+            for other in crate::base::other_names(path) {
+                let seen = self.script_view(task, &other);
+                crate::base::other_view(path, view, &other, seen)?;
+            }
+        }
+        Ok(view)
     }
 
     /// Whether the run still has the host's file under a full name.

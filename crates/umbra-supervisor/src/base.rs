@@ -357,11 +357,6 @@ pub(crate) fn plain_library(library: &BytePath, folder: &BytePath) -> Result<Byt
         full.push(b'/');
     }
     full.extend(library.as_bytes());
-    // The data volume shows the same files under its own name, which the run's view does
-    // not know. The platform does the same for a full name.
-    if let Some(rest) = full.strip_prefix(b"/System/Volumes/Data/") {
-        full = [b"/", rest].concat();
-    }
     // The kernel takes no longer name. It would report the file as missing, and the loader
     // could then take another one.
     if full.len() >= 1024 {
@@ -373,6 +368,129 @@ pub(crate) fn plain_library(library: &BytePath, folder: &BytePath) -> Result<Byt
     BytePath::new(full)
 }
 
+/// How the run's own file relates to the host's. Only a name that the host does not have was
+/// added by the run.
+fn run_file(host: &Path) -> String {
+    match fs::symlink_metadata(host) {
+        Ok(_) => "the run changed it".into(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "the run added it".into(),
+        Err(e) => {
+            format!("the run has a file of its own there, and the host's cannot be looked at: {e}")
+        }
+    }
+}
+
+/// The folder that shows most of the host's files a second time, under longer names. Some
+/// names below it are other files than the ones without it, such as `/usr`.
+const DATA_VOLUME: &str = "/System/Volumes/Data";
+
+/// Whether two names lead to one entry of the host. If neither is there, their folders are
+/// compared.
+fn same_entry(one: &Path, two: &Path) -> bool {
+    for (one, two) in one.ancestors().zip(two.ancestors()) {
+        match (fs::symlink_metadata(one), fs::symlink_metadata(two)) {
+            (Ok(one), Ok(two)) => return (one.dev(), one.ino()) == (two.dev(), two.ino()),
+            (Err(one), Err(two)) if one.raw_os_error() == two.raw_os_error() => (),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The names by which the data volume also leads to the host's file `name`. The run keeps
+/// its changes by name, so a change under one of them is not seen under `name`. A link on
+/// the way has two names too, and so has the place it leads to.
+pub(crate) fn other_names(name: &BytePath) -> Vec<BytePath> {
+    use std::ffi::{OsStr, OsString};
+    let parts = |text: &OsStr| -> Vec<OsString> {
+        text.as_bytes()
+            .split(|b| *b == b'/')
+            .filter(|part| !part.is_empty() && *part != b".")
+            .rev()
+            .map(|part| OsStr::from_bytes(part).to_owned())
+            .collect()
+    };
+    let volume = Path::new(DATA_VOLUME);
+    let mut names: Vec<BytePath> = vec![];
+    let mut add = |here: &Path, rest: &[OsString]| {
+        let other = match here.strip_prefix(volume) {
+            Ok(below) => Path::new("/").join(below),
+            Err(_) => volume.join(here.strip_prefix("/").unwrap_or(here)),
+        };
+        if same_entry(here, &other) {
+            let mut full = other;
+            full.extend(rest.iter().rev());
+            if let Ok(full) = BytePath::new(full.as_os_str().as_bytes().to_vec()) {
+                if full != *name && !names.contains(&full) {
+                    names.push(full);
+                }
+            }
+        }
+    };
+    // The next part is the last one.
+    let mut rest = parts(OsStr::from_bytes(name.as_bytes()));
+    let mut here = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == ".." {
+            here.pop();
+            continue;
+        }
+        here.push(part);
+        match fs::symlink_metadata(&here) {
+            Ok(entry) if entry.is_symlink() => {
+                add(&here, &rest);
+                let Ok(target) = fs::read_link(&here) else {
+                    break;
+                };
+                links += 1;
+                if links > 32 {
+                    break;
+                }
+                here.pop();
+                if target.is_absolute() {
+                    here = PathBuf::from("/");
+                }
+                rest.extend(parts(target.as_os_str()));
+            }
+            Ok(_) if !rest.is_empty() => (),
+            // The end of the name, or the host has nothing more on the way.
+            _ => {
+                add(&here, &rest);
+                break;
+            }
+        }
+    }
+    names
+}
+
+/// `view` is the run's answer for `name`, and `seen` its answer for another name of the same
+/// file. A change under the name that was asked stands. One under the other name only, or
+/// one that Umbra cannot rule out, ends the run.
+pub(crate) fn other_view(
+    name: &BytePath,
+    view: ScriptView,
+    other: &BytePath,
+    seen: Result<ScriptView>,
+) -> Result<()> {
+    let host = Path::new(std::ffi::OsStr::from_bytes(other.as_bytes()));
+    let what = match seen {
+        Ok(ScriptView::Base | ScriptView::NotAFile) => return Ok(()),
+        Ok(ScriptView::Removed) if view == ScriptView::Removed => return Ok(()),
+        // The files in a folder are asked about by their own names.
+        Ok(ScriptView::Unverified) if host.is_dir() => return Ok(()),
+        Ok(ScriptView::Removed) => "the run removed it".into(),
+        Ok(ScriptView::Modified | ScriptView::ShadowNonScript) => run_file(host),
+        Ok(ScriptView::Unverified) => "Umbra cannot tell whether the run changed it".into(),
+        Err(e) => format!("Umbra could not look it up in the run: {e}"),
+    };
+    Err(library_refusal(format!(
+        "cannot use the host's file {}: {what} under its other name {}",
+        name.as_bytes().escape_ascii(),
+        other.as_bytes().escape_ascii()
+    )))
+}
+
 /// What the run's view of a library means for the loader: an unchanged name, also a
 /// missing one, is the host's. One that the run removed is missing, and the platform tells
 /// the loader so.
@@ -382,8 +500,7 @@ pub(crate) fn plain_library_view(full: &BytePath, view: Result<ScriptView>) -> R
         Ok(view @ (ScriptView::Base | ScriptView::NotAFile | ScriptView::Removed)) => return Ok(view),
         Ok(ScriptView::Unverified) => "Umbra cannot tell whether the run still has the host's file, so it does not use that one".into(),
         Ok(ScriptView::Modified | ScriptView::ShadowNonScript) => {
-            let how = if fs::symlink_metadata(host).is_ok() { "changed" } else { "added" };
-            format!("the run {how} it, and Umbra cannot yet give the loader the run's copy")
+            format!("{}, and Umbra cannot yet give the loader the run's copy", run_file(host))
         }
         Err(e) => format!("Umbra could not look it up in the run: {e}"),
     };
@@ -719,6 +836,104 @@ mod tests {
         assert_eq!(special_view(&asked, &other), None);
     }
 
+    /// The two names of one file are told by the entry they lead to, and not by their text.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn other_names_lead_to_the_same_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        fs::create_dir(root.join("in")).unwrap();
+        fs::write(root.join("in/file"), b"host").unwrap();
+        std::os::unix::fs::symlink("in", root.join("link")).unwrap();
+        let root = root.to_str().unwrap();
+        let names = |name: &str| -> Vec<String> {
+            other_names(&BytePath::new(name.as_bytes().to_vec()).unwrap())
+                .iter()
+                .map(|n| String::from_utf8(n.as_bytes().to_vec()).unwrap())
+                .collect()
+        };
+        let data = |name: &str| format!("{DATA_VOLUME}{root}/{name}");
+        for file in ["in/file", "in/none", "in/none/../file"] {
+            let usual = format!("{root}/{file}");
+            assert_eq!(names(&usual), [data(file)]);
+            assert_eq!(names(&data(file)), [usual]);
+        }
+        // The link has two names, and so has the file it leads to.
+        let through = [data("link/file"), data("in/file")];
+        assert_eq!(names(&format!("{root}/link/file")), through);
+        // These are two folders, whatever their names say.
+        for name in [
+            "/usr/lib/none.dylib",
+            "/System/Volumes/Data/usr/none.dylib",
+            "/",
+        ] {
+            assert_eq!(names(name), [""; 0], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_change_under_another_name_is_refused() {
+        let name = |t: &str| BytePath::new(t.as_bytes().to_vec()).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let there = scratch.path().join("there");
+        fs::write(&there, b"host").unwrap();
+        let there = name(there.to_str().unwrap());
+        let folder = name(scratch.path().to_str().unwrap());
+        let absent = name(scratch.path().join("absent").to_str().unwrap());
+        let asked = name("/asked");
+        use ScriptView::{Base, Modified, NotAFile, Removed, ShadowNonScript, Unverified};
+        for (view, other, seen) in [
+            (Base, &there, Base),
+            (NotAFile, &there, Base),
+            (Base, &there, NotAFile),
+            (Removed, &there, Removed),
+            // The run changed it under the name that is asked about.
+            (Removed, &there, Base),
+            (NotAFile, &folder, Unverified),
+        ] {
+            other_view(&asked, view, other, Ok(seen)).unwrap();
+        }
+        let failed = error(ErrorKind::Io, "lookup", "no answer");
+        let looked = format!("Umbra could not look it up in the run: {failed}");
+        for (view, other, seen, what) in [
+            (Base, &there, Ok(Removed), "the run removed it"),
+            (Base, &there, Ok(Modified), "the run changed it"),
+            (Removed, &there, Ok(Modified), "the run changed it"),
+            (Base, &absent, Ok(ShadowNonScript), "the run added it"),
+            (
+                Base,
+                &there,
+                Ok(Unverified),
+                "Umbra cannot tell whether the run changed it",
+            ),
+            (Base, &there, Err(failed), looked.as_str()),
+        ] {
+            let end = other_view(&asked, view, other, seen).unwrap_err().context;
+            let other = other.as_bytes().escape_ascii();
+            assert_eq!(
+                end,
+                format!("cannot use the host's file /asked: {what} under its other name {other}")
+            );
+        }
+    }
+
+    /// Only a file that is known to be absent on the host was added by the run.
+    #[test]
+    fn a_host_file_that_cannot_be_looked_at_is_not_an_addition() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("file");
+        fs::write(&file, b"host").unwrap();
+        assert_eq!(run_file(&file), "the run changed it");
+        assert_eq!(run_file(&scratch.path().join("none")), "the run added it");
+        let below = run_file(&file.join("none"));
+        assert!(
+            below.starts_with(
+                "the run has a file of its own there, and the host's cannot be looked at: "
+            ),
+            "{below}"
+        );
+    }
+
     /// A library name without a folder begins at the run's working folder. Only an answer
     /// that is the host's goes on, and each other one has its own reason.
     #[test]
@@ -728,11 +943,10 @@ mod tests {
         for (folder, full) in [
             ("/", "/lib.dylib"),
             ("/a/b", "/a/b/lib.dylib"),
-            ("/System/Volumes/Data", "/lib.dylib"),
-            ("/System/Volumes/Data/a/b", "/a/b/lib.dylib"),
+            // The folder was checked by identity, so its name stays as it is.
             (
-                "/System/Volumes/Database",
-                "/System/Volumes/Database/lib.dylib",
+                "/System/Volumes/Data/a/b",
+                "/System/Volumes/Data/a/b/lib.dylib",
             ),
         ] {
             let joined = plain_library(&library, &name(folder.as_bytes())).unwrap();
