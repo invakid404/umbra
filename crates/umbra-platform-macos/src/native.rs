@@ -2998,7 +2998,8 @@ impl Session {
             // process, whatever the run calls that folder. In a routed run that is `/`:
             // the loader would miss the file, and then take one with the same last name
             // beside the program. A name without a folder is searched for in any case.
-            if routed && folder.is_none() && text.contains(&b'/') {
+            // The loader tries an `@` name as it stands before it puts the folder in.
+            if routed && folder.is_none() && text[0] != b'@' && text.contains(&b'/') {
                 return Err(unsupported(format!("relative library path {}: Umbra cannot yet tell which folder of the run it starts from", text.escape_ascii())));
             }
             let pid = self.id.0.native_id as i32;
